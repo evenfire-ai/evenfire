@@ -15,27 +15,36 @@
  * and a per-tool save between the card's Edit and its Save (F24). The CRD
  * choice includes a v0.12.1 cluster whose apiserver ignores strict field
  * validation (`ignoresStrict`), where the switch's PUT on an agent with no
- * block stores `{}` and the run removes it again (§6.3 B1, D6c). F11 (a
- * channel connected during a write), F14 (a PR A tab) and F16 (two browser
- * tabs) stay out; U11, U20 and U16 cover them, and S9 is U11's and the
- * contract test's. Its checks, each counted by name: S2card, S3card,
- * S4cardAfterSwitch and S4unfenced (S4 over outcomes), S7card, S10, S11,
- * S12, S13, L6 and L7.
+ * block stores `{}`: the run fails, says that the agent now has empty
+ * settings, and leaves them. F11 (a channel connected during a write), F14 (a
+ * PR A tab) and F16 (two browser tabs) stay out; U11, U20 and U16 cover them,
+ * and S9 is U11's and the contract test's. Its checks, each counted by name:
+ * S2card, S3card, S4cardAfterSwitch (S4 over outcomes), S7card,
+ * S7dialogClosed, S10, S11, S12, S13, S14fence and S14noFence, L6, L7, and
+ * the base's own (cardBaseCreation, cardBaseSwitch, cardBaseSwitchStale,
+ * cardBaseSwitchRead).
  *
  * **The card's base in the oracle** (spec A6). When the card turns dirty the
  * suite reads what the edit view showed and takes, as the base, the answer
  * this view could have shown (its own loads, and this instance's own
  * settings-group write answers) that shows those values, of the highest
- * generation (`captureCardBase`); hidden lists come from that answer. Four
- * things of the same instance then replace parts of it, each taken from a
- * logged answer: a switch outcome (its ceiling and generation, and block
- * existence when its run created the block), a block-creating write (its
- * existence, generation and `defaultPolicy`), this instance's own per-tool
- * write answered by its PUT whose fresh read had the base generation (its
- * answer's generation), and a raise-guard stop (its read's generation). A
- * block-creating write and a switch outcome that settle while a card save of
- * the instance runs are held until that save settles, then applied in that
- * order (B1 Ruling 39). Nothing else moves the base; a load never does.
+ * generation (`captureCardBase`); hidden lists come from that answer. Then
+ * only two things of the same instance move the base, each taken from the
+ * fake's log: a raise-guard stop (the base takes its read's generation), and
+ * an own write, a switch run or a per-tool save, by one rule
+ * (`applyCardOwnWrites`):
+ * - a write whose stored Host is of an older generation than the base changes
+ *   nothing;
+ * - otherwise a switch gives the base its ceiling, and a write that created
+ *   the block gives it existence and `defaultPolicy`;
+ * - the base takes the write's generation only when the read under the PUT
+ *   that decided the write had the base's generation. Any other write leaves
+ *   the generation, so the next raise stops at the raise guard.
+ * Own writes that settle while a card save of the instance runs are held
+ * until that save settles, then applied in the order they settled. A load
+ * never moves the base of a dirty card; a clean card takes the next load as
+ * its base. A dirty card that comes back to its base keeps that base until a
+ * load or an own write brings new data, even when no single answer holds it.
  *
  * **Scheduling.** The fake's `schedule` hook hands each Host-route point that
  * decides an ordering to `fc.scheduler()`: a read's arrival (it takes its
@@ -78,8 +87,10 @@
  * - At rest, once the scheduler is drained and the clock has run out: S1, S2,
  *   S3, S4, S7 and S8 on the history, L1 and L2 again, L3, and L4 (every
  *   switch run was shown, in its tab or by its toast); and for the card
- *   S2card, S3card, S4 over outcomes (S4cardAfterSwitch, S4unfenced), S7card,
- *   S10, S12 and S13.
+ *   S2card, S3card, S4 over outcomes (S4cardAfterSwitch), S7card, S10, S12,
+ *   S13, S14 (a run that reports Manual leaves no raise of this page that can
+ *   still be stored, and writes over a Manual it finds only for such a raise)
+ *   and cardBaseSwitchRead.
  * - After a fixed example: that it reached the case it pins (`PINS`), as a
  *   harness check.
  * The properties a step breaks are thrown together, so a counterexample names
@@ -124,7 +135,7 @@
  *   `approval_field_unsupported` (§6.9), nothing is stored, and the switch
  *   fails with the older-CRD message and no kubectl command (§6.3). With
  *   `ignoresStrict` the apiserver prunes it instead: the switch's PUT stores
- *   no ceiling (and `{}` on an agent with no block), and a card PUT that
+ *   no ceiling (and `{}` on an agent with no block, which stays), and a card PUT that
  *   writes a field the CRD lacks stores without it (`not_stored`).
  *
  * The agents are `alpha` and `beta`, names no other test file uses: the
@@ -176,7 +187,7 @@ import { notifyHostChanged } from '../../lib/hostApprovalDisplay'
 import {
   type ApprovalWarningCode,
   type CardPolicyChoice,
-  IN_FLIGHT_RAISE_MESSAGE,
+  EMPTY_SETTINGS_STORED_MESSAGE,
   type OffSwitchOutcome,
   RAISE_GUARD_LINE,
   type SettingsSaveInput,
@@ -184,7 +195,6 @@ import {
   type ToolsSaveInput,
   type ToolsSaveOutcome,
   __setApprovalClockForTests,
-  emptySettingsMessage,
   isSettingManual,
   setManualNow,
 } from '../../lib/hostApprovalSave'
@@ -453,6 +463,24 @@ type CardBase = {
    * block (after a lost answer): S2card does not hold a write to existence.
    */
   existenceUncertain?: boolean
+  /**
+   * The switch run whose stored Host is newer than `generation`, which it left
+   * as it was: another write came between the base and the run's read. The
+   * next raise from this base must stop at the raise guard (cardBaseSwitchRead).
+   */
+  keptBySwitch?: number
+}
+
+/** A write of this instance other than the card's own, as the card takes it, from the log. */
+type CardOwnWrite = {
+  origin: 'switch' | 'tools'
+  /** The Host the write stored, or the Manual one the switch found. */
+  host: HostObject
+  created: boolean
+  /** The generation of the read under the PUT that decided it; none when a later read did. */
+  readGeneration: number | undefined
+  /** The switch run, when `origin` is `switch`. */
+  record?: SwitchRecord
 }
 
 /**
@@ -492,10 +520,27 @@ type CardOracle = {
   unblocked: Set<MessagingChannel>
   /** The press whose dialog is open, for the confirm that follows it. */
   dialog: CardPress | null
-  /** Block-creating writes and switch outcomes held while a card save of this view runs. */
-  held: Array<{ kind: 'creation'; host: HostObject } | { kind: 'switch'; record: SwitchRecord }>
-  /** Each replacement of the base by this instance's own writes, in order, for the pins. */
-  applied: Array<{ kind: 'creation' | 'switch'; generation: number | undefined; step: number }>
+  /** Own writes held while a card save of this view runs, in the order they settled. */
+  held: CardOwnWrite[]
+  /** Each own write a dirty card's base took, in order, with the generation it left, for the pins. */
+  applied: Array<{ kind: 'tools' | 'switch'; generation: number | undefined; step: number }>
+  /** The edit view after the last step; null out of Edit. */
+  form: CardForm | null
+  /**
+   * The base generation of a clean card in Edit after an own write, or after
+   * its draft came back to its base: it holds until a load of the view is
+   * delivered after `tick`, which the clean card takes as its base. `base` is
+   * set when an own write or an edit made the draft equal to a dirty card's
+   * base: the card still shows that base, which no single answer may hold.
+   */
+  kept: {
+    generation: number | undefined
+    tick: number
+    bySwitch?: number
+    base?: CardBase
+  } | null
+  /** The last switch that closed the card's dialog, until a load after it was seen (S7dialogClosed). */
+  closedDialog: { switchId: number; tick: number } | null
 }
 
 type CardSaveRecord = {
@@ -640,20 +685,14 @@ type World = {
   /** The step each scheduled write reached its apply point (accepted or refused there). */
   appliedAt: Map<number, number>
   /**
-   * One clock over every request's send, arrival, delivery and client settle
-   * (its `fetch` settling in the client), and every card save's settle: it
-   * orders what a step's single number cannot.
+   * One clock over every request's send, arrival and delivery, and every card
+   * save's settle: it orders what a step's single number cannot.
    */
   tick: number
   sentTick: Map<number, number>
   arrivedTick: Map<number, number>
   /** The fake reached the delivery point; set even when the client had given up. */
   deliveredTick: Map<number, number>
-  /**
-   * The client's `fetch` settled: answered, aborted (a timer, a signal) or
-   * failed. What the protocols await, so their counts end after it.
-   */
-  clientSettledTick: Map<number, number>
   seeds: Record<Agent, HostObject>
   observed: Record<Agent, HostObject>
   appliedSeen: Set<number>
@@ -1488,14 +1527,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
         owners.set(entry.seq, owner)
         sentAt.set(entry.seq, world?.step ?? 0)
         if (world) {
-          const at = world
-          at.sentTick.set(entry.seq, (at.tick += 1))
-          // Registered before the caller's own handlers, so it runs first.
-          const settled = () => {
-            at.clientSettledTick.set(entry.seq, (at.tick += 1))
-          }
-          // Safe: every fetch call site awaits its fetch, so a rejection still reaches the caller.
-          void response.then(settled, settled)
+          world.sentTick.set(entry.seq, (world.tick += 1))
         }
         // The fake gives an armed hold to the first matching request after it.
         const fault = world?.faults.find(
@@ -1553,7 +1585,6 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     sentTick: new Map(),
     arrivedTick: new Map(),
     deliveredTick: new Map(),
-    clientSettledTick: new Map(),
     seeds: { alpha: clone(seeds.alpha), beta: clone(seeds.beta) },
     observed: { alpha: fake.stored('alpha'), beta: fake.stored('beta') },
     appliedSeen: new Set(),
@@ -1617,6 +1648,9 @@ function newCardOracle(): CardOracle {
     dialog: null,
     held: [],
     applied: [],
+    form: null,
+    kept: null,
+    closedDialog: null,
   }
 }
 
@@ -1980,23 +2014,22 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
       view.groupWrites.tools = write
       view.lastWrite = write
       // A first save writes the policy too, so it seeds the settings group.
-      if (save.press.firstSavePolicy !== undefined) {
+      const owner: Owner = { kind: 'save', id: save.id }
+      const first = save.press.firstSavePolicy !== undefined
+      if (first) {
         seedSettings(view, write)
-        recordSettingsSeed(w, view, { kind: 'save', id: save.id }, outcome.stored as HostObject)
-      }
-      // The card of this instance: a first save created the block (held
-      // while a card save runs), then this save's own answer (D3g).
-      const host = loggedAnswer(w, { kind: 'save', id: save.id }, outcome.stored as HostObject)
-      if (save.press.firstSavePolicy !== undefined) {
         view.creations.push({
           kind: 'save',
-          owner: { kind: 'save', id: save.id },
+          owner,
           settleLogLen: write.settleLogLen,
           settleStep: w.step,
         })
-        if (host) cardCreation(w, view, host)
       }
-      cardOwnToolsWrite(w, view, save)
+      // The card of this instance takes it as an own write (D3g).
+      const own = ownWriteFacts(w, owner, outcome.stored as HostObject)
+      if (own) cardOwnWrite(w, view, { origin: 'tools', created: first, ...own })
+      // After the card took it: a clean card's base came from an answer before this one.
+      if (first) recordSettingsSeed(w, view, owner, outcome.stored as HostObject)
       // L6: the section shows the sentence of each approval warning of its
       // answer (spec §6.9 B0), read from the logged answer.
       const codes = loggedWarnings(
@@ -2043,11 +2076,9 @@ function settleSwitch(w: World, record: SwitchRecord): void {
     const expected =
       outcome.kind !== 'failed'
         ? 'Manual is saved.'
-        : outcome.message === IN_FLIGHT_RAISE_MESSAGE
-          ? IN_FLIGHT_RAISE_MESSAGE
-          : switchShowsMayHaveSaved(w, record)
-            ? 'Manual may have been saved. Reload to check.'
-            : 'Manual was not saved.'
+        : switchShowsMayHaveSaved(w, record)
+          ? 'Manual may have been saved. Reload to check.'
+          : 'Manual was not saved.'
     // Shown in the tab that ran it; a continuation is shown by its toast.
     record.shown = result.startsWith(expected)
     if (!record.shown) {
@@ -2057,6 +2088,14 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         `switch #${record.id} ended ${outcome.kind} and its tab shows "${result.slice(0, 80)}"`
       )
     }
+    const emptied = switchEmptyAnswer(w, record) !== undefined
+    if (result.includes(EMPTY_SETTINGS_STORED_MESSAGE) !== emptied) {
+      flag(
+        w,
+        'S13emptyShown',
+        `switch #${record.id} ${emptied ? 'stored {}' : 'stored no {}'}, and its tab shows "${result.slice(0, 160)}"`
+      )
+    }
     if (outcome.kind !== 'failed') {
       const view = currentView(w)
       if (view) {
@@ -2064,7 +2103,6 @@ function settleSwitch(w: World, record: SwitchRecord): void {
         const write = groupWrite(w, outcome.stored as HostObject, record.settleLogLen)
         view.lastWrite = write
         seedSettings(view, write)
-        recordSettingsSeed(w, view, { kind: 'switch', id: record.id }, outcome.stored as HostObject)
         if (outcome.kind === 'saved' && outcome.created) {
           view.creations.push({
             kind: 'switch',
@@ -2073,7 +2111,15 @@ function settleSwitch(w: World, record: SwitchRecord): void {
             settleStep: w.step,
           })
         }
-        cardSwitchEvent(w, view, record)
+        const owner: Owner = { kind: 'switch', id: record.id }
+        const own = ownWriteFacts(w, owner, outcome.stored as HostObject, outcome.kind)
+        checkCreatedFlag(w, record)
+        if (own) {
+          const created = switchCreatedByLog(w, record)
+          cardOwnWrite(w, view, { origin: 'switch', created, record, ...own })
+        }
+        // After the card took it: a clean card's base came from an answer before this one.
+        recordSettingsSeed(w, view, owner, outcome.stored as HostObject)
       }
       // L6: the result shows the sentence of each approval warning of its
       // answer (§6.3 B1, D11), read from the logged answer.
@@ -2101,37 +2147,26 @@ function settleSwitch(w: World, record: SwitchRecord): void {
 
 // ── The card in the oracle (spec A6, "The card's base in the oracle") ──────
 
+/** The card PUT raises an outcome over the read it was built on (`risingChannels`). */
+function cardPutRaises(w: World, save: CardSaveRecord, put: FakeLogEntry): boolean {
+  const read = freshReadOf(w, { kind: 'card', id: save.id }, put)
+  const fresh = read ? blockOf(hostOfRead(read)) : undefined
+  return risingChannels(fresh, blockOf({ spec: sentSpec(put) }) ?? {}).size > 0
+}
+
 /** A card PUT of `agent` that raises an outcome is sent, not applied, and its save still runs. */
 function cardRaiseInFlight(w: World, agent: Agent): boolean {
-  return w.cardSaves.some(save => {
-    if (save.agent !== agent || save.outcome) return false
-    return cardPuts(w, save).some(put => {
-      if (put.applied || put.delivered) return false
-      const read = freshReadOf(w, { kind: 'card', id: save.id }, put)
-      const fresh = read ? blockOf(hostOfRead(read)) : undefined
-      return risingChannels(fresh, blockOf({ spec: sentSpec(put) }) ?? {}).size > 0
-    })
-  })
+  return w.cardSaves.some(
+    save =>
+      save.agent === agent &&
+      !save.outcome &&
+      cardPuts(w, save).some(put => !put.applied && !put.delivered && cardPutRaises(w, save, put))
+  )
 }
 
 /** The card of `view` has a save running: one it started that afterCommand has not settled yet. */
 function cardSaving(w: World, view: View): boolean {
   return w.cardSaves.some(save => save.viewId === view.id && !save.processed)
-}
-
-/**
- * The logged answer, of a request `owner` sent, that holds `stored`: a
- * delivered read, or a delivered 2xx write answer, with the same spec and
- * generation. The oracle's base takes its values from it, never from the
- * outcome. A harness error when none does.
- */
-function loggedAnswer(w: World, owner: Owner, stored: HostObject): HostObject | undefined {
-  const found = decidingAnswer(w, owner, stored)
-  if (!found) {
-    flag(w, 'harness', `no logged answer of ${owner.kind} #${owner.id} holds its outcome's Host`)
-    return undefined
-  }
-  return (found.kind === 'read' ? hostOfRead(found) : found.response?.body) as HostObject
 }
 
 /**
@@ -2209,103 +2244,168 @@ function warningSentences(codes: readonly ApprovalWarningCode[]): string[] {
 }
 
 /**
- * A block-creating write of this instance (spec §6.9): a dirty card's base
- * takes the write's block existence, generation and `defaultPolicy`. Held
- * while a card save of the view runs (§6.9 step 3), and applied once it has
- * settled; the latest held one is the one applied (B1 Ruling 39).
+ * What the log says of an own write that settled with `stored`: the Host of
+ * the answer that decided it, and the generation of the read under it. A PUT's
+ * answer has the read the PUT was built on; an Already Manual run changed
+ * nothing, so its own read is the one. After a lost answer a later read
+ * decides, and nothing says which generation the write itself was built on.
+ * A harness error when no logged answer holds `stored`.
  */
-function cardCreation(w: World, view: View, host: HostObject): void {
-  const card = view.card
-  // F22: the other section of this instance is dirty when a write creates the block.
-  if (view.dirty || card.dirty) count(w.stats, 'events', 'F22')
-  if (cardSaving(w, view)) {
-    card.held.push({ kind: 'creation', host })
-    return
+function ownWriteFacts(
+  w: World,
+  owner: Owner,
+  stored: HostObject,
+  kind: 'saved' | 'already' = 'saved'
+): Pick<CardOwnWrite, 'host' | 'readGeneration'> | undefined {
+  const entry = decidingAnswer(w, owner, stored)
+  if (!entry) {
+    flag(w, 'harness', `no logged answer of ${owner.kind} #${owner.id} holds its outcome's Host`)
+    return undefined
   }
-  applyCardCreation(w, view, host)
+  if (entry.kind === 'read') {
+    const host = hostOfRead(entry) as HostObject
+    return { host, readGeneration: kind === 'already' ? generationOfHost(host) : undefined }
+  }
+  const read = freshReadOf(w, owner, entry)
+  return {
+    host: entry.response?.body as HostObject,
+    readGeneration: read ? generationOfHost(hostOfRead(read)) : undefined,
+  }
 }
 
-function applyCardCreation(w: World, view: View, host: HostObject): void {
-  const { base, dirty } = view.card
-  if (!dirty || !base) return
-  const block: Record<string, unknown> = { ...(base.block ?? {}) }
-  const stored = blockOf(host)
-  if (stored && Object.hasOwn(stored, 'defaultPolicy')) block.defaultPolicy = stored.defaultPolicy
-  else delete block.defaultPolicy
-  // A creation the log shows makes existence certain again (B1 Ruling 50).
-  view.card.base = {
-    ...base,
-    block,
-    exists: true,
-    generation: generationOfHost(host),
-    existenceUncertain: false,
+/** An own write of this instance settled: the card takes it now, or once its running save settles. */
+function cardOwnWrite(w: World, view: View, write: CardOwnWrite): void {
+  const card = view.card
+  // F22: a section of this instance is dirty when a write creates the block.
+  if (write.created && (view.dirty || card.dirty)) count(w.stats, 'events', 'F22')
+  // F24: a per-tool save its PUT answered, with the card's draft open.
+  if (write.origin === 'tools' && write.readGeneration !== undefined && card.dirty) {
+    count(w.stats, 'events', 'F24')
   }
-  view.card.applied.push({ kind: 'creation', generation: generationOfHost(host), step: w.step })
-  count(w.stats, 'checks', 'cardBaseCreation')
+  if (cardSaving(w, view)) {
+    card.held.push(write)
+    // A clean card shows the write's data and keeps its base generation meanwhile.
+    if (card.editing && !card.dirty) {
+      const clean = cleanCardBase(w, view)
+      card.kept = clean && { ...clean, base: undefined }
+    }
+    return
+  }
+  if (write.origin === 'switch' && card.editing) count(w.stats, 'events', 'F2')
+  applyCardOwnWrites(w, view, [write])
 }
 
 /**
- * A switch run of this instance that stored Manual or found it (§6.3 B1,
- * D5): with the card in Edit and no card save running, a dirty card's base
- * takes the outcome's ceiling and generation, and block existence and
- * `defaultPolicy` when the run created the block; an open dialog closes; the
- * draft's highest mode is Manual (L7). While a card save runs it is held,
- * after any block creation, until that save settles.
+ * The base generation of a clean card in Edit before this step's writes: the
+ * one an earlier own write left it, or else that of the answer it showed.
  */
-function cardSwitchEvent(w: World, view: View, record: SwitchRecord): void {
-  const outcome = record.outcome
-  if (!outcome || outcome.kind === 'failed') return
-  const host = loggedAnswer(w, { kind: 'switch', id: record.id }, outcome.stored as HostObject)
-  if (!host) return
-  const created = switchCreatedByLog(w, record)
-  checkCreatedFlag(w, record)
-  // F22: this run's write created the block while a section of this
-  // instance was dirty (cardCreation counts the other writes).
-  if (created && (view.dirty || view.card.dirty)) count(w.stats, 'events', 'F22')
-  if (cardSaving(w, view)) {
-    if (created) view.card.held.push({ kind: 'creation', host })
-    view.card.held.push({ kind: 'switch', record })
-    return
-  }
-  if (view.card.editing) count(w.stats, 'events', 'F2')
-  if (created) applyCardCreation(w, view, host)
-  applyCardSwitch(w, view, record, host)
+function cleanCardBase(w: World, view: View): CardOracle['kept'] {
+  const { kept, form } = view.card
+  if (kept && !loadedSince(w, view, kept.tick)) return kept
+  const shown = form ? shownAnswer(w, view, form) : undefined
+  if (!shown) return null
+  return { generation: generationOfHost(shown.host), tick: (w.tick += 1) }
 }
 
-function applyCardSwitch(w: World, view: View, record: SwitchRecord, host: HostObject): void {
-  const outcome = record.outcome
-  if (!outcome || outcome.kind === 'failed' || !view.card.editing) return
-  view.card.dialog = null
-  const { base, dirty } = view.card
-  if (dirty && base) {
+/**
+ * Own writes on the card in Edit, in the order they settled (spec §6.3 B1, D5;
+ * §6.9, D3g; the header's rule). A write older than the base changes nothing.
+ * Else the base takes a switch's ceiling, and existence and `defaultPolicy` from
+ * a write that created the block; its generation moves only when the read
+ * under the write had it. A switch taken closes an open dialog and leaves
+ * Manual as the draft's highest mode (L7).
+ */
+function applyCardOwnWrites(w: World, view: View, writes: readonly CardOwnWrite[]): void {
+  const card = view.card
+  if (!card.editing) return
+  let taken: SwitchRecord | undefined
+  let stale: SwitchRecord | undefined
+  for (const write of writes) {
+    const base = card.dirty ? card.base : null
+    const clean = base ? null : cleanCardBase(w, view)
+    if (!base && !clean) continue
+    const before = base ? base.generation : clean?.generation
+    const after = generationOfHost(write.host)
+    if (before !== undefined && after !== undefined && after < before) {
+      if (write.origin === 'switch' && base) stale = write.record
+      continue
+    }
+    const moves = before !== undefined && after !== undefined && write.readGeneration === before
+    const generation = moves ? after : before
+    const kept = moves ? undefined : base ? base.keptBySwitch : clean?.bySwitch
+    const keptBySwitch =
+      write.origin === 'switch' && !moves && after !== before ? write.record?.id : kept
+    if (write.origin === 'switch') taken = write.record
+    if (!base) {
+      card.kept = { generation, tick: (w.tick += 1), bySwitch: keptBySwitch }
+      continue
+    }
     const block: Record<string, unknown> = { ...(base.block ?? {}) }
-    const stored = blockOf(host)
-    const created = switchCreatedByLog(w, record)
-    for (const key of created ? ['modeCeiling', 'defaultPolicy'] : ['modeCeiling']) {
+    const stored = blockOf(write.host)
+    const keys = [
+      ...(write.origin === 'switch' ? ['modeCeiling'] : []),
+      ...(write.created ? ['defaultPolicy'] : []),
+    ]
+    for (const key of keys) {
       if (stored && Object.hasOwn(stored, key)) block[key] = stored[key]
       else delete block[key]
     }
-    // After a lost answer the run decides `created` by its own rule
+    // After a lost answer a switch decides `created` by its own rule
     // (B1 Ruling 38: the re-read block is exactly the one its PUT writes);
     // where that rule and the log part, the card's base existence is the
-    // product's call, and S2card does not hold the write to it.
-    const productCreated = outcome.kind === 'saved' && outcome.created
-    view.card.base = {
+    // product's call, and S2card does not hold the write to it. A creation
+    // both show makes existence certain again (B1 Ruling 50).
+    const outcome = write.record?.outcome
+    const reported = outcome ? outcome.kind === 'saved' && outcome.created : write.created
+    card.base = {
       ...base,
-      block,
-      exists: created ? true : base.exists,
-      generation: generationOfHost(host),
-      // Where both say the run created the block, existence is certain again.
-      ...(created !== productCreated
-        ? { existenceUncertain: true }
-        : created
-          ? { existenceUncertain: false }
-          : {}),
+      block: write.origin === 'switch' || write.created ? block : base.block,
+      exists: write.created || base.exists,
+      existenceUncertain:
+        write.created !== reported ? true : write.created ? false : base.existenceUncertain,
+      generation,
+      keptBySwitch,
     }
-    view.card.applied.push({ kind: 'switch', generation: generationOfHost(host), step: w.step })
-    count(w.stats, 'checks', 'cardBaseSwitch')
+    card.applied.push({ kind: write.origin, generation, step: w.step })
+    if (write.created) count(w.stats, 'checks', 'cardBaseCreation')
+    if (write.origin === 'switch') count(w.stats, 'checks', 'cardBaseSwitch')
+    else if (moves) count(w.stats, 'events', 'cardBaseToolsWrite')
   }
-  checkL7(w, record)
+  if (taken) {
+    if (card.dialog) card.closedDialog = { switchId: taken.id, tick: (w.tick += 1) }
+    card.dialog = null
+    checkL7(w, taken)
+  } else if (stale) {
+    checkStaleSwitch(w, view, stale)
+  }
+}
+
+/**
+ * cardBaseSwitchStale: a switch whose Host is older than the card's base
+ * leaves the card as it was. The draft keeps its highest mode, and a dialog
+ * that was open, or that the save which just stopped asked again with, stays.
+ */
+function checkStaleSwitch(w: World, view: View, record: SwitchRecord): void {
+  const root = cardRoot()
+  const { form, dialog, base } = view.card
+  if (!root || !form) return
+  const { mode } = cardForm(root)
+  // A draft at Manual looks the same whether the card took the switch or not.
+  if (form.mode !== 'manual') count(w.stats, 'checks', 'cardBaseSwitchStale')
+  if (mode !== form.mode) {
+    flag(
+      w,
+      'cardBaseSwitchStale',
+      `switch #${record.id} is older than the card's base (generation ${base?.generation}), and the draft went from ${form.mode} to ${mode}`
+    )
+  }
+  if (dialog && cardDialog() === null) {
+    flag(
+      w,
+      'cardBaseSwitchStale',
+      `switch #${record.id} is older than the card's base (generation ${base?.generation}), and the card's dialog closed`
+    )
+  }
 }
 
 /**
@@ -2332,14 +2432,13 @@ function checkL7(w: World, record: SwitchRecord): void {
 
 /**
  * The run created the block, by its log: a PUT of it was applied, before it
- * settled, that was built on a read with no block (a removal sends no block).
+ * settled, that was built on a read with no block.
  */
 function switchCreatedByLog(w: World, record: SwitchRecord): boolean {
   const owner: Owner = { kind: 'switch', id: record.id }
   return writesOf(w, owner).some(put => {
     const event = applyEvent(w, put)
     if (!event || event.step > (record.settleStep ?? Infinity)) return false
-    if (!isRecord(sentSpec(put).approval)) return false
     const read = freshReadOf(w, owner, put)
     return read !== undefined && blockOf(hostOfRead(read)) === undefined
   })
@@ -2382,39 +2481,11 @@ function checkCreatedFlag(w: World, record: SwitchRecord): void {
 }
 
 /**
- * This instance's per-tool save answered by its PUT (spec §6.9, card state;
- * D3g): when the generation of that PUT's own fresh read equals the card
- * base's, the base generation becomes the answer's. Never held.
- */
-function cardOwnToolsWrite(w: World, view: View, save: SaveRecord): void {
-  const outcome = save.outcome
-  const { base, dirty } = view.card
-  if (outcome?.kind !== 'saved' || !dirty || !base) return
-  const owner: Owner = { kind: 'save', id: save.id }
-  const put = savePuts(w, save).at(-1)
-  const answered =
-    put !== undefined &&
-    put.delivered &&
-    put.response?.status === 200 &&
-    isRecord(put.response.body) &&
-    sameJson((put.response.body as HostObject).spec, outcome.stored.spec)
-  if (!answered) return
-  const read = ownedReads(w, owner).find(
-    entry => hostOfRead(entry)?.metadata.resourceVersion === put.versionSent
-  )
-  const readGeneration = read ? generationOfHost(hostOfRead(read)) : undefined
-  count(w.stats, 'events', 'F24')
-  if (readGeneration === undefined || readGeneration !== base.generation) return
-  view.card.base = { ...base, generation: generationOfHost(put.response?.body) }
-  count(w.stats, 'events', 'cardBaseToolsWrite')
-}
-
-/**
  * A card save settled. In its card (the view that ran it, still shown): a
  * success seeds the settings group, closes the edit view and, on a first
  * save, is a block-creating write; a raise-guard stop moves the base
  * generation to its read's and asks again; a `reconfirm` asks again. Then the
- * held block creation and switch outcomes apply, in that order. Elsewhere it
+ * own writes held meanwhile apply, in the order they settled. Elsewhere it
  * is a continuation, which the root toast reports (checkApprovalToasts).
  */
 function settleCardSave(w: World, save: CardSaveRecord): void {
@@ -2481,46 +2552,67 @@ function settleCardSave(w: World, save: CardSaveRecord): void {
     if (!read)
       flag(w, 'harness', `card save #${save.id} stopped on a generation no read of it gave`)
     const generation = read ? generationOfHost(hostOfRead(read)) : outcome.generation
-    if (card.base) card.base = { ...card.base, generation }
-    card.dialog = { ...save.press, base: { ...save.press.base, generation }, labels: null }
+    const moved = { generation, keptBySwitch: undefined }
+    if (card.base) card.base = { ...card.base, ...moved }
+    card.dialog = { ...save.press, base: { ...save.press.base, ...moved }, labels: null }
   } else if (outcome.kind === 'reconfirm') {
     card.dialog = { ...save.press, labels: null }
   }
-  // Held while the save ran: the latest block creation, then each switch outcome.
-  const held = card.held.splice(0)
-  const creation = held.filter(item => item.kind === 'creation').at(-1)
-  if (creation?.kind === 'creation') applyCardCreation(w, view, creation.host)
-  for (const item of held) {
-    if (item.kind !== 'switch') continue
-    const stored = item.record.outcome as OffSwitchOutcome
-    if (stored.kind === 'failed') continue
-    const host = loggedAnswer(
-      w,
-      { kind: 'switch', id: item.record.id },
-      stored.stored as HostObject
-    )
-    if (host) applyCardSwitch(w, view, item.record, host)
-  }
+  applyCardOwnWrites(w, view, card.held.splice(0))
   // A stop whose dialog asks again in its edit session has not ended (§6.9
   // step 6): it fires no notice.
   if (outcome.kind === 'generation_moved' || outcome.kind === 'reconfirm') return
   checkL5(w, save.agent, save.settleLogLen as number, `card save #${save.id} (${outcome.kind})`)
 }
 
-/** The card's edit state after a step: out of Edit, the oracle's draft and base are gone. */
+/**
+ * The card's edit state after a step: out of Edit, the oracle's draft and base
+ * are gone. S7dialogClosed: the card shows no dialog but the one a Save, or a
+ * stopped save, opened and no switch closed since. A closed one is looked for
+ * again after the load that follows the switch, which gives the card new data.
+ */
 function trackCard(w: World): void {
   const view = currentView(w)
   if (!view) return
-  const card = cardRoot()
-  view.card.editing = onApprovals(w) && card !== null && cardEditing(card)
-  if (!view.card.editing) {
-    view.card.dirty = false
-    view.card.base = null
-    view.card.listed = {}
-    view.card.unblocked = new Set()
+  const root = cardRoot()
+  const card = view.card
+  card.editing = onApprovals(w) && root !== null && cardEditing(root)
+  if (!card.editing) {
+    card.dirty = false
+    card.base = null
+    card.listed = {}
+    card.unblocked = new Set()
+    card.kept = null
+    card.closedDialog = null
   }
-  recheckCardDirty(view)
-  if (cardDialog() === null) view.card.dialog = null
+  recheckCardDirty(w, view)
+  if (cardDialog() === null) {
+    card.dialog = null
+    if (card.closedDialog && loadedSince(w, view, card.closedDialog.tick)) {
+      count(w.stats, 'checks', 'S7dialogClosed')
+      card.closedDialog = null
+    }
+  } else if (card.dialog === null && w.cardPress === null) {
+    const closed = card.closedDialog
+    flag(
+      w,
+      'S7dialogClosed',
+      closed
+        ? `the ${view.agent} card shows the dialog that switch #${closed.switchId} closed`
+        : `the ${view.agent} card shows a dialog no Save opened`
+    )
+  }
+  card.form = card.editing && root ? cardForm(root) : null
+}
+
+/** A load of this view reached the client after `tick`. */
+function loadedSince(w: World, view: View, tick: number): boolean {
+  return loadDeliveries(w, view.agent).some(
+    entry =>
+      entry.seq > view.openedLogLen &&
+      hostOfRead(entry) !== undefined &&
+      (w.deliveredTick.get(entry.seq) ?? 0) > tick
+  )
 }
 
 /**
@@ -2607,62 +2699,26 @@ function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
 }
 
 /**
- * The empty-block check of a switch run, as spec §6.3 B1 defines its inputs,
- * read from the run's log: the read under the run's last PUT that was built on
- * a read with no block and was answered 2xx or may have landed (no answer, a
- * 5xx), and whether the run had evidence that the ceiling was pruned (a 2xx
- * PUT answer without Manual, the older-CRD 422, or a read that found `{}` at
- * or after that base read).
+ * The run's PUT answered 2xx with an empty `spec.approval`: what an apiserver
+ * that ignores strict field validation keeps of `{ modeCeiling: 'manual' }` on
+ * a CRD without that field.
  */
-function emptyBlockCheck(
-  w: World,
-  record: SwitchRecord
-): { baseRead: FakeLogEntry | undefined; evidence: boolean } {
-  const owner: Owner = { kind: 'switch', id: record.id }
-  const reads = ownedReads(w, owner)
-  const readOf = (put: FakeLogEntry) =>
-    reads.find(entry => hostOfRead(entry)?.metadata.resourceVersion === put.versionSent)
-  const puts = writesOf(w, owner).filter(put => isRecord(sentSpec(put).approval))
-  const landed = puts.filter(put => {
-    const status = put.response?.status ?? 0
-    return !put.delivered || status >= 500 || (status >= 200 && status < 300)
-  })
-  const noBlock = landed.filter(put => {
-    const read = readOf(put)
-    return read !== undefined && blockOf(hostOfRead(read)) === undefined
-  })
-  const last = noBlock.at(-1)
-  const baseRead = last ? readOf(last) : undefined
-  const prunedAnswer = puts.some(put => {
-    if (!put.delivered) return false
-    const body = put.response?.body
-    if (put.response?.status === 422) {
-      return isRecord(body) && body.error === 'approval_field_unsupported'
-    }
-    return put.response?.status === 200 && isRecord(body) && !manualEverywhere(body)
-  })
-  const emptyRead =
-    baseRead !== undefined &&
-    reads.some(read => {
-      const block = blockOf(hostOfRead(read))
-      return (
-        read.delivered && read.seq >= baseRead.seq && block !== undefined && sameJson(block, {})
-      )
-    })
-  return { baseRead, evidence: prunedAnswer || emptyRead }
+function switchEmptyAnswer(w: World, record: SwitchRecord): FakeLogEntry | undefined {
+  return writesOf(w, { kind: 'switch', id: record.id }).find(
+    put =>
+      put.delivered &&
+      put.response?.status === 200 &&
+      isRecord(put.response.body) &&
+      sameJson(blockOf(put.response.body), {})
+  )
 }
 
 /**
  * Whether a failed run shows "Manual may have been saved": a PUT of it may
- * have stored Manual and no later answer settled that it did not (PR A), and
- * the empty-block check did not end the run in the older-CRD or the
- * empty-settings failure, which it does whenever it ran with evidence of
- * pruning (§6.3 B1, "Only with evidence of pruning").
+ * have stored Manual, and no later answer settled that it did not.
  */
 function switchShowsMayHaveSaved(w: World, record: SwitchRecord): boolean {
-  if (!switchMayHaveSaved(w, record) || switchSettledNotManual(w, record)) return false
-  const check = emptyBlockCheck(w, record)
-  return !(check.baseRead !== undefined && check.evidence)
+  return switchMayHaveSaved(w, record) && !switchSettledNotManual(w, record)
 }
 
 /** A toast the step must show: who owes it, its text, its tone, and the property it proves. */
@@ -2682,16 +2738,12 @@ type ToastDue = {
 
 /**
  * The approval toasts (spec §6.3 step 7, §6.4 step 10, §6.5): every other toast
- * is the page's. A switch that waited for a raise of this page until its
- * budget ended toasts its message alone in its tab, and "For agent <name>: "
- * before it in a continuation (§6.3 B1, D5w).
+ * is the page's.
  */
 function isApprovalToast(text: string): boolean {
   return (
     text.startsWith('Per-tool overrides') ||
     text.startsWith('Manual ') ||
-    text.startsWith(IN_FLIGHT_RAISE_MESSAGE) ||
-    text.startsWith('For agent ') ||
     text.startsWith('Modes and channels')
   )
 }
@@ -2837,20 +2889,17 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
     // A failure after a PUT that may have stored Manual never says it was not
     // saved, unless a later answer of the run settled the ceiling as not Manual.
     const mayHaveSaved = outcome.kind === 'failed' && switchShowsMayHaveSaved(w, record)
-    // §6.3 B1, D5w: the run waited for a raise of this page until its budget
-    // ended. Its message is the whole text, with no lead.
-    const inFlight = outcome.kind === 'failed' && outcome.message === IN_FLIGHT_RAISE_MESSAGE
+    const emptied = switchEmptyAnswer(w, record) !== undefined
     if (switchInInstance(w, record)) {
       // In its tab the result shows the outcome; only a failure also toasts.
       if (outcome.kind === 'failed') {
-        const lead = inFlight
-          ? IN_FLIGHT_RAISE_MESSAGE
-          : mayHaveSaved
-            ? 'Manual may have been saved. Reload to check. '
-            : 'Manual was not saved. '
+        const lead = mayHaveSaved
+          ? 'Manual may have been saved. Reload to check. '
+          : 'Manual was not saved. '
         due.push({
           owner,
-          matches: text => (inFlight ? text === lead : text.startsWith(lead)),
+          matches: text =>
+            text.startsWith(lead) && text.includes(EMPTY_SETTINGS_STORED_MESSAGE) === emptied,
           tone: 'error',
           property: 'L4',
         })
@@ -2861,24 +2910,17 @@ function toastsDue(w: World, settled: readonly Settled[]): ToastDue[] {
       record.shown = true
     }
     if (outcome.kind === 'failed') {
-      const text = inFlight
-        ? `For agent ${record.agent}: ${IN_FLIGHT_RAISE_MESSAGE} `
-        : mayHaveSaved
-          ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
-          : `Manual was not saved for agent ${record.agent}. `
-      // The kubectl command follows unless the outcome has none: after the
-      // older-CRD 422 (§6.3) it stores nothing on that cluster either. Each
-      // command keeps its own intro (§6.3 B1, D6c): the one that removes an
-      // empty block never follows "To set Manual by hand, run:".
-      const command = outcome.fallback?.endsWith(
-        `'[{"op":"test","path":"/spec/approval","value":{}},{"op":"remove","path":"/spec/approval"}]'`
-      )
-        ? 'To remove the empty approval settings and go back to the cluster default, run: kubectl'
-        : 'To set Manual by hand, run: kubectl'
+      const text = mayHaveSaved
+        ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
+        : `Manual was not saved for agent ${record.agent}. `
+      // The kubectl command follows unless the outcome has none: on a CRD
+      // without `modeCeiling` it stores nothing either (§6.3).
+      const command = 'To set Manual by hand, run: kubectl'
       due.push({
         owner,
         matches: shown =>
           shown.startsWith(text) &&
+          shown.includes(EMPTY_SETTINGS_STORED_MESSAGE) === emptied &&
           (outcome.fallback !== null ? shown.includes(command) : !shown.includes('kubectl')),
         tone: 'error',
         property: 'L4',
@@ -3434,6 +3476,13 @@ function checkS4(w: World): void {
       )
     }
   }
+  // The switch writes one thing: every PUT it sends, stored or not, asks for Manual.
+  for (const record of w.switches) {
+    for (const put of writesOf(w, { kind: 'switch', id: record.id })) {
+      if (blockOf({ spec: sentSpec(put) })?.modeCeiling === 'manual') continue
+      flag(w, 'S4', `switch #${record.id}'s PUT #${put.seq} does not ask for Manual`)
+    }
+  }
   for (const event of w.timeline) {
     if (event.kind !== 'request') continue
     // R23: control-api accepts a version-less PUT only when it leaves
@@ -3451,45 +3500,16 @@ function checkS4(w: World): void {
     const before = ceilingKeyOf(event.before)
     const after = ceilingKeyOf(event.after)
     if (event.owner?.kind === 'switch') {
-      // One switch PUT stores no ceiling: the removal of an empty block the
-      // run may have left on a CRD that prunes modeCeiling (§6.3 B1, D6c).
-      // It turns `{}` back into no block, and its run reports a failure.
-      const removal =
-        isRecord(event.before.spec.approval) &&
-        Object.keys(event.before.spec.approval).length === 0 &&
-        event.after.spec.approval === undefined
       const owner = event.owner
       const outcome = w.switches.find(record => record.id === owner.id)?.outcome
-      if (removal) {
-        // S4 makes claims of a run that reports success or Already Manual;
-        // a removal is sent only by a run that stored no Manual, and it ends
-        // in a failure (§6.3 B1, "Removed"). By the oracle's readers `{}` and
-        // no block give every chat type the same outcome, so the removal
-        // raises nothing after any earlier switch either.
-        count(w.stats, 'checks', 'S4removal')
-        if (outcome?.kind !== 'failed') {
-          flag(
-            w,
-            'S4',
-            `switch PUT #${event.entry?.seq} removed an empty block, and its run reported ${outcome?.kind}`
-          )
-        }
-        if (raisedAboveManual(blockOf(event.before), blockOf(event.after))) {
-          flag(w, 'S4', `switch PUT #${event.entry?.seq} removed a block and raised an outcome`)
-        }
-        continue
-      }
-      // Every other switch PUT applied stores Manual. Under v0.12.1 with
+      // Every switch PUT applied stores Manual. Under v0.12.1 with
       // strict field validation none is applied: control-api refuses the
       // modeCeiling the CRD lacks (422, §6.9), and a refused PUT makes no
       // event here. Without it the apiserver prunes the ceiling (S13): the
       // PUT stores none, and its run must fail.
       if (!manualEverywhere(event.after)) {
         const pruned =
-          w.ignoresStrict &&
-          w.crd === 'v0.12.1' &&
-          blockOf({ spec: sentSpec(event.entry as FakeLogEntry) })?.modeCeiling === 'manual' &&
-          blockOf(event.after)?.modeCeiling === undefined
+          w.ignoresStrict && w.crd === 'v0.12.1' && blockOf(event.after)?.modeCeiling === undefined
         if (pruned && outcome?.kind === 'failed') count(w.stats, 'checks', 'S13')
         else
           flag(
@@ -3920,12 +3940,10 @@ function switchPoint(
  * success or Already Manual, no card write raises any chat type's outcome
  * above Manual (`reachOf`, by mcp-host's readers over the stored block) when
  * its read came before the run's write, or its base generation is older than
- * the Host the run reported, or its PUT was in flight when the run read
- * Manual. A write that raises nothing (a ceiling removed under "Nobody
- * (Desktop only)", or a tightening after an outside raise, R20) is outside the
- * invariant. Counted apart, as a characterization: B1c, a raise from a base
- * that showed Manual at the generation an Already Manual run read, which
- * nothing fences (`S4unfenced`, a PUT the browser abandoned).
+ * the Host the run reported, or its PUT was sent before the run read Manual
+ * (S14 holds the run itself to that one). A write that raises nothing (a
+ * ceiling removed under "Nobody (Desktop only)", or a tightening after an
+ * outside raise, R20) is outside the invariant.
  */
 function checkS4card(w: World): void {
   for (const event of w.timeline) {
@@ -3958,31 +3976,23 @@ function checkS4card(w: World): void {
         )
         continue
       }
-      // An Already Manual run (B1g, D5w, B1 Ruling 11): a raising PUT of this
-      // tab counted in flight when the run's read was sent fences it. So does
-      // one not settled when that read reached the browser: its PUT sent by
-      // then, or its read come before it (S4's first fenced case; the switch
-      // check, D5s, stops that one). Only a save that was neither is B1c: in
-      // this suite, a PUT the browser gave up on (`unfencedRaises`).
+      // An Already Manual run: no raise sent before its read reached the
+      // browser is stored after it, and none built on a read from before it
+      // is sent later while its save still ran (the switch check, D5s).
       if (record.outcome?.kind === 'already' && point.read) {
         const delivered = w.deliveredTick.get(point.read.seq) ?? Infinity
-        if (inFlightAtSend(w, save, put, point.read)) {
-          flag(w, 'S4', `${what}: its PUT was in flight when the switch's read was sent (B1g)`)
-        } else if ((save.settleTick ?? Infinity) > delivered) {
-          if ((w.sentTick.get(put.seq) ?? Infinity) < delivered) {
-            flag(
-              w,
-              'S4',
-              `${what}: its PUT was in flight when the switch's read was delivered (B1g)`
-            )
-          } else if (read && (w.arrivedTick.get(read.seq) ?? Infinity) < delivered) {
-            flag(w, 'S4', `${what}, from a read before the switch's Already Manual (D5s)`)
-          }
+        if ((w.sentTick.get(put.seq) ?? Infinity) < delivered) {
+          flag(w, 'S4', `${what}: its PUT was sent before the switch's read was delivered (B1g)`)
+        } else if (
+          (save.settleTick ?? Infinity) > delivered &&
+          read &&
+          (w.arrivedTick.get(read.seq) ?? Infinity) < delivered
+        ) {
+          flag(w, 'S4', `${what}, from a read before the switch's Already Manual (D5s)`)
         }
       }
     }
   }
-  count(w.stats, 'checks', 'S4unfenced', unfencedRaises(w).length)
   // Spec A6's named case: a card save after a switch from a base other than
   // Manual (B1b), whether or not it sent a PUT. None of its PUTs may land a
   // raise; most stop at the base check with no PUT.
@@ -4007,85 +4017,138 @@ function checkS4card(w: World): void {
   }
 }
 
-/**
- * The switch's read was sent while this raising card PUT was counted in
- * flight (spec §6.3 B1, D5w; B1 Ruling 11), with the window the product's
- * count has (`raisingSavesInFlight`, B1 Ruling 51): from just before the PUT
- * is sent until one of two ends. The window ends when the PUT's answer
- * settles, if that answer decides the save; or, when step 13 decides instead
- * (no answer, a 5xx, a 2xx with no Host), when the step-13 re-read settles.
- * Either end is where the client's `fetch` settled (`clientSettledTick`),
- * never the fake's delivery point, which a PUT the client gave up on still
- * reaches. When the end it needs has no recorded settle (for example, no
- * re-read was sent), the save's own settle (`save.settleTick`) ends the
- * window; while the save still runs, nothing ends it.
- */
-function inFlightAtSend(
-  w: World,
-  save: CardSaveRecord,
-  put: FakeLogEntry,
-  read: FakeLogEntry
-): boolean {
-  const sent = w.sentTick.get(read.seq) ?? Infinity
-  if ((w.sentTick.get(put.seq) ?? Infinity) >= sent) return false
-  const status = put.response?.status ?? 0
-  const body = put.response?.body
-  const ok = status >= 200 && status < 300
-  const decidedByAnswer =
-    put.delivered && (ok ? isRecord(body) && isRecord(body.spec) : status < 500)
-  const reread = ownedReads(w, { kind: 'card', id: save.id }).find(entry => entry.seq > put.seq)
-  const ended =
-    (decidedByAnswer
-      ? w.clientSettledTick.get(put.seq)
-      : reread
-        ? w.clientSettledTick.get(reread.seq)
-        : undefined) ??
-    save.settleTick ??
-    Infinity
-  return ended > sent
+/** Each card PUT of `agent` that raises an outcome, in the order they were sent. */
+function raisingPuts(w: World, agent: Agent): FakeLogEntry[] {
+  return w.cardSaves
+    .filter(save => save.agent === agent)
+    .flatMap(save => cardPuts(w, save).filter(put => cardPutRaises(w, save, put)))
 }
 
 /**
- * B1c, which nothing fences (spec §7 PR B, A3 and A4): a card PUT that raised
- * an outcome above Manual after an Already Manual run that read after the
- * card's base, from a base that showed Manual at the generation the run read,
- * of a save that had settled before the run's read was delivered and whose
- * PUT was not counted in flight when that read was sent: in this suite, a PUT
- * the browser abandoned and control-api applied later.
+ * S14, over the history of this page's card saves and switch runs. A raising
+ * card PUT stays storable while the Host is at the version it carries, even
+ * when the browser gave it up. So a read of Manual ends a run, except at a
+ * version such a PUT was sent with: there the run writes Manual at that
+ * version, which moves it, and the raise is refused.
+ * - S14fence: after a run that reports Manual, no raising PUT sent before the
+ *   run's last answer is stored; and a run that reads Manual at the version of
+ *   one sends its PUT there next, whatever it sent before.
+ * - S14noFence: any other read of Manual is the run's last request. The run is
+ *   `saved` when an earlier PUT of it may have landed, else `already`.
  */
-function unfencedRaises(w: World): Array<{ save: CardSaveRecord; record: SwitchRecord }> {
-  const found: Array<{ save: CardSaveRecord; record: SwitchRecord }> = []
-  for (const event of w.timeline) {
-    if (event.kind !== 'request' || event.owner?.kind !== 'card') continue
-    if (!raisedAboveManual(blockOf(event.before), blockOf(event.after))) continue
-    const save = w.cardSaves[event.owner.id - 1]
-    for (const record of w.switches) {
-      if (record.agent !== event.agent || record.outcome?.kind !== 'already') continue
-      const point = switchPoint(w, record)
-      if (!point?.read || point.step >= event.step || point.step <= save.press.base.step) continue
-      const delivered = w.deliveredTick.get(point.read.seq) ?? Infinity
-      if (
-        (save.settleTick ?? Infinity) < delivered &&
-        !inFlightAtSend(w, save, event.entry as FakeLogEntry, point.read) &&
-        save.press.base.generation === point.generation &&
-        manualEverywhere({ spec: { approval: save.press.base.block } })
-      ) {
-        found.push({ save, record })
+function checkS14(w: World): void {
+  for (const record of w.switches) {
+    const owner: Owner = { kind: 'switch', id: record.id }
+    const raises = raisingPuts(w, record.agent)
+    const requests = w.fake.log.filter(entry => {
+      const tag = w.owners.get(entry.seq)
+      return tag?.kind === 'switch' && tag.id === record.id
+    })
+    const what = `switch #${record.id} (${record.outcome?.kind})`
+    const settled = record.settleStep ?? Infinity
+    const lastAnswer = Math.max(
+      ...requests
+        .filter(entry => entry.delivered)
+        .map(entry => w.deliveredTick.get(entry.seq) ?? 0),
+      0
+    )
+    const manualReads = ownedReads(w, owner).filter(
+      read => read.delivered && manualEverywhere(hostOfRead(read))
+    )
+    if (record.outcome?.kind === 'saved' || record.outcome?.kind === 'already') {
+      for (const put of raises) {
+        if ((w.sentTick.get(put.seq) ?? Infinity) >= lastAnswer) continue
+        const applied = applyEvent(w, put)
+        if (applied && applied.step > settled) {
+          flag(
+            w,
+            'S14fence',
+            `the raising card PUT #${put.seq}, sent before ${what} ended, was stored after it`
+          )
+        }
+        // Something to fence: still on its way at the run's end, at a version the run read.
+        const pending = (w.appliedAt.get(put.seq) ?? Infinity) > settled
+        const met = manualReads.some(
+          read => hostOfRead(read)?.metadata.resourceVersion === put.versionSent
+        )
+        if (pending && met) count(w.stats, 'checks', 'S14fence')
       }
     }
+    for (const read of manualReads) {
+      const version = hostOfRead(read)?.metadata.resourceVersion
+      const at = w.deliveredTick.get(read.seq) ?? 0
+      const held = raises.find(
+        put => put.versionSent === version && (w.sentTick.get(put.seq) ?? Infinity) < at
+      )
+      const next = requests.find(entry => entry.seq > read.seq)
+      if (held) {
+        if (next?.kind !== 'write' || next.versionSent !== version) {
+          flag(
+            w,
+            'S14fence',
+            `${what} read Manual at the version of the raising card PUT #${held.seq}, and did not write Manual at it`
+          )
+        }
+        continue
+      }
+      const expected = switchMayHaveSaved(w, record) ? 'saved' : 'already'
+      if (next || record.outcome?.kind !== expected) {
+        flag(
+          w,
+          'S14noFence',
+          `${what} read Manual (#${read.seq}) at a version no raising card PUT carries, and ${next ? `sent ${next.method} #${next.seq}` : `did not end ${expected}`}`
+        )
+      }
+      // The run whose only read this was: it sent no PUT.
+      if (requests.length === 1) count(w.stats, 'checks', 'S14noFence')
+    }
   }
-  return found
 }
 
-/** A PUT of the run created `{}` (its pruned ceiling, on an agent with no block). */
-function ownEmptyCreated(w: World, record: SwitchRecord | undefined): boolean {
-  return w.timeline.some(
-    event =>
-      event.owner?.kind === 'switch' &&
-      event.owner.id === record?.id &&
-      blockOf(event.before) === undefined &&
-      sameJson(blockOf(event.after), {})
+/**
+ * The raises a switch run fenced: a card PUT that raises, let go only after the
+ * run ended, and refused, because a PUT of the run was stored at its version.
+ */
+function fencedRaises(w: World): Array<{ save: CardSaveRecord; record: SwitchRecord }> {
+  return w.cardSaves.flatMap(save =>
+    cardPuts(w, save)
+      .filter(put => cardPutRaises(w, save, put) && !put.applied)
+      .flatMap(put =>
+        w.switches
+          .filter(
+            record =>
+              record.agent === save.agent &&
+              record.outcome?.kind === 'saved' &&
+              (w.appliedAt.get(put.seq) ?? -1) > (record.settleStep ?? Infinity) &&
+              writesOf(w, { kind: 'switch', id: record.id }).some(
+                fence => fence.applied && fence.versionSent === put.versionSent
+              )
+          )
+          .map(record => ({ save, record }))
+      )
   )
+}
+
+/**
+ * cardBaseSwitchRead: a switch whose own read was newer than the card's base
+ * left the base's generation, so a raise from that base sends no PUT. It stops
+ * at the raise guard, unless an earlier check stops it first.
+ */
+function checkCardBaseSwitchRead(w: World): void {
+  for (const save of w.cardSaves) {
+    const { keptBySwitch, generation } = save.press.base
+    if (keptBySwitch === undefined) continue
+    for (const put of cardPuts(w, save).filter(item => cardPutRaises(w, save, item))) {
+      flag(
+        w,
+        'cardBaseSwitchRead',
+        `card save #${save.id}'s PUT #${put.seq} raises from a base of generation ${generation}, which switch #${keptBySwitch} did not read`
+      )
+    }
+    if (save.outcome?.kind === 'generation_moved') {
+      count(w.stats, 'checks', 'cardBaseSwitchRead')
+    }
+  }
 }
 
 /** The block the oracle's card draft stands for, over its base: each setting as the draft holds it. */
@@ -4310,25 +4373,14 @@ function checkS12(w: World): void {
 }
 
 /**
- * S13 (spec §7 PR B A4), all three sentences:
+ * S13 (spec §7 PR B A4), what an older CRD does to an approval write:
  * - with strict field validation, no approval write stores a block that lacks
  *   a field the request sent: on a CRD without that field it stores nothing;
- * - without it, a switch run never removes a block that holds anything, and a
- *   run whose own `{}` was the only change of spec since, with every later
- *   request of it answered, removes it again;
- * - a run that shows none of Manual, "Manual may have been saved" and the
- *   empty-settings failure leaves the existence of `spec.approval` as it
- *   found it, and a run that may have left `{}` shows the empty-settings
- *   failure (or, with no evidence of pruning, "Manual may have been saved").
- *
- * The two known limits of §6.3 are excluded: a removal of a `{}` the run did
- * not create (another writer's, which the generation rule cannot tell from
- * the run's own) does not count as the run changing existence, and a PUT of
- * the run that control-api applies after the run settled is not the run's.
- * §6.3 "Never removed" is excluded too: a `{}` of the run that another writer
- * filled before the run settled is kept, and the run ends in its ordinary
- * failure. A `{}` of the run that another writer removed is that writer's
- * doing (B1 Ruling 50).
+ * - without it, a switch run whose PUT was answered with an empty
+ *   `spec.approval` fails with `EMPTY_SETTINGS_STORED_MESSAGE`, offers no
+ *   command, does not say that Manual may have been saved, and sends nothing
+ *   more; no other run says so (S13emptyShown);
+ * - no switch run removes `spec.approval`, empty or not.
  */
 function checkS13(w: World): void {
   const schema = loadHostCrdApprovalSchema(w.crd)
@@ -4353,123 +4405,47 @@ function checkS13(w: World): void {
       }
     }
   }
-  const prefix = emptySettingsMessage('')
   for (const record of w.switches) {
-    const outcome = record.outcome
-    if (!outcome || outcome.kind !== 'failed') continue
-    const settle = record.settleStep ?? w.step
-    const index = (event: StoreEvent) => w.timeline.indexOf(event)
-    // Known limit 2: a PUT applied after the run settled is not the run's.
-    const own = w.timeline.filter(
-      event =>
-        event.owner?.kind === 'switch' && event.owner.id === record.id && event.step <= settle
-    )
-    const changes = w.timeline.filter(event => event.agent === record.agent && event.step <= settle)
-    const creates = (event: StoreEvent) =>
-      blockOf(event.before) === undefined && blockOf(event.after) !== undefined
-    const removes = (event: StoreEvent) =>
-      blockOf(event.before) !== undefined && blockOf(event.after) === undefined
-    for (const event of own.filter(removes)) {
+    const { outcome } = record
+    if (!outcome) continue
+    for (const event of w.timeline) {
+      if (event.owner?.kind !== 'switch' || event.owner.id !== record.id) continue
       count(w.stats, 'checks', 'S13')
-      count(w.stats, 'checks', 'S13removal')
-      if (!sameJson(blockOf(event.before), {})) {
+      if (blockOf(event.before) !== undefined && blockOf(event.after) === undefined) {
+        flag(w, 'S13', `switch #${record.id}'s PUT #${event.entry?.seq} removed spec.approval`)
+      }
+    }
+    const says = outcome.kind === 'failed' && outcome.message === EMPTY_SETTINGS_STORED_MESSAGE
+    const answer = switchEmptyAnswer(w, record)
+    if (!answer) {
+      if (says) {
         flag(
           w,
-          'S13',
-          `switch #${record.id}'s PUT #${event.entry?.seq} removed a block that holds ${JSON.stringify(blockOf(event.before))}`
+          'S13emptyShown',
+          `switch #${record.id} says the agent has empty settings, and no PUT of it stored {}`
         )
       }
+      continue
     }
-    const empty = outcome.message.startsWith(prefix)
-    const mayHave = switchShowsMayHaveSaved(w, record)
-    const ownEmpty = own.filter(event => creates(event) && sameJson(blockOf(event.after), {}))
-    // §6.3 "Never removed": the run's `{}` that another writer filled, that
-    // is, turned from that `{}` into a block that holds something before any
-    // removal of it. A block another writer creates after the run removed its
-    // own is no fill.
-    const filled = (event: StoreEvent) => {
-      const removal = changes.find(other => index(other) > index(event) && removes(other))
-      return changes.some(
-        other =>
-          index(other) > index(event) &&
-          (removal === undefined || index(other) < index(removal)) &&
-          other.owner?.kind !== 'switch' &&
-          sameJson(blockOf(other.before), {}) &&
-          blockOf(other.after) !== undefined &&
-          !sameJson(blockOf(other.after), {})
+    const more = w.fake.log.find(entry => {
+      const tag = w.owners.get(entry.seq)
+      return tag?.kind === 'switch' && tag.id === record.id && entry.seq > answer.seq
+    })
+    if (more) {
+      flag(
+        w,
+        'S13emptyShown',
+        `switch #${record.id} stored {} with PUT #${answer.seq}, then sent ${more.method} #${more.seq}`
       )
     }
-    // Without strict field validation: a run whose `{}` was the only change
-    // of spec since, and whose every later request was answered, removes it.
-    for (const event of ownEmpty) {
-      const later = w.fake.log.filter(
-        entry =>
-          w.owners.get(entry.seq)?.kind === 'switch' &&
-          w.owners.get(entry.seq)?.id === record.id &&
-          entry.seq > (event.entry?.seq ?? 0)
+    if (!says || outcome.fallback !== null || outcome.mayHaveSaved) {
+      flag(
+        w,
+        'S13emptyShown',
+        `switch #${record.id} stored {}, and ended ${JSON.stringify(outcome).slice(0, 200)}`
       )
-      const quiet =
-        !record.clockMoved &&
-        later.every(entry => entry.delivered && (entry.response?.status ?? 0) < 300) &&
-        !changes.some(
-          other =>
-            index(other) > index(event) &&
-            other.owner?.kind !== 'switch' &&
-            !sameJson(other.before.spec, other.after.spec)
-        )
-      if (!quiet) continue
-      count(w.stats, 'checks', 'S13')
-      count(w.stats, 'checks', 'S13removal')
-      if (!own.some(other => index(other) > index(event) && removes(other))) {
-        flag(
-          w,
-          'S13',
-          `switch #${record.id} left its own {} with nothing else changing, and did not remove it`
-        )
-      }
-    }
-    // An ordinary failure leaves existence as the run found it: each block
-    // the run created is gone again by a removal of the run's own. A creation
-    // counts no more once another writer removed that block before any
-    // removal of the run's (existence is then that writer's doing), or filled
-    // it (§6.3 "Never removed"). A removal of the run's that matches no
-    // creation of its own (known limit 1) changes nothing here; one of a
-    // block that holds anything fails the removal clause above.
-    if (!empty && !mayHave) {
-      const left = own.filter(creates).filter(event => {
-        const removal = changes.find(other => index(other) > index(event) && removes(other))
-        if (removal) return false
-        return !filled(event)
-      })
-      count(w.stats, 'checks', 'S13')
-      count(w.stats, 'checks', 'S13existence')
-      if (left.length > 0) {
-        flag(
-          w,
-          'S13',
-          `switch #${record.id} failed with "${outcome.message.slice(0, 60)}" and left spec.approval created`
-        )
-      }
-    }
-    // A run that may have left `{}` says so.
-    const last = own.filter(event => creates(event) || removes(event)).at(-1)
-    if (last && ownEmpty.includes(last)) {
-      const changedSince = changes.some(
-        other =>
-          index(other) > index(last) &&
-          !sameJson(other.before.spec.approval, other.after.spec.approval)
-      )
-      if (!changedSince) {
-        count(w.stats, 'checks', 'S13')
-        count(w.stats, 'checks', 'S13emptyShown')
-        if (!empty && !mayHave) {
-          flag(
-            w,
-            'S13',
-            `switch #${record.id} left its own {} and failed with "${outcome.message.slice(0, 60)}"`
-          )
-        }
-      }
+    } else if (record.shown) {
+      count(w.stats, 'checks', 'S13emptyShown')
     }
   }
 }
@@ -4566,6 +4542,8 @@ function checkAtRest(w: World): void {
   checkS3card(w)
   checkS4(w)
   checkS4card(w)
+  checkS14(w)
+  checkCardBaseSwitchRead(w)
   countLegacyRefusals(w)
   checkS7(w)
   checkS7card(w)
@@ -5309,8 +5287,8 @@ class ReleaseHold extends Command {
  *
  * Its limits: no component is rendered for that tab, so nothing of its own
  * screen is checked (result, toast, card), and it shares this document's
- * module state (the running-switch map, the run counts, the raising-saves
- * count), as a second instance in the same browser tab does. It is not a
+ * module state (the running-switch map, the run counts, the versions of the
+ * raising card PUTs), as a second instance in the same browser tab does. It is not a
  * second browser tab: those have separate module state, and F16 and E25
  * stay out of the model.
  */
@@ -5522,28 +5500,22 @@ function listedPool(agent: Agent, take: number): string[] {
 }
 
 /**
- * The card's base when it turns dirty, by the oracle's reader (spec A6): of
- * the answers this view could have shown (its own loads, and this instance's
- * own settings-group write answers), the one whose values the clean edit view
- * showed, of the highest generation, the latest among equals. A clean card
- * shows its base, and the display state never seeds the settings group from a
- * lower generation, so the base the card took is never newer than this one.
+ * The answer the clean edit view shows, by the oracle's reader (spec A6): of
+ * the answers this view could have shown (spec A4: its own delivered loads, and
+ * the answers this instance's own writes seeded the settings group with; never
+ * another instance's answer, or another save's fresh read), the one whose
+ * values `form` holds, of the highest generation, the latest among equals. The
+ * display state never seeds the settings group from a lower generation, so the
+ * card's own base is never newer than this one.
  */
-function captureCardBase(w: World, view: View, form: CardForm, logLen: number): CardBase | null {
-  const agent = view.agent
-  // What this view could have shown (spec A4: "the read the card showed at
-  // Edit"): its own delivered loads, and the answers this instance's own
-  // writes seeded the settings group with. Never another instance's answer
-  // or another save's fresh read.
+function shownAnswer(
+  w: World,
+  view: View,
+  form: CardForm
+): { host: HostObject; source: number } | undefined {
   const candidates: Array<{ host: HostObject; source: number; order: number }> = []
-  for (const entry of w.fake.log) {
-    if (
-      entry.seq <= view.openedLogLen ||
-      entry.path !== `/api/v1/admin/hosts/${agent}/detail` ||
-      !entry.delivered
-    ) {
-      continue
-    }
+  for (const entry of loadDeliveries(w, view.agent)) {
+    if (entry.seq <= view.openedLogLen || !entry.delivered) continue
     const host = hostOfRead(entry)
     if (!host || !formShows(form, blockOf(host))) continue
     candidates.push({ host, source: entry.seq, order: w.deliveredTick.get(entry.seq) ?? 0 })
@@ -5553,18 +5525,38 @@ function captureCardBase(w: World, view: View, form: CardForm, logLen: number): 
       candidates.push({ host: seed.host, source: seed.seq, order: seed.tick })
     }
   }
-  const best = candidates.sort(
+  return candidates.sort(
     (a, b) => (generationOfHost(b.host) ?? 0) - (generationOfHost(a.host) ?? 0) || b.order - a.order
   )[0]
+}
+
+/**
+ * The card's base when it turns dirty: the values of the answer the clean edit
+ * view showed (`shownAnswer`), at its generation, or at the one an own write
+ * left when no load has reached the clean card since (`CardOracle.kept`). A
+ * card that came back to its base, with no new data since, still has that base.
+ */
+function captureCardBase(w: World, view: View, form: CardForm, logLen: number): CardBase | null {
+  const { kept } = view.card
+  const held = kept && !loadedSince(w, view, kept.tick) ? kept : null
+  if (held?.base && formShows(form, held.base.block)) {
+    return { ...held.base, logLen, step: w.step }
+  }
+  const best = shownAnswer(w, view, form)
   if (!best) {
-    flag(w, 'harness', `the ${agent} card's base ${JSON.stringify(form)} matches no logged answer`)
+    flag(
+      w,
+      'harness',
+      `the ${view.agent} card's base ${JSON.stringify(form)} matches no logged answer`
+    )
     return null
   }
   const block = blockOf(best.host)
   return {
     block: clone(block),
     exists: block !== undefined,
-    generation: generationOfHost(best.host),
+    generation: held ? held.generation : generationOfHost(best.host),
+    keptBySwitch: held?.bySwitch,
     source: best.source,
     logLen,
     step: w.step,
@@ -5584,16 +5576,23 @@ function currentCardDraft(view: View, form: CardForm): CardDraftOracle {
 
 /**
  * The oracle's dirty flag after the card's draft or base moved: a draft back
- * on its base is clean, and the card then takes new data as its base again,
- * so the oracle drops its base and takes it anew at the next change.
+ * on its base is clean, and the card then takes new data as its base again.
+ * Until a load or an own write brings some, the clean card keeps its base, and
+ * the next change starts from it (`CardOracle.kept`).
  */
-function recheckCardDirty(view: View): void {
+function recheckCardDirty(w: World, view: View): void {
   const card = cardRoot()
   const { base, dirty } = view.card
   if (!dirty || !base || !card || !cardEditing(card)) return
   if (!cardDraftDirty(currentCardDraft(view, cardForm(card)), base)) {
     view.card.dirty = false
     view.card.base = null
+    view.card.kept = {
+      generation: base.generation,
+      tick: (w.tick += 1),
+      bySwitch: base.keptBySwitch,
+      base,
+    }
   }
 }
 
@@ -5648,7 +5647,7 @@ async function applyCardChange(w: World, change: CardChange): Promise<void> {
       view.card.dirty = true
     }
   } else {
-    recheckCardDirty(view)
+    recheckCardDirty(w, view)
   }
 }
 
@@ -5685,6 +5684,7 @@ async function pressCardSave(w: World): Promise<void> {
     pressStep: w.step + 1,
   }
   w.cardPress = press
+  view.card.closedDialog = null
   try {
     await interact(w, () => fireEvent.click(save))
   } finally {
@@ -5693,15 +5693,28 @@ async function pressCardSave(w: World): Promise<void> {
   if (cardDialog()) view.card.dialog = press
 }
 
-/** The card dialog's Save: the chat types it lists are the ones this save confirms (S7card). */
+/**
+ * The card dialog's Save: the chat types it lists are the ones this save
+ * confirms (S7card). The save checks the card's base generation of now, which
+ * an own write may have moved since Save; the block and its existence stay
+ * the ones the dialog was opened with.
+ */
 async function confirmCardDialog(w: World): Promise<void> {
   const view = currentView(w)
   const dialog = cardDialog()
   if (!view || !dialog || !view.card.dialog) return
   const confirm = button(dialog, LOOSENING_CONFIRM_LABEL)
   if (!confirm) throw harnessError('the card dialog has no confirm button')
+  const pressed = view.card.dialog
+  const clean = view.card.dirty ? null : cleanCardBase(w, view)
+  const now = clean
+    ? { generation: clean.generation, keptBySwitch: clean.bySwitch }
+    : view.card.base
   w.cardPress = {
-    ...view.card.dialog,
+    ...pressed,
+    base: now
+      ? { ...pressed.base, generation: now.generation, keptBySwitch: now.keptBySwitch }
+      : pressed.base,
     labels: cardDialogChannels(dialog),
     guardLine: (dialog.textContent ?? '').includes(RAISE_GUARD_LINE),
   }
@@ -6445,15 +6458,16 @@ const PINS = {
       : "no dirty card from Auto saw another tab's switch write Manual, then stopped at its base check with no PUT"
   },
   cardB1c: (w: World) =>
-    unfencedRaises(w).some(({ save }) => save.press.labels !== null)
+    fencedRaises(w).some(
+      ({ save }) => save.press.labels !== null && save.outcome?.kind === 'maybe'
+    ) && manualEverywhere(w.fake.stored('alpha'))
       ? null
-      : 'no raise from a Manual base landed after an Already Manual run, from a confirmed dialog',
-  // B1c with a held PUT (B1 Ruling 51): the raise PUT is held, its timer
-  // aborts it, and the save ends at its step-13 re-read; the switch then finds
-  // Manual; the held PUT is released afterwards and lands. Not B1g: the
-  // product's count had ended before the switch read.
+      : 'no abandoned raise from a confirmed dialog was refused after a switch wrote Manual at its version',
+  // B1c with a held PUT: the raise PUT is held, its timer aborts it, and the
+  // save ends at its step-13 re-read; the switch then finds Manual at the
+  // PUT's version and writes it; the held PUT is released and refused.
   cardB1cHeldAbandoned: (w: World) =>
-    unfencedRaises(w).some(({ save }) => {
+    fencedRaises(w).some(({ save }) => {
       const put = cardPuts(w, save)[0]
       return (
         save.press.labels !== null &&
@@ -6464,9 +6478,21 @@ const PINS = {
           fault => fault.kind === 'hold' && fault.entrySeq === put.seq && fault.appliedLate
         )
       )
-    })
+    }) && manualEverywhere(w.fake.stored('alpha'))
       ? null
-      : 'no raise of a held PUT the browser gave up on landed after an Already Manual run',
+      : 'no held raise the browser gave up on was refused after a switch wrote Manual at its version',
+  // As above, and the switch's first PUT is lost to a 504 that stored nothing:
+  // its next read still finds Manual at the raise's version, so it writes again.
+  cardFenceAfterLostAnswer: (w: World) =>
+    fencedRaises(w).some(({ save, record }) => {
+      const version = cardPuts(w, save)[0]?.versionSent
+      const [first, second] = writesOf(w, { kind: 'switch', id: record.id }).filter(
+        put => put.versionSent === version
+      )
+      return first?.response?.status === 504 && !first.applied && second?.applied === true
+    }) && manualEverywhere(w.fake.stored('alpha'))
+      ? null
+      : "no switch wrote Manual twice at an abandoned raise's version, after a first PUT that stored nothing",
   // S4's first fenced case, within one tab (D5s): the card's read arrives,
   // the switch's read finds Manual and reaches the browser first, and the
   // card's raise is stopped by the switch check before any PUT.
@@ -6500,9 +6526,73 @@ const PINS = {
       ? null
       : "no card took its base at generation 1 under a second tab's switch at generation 3, then stopped at the raise guard"
   },
-  // The held path (spec §6.9 step 3, B1 Ruling 39): a per-tool first save
-  // creates the block and this tab's switch writes Manual while a card first
-  // save runs; once that save stops, the creation applies, then the switch.
+  // A switch older than the card's base: it found Manual while the card save
+  // ran; that save then stopped at the raise guard on a newer generation, and
+  // its dialog asks again. The held switch leaves the draft and the dialog.
+  cardStaleSwitchEvent: (w: World) => {
+    const record = w.switches.find(item => item.outcome?.kind === 'already')
+    const stop = w.cardSaves.find(item => item.outcome?.kind === 'generation_moved')
+    const found =
+      record?.outcome?.kind === 'already' ? generationOfHost(record.outcome.stored) : undefined
+    const moved = stop?.outcome?.kind === 'generation_moved' ? stop.outcome.generation : undefined
+    const root = cardRoot()
+    return found !== undefined &&
+      moved !== undefined &&
+      found < moved &&
+      (record?.settleStep ?? Infinity) < (stop?.settleStep ?? 0) &&
+      root !== null &&
+      cardForm(root).mode === 'auto' &&
+      cardDialog() !== null
+      ? null
+      : 'no switch held under a card save was older than the generation that save stopped on, with its dialog still open'
+  },
+  // A switch whose read is newer than the card's base, after another writer's
+  // change outside the card: it leaves the base generation, and the next
+  // raise stops at the raise guard with no PUT.
+  cardSwitchKeepsBase: (w: World) => {
+    const record = w.switches.find(item => item.outcome?.kind === 'already')
+    const save = w.cardSaves.find(item => item.press.base.keptBySwitch === record?.id)
+    return record &&
+      save?.outcome?.kind === 'generation_moved' &&
+      cardPuts(w, save).length === 0 &&
+      raisesFrom(save)
+      ? null
+      : 'no raise stopped at the raise guard from a base that a newer switch left at its generation'
+  },
+  // A switch closes the dialog of a card whose only change is a raise, which
+  // leaves the card clean; the load that follows does not bring it back.
+  cardDialogClosedBySwitch: (w: World) => {
+    const card = currentView(w)?.card
+    return w.switches[0]?.outcome?.kind === 'saved' &&
+      (w.stats.checks.S7dialogClosed ?? 0) > 0 &&
+      card?.editing === true &&
+      !card.dirty &&
+      w.cardSaves.length === 0
+      ? null
+      : 'no switch closed the dialog of an open card, which a later load then reached'
+  },
+  // A switch leaves the card clean on a base that no answer holds: Manual from
+  // the switch, and the policy from before another writer changed it. The next
+  // change, made before a load comes, starts from that base.
+  cardCleanOnKeptBase: (w: World) => {
+    const record = w.switches[0]
+    const base = currentView(w)?.card.base
+    const answers = w.fake.log.map(entry =>
+      blockOf(entry.kind === 'read' ? hostOfRead(entry) : (entry.response?.body as HostObject))
+    )
+    return record?.outcome?.kind === 'saved' &&
+      base?.block?.modeCeiling === 'manual' &&
+      base.keptBySwitch === record.id &&
+      !answers.some(
+        block =>
+          block?.modeCeiling === 'manual' && block.defaultPolicy === base.block?.defaultPolicy
+      )
+      ? null
+      : 'no change started from a base with the Manual of a switch and an older policy than its answer'
+  },
+  // The held path (spec §6.9 step 3): a per-tool first save creates the block
+  // and this tab's switch writes Manual while a card first save runs; once
+  // that save stops, both apply, in the order they settled.
   // The card's next Save lands on that base.
   cardHeldCreationThenSwitch: (w: World) => {
     const stop = w.cardSaves.find(item => item.outcome?.kind === 'switch_ran')
@@ -6525,7 +6615,7 @@ const PINS = {
       createdAt !== undefined &&
       switchAt !== undefined &&
       sameJson(atSettle, [
-        { kind: 'creation', generation: createdAt, step: stop.settleStep },
+        { kind: 'tools', generation: createdAt, step: stop.settleStep },
         { kind: 'switch', generation: switchAt, step: stop.settleStep },
       ]) &&
       nextBase?.exists === true &&
@@ -6536,10 +6626,10 @@ const PINS = {
       ? null
       : 'no card save stopped with a held creation and switch, applied in that order, then landed on that base'
   },
-  // B1g at send time (B1 Ruling 11): this tab's switch read is sent while the
-  // card's raise PUT is in flight; the raise applies and its answer comes
-  // before the read's. The run must not report Already Manual: it reads
-  // again and writes Manual over the raise.
+  // B1g at send time: this tab's switch read is sent while the card's raise
+  // PUT is in flight; the raise applies and its answer comes before the
+  // read's. The run must not report Already Manual: it writes at the version
+  // it read, meets a 409, reads the raise and writes Manual over it.
   cardB1gSentInFlight: (w: World) => {
     const record = w.switches.find(item => item.settledInInstance === true)
     const save = w.cardSaves.find(item => item.outcome?.kind === 'saved' && raisesFrom(item))
@@ -6554,8 +6644,11 @@ const PINS = {
             manualEverywhere(hostOfRead(entry))
         )
       : undefined
+    const first = record ? writesOf(w, { kind: 'switch', id: record.id })[0] : undefined
     return record?.outcome?.kind === 'saved' &&
       read !== undefined &&
+      first?.versionSent === put?.versionSent &&
+      first?.response?.status === 409 &&
       blockOf(w.fake.stored('alpha'))?.modeCeiling === 'manual'
       ? null
       : 'the switch did not read Manual during a raise sent before it and answered first, then store Manual'
@@ -6615,26 +6708,15 @@ const PINS = {
   cardB1g: (w: World) => {
     const record = w.switches.find(item => item.settledInInstance === true)
     const owner: Owner = { kind: 'switch', id: record?.id ?? 0 }
-    // A read of the run found Manual while a card PUT that raises was held.
-    const readWhileHeld = ownedReads(w, owner).some(read => {
-      const arrived = w.arrivedAt.get(read.seq)
-      return (
-        read.delivered &&
-        arrived !== undefined &&
-        manualEverywhere(hostOfRead(read)) &&
-        w.cardSaves.some(save =>
-          cardPuts(w, save).some(put => {
-            const event = applyEvent(w, put)
-            return put.seq < read.seq && event !== undefined && event.step > arrived
-          })
-        )
-      )
-    })
+    // A read of the run found Manual while a card PUT that raises was held;
+    // the run wrote at that version, and the released PUT was refused.
+    const save = fencedRaises(w).find(item => item.record.id === record?.id)?.save
     return record?.outcome?.kind === 'saved' &&
-      readWhileHeld &&
+      ownedReads(w, owner).some(read => manualEverywhere(hostOfRead(read))) &&
+      save?.outcome?.kind === 'switch_ran' &&
       blockOf(w.fake.stored('alpha'))?.modeCeiling === 'manual'
       ? null
-      : 'the switch did not read Manual during a held raise of this tab, then store Manual over it'
+      : 'the switch did not write Manual at the version of a held raise of this tab, which then stopped'
   },
   cardNobodyRemovesCeiling: (w: World) => {
     const record = w.switches.find(item => item.outcome?.kind === 'saved')
@@ -6806,123 +6888,19 @@ const PINS = {
       : false
     return pruned ? null : 'no card PUT was stored without its ceiling and reported not stored'
   },
-  // S4's exception and S13's removal: the run's own `{}`, removed again.
-  switchRemovesOwnEmpty: (w: World) => {
-    const record = w.switches[0]
-    const own = w.timeline.filter(
-      event => event.owner?.kind === 'switch' && event.owner.id === record?.id
-    )
-    const created = own.findIndex(
-      event => blockOf(event.before) === undefined && sameJson(blockOf(event.after), {})
-    )
-    const removal = own.find(
-      (event, index) =>
-        index > created && sameJson(blockOf(event.before), {}) && blockOf(event.after) === undefined
-    )
-    // Versioned, at the version of a read that found the run's `{}`.
-    const read = removal?.entry
-      ? freshReadOf(w, { kind: 'switch', id: record.id }, removal.entry)
-      : undefined
-    return created >= 0 &&
-      removal !== undefined &&
-      read !== undefined &&
-      sameJson(blockOf(hostOfRead(read)), {}) &&
-      record?.outcome?.kind === 'failed' &&
-      record.outcome.fallback === null &&
-      w.fake.stored('alpha').spec.approval === undefined
-      ? null
-      : 'the switch did not remove its own {} with a versioned PUT and end in the older-CRD failure'
-  },
-  // S13's existence rule (seed 2034868564, B1 Ruling 49 round): the run removes
-  // its own {}; before its answer another writer creates and removes another
-  // block, which is no fill of the run's {}.
-  switchOwnRemovalThenOtherBlock: (w: World) => {
-    const record = w.switches[0]
-    const own = w.timeline.filter(
-      event => event.owner?.kind === 'switch' && event.owner.id === record?.id
-    )
-    const removal = own.find(
-      event => sameJson(blockOf(event.before), {}) && blockOf(event.after) === undefined
-    )
-    const other = w.timeline.filter(
-      event =>
-        event.kind === 'external' &&
-        removal !== undefined &&
-        record?.settleStep !== undefined &&
-        event.step > removal.step &&
-        event.step < record.settleStep
-    )
-    return record?.outcome?.kind === 'failed' &&
-      record.outcome.fallback === null &&
-      own.some(
-        event => blockOf(event.before) === undefined && sameJson(blockOf(event.after), {})
-      ) &&
-      other.some(
-        event => blockOf(event.before) === undefined && blockOf(event.after) !== undefined
-      ) &&
-      other.some(event => blockOf(event.before) !== undefined && blockOf(event.after) === undefined)
-      ? null
-      : 'no run removed its own {} while another writer created and removed another block'
-  },
-  // S13's existence rule (B1 Ruling 50): another writer removes the run's {}
-  // and then creates a block of its own; the run ends in its ordinary failure.
-  switchEmptyRemovedThenOtherBlock: (w: World) => {
-    const record = w.switches[0]
-    const outcome = record?.outcome
-    const outside = w.timeline.filter(event => event.kind === 'external')
-    return outcome?.kind === 'failed' &&
-      !outcome.message.startsWith(emptySettingsMessage('')) &&
-      ownEmptyCreated(w, record) &&
-      outside.some(event => sameJson(blockOf(event.before), {}) && !blockOf(event.after)) &&
-      outside.some(event => !blockOf(event.before) && blockOf(event.after) !== undefined) &&
-      blockOf(w.fake.stored('alpha')) !== undefined
-      ? null
-      : "no run's {} was removed by another writer, which then created a block of its own"
-  },
-  // S13's existence rule (B1 Ruling 50): another writer removes the run's {}
-  // before the check's read; the run ends in the older-CRD failure.
-  switchEmptyRemovedElsewhere: (w: World) => {
-    const record = w.switches[0]
-    const outcome = record?.outcome
-    const removedOutside = w.timeline.some(
-      event =>
-        event.kind === 'external' &&
-        sameJson(blockOf(event.before), {}) &&
-        blockOf(event.after) === undefined
-    )
-    return outcome?.kind === 'failed' &&
-      outcome.fallback === null &&
-      ownEmptyCreated(w, record) &&
-      removedOutside &&
-      w.fake.stored('alpha').spec.approval === undefined
-      ? null
-      : "no run's {} was removed by another writer before the run's check"
-  },
-  // §6.3 "Never removed": after a PUT of the run that may have landed,
-  // another writer creates a block that holds something, the only change of
-  // spec since the run's read; the check finds it and removes nothing.
-  switchNeverRemovesOtherBlock: (w: World) => {
-    const record = w.switches[0]
-    const own = w.timeline.filter(
-      event => event.owner?.kind === 'switch' && event.owner.id === record?.id
-    )
-    const block = blockOf(w.fake.stored('alpha'))
-    return record?.outcome?.kind === 'failed' &&
-      emptyBlockCheck(w, record).baseRead !== undefined &&
-      !own.some(event => blockOf(event.before) !== undefined && !blockOf(event.after)) &&
-      block !== undefined &&
-      !sameJson(block, {})
-      ? null
-      : 'no run met a block that holds something at its check and kept it'
-  },
+  // S13emptyShown: an apiserver that ignores strict field validation stores
+  // `{}` for the switch's PUT; the run says so, sends nothing more, and leaves it.
   switchLeavesEmptyShown: (w: World) => {
     const record = w.switches[0]
     const outcome = record?.outcome
     return outcome?.kind === 'failed' &&
-      outcome.message.startsWith(emptySettingsMessage('')) &&
+      outcome.message === EMPTY_SETTINGS_STORED_MESSAGE &&
+      outcome.fallback === null &&
+      record.shown &&
+      writesOf(w, { kind: 'switch', id: record.id }).length === 1 &&
       sameJson(w.fake.stored('alpha').spec.approval, {})
       ? null
-      : 'the switch did not leave {} and show the empty-settings failure'
+      : 'the switch did not leave {} after one PUT and show the empty-settings failure'
   },
   switchStrictRefused: (w: World) => {
     const record = w.switches[0]
@@ -7530,9 +7508,10 @@ const EXAMPLES: Example[] = [
       new UntilSettled(8),
     ],
   ],
-  // B1c (U3), S4unfenced: the base shows Manual; the card's raise PUT hangs
-  // and the browser gives it up; the switch then finds Manual and writes
-  // nothing; control-api applies the abandoned raise afterwards.
+  // B1c (U3), S14fence: the base shows Manual; the card's raise PUT hangs and
+  // the browser gives it up; the switch then finds Manual at the version that
+  // PUT carries and writes Manual there; control-api refuses the abandoned
+  // raise when it reaches it afterwards.
   [
     scriptedScheduler(),
     {
@@ -7611,7 +7590,7 @@ const EXAMPLES: Example[] = [
       new Step(6),
     ],
   ],
-  // The held path (B1 Ruling 39): on an agent with no approval settings the
+  // The held path: on an agent with no approval settings the
   // card's first save is confirmed and its read is held; the per-tool section
   // saves a first save with "Nobody (Desktop only)", which creates the block;
   // this tab's switch then writes Manual. The card's read is released: the
@@ -7642,9 +7621,9 @@ const EXAMPLES: Example[] = [
       new Step(8),
     ],
   ],
-  // B1g at send time (B1 Ruling 11): the card's raise PUT is sent; this tab's
-  // switch then sends its read, which finds Manual; the raise applies and is
-  // answered (the save settles) before the switch's read is delivered.
+  // B1g at send time: the card's raise PUT is sent; this tab's switch then
+  // sends its read, which finds Manual; the raise applies and is answered (the
+  // save settles) before the switch's read is delivered.
   [
     scriptedScheduler([
       'arrival GET alpha #4',
@@ -7670,9 +7649,8 @@ const EXAMPLES: Example[] = [
       new UntilSettled(16),
     ],
   ],
-  // B1c with a held PUT (B1 Ruling 51): as cardB1c, with the raise PUT held
-  // before its apply, aborted by its 10 s timer, and released after the
-  // switch found Manual.
+  // B1c with a held PUT: as cardB1c, with the raise PUT held before its apply,
+  // aborted by its 10 s timer, and released after the switch ended.
   [
     scriptedScheduler(),
     {
@@ -7695,6 +7673,135 @@ const EXAMPLES: Example[] = [
       new Step(4),
       new ReleaseHold(),
       new Step(4),
+    ],
+  ],
+  // S14fence after a lost answer: as above, and the proxy answers the switch's
+  // first PUT with a 504 that stored nothing. Its retry finds Manual at the
+  // raise's version still, and writes again before it ends.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 57,
+      pin: 'cardFenceAfterLostAnswer',
+    },
+    [
+      new Step(4),
+      new ArmFault('alpha', 'put', 'hold'),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new Step(2),
+      new AdvanceClock(10_000),
+      new UntilSettled(8),
+      new Step(4),
+      new ArmFault('alpha', 'put', 'unapplied-504'),
+      new SetToManual(false),
+      new Step(4),
+      new AdvanceClock(3_000),
+      new UntilSettled(16),
+      new Step(4),
+      new ReleaseHold(),
+      new Step(4),
+    ],
+  ],
+  // cardBaseSwitchStale: the card's raise is confirmed; this tab's switch reads
+  // Manual at generation 1 and ends first, held under the save; another writer
+  // changes the spec outside the card; the save's read then finds generation 2
+  // and stops at the raise guard, whose dialog asks again. The held switch is
+  // older than that base: the draft stays at Auto, and the dialog stays.
+  [
+    scriptedScheduler([
+      'arrival GET alpha #5',
+      'delivery GET alpha #5',
+      'arrival GET alpha #4',
+      'delivery GET alpha #4',
+    ]),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 58,
+      pin: 'cardStaleSwitchEvent',
+    },
+    [
+      new Step(4),
+      new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
+      new SetToManual(false),
+      new Step(2),
+      new ExternalSpec('alpha'),
+      new Step(6),
+    ],
+  ],
+  // cardBaseSwitchRead: the card is dirty at generation 1; another writer
+  // changes the spec outside the card (generation 2); this tab's switch finds
+  // Manual there. The base keeps generation 1, so the raise the admin then
+  // confirms stops at the raise guard and asks again.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'manual' }, beta: null },
+      random: 59,
+      pin: 'cardSwitchKeepsBase',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new CardSetSwitch('telegram', false),
+      new ExternalSpec('alpha'),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new Step(4),
+      new CardSetHighestMode('auto'),
+      new CardSave(),
+      new CardConfirm(),
+      new Step(4),
+    ],
+  ],
+  // S7dialogClosed: the card's only change is a raise, and its dialog is open;
+  // this tab's switch closes it and leaves the card clean, which then takes
+  // the load that follows. The dialog stays closed.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'auto' }, beta: null },
+      random: 60,
+      pin: 'cardDialogClosedBySwitch',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new CardSetHighestMode('allow_all'),
+      new CardSave(),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new Step(8),
+    ],
+  ],
+  // The card's only change is a raise; another writer changes the policy; this
+  // tab's switch writes Manual, which leaves the card clean with the policy it
+  // had. The admin changes a chat type before the load that follows arrives.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: 'auto' }, beta: null },
+      random: 61,
+      pin: 'cardCleanOnKeptBase',
+    },
+    [
+      new Step(4),
+      new CardEdit(),
+      new CardSetHighestMode('allow_all'),
+      new External('alpha', { kind: 'policy', value: 'cli_only' }),
+      new SetToManual(false),
+      new UntilSettled(16),
+      new CardSetSwitch('telegram', false),
     ],
   ],
   // B1d (U4), L7: this tab's switch saves Manual while the card is in Edit
@@ -7748,8 +7855,8 @@ const EXAMPLES: Example[] = [
     ],
   ],
   // B1g (U24w), F23: the card's raise PUT is held before its apply; this
-  // tab's switch reads Manual meanwhile and waits; the raise lands, and the
-  // switch reads it and writes Manual.
+  // tab's switch reads Manual meanwhile and writes Manual at that version at
+  // once; the raise is then released and refused, and its save stops.
   [
     scriptedScheduler(),
     {
@@ -7765,10 +7872,10 @@ const EXAMPLES: Example[] = [
       new CardSaveDraft([{ kind: 'mode', mode: 'auto' }], true),
       new Step(2),
       new SetToManual(false),
-      new Step(2),
+      new UntilSettled(16),
       new ReleaseHold(),
       new UntilSettled(16),
-      new UntilSettled(16),
+      new Step(6),
     ],
   ],
   // S4 over outcomes: a raise, then the switch, then a draft that removes
@@ -7963,112 +8070,9 @@ const EXAMPLES: Example[] = [
       new UntilSettled(16),
     ],
   ],
-  // S4's exception and S13's removal (B16i, U38): no strict field
-  // validation, an agent with no block; the switch's PUT stores `{}`, and the
-  // run removes it with a PUT at the version of the read that found it.
-  [
-    scriptedScheduler(),
-    {
-      crd: 'v0.12.1',
-      ignoresStrict: true,
-      start: 'alpha',
-      blocks: { alpha: null, beta: null },
-      random: 41,
-      pin: 'switchRemovesOwnEmpty',
-    },
-    [new Step(4), new SetToManual(false), new UntilSettled(24)],
-  ],
-  // S13's existence rule (seed 2034868564): as above; after the run's removal
-  // applies and before its answer, another writer creates a block of its own
-  // and removes it. The run ends in the older-CRD failure, existence as found.
-  [
-    scriptedScheduler(),
-    {
-      crd: 'v0.12.1',
-      ignoresStrict: true,
-      start: 'alpha',
-      blocks: { alpha: null, beta: null },
-      random: 51,
-      pin: 'switchOwnRemovalThenOtherBlock',
-    },
-    [
-      new Step(4),
-      new SetToManual(false),
-      new Step(7),
-      new External('alpha', { kind: 'channelSwitch', value: false }),
-      new External('alpha', { kind: 'remove' }),
-      new UntilSettled(16),
-    ],
-  ],
-  // S13's existence rule (B1 Ruling 50): the run's PUT stores {}; before the
-  // check's read another writer removes it and then creates a block of its
-  // own. The check finds a block that holds something and removes nothing.
-  [
-    scriptedScheduler(),
-    {
-      crd: 'v0.12.1',
-      ignoresStrict: true,
-      start: 'alpha',
-      blocks: { alpha: null, beta: null },
-      random: 53,
-      pin: 'switchEmptyRemovedThenOtherBlock',
-    },
-    [
-      new Step(4),
-      new SetToManual(false),
-      new Step(4),
-      new External('alpha', { kind: 'remove' }),
-      new External('alpha', { kind: 'create' }),
-      new UntilSettled(16),
-    ],
-  ],
-  // S13's existence rule (B1 Ruling 50): the run's PUT stores {}; another
-  // writer removes it before the check's read, which finds no block. The run
-  // ends in the older-CRD failure.
-  [
-    scriptedScheduler(),
-    {
-      crd: 'v0.12.1',
-      ignoresStrict: true,
-      start: 'alpha',
-      blocks: { alpha: null, beta: null },
-      random: 54,
-      pin: 'switchEmptyRemovedElsewhere',
-    },
-    [
-      new Step(4),
-      new SetToManual(false),
-      new Step(4),
-      new External('alpha', { kind: 'remove' }),
-      new UntilSettled(16),
-    ],
-  ],
-  // §6.3 "Never removed" (S13's removal clause): the run's first PUT is
-  // answered by the proxy's 504 and not applied; another writer then creates
-  // a block that holds something; the run's retry is pruned, and its check
-  // finds that block one generation above its read and keeps it.
-  [
-    scriptedScheduler(),
-    {
-      crd: 'v0.12.1',
-      ignoresStrict: true,
-      start: 'alpha',
-      blocks: { alpha: null, beta: null },
-      random: 55,
-      pin: 'switchNeverRemovesOtherBlock',
-    },
-    [
-      new Step(4),
-      new ArmFault('alpha', 'put', 'unapplied-504'),
-      new SetToManual(false),
-      new Step(3),
-      new External('alpha', { kind: 'create' }),
-      new AdvanceClock(3_000),
-      new UntilSettled(24),
-    ],
-  ],
-  // S13's last clause (U38f): as above, with the removal refused (403); the
-  // run shows the empty-settings failure, and `{}` stays.
+  // S13emptyShown (B16i, U38f): no strict field validation, an agent with no
+  // block; the switch's PUT stores `{}`. The run shows the empty-settings
+  // failure and sends nothing more, and `{}` stays.
   [
     scriptedScheduler(),
     {
@@ -8079,13 +8083,7 @@ const EXAMPLES: Example[] = [
       random: 42,
       pin: 'switchLeavesEmptyShown',
     },
-    [
-      new Step(4),
-      new SetToManual(false),
-      new Step(2),
-      new ArmFault('alpha', 'put', '403'),
-      new UntilSettled(24),
-    ],
+    [new Step(4), new SetToManual(false), new UntilSettled(16), new Step(4)],
   ],
   // S13's first clause (U29): with strict field validation, the switch's PUT
   // on the older CRD is refused, and nothing is stored.
@@ -8107,9 +8105,8 @@ const CARD_CHECKS: readonly string[] = [
   'S2card',
   'S3card',
   'S4cardAfterSwitch',
-  'S4unfenced',
-  'S4removal',
   'S7card',
+  'S7dialogClosed',
   'S10',
   'S11',
   'S12',
@@ -8117,13 +8114,15 @@ const CARD_CHECKS: readonly string[] = [
   'S12removedSince',
   'S13',
   'S13strict',
-  'S13removal',
-  'S13existence',
   'S13emptyShown',
+  'S14fence',
+  'S14noFence',
   'L6',
   'L7',
   'cardBaseCreation',
   'cardBaseSwitch',
+  'cardBaseSwitchStale',
+  'cardBaseSwitchRead',
 ]
 
 const SEED = Number(process.env.APPROVAL_MODEL_SEED ?? Date.now() % 2_147_483_647)
@@ -8158,7 +8157,7 @@ describe('approval settings — property suite (spec §7 A4, A6)', () => {
   })
 
   it(
-    'keeps S1–S8, S10–S13 and L1–L7 for generated interleavings of E1–E23 and the card F-events',
+    'keeps S1–S8, S10–S14 and L1–L7 for generated interleavings of E1–E23 and the card F-events',
     async () => {
       console.info(`approval property suite: seed=${SEED} numRuns=${NUM_RUNS}`)
       const shrinkUntil = Date.now() + TEST_TIMEOUT_MS - REPORT_MARGIN_MS
@@ -8221,8 +8220,7 @@ describe('approval settings — property suite (spec §7 A4, A6)', () => {
         const properties = [1, 2, 3, 4, 5, 6, 7, 8]
           .map(n => `S${n}`)
           .concat([1, 2, 3, 4, 5].map(n => `L${n}`))
-          // PR B1's card (spec §7 PR B A4); S13 also by each of its clauses,
-          // and S4's removal exception.
+          // PR B1's card (spec §7 PR B A4); S13 also by each of its clauses.
           .concat(CARD_CHECKS)
         expect(
           properties.filter(property => (totals.stats.checks[property] ?? 0) < 1),
