@@ -4,6 +4,7 @@ import path from 'node:path'
 import ts from 'typescript'
 import {
   DESKTOP_COMMANDS,
+  type DesktopCommandId,
   type DesktopShortcutInput,
   desktopBindingCollisionKey,
   getDesktopCommand,
@@ -26,6 +27,12 @@ function input(overrides: Partial<DesktopShortcutInput> = {}): DesktopShortcutIn
 }
 
 describe('Desktop command registry', () => {
+  it('throws for an id that is not in the registry', () => {
+    expect(() => getDesktopCommand('app.notACommand' as DesktopCommandId)).toThrow(
+      'Unknown Desktop command: app.notACommand'
+    )
+  })
+
   it('keeps the sandboxed main preload self-contained and synchronized with command IDs', async () => {
     const source = await fs.readFile(path.join(process.cwd(), 'src', 'preload.ts'), 'utf8')
     const syntax = ts.createSourceFile('preload.ts', source, ts.ScriptTarget.Latest, false)
