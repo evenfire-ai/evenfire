@@ -76,11 +76,11 @@ export const FIXED_CHANNELS_ONLY_LABEL = 'Allow all, except email'
 export const FIXED_CHANNELS_ONLY_NOTE = "Up to each channel's cap. Email stays at Manual."
 
 /**
- * What an unset ceiling lets run in Desktop. A chat stores Manual until a
- * person picks another mode in it.
+ * What `fixed_channels_only` lets run in Desktop, in the read view. A chat
+ * stores Manual until a person picks another mode in it.
  */
 export const DESKTOP_NOT_SET_DESCRIPTION =
-  "Desktop: a new chat starts at Manual, and the person in it can pick Auto or Allow all. At Allow all, gated calls run with no card, including tools set to Required; cron_manage asks whenever Manual would and guardrail 'ask' rules still ask."
+  "Desktop: a new chat starts at Manual, and the person in it can pick Auto or Allow all. At Allow all, gated calls run with no card, including tools set to Required; the schedule tool asks whenever Manual would and guardrail 'ask' rules still ask."
 
 /**
  * What Allow all lets run in a Telegram, Slack or Teams session, where there
@@ -124,7 +124,7 @@ export function neverAskSummary(count: number): string {
   return `Tools that never ask (${count})`
 }
 
-/** The shell judge row; shown only in Auto and Allow all. */
+/** The shell judge row; shown unless the highest mode is Manual. */
 export const JUDGE_LABEL = 'Shell judge'
 export const JUDGE_NOTE = 'Which model judges shell commands in Auto.'
 /** The judge row's model when `shellClassifierModel` is absent. */

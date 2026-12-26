@@ -57,6 +57,7 @@ import {
   CLUSTER_DEFAULT_NOW_TEXT,
   CLUSTER_DEFAULT_REPLACED_NOTE,
   CLUSTER_DEFAULT_SKIP_TEXT,
+  DESKTOP_NOT_SET_DESCRIPTION,
   DETAILS_LABEL,
   EMAIL_APPROVER_NOTE,
   EMAIL_EVERYONE_RAISE_NOTE,
@@ -530,6 +531,9 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     expect(RESULT_LABEL).toBe('Result')
     expect(FIXED_CHANNELS_ONLY_LABEL).toBe('Allow all, except email')
     expect(FIXED_CHANNELS_ONLY_NOTE).toBe("Up to each channel's cap. Email stays at Manual.")
+    expect(DESKTOP_NOT_SET_DESCRIPTION).toBe(
+      "Desktop: a new chat starts at Manual, and the person in it can pick Auto or Allow all. At Allow all, gated calls run with no card, including tools set to Required; the schedule tool asks whenever Manual would and guardrail 'ask' rules still ask."
+    )
     expect(AUTO_DESCRIPTION).toBe(
       'Read-only shell commands run after a model check. HTTP requests run with no card and can reach any public address unless your platform team set an allowlist. Git reads that return only names and metadata run with no card.'
     )
@@ -574,9 +578,13 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         mode: 'Allow all, except email',
         approval: { tools: { http_request: false } },
         value: () => FIXED_CHANNELS_ONLY_LABEL,
-        notes: () => [FIXED_CHANNELS_ONLY_NOTE, FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION],
+        notes: () => [
+          FIXED_CHANNELS_ONLY_NOTE,
+          DESKTOP_NOT_SET_DESCRIPTION,
+          FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
+        ],
         neverAsk: true,
-        judge: null,
+        judge: 'Anthropic · default',
       },
     ])('$mode', async ({ approval, value, notes, neverAsk, judge }) => {
       const { fake, tab } = await showTab(approval)
@@ -594,8 +602,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       } else {
         expect(list, 'no never-ask list').toBeNull()
       }
-      // The judge works in Auto, which a session reaches only under a stored
-      // Auto or Allow all ceiling (spec §6.10).
+      // The judge works in Auto, which a session can reach unless the stored
+      // ceiling is Manual.
       if (judge === null) {
         expect(readRow('Shell judge'), 'no judge row').toBeNull()
       } else {
@@ -749,6 +757,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     const { tab } = await showTab(undefined)
 
     expect(rowValue('Highest mode')).toBe(FIXED_CHANNELS_ONLY_LABEL)
+    expect(rowNotes('Highest mode')).toContain(DESKTOP_NOT_SET_DESCRIPTION)
+    expect(rowValue('Shell judge')).toBe('Anthropic · default')
     expect(rowValue(WHO_CAN_RAISE_LABEL)).toBe(CLUSTER_DEFAULT_TEXT)
     const inheriting = { policyFromClusterDefault: true }
     expect(resultTexts()).toEqual(

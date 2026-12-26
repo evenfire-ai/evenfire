@@ -34,6 +34,7 @@ import {
   AUTO_DESCRIPTION,
   CARD_CONFLICT_MESSAGE,
   CHANNEL_SETTINGS_NOTE,
+  DESKTOP_NOT_SET_DESCRIPTION,
   EDIT_LABEL,
   FIXED_CHANNELS_ONLY_LABEL,
   FIXED_CHANNELS_ONLY_NOTE,
@@ -73,7 +74,11 @@ function highestModeRow(block: Block): { value: string; notes: string[]; manualA
     case 'fixed_channels_only':
       return {
         value: FIXED_CHANNELS_ONLY_LABEL,
-        notes: [FIXED_CHANNELS_ONLY_NOTE, FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION],
+        notes: [
+          FIXED_CHANNELS_ONLY_NOTE,
+          DESKTOP_NOT_SET_DESCRIPTION,
+          FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
+        ],
         manualApplies: true,
       }
     case 'manual':
@@ -133,9 +138,9 @@ function ReadView({
 }) {
   const approval = effectiveApproval(block)
   const mode = highestModeRow(block)
-  // The judge works in Auto, which a session can reach only under a stored
-  // Auto or Allow all ceiling.
-  const judged = approval.modeCeilingSet && approval.modeCeiling !== 'manual'
+  // The judge works in Auto, which a session can reach unless the stored
+  // ceiling is Manual: with none stored, a Desktop chat can pick Auto.
+  const judged = approval.modeCeiling !== 'manual'
   // An agent with no approval settings of its own takes its policy from the
   // cluster default, which the page cannot show.
   const listedPolicy = !inheriting && approval.policy === 'designated_approvers'
