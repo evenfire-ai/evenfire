@@ -195,6 +195,52 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'auto', tools: {} })
   })
 
+  it.each([
+    [
+      'http_request',
+      [
+        [
+          'http_request',
+          'Back to Default: in Auto, HTTP requests run with no card instead of asking every time.',
+        ],
+      ],
+    ],
+    [
+      'shell_exec',
+      [
+        [
+          'git_read',
+          'git_read asks whenever file_read or shell_exec is Required. This save leaves neither of them Required, so git_read calls can run without an approval card.',
+        ],
+        [
+          'shell_exec',
+          'Back to Default: in Auto, shell commands can run after a model check instead of asking every time.',
+        ],
+      ],
+    ],
+  ])(
+    '%s from Required to Default shows the dialog when no highest mode is stored',
+    async (tool, items) => {
+      // A Desktop chat can then run in Auto, where the default need not ask.
+      const fake = createSectionFake({ tools: { [tool]: true } })
+      const { onSettled } = renderSection(fake)
+      clickEdit()
+      setRow(tool, 'default')
+      await clickSave()
+      await settle()
+
+      expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual(items)
+      expect(fake.log, 'requests before the admin confirms').toEqual([])
+      expect(onSettled).not.toHaveBeenCalled()
+
+      await confirmLoosening()
+      await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+      expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved', via: 'response' })
+      expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+      expect(fake.stored('foo').spec.approval).toEqual({ tools: {} })
+    }
+  )
+
   it('lists every loosening item with the text of its rule', async () => {
     const fake = createSectionFake({
       modeCeiling: 'auto',

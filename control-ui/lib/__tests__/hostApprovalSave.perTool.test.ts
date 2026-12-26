@@ -757,6 +757,37 @@ describe('per-tool save protocol (spec §6.4)', () => {
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto', tools: {} })
     })
 
+    // With no highest mode stored, a Desktop chat can run in Auto, where an
+    // explicit Required asks and the default of these tools need not.
+    it.each<[string, LooseningItem[]]>([
+      [
+        'http_request',
+        [{ path: 'tools.http_request', rule: 'explicit_required_to_default_above_manual' }],
+      ],
+      [
+        'shell_exec',
+        [
+          { path: 'tools.git_read', rule: 'leader_required_removed' },
+          { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
+        ],
+      ],
+    ])('%s from Required to Default asks when no ceiling is stored', async (tool, items) => {
+      const fake = createFake({ tools: { [tool]: true } })
+      const input = toolsSave({ base: { [tool]: true }, draftTools: {} })
+      const asked = await saveTools(input)
+
+      expect(asked).toEqual({ kind: 'reconfirm', items })
+      expect(reads(fake), "the save's own read").toHaveLength(1)
+      expect(writes(fake), 'PUTs before confirming').toEqual([])
+
+      const saved = await saveTools({ ...input, confirmedItems: items })
+      expect(saved).toMatchObject({ kind: 'saved', via: 'response' })
+      expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+        [true, { tools: {} }],
+      ])
+      expect(storedApproval(fake)).toEqual({ tools: {} })
+    })
+
     it('an item confirmed in the dialog and gone by the write does not ask again', async () => {
       const fake = createFake({ modeCeiling: 'auto', tools: { shell_exec: true } })
       const confirmed: LooseningItem[] = [
