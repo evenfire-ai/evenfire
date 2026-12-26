@@ -14,13 +14,6 @@ class FakeTransport {
   close = vi.fn().mockResolvedValue(undefined)
 }
 
-class FakeClient {
-  connect = vi.fn().mockResolvedValue(undefined)
-  close = vi.fn().mockResolvedValue(undefined)
-  listTools = vi.fn().mockResolvedValue({ tools: [] })
-  callTool = vi.fn().mockResolvedValue({ content: [{ type: 'text', text: 'result' }] })
-}
-
 // Track constructor call args for assertions
 let lastStreamableArgs: unknown[] = []
 let lastSSEArgs: unknown[] = []
