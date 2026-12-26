@@ -303,9 +303,9 @@ export const CARD_LOOSENING_DESCRIPTION =
 
 /**
  * The description of a first save's dialog when no row qualifies (spec
- * section 6.6, "First save on an inheriting Host"): the highest mode is
- * Manual, or the policy is "Nobody (Desktop only)", since Desktop can already
- * go up to Allow all on an agent with no approval settings.
+ * section 6.6, "First save on an inheriting Host"): no Telegram, Slack, Teams
+ * or email chat can run above Manual after it. Desktop never adds a row, since
+ * it can already go up to Allow all on an agent with no approval settings.
  */
 export const CARD_FIRST_SAVE_DESCRIPTION =
   'This save gives this agent its own approval settings, in place of the cluster default.'
