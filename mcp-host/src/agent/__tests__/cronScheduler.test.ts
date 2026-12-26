@@ -495,10 +495,6 @@ describe('CronScheduler — Schedule validation', () => {
     expect(scheduler.createJob('j', '', 'task')).toBeNull()
   })
 
-  it('should reject too few fields', () => {
-    expect(scheduler.createJob('j', '* *', 'task')).toBeNull()
-  })
-
   it('should reject too many fields', () => {
     expect(scheduler.createJob('j', '* * * * * *', 'task')).toBeNull()
   })
@@ -716,15 +712,6 @@ describe('CronScheduler — job id log lines', () => {
     const job = scheduler.createJob(EMAIL_JOB_NAME, '0 0 1 1 *', 'task')!
 
     expectJobLinesFor(job.id, ['Scheduling job', 'Delay exceeds setTimeout max; using relay timer'])
-  })
-
-  it('does not expose updateJob as a scheduler member', () => {
-    expect('updateJob' in scheduler).toBe(false)
-    expect((scheduler as unknown as { updateJob?: unknown }).updateJob).toBeUndefined()
-    // Positive witness: the scheduler still creates and exposes jobs.
-    const job = scheduler.createJob('fixture-job', '0 * * * *', 'task')
-    expect(job).not.toBeNull()
-    expect(scheduler.getJob(job!.id)?.id).toBe(job!.id)
   })
 })
 

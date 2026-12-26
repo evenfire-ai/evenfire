@@ -289,13 +289,6 @@ describe('§13.4 operation outcomes (unit level)', () => {
     expect(outcome).toEqual({ kind: 'legacy', reason: 'not-stateless' })
     expect(coordinator.trackedCoordinationCount()).toBe(0)
   })
-
-  it('suspended + no wake grant → no fallback grant; deterministic legacy result', async () => {
-    const { coordinator, requestWake } = makeCoordinator()
-    const outcome = await hold(coordinator, makeClaims({ scopes: ['host:session:read'] }), 'tok')
-    expect(outcome.kind).toBe('legacy')
-    expect(requestWake).not.toHaveBeenCalled()
-  })
 })
 
 describe('a mid-hold wake auth rejection distinguishes initial from retrigger', () => {

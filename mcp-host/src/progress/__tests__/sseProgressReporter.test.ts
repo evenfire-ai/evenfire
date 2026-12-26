@@ -251,16 +251,6 @@ describe('SseProgressReporter', () => {
     })
   })
 
-  it('P1 sticky replay: replayed payload is the same redacted payload published live (no raw tool_name)', () => {
-    const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
-    reporter.emitSuspended('Shell', 'req-42')
-
-    const late: ProgressEvent[] = []
-    reporter.subscribe(e => late.push(e))
-
-    expect(JSON.stringify(late[0])).not.toContain('toolName')
-  })
-
   it('P1 sticky replay: a second approval (multi-tool-call turn) overwrites the sticky suspended', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
 

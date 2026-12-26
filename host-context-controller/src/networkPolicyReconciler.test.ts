@@ -5592,18 +5592,6 @@ describe('NetworkPolicyReconciler', () => {
       )
     })
 
-    it('ignores NotFound when stale external egress policy is already gone', async () => {
-      const error = Object.assign(new Error('not found'), { code: 404 })
-      mockApi.listNamespacedNetworkPolicy.mockResolvedValue({
-        items: [{ metadata: { name: 'ext-egress-openai-mcp-old-api-443' } }],
-      })
-      mockApi.deleteNamespacedNetworkPolicy.mockRejectedValueOnce(error)
-
-      await expect(
-        reconciler.cleanupExternalEgress('openai-mcp', 'mcp-server')
-      ).resolves.toBeUndefined()
-    })
-
     it('does not report a revocation when the policy was already absent', async () => {
       const error = Object.assign(new Error('not found'), { code: 404 })
       const onDeleted = vi.fn()

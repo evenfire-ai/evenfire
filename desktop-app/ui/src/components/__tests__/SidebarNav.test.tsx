@@ -283,12 +283,6 @@ describe('SidebarNav logo', () => {
     expect(mark?.getAttribute('alt')).toBe('')
   })
 
-  it('does not render the legacy text wordmark', () => {
-    const { container } = render(<SidebarNav {...baseProps()} />)
-    expect(container.querySelector('.sidebar-logo-text')).toBeNull()
-    expect(container.querySelector('.sidebar-logo-copy')).toBeNull()
-  })
-
   it('renders EvenDrive as a top-level nav item labelled EvenDrive (not under Resources)', () => {
     render(<SidebarNav {...baseProps()} />)
 

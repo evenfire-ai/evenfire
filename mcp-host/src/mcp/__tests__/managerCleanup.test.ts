@@ -1,13 +1,7 @@
-/**
- * Phase 7 regression test: McpManager cleanup validation.
- *
- * Verifies that provider-specific tool format methods have been removed,
- * while the generic getAllTools() and callTool() survive.
- */
 import { describe, expect, it } from 'vitest'
 import { McpManager } from '../manager'
 
-describe('McpManager cleanup — generic methods survive', () => {
+describe('McpManager without connected servers', () => {
   it('should retain getAllTools() method', () => {
     const manager = new McpManager()
     expect(typeof manager.getAllTools).toBe('function')

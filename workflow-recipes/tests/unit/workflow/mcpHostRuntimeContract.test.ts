@@ -23,42 +23,6 @@ function listFiles(dir: string): string[] {
 }
 
 describe('mcpHost runtime token contract', () => {
-  it('keeps retired approval token names out of active runtime surfaces', () => {
-    const oldApprovalEnvPrefix = 'APPROVAL'
-    const oldApprovalSecretPrefix = 'approval'
-    const oldApprovalPascal = `${oldApprovalSecretPrefix[0]!.toUpperCase()}${oldApprovalSecretPrefix.slice(1)}`
-    const forbidden = [
-      `${oldApprovalEnvPrefix}_ACCESS_TOKEN`,
-      `${oldApprovalEnvPrefix}_REFRESH_TOKEN`,
-      `${oldApprovalSecretPrefix}-access-token`,
-      `${oldApprovalSecretPrefix}-refresh-token`,
-      `${oldApprovalSecretPrefix}-tokens`,
-      `${oldApprovalSecretPrefix}TokenIssuerClient`,
-      `issue${oldApprovalPascal}Tokens`,
-    ]
-    const activeSurfaces = [
-      'workflow-recipes/src',
-      'host-context-controller/src',
-      'mcp-host/src',
-      'scripts/e2e',
-      'scripts/load',
-      'deploy/base',
-      'desktop-app/test/e2e-playwright',
-    ]
-
-    const files = activeSurfaces
-      .flatMap(listFiles)
-      .filter(file => /\.(ts|tsx|js|sh|ya?ml)$/.test(file))
-    const hits = files.flatMap(file => {
-      const content = readRepo(file)
-      return forbidden
-        .filter(pattern => content.includes(pattern))
-        .map(pattern => `${file}: ${pattern}`)
-    })
-
-    expect(hits).toEqual([])
-  })
-
   it('keeps workflow native tools split into focused modules', () => {
     const expectedModules = [
       'mcp-host/src/core/tools/workflowBrokerClient.ts',

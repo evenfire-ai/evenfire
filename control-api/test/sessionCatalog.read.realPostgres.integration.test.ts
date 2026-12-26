@@ -974,15 +974,6 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       expect(res.body).toEqual({ error: 'invalid_query', field })
     })
 
-    it('hiding goes only through the POST: a single-session DELETE is not a route', async () => {
-      await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId: 'c' }))])
-      await request(app())
-        .delete(`/external/users/${userId}/sessions/${hostRef}/c`)
-        .set('x-user-session-token', token())
-        .expect(404)
-      expect((await readAll(db.runtime, { userId })).map(i => i.chatId)).toEqual(['c'])
-    })
-
     it('POST hidden validates per item, rejects only the invalid ones and is idempotent', async () => {
       await ingest(hostRef, [
         upsertEvent(1, session({ userId, hostRef, chatId: 'a' })),

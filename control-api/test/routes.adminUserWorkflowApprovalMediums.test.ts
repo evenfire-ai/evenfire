@@ -264,21 +264,4 @@ describe('routes/admin user workflow approval media', () => {
     })
     expect(directorySvc.updateAdminUserContext).not.toHaveBeenCalled()
   })
-
-  it('no longer creates link sessions', async () => {
-    directorySvc.getAdminUserContext.mockResolvedValue({ id: USER_1 })
-    mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([])
-    const instance = app()
-
-    await request(instance)
-      .post(`/admin/users/${USER_1}/workflow-approval-mediums/link-sessions`)
-      .send({ medium: 'slack', providerWorkspaceId: 'T123' })
-      .expect(404)
-    expect(directorySvc.getAdminUserContext).not.toHaveBeenCalled()
-
-    // Witness: the same router looks the user up and answers on the list route.
-    await request(instance).get(`/admin/users/${USER_1}/workflow-approval-mediums`).expect(200)
-    expect(directorySvc.getAdminUserContext).toHaveBeenCalledWith(USER_1)
-    expect(mediumSvc.listVerifiedMediumAccountsWithPreference).toHaveBeenCalledTimes(1)
-  })
 })

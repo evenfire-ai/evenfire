@@ -266,23 +266,6 @@ describe('McpServerTable — connector list', () => {
     expect(screen.queryByText('No authentication')).toBeNull()
   })
 
-  it('renders ordinary rows without inline detail expansion', () => {
-    const item = makeItem({ name: 'airtable-server' })
-    const items = [
-      {
-        ...item,
-        metadata: {
-          ...item.metadata,
-          annotations: { 'clerum.io/catalog-id': '@evenfire/mcp-airtable' },
-        },
-      },
-    ]
-    render(<McpServerTable items={items} />)
-
-    expect(screen.getByText('airtable-server').closest('tr')).not.toHaveAttribute('aria-expanded')
-    expect(screen.queryByRole('button', { name: /Expand connector/ })).toBeNull()
-  })
-
   it('keeps access details and per-agent removal out of the list menu', () => {
     render(
       <McpServerTable

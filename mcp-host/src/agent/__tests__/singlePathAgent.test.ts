@@ -1,8 +1,5 @@
 /**
- * Phase 7 regression test: Single-path agent validation.
- *
- * Verifies that legacy code paths have been removed and the agent
- * uses only the new pipeline via runToolUseLoop.
+ * The agent runs every task through runToolUseLoop, errors included.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'

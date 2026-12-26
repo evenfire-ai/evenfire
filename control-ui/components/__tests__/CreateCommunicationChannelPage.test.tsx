@@ -111,23 +111,6 @@ describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
     mockPush.mockClear()
   })
 
-  it('does not render a Namespace input field', async () => {
-    render(
-      <ToastProvider>
-        <CreateCommunicationChannelPage />
-      </ToastProvider>
-    )
-
-    // Wait for the hosts to load so the form is fully initialised
-    await waitFor(() => {
-      expect(screen.queryByText('Loading agents...')).not.toBeInTheDocument()
-    })
-
-    // There must be no field labelled "Namespace" on the form
-    expect(screen.queryByLabelText('Namespace')).not.toBeInTheDocument()
-    expect(screen.queryByRole('textbox', { name: /namespace/i })).not.toBeInTheDocument()
-  })
-
   it('POST body does not include metadata.namespace', async () => {
     render(
       <ToastProvider>

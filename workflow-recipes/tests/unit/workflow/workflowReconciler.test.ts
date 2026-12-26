@@ -8294,26 +8294,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
     expect(coreApi.createNamespacedPod).not.toHaveBeenCalled()
   })
 
-  it('does not read selected-node or pin mcp-host pods to stale node names', async () => {
-    const coreApi = makeCoreApi() as ReturnType<typeof makeCoreApi>
-    const reconciler = new WorkflowReconciler(makeDeps({ coreApi: coreApi as never }))
-
-    await reconciler.reconcile(
-      'test-wf',
-      'uid-123',
-      'sandbox-recipes',
-      makeSpec(),
-      undefined,
-      undefined,
-      undefined,
-      runId
-    )
-
-    expect(coreApi.readNamespacedPersistentVolumeClaim).not.toHaveBeenCalled()
-    const mcpHostPod = getCreatedMcpHostPod(coreApi)
-    expectWorkflowOutputAnchorAffinity(mcpHostPod)
-  })
-
   it('creates mcp-host pods with anchor affinity and does not inspect selected-node', async () => {
     const coreApi = makeCoreApi() as ReturnType<typeof makeCoreApi>
     coreApi.readNamespacedPersistentVolumeClaim = vi.fn().mockResolvedValue({

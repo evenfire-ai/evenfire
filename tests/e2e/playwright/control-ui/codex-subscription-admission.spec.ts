@@ -4,14 +4,12 @@
  * Negative contract (direct terminal access is the behavior under test here):
  * - Unauthenticated `/secrets/llm/subscriptions` must show login, not the table.
  * - Unauthenticated `/agents/:name/model` must show login, not credentials.
- * - LLM Models is no longer the ChatGPT assignment owner.
  */
 import { type Page, type Response, expect, test } from '@playwright/test'
 import {
   isSubscriptionAdmissionAuthProbe,
   observeProtectedSubscriptionBusinessAccess,
 } from '../helpers/subscription-admission-guard'
-import { loginControlUiVisible } from '../helpers/visible-login'
 
 test.describe('Codex subscription admission', () => {
   function observeUnauthenticatedAccess(page: Page) {
@@ -66,24 +64,5 @@ test.describe('Codex subscription admission', () => {
     // E2E_GUARDIAN_NAVIGATION: negative-route-guard — protected agent model must show login
     await page.goto('/agents/e2e-codex-authoring/model')
     await assertAuthGate(page, '/agents/e2e-codex-authoring/model', attemptedBusiness, authProbe)
-  })
-
-  test('LLM Models no longer owns Codex assignment', async ({ page }) => {
-    // E2E_GUARDIAN_NAVIGATION: root-entry — legitimate root before visible login
-    await page.goto('/')
-    await loginControlUiVisible(page)
-
-    await test.step('sidebar LLM Models has no Codex subscription tab', async () => {
-      await page.getByRole('link', { name: 'LLM Models' }).click()
-      await expect(page).toHaveURL(/\/llm-models/)
-      await expect(page.getByRole('tab', { name: 'Codex subscription' })).toHaveCount(0)
-    })
-
-    await test.step('legacy provider URL does not expose Connect', async () => {
-      // E2E_GUARDIAN_NAVIGATION: negative-route-guard — legacy terminal route stays disabled
-      await page.goto('/llm-models/providers/codex-subscription')
-      await expect(page.getByRole('button', { name: 'Sign in with ChatGPT' })).toHaveCount(0)
-      await expect(page.getByTestId('codex-connection-status')).toHaveCount(0)
-    })
   })
 })

@@ -1591,32 +1591,6 @@ describe('FilesPage', () => {
     expect(hookMock.useGfsBrowserController.mock.results.at(-1)?.value.current).toBeNull()
   })
 
-  it('does not render a folder upload control inside the manage dialog', async () => {
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder-1',
-        name: 'Team folder',
-        kind: 'directory',
-        version: 7,
-      },
-      affordances: {
-        held: ['read', 'write', 'manage_acl'],
-        canDelegate: false,
-        grantableBits: [],
-        canCreateShare: false,
-      },
-    })
-
-    renderFilesPage()
-
-    await openManageDialog('Team folder')
-    const dialog = screen.getByRole('dialog', { name: 'Share folder Team folder' })
-    expect(within(dialog).queryByRole('button', { name: 'Upload file' })).toBeNull()
-    expect(within(dialog).queryByLabelText('Upload file')).toBeNull()
-  })
-
   it('uploads dropped files into the open writable folder', async () => {
     const createFileFromPath = vi.fn(
       async (_parentResourceId: string, _name: string, _filePath: string) => undefined
@@ -4004,59 +3978,6 @@ describe('FilesPage', () => {
       await waitFor(() => expect(refreshGrants).toHaveBeenCalled())
       await waitFor(() => expect(refreshInheritedAccess).toHaveBeenCalled())
     })
-  })
-
-  it('does not render resource options inside the share dialog', async () => {
-    Object.defineProperty(window, 'clerum', {
-      configurable: true,
-      value: {
-        agents: { listMine: vi.fn(async () => []) },
-        team: {
-          directory: vi.fn(async () => ({
-            currentTeamId: 'team-1',
-            items: [
-              {
-                team: { id: 'team-1', name: 'Core Team', role: 'admin' },
-                members: [
-                  {
-                    id: 'user-2',
-                    email: 'test2@clerum.io',
-                    name: 'Test Two',
-                    role: 'member',
-                    status: 'active',
-                  },
-                ],
-                contextIds: [],
-                agentNames: [],
-              },
-            ],
-          })),
-        },
-      },
-    })
-    const pushToast = vi.fn()
-    hookMock.useGfsBrowserController.mockReturnValue({
-      ...baseController(),
-      current: {
-        resourceId: 'folder-1',
-        gfsUri: 'gfs://main/folder',
-        name: 'Team folder',
-        kind: 'directory',
-      },
-      affordances: {
-        held: ['read', 'share', 'manage_acl'],
-        canDelegate: true,
-        grantableBits: ['read', 'share'],
-        canCreateShare: true,
-      },
-    })
-
-    renderFilesPage(pushToast)
-    await openManageDialog('Team folder')
-
-    const dialog = screen.getByRole('dialog', { name: 'Share folder Team folder' })
-    expect(within(dialog).queryByRole('button', { name: 'Options for Team folder' })).toBeNull()
-    expect(within(dialog).queryByRole('menu')).toBeNull()
   })
 
   it('issues ONE atomic bulk grant and does not refetch or toast when it is rejected', async () => {
