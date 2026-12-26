@@ -1,6 +1,6 @@
 {
   "_source": {
-    "commit": "f8c61a4d56e9f62dd2eb2029b377e0646d51aa0e",
+    "commit": "ce409347551f6a7b7e3830a8fa7b3a1121c60b90",
     "producer": "mcp-host/src/core/approval/__tests__/approvalProducerFixtures.test.ts",
     "notes": [
       "tools[name][i] is the tool's own requiresApproval() in contexts[i]; null means chat does not register the tool there.",
