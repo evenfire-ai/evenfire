@@ -59,12 +59,21 @@ beforeEach(() => {
   )
 })
 
-afterEach(() => {
-  app?.unmount()
-  app = null
-  vi.restoreAllMocks()
-  vi.useRealTimers()
-  uninstallMockClerum()
+afterEach(async () => {
+  try {
+    // A decision starts a reconcile of c1 that nothing awaits, and unmounting the
+    // app does not stop it: left running, it rejoins t1 on the next test's bridge
+    // and takes that test's progress events. `syncing` clears as it rejoins.
+    if (app) {
+      await waitFor(() => expect(current().sessionStateByChatKey[KEY]?.syncing).toBeFalsy(), SLOW)
+    }
+  } finally {
+    app?.unmount()
+    app = null
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+    uninstallMockClerum()
+  }
 })
 
 function advance(ms: number) {
