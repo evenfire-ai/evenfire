@@ -79,11 +79,6 @@ describe('McpManager — proxy mode constructor', () => {
     expect(manager.getConnectedServers()).toEqual([])
   })
 
-  it('should accept undefined proxy URL (explicit direct mode)', () => {
-    const manager = new McpManager(undefined)
-    expect(manager.getConnectedServers()).toEqual([])
-  })
-
   it('should pass proxy URL to McpClient on addServer', async () => {
     const manager = new McpManager('http://proxy:8083')
     const server = makeMockServer('test-server')
@@ -130,11 +125,6 @@ describe('McpManager — public API unchanged (regression guards)', () => {
     const result = await manager.callTool('missing__tool', {})
     expect(result.isError).toBe(true)
     expect(result.result).toEqual({ error: 'MCP server not found: missing' })
-  })
-
-  it('should expose getConnectedServers() method', () => {
-    const manager = new McpManager('http://proxy:8083')
-    expect(typeof manager.getConnectedServers).toBe('function')
   })
 
   it('should expose hasConnectedServers() method', () => {

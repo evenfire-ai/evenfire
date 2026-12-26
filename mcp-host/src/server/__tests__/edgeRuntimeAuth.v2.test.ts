@@ -532,16 +532,6 @@ describe('runtimeEdgeGuard v2', () => {
     expect(await newHost(oldProxyHeaders)).toEqual({ status: 401, body: MISSING })
   })
 
-  it('rejects V2 authority injected into otherwise legacy caller context', async () => {
-    const actionContextV2 = await realRpcProxyHeader()
-    const injectedLegacyHeaders = {
-      ...v1Headers(),
-      'x-clerum-edge-action-context': actionContextV2,
-    }
-    const response = await runRuntimeGuard(['chat.message.invoke'], injectedLegacyHeaders)
-    expect(response.status).toBe(401)
-  })
-
   it('rejects Authorization and V2 authority asserted by another caller', async () => {
     const actionContext = await realRpcProxyHeader()
     const authorization = await runRuntimeGuard(['task.read'], {

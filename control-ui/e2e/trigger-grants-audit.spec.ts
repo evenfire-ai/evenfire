@@ -164,7 +164,6 @@ test.describe('Trigger Grants Audit -- grant/revoke lifecycle', () => {
 
     if (status === 404 || status === 501) {
       // Audit endpoint not yet deployed -- skip gracefully
-      expect(true).toBe(true)
       return
     }
 

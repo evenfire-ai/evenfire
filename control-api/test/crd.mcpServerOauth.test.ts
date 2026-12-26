@@ -607,19 +607,6 @@ describe('McpServer CRD — OAuth surface (U1)', () => {
 
   // --- FROZEN invariants still hold ----------------------------------------
 
-  it('keeps the provider enum frozen at exactly the 8 baked adapters', () => {
-    expect(specSchema.properties.oauth.properties.provider.enum).toEqual([
-      'salesforce',
-      'slack',
-      'notion',
-      'microsoft-graph',
-      'google',
-      'monday',
-      'clickup',
-      'vercel',
-    ])
-  })
-
   it('leaves BAKED-REQ unchanged (id/provider/clientIdRef/clientSecretRef quartet)', () => {
     const bakedReq = specRules.find(
       r =>

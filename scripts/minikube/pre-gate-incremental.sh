@@ -164,7 +164,7 @@ incremental_release_baseline_commit() {
 incremental_is_nonruntime_path() {
   case "$1" in
     AGENTS.md|README.md|CONTRIBUTING.md|SECURITY.md|LICENSE|docs/*|*.md|.github/*) return 0 ;;
-    desktop-app/*|scripts/e2e/*|scripts/tests/*) return 0 ;;
+    desktop-app/*|scripts/e2e/*|scripts/testing/*|scripts/tests/*) return 0 ;;
     tests/e2e/fixtures/workflow-plugin-sdk-e2e/*) return 1 ;;
     */test/*|*/__tests__/*|*.test.*|*.spec.*|tests/*) return 0 ;;
     *) return 1 ;;

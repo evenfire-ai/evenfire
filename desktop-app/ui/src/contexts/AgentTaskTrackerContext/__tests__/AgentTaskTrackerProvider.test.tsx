@@ -35,13 +35,6 @@ describe('AgentTaskTrackerProvider', () => {
     expect(() => renderHook(() => useAgentTaskTracker())).toThrow(/within AgentTaskTrackerProvider/)
   })
 
-  it('provides a single tracker instance to consumers', () => {
-    const { result } = renderHook(() => useAgentTaskTracker(), { wrapper })
-    const tracker = result.current
-    expect(tracker).toBeDefined()
-    expect(typeof tracker.start).toBe('function')
-  })
-
   it('fans the same state out to multiple subscribers of a key', () => {
     const { result } = renderHook(() => useAgentTaskTracker(), { wrapper })
     const tracker = result.current

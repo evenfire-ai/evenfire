@@ -7,8 +7,7 @@ import {
   type SecretReader,
 } from '../src/oauth/callback.js'
 import { deriveOAuthEncryptionKey, encryptOAuthSecret } from '../src/oauth/encryption.js'
-import { signOAuthState, verifyOAuthState } from '../src/oauth/state.js'
-import { upsertOAuthGrant } from '../src/oauth/store.js'
+import { verifyOAuthState } from '../src/oauth/state.js'
 import { getAccessToken } from '../src/oauth/tokenHelper.js'
 
 const STATE_SECRET = 'helpers-state-hmac-secret-32-bytes-pad'
@@ -599,12 +598,5 @@ describe('getAccessToken (O5.1)', () => {
     // Service refresh carries 8 params (owner_kind, ns, name, oauthClientId,
     // provider, accessToken, refreshToken, expiresAt) — no user_id.
     expect(refreshParams).toHaveLength(8)
-  })
-
-  // Suppresses unused-import warnings for helpers we kept exported
-  // (signOAuthState, upsertOAuthGrant) for symmetry with the route layer.
-  it('keeps unused helpers exported (lint guard)', () => {
-    expect(typeof signOAuthState).toBe('function')
-    expect(typeof upsertOAuthGrant).toBe('function')
   })
 })

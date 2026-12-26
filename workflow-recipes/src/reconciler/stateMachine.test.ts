@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { RecipePhase } from '../types'
 import { InvalidTransitionError, getValidTransitions, isTerminal, transition } from './stateMachine'
 
 describe('stateMachine.transition', () => {
@@ -179,28 +178,5 @@ describe('stateMachine.isTerminal', () => {
 
   it('failed is not terminal (has retry)', () => {
     expect(isTerminal('failed')).toBe(false)
-  })
-
-  it('all 13 phases are covered as transition origins (2.4a-f)', () => {
-    const allPhases: RecipePhase[] = [
-      'candidate',
-      'pending-approval',
-      'approved',
-      'pending',
-      'pending-operator-input',
-      'deploying',
-      'testing',
-      'active',
-      'degraded',
-      'rolling-back',
-      'failed',
-      'deprecated',
-      'rollback-failed',
-    ]
-    for (const phase of allPhases) {
-      // getValidTransitions should not throw for any valid phase
-      expect(() => getValidTransitions(phase)).not.toThrow()
-    }
-    expect(allPhases).toHaveLength(13)
   })
 })

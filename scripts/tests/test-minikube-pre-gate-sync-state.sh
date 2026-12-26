@@ -194,6 +194,27 @@ else
   fail "desktop-app-links maps to the wrong consumers: ${desktop_links_targets:-<none>}"
 fi
 
+test_support_targets="$(
+  PROJECT_DIR="$PWD"
+  PROFILE=fake
+  KC="kubectl --context=fake"
+  FORCE_CLUSTER_SYNC=false
+  FORCE_RESTART=false
+  IMAGE_SOURCE=local
+  IMAGE_TAG=test
+  IMAGES_GENERATED_AT=test
+  log() { :; }
+  source "$INCREMENTAL_SCRIPT"
+  incremental_classify_path scripts/testing/durationShards.ts
+  printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
+  printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
+)"
+if [[ "$(printf '%s' "$test_support_targets" | tr -d '\n')" == 'full-build=false' ]]; then
+  pass "a scripts/testing change needs no image"
+else
+  fail "scripts/testing maps to images: ${test_support_targets:-<none>}"
+fi
+
 session_catalog_targets="$(
   PROJECT_DIR="$PWD"
   PROFILE=fake

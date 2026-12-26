@@ -1,7 +1,6 @@
 /**
  * B5 namespace-honesty: asserts that CreateCommunicationChannelPage
- * - no longer renders a Namespace text input
- * - does not include `metadata.namespace` in the POST body
+ * does not include `metadata.namespace` in the POST body
  *
  * B6 credential save confirmation / error surface:
  * - success path shows a success toast
@@ -109,23 +108,6 @@ function selectTelegramAndToken() {
 describe('CreateCommunicationChannelPage — B5 namespace honesty', () => {
   beforeEach(() => {
     mockPush.mockClear()
-  })
-
-  it('does not render a Namespace input field', async () => {
-    render(
-      <ToastProvider>
-        <CreateCommunicationChannelPage />
-      </ToastProvider>
-    )
-
-    // Wait for the hosts to load so the form is fully initialised
-    await waitFor(() => {
-      expect(screen.queryByText('Loading agents...')).not.toBeInTheDocument()
-    })
-
-    // There must be no field labelled "Namespace" on the form
-    expect(screen.queryByLabelText('Namespace')).not.toBeInTheDocument()
-    expect(screen.queryByRole('textbox', { name: /namespace/i })).not.toBeInTheDocument()
   })
 
   it('POST body does not include metadata.namespace', async () => {

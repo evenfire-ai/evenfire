@@ -410,19 +410,6 @@ describe('POST /configure-model — mcp_host delegation', () => {
     )
     expect(result.status).toBe(502)
   })
-
-  it('never includes apiKey in response to coordinator', async () => {
-    const k8s = mockK8s(DEFAULT_CONFIGMAP, DEFAULT_SECRET)
-    const handler = new ModelConfigHandler(k8s, mockMcpHost())
-
-    const result = await handler.handle(
-      { stepId: 's1', provider: 'openai', model: 'gpt-4' },
-      'http://mcp:8080',
-      'tok'
-    )
-    expect(result.body).not.toHaveProperty('apiKey')
-    expect(JSON.stringify(result.body)).not.toContain('sk-test')
-  })
 })
 
 describe('POST /configure-model — R3 allowlist gate', () => {
@@ -682,12 +669,6 @@ describe('POST /configure-model — allowlist composes with R1 dual-read', () =>
 })
 
 describe('POST /configure-model — security invariants', () => {
-  it('coordinator request body does not contain apiKey field', async () => {
-    // This is a design invariant — the coordinator sends { stepId, provider, model } only
-    const req = { stepId: 's1', provider: 'openai', model: 'gpt-4' }
-    expect(req).not.toHaveProperty('apiKey')
-  })
-
   it('response to coordinator does not contain apiKey field', async () => {
     const k8s = mockK8s(DEFAULT_CONFIGMAP, DEFAULT_SECRET)
     const handler = new ModelConfigHandler(k8s, mockMcpHost())

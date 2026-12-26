@@ -72,11 +72,8 @@ npm install
 npm run test:mongodb
 ```
 
-Test suites (4 files):
+Test suite (1 file):
 
 - `mongodb.config.test.ts` -- CRD spec validation, env mapping, secret references, health check
-- `mongodb.connection.test.ts` -- Mock MongoDB client, query operators, aggregation, write ops
-- `mongodb.mcp.test.ts` -- MCP protocol operations, read-only mode enforcement
-- `mongodb.statefulset.test.ts` -- Expected StatefulSet/headless Service generation, PVC config
 
-All tests use mock clients and do not require a MongoDB instance or running cluster.
+The tests read the manifests of this directory and do not require a MongoDB instance or running cluster.

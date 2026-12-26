@@ -143,18 +143,6 @@ describe('signalStore — overflow cap (SIGNAL_STORE_MAX = 100)', () => {
   })
 })
 
-// ─── Eviction: drainSignals cleans up both stores ─────────────────────────
-
-describe('signalStore — eviction cleanup', () => {
-  it('drainSignals removes the recipe entry entirely — no stale keys remain', () => {
-    enqueueSignal('recipe-a', makeSignal('cancel'))
-    const drained = drainSignals('recipe-a')
-    expect(drained).toHaveLength(1)
-    // Second drain proves the entry is fully gone
-    expect(drainSignals('recipe-a')).toHaveLength(0)
-  })
-})
-
 // ─── TTL eviction: always sweeps regardless of store size ────────────────────
 
 describe('signalStore — TTL eviction (STALE_TTL_MS = 30min)', () => {

@@ -72,11 +72,9 @@ npm install
 npm run test:airtable
 ```
 
-Test suites (4 files):
+Test suites (2 files):
 
 - `airtable.config.test.ts` -- CRD spec validation, secret references, transport config
-- `airtable.api.test.ts` -- Mock Airtable client, CRUD operations, rate limiting
-- `airtable.mcp.test.ts` -- MCP protocol operations (tools/list, tools/call)
-- `airtable.k8s.test.ts` -- Expected Deployment/Service generation, resource mapping
+- `airtable.k8s.test.ts` -- Mapping of the CRD to a Deployment, egress bindings
 
-All tests use mock clients and do not require Airtable credentials or a running cluster.
+The tests read the manifests of this directory and do not require Airtable credentials or a running cluster.

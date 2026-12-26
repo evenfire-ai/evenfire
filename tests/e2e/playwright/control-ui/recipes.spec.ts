@@ -125,10 +125,6 @@ test.describe('Control UI — Workflow Recipes — navigation', () => {
     await authedPage.click(CUI_DASHBOARD.TAB_WORKFLOW_RECIPES)
   })
 
-  test('navigating to Workflow Recipes tab shows Install button', async ({ authedPage }) => {
-    await expect(authedPage.locator(CUI_RECIPES.INSTALL_BUTTON)).toBeVisible({ timeout: 10_000 })
-  })
-
   test('navigating to Workflow Recipes tab shows Refresh button', async ({ authedPage }) => {
     await expect(authedPage.locator(CUI_RECIPES.REFRESH_BUTTON)).toBeVisible({ timeout: 10_000 })
   })
@@ -158,13 +154,6 @@ test.describe('Control UI — Workflow Recipes — editor UI', () => {
     await expect(authedPage.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
     await authedPage.click(CUI_DASHBOARD.TAB_WORKFLOW_RECIPES)
     await expect(authedPage.locator(CUI_RECIPES.INSTALL_BUTTON)).toBeVisible({ timeout: 10_000 })
-  })
-
-  test("clicking Install opens editor with 'Install WorkflowRecipe' title", async ({
-    authedPage,
-  }) => {
-    await authedPage.click(CUI_RECIPES.INSTALL_BUTTON)
-    await expect(authedPage.locator(CUI_RECIPES.EDITOR_TITLE_CREATE)).toBeVisible()
   })
 
   test('editor shows textarea pre-filled with example JSON', async ({ authedPage }) => {

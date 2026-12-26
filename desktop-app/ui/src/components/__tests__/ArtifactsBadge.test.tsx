@@ -136,16 +136,6 @@ describe('ArtifactsBadge — loading and empty states', () => {
 })
 
 describe('ArtifactsBadge — rendering artifact list', () => {
-  it('renders toggle button with artifact count', async () => {
-    setupWindowClerum()
-
-    render(<ArtifactsBadge hostRef="chatllm" />)
-
-    await waitFor(() => {
-      expect(screen.getByText(/3 artifacts generated/)).toBeDefined()
-    })
-  })
-
   it("renders singular 'artifact' for single item", async () => {
     setupWindowClerum({
       listArtifacts: vi.fn().mockResolvedValue({
@@ -411,31 +401,5 @@ describe('ArtifactsBadge — aria attributes', () => {
 
     fireEvent.click(toggle)
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
-  })
-})
-
-describe('ArtifactsBadge — cleanup on unmount', () => {
-  it('does not update state after unmount (cancelled flag)', async () => {
-    let resolveList: (value: unknown) => void
-    const listPromise = new Promise(resolve => {
-      resolveList = resolve
-    })
-
-    setupWindowClerum({
-      listArtifacts: vi.fn().mockReturnValue(listPromise),
-    })
-
-    const { unmount } = render(<ArtifactsBadge hostRef="chatllm" />)
-
-    // Unmount before the promise resolves
-    unmount()
-
-    // Resolve after unmount -- should not throw
-    await act(async () => {
-      resolveList!({ artifacts: sampleArtifacts })
-    })
-
-    // If we got here without errors, the cancelled flag worked
-    expect(true).toBe(true)
   })
 })

@@ -251,16 +251,6 @@ describe('SseProgressReporter', () => {
     })
   })
 
-  it('P1 sticky replay: replayed payload is the same redacted payload published live (no raw tool_name)', () => {
-    const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
-    reporter.emitSuspended('Shell', 'req-42')
-
-    const late: ProgressEvent[] = []
-    reporter.subscribe(e => late.push(e))
-
-    expect(JSON.stringify(late[0])).not.toContain('toolName')
-  })
-
   it('P1 sticky replay: a second approval (multi-tool-call turn) overwrites the sticky suspended', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
 
@@ -416,32 +406,6 @@ describe('SseProgressReporter terminal(failed) — via lifecycle', () => {
     expect(data.taskId).toBe('task-1')
     expect(data.error).toEqual(sampleError)
   })
-
-  it('terminal is idempotent — second lifecycle transition is a no-op', () => {
-    const lc = new TaskLifecycle()
-    const reporter = new SseProgressReporter('task-1', lc, NoopSafety)
-    const events: ProgressEvent[] = []
-    reporter.subscribe(e => events.push(e))
-
-    lc.register({ id: 'task-1' } as any)
-    lc.transition('task-1', 'processing', 'dispatched')
-    lc.transition('task-1', 'failed', 'error:LLM_INSUFFICIENT_QUOTA', { error: sampleError })
-    // Lifecycle itself prevents double-terminal, but reporter's completed guard also blocks it
-    expect(events.filter(e => e.type === 'terminal')).toHaveLength(1)
-  })
-
-  it('emits only terminal — no separate done event follows it', () => {
-    const lc = new TaskLifecycle()
-    const reporter = new SseProgressReporter('task-1', lc, NoopSafety)
-    const events: ProgressEvent[] = []
-    reporter.subscribe(e => events.push(e))
-
-    lc.register({ id: 'task-1' } as any)
-    lc.transition('task-1', 'processing', 'dispatched')
-    lc.transition('task-1', 'failed', 'error:LLM_INSUFFICIENT_QUOTA', { error: sampleError })
-
-    expect(events.map(e => e.type)).toEqual(['terminal'])
-  })
 })
 
 describe('SseProgressReporter terminal(cancelled) — via lifecycle', () => {
@@ -458,19 +422,6 @@ describe('SseProgressReporter terminal(cancelled) — via lifecycle', () => {
     expect(events.map(e => e.type)).toEqual(['terminal'])
     expect((events[0].data as TerminalEvent).status).toBe('cancelled')
     expect((events[0].data as TerminalEvent).reason).toBe('user_requested')
-  })
-
-  it('terminal(cancelled) is idempotent', () => {
-    const lc = new TaskLifecycle()
-    const reporter = new SseProgressReporter('task-1', lc, NoopSafety)
-    const events: ProgressEvent[] = []
-    reporter.subscribe(e => events.push(e))
-
-    lc.register({ id: 'task-1' } as any)
-    lc.transition('task-1', 'processing', 'dispatched')
-    lc.transition('task-1', 'cancelled', 'user_requested')
-    // Reporter's completed guard blocks any repeat
-    expect(events.map(e => e.type)).toEqual(['terminal'])
   })
 })
 

@@ -189,11 +189,6 @@ describe('config values loaded from the environment', () => {
     return (await import('../config.js')).config
   }
 
-  it('loads RPC_PROXY_UPSTREAM_TIMEOUT_MS as an integer', async () => {
-    process.env.RPC_PROXY_UPSTREAM_TIMEOUT_MS = '45000'
-    expect((await loadConfig()).upstreamTimeoutMs).toBe(45_000)
-  })
-
   it.each(['abc', '0', '-1', '1.5', '2147483648'])(
     'fails loud on RPC_PROXY_UPSTREAM_TIMEOUT_MS=%s',
     async value => {

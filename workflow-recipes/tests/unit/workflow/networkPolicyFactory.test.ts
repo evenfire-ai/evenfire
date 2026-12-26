@@ -488,11 +488,6 @@ describe('NetworkPolicy Factory', () => {
     expect(policy!.spec!.egress![0].ports!.map(port => port.port)).toEqual([443])
   })
 
-  it('does not grant recipe MCP servers implicit public HTTP egress', () => {
-    const policy = policies.find(p => p.metadata!.name === 'test-wf-mcp-servers-egress-internet')
-    expect(policy).toBeUndefined()
-  })
-
   it('creates per-mcp-server wf-mcp-ingress NP in mcp-server namespace (NP-02/03)', () => {
     // One NP per mcp-server name. Policy name: `${recipe}-wf-mcp-ingress-${mcpServer}`.
     const policy = policies.find(

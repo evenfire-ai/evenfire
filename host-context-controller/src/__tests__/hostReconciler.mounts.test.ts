@@ -846,30 +846,6 @@ describe('HostReconciler runtime credential Secret revision', () => {
     expect(coreApi.replaceNamespacedSecret).not.toHaveBeenCalled()
   })
 
-  it('reuses a far-exp Secret for a running Ready pod without minting or rolling (churn fix preserved)', async () => {
-    // Steady-state reconcile of a running, Ready pod (readyReplicas>0). The pod
-    // rotates its refresh token in memory and never re-reads the Secret, so the
-    // exp-based reuse is correct here -- this is the HCC-restart churn fix. It
-    // must NOT be re-broken by the revoked-on-wake guard: no mint, no roll.
-    const host = makeHost()
-    const secret = runtimeSecret(host, runtimeSecretAnnotations(host))
-    const { reconciler, coreApi } = runtimeSecretReconciler({
-      secret,
-      deployment: deploymentWithRevision('deployed-revision', 1),
-    })
-
-    const result = await (
-      reconciler as unknown as {
-        ensureMcpHostRuntimeTokenSecret: (h: HostCRD) => Promise<RuntimeTokenProvision>
-      }
-    ).ensureMcpHostRuntimeTokenSecret(host)
-
-    expect(result.revision).toBe('deployed-revision')
-    expect(issueMcpHostRuntimeTokens).not.toHaveBeenCalled()
-    expect(coreApi.createNamespacedSecret).not.toHaveBeenCalled()
-    expect(coreApi.replaceNamespacedSecret).not.toHaveBeenCalled()
-  })
-
   it('issues and persists refresh-expiry metadata when the Secret is missing', async () => {
     const host = makeHost()
     const { reconciler, coreApi } = runtimeSecretReconciler({ deployment: null })

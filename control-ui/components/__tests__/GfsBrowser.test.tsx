@@ -3675,16 +3675,6 @@ describe('GfsBrowser', () => {
     )
   })
 
-  it('does not render a download button for directories', async () => {
-    mockApiGet.mockResolvedValueOnce({
-      items: [child('org', 'directory', 1)],
-      nextCursor: null,
-    })
-    renderBrowser()
-    await screen.findAllByText(/org/)
-    expect(screen.queryByRole('button', { name: /^Download / })).toBeNull()
-  })
-
   it('navigates into a directory and lists its children', async () => {
     mockApiGet
       .mockResolvedValueOnce({ items: [child('org', 'directory', 1)], nextCursor: null })

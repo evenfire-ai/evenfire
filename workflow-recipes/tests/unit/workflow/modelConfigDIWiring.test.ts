@@ -23,55 +23,6 @@ function notFound(): never {
 }
 
 describe('ModelConfigHandler DI Wiring (B3 regression)', () => {
-  describe('K8sSecretReaderImpl satisfies K8sSecretReader interface', () => {
-    it('has readConfigMap method', () => {
-      const mockApi = { readNamespacedConfigMap: vi.fn(), readNamespacedSecret: vi.fn() }
-      const reader = new K8sSecretReaderImpl(mockApi as never)
-      expect(typeof reader.readConfigMap).toBe('function')
-    })
-
-    it('has readConfigMapWithPresence method', () => {
-      const mockApi = { readNamespacedConfigMap: vi.fn(), readNamespacedSecret: vi.fn() }
-      const reader = new K8sSecretReaderImpl(mockApi as never)
-      expect(typeof reader.readConfigMapWithPresence).toBe('function')
-    })
-
-    it('has readSecret method', () => {
-      const mockApi = { readNamespacedConfigMap: vi.fn(), readNamespacedSecret: vi.fn() }
-      const reader = new K8sSecretReaderImpl(mockApi as never)
-      expect(typeof reader.readSecret).toBe('function')
-    })
-  })
-
-  describe('HttpMcpHostClient satisfies McpHostClient interface', () => {
-    it('has configure method', () => {
-      const client = new HttpMcpHostClient()
-      expect(typeof client.configure).toBe('function')
-    })
-  })
-
-  describe('ModelConfigHandler accepts concrete implementations', () => {
-    it('constructs with K8sSecretReaderImpl + HttpMcpHostClient', () => {
-      const mockApi = { readNamespacedConfigMap: vi.fn(), readNamespacedSecret: vi.fn() }
-      const reader = new K8sSecretReaderImpl(mockApi as never)
-      const mcpClient = new HttpMcpHostClient()
-
-      // This is the exact construction that happens in server.ts
-      const handler = new ModelConfigHandler(reader, mcpClient)
-      expect(handler).toBeInstanceOf(ModelConfigHandler)
-    })
-
-    it('constructs with optional ObjectStorageReader', () => {
-      const mockApi = { readNamespacedConfigMap: vi.fn(), readNamespacedSecret: vi.fn() }
-      const reader = new K8sSecretReaderImpl(mockApi as never)
-      const mcpClient = new HttpMcpHostClient()
-      const mockStorage = { download: vi.fn().mockResolvedValue('soul content') }
-
-      const handler = new ModelConfigHandler(reader, mcpClient, mockStorage)
-      expect(handler).toBeInstanceOf(ModelConfigHandler)
-    })
-  })
-
   describe('End-to-end model hot-swap flow', () => {
     it('resolves apiKey from ConfigMap→Secret chain and forwards to mcp_host', async () => {
       // 1. Mock K8s: ConfigMap maps provider "openai" → "openai-prod-secret/apiKey"

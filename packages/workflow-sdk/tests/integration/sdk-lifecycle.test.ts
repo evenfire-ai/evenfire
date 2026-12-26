@@ -84,14 +84,6 @@ describe('WorkflowSDK lifecycle', () => {
     await sdk.shutdown()
   })
 
-  it('updatePhase() updates internal state', async () => {
-    await setRequiredEnv()
-    const sdk = await WorkflowSDK.fromEnvironment()
-    sdk.updatePhase('running')
-    // Verify through rest server
-    await sdk.shutdown()
-  })
-
   it('shutdown() stops signal poller and server', async () => {
     await setRequiredEnv()
     const sdk = await WorkflowSDK.fromEnvironment()

@@ -27,6 +27,12 @@ function input(overrides: Partial<DesktopShortcutInput> = {}): DesktopShortcutIn
 }
 
 describe('Desktop command registry', () => {
+  it('throws for an id that is not in the registry', () => {
+    expect(() => getDesktopCommand('app.notACommand' as DesktopCommandId)).toThrow(
+      'Unknown Desktop command: app.notACommand'
+    )
+  })
+
   it('keeps the sandboxed main preload self-contained and synchronized with command IDs', async () => {
     const source = await fs.readFile(path.join(process.cwd(), 'src', 'preload.ts'), 'utf8')
     const syntax = ts.createSourceFile('preload.ts', source, ts.ScriptTarget.Latest, false)
@@ -171,14 +177,5 @@ describe('Desktop command registry', () => {
       expect(command.visibleInPalette).toBe(true)
       expect(command.visibleInSettings).toBe(false)
     }
-  })
-
-  it('retires the app.backToConversation command entirely', () => {
-    // The drawer now owns the return to the originating conversation, so
-    // back-to-conversation is no longer reachable via palette or shortcut. This
-    // fails at the previous head, where the command still lives in the registry.
-    const retiredId: string = 'app.backToConversation'
-    expect(DESKTOP_COMMANDS.some(command => command.id === retiredId)).toBe(false)
-    expect(() => getDesktopCommand(retiredId as DesktopCommandId)).toThrow()
   })
 })

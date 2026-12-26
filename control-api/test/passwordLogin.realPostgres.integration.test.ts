@@ -141,6 +141,33 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       .set('x-external-client-ip', ip)
       .send({ email, password: submitted })
   }
+  async function databaseNowMs() {
+    const { rows } = await holder.pool.query(
+      'SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::text AS now_ms'
+    )
+    return Number(rows[0].now_ms)
+  }
+  // The denial counts down from the lock the last failure set, so how much is
+  // left depends on how long the test took to ask. Read the database clock
+  // around the request instead of assuming it took less than a second.
+  async function loginDuringCooldown(email: string, submitted: string, ip: string) {
+    const { rows } = await holder.pool.query(
+      'SELECT failures, locked_until_ms FROM password_identifier_state WHERE identifier_key = $1',
+      [passwordIdentifierKey(email)]
+    )
+    const lockedUntil = Number(rows[0].locked_until_ms)
+    expect(lockedUntil - Number(rows[0].failures.at(-1))).toBe(900_000)
+    const secondsLeft = (now: number) => Math.min(900, Math.ceil((lockedUntil - now) / 1000))
+    const before = await databaseNowMs()
+    const response = await login(email, submitted, ip)
+    const after = await databaseNowMs()
+    expect(response.status).toBe(429)
+    const retryAfter = Number(response.headers['retry-after'])
+    expect(response.body.retryAfterSeconds).toBe(retryAfter)
+    expect(retryAfter).toBeLessThanOrEqual(secondsLeft(before))
+    expect(retryAfter).toBeGreaterThanOrEqual(secondsLeft(after))
+    return response
+  }
   async function withRuntime<T>(work: () => Promise<T>): Promise<T> {
     const previousPool = holder.pool
     const previousLeaseClient = holder.leaseClient
@@ -614,20 +641,21 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
     }
     const comparisonsAtCooldown = compare.mock.calls.length
     await openPace()
-    const knownCooldown = await login('member@example.invalid', password, '192.0.2.251')
+    const knownCooldown = await loginDuringCooldown(
+      'member@example.invalid',
+      password,
+      '192.0.2.251'
+    )
     await openPace()
-    const unknownCooldown = await login('quota-shadow@example.invalid', password, '192.0.2.252')
-    expect(knownCooldown.status).toBe(429)
-    expect(unknownCooldown.status).toBe(429)
-    expect(knownCooldown.body.error).toBe(unknownCooldown.body.error)
-    expect(Number(knownCooldown.body.retryAfterSeconds)).toBeGreaterThanOrEqual(899)
-    expect(Number(unknownCooldown.body.retryAfterSeconds)).toBeGreaterThanOrEqual(899)
-    expect(
-      Math.abs(
-        Number(knownCooldown.body.retryAfterSeconds) -
-          Number(unknownCooldown.body.retryAfterSeconds)
-      )
-    ).toBeLessThanOrEqual(1)
+    const unknownCooldown = await loginDuringCooldown(
+      'quota-shadow@example.invalid',
+      password,
+      '192.0.2.252'
+    )
+    expect(knownCooldown.body).toEqual({
+      ...unknownCooldown.body,
+      retryAfterSeconds: knownCooldown.body.retryAfterSeconds,
+    })
     expect(compare.mock.calls).toHaveLength(comparisonsAtCooldown)
   })
   it('preserves an earlier failure across a later successful public login', async () => {
@@ -669,9 +697,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
     }
 
     await openPace()
-    const sixthFailure = await login('member@example.invalid', 'wrong-6', '192.0.2.70')
-    expect(sixthFailure.status).toBe(429)
-    expect(Number(sixthFailure.headers['retry-after'])).toBeGreaterThanOrEqual(899)
+    await loginDuringCooldown('member@example.invalid', 'wrong-6', '192.0.2.70')
   })
   it('records durable verification-owner contention without running bcrypt', async () => {
     const lease = await acquirePasswordWork()
@@ -870,15 +896,10 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
         'UPDATE password_identifier_state SET attempts = (SELECT attempts FROM password_identifier_state WHERE user_id = $1), failures = (SELECT failures FROM password_identifier_state WHERE user_id = $1), locked_until_ms = (SELECT locked_until_ms FROM password_identifier_state WHERE user_id = $1)',
         [userId]
       )
-    const a = await login('member@example.invalid', 'wrong', '192.0.2.82')
-    const b = await login('unknown@example.invalid', 'wrong', '192.0.2.83')
-    expect(a.body).toEqual(b.body)
-    for (const name of [
-      'retry-after',
-      'x-ratelimit-limit',
-      'x-ratelimit-remaining',
-      'x-ratelimit-reset',
-    ])
+    const a = await loginDuringCooldown('member@example.invalid', 'wrong', '192.0.2.82')
+    const b = await loginDuringCooldown('unknown@example.invalid', 'wrong', '192.0.2.83')
+    expect(a.body).toEqual({ ...b.body, retryAfterSeconds: a.body.retryAfterSeconds })
+    for (const name of ['x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset'])
       expect(a.headers[name]).toEqual(b.headers[name])
   })
   it('does not extend an identifier denial on repeated denied requests', async () => {

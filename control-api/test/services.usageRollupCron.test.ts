@@ -1,10 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   rollupUsage5MinToHourly,
   rollupUsageEventsTo5Min,
   rollupUsageHourlyToDaily,
-  startUsageRollupCron,
-  stopUsageRollupCron,
 } from '../src/services/usageRollupCron.js'
 
 const mockQuery = vi.fn()
@@ -13,10 +11,6 @@ describe('usageRollupCron', () => {
   beforeEach(() => {
     mockQuery.mockReset()
     mockQuery.mockResolvedValue({ rows: [], rowCount: 0 })
-  })
-
-  afterEach(() => {
-    stopUsageRollupCron()
   })
 
   describe('rollupUsageEventsTo5Min', () => {
@@ -198,72 +192,6 @@ describe('usageRollupCron', () => {
       expect(sql).toMatch(/SUM\(f\.cache_write_tokens\)::bigint/i)
       expect(sql).toMatch(/cache_read_tokens\s*=\s*EXCLUDED\.cache_read_tokens/i)
       expect(sql).toMatch(/cache_write_tokens\s*=\s*EXCLUDED\.cache_write_tokens/i)
-    })
-  })
-
-  describe('startUsageRollupCron', () => {
-    beforeEach(() => {
-      vi.useFakeTimers()
-    })
-    afterEach(() => {
-      stopUsageRollupCron()
-      vi.useRealTimers()
-    })
-
-    it('does not fire any rollup before the first interval elapses', () => {
-      const spy5 = vi.fn().mockResolvedValue({ rowCount: 0 })
-      const spyH = vi.fn().mockResolvedValue({ rowCount: 0 })
-      const spyD = vi.fn().mockResolvedValue({ rowCount: 0 })
-      vi.doMock('../src/services/usageRollupCron.js', async () => {
-        const actual = await vi.importActual<typeof import('../src/services/usageRollupCron.js')>(
-          '../src/services/usageRollupCron.js'
-        )
-        return {
-          ...actual,
-          rollupUsageEventsTo5Min: spy5,
-          rollupUsage5MinToHourly: spyH,
-          rollupUsageHourlyToDaily: spyD,
-        }
-      })
-
-      startUsageRollupCron({
-        fiveMinIntervalMs: 60_000,
-        hourlyIntervalMs: 300_000,
-        dailyIntervalMs: 3_600_000,
-      })
-      // No timer ticks yet → no fires
-      expect(spy5).not.toHaveBeenCalled()
-      expect(spyH).not.toHaveBeenCalled()
-      expect(spyD).not.toHaveBeenCalled()
-    })
-
-    it('is idempotent — calling start twice does not double-schedule', () => {
-      startUsageRollupCron({
-        fiveMinIntervalMs: 60_000,
-        hourlyIntervalMs: 300_000,
-        dailyIntervalMs: 3_600_000,
-      })
-      // Second call should be a no-op (handles already set).
-      startUsageRollupCron({
-        fiveMinIntervalMs: 1_000,
-        hourlyIntervalMs: 1_000,
-        dailyIntervalMs: 1_000,
-      })
-      // Pure existence check — no exceptions, no observable side effect to assert beyond
-      // the fact that stop() (in afterEach) clears all three handles cleanly.
-      expect(true).toBe(true)
-    })
-
-    it('stop clears scheduled timers', () => {
-      startUsageRollupCron({
-        fiveMinIntervalMs: 60_000,
-        hourlyIntervalMs: 300_000,
-        dailyIntervalMs: 3_600_000,
-      })
-      stopUsageRollupCron()
-      // No throw; subsequent stop is a no-op.
-      stopUsageRollupCron()
-      expect(true).toBe(true)
     })
   })
 })

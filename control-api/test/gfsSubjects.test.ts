@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  type Principal,
   type SubjectsDb,
   isOperatorId,
   resolvePrincipalSubjects,
@@ -61,14 +60,6 @@ describe('resolvePrincipalSubjects', () => {
     const subjects = await resolvePrincipalSubjects(db, { type: 'host', id: 'mcp-host/standalone' })
     expect(subjects).toEqual(new Set(['host:mcp-host/standalone']))
     expect(queries).toHaveLength(0)
-  })
-
-  it('only user/host are valid principals (operator/team can never be a token sub)', () => {
-    // Compile-time guarantee: the Principal type admits only user/host. These
-    // assignments must type-check; operator/team would be a type error.
-    const u: Principal = { type: 'user', id: 'u1' }
-    const h: Principal = { type: 'host', id: 'h1' }
-    expect(u.type === 'user' && h.type === 'host').toBe(true)
   })
 })
 

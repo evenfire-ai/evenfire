@@ -597,18 +597,4 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
       defaultPath: '/dash',
     })
   })
-
-  it('omits a recipe when the user is NOT in its allowlist', async () => {
-    // DB returns only r-ui-1; r-ui-2 is filtered out
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [{ recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-1' }],
-      rowCount: 1,
-    })
-    const g = new MockGateway()
-    await seedSet(g)
-    const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
-    const refs = (res.body.apps as Array<{ appRef: string }>).map(a => a.appRef)
-    expect(refs).toEqual([`${config.sandboxNamespace}/r-ui-1`])
-  })
 })

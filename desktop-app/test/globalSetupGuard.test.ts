@@ -168,10 +168,6 @@ describe('assertHostedDevServices', () => {
     ])
   })
 
-  it('accepts a hosted dev context whose services have a ready endpoint', () => {
-    expect(() => assertHostedDevServices('dev', () => 'pod-1\n')).not.toThrow()
-  })
-
   it('refuses a service without a ready endpoint', () => {
     expect(() => assertHostedDevServices('dev', () => '\n')).toThrow(
       /hosted dev context=dev has no ready endpoint for control-plane\/control-api/

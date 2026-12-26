@@ -213,14 +213,4 @@ describe('validateApprovalConfig', () => {
     expect(summary).toContain('shell_exec=true')
     expect(summary).toContain('file_read=false')
   })
-
-  it('does not emit the audit log when tools is empty', () => {
-    const config: ApprovalConfig = {
-      defaultPolicy: 'channel_users',
-      channels: {},
-      // tools field absent
-    }
-    validateApprovalConfig(config, new Set(['http_request']), [])
-    expect(logSpy).not.toHaveBeenCalled()
-  })
 })

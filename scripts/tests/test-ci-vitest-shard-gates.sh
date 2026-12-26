@@ -26,7 +26,7 @@ WORKFLOW="${1:-$REPO_ROOT/.github/workflows/ci-public.yml}"
 cat >"$WORK/check.rb" <<'RUBY'
 require "yaml"
 
-SERVICES = { "desktop-app" => 4, "mcp-host" => 3, "control-api" => 3 }.freeze
+SERVICES = { "desktop-app" => 4, "mcp-host" => 4, "control-api" => 3 }.freeze
 PINNED = {
   "mcp-host" => {
     "PINNED_SUITES" => "gfsClient.retry429.test.ts logPayloadKeys.test.ts taskExecutor.test.ts",

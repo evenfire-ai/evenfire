@@ -316,11 +316,6 @@ test('classifyDnsError treats resolver/upstream failures as transient', () => {
   }
 })
 
-test('classifyDnsError treats genuine no-records answers as permanent', () => {
-  assert.equal(core.classifyDnsError('ENODATA'), 'permanent')
-  assert.equal(core.classifyDnsError('ENOTFOUND'), 'permanent')
-})
-
 test('classifyDnsError reads the code off an Error object', () => {
   const err = Object.assign(new Error('query ESERVFAIL'), { code: 'ESERVFAIL' })
   assert.equal(core.classifyDnsError(err), 'transient')

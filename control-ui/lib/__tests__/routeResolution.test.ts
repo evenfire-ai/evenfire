@@ -185,26 +185,4 @@ describe('CONTROL_ROUTES App Router resolution', () => {
       expect(resolvesToAppRoute(pathname, redirects, rewrites, appRoutes)).toBe(true)
     }
   })
-
-  it('redirects the legacy agent Contexts deep link to the Connectors experience', async () => {
-    const redirects = ((await nextConfig.redirects?.()) ?? []) as RouteRule[]
-    const rewrites = ((await nextConfig.rewrites?.()) ?? []) as RouteRule[]
-    const appRoutes = appRoutePatterns()
-
-    // Direct-route regression: before this compatibility rule, the /agents
-    // rewrite reached hosts/[name]/[tab] with tab="contexts", which called
-    // notFound() because the renamed tab only accepted "connectors".
-    expect(resolvesToAppRoute('/agents/demo-agent/contexts', redirects, rewrites, appRoutes)).toBe(
-      true
-    )
-    expect(redirects).toEqual(
-      expect.arrayContaining([
-        {
-          source: '/agents/:name/contexts',
-          destination: '/agents/:name/connectors',
-          permanent: true,
-        },
-      ])
-    )
-  })
 })

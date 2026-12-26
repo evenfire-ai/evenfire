@@ -76,15 +76,4 @@ test.describe('Desktop App — Agents', () => {
     const hasEmptyState = pageText?.toLowerCase().includes('no agent')
     expect(hasAgent || hasEmptyState).toBeTruthy()
   })
-
-  test('Agents page renders without errors', async () => {
-    // Check no error banners on the agents page
-    const errorBanner = page.locator(".error, [style*='#ff8ea7'], [style*='red']")
-    const errorCount = await errorBanner.count()
-    // Allow 0 errors — if there are errors, log them
-    if (errorCount > 0) {
-      const errorText = await errorBanner.first().textContent()
-      console.warn(`Agent page error: ${errorText}`)
-    }
-  })
 })

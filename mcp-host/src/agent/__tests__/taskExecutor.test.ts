@@ -48,7 +48,7 @@ import { OpenAIProvider } from '../../llm/openai'
 import { recordedResponse } from '../../llm/openaiFamily/__tests__/responsesFixtures'
 import { PromptCache } from '../../llm/promptCache'
 import { logger } from '../../logger'
-import type { Task, TaskError, TaskSource } from '../../queue/types'
+import type { Task, TaskError } from '../../queue/types'
 import { authorityBindingFromTrustedEdge } from '../../runtime/actionAuthority'
 import { resolveOfficialVisualDeliveryLimits } from '../../visualInput/deliveryLimits'
 import { VisualInputBudget } from '../../visualInput/policy'
@@ -2851,21 +2851,16 @@ describe('executionModeForSource (§6.3)', () => {
     expect(executionModeForSource('channel')).toBe('interactive')
   })
 
+  // The regression: `internal` fell through to 'interactive', so an `ask` took the
+  // suspension path and parked in pending_approval with no responder — the task
+  // hung. Not reachable today (createInternalTask has no production caller), which
+  // is exactly why the mapping needs pinning rather than the behaviour.
   it.each(['cron', 'internal'] as const)(
     'treats %s tasks as unattended so a guardrail ask fails safe to deny',
     source => {
       expect(executionModeForSource(source)).toBe('unattended')
     }
   )
-
-  // The regression: `internal` fell through to 'interactive', so an `ask` took the
-  // suspension path and parked in pending_approval with no responder — the task
-  // hung. Not reachable today (createInternalTask has no production caller), which
-  // is exactly why the mapping needs pinning rather than the behaviour.
-  it('never labels an autonomous source interactive', () => {
-    const autonomous: TaskSource[] = ['cron', 'internal']
-    expect(autonomous.map(executionModeForSource)).not.toContain('interactive')
-  })
 })
 
 describe('TaskExecutor Codex presentation wiring', () => {

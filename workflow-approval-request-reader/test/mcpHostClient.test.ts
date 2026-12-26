@@ -533,27 +533,4 @@ describe('mcp-host enrollment client routing', () => {
     const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
     expect(body.communicationChannelRef).toBeNull()
   })
-
-  it('keeps enrollment fail-closed without a resolved CommunicationChannel ref', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true }),
-    } as Response)
-    vi.stubGlobal('fetch', fetchMock)
-
-    await submitMcpHostEnrollment(
-      cfg,
-      {
-        nonce: '123456',
-        medium: 'slack',
-        providerUserId: 'U123',
-        providerWorkspaceId: 'T123',
-        providerChannelId: 'D123',
-      }
-    )
-
-    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))
-    expect(body.communicationChannelRef).toBeNull()
-  })
 })

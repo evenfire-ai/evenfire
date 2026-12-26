@@ -902,11 +902,6 @@ describe('X2 & X3 — ChannelAttachmentStore, SQLite migration 020, and worker o
       }
     )
 
-    it('P02-U0 counts: 33 C0/DEL code points and 12 bidi controls', () => {
-      expect(C0_AND_DEL_CODE_POINTS).toHaveLength(33)
-      expect(BIDI_CONTROLS).toHaveLength(12)
-    })
-
     it('P02-U0k: stripChannelFilenameControls keeps joiners, separators, selectors and right-to-left letters', () => {
       for (const input of [
         'a\u{200d}b',

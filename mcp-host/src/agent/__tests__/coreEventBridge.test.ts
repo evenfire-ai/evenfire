@@ -12,7 +12,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
-import type { AgentEvent, AgentEventType } from '../../core/types'
+import type { AgentEvent } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import { MessageQueue } from '../../queue/messageQueue'
 import { Task } from '../../queue/types'
@@ -376,49 +376,6 @@ describe('Gap 3 — task:completed via core SimpleEventEmitter', () => {
     expect(collected[0].type).toBe('task:failed')
 
     await agent.stop()
-  })
-})
-
-describe('Gap 3 — complete AgentEventType coverage via getCoreEvents()', () => {
-  it('should expose getCoreEvents() method that returns a SimpleEventEmitter', () => {
-    const queue = new MessageQueue()
-    const agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
-    const coreEvents = agent.getCoreEvents()
-
-    expect(coreEvents).toBeDefined()
-    expect(typeof coreEvents.emit).toBe('function')
-    expect(typeof coreEvents.on).toBe('function')
-    expect(typeof coreEvents.off).toBe('function')
-  })
-
-  it('should accept subscriptions for all 14 AgentEventType values', () => {
-    const queue = new MessageQueue()
-    const agent = new AgentStateMachine(queue, new TaskLifecycle(), { autoStart: false })
-    const coreEvents = agent.getCoreEvents()
-
-    const allTypes: AgentEventType[] = [
-      'state:changed',
-      'task:started',
-      'task:failed',
-      'task:failed',
-      'tool:called',
-      'tool:completed',
-      'tool:approval_needed',
-      'tool:approval_granted',
-      'tool:approval_denied',
-      'loop:iteration',
-      'loop:completed',
-      'safety:input_blocked',
-      'safety:output_sanitized',
-      'context:compacted',
-    ]
-
-    // Should not throw for any event type
-    for (const type of allTypes) {
-      const handler = vi.fn()
-      coreEvents.on(type, handler)
-      coreEvents.off(type, handler)
-    }
   })
 })
 

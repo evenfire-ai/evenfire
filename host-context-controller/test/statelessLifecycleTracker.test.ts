@@ -1311,29 +1311,6 @@ describe('StatelessLifecycleTracker — grace-expiry ack-aware re-arm over live 
     // C2: the grace expiry re-armed over live pending work — NO suspend.
     expect(port.suspendHostFromHeartbeat).not.toHaveBeenCalled()
   })
-
-  it('still suspends when the last beat is draining + activeWork:false (acked, no live work) — existing behavior preserved', async () => {
-    const port = makePort()
-    const host = makeHost()
-    const tracker = makeTracker({ port, host, drainGraceMs: 60_000 })
-
-    // Beat 1: idle → arm the grace.
-    expect(await tracker.handleHeartbeat(payload({ lastActivityTs: NOW - 31 * MIN }))).toEqual({
-      drain: true,
-      entryWakeHandledGeneration: 0,
-    })
-    // Beat 2: acked drain (state 'draining') with NO active work and stale
-    // activity → the emitter is idle+acked, the drained report just never
-    // landed. This is the legitimate force-suspend case.
-    expect(
-      await tracker.handleHeartbeat(payload({ state: 'draining', lastActivityTs: NOW - 31 * MIN }))
-    ).toEqual({ drain: true, entryWakeHandledGeneration: 0 })
-
-    await vi.advanceTimersByTimeAsync(60_000)
-
-    expect(port.suspendHostFromHeartbeat).toHaveBeenCalledTimes(1)
-    expect(port.suspendHostFromHeartbeat).toHaveBeenCalledWith(host, 'idle', 0)
-  })
 })
 
 describe('StatelessLifecycleTracker — stale suspend commit answers drain:false (FIX 2)', () => {

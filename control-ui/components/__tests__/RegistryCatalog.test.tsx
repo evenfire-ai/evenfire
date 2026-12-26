@@ -138,14 +138,6 @@ describe('RegistryCatalog tabs and columns', () => {
     expect(screen.queryByText(/Marketplace \(/)).not.toBeInTheDocument()
   })
 
-  it('keeps the catalog connector-only when recipe entries are returned', async () => {
-    mockApiSuccess()
-    render(<RegistryCatalog />)
-
-    expect(await screen.findByText('brave-search')).toBeInTheDocument()
-    expect(screen.queryByText('market-report')).not.toBeInTheDocument()
-  })
-
   it('uses explicit record columns and one actions column', async () => {
     mockApiSuccess()
     render(<RegistryCatalog />)

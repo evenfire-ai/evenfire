@@ -17,7 +17,6 @@ vi.mock('../src/services/pluginWorkloadSdkDb.js', async () => {
   return {
     ...actual,
     insertInvocation: vi.fn(),
-    failStaleInvocations: vi.fn(),
   }
 })
 
@@ -29,7 +28,6 @@ beforeEach(() => {
   vi.mocked(sdkDb.insertInvocation)
     .mockReset()
     .mockResolvedValue({ kind: 'inserted', invocation: {} as never })
-  vi.mocked(sdkDb.failStaleInvocations).mockReset().mockResolvedValue(0)
 })
 
 describe('recordInvocation — audit field inclusion/exclusion (plan §5.2, spec §16)', () => {
@@ -94,21 +92,5 @@ describe('recordInvocation — audit field inclusion/exclusion (plan §5.2, spec
 
   it('produces different hashes for different payloads', () => {
     expect(sdkDb.hashPayload({ a: 1 })).not.toBe(sdkDb.hashPayload({ a: 2 }))
-  })
-})
-
-describe('failStaleInvocations (plan §5.1 recovery)', () => {
-  it('is called with the 60s default stale timeout by the cron', async () => {
-    // The maintenance cron passes STALE_INVOCATION_TIMEOUT_SECONDS=60 directly
-    // to sdkDb.failStaleInvocations; verify the db function accepts an integer.
-    vi.mocked(sdkDb.failStaleInvocations).mockResolvedValue(0)
-    await sdkDb.failStaleInvocations(60)
-    expect(sdkDb.failStaleInvocations).toHaveBeenCalledWith(60)
-  })
-
-  it('returns the number of transitioned rows', async () => {
-    vi.mocked(sdkDb.failStaleInvocations).mockResolvedValue(3)
-    await expect(sdkDb.failStaleInvocations(120)).resolves.toBe(3)
-    expect(sdkDb.failStaleInvocations).toHaveBeenCalledWith(120)
   })
 })
