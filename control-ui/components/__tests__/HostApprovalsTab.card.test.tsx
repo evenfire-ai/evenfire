@@ -2263,6 +2263,36 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
+      it('Retry waits for the load that follows the failed save', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        const load = fake.hold({ method: 'GET', path: FOO_DETAIL })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        void put.arrived.then(() => put.respondWith(PUT_403.status, PUT_403.body))
+        const banner = await stopWith(() => fireEvent.click(radio('Manual')))
+        await act(async () => {
+          await load.arrived
+        })
+
+        const retry = within(banner).getByRole('button', { name: RETRY_LABEL })
+        expect(retry).toBeDisabled()
+        await act(async () => {
+          fireEvent.click(retry)
+        })
+        expect(writes(fake).map(entry => entry.response?.status)).toEqual([403])
+        expect(detailLoads(fake).map(entry => entry.delivered)).toEqual([true, false])
+
+        await act(async () => {
+          load.deliverNow()
+        })
+        await waitFor(() => expect(retry).toBeEnabled())
+        await act(async () => {
+          fireEvent.click(retry)
+        })
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => entry.response?.status)).toEqual([403, 200])
+        tab.unmount()
+      })
+
       it("reconfirm (row B5): the dialog asks again with the lines and the cells of the write's own pair", async () => {
         // No scenario reaches it (step 4 leaves the lines unchanged; spec row
         // B5, hardening), so the save answers it here. Its pair differs from
