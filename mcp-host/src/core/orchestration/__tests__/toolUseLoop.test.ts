@@ -1896,20 +1896,6 @@ describe('runToolUseLoop — llm_in_progress heartbeat', () => {
       vi.useRealTimers()
     }
   })
-
-  it('does not emit heartbeats when progressReporter is absent', async () => {
-    const reasoning = createMockReasoning([{ type: 'text', content: 'Fast.' }])
-    const config = buildLoopConfig({
-      reasoning,
-      toolRegistry: createMockRegistry([]),
-      safety: new BasicSafety(),
-      events: new SimpleEventEmitter(),
-      conversation: makeFakeConversation(),
-    })
-
-    const result = await runToolUseLoop(config, [{ role: 'user', content: 'Go' }])
-    expect(result.type).toBe('response')
-  })
 })
 
 // ─── extractInputPreview Tests ────────────────────────────

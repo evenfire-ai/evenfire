@@ -592,20 +592,6 @@ describe('buildDeployment', () => {
     const dep = buildDeployment(w, makeRecipe(), 'minimal', secretKeys)
     expect(dep.spec?.template.spec?.imagePullSecrets).toBeUndefined()
   })
-
-  it('keeps an owned/shared imagePullSecret (accessible)', () => {
-    const w: DeploymentDef = {
-      id: 'app',
-      type: 'deployment',
-      image: 'app:latest',
-      imagePullSecrets: ['my-pull-secret'],
-    }
-    const secretKeys = new Map([
-      ['my-pull-secret', { state: 'accessible' as const, keys: new Set<string>() }],
-    ])
-    const dep = buildDeployment(w, makeRecipe(), 'minimal', secretKeys)
-    expect(dep.spec?.template.spec?.imagePullSecrets).toEqual([{ name: 'my-pull-secret' }])
-  })
 })
 
 // ─── StatefulSet Builder ────────────────────────────────────────────

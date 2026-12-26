@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  StepPhase,
-  WorkflowPhase,
-  isTerminalStepPhase,
-  isTerminalWorkflowPhase,
-} from '../../../src/workflow/types'
+import { isTerminalStepPhase, isTerminalWorkflowPhase } from '../../../src/workflow/types'
 
 describe('Workflow Phase Types', () => {
   describe('isTerminalWorkflowPhase', () => {
@@ -46,26 +41,6 @@ describe('Workflow Phase Types', () => {
     })
     it('returns false for running', () => {
       expect(isTerminalStepPhase('running')).toBe(false)
-    })
-  })
-
-  describe('Phase enum completeness', () => {
-    it('workflow phases are exactly 7 values', () => {
-      const phases: WorkflowPhase[] = [
-        'pending',
-        'initializing',
-        'running',
-        'recovering',
-        'completed',
-        'failed',
-        'cancelled',
-      ]
-      expect(phases).toHaveLength(7)
-    })
-
-    it('step phases are exactly 5 values', () => {
-      const phases: StepPhase[] = ['pending', 'running', 'completed', 'failed', 'skipped']
-      expect(phases).toHaveLength(5)
     })
   })
 })

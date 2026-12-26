@@ -67,9 +67,4 @@ describe('control-api llm catalog auto-enable caps config', () => {
       })
     }
   }
-
-  it('no longer carries an auto-enable switch', async () => {
-    const config = await loadConfigWith({})
-    expect('llmCatalogAutoEnableEnabled' in config).toBe(false)
-  })
 })

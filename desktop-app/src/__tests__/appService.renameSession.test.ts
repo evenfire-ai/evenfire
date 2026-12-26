@@ -46,15 +46,6 @@ describe('AppService.renameSession (spec 15 Fase B)', () => {
     )
   })
 
-  it('does not accept a renderer hostRefs fleet — token is scoped to the single host', async () => {
-    const { service, issueRpcTokenForHostRefs, rpcClient } = renameService()
-    rpcClient.renameSession.mockResolvedValue({ title: 'x' })
-    // The method signature carries an optional hostRefs, but the ipc handler never
-    // forwards one; default is [hostRef].
-    await service.renameSession('chatllm', 'chatllm', 'chat-1', 'x')
-    expect(issueRpcTokenForHostRefs).toHaveBeenCalledWith(['host:session:write'], ['chatllm'])
-  })
-
   it('re-mints the token and retries once on a 401 token lapse', async () => {
     const { service, issueRpcTokenForHostRefs, rpcClient } = renameService()
     rpcClient.renameSession

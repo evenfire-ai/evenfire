@@ -33,11 +33,6 @@ afterEach(() => {
 })
 
 describe('channel-reader config — basic properties', () => {
-  it('devMode is false by default', async () => {
-    const { config } = await import('../src/config.js')
-    expect(config.devMode).toBe(false)
-  })
-
   it('devMode is true when CLERUM_DEV_MODE=true', async () => {
     process.env.CLERUM_DEV_MODE = 'true'
     const { config } = await import('../src/config.js')

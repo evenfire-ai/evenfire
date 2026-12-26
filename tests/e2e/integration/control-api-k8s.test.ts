@@ -54,12 +54,6 @@ describe('control-api — /health', () => {
 })
 
 describe('control-api — admin auth', () => {
-  it('POST /api/v1/admin/auth/login returns token on valid credentials', async () => {
-    if (!controlApiUp) return
-
-    expect(typeof adminToken === 'string').toBe(true)
-  })
-
   it('POST /api/v1/admin/auth/login returns 401 on wrong password', async () => {
     if (!controlApiUp) return
 

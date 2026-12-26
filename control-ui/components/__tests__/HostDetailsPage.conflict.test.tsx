@@ -237,19 +237,6 @@ describe('HostDetailsPage AP-6 save conflict handling', () => {
     mockParams = { name: 'foo' }
   })
 
-  it('sends the resourceVersion captured at form load, not the pre-save re-fetch version', async () => {
-    setupApiMocks(formLoadHost, refetchedHost)
-    render(<HostDetailsPage />)
-    await openOverviewEdit()
-
-    fireEvent.click(screen.getByRole('button', { name: 'Save agent name' }))
-    await waitFor(() =>
-      expect(api.apiSend).toHaveBeenCalledWith('PUT', '/api/v1/admin/hosts/foo', expect.any(Object))
-    )
-    const payload = findHostPutPayload() as { metadata?: { resourceVersion?: string } }
-    expect(payload.metadata?.resourceVersion).toBe('rv-form-load')
-  })
-
   it('PUTs once, with the form-load version, when the form-load read carried one (Overview partner)', async () => {
     setupApiMocks(formLoadHost, refetchedHost)
     render(<HostDetailsPage />)

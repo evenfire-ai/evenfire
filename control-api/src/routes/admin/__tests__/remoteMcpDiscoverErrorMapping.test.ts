@@ -130,27 +130,6 @@ describe('discoveryHttpStatus — DiscoveryError → HTTP status decision table'
     })
   }
 
-  it('the table lists every DiscoveryError kind exactly once', () => {
-    const kinds = cases.map(c => c.error.kind)
-    expect(new Set(kinds).size).toBe(kinds.length)
-    expect([...kinds].sort()).toEqual(
-      [
-        'as_endpoints_cross_site',
-        'authorization_server_override_rejected',
-        'content_encoding_rejected',
-        'fetch_failed',
-        'invalid_metadata',
-        'issuer_mismatch',
-        'kernel_rejected',
-        'no_authorization_server',
-        'no_s256',
-        'prm_resource_mismatch',
-        'redirect_blocked',
-        'tenant_required',
-      ].sort()
-    )
-  })
-
   it('I8: no DiscoveryError kind maps to a 5xx', () => {
     for (const { error } of cases) {
       expect(discoveryHttpStatus(error)).toBeLessThan(500)

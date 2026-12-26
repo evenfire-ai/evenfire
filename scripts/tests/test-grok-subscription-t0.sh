@@ -281,7 +281,6 @@ run_group "grok-catalog-projection" "packages/codex-catalog-projection" \
 # check below fails when a proxy test file is added without being listed here.
 run_group "grok-llm-proxy" "grok-llm-proxy" \
   "test/abortWhenClientDisconnects.test.ts" \
-  "test/approvedToolsUpstream.test.ts" \
   "test/bindLoopbackSetup.test.ts" \
   "test/bodyAdmission.test.ts" \
   "test/bodyBudget.test.ts" \

@@ -12,12 +12,6 @@ describe('config.removedStatelessCommunicationChannelPolicy', () => {
     expect(config.channelsNamespace).toBe('channels')
   })
 
-  it('does not derive channel behavior from the cron policy flag', async () => {
-    process.env.CLERUM_STATELESS_ALLOW_CRON_MANAGE = 'true'
-    const { config } = await import('../src/config')
-    expect(config.channelsNamespace).toBe('channels')
-  })
-
   it('fails closed when wake_on_interaction is configured', async () => {
     process.env.CLERUM_STATELESS_COMMUNICATION_CHANNEL_POLICY = 'wake_on_interaction'
     await expect(import('../src/config')).rejects.toThrow(/no longer supported/)

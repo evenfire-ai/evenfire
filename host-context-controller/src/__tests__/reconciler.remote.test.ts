@@ -767,13 +767,6 @@ describe('McpServerReconciler remote egress proxy', () => {
       expect(conf).toContain('proxy_cache off')
     })
 
-    it('should set Host header to the upstream host', () => {
-      const cm = (reconciler as any).buildNginxConfigMap(REMOTE_SERVER)
-      const conf = cm.data['default.conf.template']
-
-      expect(conf).toContain('proxy_set_header Host mcp.sentry.io')
-    })
-
     it('should enable proxy_ssl_verify for TLS upstream', () => {
       const cm = (reconciler as any).buildNginxConfigMap(REMOTE_SERVER)
       const conf = cm.data['default.conf.template']

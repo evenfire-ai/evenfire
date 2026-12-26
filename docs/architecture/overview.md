@@ -1211,14 +1211,14 @@ To add a new MCP server to the platform:
 
 ### MCP Server Testing
 
-The MCP servers maintain comprehensive test coverage validating CRD configuration, API interactions, MCP protocol operations, and Kubernetes resource generation.
+The Airtable and MongoDB tests validate the checked-in manifests: CRD configuration, environment mapping, secret references and egress bindings. They do not exercise the API or MCP behaviour of the servers.
 
 #### Test Coverage
 
 | Metric               | Value         |
 | -------------------- | ------------- |
-| **Total Test Files** | 8 files       |
-| **Total Unit Tests** | ~110 tests    |
+| **Total Test Files** | 3 files       |
+| **Total Unit Tests** | ~107 tests    |
 | **Test Framework**   | Vitest 4.0.18 |
 | **Environment**      | Node.js 24.x+ |
 
@@ -1226,26 +1226,19 @@ The MCP servers maintain comprehensive test coverage validating CRD configuratio
 
 Tests are organized by server type and coverage area:
 
-**Airtable MCP Server (4 test files, ~40 tests)**
+**Airtable MCP Server (2 test files, ~50 tests)**
 
 - `airtable.config.test.ts` - CRD specification validation
-- `airtable.api.test.ts` - Airtable API mocking and interactions
-- `airtable.mcp.test.ts` - MCP protocol operations (tools/list, tools/call)
-- `airtable.k8s.test.ts` - Kubernetes resource generation
+- `airtable.k8s.test.ts` - Mapping of the CRD to a Deployment, egress bindings
 
-**MongoDB MCP Server (4 test files, ~70 tests)**
+**MongoDB MCP Server (1 test file, ~57 tests)**
 
 - `mongodb.config.test.ts` - CRD specification validation
-- `mongodb.connection.test.ts` - MongoDB connection handling
-- `mongodb.mcp.test.ts` - MCP protocol operations
-- `mongodb.statefulset.test.ts` - StatefulSet resource generation
 
 #### Test Categories
 
 1. **Configuration Tests** - Validate CRD specs, environment mappings, resource requirements, and secret references
-2. **API Tests** - Mock external API interactions, error handling, and data transformation
-3. **MCP Protocol Tests** - Validate MCP tools/list, tools/call, parameter validation, and response formatting
-4. **Kubernetes Tests** - Validate Deployment, Service, and StatefulSet resource generation
+2. **Kubernetes Tests** - Validate the mapping of the Airtable CRD to a Deployment and its egress bindings
 
 #### Running Tests
 

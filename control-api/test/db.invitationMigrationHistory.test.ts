@@ -23,13 +23,4 @@ describe('invitation migration registry', () => {
     const versions = CONTROL_API_MIGRATIONS.map(migration => migration.version)
     expectWithdrawnInvitationTtlMigrationsToBeAbsent(versions)
   })
-
-  it('allows the unrelated migration introduced by PR #1197 after the current dev sequence', async () => {
-    const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
-    const versions = CONTROL_API_MIGRATIONS.map(migration => migration.version)
-    const candidateVersions = [...versions, '0130_password_login_success_admission']
-
-    expect(candidateVersions).toContain('0130_password_login_success_admission')
-    expectWithdrawnInvitationTtlMigrationsToBeAbsent(candidateVersions)
-  })
 })

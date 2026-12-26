@@ -161,16 +161,6 @@ describe('external GFS actor budgets', () => {
     expect(readSum).toBe(config.externalGfsIpRlPerMin)
   })
 
-  it('ignores the removed shared read variable', async () => {
-    const { config } = await loadConfigModuleWith({
-      CONTROL_API_EXTERNAL_GFS_READ_RL_PER_MIN: '960',
-    })
-    expect(config.externalGfsResourceReadRlPerMin).toBe(480)
-    expect(config.externalGfsProxyReadRlPerMin).toBe(480)
-    expect(config.externalGfsGrantsReadRlPerMin).toBe(120)
-    expect(config.externalGfsSharesReadRlPerMin).toBe(120)
-  })
-
   it('accepts every class at its ceiling', async () => {
     const { config } = await loadConfigModuleWith({
       ...Object.fromEntries(

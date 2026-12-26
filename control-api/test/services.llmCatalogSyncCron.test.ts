@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CatalogSyncResult } from '../src/services/llmCatalogSync.js'
 import {
   LLM_CATALOG_SYNC_FIRST_RUN_JITTER_MS,
-  type LlmCatalogSyncCronDeps,
   runLlmCatalogSyncTick,
   startLlmCatalogSyncCron,
   stopLlmCatalogSyncCron,
@@ -310,16 +309,6 @@ describe('startLlmCatalogSyncCron', () => {
     expect(timeoutSpy).toHaveBeenCalledTimes(1)
     expect(intervalSpy).toHaveBeenCalledTimes(1)
     expect(sync).toHaveBeenCalledTimes(2) // one first run + one interval tick
-  })
-
-  it('requires an injected sync (compile-time)', () => {
-    // #654: the sync now needs a ConfigMap materializer and the cron has no
-    // gateway, so a default here could only be a call the sync would reject.
-    // The guarantee is the TYPE, not a runtime branch — hence no assertion on
-    // behaviour, only that omitting `sync` fails to compile.
-    // @ts-expect-error `sync` is required
-    const missingSync: LlmCatalogSyncCronDeps = { connector: makeLockPool({ held: false }, []) }
-    expect(missingSync.connector).toBeDefined()
   })
 })
 

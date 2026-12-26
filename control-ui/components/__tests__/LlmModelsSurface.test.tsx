@@ -83,17 +83,6 @@ describe('LlmModelsSurface', () => {
     expect(screen.queryByRole('tab', { name: 'Codex subscription' })).not.toBeInTheDocument()
   })
 
-  it('hides the Codex subscription deep link when Control API capability is absent', async () => {
-    render(
-      <ToastProvider>
-        <LlmModelsSurface activeTab="catalog" />
-      </ToastProvider>
-    )
-
-    expect(await screen.findByText('Model catalog')).toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: 'Codex subscription' })).not.toBeInTheDocument()
-  })
-
   it('never shows a Codex subscription tab on LLM Models', async () => {
     render(
       <ToastProvider>

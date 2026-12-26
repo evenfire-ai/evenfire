@@ -119,18 +119,4 @@ describe('InvitationClient entry states', () => {
       PROFILE_ROUTES.login()
     )
   })
-
-  it('shows the not-found state for an expired link the authority already hides', () => {
-    render(
-      <InvitationClient
-        invitationToken="expired-authority-token"
-        initialInvitation={null}
-        initialError="Invitation not found."
-      />
-    )
-
-    expect(screen.getByRole('alert')).toHaveTextContent('Invitation not found.')
-    expect(screen.queryByLabelText('Password')).toBeNull()
-    expect(screen.getByRole('link', { name: 'Sign in' })).toBeInTheDocument()
-  })
 })

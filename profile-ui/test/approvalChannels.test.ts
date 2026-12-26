@@ -390,20 +390,6 @@ test('lifecycle: disabling both accounts empties the picker (scenario 4)', () =>
   assert.equal(active.length, 0)
 })
 
-test('lifecycle: preferredAccountOptionLabel handles telegram with and without a channel id', () => {
-  const withChannel = telegramAccount('tg-a', '424242', '424242')
-  const withoutChannel = telegramAccount('tg-b', '424243', null)
-
-  assert.equal(
-    preferredAccountOptionLabel(withChannel),
-    'Telegram conversation · Telegram · Telegram chat · Bot handle unavailable'
-  )
-  assert.equal(
-    preferredAccountOptionLabel(withoutChannel),
-    'Telegram conversation · Telegram · Telegram chat · Bot handle unavailable'
-  )
-})
-
 const linkedIdentity: WorkflowApprovalMediumIdentity = {
   id: '6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c',
   medium: 'slack',

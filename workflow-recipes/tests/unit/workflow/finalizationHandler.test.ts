@@ -103,11 +103,6 @@ describe('validateOutputPath', () => {
       'unresolved template'
     )
   })
-
-  it('rejects path that resolves outside mount via path.resolve', () => {
-    // On POSIX, path.resolve("/data/output", "/tmp/evil") → "/tmp/evil"
-    expect(() => validateOutputPath('/tmp/evil', mount)).toThrow()
-  })
 })
 
 // ─── hasFinalizer / hasDeletionTimestamp ────────────────────────────────

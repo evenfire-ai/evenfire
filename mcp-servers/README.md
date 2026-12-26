@@ -28,17 +28,12 @@ mcp-servers/
 │   ├── example.secret.yaml     # Secret template
 │   └── __tests__/              # Test suite
 │       ├── airtable.config.test.ts
-│       ├── airtable.api.test.ts
-│       ├── airtable.mcp.test.ts
 │       └── airtable.k8s.test.ts
 ├── mongodb/                     # MongoDB MCP server
 │   ├── mcpserver.yaml          # CRD specification
 │   ├── example.secret.yaml     # Secret template
 │   └── __tests__/              # Test suite
-│       ├── mongodb.config.test.ts
-│       ├── mongodb.connection.test.ts
-│       ├── mongodb.mcp.test.ts
-│       └── mongodb.statefulset.test.ts
+│       └── mongodb.config.test.ts
 ├── web-search/                  # Web Search MCP server (first-party src/ + Dockerfile)
 ├── playwright/                  # Playwright MCP server (upstream image + CRD spec)
 ├── doc-generator/               # Doc Generator MCP server (first-party src/ + Dockerfile)
@@ -259,32 +254,27 @@ See the [Testing — Troubleshooting](#troubleshooting-1) section below.
 
 ## Testing
 
-Complete guide for testing the MCP servers (Airtable, MongoDB) in the Clerum project. The test suite validates CRD configuration, Kubernetes resource generation, MCP protocol operations, and API interactions. Tests are organized by server type and cover both unit and integration scenarios.
+Complete guide for testing the MCP servers (Airtable, MongoDB) in the Clerum project. The test suite validates the checked-in manifests of each server: CRD configuration, environment mapping, secret references and egress bindings. It does not exercise the API or MCP behaviour of the servers. Tests are organized by server type.
 
 ### Test Statistics
 
-| Metric               | Value                                  |
-| -------------------- | -------------------------------------- |
-| **Total Test Cases** | 343 unit tests                         |
-| **Test Framework**   | Vitest 4.0.18                          |
-| **Test Environment** | Node.js                                |
-| **Coverage**         | Configuration, API, MCP, K8s resources |
+| Metric               | Value                        |
+| -------------------- | ---------------------------- |
+| **Total Test Cases** | 107 unit tests               |
+| **Test Framework**   | Vitest 4.0.18                |
+| **Test Environment** | Node.js                      |
+| **Coverage**         | Configuration, K8s resources |
 
 ### Test Files by Server
 
 **Airtable**
 
 - `airtable.config.test.ts` — CRD and configuration validation
-- `airtable.api.test.ts` — Airtable API mocking and interactions
-- `airtable.mcp.test.ts` — MCP protocol operations
-- `airtable.k8s.test.ts` — Kubernetes resource generation
+- `airtable.k8s.test.ts` — Mapping of the CRD to a Deployment, egress bindings
 
 **MongoDB**
 
 - `mongodb.config.test.ts` — CRD and configuration validation
-- `mongodb.connection.test.ts` — MongoDB connection handling
-- `mongodb.mcp.test.ts` — MCP protocol operations
-- `mongodb.statefulset.test.ts` — StatefulSet resource generation
 
 ### Prerequisites
 

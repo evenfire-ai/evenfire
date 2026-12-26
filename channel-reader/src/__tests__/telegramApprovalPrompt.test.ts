@@ -1161,24 +1161,6 @@ describe('the Telegram group sentences equal the shared fixture', () => {
     expect(telegramGroupApprovalCommands(fixture.botUsername)).toEqual(fixture.commands)
   })
 
-  it('the fallback prompt in a supergroup ends with the fixture tool sentence', async () => {
-    const h = await harness()
-    const prompt = await triggerThroughStream(
-      h,
-      'telegram',
-      () => {
-        const msg = buildThrough(
-          BOT_A,
-          update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_A) })
-        )
-        if (!msg) throw new Error('the trigger was dropped by the producer')
-        return h.reader.handleMessages([msg])
-      },
-      { requestId: 'req-fallback', userId: 'user-fixture', serverText: null }
-    )
-    expect(prompt.content.endsWith(` requires approval. ${fixture.toolSentence}`)).toBe(true)
-  })
-
   it('the fallback prompt in a supergroup with no bot username ends with the fixture buttons sentence', async () => {
     const h = await harness()
     const prompt = await triggerThroughStream(

@@ -255,19 +255,6 @@ describe('LlmDiscoveryPanel merged lifecycle workflow', () => {
     expect(cssRuleBody(selector)).toMatch(/\bpadding-left:\s*var\(--cu-space-2\)/)
   })
 
-  it('does not render a dedicated stale-model management section', () => {
-    render(
-      <LlmDiscoveryPanel
-        items={[reviewModel, staleModel]}
-        loading={false}
-        onRefresh={vi.fn().mockResolvedValue(undefined)}
-      />
-    )
-
-    expect(screen.queryByText(/Stale models/)).toBeNull()
-    expect(screen.queryByRole('button', { name: /Anthropic stale models/ })).toBeNull()
-  })
-
   it('keeps the sync status when an older mount-time status request resolves afterwards', async () => {
     let resolveInitialStatus!: (value: Awaited<ReturnType<typeof api.getDiscoveryStatus>>) => void
     vi.mocked(api.getDiscoveryStatus).mockReset()

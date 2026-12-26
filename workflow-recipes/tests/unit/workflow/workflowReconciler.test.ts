@@ -686,13 +686,6 @@ describe('WorkflowReconciler — reconcile loop', () => {
     vi.unstubAllGlobals()
   })
 
-  it('returns a result with a defined phase on fresh reconcile', async () => {
-    const reconciler = new WorkflowReconciler(deps)
-    const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', makeSpec())
-    expect(result.phase).toBeDefined()
-    expect(typeof result.phase).toBe('string')
-  })
-
   it('registers fresh agentic parent infrastructure as active while it waits for a triggered run', async () => {
     const reconciler = new WorkflowReconciler(deps)
     const result = await reconciler.reconcile('test-wf', 'uid-123', 'sandbox-recipes', makeSpec())

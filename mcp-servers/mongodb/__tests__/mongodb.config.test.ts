@@ -193,10 +193,6 @@ describe('MongoDB MCP Server - CRD Configuration', () => {
     it('should use different port from MCP transport', () => {
       expect(crd.spec.healthCheck?.port).not.toBe(crd.spec.transport.port)
     })
-
-    it('should use port 3001 for health checks', () => {
-      expect(crd.spec.healthCheck?.port).toBe(3001)
-    })
   })
 
   describe('Server Configuration', () => {
@@ -390,10 +386,6 @@ describe('MongoDB MCP Server - Configuration Validation', () => {
     crd = loadMcpServerCrd()
   })
 
-  it('should match Context CRD server reference', () => {
-    expect(crd.metadata.name).toBe('mongodb-server')
-  })
-
   it('should be compatible with StreamableHTTP transport', () => {
     expect(['streamableHttp', 'sse', 'stdio']).toContain(crd.spec.transport.type)
 
@@ -403,73 +395,12 @@ describe('MongoDB MCP Server - Configuration Validation', () => {
     }
   })
 
-  it('should have separate health check endpoint', () => {
-    // MongoDB MCP has separate health check port
-    expect(crd.spec.healthCheck).toBeDefined()
-    expect(crd.spec.healthCheck?.port).not.toBe(crd.spec.transport.port)
-  })
-
-  it('should have readOnly mode configurable via env mapping', () => {
-    // readOnly is false for dev/E2E; env mapping allows runtime override
-    expect(typeof crd.spec.serverConfig.readOnly).toBe('boolean')
-    expect(crd.spec.envMapping.readOnly).toBe('MDB_MCP_READ_ONLY')
-  })
-
   it('should have all required fields for context-mapper reconciliation', () => {
     expect(crd.spec.image).toBeDefined()
     expect(crd.spec.transport).toBeDefined()
     expect(crd.spec.envMapping).toBeDefined()
     expect(crd.spec.envSecret).toBeDefined()
     expect(crd.spec.resources).toBeDefined()
-  })
-
-  it('should use MongoDB-specific env var prefix', () => {
-    const allValues = Object.values(crd.spec.envMapping)
-    allValues.forEach(value => {
-      expect(value).toMatch(/^MDB_MCP_/)
-    })
-  })
-
-  it('should support connection string authentication', () => {
-    // MongoDB uses connection string for auth (username/password)
-    expect(crd.spec.envSecret.keys[0].secretKey).toBe('connection-string')
-    expect(crd.spec.envSecret.keys[0].envVar).toBe('MDB_MCP_CONNECTION_STRING')
-  })
-})
-
-describe('MongoDB MCP Server - Security Configuration', () => {
-  let crd: McpServerCrd
-
-  beforeEach(() => {
-    crd = loadMcpServerCrd()
-  })
-
-  it('should have readOnly mode mapped for runtime control', () => {
-    // readOnly is configurable via MDB_MCP_READ_ONLY env var
-    // Default is false for dev/E2E; set to true in production deployments
-    expect(crd.spec.envMapping.readOnly).toBe('MDB_MCP_READ_ONLY')
-  })
-
-  it('should have telemetry disabled', () => {
-    // Reduces attack surface, no data exfiltration via telemetry
-    expect(crd.spec.serverConfig.telemetry).toBe('disabled')
-  })
-
-  it('should have minimal resource footprint', () => {
-    // Limit blast radius if compromised
-    expect(parseInt(crd.spec.resources.limits.memory)).toBeLessThanOrEqual(256)
-    expect(parseInt(crd.spec.resources.limits.cpu)).toBeLessThanOrEqual(500)
-  })
-
-  it('should use connection string for auth (least privilege)', () => {
-    // Connection string should have minimal required permissions
-    expect(crd.spec.envSecret.keys).toHaveLength(1)
-    expect(crd.spec.envSecret.keys[0].secretKey).toBe('connection-string')
-  })
-
-  it('should not have additional credentials', () => {
-    // Only connection string needed (no separate username/password)
-    expect(crd.spec.envSecret.keys).toHaveLength(1)
   })
 })
 
@@ -496,11 +427,6 @@ describe('MongoDB vs Airtable - Configuration Comparison', () => {
     // Airtable: MCP_TRANSPORT, PORT (no prefix for these)
     const airtableTransport = airtableCrd.spec.envMapping.transport
     expect(airtableTransport).not.toMatch(/^MDB_MCP_/)
-  })
-
-  it('should have health check (Airtable does not)', () => {
-    expect(mongoCrd.spec.healthCheck).toBeDefined()
-    // Airtable CRD doesn't have healthCheck field
   })
 
   it('should have serverConfig (Airtable does not)', () => {

@@ -186,16 +186,6 @@ describe('SignalPoller', () => {
   })
 
   describe('stop()', () => {
-    it('clears interval timer', () => {
-      const poller = makePoller(
-        vi.fn().mockResolvedValue({ ok: true, json: async () => ({ signals: [] }) })
-      )
-      const stop = poller.pollSignals(() => {})
-      stop()
-      // No assertion needed — just verify no error on double stop
-      poller.stop()
-    })
-
     it('preserves pendingSignals after stop so coordinator can drain them', () => {
       // stop() intentionally does NOT clear pendingSignals — a cancel/approval signal
       // received just before shutdown must remain readable by the coordinator loop.

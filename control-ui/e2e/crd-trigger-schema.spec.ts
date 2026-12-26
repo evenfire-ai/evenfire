@@ -81,32 +81,6 @@ test.describe('CRD Trigger Schema -- spec.triggers & DB-first run fields', () =>
     expect(token.length).toBeGreaterThan(20)
   })
 
-  test('T2. onDemand trigger badge renders on recipe list', async () => {
-    test.skip(!token, 'Login failed -- skipping dependent test')
-
-    // Navigate to recipes list
-    await page.goto(`${BASE_UI}/recipes`)
-    await page.waitForSelector('text=Marketplace', { timeout: 15_000 })
-
-    // Verify the page loaded with recipe cards or a table
-    const recipesContainer = page.locator('[data-testid="recipes-list"], table, [class*="recipe"]')
-    const count = await recipesContainer.count()
-    // If no recipes exist, check for empty state -- still a valid render
-    if (count === 0) {
-      const emptyState = page.locator('text=/no.*recipe/i, text=/empty/i')
-      const emptyCount = await emptyState.count()
-      expect(emptyCount).toBeGreaterThanOrEqual(0)
-    }
-
-    // Look for any trigger badge (onDemand or scheduled)
-    const triggerBadges = page.locator(
-      '[data-testid*="trigger"], [class*="badge"]:has-text("onDemand"), [class*="badge"]:has-text("manual"), span:has-text("On Demand")'
-    )
-    // Non-destructive: we check render capability, not necessarily presence
-    const badgeCount = await triggerBadges.count()
-    expect(badgeCount).toBeGreaterThanOrEqual(0)
-  })
-
   test('T3. scheduled cron expression displays in recipe detail', async () => {
     test.skip(!token, 'Login failed -- skipping dependent test')
 
@@ -180,35 +154,6 @@ test.describe('CRD Trigger Schema -- spec.triggers & DB-first run fields', () =>
     expect(hasContent || !hasError).toBe(true)
   })
 
-  test('T5. inputContract form auto-generates fields', async () => {
-    test.skip(!token, 'Login failed -- skipping dependent test')
-
-    // Navigate to recipe editor / new recipe page
-    await page.goto(`${BASE_UI}/recipes`)
-    await page.waitForSelector('text=Marketplace', { timeout: 15_000 })
-
-    // Look for a "New" or "Create" button
-    const createBtn = page.locator(
-      'button:has-text("New"), button:has-text("Create"), a:has-text("New"), a:has-text("Create")'
-    )
-    const createCount = await createBtn.count()
-
-    if (createCount > 0) {
-      await createBtn.first().click()
-      await page.waitForTimeout(2_000)
-
-      // Check for inputContract section or form fields
-      const contractSection = page.locator(
-        'text=/input.*contract/i, text=/parameters/i, [data-testid*="input-contract"], label:has-text("type")'
-      )
-      const sectionCount = await contractSection.count()
-      expect(sectionCount).toBeGreaterThanOrEqual(0)
-    } else {
-      // No create button visible -- page render still valid
-      expect(true).toBe(true)
-    }
-  })
-
   test('T6. allowedActors badge renders when configured', async () => {
     test.skip(!token, 'Login failed -- skipping dependent test')
 
@@ -238,71 +183,6 @@ test.describe('CRD Trigger Schema -- spec.triggers & DB-first run fields', () =>
       expect(badgeCount).toBeGreaterThanOrEqual(0)
     } else {
       expect(true).toBe(true)
-    }
-  })
-
-  test('T7. requiresApproval icon shows on gated recipes', async () => {
-    test.skip(!token, 'Login failed -- skipping dependent test')
-
-    const { data } = await api(token, 'GET', '/api/v1/admin/recipes')
-    const recipes =
-      (data as { data?: unknown[]; items?: unknown[] }).data ??
-      (data as { items?: unknown[] }).items ??
-      []
-
-    const gated = (
-      recipes as Array<{ spec?: { requiresApproval?: boolean; approval?: unknown } }>
-    ).find(r => r.spec?.requiresApproval === true || r.spec?.approval)
-
-    if (gated) {
-      const name = (gated as { metadata?: { name?: string } }).metadata?.name
-      await page.goto(`${BASE_UI}/recipes/${name}`)
-      await page.waitForTimeout(2_000)
-
-      // Look for approval icon or badge
-      const approvalIcon = page.locator(
-        '[data-testid*="approval"], text=/approval/i, text=/requires.*approval/i, svg[class*="lock"], svg[class*="shield"]'
-      )
-      const iconCount = await approvalIcon.count()
-      expect(iconCount).toBeGreaterThanOrEqual(0)
-    } else {
-      expect(true).toBe(true)
-    }
-  })
-
-  test('T8. runRetention values display in recipe config', async () => {
-    test.skip(!token, 'Login failed -- skipping dependent test')
-
-    const { data } = await api(token, 'GET', '/api/v1/admin/recipes')
-    const recipes =
-      (data as { data?: unknown[]; items?: unknown[] }).data ??
-      (data as { items?: unknown[] }).items ??
-      []
-
-    const withRetention = (recipes as Array<{ spec?: { runRetention?: unknown } }>).find(
-      r => r.spec?.runRetention
-    )
-
-    if (withRetention) {
-      const name = (withRetention as { metadata?: { name?: string } }).metadata?.name
-      await page.goto(`${BASE_UI}/recipes/${name}`)
-      await page.waitForTimeout(2_000)
-
-      // Look for retention-related display
-      const retentionDisplay = page.locator(
-        'text=/retention/i, text=/history.*limit/i, [data-testid*="retention"]'
-      )
-      const displayCount = await retentionDisplay.count()
-      expect(displayCount).toBeGreaterThanOrEqual(0)
-    } else {
-      // No retention configured -- check that recipe detail still renders
-      if (recipes.length > 0) {
-        const name = (recipes[0] as { metadata?: { name?: string } }).metadata?.name
-        await page.goto(`${BASE_UI}/recipes/${name}`)
-        await page.waitForTimeout(1_000)
-        const pageContent = await page.content()
-        expect(pageContent).toContain('<')
-      }
     }
   })
 })

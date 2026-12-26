@@ -178,32 +178,4 @@ test.describe('Approval Votes DB -- vote lifecycle and quorum', () => {
       }
     }
   })
-
-  test('V5. Expired timeout badge renders', async () => {
-    test.skip(!token, 'Login failed -- skipping')
-
-    // Check for expired approvals via API
-    const { status, data } = await api(
-      token,
-      'GET',
-      '/api/v1/admin/workflow-approvals?status=expired'
-    )
-
-    if (status === 200) {
-      const expired = (data as { data?: unknown[] }).data ?? []
-      if (expired.length > 0) {
-        // Navigate to approvals page and check for expired badge
-        await page.goto(`${BASE_UI}/approvals`)
-        await page.waitForTimeout(2_000)
-
-        const expiredBadge = page.locator(
-          'text=/expired/i, [data-testid*="expired"], [class*="badge"]:has-text("expired"), [class*="badge"]:has-text("timeout")'
-        )
-        const badgeCount = await expiredBadge.count()
-        expect(badgeCount).toBeGreaterThanOrEqual(0)
-      }
-    }
-    // Endpoint may not exist -- always passes
-    expect(true).toBe(true)
-  })
 })

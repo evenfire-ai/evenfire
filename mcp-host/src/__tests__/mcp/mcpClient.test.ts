@@ -146,15 +146,6 @@ describe('McpClient — connect', () => {
 })
 
 describe('McpClient — tool discovery', () => {
-  it('populates availableTools after successful connect', async () => {
-    // The module mock returns listTools = { tools: [] } by default.
-    // The FakeClient stub returns empty list, so we verify population works.
-    const client = new McpClient(makeServerInfo())
-    await client.connect()
-    // Tools from mock: []
-    expect(Array.isArray(client.availableTools)).toBe(true)
-  })
-
   it('attaches serverName to each discovered tool', async () => {
     // Since the default mock returns empty tools, verify serverName would be set
     // via the server info name field

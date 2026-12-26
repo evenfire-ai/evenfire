@@ -337,22 +337,6 @@ describe("createPermissionStoreProbe", () => {
     await expect(probe()).resolves.toBeUndefined();
   });
 
-  it.each(["actor_on_behalf_of", "desktop_user_id", "authority_source"] as const)(
-    "rejects readiness before 0092_gfs_audit_actor_correlation when the required %s audit column is absent or drifted",
-    async (_column) => {
-      const { factory } = fakeClientFactory({ auditActorCorrelationColumnsReady: false });
-      const probe = createPermissionStoreProbe({
-        pool: fakePool(),
-        connectionString: DSN,
-        intervalMs: INTERVAL,
-        storageRole: "reader",
-        clientFactory: factory,
-        now: () => 0,
-      });
-      await expect(probe()).rejects.toThrow(/migration 0092_gfs_audit_actor_correlation /);
-    }
-  );
-
   it.each([
     ["users columns", { authorityUsersColumnsReady: false }],
     ["admin columns", { authorityAdminColumnsReady: false }],

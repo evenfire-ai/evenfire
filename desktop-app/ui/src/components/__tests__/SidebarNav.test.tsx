@@ -807,24 +807,6 @@ describe('SidebarNav flattened resources menu', () => {
     expect(screen.getByTestId('nav-workflows')).not.toBeNull()
   })
 
-  it('no longer renders the Contexts or Teams menu entries', () => {
-    render(<SidebarNav {...baseProps()} />)
-    fireEvent.click(screen.getByTestId('nav-settings-menu'))
-
-    expect(screen.queryByTestId('nav-contexts')).toBeNull()
-    expect(screen.queryByTestId('nav-teams')).toBeNull()
-  })
-
-  it('removes the intermediate "Resources" submenu level entirely', () => {
-    const { container } = render(<SidebarNav {...baseProps()} />)
-    fireEvent.click(screen.getByTestId('nav-settings-menu'))
-
-    // The "Resources" trigger and its submenu container are gone; the three
-    // items hang directly off the Settings popover.
-    expect(screen.queryByTestId('nav-data-menu')).toBeNull()
-    expect(container.querySelector('.sidebar-data-submenu')).toBeNull()
-  })
-
   it('renders the three data items as direct children of the Settings popover menu', () => {
     render(<SidebarNav {...baseProps()} />)
     fireEvent.click(screen.getByTestId('nav-settings-menu'))

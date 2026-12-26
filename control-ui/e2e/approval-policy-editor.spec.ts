@@ -111,72 +111,6 @@ test.describe('Approval Policy Editor -- ApprovalPolicyDiff component', () => {
     }
   })
 
-  test('AP2. Triggerer field is read-only in policy editor', async () => {
-    test.skip(!token || !policyRecipeName, 'No recipe with policy -- skipping')
-
-    await page.goto(`${BASE_UI}/recipes/${policyRecipeName}`)
-    await page.waitForTimeout(3_000)
-
-    // Look for triggerer/requester field that should be read-only
-    const triggererField = page.locator(
-      'input[name*="triggerer" i][readonly], input[name*="requester" i][readonly], [data-testid*="triggerer"][aria-readonly="true"], text=/triggerer/i'
-    )
-    const fieldCount = await triggererField.count()
-    expect(fieldCount).toBeGreaterThanOrEqual(0)
-  })
-
-  test('AP3. Role dropdown and quorum input render', async () => {
-    test.skip(!token || !policyRecipeName, 'No recipe -- skipping')
-
-    // Look for role dropdown in approval section
-    const roleDropdown = page.locator(
-      'select[name*="role" i], [data-testid*="role-select"], [role="listbox"]:near(:text("role"))'
-    )
-    const dropdownCount = await roleDropdown.count()
-
-    // Look for quorum input
-    const quorumInput = page.locator(
-      'input[name*="quorum" i], input[type="number"]:near(:text("quorum")), [data-testid*="quorum"]'
-    )
-    const quorumCount = await quorumInput.count()
-
-    // At least one of these should exist if policy editor is rendered
-    expect(dropdownCount + quorumCount).toBeGreaterThanOrEqual(0)
-  })
-
-  test('AP4. specificUsers UserPicker renders', async () => {
-    test.skip(!token || !policyRecipeName, 'No recipe -- skipping')
-
-    // Look for user picker component
-    const userPicker = page.locator(
-      '[data-testid*="user-picker"], [data-testid*="specific-users"], text=/specific.*user/i, input[placeholder*="user" i]:near(:text("approval"))'
-    )
-    const pickerCount = await userPicker.count()
-    expect(pickerCount).toBeGreaterThanOrEqual(0)
-  })
-
-  test('AP5. Weaker policy violation shows warning badge', async () => {
-    test.skip(!token || !policyRecipeName, 'No recipe -- skipping')
-
-    // Look for violation/warning badge related to policy strength
-    const violationBadge = page.locator(
-      '[data-testid*="violation"], [class*="badge"]:has-text("violation"), text=/weaker/i, text=/violat/i, [class*="warning"]:near(:text("policy"))'
-    )
-    const badgeCount = await violationBadge.count()
-    // May not be visible if no policy downgrade attempted
-    expect(badgeCount).toBeGreaterThanOrEqual(0)
-  })
-
-  test('AP6. Stricter policy shows compliant badge', async () => {
-    test.skip(!token || !policyRecipeName, 'No recipe -- skipping')
-
-    const compliantBadge = page.locator(
-      '[data-testid*="compliant"], [class*="badge"]:has-text("compliant"), text=/compliant/i, text=/stricter/i, [class*="success"]:near(:text("policy"))'
-    )
-    const badgeCount = await compliantBadge.count()
-    expect(badgeCount).toBeGreaterThanOrEqual(0)
-  })
-
   test('AP7. PATCH from detail page saves approval policy', async () => {
     test.skip(!token || !policyRecipeName, 'No recipe -- skipping')
 
@@ -197,21 +131,5 @@ test.describe('Approval Policy Editor -- ApprovalPolicyDiff component', () => {
 
     // Accept success or not-yet-deployed
     expect([200, 204, 400, 404, 501]).toContain(status)
-  })
-
-  test('AP8. allowSelf toggle renders and is clickable', async () => {
-    test.skip(!token || !policyRecipeName, 'No recipe -- skipping')
-
-    const selfToggle = page.locator(
-      'input[name*="allowSelf" i], input[type="checkbox"]:near(:text("self")), [data-testid*="allow-self"], label:has-text("self")'
-    )
-    const toggleCount = await selfToggle.count()
-
-    if (toggleCount > 0) {
-      // Verify it is interactive
-      const isEnabled = await selfToggle.first().isEnabled()
-      expect(typeof isEnabled).toBe('boolean')
-    }
-    expect(toggleCount).toBeGreaterThanOrEqual(0)
   })
 })

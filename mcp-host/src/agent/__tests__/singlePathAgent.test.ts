@@ -81,14 +81,6 @@ describe('AgentStateMachine — single path (post-Phase 7)', () => {
     agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
   })
 
-  it('should NOT have executeTaskLegacy method', () => {
-    expect((agent as any).executeTaskLegacy).toBeUndefined()
-  })
-
-  it('should NOT have useNewLoop feature flag property', () => {
-    expect((agent as any).useNewLoop).toBeUndefined()
-  })
-
   it('should always route through runToolUseLoop', async () => {
     ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
       type: 'response',
@@ -115,10 +107,5 @@ describe('AgentStateMachine — single path (post-Phase 7)', () => {
     expect(runToolUseLoop).toHaveBeenCalledTimes(1)
     // responseCallback should NOT have been called with a success response
     // (handleTaskFailure does not call responseCallback)
-  })
-
-  it('should have handleApproval and handleDenial methods (Phase 6 survives)', () => {
-    expect(typeof agent.handleApproval).toBe('function')
-    expect(typeof agent.handleDenial).toBe('function')
   })
 })

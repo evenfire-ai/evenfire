@@ -623,30 +623,5 @@ describe('POST /api/v1/internal/usage/llm/events', () => {
         .expect(200)
       expect(res.body).toEqual({ accepted: 1, duplicates: 0, rejected: 0 })
     })
-
-    it('accepts a recipe-token batch where every event matches the JWT recipeName', async () => {
-      mockWorkflowBindingThenIngest()
-      const app = createApp(new MockGateway('mcp-server') as never)
-      const event = {
-        ...VALID_EVENT,
-        recipe_name: 'my-recipe',
-        source_kind: 'workflow',
-        task_id: WORKFLOW_TASK_ID,
-        // Recipe events also need host_ref to match hostRefs[0]
-        // (`${recipeNamespace}/${recipeName}`) — see new host_ref binding rule.
-        host_ref: 'sandbox-recipes/my-recipe',
-        user_id: null,
-        sender: null,
-        channel_type: null,
-      }
-      const res = await authedPost(app, {
-        kind: 'recipe',
-        namespace: 'sandbox-recipes',
-        name: 'my-recipe',
-      })
-        .send({ events: [event] })
-        .expect(200)
-      expect(res.body).toEqual({ accepted: 1, duplicates: 0, rejected: 0 })
-    })
   })
 })
