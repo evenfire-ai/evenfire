@@ -760,10 +760,10 @@ for anyone the cluster default allows (not shown here)`. The first save
 always shows the dialog, because the cluster default it replaces cannot be
 read and may have been stricter: each of Telegram, Slack and Teams that will
 run above Manual for anyone is listed with "Depends on the cluster default
-(not shown here)" under **Now**, and the dialog says
-that per-tool overrides the cluster default set no longer apply. Copy a
-stricter `CLERUM_APPROVAL_CONFIG` into the Host first (see
-[Other things to know](#other-things-to-know)).
+(not shown here)" under **Now**, and the dialog says: "This replaces the
+cluster default for this agent, which may have been stricter: a tool it set to
+Required may now run without a card." Copy a stricter `CLERUM_APPROVAL_CONFIG`
+into the Host first (see [Other things to know](#other-things-to-know)).
 
 **Known limit: a raise from Manual elsewhere.** **Set to Manual now** stops a
 save of this card that the same page sent, even one that got no answer (see
