@@ -1,12 +1,15 @@
 #!/usr/bin/env node
-// Regenerates testSupport/shard-timings.json from per-shard Vitest JSON reports.
-// The timings file is what splits desktop-app's Vitest suite across CI shards.
+// Regenerates a shard timings file from per-shard Vitest JSON reports. Those files split
+// the desktop-app, mcp-host and control-api Real-Postgres suites across CI shards:
+//   desktop-app/testSupport/shard-timings.json (the default --out)
+//   mcp-host/test/shard-timings.json
+//   control-api/test/real-postgres-shard-timings.json
 //
 // Usage:
-//   node desktop-app/scripts/update-shard-timings.mjs --root <desktop-app dir in the reports> \
+//   node desktop-app/scripts/update-shard-timings.mjs --root <package dir in the reports> \
 //     [--out <timings.json>] --source '<text>' <report.json>...
 //
-// --root is the desktop-app directory the reports name files under, such as the
+// --root is the package directory the reports name files under, such as the
 // CI runner's /home/runner/work/evenfire/evenfire/desktop-app. It is only
 // stripped from the report paths. --out defaults to this script's
 // ../testSupport/shard-timings.json.
@@ -62,7 +65,7 @@ function main(args) {
   }
   if (!root || !source || !out || reportPaths.length === 0) {
     console.error(
-      "usage: update-shard-timings.mjs --root <desktop-app dir in the reports> [--out <timings.json>] --source '<text>' <report.json>..."
+      "usage: update-shard-timings.mjs --root <package dir in the reports> [--out <timings.json>] --source '<text>' <report.json>..."
     )
     process.exit(2)
   }

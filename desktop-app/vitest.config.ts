@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config'
+import { BaseSequencer } from 'vitest/node'
 import path from 'node:path'
-import { DurationShardSequencer } from './testSupport/DurationShardSequencer'
+import { durationShardSequencer } from '../scripts/testing/durationShardSequencer'
 
 export default defineConfig({
   server: {
@@ -48,7 +49,12 @@ export default defineConfig({
     globalSetup: ['ui/src/hooks/domain/__tests__/__fixtures__/mockClerumStoreRoot.ts'],
     fileParallelism: false,
     // Splits `--shard=k/n` by measured duration instead of Vitest's path hash.
-    sequence: { sequencer: DurationShardSequencer },
+    sequence: {
+      sequencer: durationShardSequencer(BaseSequencer, {
+        timingsPath: path.resolve(__dirname, 'testSupport/shard-timings.json'),
+        firstShardExtraSeconds: 44,
+      }),
+    },
     teardownTimeout: 60_000,
     include: [
       'src/**/*.test.ts',

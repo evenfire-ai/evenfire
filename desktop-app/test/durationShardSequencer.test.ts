@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest'
+import { BaseSequencer } from 'vitest/node'
 import type { TestSpecification, Vitest } from 'vitest/node'
-import { DurationShardSequencer } from '../testSupport/DurationShardSequencer'
+import path from 'node:path'
+import { durationShardSequencer } from '../../scripts/testing/durationShardSequencer'
 
 const ROOT = '/work/desktop-app'
 
+const DurationShardSequencer = durationShardSequencer(BaseSequencer, {
+  timingsPath: path.resolve(__dirname, '../testSupport/shard-timings.json'),
+  firstShardExtraSeconds: 0,
+})
+
 // shard() reads only the shard config, the root and each spec's moduleId.
-const sequencer = (index: number, count: number): DurationShardSequencer =>
+const sequencer = (index: number, count: number) =>
   new DurationShardSequencer({
     config: { shard: { index, count }, root: ROOT },
   } as unknown as Vitest)

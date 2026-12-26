@@ -299,7 +299,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -906,7 +906,7 @@ jobs:
   #
   # The control-api suites run as five shard jobs, the way the sharded test
   # suites above do. `control-api-migration` runs `npm test -- --run realPostgres --shard=k/N` on
-  # every shard with Vitest's own split, each shard with its own Postgres 16
+  # every shard, split by measured duration, each shard with its own Postgres 16
   # service container and the same prerequisites. Each shard still fails on a
   # skipped test or a run with no passing file. Shard 1 also runs the
   # once-only steps: the contract tests, the file list and the gfs-controller
