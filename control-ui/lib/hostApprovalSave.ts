@@ -815,7 +815,7 @@ export function draftSettings(draft: SettingsDraft): CardSettings {
  * Writes into `block` each setting whose draft value differs from `was`, and
  * leaves every other key as it is.
  *
- * - "Allow all in Telegram, Slack and Teams only" removes `modeCeiling`.
+ * - "Allow all, except email" removes `modeCeiling`.
  * - The policy is written as chosen (`channel_users` for "Everyone").
  * - A channel block is created only for a channel the draft sets a field in.
  *   A `channels` or channel entry that is no object reads as off; a write into
@@ -1130,9 +1130,9 @@ export const EMPTY_SETTINGS_STORED_MESSAGE =
 /**
  * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
  * `manual` (or a present value that is not a mode). An absent `modeCeiling`,
- * or no `spec.approval` at all, is not Manual: mcp-host then runs Telegram,
- * Slack and Teams sessions at allow_all and lets Desktop chats go up to it
- * (./approvalEffective `ceilings`).
+ * or no `spec.approval` at all, is not Manual: mcp-host then runs email at
+ * Manual, Telegram, Slack and Teams at allow_all, and Desktop chats can go up
+ * to allow_all (./approvalEffective `ceilings`).
  *
  * - `saved`: the ceiling is Manual now, and this run wrote it, or may have.
  *   `stored` is the PUT's answer, or, after a PUT whose answer was lost or a
@@ -1379,12 +1379,12 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   if (signal.managed && !run.manifestBefore) run.manifestBefore = signal
 
   // Step 3. An agent with no `spec.approval` (absent or null) runs email at
-  // Manual and Telegram, Slack and Teams at allow_all, and lets Desktop chats go
-  // up to allow_all: not Manual, so `ceilingIsManual` is false and step 4 writes. Since PR B1 that PUT
-  // creates the block `{ modeCeiling: 'manual' }` (D6), which mcp-host then
-  // uses instead of the cluster default as a whole; the outcome's `created`
-  // lets the tab say so. Only a run that sent nothing that may have landed
-  // says "already".
+  // Manual, Telegram, Slack and Teams at allow_all, and its Desktop chats can
+  // go up to allow_all: not Manual, so `ceilingIsManual` is false and step 4
+  // writes. Since PR B1 that PUT creates the block `{ modeCeiling: 'manual' }`
+  // (D6), which mcp-host then uses instead of the cluster default as a whole;
+  // the outcome's `created` lets the tab say so. Only a run that sent nothing
+  // that may have landed says "already".
   //
   // A read of Manual ends the run, except at a version this page sent a raising
   // card PUT at. While the Host is at that version, that PUT can still be

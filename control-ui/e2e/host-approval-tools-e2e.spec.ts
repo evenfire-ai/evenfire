@@ -386,8 +386,8 @@ test.describe('Approvals tab E2E -- per-tool overrides, off switch, version rule
     await page.getByRole('button', { name: 'Set to Manual now', exact: true }).click()
     await expect(page.getByText(/Manual is saved\./)).toBeVisible({ timeout: 30_000 })
 
-    // An absent ceiling runs Telegram, Slack and Teams at allow_all, so the
-    // switch stores manual itself.
+    // An absent ceiling runs Telegram, Slack and Teams at allow_all and lets
+    // Desktop chats go up to it, so the switch stores manual itself.
     const stored = await readHost(page)
     expect(stored.spec?.approval?.modeCeiling).toBe('manual')
   })

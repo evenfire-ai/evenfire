@@ -837,8 +837,9 @@ describe('Set to Manual now (spec §6.3)', () => {
         const fake = createFake(approval)
         const outcome = await setManualNow('foo', { namespace: 'from-the-page' })
 
-        // Desktop and email read Manual, Telegram, Slack and Teams allow_all:
-        // not Manual, so the switch writes, and its write creates the block.
+        // Email runs at Manual, Telegram, Slack and Teams at allow_all, and
+        // Desktop chats can go up to allow_all: not Manual, so the switch
+        // writes, and its write creates the block.
         expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
           [true, { modeCeiling: 'manual' }],
         ])
