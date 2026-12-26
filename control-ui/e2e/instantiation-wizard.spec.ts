@@ -1,25 +1,7 @@
 /**
  * E2E -- Instantiation Wizard
  *
- * Validates the 4-step recipe instantiation wizard:
- *   Step 1: Name/namespace validation (DNS-1123, duplicate detection)
- *   Step 2: Secret mapping configuration
- *   Step 3: Approval policy monotonicity
- *   Step 4: Input contract form and final submission
- *
- * Tests cover:
- *   - DNS-1123 name validation (step 1)
- *   - Duplicate name detection (step 1)
- *   - Namespace dropdown renders (step 1)
- *   - Template info card shows (step 1)
- *   - Secret mapping UI (step 2)
- *   - Missing secret blocks Next (step 2)
- *   - Secret refresh button (step 2)
- *   - Monotonicity disables weaker policy (step 3)
- *   - Policy diff renders (step 3)
- *   - Copy defaults from template (step 3)
- *   - inputContract form generation (step 4)
- *   - Full wizard flow submit (step 4)
+ * Logs in and opens the recipe instantiation wizard from the recipes page.
  *
  * Prerequisites:
  *   1. Port-forwards running (control-ui :3000, control-api :8090)

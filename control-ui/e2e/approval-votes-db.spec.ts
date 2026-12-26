@@ -5,8 +5,6 @@
  *   - Vote with comment persists correctly
  *   - Double vote returns 409 Conflict
  *   - Quorum progress displays (e.g., 1/2 votes)
- *   - Rejection overrides quorum threshold
- *   - Expired timeout renders a badge
  *
  * Prerequisites:
  *   1. Port-forwards running (control-ui :3000, control-api :8090)

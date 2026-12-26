@@ -1255,7 +1255,6 @@ npm run test:watch    # Watch mode for development
 
 - **Vitest** - Test runner with TypeScript support
 - **YAML Loader** - Custom utility for loading CRD fixtures
-- **Mock Clients** - In-memory mocks for Airtable API and MongoDB connections
 - **Fixtures** - CRD specifications and secret templates in each server directory
 
 For comprehensive testing documentation, see [mcp-servers/README.md §Testing](../../mcp-servers/README.md#testing).

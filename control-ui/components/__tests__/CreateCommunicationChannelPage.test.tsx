@@ -1,7 +1,6 @@
 /**
  * B5 namespace-honesty: asserts that CreateCommunicationChannelPage
- * - no longer renders a Namespace text input
- * - does not include `metadata.namespace` in the POST body
+ * does not include `metadata.namespace` in the POST body
  *
  * B6 credential save confirmation / error surface:
  * - success path shows a success toast

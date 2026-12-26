@@ -2,11 +2,8 @@
  * E2E -- CRD Trigger Schema
  *
  * Validates WorkflowRecipe CRD trigger fields render correctly in the UI:
- *   - spec.triggers (onDemand, scheduled) display badges/info
- *   - runRetention configuration renders
- *   - DB-first run fields appear in history after trigger (workflow_runs)
- *   - inputContract auto-generates form fields
- *   - allowedActors badge, requiresApproval icon
+ *   - scheduled cron expression in the recipe detail
+ *   - allowedActors badge
  *   - Backward compatibility when spec.triggers is absent
  *
  * Prerequisites:

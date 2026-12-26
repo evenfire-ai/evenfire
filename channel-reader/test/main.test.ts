@@ -97,8 +97,6 @@ vi.mock('../src/rpcClient', () => ({
   }),
 }))
 
-// ── Utility helpers extracted from the behavior of main.ts ───────────────────
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('ChannelReader.validateChannelConfig Slack identity shape', () => {

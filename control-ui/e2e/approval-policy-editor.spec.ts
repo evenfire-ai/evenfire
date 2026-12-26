@@ -1,14 +1,7 @@
 /**
  * E2E -- Approval Policy Editor
  *
- * Validates the ApprovalPolicyDiff component and policy editing:
- *   - Triggerer field is read-only
- *   - Role dropdown with quorum input
- *   - specificUsers UserPicker renders
- *   - Weaker policy violation shows badge
- *   - Stricter policy shows compliant badge
- *   - PATCH from detail page saves policy
- *   - allowSelf toggle works
+ * Reads a recipe's approval policy and sends a policy PATCH through the API.
  *
  * Prerequisites:
  *   1. Port-forwards running (control-ui :3000, control-api :8090)
