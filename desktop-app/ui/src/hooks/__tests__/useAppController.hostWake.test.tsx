@@ -98,8 +98,7 @@ beforeAll(async () => {
 })
 
 // The chain that gives a settled opening its availability wake back crosses
-// several reconciles and store writes; under a loaded full-suite run the
-// default 1s waitFor budget expired mid-chain.
+// several reconciles and store writes, so its waits get an explicit budget.
 const WAKE_SETTLE = { timeout: 5_000 }
 
 let unmount: (() => void) | null = null
@@ -382,10 +381,14 @@ describe('C4 · wake-aware opening', () => {
       expect(clerum.rpc.loadSessionMessages.mock.calls.length).toBeGreaterThan(reads)
     )
     await waitFor(() => expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle'))
-    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
-    expect(
-      app.result.current.activeMessages.some(message => message.content === 'from the host')
-    ).toBe(true)
+    // `offlineMode` clears before the run hydrates the chat, so wait for the
+    // transcript itself.
+    await waitFor(() =>
+      expect(
+        app.result.current.activeMessages.some(message => message.content === 'from the host')
+      ).toBe(true)
+    )
+    expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy()
   })
 
   it('V15: a retry due while the wake has failed does not run; the banner offers Retry', async () => {
@@ -570,6 +573,7 @@ describe('C4 · wake-aware opening', () => {
   it('a settled reconcile of the opening gives back its availability wake', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     let hostUp = false
     clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => notStateless)
     clerum.rpc.loadSessionMessages.mockImplementation(
@@ -591,6 +595,17 @@ describe('C4 · wake-aware opening', () => {
     })
     await waitFor(
       () => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy(),
+      WAKE_SETTLE
+    )
+    // `offlineMode` clears before the run hydrates the chat, and a click made
+    // until the run ends joins it instead of reading the host. Its telemetry is
+    // emitted as it finishes.
+    await waitFor(
+      () =>
+        expect(log).toHaveBeenCalledWith('[telemetry] stream_recovery', {
+          reason: 'switch_to_chat',
+          outcome: 'reconcile_replaced',
+        }),
       WAKE_SETTLE
     )
     // The host sleeps again: the next click may ask one availability wake.
@@ -674,10 +689,14 @@ describe('C4 · wake-aware opening', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_100)
     })
-    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
-    expect(
-      app.result.current.activeMessages.some(message => message.content === 'from the host')
-    ).toBe(true)
+    // `offlineMode` clears before the run hydrates the chat, so wait for the
+    // transcript itself.
+    await waitFor(() =>
+      expect(
+        app.result.current.activeMessages.some(message => message.content === 'from the host')
+      ).toBe(true)
+    )
+    expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy()
   })
 
   it('S-53: Retry waits for its wake before reconciling', async () => {
