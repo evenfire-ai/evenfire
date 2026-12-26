@@ -161,14 +161,31 @@ function classifyNativeProviderCode(err: unknown): ClassifiedError | null {
  * Compatibility and a configured URL do not establish an official visual
  * delivery contract, so visual limits are always null.
  */
+function isPerplexityApiUrl(baseURL: string): boolean {
+  try {
+    return new URL(baseURL).hostname.toLowerCase() === 'api.perplexity.ai'
+  } catch {
+    return false
+  }
+}
+
 export function compatibleProfile(cfg: { id: string; baseURL: string }): EndpointProfile {
+  const defaultHeaders = isPerplexityApiUrl(cfg.baseURL)
+    ? { 'X-Pplx-Integration': 'evenfire' }
+    : undefined
   return {
     // Descriptor ids are typed `string`; construction only happens from
     // registry descriptors, so they are always provider ids.
     id: cfg.id as LlmProvider,
     protocol: 'openai-chat',
     createClient: keyOrClient =>
-      ownClient(cfg.id, keyOrClient, apiKey => new OpenAI({ apiKey, baseURL: cfg.baseURL })),
+      ownClient(cfg.id, keyOrClient, apiKey =>
+        new OpenAI({
+          apiKey,
+          baseURL: cfg.baseURL,
+          ...(defaultHeaders ? { defaultHeaders } : {}),
+        })
+      ),
     options: {
       temperatureCeiling: cfg.id === 'moonshot' ? 1 : 2,
       downgradeRequiredToolChoice: cfg.id === 'moonshot',
