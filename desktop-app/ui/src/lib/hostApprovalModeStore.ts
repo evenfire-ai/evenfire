@@ -30,8 +30,7 @@
  * latest snapshot of any session of that Host, and its label is the held pick
  * capped by that ceiling. Every session Desktop reads is one of the caller's
  * Desktop (rpc) sessions, and they all read the same ceiling: the Host's
- * `modeCeiling`, or manual when the Host sets none. (Telegram, Slack and Teams
- * sessions read an absent ceiling as allow_all, but Desktop never reads them.) With no snapshot of the Host yet, the limit is unknown
+ * `modeCeiling`, or allow_all when the Host sets none. With no snapshot of the Host yet, the limit is unknown
  * (null) and every mode is offered. `refreshHostApprovalModeLimit` re-reads
  * the limit when the picker opens, because an admin can change the ceiling at
  * any time. A refresh, a PATCH answer and the re-read after a failed PATCH

@@ -77,6 +77,13 @@ export const FIXED_CHANNELS_ONLY_NOTE =
   "Up to each channel's cap. Desktop and email stay at Manual."
 
 /**
+ * What an unset ceiling lets run in Desktop. A chat stores Manual until a
+ * person picks another mode in it.
+ */
+export const DESKTOP_NOT_SET_DESCRIPTION =
+  "Desktop: a new chat starts at Manual, and the person in it can pick Auto or Allow all. At Allow all, gated calls run with no card, including tools set to Required; cron_manage asks whenever Manual would and guardrail 'ask' rules still ask."
+
+/**
  * What Allow all lets run in a Telegram, Slack or Teams session, where there
  * is no approval step.
  */

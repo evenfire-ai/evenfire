@@ -48,7 +48,7 @@ export interface HostApprovalSectionProps {
    * says to save again only after writes counted for its own agent (B1 Ruling 45).
    */
   ownBlockCreations: number
-  /** The stored ceiling, for the loosening dialog's items. */
+  /** The ceiling Desktop chats run under, for the loosening dialog's items. */
   ceiling: ApprovalCeiling
   /**
    * Told the outcome of each save that ends: `saved`, or the outcome that
@@ -204,7 +204,7 @@ export interface ReadRowProps {
 
 export interface EditViewProps {
   draft: ApprovalToolsDraft
-  /** The stored ceiling, for each row's live loosening mark. */
+  /** The ceiling Desktop chats run under, for each row's live loosening mark. */
   ceiling: ApprovalCeiling
   saving: boolean
   onSetRow: ApprovalToolsSection['setRow']

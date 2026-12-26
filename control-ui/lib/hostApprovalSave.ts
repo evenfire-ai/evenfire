@@ -1131,7 +1131,8 @@ export const EMPTY_SETTINGS_STORED_MESSAGE =
  * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
  * `manual` (or a present value that is not a mode). An absent `modeCeiling`,
  * or no `spec.approval` at all, is not Manual: mcp-host then runs Telegram,
- * Slack and Teams sessions at allow_all (./approvalEffective `ceilings`).
+ * Slack and Teams sessions at allow_all and lets Desktop chats go up to it
+ * (./approvalEffective `ceilings`).
  *
  * - `saved`: the ceiling is Manual now, and this run wrote it, or may have.
  *   `stored` is the PUT's answer, or, after a PUT whose answer was lost or a
@@ -1377,9 +1378,9 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   const signal = manifestSignal(fresh)
   if (signal.managed && !run.manifestBefore) run.manifestBefore = signal
 
-  // Step 3. An agent with no `spec.approval` (absent or null) runs Desktop and
-  // email at Manual and Telegram, Slack and Teams at allow_all: not Manual, so
-  // `ceilingIsManual` is false and step 4 writes. Since PR B1 that PUT
+  // Step 3. An agent with no `spec.approval` (absent or null) runs email at
+  // Manual and Telegram, Slack and Teams at allow_all, and lets Desktop chats go
+  // up to allow_all: not Manual, so `ceilingIsManual` is false and step 4 writes. Since PR B1 that PUT
   // creates the block `{ modeCeiling: 'manual' }` (D6), which mcp-host then
   // uses instead of the cluster default as a whole; the outcome's `created`
   // lets the tab say so. Only a run that sent nothing that may have landed
@@ -1433,7 +1434,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // values. Since B0 control-api refuses a modeCeiling an older CRD lacks
     // (step 6's older-CRD 422); an older control-api, or an apiserver that
     // ignores strict field validation, prunes it instead. An absent ceiling
-    // is not Manual for Telegram, Slack and Teams sessions: not stored.
+    // is Manual for email sessions only: not stored.
     if (ceilingIsManual(approvalBlockOf(stored))) {
       // D11: every approval code of the answer, by code; `stored` is without them.
       const warnings = approvalWarningCodesOf(put.value)
@@ -1516,7 +1517,7 @@ function isEmptyBlock(approval: unknown): boolean {
  * Whether mcp-host runs every session of this block under a Manual ceiling.
  * It reads the ceiling from the Host's own block only: a stored `manual`, or
  * a present value that is not a mode, is Manual on every channel; an absent
- * ceiling, or no block, is allow_all for Telegram, Slack and Teams.
+ * ceiling, or no block, is allow_all for Desktop, Telegram, Slack and Teams.
  */
 function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
   const { ceilings } = effectiveApproval(block)

@@ -816,9 +816,11 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
       const gateway = oneOpenChannel()
       const during: Array<{ read: string; transactions: unknown[]; passwordWork: number }> = []
       const observe = async (read: string) => {
+        // Clients only: PostgreSQL's own autovacuum workers also hold a
+        // transaction in this database, at any time.
         const open = await adminPool.query(
           `SELECT state, query FROM pg_stat_activity
-            WHERE datname = $1 AND xact_start IS NOT NULL`,
+            WHERE datname = $1 AND backend_type = 'client backend' AND xact_start IS NOT NULL`,
           [database]
         )
         during.push({ read, transactions: open.rows, passwordWork: passwordWork.held })

@@ -107,7 +107,7 @@ interface PolicyHolder {
 
 interface DriveOptions {
   mode: ApprovalMode
-  channelType?: 'rpc' | 'telegram' | 'slack'
+  channelType?: 'rpc' | 'telegram' | 'slack' | 'email'
   sender?: string
   threadId?: string
   ceiling?: ApprovalMode
@@ -1733,11 +1733,11 @@ async function driveUnavailable(): Promise<DriveResult> {
 }
 
 describe('a loaded Host with no spec.approval', () => {
-  it('an rpc session that stored allow_all asks on a Host with no ceiling', async () => {
+  it('an rpc session that stored allow_all runs with no card on a Host with no ceiling', async () => {
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
     try {
-      // zach88's repro: the env policy forces shell_exec (cause admin_forced),
-      // and its allow_all ceiling is ignored because the Host spec is absent.
+      // The env policy forces shell_exec (cause admin_forced). The absent
+      // ceiling is allow_all for an rpc session, so the call runs (X1).
       const rpc = await drive({
         mode: 'allow_all',
         channelType: 'rpc',
@@ -1745,18 +1745,35 @@ describe('a loaded Host with no spec.approval', () => {
         tools: { shell_exec: true },
         calls: [shell('sh-no-ceiling-rpc', 'printf admission-ok')],
       })
-      // M1: an as_produced card, not the exact-invocation card of M2.
-      expect(rpc.approval).toMatchObject({
+      expect(rpc.approval).toBeUndefined()
+      expect(rpc.completed).toBe(true)
+      expect(rpc.classifyCalls).toBe(0)
+      expect(rpc.conversation.approval_mode).toBe('allow_all')
+      expect(rpc.conversation.last_effective_approval_mode).toBe('allow_all')
+      expect(infoEvents(info, 'L4')).toEqual([
+        expect.objectContaining({ tool: 'shell_exec', cause: 'admin_forced', mode: 'allow_all' }),
+      ])
+      info.mockClear()
+
+      // Witness: an email session that stored allow_all asks for the same call
+      // on the same Host. M1: an as_produced card, not the exact-invocation
+      // card of M2.
+      const email = await drive({
+        mode: 'allow_all',
+        channelType: 'email',
+        noHostSpec: true,
+        tools: { shell_exec: true },
+        calls: [shell('sh-no-ceiling-email', 'printf admission-ok')],
+      })
+      expect(email.approval).toMatchObject({
         tool_name: 'shell_exec',
         authorization_scope: 'turn_tools',
       })
-      expect(rpc.completed).toBe(false)
-      expect(rpc.classifyCalls).toBe(0)
-      expect(rpc.conversation.approval_mode).toBe('allow_all')
-      expect(rpc.conversation.last_effective_approval_mode).toBe('manual')
+      expect(email.completed).toBe(false)
+      expect(email.conversation.last_effective_approval_mode).toBe('manual')
       expect(infoEvents(info, 'L4')).toEqual([])
 
-      // Witness: a Slack session on the same Host runs the same call (X1).
+      // A Slack session on the same Host runs the same call (X1).
       const slack = await drive({
         mode: 'manual',
         channelType: 'slack',
