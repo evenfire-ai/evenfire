@@ -83,7 +83,7 @@ const INHERITING_BANNER =
 // an agent that stores no ceiling, which mcp-host reads per channel.
 const MODES_AND_CHANNELS = 'Modes and channels'
 const WHO_CAN_RAISE = 'Who can run above Manual from a channel'
-const FIXED_CHANNELS_ONLY = 'Allow all in Telegram, Slack and Teams only'
+const FIXED_CHANNELS_ONLY = 'Allow all, except email'
 // Spec §6.4 step 13, verbatim.
 const MAYBE_MESSAGE = 'The save may not have applied. Reload to check.'
 // Spec §6.4 step 4, verbatim.

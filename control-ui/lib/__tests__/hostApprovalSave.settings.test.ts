@@ -1073,7 +1073,7 @@ describe('Modes and channels save (spec §6.9)', () => {
         },
       ],
       [
-        'highest mode Allow all in Telegram, Slack and Teams only (no modeCeiling)',
+        'highest mode Allow all, except email (no modeCeiling)',
         {
           base: { modeCeiling: 'auto' },
           change: d => {

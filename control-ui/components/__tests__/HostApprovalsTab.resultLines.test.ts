@@ -38,8 +38,7 @@ const REACH = JSON.parse(readFileSync(REACH_FILE, 'utf8')) as {
 function expectedReason(row: ReachRow): ResultReason | null {
   const messaging = row.channelType !== 'rpc'
   const ceilingManual =
-    row.ceiling === 'manual' ||
-    (row.ceiling === 'absent' && (row.channelType === 'rpc' || row.channelType === 'email'))
+    row.ceiling === 'manual' || (row.ceiling === 'absent' && row.channelType === 'email')
   if (ceilingManual) return 'ceiling_manual'
   if (!messaging) return null
   const switchOn =
@@ -126,7 +125,7 @@ describe('resultLineOf', () => {
       expect(RESULT_NONE_LISTED).toBe('Manual: no one is listed')
     })
 
-    it('Desktop: up to the mode, and Manual in both forms', () => {
+    it('Desktop: up to the mode, up to Allow all with no ceiling, and Manual', () => {
       expect(resultLineOf({ modeCeiling: 'allow_all' }, 'rpc').text).toBe(
         'Each chat runs at the mode its user chose, up to Allow all'
       )
@@ -137,11 +136,11 @@ describe('resultLineOf', () => {
         'Manual: the highest mode is Manual'
       )
       expect(resultLineOf({ defaultPolicy: 'cli_only' }, 'rpc').text).toBe(
-        'Manual: the highest mode keeps Desktop and email at Manual'
+        'Each chat runs at the mode its user chose, up to Allow all'
       )
       expect(RESULT_CEILING_MANUAL).toBe('Manual: the highest mode is Manual')
       expect(RESULT_CEILING_MANUAL_FIXED_CHANNELS).toBe(
-        'Manual: the highest mode keeps Desktop and email at Manual'
+        'Manual: the highest mode keeps email at Manual'
       )
     })
 
@@ -150,7 +149,7 @@ describe('resultLineOf', () => {
         'Manual: the highest mode is Manual'
       )
       expect(resultLineOf({ defaultPolicy: 'channel_users' }, 'email').text).toBe(
-        'Manual: the highest mode keeps Desktop and email at Manual'
+        'Manual: the highest mode keeps email at Manual'
       )
       const open = { modeCeiling: 'allow_all', channels: { email: { allowModeChange: true } } }
       expect(resultLineOf(open, 'email').text).toBe(
@@ -202,7 +201,7 @@ describe('resultLineOf', () => {
         'Manual, until a sender the cluster default allows raises their own chat by command (up to Auto). Earlier raises apply again.'
       )
       expect(resultLineOf({}, 'email', opts).text).toBe(
-        'Manual: the highest mode keeps Desktop and email at Manual'
+        'Manual: the highest mode keeps email at Manual'
       )
       expect(
         resultLineOf({ ...auto, channels: { slack: { allowModeChange: false } } }, 'slack', opts)

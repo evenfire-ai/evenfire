@@ -362,7 +362,7 @@ const MODE_BY_LABEL: Readonly<Record<string, 'manual' | 'auto' | 'allow_all'>> =
   'Allow all': 'allow_all',
 }
 /** The Highest mode value of an agent that stores no ceiling (#1828 M1, spec §6.2). */
-const FIXED_CHANNELS_ONLY_LABEL = 'Allow all in Telegram, Slack and Teams only'
+const FIXED_CHANNELS_ONLY_LABEL = 'Allow all, except email'
 /** The label of the Modes and channels card's policy row (spec §6.2). */
 const POLICY_ROW_LABEL = 'Who can run above Manual from a channel'
 const POLICY_TEXT: Readonly<Record<'open' | 'cli_only' | 'designated_approvers', string>> = {

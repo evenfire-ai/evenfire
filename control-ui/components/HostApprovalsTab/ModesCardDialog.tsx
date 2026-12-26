@@ -58,7 +58,7 @@ type DialogRow = { channel: SessionChannelType; now: string; after: string; adde
  *
  * A first save (`before` undefined) is otherwise read as `{}`, the code
  * defaults, as lib/approvalLoosening measures it: Desktop and email read the
- * Host alone and run at Manual there, and no one is listed.
+ * Host alone (Desktop up to Allow all, email at Manual), and no one is listed.
  */
 function rowsOf(
   lines: readonly CardLooseningLine[],

@@ -67,14 +67,13 @@ export const HIGHEST_MODE_LABEL = 'Highest mode'
 
 /**
  * The highest mode of an agent that stores no `modeCeiling` (or no approval
- * settings): mcp-host reads the ceiling per channel, Allow all for Telegram,
- * Slack and Teams and Manual for Desktop and email.
+ * settings): mcp-host reads the ceiling per channel, Allow all for Desktop,
+ * Telegram, Slack and Teams and Manual for email.
  */
-export const FIXED_CHANNELS_ONLY_LABEL = 'Allow all in Telegram, Slack and Teams only'
+export const FIXED_CHANNELS_ONLY_LABEL = 'Allow all, except email'
 
 /** The first note under `FIXED_CHANNELS_ONLY_LABEL` in the read view. */
-export const FIXED_CHANNELS_ONLY_NOTE =
-  "Up to each channel's cap. Desktop and email stay at Manual."
+export const FIXED_CHANNELS_ONLY_NOTE = "Up to each channel's cap. Email stays at Manual."
 
 /**
  * What an unset ceiling lets run in Desktop. A chat stores Manual until a
@@ -213,7 +212,7 @@ export const HIGHEST_MODE_LINES: Readonly<Record<HighestMode, string>> = {
   manual: 'Gated tool calls ask, with exceptions.',
   auto: 'Read-only shell runs after a model check.',
   allow_all: 'Gated calls run with no card, including tools set to Required.',
-  fixed_channels_only: 'Desktop and email stay at Manual.',
+  fixed_channels_only: 'Email stays at Manual.',
 }
 
 /** The highest-mode radios, in the order the edit view shows them. */
@@ -305,7 +304,8 @@ export const CARD_LOOSENING_DESCRIPTION =
 /**
  * The description of a first save's dialog when no row qualifies (spec
  * section 6.6, "First save on an inheriting Host"): the highest mode is
- * Manual, or the policy is "Nobody (Desktop only)" and Desktop does not rise.
+ * Manual, or the policy is "Nobody (Desktop only)", since Desktop can already
+ * go up to Allow all on an agent with no approval settings.
  */
 export const CARD_FIRST_SAVE_DESCRIPTION =
   'This save gives this agent its own approval settings, in place of the cluster default.'
@@ -703,8 +703,8 @@ export function offSwitchContinuationToast(
  * applies, in the order of `ResultReason`, is the one shown.
  */
 export const RESULT_CEILING_MANUAL = 'Manual: the highest mode is Manual'
-export const RESULT_CEILING_MANUAL_FIXED_CHANNELS =
-  'Manual: the highest mode keeps Desktop and email at Manual'
+/** Email's line when the agent stores no ceiling. */
+export const RESULT_CEILING_MANUAL_FIXED_CHANNELS = 'Manual: the highest mode keeps email at Manual'
 export const RESULT_SWITCH_OFF = 'Manual: "May run above Manual" is off'
 export const RESULT_POLICY_NOBODY = 'Manual: the policy is Nobody (Desktop only)'
 export const RESULT_POLICY_UNKNOWN = 'Manual: the stored policy is unknown'

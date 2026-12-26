@@ -64,8 +64,8 @@ type Block = Record<string, unknown>
  * The Highest mode row: the mode and its full description, and whether a chat
  * runs at Manual under it, so the row lists the tools that never ask. With no
  * stored `modeCeiling`, mcp-host reads the ceiling per channel: Allow all for
- * Telegram, Slack and Teams, with no approval step there, and Manual for
- * Desktop and email.
+ * Desktop, Telegram, Slack and Teams (the last three with no approval step
+ * there) and Manual for email.
  */
 function highestModeRow(block: Block): { value: string; notes: string[]; manualApplies: boolean } {
   const highestMode = cardSettingsOf(block).highestMode

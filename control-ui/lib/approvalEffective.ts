@@ -182,7 +182,7 @@ export function toolsEqual(
 
 export type MessagingChannel = keyof EffectiveApproval['channels']
 
-/** 'fixed_channels_only': no stored modeCeiling ("Allow all in Telegram, Slack and Teams only"). */
+/** 'fixed_channels_only': no stored modeCeiling ("Allow all, except email"). */
 export type HighestMode = ApprovalMode | 'fixed_channels_only'
 
 /** The settings the Modes and channels card owns, on effective values. */

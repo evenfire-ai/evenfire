@@ -528,10 +528,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     expect(MODES_CARD_TITLE).toBe('Modes and channels')
     expect(WHO_CAN_RAISE_LABEL).toBe('Who can run above Manual from a channel')
     expect(RESULT_LABEL).toBe('Result')
-    expect(FIXED_CHANNELS_ONLY_LABEL).toBe('Allow all in Telegram, Slack and Teams only')
-    expect(FIXED_CHANNELS_ONLY_NOTE).toBe(
-      "Up to each channel's cap. Desktop and email stay at Manual."
-    )
+    expect(FIXED_CHANNELS_ONLY_LABEL).toBe('Allow all, except email')
+    expect(FIXED_CHANNELS_ONLY_NOTE).toBe("Up to each channel's cap. Email stays at Manual.")
     expect(AUTO_DESCRIPTION).toBe(
       'Read-only shell commands run after a model check. HTTP requests run with no card and can reach any public address unless your platform team set an allowlist. Git reads that return only names and metadata run with no card.'
     )
@@ -573,7 +571,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       },
       {
         // A block of its own with no ceiling: no Skip list in the notes.
-        mode: 'Allow all in Telegram, Slack and Teams only',
+        mode: 'Allow all, except email',
         approval: { tools: { http_request: false } },
         value: () => FIXED_CHANNELS_ONLY_LABEL,
         notes: () => [FIXED_CHANNELS_ONLY_NOTE, FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION],
@@ -758,8 +756,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     )
     const rows = resultRows()
     expect(rows[1].text).toBe('Allow all for anyone the cluster default allows (not shown here)')
-    expect(rows[0].text).toBe('Manual: the highest mode keeps Desktop and email at Manual')
-    expect(rows[4].text).toBe('Manual: the highest mode keeps Desktop and email at Manual')
+    expect(rows[0].text).toBe('Each chat runs at the mode its user chose, up to Allow all')
+    expect(rows[4].text).toBe('Manual: the highest mode keeps email at Manual')
     expect(card().textContent).not.toContain('Listed:')
     tab.unmount()
   })
@@ -855,7 +853,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         manual: 'Gated tool calls ask, with exceptions.',
         auto: 'Read-only shell runs after a model check.',
         allow_all: 'Gated calls run with no card, including tools set to Required.',
-        fixed_channels_only: 'Desktop and email stay at Manual.',
+        fixed_channels_only: 'Email stays at Manual.',
       })
       expect(DETAILS_LABEL).toBe('Details')
       expect(POLICY_CHOICES).toEqual([
