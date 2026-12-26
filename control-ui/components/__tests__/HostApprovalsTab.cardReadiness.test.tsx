@@ -20,6 +20,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { waitFor } from '@testing-library/react'
+import { effectiveApproval, reachableMode } from '../../lib/approvalEffective'
 import { fieldsUnsupportedMessage } from '../../lib/hostApprovalSave'
 import {
   approvalSettingsDriver,
@@ -37,7 +38,7 @@ const CREATED_BLOCK_TEXT =
   'This agent now has its own approval settings in place of the cluster default'
 // Spec §6.9, verbatim: what follows the older-CRD message.
 const UNTIL_THEN =
-  'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'
+  'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts Telegram, Slack, Teams and email chats at Manual. Desktop chats can still go up to Allow all.'
 
 function fakeWith(approval: Record<string, unknown> | undefined, crd: 'current' | 'v0.12.1') {
   return createFakeControlApi({
@@ -99,6 +100,12 @@ describe('HostApprovalsTab — Modes and channels readiness scenarios', () => {
       `${fieldsUnsupportedMessage(['spec.approval.modeCeiling'])} ${UNTIL_THEN}`
     )
     expect(text(document.body)).not.toContain('kubectl')
+    // What the pointer says of that save, by the rule the card reads.
+    const nobody = { defaultPolicy: 'cli_only' }
+    expect(effectiveApproval(nobody).ceilings.rpc, 'Desktop').toBe('allow_all')
+    for (const channel of ['telegram', 'slack', 'teams', 'email'] as const) {
+      expect(reachableMode(nobody, channel, undefined), channel).toBe('manual')
+    }
     tab.unmount()
   })
 

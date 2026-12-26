@@ -425,10 +425,12 @@ export const CREATED_BLOCK_TEXT =
 /**
  * Spec §6.3 B1: what the switch's older-CRD failure adds after B0's older-CRD
  * message, and its empty-settings failure after its own, in place of a command
- * (`fallback: null`). That save sends no field the older CRD lacks.
+ * (`fallback: null`). That save sends no field the older CRD lacks. Such a
+ * cluster cannot store a ceiling, so Desktop, which no policy limits, keeps
+ * Allow all.
  */
 export const OLDER_CRD_HINT_TEXT =
-  'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'
+  'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts Telegram, Slack, Teams and email chats at Manual. Desktop chats can still go up to Allow all.'
 
 /** `text` ending its own sentence: a full stop is added only when it has none. */
 function asSentence(text: string): string {

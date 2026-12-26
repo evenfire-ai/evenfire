@@ -214,7 +214,7 @@ const OLDER_CRD =
 const OLDER_CRD_WITH_HINT = `${OLDER_CRD} ${OLDER_CRD_HINT_TEXT}`
 // The whole failure text after a PUT whose answer held an empty approval block.
 const EMPTY_SETTINGS_FAILED =
-  'Manual was not saved. This cluster\'s Host schema is older than this Control UI and did not store the highest mode. The agent may now have empty approval settings of its own, which replace the cluster default. To remove them, see "Set to Manual now" in the approvals how-to, then ask your platform team to apply the current CRDs. Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'
+  'Manual was not saved. This cluster\'s Host schema is older than this Control UI and did not store the highest mode. The agent may now have empty approval settings of its own, which replace the cluster default. To remove them, see "Set to Manual now" in the approvals how-to, then ask your platform team to apply the current CRDs. Until then, choosing "Nobody (Desktop only)" in Modes and channels puts Telegram, Slack, Teams and email chats at Manual. Desktop chats can still go up to Allow all.'
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
