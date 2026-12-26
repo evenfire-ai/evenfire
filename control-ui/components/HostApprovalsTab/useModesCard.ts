@@ -62,8 +62,6 @@ import type {
   ModesCardState,
 } from './types'
 
-export type { CardDraft, ModesCardState } from './types'
-
 type Source = ModesCardInput['source']
 
 /**
