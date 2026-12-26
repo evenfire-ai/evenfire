@@ -689,9 +689,11 @@ channel type has a box with one ID per line, which writes
 each channel uses, and the card's **How to find these IDs** link points there.
 Blank lines are dropped, and every other entry is stored as typed. An entry
 with a space or an invisible character, and an entry listed twice, keep
-**Save** disabled; the message names the line. An entry that does not look like the channel's ID form gets
-a hint and is saved as typed. Only a list you changed is checked; a list
-hidden by a change of policy keeps what you typed and is saved as it is.
+**Save** disabled; the message names the line. An entry that does not look like
+the channel's ID form gets a hint and is saved as typed. Only a list you
+changed is checked. A list hidden by a change of policy keeps what you typed.
+It is saved too, unless it has an error: then the stored list stays, and the
+card says so.
 Listed people's IDs and email addresses show on this page, which any admin
 who can open the agent can read. The Host stores them, in
 `spec.approval.channels.<type>.approvers`. The `host_approval_changed` line

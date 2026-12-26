@@ -98,6 +98,7 @@ import {
   addedPeopleText,
   cardContinuationToast,
   earlierRaisesNote,
+  hiddenListNotSavedText,
   listedLinesText,
   listedPeopleNote,
   manifestBannerText,
@@ -1156,7 +1157,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
-      it('U33 a list hidden by a change of policy keeps its draft, and its errors block Save only while it shows', async () => {
+      it('U33 a list with an error, hidden by a change of policy, is not saved, and the card says so', async () => {
         const { fake, tab } = await showTab(SKETCH_BLOCK)
         openEdit()
         typeListed('telegram', '12 34')
@@ -1169,21 +1170,24 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(listedArea('telegram'), 'the column is hidden').toBeNull()
         expect(within(card()).queryByRole('columnheader', { name: LISTED_PEOPLE_LABEL })).toBeNull()
         expect(saveButton()).toBeEnabled()
+        expect(within(card()).getByText(hiddenListNotSavedText(['Telegram']))).toBeInTheDocument()
 
         fireEvent.click(radio('Only listed people'))
+        expect(within(card()).queryByText(hiddenListNotSavedText(['Telegram']))).toBeNull()
         expect(listedArea('telegram')?.value).toBe('12 34')
         expect(listedMessages('telegram').errors).toEqual([
           listedLinesText([1], LISTED_ID_SPACES_ERROR),
         ])
         expect(saveButton()).toBeDisabled()
 
-        // The PUT half: hidden again, the list is saved as it is.
+        // The PUT half: hidden again, the stored list stays.
         fireEvent.click(radio('Everyone'))
+        expect(within(card()).getByText(hiddenListNotSavedText(['Telegram']))).toBeInTheDocument()
         await saveThrough()
         expect(writes(fake)).toHaveLength(1)
         const put = sent(writes(fake)[0])
         expect(put.defaultPolicy).toBe('channel_users')
-        expect((put.channels as Record<string, Block>).telegram).toEqual({ approvers: ['12 34'] })
+        expect(put.channels).toEqual(SKETCH_BLOCK.channels)
         tab.unmount()
       })
 

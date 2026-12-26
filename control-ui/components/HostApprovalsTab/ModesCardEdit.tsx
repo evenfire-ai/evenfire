@@ -39,6 +39,7 @@ import {
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
+  hiddenListNotSavedText,
   listedLinesText,
   unknownPolicyChoiceText,
 } from './constants'
@@ -376,17 +377,24 @@ export function ModesCardEdit({ card, loadPending, saving, onSave, onCancel }: M
   const { state, isDirty, saveInput, draftBlock } = card
   const { base, draft } = state
   const saveDisabled = !state.editing || !isDirty || saveInput === null || loadPending || saving
-  // The card's state holds one of them at most (`useModesCard`); each shows
-  // as its own paragraph, so the view never hides one behind the other.
+  const notSaved =
+    draft.policy === 'designated_approvers'
+      ? []
+      : CHANNEL_ORDER.filter(channel => card.listed[channel].errors.length > 0)
+  // The card's state holds one of the first two at most (`useModesCard`); each
+  // notice shows as its own paragraph, so the view never hides one behind another.
   const notices = [
     ...(state.changedElsewhere ? [CHANGED_ELSEWHERE_TEXT] : []),
     ...(state.switchNotice === null ? [] : [SWITCH_NOTICES[state.switchNotice]]),
+    ...(notSaved.length === 0
+      ? []
+      : [hiddenListNotSavedText(notSaved.map(channel => CHANNEL_LABELS[channel]))]),
   ]
   return (
     <>
       {/* Mounted with the edit view and empty until it has a notice, so the
-          notice is announced when it appears: "changed elsewhere", or the
-          switch's (`switchNotice`). */}
+          notice is announced when it appears: "changed elsewhere", the
+          switch's (`switchNotice`), or a hidden list that is not saved. */}
       <div
         aria-live="polite"
         className={notices.length === 0 ? undefined : 'cu-banner cu-banner--info'}

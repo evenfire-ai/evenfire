@@ -220,9 +220,15 @@ export type ListedPeopleMessage = { line: number; message: string }
  * and no hints.
  */
 export type ListedPeopleState = {
-  /** What Save sends for the channel: the base list when unchanged, else the entries as typed. */
+  /**
+   * What Save sends for the channel: the base list when unchanged, or when a
+   * hidden list has an error; else the entries as typed.
+   */
   approvers: string[]
-  /** Errors of a changed list; they block Save while "Only listed people" is chosen. */
+  /**
+   * Errors of a changed list. They block Save while "Only listed people" is
+   * chosen; under another policy they keep the list out of it.
+   */
   errors: ListedPeopleMessage[]
   /** Hints of a changed list; they never block Save. */
   hints: ListedPeopleMessage[]

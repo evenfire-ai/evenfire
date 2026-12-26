@@ -447,9 +447,9 @@ describe('useModesCard — dirty, and what Save sends', () => {
     expect(result.current.saveInput?.channels.telegram.approvers).toEqual(['alice'])
   })
 
-  it('a list hidden by a change of policy keeps its draft and does not block Save', () => {
-    // Spec §6.2: the column shows only under "Only listed people"; Save is
-    // disabled while an error shows; a hidden list is saved as it is.
+  it('a list with an error, hidden by a change of policy, keeps its text and is not saved', () => {
+    // The column shows only under "Only listed people". Hidden, a list with an
+    // error does not block Save, and the base list is sent in its place.
     const block = { defaultPolicy: 'designated_approvers' }
     const { result } = renderCard(propsOf(view(tabWith('foo', 4, block))))
     act(() => result.current.edit())
@@ -458,10 +458,70 @@ describe('useModesCard — dirty, and what Save sends', () => {
 
     act(() => result.current.setPolicy('channel_users'))
     expect(result.current.state.draft.channels.telegram.listedText).toBe('12 34')
-    expect(result.current.saveInput?.channels.telegram.approvers).toEqual(['12 34'])
+    expect(result.current.saveInput?.channels.telegram.approvers).toEqual([])
+    expect(result.current.listed.telegram.errors).toHaveLength(1)
 
     act(() => result.current.setPolicy('designated_approvers'))
+    expect(result.current.state.draft.channels.telegram.listedText).toBe('12 34')
     expect(result.current.saveInput).toBeNull()
+
+    // Partner: a hidden list without an error is saved as typed.
+    act(() => result.current.setListedText('telegram', '1234'))
+    act(() => result.current.setPolicy('channel_users'))
+    expect(result.current.saveInput?.channels.telegram.approvers).toEqual(['1234'])
+  })
+
+  describe('a card whose only change is a hidden list with an error is clean', () => {
+    const block = {
+      modeCeiling: 'auto',
+      defaultPolicy: 'channel_users',
+      channels: { telegram: { approvers: ['555'] } },
+    }
+
+    /** The card on `block`, with "12 34" typed for Telegram and its policy put back. */
+    function hiddenError(tab: ApprovalTabState) {
+      const card = renderCard(propsOf(view(tab)))
+      act(() => card.result.current.edit())
+      act(() => card.result.current.setPolicy('designated_approvers'))
+      act(() => card.result.current.setListedText('telegram', '12 34'))
+      expect(card.result.current.isDirty).toBe(true)
+      act(() => card.result.current.setPolicy('channel_users'))
+      expect(card.result.current.isDirty).toBe(false)
+      expect(card.result.current.state.draft.channels.telegram.listedText).toBe('12 34')
+      expect(card.result.current.listed.telegram.errors).toHaveLength(1)
+      return card
+    }
+
+    it('a load with the same values keeps the typed text', () => {
+      const tab = tabWith('foo', 4, block)
+      const { result, rerender } = hiddenError(tab)
+      rerender(propsOf(load(tab, at(5, host('foo', block)))))
+      expect(result.current.state.base.generation).toBe(5)
+      expect(result.current.state.draft.channels.telegram.listedText).toBe('12 34')
+      expect(result.current.state.changedElsewhere).toBe(false)
+    })
+
+    it('a load with other values replaces the typed text and says "changed elsewhere"', () => {
+      const tab = tabWith('foo', 4, block)
+      const { result, rerender } = hiddenError(tab)
+      rerender(propsOf(load(tab, at(5, host('foo', { ...block, defaultPolicy: 'cli_only' })))))
+      expect(result.current.state.draft.policy).toBe('cli_only')
+      expect(result.current.state.draft.channels.telegram.listedText).toBe('555')
+      expect(result.current.listed.telegram.errors).toEqual([])
+      expect(result.current.state.changedElsewhere).toBe(true)
+    })
+
+    it('"Set to Manual now" replaces the typed text, with its own notice', () => {
+      const tab = tabWith('foo', 4, block)
+      const { result, rerender } = hiddenError(tab)
+      const written = at(5, host('foo', { ...block, modeCeiling: 'manual' }))
+      expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
+      rerender(propsOf(view(tab), { switchEvent: switchRun(1, written, 4) }))
+      expect(result.current.state.draft.highestMode).toBe('manual')
+      expect(result.current.state.draft.channels.telegram.listedText).toBe('555')
+      expect(result.current.state.switchNotice).toBe('saved')
+      expect(result.current.state.changedElsewhere).toBe(false)
+    })
   })
 
   it('Unblock sets the draft to enabled, and Save sends it', () => {

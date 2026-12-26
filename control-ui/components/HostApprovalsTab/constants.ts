@@ -757,6 +757,14 @@ export function listedLinesText(lines: readonly number[], message: string): stri
 }
 
 /**
+ * Shown while a policy other than "Only listed people" hides lists the admin
+ * changed that have an error, by the channels' labels.
+ */
+export function hiddenListNotSavedText(channels: readonly string[]): string {
+  return `The listed people you typed for ${channels.join(', ')} have errors and will not be saved. Choose "${DESIGNATED_APPROVERS_LABEL}" to correct them.`
+}
+
+/**
  * Shown while the card is open in Edit, clean, and took values that differ
  * from what it showed and that did not come with a write of this tab (spec
  * section 6.9, card state; `ModesCardState.changedElsewhere`).
