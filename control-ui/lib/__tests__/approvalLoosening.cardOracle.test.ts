@@ -367,15 +367,14 @@ describe('cardLooseningLines: named cases', () => {
   it('on a first save, Telegram, Slack and Teams are listed with now cluster_default', () => {
     const after = { modeCeiling: 'auto', defaultPolicy: 'channel_users' }
     expect(cardLooseningLines({ before: undefined, after })).toEqual([
-      { channel: 'rpc', owner: null, now: 'manual', after: 'auto' },
       { channel: 'telegram', owner: null, now: 'cluster_default', after: 'auto' },
       { channel: 'slack', owner: null, now: 'cluster_default', after: 'auto' },
       { channel: 'teams', owner: null, now: 'cluster_default', after: 'auto' },
     ])
-    // The same block saved over a stored empty block lowers those three.
-    expect(cardLooseningLines({ before: {}, after })).toEqual([
-      { channel: 'rpc', owner: null, now: 'manual', after: 'auto' },
-    ])
+    // The same block saved over a stored empty block lowers those three, and
+    // Desktop, from Allow all to Auto.
+    expect(cardLooseningLines({ before: {}, after })).toEqual([])
+    expect(cardLowerings({ before: {}, after }).leftAllowAll).toBe(true)
     // A first save that leaves every chat at Manual lists no line.
     expect(
       cardLooseningLines({
@@ -385,13 +384,22 @@ describe('cardLooseningLines: named cases', () => {
     ).toEqual([])
   })
 
-  it('Auto → no stored ceiling lists Telegram, Slack and Teams, not Desktop or email', () => {
-    expect(cardLooseningLines({ before: { modeCeiling: 'auto' }, after: {} })).toEqual([
-      { channel: 'telegram', owner: null, now: 'auto', after: 'allow_all' },
-      { channel: 'slack', owner: null, now: 'auto', after: 'allow_all' },
-      { channel: 'teams', owner: null, now: 'auto', after: 'allow_all' },
-    ])
-  })
+  it.each(['manual', 'auto'] as const)(
+    '%s → no stored ceiling lists Desktop, Telegram, Slack and Teams, not email',
+    now => {
+      expect(cardLooseningLines({ before: { modeCeiling: now }, after: {} })).toEqual([
+        { channel: 'rpc', owner: null, now, after: 'allow_all' },
+        { channel: 'telegram', owner: null, now, after: 'allow_all' },
+        { channel: 'slack', owner: null, now, after: 'allow_all' },
+        { channel: 'teams', owner: null, now, after: 'allow_all' },
+      ])
+      // Under "Nobody (Desktop only)" the other channels stay at Manual.
+      const nobody = { defaultPolicy: 'cli_only' }
+      expect(
+        cardLooseningLines({ before: { ...nobody, modeCeiling: now }, after: nobody })
+      ).toEqual([{ channel: 'rpc', owner: null, now, after: 'allow_all' }])
+    }
+  )
 
   const PERSON_A = 'person-a@example.test'
   const PERSON_B = 'person-b@example.test'
@@ -449,7 +457,8 @@ describe('cardLowerings', () => {
 
   it('B1 Ruling 34: a first save claims no Telegram, Slack or Teams lowering, and measures Desktop and email from the code defaults', () => {
     // Before a first save Telegram, Slack and Teams read the cluster default,
-    // which the page cannot read; Desktop and email ran at Manual.
+    // which the page cannot read; Desktop could go up to Allow all, and email
+    // ran at Manual.
     expect(
       cardLowerings({
         before: undefined,
@@ -459,9 +468,17 @@ describe('cardLowerings', () => {
     expect(
       cardLowerings({
         before: undefined,
-        after: { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
-      })
+        after: { modeCeiling: 'allow_all', defaultPolicy: 'cli_only' },
+      }),
+      'Telegram, Slack and Teams end at Manual'
     ).toEqual({ toManual: false, leftAllowAll: false })
+    expect(
+      cardLowerings({
+        before: undefined,
+        after: { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+      }),
+      'Desktop ends at Manual too'
+    ).toEqual({ toManual: true, leftAllowAll: false })
     // Partner: the same changes from a block that stored Allow all.
     expect(
       cardLowerings({
@@ -477,12 +494,15 @@ describe('cardLowerings', () => {
     ).toEqual({ toManual: true, leftAllowAll: true })
   })
 
-  it('Allow all → no stored ceiling gives toManual for Desktop and not leftAllowAll', () => {
-    // Desktop falls from Allow all to Manual; Telegram, Slack and Teams stay at Allow all.
+  it("Allow all → no stored ceiling lowers only email, and only when email's switch is on", () => {
     expect(cardLowerings({ before: { modeCeiling: 'allow_all' }, after: {} })).toEqual({
-      toManual: true,
+      toManual: false,
       leftAllowAll: false,
     })
+    const channels = { email: { allowModeChange: true } }
+    expect(
+      cardLowerings({ before: { modeCeiling: 'allow_all', channels }, after: { channels } })
+    ).toEqual({ toManual: true, leftAllowAll: false })
   })
 
   it('a raise gives neither', () => {

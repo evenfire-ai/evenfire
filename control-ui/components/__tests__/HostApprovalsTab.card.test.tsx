@@ -1661,9 +1661,83 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         ])
         tab.unmount()
       })
+
+      describe('"Allow all, except email" chosen over a stored mode', () => {
+        it.each([
+          {
+            from: 'manual',
+            policy: 'Everyone',
+            base: { modeCeiling: 'manual' },
+            after: {},
+            raised: ['Desktop', 'Telegram', 'Slack', 'Teams'],
+          },
+          {
+            from: 'auto',
+            policy: 'Everyone',
+            base: { modeCeiling: 'auto' },
+            after: {},
+            raised: ['Desktop', 'Telegram', 'Slack', 'Teams'],
+          },
+          {
+            from: 'manual',
+            policy: 'Nobody (Desktop only)',
+            base: { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+            after: { defaultPolicy: 'cli_only' },
+            raised: ['Desktop'],
+          },
+          {
+            from: 'auto',
+            policy: 'Nobody (Desktop only)',
+            base: { modeCeiling: 'auto', defaultPolicy: 'cli_only' },
+            after: { defaultPolicy: 'cli_only' },
+            raised: ['Desktop'],
+          },
+        ])(
+          'from $from under $policy the dialog lists each chat type that rises, and nothing is sent until it is confirmed',
+          async ({ base, after, raised }) => {
+            const { fake, tab } = await showTab(base)
+            openEdit()
+            fireEvent.click(radio(FIXED_CHANNELS_ONLY_LABEL))
+            await clickSave()
+
+            expect(dialogRows().map(row => row.channel)).toEqual(raised)
+            expect(dialogRows()[0]).toEqual({
+              channel: 'Desktop',
+              now: resultLineOf(base, 'rpc').text,
+              after: 'Each chat runs at the mode its user chose, up to Allow all',
+              added: null,
+            })
+            expect(dialogNotes()).toEqual([ALLOW_ALL_DESCRIPTION, earlierRaisesNote('Allow all')])
+            expect(writes(fake), 'no PUT while the dialog asks').toEqual([])
+
+            await confirmDialog()
+            await waitFor(() => expect(editButton()).not.toBeNull())
+            expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([[true, after]])
+            expect(storedApproval(fake)).toEqual(after)
+            tab.unmount()
+          }
+        )
+
+        it('partner: from Allow all it raises and lowers nothing: saved with no dialog and no notice', async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'allow_all' })
+          openEdit()
+          fireEvent.click(radio(FIXED_CHANNELS_ONLY_LABEL))
+          await clickSave()
+
+          expect(cardDialog()).toBeNull()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          await settle()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([[true, {}]])
+          expect(storedApproval(fake)).toEqual({})
+          const notice = card().querySelector('.cu-host-approvals-tab__card-notice [role="status"]')
+          expect(notice, 'the notice region is mounted').not.toBeNull()
+          expect(noticeSentences()).toEqual([])
+          tab.unmount()
+        })
+      })
     })
 
-    it('D4f a first save that raises nothing ("Nobody (Desktop only)", Manual) shows the dialog with no table, writes only once confirmed, and claims no lowering (B1 Ruling 34)', async () => {
+    it('D4f a first save that raises nothing ("Nobody (Desktop only)", Manual) shows the dialog with no table, writes only once confirmed, and claims only that Desktop fell to Manual (B1 Ruling 34)', async () => {
       const { fake, tab } = await showTab(undefined)
       openEdit()
       fireEvent.click(radio('Manual'))
@@ -1682,11 +1756,9 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
         [true, { defaultPolicy: 'cli_only', modeCeiling: 'manual' }],
       ])
-      // Before a first save Telegram, Slack and Teams read the cluster
-      // default, and Desktop and email already ran at Manual: no sentence.
-      const notice = card().querySelector('.cu-host-approvals-tab__card-notice [role="status"]')
-      expect(notice, 'the notice region is mounted').not.toBeNull()
-      expect(noticeSentences()).toEqual([])
+      // Before a first save Desktop could go up to Allow all; Telegram, Slack
+      // and Teams read the cluster default, so no sentence names them.
+      expect(noticeSentences()).toEqual([LOWERED_TO_MANUAL_SENTENCE])
       tab.unmount()
     })
 
@@ -1944,15 +2016,16 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       })
 
       it('lowering notes: no stored ceiling to Auto says Allow all calls now ask in the chat', async () => {
-        const { tab } = await showTab({ defaultPolicy: 'channel_users' })
+        const { fake, tab } = await showTab({ defaultPolicy: 'channel_users' })
         openEdit()
         fireEvent.click(radio('Auto'))
         await clickSave()
-        // Desktop rises from Manual to Auto, so the dialog asks first.
-        expect(dialogRows().map(row => row.channel)).toEqual(['Desktop'])
-        await confirmDialog()
+        expect(cardDialog(), 'every chat type but email goes down to Auto').toBeNull()
         await waitFor(() => expect(editButton()).not.toBeNull())
         await settle()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+        ])
         expect(noticeSentences()).toEqual([LEFT_ALLOW_ALL_SENTENCE])
         tab.unmount()
       })
@@ -4002,21 +4075,55 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
         expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Auto'])
         await clickSave()
-        expect(dialogRows()[0]).toEqual({
-          channel: 'Desktop',
-          now: resultLineOf({ defaultPolicy: 'cli_only' }, 'rpc').text,
-          after: resultLineOf({ defaultPolicy: 'cli_only', modeCeiling: 'auto' }, 'rpc').text,
-          added: null,
-        })
-        await confirmDialog()
+        expect(cardDialog(), 'no longer a first save, and Desktop goes down to Auto').toBeNull()
         await waitFor(() => expect(editButton()).not.toBeNull())
         expect(cardMessage(), 'no conflict').toBeNull()
-        expect(writes(fake)).toHaveLength(2)
-        expect(storedApproval(fake)).toEqual({
+        const auto = {
           defaultPolicy: 'cli_only',
           modeCeiling: 'auto',
           tools: { http_request: true },
-        })
+        }
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])[1]).toEqual([true, auto])
+        expect(writes(fake)).toHaveLength(2)
+        expect(storedApproval(fake)).toEqual(auto)
+        tab.unmount()
+      })
+
+      it('U27 partner: a raise after that per-tool first save asks once and lands, with no raise-guard stop', async () => {
+        const { fake, tab } = await showTab(undefined)
+        openEdit()
+        // Dirty before the per-tool save: a clean card would take the
+        // generation from the load the save starts.
+        fireEvent.click(channelSwitch('slack'))
+        expect(shownDirty()).toBe(true)
+        await perToolSaveHere()
+        expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
+        fireEvent.click(radio('Everyone'))
+        await clickSave()
+        expect(dialogRows()).toEqual(
+          ['Telegram', 'Teams'].map(channel => ({
+            channel,
+            now: 'Manual: the policy is Nobody (Desktop only)',
+            after: 'Allow all for everyone',
+            added: null,
+          }))
+        )
+        await confirmDialog()
+        // The save ends in the read view, or in a raise-guard stop's dialog.
+        await waitFor(() => expect(editButton() ?? cardDialog()).not.toBeNull())
+        expect(cardDialog(), 'no second dialog').toBeNull()
+        expect(editButton()).not.toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+          [
+            true,
+            {
+              defaultPolicy: 'channel_users',
+              tools: { http_request: true },
+              channels: { slack: { allowModeChange: false } },
+            },
+          ],
+        ])
         tab.unmount()
       })
 
@@ -4059,14 +4166,23 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         }
 
         /**
-         * Raises the card's draft to Auto, saves and confirms: the save must
-         * stop at the raise guard after its read, with no card PUT.
+         * Chooses `option`, which raises the chat types of `raised`, saves and
+         * confirms: the dialog lists them first, and the save must stop at the
+         * raise guard after its read, with no card PUT.
          */
-        async function raiseStopsAtGuard(fake: FakeControlApi): Promise<void> {
+        async function raiseStopsAtGuard(
+          fake: FakeControlApi,
+          option: string,
+          raised: string[]
+        ): Promise<void> {
           const puts = writes(fake).length
           const readsBefore = reads(fake).length
-          fireEvent.click(radio('Auto'))
+          fireEvent.click(radio(option))
           await clickSave()
+          expect(
+            dialogRows().map(row => row.channel),
+            'the dialog lists the raise first'
+          ).toEqual(raised)
           expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
           await confirmDialog()
           await waitFor(() =>
@@ -4090,7 +4206,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
           expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
 
-          await raiseStopsAtGuard(fake)
+          await raiseStopsAtGuard(fake, 'Auto', ['Desktop', 'Telegram', 'Teams'])
           tab.unmount()
         })
 
@@ -4111,7 +4227,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
             manualDescription(NO_SKIP_TEXT),
           ])
 
-          await raiseStopsAtGuard(fake)
+          await raiseStopsAtGuard(fake, 'Auto', ['Desktop', 'Telegram', 'Teams'])
           tab.unmount()
         })
 
@@ -4140,7 +4256,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
             manualDescription(NO_SKIP_TEXT),
           ])
 
-          await raiseStopsAtGuard(fake)
+          await raiseStopsAtGuard(fake, 'Auto', ['Desktop', 'Telegram', 'Teams'])
           tab.unmount()
         })
 
@@ -4157,7 +4273,9 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
             'Nobody (Desktop only)',
           ])
 
-          await raiseStopsAtGuard(fake)
+          // With no ceiling stored, Desktop can already go up to Allow all:
+          // the policy is what raises here.
+          await raiseStopsAtGuard(fake, 'Everyone', ['Telegram', 'Teams'])
           tab.unmount()
         })
 
@@ -4183,7 +4301,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
             load.deliverNow()
           })
           await settle()
-          await raiseStopsAtGuard(fake)
+          await raiseStopsAtGuard(fake, 'Auto', ['Desktop', 'Telegram', 'Slack', 'Teams'])
           tab.unmount()
         })
 

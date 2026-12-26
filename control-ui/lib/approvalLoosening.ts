@@ -355,16 +355,16 @@ function cardOutcomePairs(
  * The one outcome function, `reachableMode`, decides every line, so a raised
  * highest mode, a switch turned on, a wider policy, a person added under
  * "Only listed people" and an unblocked channel all count, and nothing else
- * does. Removing the stored ceiling (Allow all in Telegram, Slack and Teams
- * only) raises those three from Auto and lowers Desktop (and email, when its
- * switch is on): only the rises are lines.
+ * does. Removing the stored ceiling ("Allow all, except email") raises Desktop,
+ * Telegram, Slack and Teams from Manual or Auto, and lowers only email, when
+ * its switch is on: only the rises are lines.
  *
  * `before` undefined is a first save on an agent with no `spec.approval`.
- * Desktop and email are measured from `{}`, where both run at Manual. The
- * "Now" of Telegram, Slack and Teams depends on the cluster default, which the
- * page cannot read and which may have been stricter, so each owner whose
- * outcome after the save is above Manual gets a line with `now:
- * 'cluster_default'`.
+ * Desktop and email are measured from `{}`, where Desktop can go up to Allow
+ * all, so it never rises, and email runs at Manual. The "Now" of Telegram,
+ * Slack and Teams depends on the cluster default, which the page cannot read
+ * and which may have been stricter, so each owner whose outcome after the
+ * save is above Manual gets a line with `now: 'cluster_default'`.
  */
 export function cardLooseningLines(input: {
   before: Record<string, unknown> | undefined
@@ -394,8 +394,8 @@ export function cardLooseningLines(input: {
  * (B1 Ruling 34). Before it Telegram, Slack and Teams read the cluster default,
  * which the page cannot read, so they are left out, and `leftAllowAll` is
  * never set. Desktop and email are measured from `{}`, the code defaults, as
- * the dialog measures them; they run at Manual there, so `toManual` is not set
- * either.
+ * the dialog measures them. Desktop can go up to Allow all there, so a first
+ * save at Manual sets `toManual`; email runs at Manual there.
  */
 export function cardLowerings(input: {
   before: Record<string, unknown> | undefined
