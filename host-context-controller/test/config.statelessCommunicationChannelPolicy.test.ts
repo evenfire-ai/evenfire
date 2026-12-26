@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 describe('config.removedStatelessCommunicationChannelPolicy', () => {
   afterEach(() => {
     delete process.env.CLERUM_STATELESS_COMMUNICATION_CHANNEL_POLICY
-    delete process.env.CLERUM_STATELESS_ALLOW_CRON_MANAGE
     vi.resetModules()
   })
 

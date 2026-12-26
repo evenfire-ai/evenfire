@@ -8,20 +8,6 @@ function readRepo(relativePath: string): string {
   return fs.readFileSync(path.join(REPO_ROOT, relativePath), 'utf8')
 }
 
-function listFiles(dir: string): string[] {
-  const abs = path.join(REPO_ROOT, dir)
-  if (!fs.existsSync(abs)) return []
-  const entries = fs.readdirSync(abs, { withFileTypes: true })
-  return entries.flatMap(entry => {
-    const rel = path.join(dir, entry.name)
-    if (entry.isDirectory()) {
-      if (['node_modules', 'dist', 'build'].includes(entry.name)) return []
-      return listFiles(rel)
-    }
-    return [rel]
-  })
-}
-
 describe('mcpHost runtime token contract', () => {
   it('keeps workflow native tools split into focused modules', () => {
     const expectedModules = [

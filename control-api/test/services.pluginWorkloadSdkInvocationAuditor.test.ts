@@ -17,7 +17,6 @@ vi.mock('../src/services/pluginWorkloadSdkDb.js', async () => {
   return {
     ...actual,
     insertInvocation: vi.fn(),
-    failStaleInvocations: vi.fn(),
   }
 })
 
@@ -29,7 +28,6 @@ beforeEach(() => {
   vi.mocked(sdkDb.insertInvocation)
     .mockReset()
     .mockResolvedValue({ kind: 'inserted', invocation: {} as never })
-  vi.mocked(sdkDb.failStaleInvocations).mockReset().mockResolvedValue(0)
 })
 
 describe('recordInvocation — audit field inclusion/exclusion (plan §5.2, spec §16)', () => {

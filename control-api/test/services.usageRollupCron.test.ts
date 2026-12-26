@@ -1,9 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   rollupUsage5MinToHourly,
   rollupUsageEventsTo5Min,
   rollupUsageHourlyToDaily,
-  stopUsageRollupCron,
 } from '../src/services/usageRollupCron.js'
 
 const mockQuery = vi.fn()
@@ -12,10 +11,6 @@ describe('usageRollupCron', () => {
   beforeEach(() => {
     mockQuery.mockReset()
     mockQuery.mockResolvedValue({ rows: [], rowCount: 0 })
-  })
-
-  afterEach(() => {
-    stopUsageRollupCron()
   })
 
   describe('rollupUsageEventsTo5Min', () => {
