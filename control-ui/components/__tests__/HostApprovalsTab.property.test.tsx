@@ -2754,15 +2754,17 @@ function isApprovalToast(text: string): boolean {
  * chats already gave apply again at Manual." when a chat type and owner falls
  * from above Manual to Manual, and "In Telegram, Slack and Teams, calls that
  * Allow all refused now ask in the chat." when one of those three falls from
- * Allow all. A first save claims neither (B1 Rulings 34, 35).
+ * Allow all. A first save claims nothing for those three, whose cluster
+ * default the page cannot read (B1 Ruling 34); Desktop and email are measured
+ * from the code defaults.
  */
 function cardLoweringSentences(base: CardBase, stored: HostObject): string[] {
-  if (!base.exists) return []
-  const before = base.block ?? {}
+  const before = base.exists ? (base.block ?? {}) : {}
   const after = blockOf(stored) ?? {}
   let toManual = false
   let leftAllowAll = false
   for (const type of SESSION_CHANNELS) {
+    if (!base.exists && FIXED_SESSION_CHANNELS.has(type)) continue
     for (const owner of ownersOf(before, after)) {
       const was = reachOf(before, type, owner)
       const now = reachOf(after, type, owner)
@@ -3943,8 +3945,7 @@ function switchPoint(
  * its read came before the run's write, or its base generation is older than
  * the Host the run reported, or its PUT was sent before the run read Manual
  * (S14 holds the run itself to that one). A write that raises nothing (a
- * ceiling removed under "Nobody (Desktop only)", or a tightening after an
- * outside raise, R20) is outside the invariant.
+ * tightening after an outside raise, R20) is outside the invariant.
  */
 function checkS4card(w: World): void {
   for (const event of w.timeline) {
@@ -6731,6 +6732,8 @@ const PINS = {
         record?.settleStep !== undefined &&
         item.startStep > record.settleStep &&
         item.outcome?.kind === 'saved' &&
+        // The dialog confirmed for it, before its PUT, listed Desktop alone.
+        sameJson(item.press.labels, ['rpc']) &&
         cardPuts(w, item).some(put => {
           const sent = blockOf({ spec: sentSpec(put) })
           return (
@@ -6739,12 +6742,14 @@ const PINS = {
         })
     )
     const stored = blockOf(w.fake.stored('alpha'))
-    const allManual = SESSION_CHANNELS.every(type =>
-      ownersOf(stored).every(owner => reachOf(stored, type, owner) === 'manual')
+    const onlyDesktop = SESSION_CHANNELS.every(type =>
+      ownersOf(stored).every(
+        owner => reachOf(stored, type, owner) === (type === 'rpc' ? 'allow_all' : 'manual')
+      )
     )
-    return raised && removing && allManual && stored?.modeCeiling === undefined
+    return raised && removing && onlyDesktop && stored?.modeCeiling === undefined
       ? null
-      : 'no draft removed the ceiling under "Nobody (Desktop only)" after a raise and a switch, leaving every outcome Manual'
+      : 'no draft removed the ceiling under "Nobody (Desktop only)" after a raise and a switch, from a dialog that listed Desktop, leaving only Desktop above Manual'
   },
   cardB4s: (w: World) => {
     const view = currentView(w)
@@ -7882,8 +7887,8 @@ const EXAMPLES: Example[] = [
     ],
   ],
   // S4 over outcomes: a raise, then the switch, then a draft that removes
-  // modeCeiling under "Nobody (Desktop only)": it lands, and every outcome
-  // stays Manual.
+  // modeCeiling under "Nobody (Desktop only)": its dialog lists Desktop, it
+  // lands, and Desktop alone can go above Manual, up to Allow all.
   [
     scriptedScheduler(),
     {
