@@ -1,11 +1,11 @@
 import {
-  BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   FIRST_SAVE_POLICY_OPTIONS,
   RECONFIRM_NOT_SENT_MESSAGE,
-  SAVE_REFUSED_TEXT,
 } from '@components/HostApprovalSection/constants'
-import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
+import { saveStopReason, storedNowText } from '@components/HostApprovalSection/outcomeTexts'
+import type { FirstSavePolicy } from '@components/HostApprovalSection/types'
+import { MODES_CARD_TITLE, MODE_LABELS } from '@constants/approvals'
 import type {
   EffectiveApproval,
   HighestMode,
@@ -13,16 +13,13 @@ import type {
   SessionChannelType,
 } from '@lib/approvalEffective'
 import {
-  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   type CardPolicyChoice,
   type OffSwitchOutcome,
   RAISE_GUARD_TOAST,
   SWITCH_RAN_TOAST,
   type SettingsSaveOutcome,
-  TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
   approvalWarningSentences,
-  fieldsUnsupportedMessage,
   notStoredMessage,
   offSwitchCommandOf,
 } from '@lib/hostApprovalSave'
@@ -63,16 +60,10 @@ export const NOT_THIS_AGENT_MESSAGE = "the answer did not hold this agent's sett
 
 // ── Modes and channels ─────────────────────────────────────────────────────
 
-/** The card that shows and edits the approval settings (spec section 6.2). */
-export const MODES_CARD_TITLE = 'Modes and channels'
+/** The card's title and the modes' names, which the per-tool section shows too. */
+export { MODES_CARD_TITLE, MODE_LABELS }
 export const EDIT_LABEL = 'Edit'
 export const HIGHEST_MODE_LABEL = 'Highest mode'
-
-export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
-  manual: 'Manual',
-  auto: 'Auto',
-  allow_all: 'Allow all',
-}
 
 /**
  * The highest mode of an agent that stores no `modeCeiling` (or no approval
@@ -274,7 +265,7 @@ export const LISTED_PEOPLE_LABEL = 'Listed people'
 export const LISTED_PEOPLE_HINTS: Readonly<Record<MessagingChannel, string>> = {
   telegram: 'One Telegram user ID per line.',
   slack: 'One Slack member ID per line.',
-  teams: 'One Teams user ID per line, as the bot receives it.',
+  teams: 'One Teams user ID per line, as the bot receives it. It starts with 29:.',
   email: `One address per line, exactly as the From header has it. Capital letters count. ${EMAIL_APPROVER_NOTE}`,
 }
 
@@ -364,29 +355,7 @@ export const LOWERED_TO_MANUAL_SENTENCE = 'Approvals that chats already gave app
 export const LEFT_ALLOW_ALL_SENTENCE =
   'In Telegram, Slack and Teams, calls that Allow all refused now ask in the chat.'
 
-/** The lead of a 422 shown field by field (spec section 6.9 step 11): the per-tool section's own. */
-export { SAVE_REFUSED_TEXT }
-
-/** One field of a refused save: `field: message`, or the message alone without a field. */
-export function refusedFieldText({ field, message }: { field: string; message: string }): string {
-  return field ? `${field}: ${message}` : message
-}
-
-/** A `not_stored` setting's stored value as the message names it; an absent ceiling is "not set". */
-function storedNowValue(value: unknown): string {
-  if (value === null || value === undefined) return 'not set'
-  return typeof value === 'string' ? value : JSON.stringify(value)
-}
-
-/** Spec section 6.9 step 9: what is live for each setting the cluster did not store. */
-export function storedNowText(fields: readonly string[], live: Record<string, unknown>): string {
-  return `Stored now: ${fields.map(field => `${field}: ${storedNowValue(live[field])}`).join('; ')}`
-}
-
-/**
- * The tab's load banner offers it after a failed load; the card's error
- * banner offers it after an `error`, while its edit session is open.
- */
+/** The tab's load banner offers it after a failed load. */
 export const RETRY_LABEL = 'Retry'
 
 // ── Set to Manual now ──────────────────────────────────────────────────────
@@ -556,35 +525,6 @@ function problem(message: string, tone: 'warning' | 'error' = 'error'): Continua
 }
 
 /**
- * Why a save that stopped wrote nothing, as the section words it. A block
- * that a write of this tab created for the save's agent while the save ran is
- * step 3's own case (`createdHere`, spec section 6.9 step 3; B1 Ruling 45).
- */
-function stopReason(
-  outcome: Extract<
-    ToolsSaveOutcome,
-    { kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up' }
-  >,
-  createdHere: boolean
-): string {
-  switch (outcome.kind) {
-    case 'conflict':
-      return TOOLS_CHANGED_MESSAGE
-    case 'created_elsewhere':
-      return createdHere ? BLOCK_CREATED_SAVE_AGAIN_TEXT : APPROVAL_CREATED_ELSEWHERE_MESSAGE
-    case 'unsupported':
-      return fieldsUnsupportedMessage(outcome.fields)
-    case 'refused':
-      return `${SAVE_REFUSED_TEXT} ${outcome.errors
-        .map(({ field, message }) => (field ? `${field}: ${message}` : message))
-        .join('; ')}`
-    case 'error':
-    case 'gave_up':
-      return outcome.message
-  }
-}
-
-/**
  * The root toast for a save whose tab unmounted or now shows another agent:
  * every outcome, named after the agent. A save whose answer carried approval
  * warnings adds step 10's sentence for each (spec §6.9, §7 L6), as a warning
@@ -611,42 +551,13 @@ export function continuationToast(
     case 'reconfirm':
       return problem(`Per-tool overrides for agent ${host}: ${RECONFIRM_NOT_SENT_MESSAGE}`)
     case 'not_stored':
-      return problem(`Per-tool overrides for agent ${host}: ${notStoredMessage(outcome.fields)}`)
+      return problem(
+        `Per-tool overrides for agent ${host}: ${notStoredMessage(outcome.fields)} ${storedNowText(outcome.fields, outcome.live)}`
+      )
     default:
       return problem(
-        `Per-tool overrides for agent ${host} were not saved. ${stopReason(outcome, createdHere)}`
+        `Per-tool overrides for agent ${host} were not saved. ${saveStopReason(outcome, createdHere)}`
       )
-  }
-}
-
-/**
- * Why a card save that stopped wrote nothing, in a root toast: the card's own
- * words, except where they point at the card on screen. A conflict says what
- * PR A's continuation says, since no Cancel shows the latest then. A block
- * that a write of this tab created while the save ran is step 3's own case
- * (`createdHere`, B1 Ruling 40).
- */
-function cardStopReason(
-  outcome: Extract<
-    SettingsSaveOutcome,
-    {
-      kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up'
-    }
-  >,
-  createdHere: boolean
-): string {
-  switch (outcome.kind) {
-    case 'conflict':
-      return TOOLS_CHANGED_MESSAGE
-    case 'created_elsewhere':
-      return createdHere ? BLOCK_CREATED_SAVE_AGAIN_TEXT : APPROVAL_CREATED_ELSEWHERE_MESSAGE
-    case 'unsupported':
-      return fieldsUnsupportedMessage(outcome.fields)
-    case 'refused':
-      return `${SAVE_REFUSED_TEXT} ${outcome.errors.map(refusedFieldText).join('; ')}`
-    case 'error':
-    case 'gave_up':
-      return outcome.message
   }
 }
 
@@ -700,7 +611,7 @@ export function cardContinuationToast(
     case 'error':
     case 'gave_up':
       return problem(
-        `Modes and channels for agent ${host} were not saved. ${cardStopReason(outcome, createdHere)}`
+        `Modes and channels for agent ${host} were not saved. ${saveStopReason(outcome, createdHere)}`
       )
   }
 }
@@ -835,8 +746,22 @@ export const LISTED_ID_REPEAT_ERROR = 'This ID is listed twice.'
 export const LISTED_ID_HINTS: Record<MessagingChannel, string> = {
   telegram: 'This does not look like a Telegram user ID. It is saved as typed.',
   slack: 'This does not look like a Slack member ID. It is saved as typed.',
-  teams: 'This does not look like a Teams user ID. It is saved as typed.',
+  teams:
+    'This does not look like a Teams user ID, which starts with 29:. An email address or a Microsoft Entra object ID does not match. It is saved as typed.',
   email: 'This does not look like an email address. It is saved as typed.',
+}
+
+/** A message about the list, with the lines of the text area it is about, blank lines counted. */
+export function listedLinesText(lines: readonly number[], message: string): string {
+  return `${lines.length === 1 ? 'Line' : 'Lines'} ${lines.join(', ')}: ${message}`
+}
+
+/**
+ * Shown while a policy other than "Only listed people" hides lists the admin
+ * changed that have an error, by the channels' labels.
+ */
+export function hiddenListNotSavedText(channels: readonly string[]): string {
+  return `The listed people you typed for ${channels.join(', ')} have errors and will not be saved. Choose "${DESIGNATED_APPROVERS_LABEL}" to correct them.`
 }
 
 /**

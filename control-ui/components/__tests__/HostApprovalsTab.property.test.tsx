@@ -3143,7 +3143,8 @@ function shownGroup(group: GroupName): GroupValues | null {
     }
   }
   const section = perToolSection()
-  const readView = section !== null && !editing(section) && button(section, 'Edit') !== null
+  const readView =
+    section !== null && !editing(section) && button(section, 'Edit Per-tool overrides') !== null
   return { tools: readView ? shownRows(section) : null }
 }
 
@@ -4640,7 +4641,7 @@ async function ensureApprovals(w: World): Promise<void> {
 function editable(): HTMLElement | null {
   const section = perToolSection()
   if (!section || dialogOpen()) return null
-  return editing(section) || button(section, 'Edit') !== null ? section : null
+  return editing(section) || button(section, 'Edit Per-tool overrides') !== null ? section : null
 }
 
 /**
@@ -4653,7 +4654,7 @@ async function editRows(w: World, changes: ReadonlyArray<[number, RowState]>): P
   const view = currentView(w)
   const section = editable()
   if (!view || !section) return
-  const edit = button(section, 'Edit')
+  const edit = button(section, 'Edit Per-tool overrides')
   if (edit) {
     await interact(w, () => fireEvent.click(edit))
     view.dirty = false
@@ -5656,7 +5657,7 @@ async function cardEdit(w: World): Promise<void> {
   const view = currentView(w)
   const card = cardRoot()
   if (!view || !card || cardEditing(card) || dialogOpen()) return
-  const edit = button(card, EDIT_LABEL)
+  const edit = button(card, `${EDIT_LABEL} ${MODES_CARD_TITLE}`)
   if (!usable(edit)) return
   await interact(w, () => fireEvent.click(edit))
   const held = view.card.held
@@ -5873,7 +5874,9 @@ class CardSaveDraft extends Command {
     const ready = () => {
       const card = cardRoot()
       return (
-        card !== null && !dialogOpen() && (cardEditing(card) || usable(button(card, EDIT_LABEL)))
+        card !== null &&
+        !dialogOpen() &&
+        (cardEditing(card) || usable(button(card, `${EDIT_LABEL} ${MODES_CARD_TITLE}`)))
       )
     }
     if (!(await stepUntil(w, ready, 12))) return

@@ -12,22 +12,17 @@ import { LISTED_ID_HINTS, LISTED_ID_REPEAT_ERROR, LISTED_ID_SPACES_ERROR } from 
  */
 const SPACE_OR_INVISIBLE = /[\s\p{Cc}\p{Cf}\p{Z}\p{Default_Ignorable_Code_Point}]/u
 
-function isAscii(entry: string): boolean {
-  for (const char of entry) {
-    if ((char.codePointAt(0) ?? 0) > 0x7f) return false
-  }
-  return true
-}
-
 /**
  * Whether an entry looks like the channel's ID form: digits for Telegram, a
- * `U` or `W` member ID for Slack, an address with `@` for email, and no
- * character outside ASCII for Teams (Telegram's and Slack's forms are ASCII).
+ * `U` or `W` member ID for Slack, a Bot Framework user ID (`29:` and visible
+ * ASCII) for Teams, and an address with `@` for email. mcp-host compares a
+ * Teams sender's `from.id` with the list, so an email address or a Microsoft
+ * Entra object ID never matches one.
  */
 const LOOKS_LIKE_ID: Record<MessagingChannel, (entry: string) => boolean> = {
   telegram: entry => /^[0-9]+$/.test(entry),
   slack: entry => /^[UW][A-Z0-9]+$/.test(entry),
-  teams: isAscii,
+  teams: entry => /^29:[!-~]+$/.test(entry),
   email: entry => entry.includes('@'),
 }
 

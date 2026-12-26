@@ -62,8 +62,6 @@ import type {
   ModesCardState,
 } from './types'
 
-export type { CardDraft, ModesCardState } from './types'
-
 type Source = ModesCardInput['source']
 
 /**
@@ -167,7 +165,10 @@ type ListedLists = Record<MessagingChannel, ListedPeopleState>
  * the one Edit seeded is the base list, whatever it holds (a blank or repeated
  * entry included). Any other text is validated only when its entries differ
  * from the base list as a set; its errors block Save only while "Only listed
- * people" is chosen (`saveInputOf`), and its hints never do.
+ * people" is chosen (`saveInputOf`), and its hints never do. Under another
+ * policy the list is hidden: with an error it stands for the base list, so it
+ * is not saved and changes nothing the card shows, and the edit view says so.
+ * The draft keeps the text, to correct when the list shows again.
  */
 function listedListOf(state: ModesCardState, channel: MessagingChannel): ListedPeopleState {
   const was = cardSettingsOf(state.base.block).channels[channel].approvers
@@ -177,9 +178,9 @@ function listedListOf(state: ModesCardState, channel: MessagingChannel): ListedP
   }
   const { entries, errors, hints } = parseListedPeople(text, channel)
   const changed = JSON.stringify([...new Set(entries)].sort()) !== JSON.stringify(was)
-  return changed
-    ? { approvers: entries, errors, hints }
-    : { approvers: entries, errors: [], hints: [] }
+  if (!changed) return { approvers: entries, errors: [], hints: [] }
+  const hidden = state.draft.policy !== 'designated_approvers'
+  return { approvers: hidden && errors.length > 0 ? was : entries, errors, hints }
 }
 
 function listedListsOf(state: ModesCardState): ListedLists {
@@ -228,7 +229,7 @@ function saveInputOf(state: ModesCardState, lists: ListedLists): SettingsDraft |
   const { draft } = state
   if (draft.policy === null) return null
   // The lists show, with their errors, only under "Only listed people"; a list
-  // hidden by a change of policy is saved as it is (spec section 6.2).
+  // hidden by a change of policy never blocks Save (`listedListOf`).
   if (
     draft.policy === 'designated_approvers' &&
     MESSAGING_CHANNELS.some(channel => lists[channel].errors.length > 0)
@@ -284,8 +285,9 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
  * New data. Another agent's data, or none, ends the edit session: a draft
  * never moves from one agent to another. A clean card takes it as stored and
  * base. When the new data seeds the same draft as the old base did, the card
- * keeps its live draft: a clean draft can differ from that seed only in text
- * that changes no entry, such as the line the admin just started. Otherwise
+ * keeps its live draft: a clean draft can differ from that seed only in list
+ * text that Save would not send, such as the line the admin just started, or a
+ * hidden list with an error (`listedListOf`). Otherwise
  * it takes the new draft, and says so when it is open, unless a new own write
  * created the block: that change is not from elsewhere (spec section 6.9).
  * Saying so replaces a switch notice. A dirty card updates `stored` only.

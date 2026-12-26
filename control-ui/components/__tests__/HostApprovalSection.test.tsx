@@ -22,6 +22,7 @@ import {
 } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { MODES_CARD_TITLE, MODE_LABELS } from '../../app/constants/approvals'
 import { type HostResource, formatApiError } from '../../lib/api'
 import { NATIVE_TOOLS } from '../../lib/approvalNativeTools'
 import { CRON_MANAGE_CONDITIONS } from '../../lib/approvalToolCatalog'
@@ -72,7 +73,6 @@ import {
 } from '../HostApprovalSection/constants'
 import { useApprovalToolsSection } from '../HostApprovalSection/hooks'
 import type { HostApprovalSectionProps } from '../HostApprovalSection/types'
-import { MODES_CARD_TITLE, MODE_LABELS } from '../HostApprovalsTab/constants'
 
 type WireAnswer = { status: number; body: unknown }
 
@@ -318,7 +318,7 @@ describe('HostApprovalSection — read view', () => {
 
     expect(shownRows()).toEqual({ file_write: 'Skip', http_request: 'Skip' })
     expect(within(section()).queryByRole('combobox')).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 
   it('shows the empty state when there are no overrides', () => {
@@ -335,7 +335,7 @@ describe('HostApprovalSection — read view', () => {
     const description =
       section().querySelector('.cu-host-approval-section__description')?.textContent ?? ''
     expect(description).toContain(
-      `At ${MODE_LABELS.allow_all}, tools set to Required run with no card too. ${MODES_CARD_TITLE} sets which chats can run at ${MODE_LABELS.allow_all}.`
+      `At ${MODE_LABELS.allow_all}, tools set to Required run with no card too, except that the schedule tool still asks in Desktop and email. ${MODES_CARD_TITLE} sets which chats can run at ${MODE_LABELS.allow_all}.`
     )
     expect(description).not.toMatch(/allow_all|mode ceiling/)
   })
@@ -345,7 +345,7 @@ describe('HostApprovalSection — read view', () => {
 
     expect(within(section()).getByText(CLUSTER_DEFAULT_TEXT)).toBeInTheDocument()
     expect(within(section()).queryByText(NO_OVERRIDES_TEXT)).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 
   it('explicit Required on shell_exec reads "Required (explicit): Auto asks on every shell command"', () => {
@@ -689,7 +689,7 @@ describe('HostApprovalSection — saving', () => {
       readGeneration: 1,
     })
     expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
     expect(sectionMessage()).toBeNull()
   })
 
@@ -895,7 +895,7 @@ describe('HostApprovalSection — saving', () => {
     expect(sectionMessage()?.textContent).toBe(MAYBE)
     // No retry from the old base: the next Edit starts from what the tab loads.
     expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 
   it('on an apiserver that ignores strict validation, a field the cluster did not store is named with what is stored now, in the edit view', async () => {
@@ -1068,7 +1068,7 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
 
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
     expect(within(section()).queryByRole('button', { name: 'Save' }), 'the read view').toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
     expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
     expect(document.body).not.toHaveTextContent(APPROVAL_UNCHECKED_SENTENCE)
     expect(noticeRegion(), 'the notice region, empty').toBeEmptyDOMElement()
@@ -1155,7 +1155,7 @@ describe('HostApprovalSection — another agent', () => {
     expect(onSettled.mock.calls[0][0], 'reported to the tab').toMatchObject({ kind: 'error' })
     expect(sectionMessage(), "on b's page").toBeNull()
     expect(shownRows(), "b's read view").toEqual({ file_write: 'Required' })
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 })
 
@@ -1273,7 +1273,9 @@ describe('HostApprovalSection — edit session on a kept page (harness)', () => 
       within(perToolSection()!).getByRole('button', { name: 'Cancel' }),
       'the newer edit session is still open'
     ).toBeEnabled()
-    expect(within(perToolSection()!).queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(
+      within(perToolSection()!).queryByRole('button', { name: 'Edit Per-tool overrides' })
+    ).toBeNull()
     page.unmount()
   })
 })
@@ -1294,6 +1296,6 @@ describe('HostApprovalSection — no data', () => {
     )
 
     expect(screen.getByRole('status', { name: 'Loading approval tools' })).toBeInTheDocument()
-    expect(within(section()).queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(within(section()).queryByRole('button', { name: 'Edit Per-tool overrides' })).toBeNull()
   })
 })

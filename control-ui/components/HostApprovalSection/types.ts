@@ -243,6 +243,26 @@ export interface OutcomeMessageProps {
   onRetry: () => void
 }
 
+/** The outcomes of a save that stopped before its write landed, with a reason to give. */
+export type SaveStop = Extract<
+  ToolsSaveOutcome,
+  { kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up' }
+>
+
+export interface SaveOutcomeBodyProps {
+  /** An outcome both cards can show; a `reconfirm` reads the same whatever it would ask. */
+  outcome: Exclude<SectionMessage, { kind: 'reconfirm' }> | { kind: 'reconfirm' }
+  /** What the caller says of a `conflict`. */
+  conflictText: string
+  /**
+   * A write of this tab created the block a `created_elsewhere` stopped at:
+   * it says to save again (`BLOCK_CREATED_SAVE_AGAIN_TEXT`).
+   */
+  createdHere: boolean
+  /** Retry after an `error`; null while it is not offered. */
+  retry: { disabled: boolean; onRetry: () => void } | null
+}
+
 export interface FirstSaveDialogProps {
   open: boolean
   onCancel: () => void

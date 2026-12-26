@@ -39,9 +39,11 @@ import {
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
+  hiddenListNotSavedText,
+  listedLinesText,
   unknownPolicyChoiceText,
 } from './constants'
-import type { ModesCard, ModesCardEditProps } from './types'
+import type { ListedPeopleMessage, ModesCard, ModesCardEditProps } from './types'
 
 /**
  * One radio, labelled by the shared Field: the label, the line beside it, and
@@ -95,10 +97,21 @@ function Choice({
  * "Details" of Manual, Auto or Allow all: the full description the read view
  * shows, and for Manual the tools that never ask (spec section 6.2).
  */
-function ModeDetails({ description, neverAsk }: { description: string; neverAsk: boolean }) {
+function ModeDetails({
+  mode,
+  description,
+  neverAsk,
+}: {
+  mode: string
+  description: string
+  neverAsk: boolean
+}) {
   return (
     <details className="cu-host-approvals-tab__card-details">
-      <summary>{DETAILS_LABEL}</summary>
+      <summary>
+        {DETAILS_LABEL}
+        <span className="sr-only"> of {mode}</span>
+      </summary>
       <p className="cu-host-approvals-tab__note">{description}</p>
       {neverAsk ? <NeverAskList /> : null}
     </details>
@@ -138,7 +151,11 @@ function HighestModeGroup({ card, saving }: { card: ModesCard; saving: boolean }
           onChoose={() => card.setHighestMode(value)}
         >
           {value === 'fixed_channels_only' ? null : (
-            <ModeDetails description={descriptions[value]} neverAsk={value === 'manual'} />
+            <ModeDetails
+              description={descriptions[value]}
+              mode={label}
+              neverAsk={value === 'manual'}
+            />
           )}
         </Choice>
       ))}
@@ -190,14 +207,26 @@ function PolicyGroup({ card, saving }: { card: ModesCard; saving: boolean }) {
   )
 }
 
-/** Each distinct message once, in the order they first appear. */
-function distinctMessages(messages: ReadonlyArray<{ message: string }>): string[] {
-  return [...new Set(messages.map(({ message }) => message))]
+/**
+ * Each distinct message once, in the order they first appear, with the lines
+ * it is about: a long list with one mistake repeated shows one item.
+ */
+function messagesByLines(
+  messages: readonly ListedPeopleMessage[]
+): Array<{ message: string; text: string }> {
+  const linesOf = new Map<string, number[]>()
+  for (const { line, message } of messages) {
+    linesOf.set(message, [...(linesOf.get(message) ?? []), line])
+  }
+  return [...linesOf].map(([message, lines]) => ({
+    message,
+    text: listedLinesText(lines, message),
+  }))
 }
 
 /**
  * A channel's "Listed people": its text area, the hint under it, and the
- * errors and hints of a list the admin changed. A channel whose stored
+ * errors and hints of a list the admin changed, each with its lines. A channel whose stored
  * `enabled` is false says so, with "Unblock"; after it, "Unblocked. Save to
  * apply." The people stay listed either way. That state also describes the
  * text area, which takes the focus from Unblock as the button goes, so the
@@ -222,8 +251,8 @@ function ListedPeopleCell({
   const cellRef = useRef<HTMLDivElement | null>(null)
   const { draft } = card.state
   const { errors, hints } = card.listed[channel]
-  const errorTexts = distinctMessages(errors)
-  const hintTexts = distinctMessages(hints)
+  const errorTexts = messagesByLines(errors)
+  const hintTexts = messagesByLines(hints)
   const shown = errorTexts.length + hintTexts.length > 0
   const describedBy = [storedEnabled ? null : stateId, hintId, shown ? messagesId : null]
     .filter(id => id !== null)
@@ -262,13 +291,13 @@ function ListedPeopleCell({
       </span>
       {shown ? (
         <ul className="cu-host-approvals-tab__card-messages" id={messagesId}>
-          {errorTexts.map(text => (
-            <li className="cu-field__error" key={`error:${text}`}>
+          {errorTexts.map(({ message, text }) => (
+            <li className="cu-field__error" key={`error:${message}`}>
               {text}
             </li>
           ))}
-          {hintTexts.map(text => (
-            <li className="cu-field__hint" key={`hint:${text}`}>
+          {hintTexts.map(({ message, text }) => (
+            <li className="cu-field__hint" key={`hint:${message}`}>
               {text}
             </li>
           ))}
@@ -363,17 +392,24 @@ export function ModesCardEdit({ card, loadPending, saving, onSave, onCancel }: M
   const { state, isDirty, saveInput, draftBlock } = card
   const { base, draft } = state
   const saveDisabled = !state.editing || !isDirty || saveInput === null || loadPending || saving
-  // The card's state holds one of them at most (`useModesCard`); each shows
-  // as its own paragraph, so the view never hides one behind the other.
+  const notSaved =
+    draft.policy === 'designated_approvers'
+      ? []
+      : CHANNEL_ORDER.filter(channel => card.listed[channel].errors.length > 0)
+  // The card's state holds one of the first two at most (`useModesCard`); each
+  // notice shows as its own paragraph, so the view never hides one behind another.
   const notices = [
     ...(state.changedElsewhere ? [CHANGED_ELSEWHERE_TEXT] : []),
     ...(state.switchNotice === null ? [] : [SWITCH_NOTICES[state.switchNotice]]),
+    ...(notSaved.length === 0
+      ? []
+      : [hiddenListNotSavedText(notSaved.map(channel => CHANNEL_LABELS[channel]))]),
   ]
   return (
     <>
       {/* Mounted with the edit view and empty until it has a notice, so the
-          notice is announced when it appears: "changed elsewhere", or the
-          switch's (`switchNotice`). */}
+          notice is announced when it appears: "changed elsewhere", the
+          switch's (`switchNotice`), or a hidden list that is not saved. */}
       <div
         aria-live="polite"
         className={notices.length === 0 ? undefined : 'cu-banner cu-banner--info'}

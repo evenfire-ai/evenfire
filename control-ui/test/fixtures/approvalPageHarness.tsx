@@ -411,7 +411,7 @@ export async function approvalSettingsDriver(): Promise<ApprovalSettingsDriver> 
 
   return {
     async edit() {
-      const edit = within(section()).queryByRole('button', { name: 'Edit' })
+      const edit = within(section()).queryByRole('button', { name: 'Edit Per-tool overrides' })
       if (!edit) return
       await act(async () => {
         fireEvent.click(edit)
