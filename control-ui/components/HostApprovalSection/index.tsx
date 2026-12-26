@@ -380,7 +380,8 @@ export function HostApprovalSection({
       <p className="cu-muted cu-host-approval-section__description">
         Skip or require approval for individual tools when an agent calls them. Default keeps each
         tool&apos;s own setting. At {MODE_LABELS.allow_all}, tools set to Required run with no card
-        too. {MODES_CARD_TITLE} sets which chats can run at {MODE_LABELS.allow_all}.
+        too, except that the schedule tool still asks in Desktop and email. {MODES_CARD_TITLE} sets
+        which chats can run at {MODE_LABELS.allow_all}.
       </p>
 
       {message ? (

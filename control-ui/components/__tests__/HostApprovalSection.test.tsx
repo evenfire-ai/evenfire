@@ -335,7 +335,7 @@ describe('HostApprovalSection — read view', () => {
     const description =
       section().querySelector('.cu-host-approval-section__description')?.textContent ?? ''
     expect(description).toContain(
-      `At ${MODE_LABELS.allow_all}, tools set to Required run with no card too. ${MODES_CARD_TITLE} sets which chats can run at ${MODE_LABELS.allow_all}.`
+      `At ${MODE_LABELS.allow_all}, tools set to Required run with no card too, except that the schedule tool still asks in Desktop and email. ${MODES_CARD_TITLE} sets which chats can run at ${MODE_LABELS.allow_all}.`
     )
     expect(description).not.toMatch(/allow_all|mode ceiling/)
   })
