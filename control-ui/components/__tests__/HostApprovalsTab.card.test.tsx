@@ -329,9 +329,13 @@ const CHANNEL_NAMES: Readonly<Record<MessagingChannel, string>> = {
   email: 'Email',
 }
 
+/** Each Edit by its name: the page has one in the card and one in the per-tool section. */
+const EDIT_CARD = 'Edit Modes and channels'
+const EDIT_TOOLS = 'Edit Per-tool overrides'
+
 /** Opens the card's edit view with its Edit button. */
 function openEdit(): void {
-  fireEvent.click(within(card()).getByRole('button', { name: 'Edit' }))
+  fireEvent.click(within(card()).getByRole('button', { name: EDIT_CARD }))
 }
 
 /** A radio group of the card (a fieldset), by its legend. */
@@ -414,7 +418,7 @@ function cancelButton(): HTMLButtonElement {
 
 /** The read view's Edit, or null in the edit view. */
 function editButton(): HTMLElement | null {
-  return within(card()).queryByRole('button', { name: 'Edit' })
+  return within(card()).queryByRole('button', { name: EDIT_CARD })
 }
 
 /** The card's confirmation dialog (it renders outside the card), or null. */
@@ -598,7 +602,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(rowValue('Shell judge')).toBe(judge)
         expect(rowNotes('Shell judge')).toEqual([JUDGE_NOTE])
       }
-      expect(within(card()).getByRole('button', { name: 'Edit' })).toBeInTheDocument()
+      expect(within(card()).getByRole('button', { name: EDIT_CARD })).toBeInTheDocument()
       expect(unanswered(fake)).toEqual([])
       tab.unmount()
     })
@@ -905,12 +909,24 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       expect(CLUSTER_DEFAULT_SKIP_TEXT).toBe('any the cluster default sets to Skip, not shown here')
     })
 
+    it('each Edit on the page names its section', async () => {
+      const { tab } = await showTab(SKETCH_BLOCK)
+      const names = screen
+        .getAllByRole('button', { name: /^Edit/ })
+        .map(button => [button.textContent, button.getAttribute('aria-label')])
+      expect(names).toEqual([
+        ['Edit', EDIT_CARD],
+        ['Edit', EDIT_TOOLS],
+      ])
+      tab.unmount()
+    })
+
     it('the edit view follows the §6.2 sketch', async () => {
       const { tab } = await showTab(SKETCH_BLOCK)
       openEdit()
 
       expect(within(card()).getByRole('heading', { name: MODES_CARD_TITLE })).toBeInTheDocument()
-      expect(within(card()).queryByRole('button', { name: 'Edit' }), 'no Edit').toBeNull()
+      expect(within(card()).queryByRole('button', { name: EDIT_CARD }), 'no Edit').toBeNull()
       expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Auto'])
       expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Only listed people'])
       // The channel table: a row per channel type, with its switch and its list.
@@ -995,7 +1011,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       fireEvent.click(within(card()).getByRole('button', { name: CANCEL_LABEL }))
       expect(within(card()).queryAllByRole('radio')).toEqual([])
       expect(rowValue('Highest mode')).toBe('Auto')
-      expect(within(card()).getByRole('button', { name: 'Edit' })).toBeInTheDocument()
+      expect(within(card()).getByRole('button', { name: EDIT_CARD })).toBeInTheDocument()
       tab.unmount()
     })
 
@@ -1285,12 +1301,12 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     describe('the focus stays in the card when the pressed button goes', () => {
       it('after Edit, the checked highest mode has the focus', async () => {
         const { tab } = await showTab(SKETCH_BLOCK)
-        const edit = within(card()).getByRole('button', { name: 'Edit' })
+        const edit = within(card()).getByRole('button', { name: EDIT_CARD })
         act(() => edit.focus())
         expect(edit).toHaveFocus()
 
         fireEvent.click(edit)
-        expect(within(card()).queryByRole('button', { name: 'Edit' })).toBeNull()
+        expect(within(card()).queryByRole('button', { name: EDIT_CARD })).toBeNull()
         expect(radio('Auto')).toBeChecked()
         expect(radio('Auto')).toHaveFocus()
         tab.unmount()
@@ -1366,7 +1382,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           ['Manual', 'Auto', 'Allow all'].map(
             name => detailsOf(name)?.querySelector(':scope > summary')?.textContent
           )
-        ).toEqual([DETAILS_LABEL, DETAILS_LABEL, DETAILS_LABEL])
+        ).toEqual(['Details of Manual', 'Details of Auto', 'Details of Allow all'])
         expect(descriptionOf('Manual')).toEqual([manualDescription('http_request')])
         expect(descriptionOf('Auto')).toEqual([AUTO_DESCRIPTION])
         expect(descriptionOf('Allow all')).toEqual([ALLOW_ALL_DESCRIPTION])
@@ -2795,7 +2811,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       const firstCard = within(first.container).getByRole('region', { name: MODES_CARD_TITLE })
 
       // This instance's card: Slack off, a change that raises nothing.
-      fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(within(firstCard).getByRole('button', { name: EDIT_CARD }))
       fireEvent.click(
         within(firstCard).getByRole('checkbox', { name: `Slack ${MAY_RUN_ABOVE_MANUAL_LABEL}` })
       )
@@ -2808,7 +2824,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       })
 
       // The second instance's per-tool save writes `tools` meanwhile.
-      fireEvent.click(within(secondSection).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(within(secondSection).getByRole('button', { name: EDIT_TOOLS }))
       fireEvent.change(within(secondSection).getByLabelText('http_request'), {
         target: { value: 'required' },
       })
@@ -2822,7 +2838,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         cardPut.deliverNow()
       })
       await waitFor(() =>
-        expect(within(firstCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+        expect(within(firstCard).queryByRole('button', { name: EDIT_CARD })).not.toBeNull()
       )
       await settle()
 
@@ -2884,7 +2900,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         })
         // Meanwhile the admin moves on to the per-tool section.
         const elsewhere = within(perToolSection() as HTMLElement).getByRole('button', {
-          name: 'Edit',
+          name: EDIT_TOOLS,
         })
         act(() => elsewhere.focus())
         await act(async () => {
@@ -3327,7 +3343,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
     it('U3 (B1c, characterization) a switch run in a second instance that finds Manual writes nothing; the raise from a Manual base lands after its dialog listed it', async () => {
       const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'manual' })
-      fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(within(firstCard).getByRole('button', { name: EDIT_CARD }))
       fireEvent.click(within(firstCard).getByRole('radio', { name: 'Auto' }))
       await pressSwitchIn(second.container)
       await waitFor(() => expect(switchResultIn(second.container)).not.toBeNull())
@@ -3349,7 +3365,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       )
       await confirmDialog()
       await waitFor(() =>
-        expect(within(firstCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+        expect(within(firstCard).queryByRole('button', { name: EDIT_CARD })).not.toBeNull()
       )
       expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
         [true, { modeCeiling: 'auto' }],
@@ -3360,7 +3376,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
     it("U2 (B1b, D3) a dirty card: a switch run in a second instance and the load it causes do not move the card's base, and Save stops as a conflict", async () => {
       const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'auto' })
-      fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(within(firstCard).getByRole('button', { name: EDIT_CARD }))
       fireEvent.click(
         within(firstCard).getByRole('checkbox', { name: `Slack ${MAY_RUN_ABOVE_MANUAL_LABEL}` })
       )
@@ -3413,7 +3429,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
       it('partner: the same switch run from a second instance says "changed elsewhere" on the clean open card', async () => {
         const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'auto' })
-        fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+        fireEvent.click(within(firstCard).getByRole('button', { name: EDIT_CARD }))
         await pressSwitchIn(second.container)
         await waitFor(() => expect(switchResultIn(second.container)).not.toBeNull())
         await settle()
@@ -3587,7 +3603,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         await driver.save()
         await waitFor(() =>
           expect(
-            within(perToolSection() as HTMLElement).queryByRole('button', { name: 'Edit' })
+            within(perToolSection() as HTMLElement).queryByRole('button', { name: EDIT_TOOLS })
           ).not.toBeNull()
         )
         await settle()
@@ -3619,12 +3635,12 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
       it('U3g (B1e, D3g) a raise and a switch in a second instance reach the dirty card through the notice load; Save stops at the raise guard, asks again at once, and lands once confirmed', async () => {
         const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'manual' })
-        fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+        fireEvent.click(within(firstCard).getByRole('button', { name: EDIT_CARD }))
         fireEvent.click(within(firstCard).getByRole('radio', { name: 'Auto' }))
 
         // The second instance raises the ceiling, then its switch brings it back.
         const secondCard = cardIn(second.container)
-        fireEvent.click(within(secondCard).getByRole('button', { name: 'Edit' }))
+        fireEvent.click(within(secondCard).getByRole('button', { name: EDIT_CARD }))
         fireEvent.click(within(secondCard).getByRole('radio', { name: 'Allow all' }))
         await act(async () => {
           fireEvent.click(within(secondCard).getByRole('button', { name: SAVE_LABEL }))
@@ -3632,7 +3648,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         const loadsBefore = detailLoads(fake).length
         await confirmDialog()
         await waitFor(() =>
-          expect(within(secondCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+          expect(within(secondCard).queryByRole('button', { name: EDIT_CARD })).not.toBeNull()
         )
         await settle()
         await pressSwitchIn(second.container)
@@ -3671,7 +3687,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
         await confirmDialog()
         await waitFor(() =>
-          expect(within(firstCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+          expect(within(firstCard).queryByRole('button', { name: EDIT_CARD })).not.toBeNull()
         )
         expect(
           writes(fake)
@@ -4527,7 +4543,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
         /** The per-tool section's Edit, or null in its edit view. */
         function toolsEditButton(): HTMLElement | null {
-          return within(toolsSection()).queryByRole('button', { name: 'Edit' })
+          return within(toolsSection()).queryByRole('button', { name: EDIT_TOOLS })
         }
 
         /** Opens the per-tool edit view and sets http_request to Required, which loosens nothing. */

@@ -106,10 +106,9 @@ async function openApprovalsTab(page: Page): Promise<void> {
 }
 
 async function editTools(page: Page): Promise<void> {
-  // The Modes and channels card has an Edit of its own: scope to the per-tool section.
   await page
     .locator('#approval-per-tool-overrides')
-    .getByRole('button', { name: 'Edit', exact: true })
+    .getByRole('button', { name: 'Edit Per-tool overrides', exact: true })
     .click()
   await expect(page.locator('#approval-http_request')).toBeVisible({ timeout: 10_000 })
 }

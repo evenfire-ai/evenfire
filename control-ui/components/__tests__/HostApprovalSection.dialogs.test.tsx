@@ -550,6 +550,6 @@ describe('HostApprovalSection: a reconfirm the dialog cannot ask again (review I
       "the save's read and no PUT"
     ).toEqual([['GET', FOO_PATH]])
     expect(screen.queryByRole('alertdialog')).toBeNull()
-    expect(sectionButton('Edit'), 'the read view').toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides'), 'the read view').toBeEnabled()
   })
 })

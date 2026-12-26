@@ -517,7 +517,14 @@ export function ModesCard({
           {MODES_CARD_TITLE}
         </h3>
         {editing ? null : (
-          <Button data-card-action="edit" size="sm" variant="ghost" onClick={handleEdit}>
+          <Button
+            // The per-tool section has an Edit of its own.
+            aria-label={`${EDIT_LABEL} ${MODES_CARD_TITLE}`}
+            data-card-action="edit"
+            size="sm"
+            variant="ghost"
+            onClick={handleEdit}
+          >
             {EDIT_LABEL}
           </Button>
         )}

@@ -97,10 +97,21 @@ function Choice({
  * "Details" of Manual, Auto or Allow all: the full description the read view
  * shows, and for Manual the tools that never ask (spec section 6.2).
  */
-function ModeDetails({ description, neverAsk }: { description: string; neverAsk: boolean }) {
+function ModeDetails({
+  mode,
+  description,
+  neverAsk,
+}: {
+  mode: string
+  description: string
+  neverAsk: boolean
+}) {
   return (
     <details className="cu-host-approvals-tab__card-details">
-      <summary>{DETAILS_LABEL}</summary>
+      <summary>
+        {DETAILS_LABEL}
+        <span className="sr-only"> of {mode}</span>
+      </summary>
       <p className="cu-host-approvals-tab__note">{description}</p>
       {neverAsk ? <NeverAskList /> : null}
     </details>
@@ -140,7 +151,11 @@ function HighestModeGroup({ card, saving }: { card: ModesCard; saving: boolean }
           onChoose={() => card.setHighestMode(value)}
         >
           {value === 'fixed_channels_only' ? null : (
-            <ModeDetails description={descriptions[value]} neverAsk={value === 'manual'} />
+            <ModeDetails
+              description={descriptions[value]}
+              mode={label}
+              neverAsk={value === 'manual'}
+            />
           )}
         </Choice>
       ))}

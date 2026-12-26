@@ -142,7 +142,7 @@ export function rowSelect(name: string): HTMLSelectElement {
 }
 
 export function clickEdit(): void {
-  fireEvent.click(sectionButton('Edit'))
+  fireEvent.click(sectionButton('Edit Per-tool overrides'))
 }
 
 export function setRow(name: string, state: RowState): void {

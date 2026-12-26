@@ -372,7 +372,13 @@ export function HostApprovalSection({
       <div className="cu-host-approval-section__header">
         <h3 className="cu-host-approval-section__title">Per-tool overrides</h3>
         {!state.editing && state.stored.host !== null ? (
-          <Button size="sm" variant="ghost" onClick={handleEdit}>
+          <Button
+            // The Modes and channels card has an Edit of its own.
+            aria-label="Edit Per-tool overrides"
+            size="sm"
+            variant="ghost"
+            onClick={handleEdit}
+          >
             Edit
           </Button>
         ) : null}
