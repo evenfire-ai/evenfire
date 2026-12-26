@@ -818,7 +818,7 @@ describe('answering a parked card', () => {
     expect(rpc.ignored).toEqual([])
   })
 
-  it('an rpc card answered on a Host with no ceiling resolves at manual', async () => {
+  it('an rpc card answered on a Host with no ceiling resolves at allow_all', async () => {
     const resume = vi.spyOn(TaskExecutor.prototype, 'resumeAfterApproval')
     const approve = vi.spyOn(ConversationManager.prototype, 'approve')
     try {
@@ -829,13 +829,13 @@ describe('answering a parked card', () => {
       // Witness: the frozen call ran once.
       expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
       expect(resume).toHaveBeenCalledTimes(1)
-      expect(resume.mock.calls[0]?.[2]).toMatchObject({ effectiveMode: 'manual' })
+      expect(resume.mock.calls[0]?.[2]).toMatchObject({ effectiveMode: 'allow_all' })
       expect(approve).toHaveBeenCalledTimes(1)
-      expect(approve.mock.calls[0]?.[3]).toMatchObject({ effectiveMode: 'manual' })
-      // The Always answer stores the name grant at manual.
+      expect(approve.mock.calls[0]?.[3]).toMatchObject({ effectiveMode: 'allow_all' })
+      // The Always answer is ignored at allow_all: no name grant is stored.
       expect(rpc.conversation.approval_mode).toBe('allow_all')
-      expect(rpc.conversation.auto_approved_tools.has('http_request')).toBe(true)
-      expect(rpc.ignored).toEqual([])
+      expect(rpc.conversation.auto_approved_tools.has('http_request')).toBe(false)
+      expect(rpc.ignored).toHaveLength(1)
     } finally {
       resume.mockRestore()
       approve.mockRestore()

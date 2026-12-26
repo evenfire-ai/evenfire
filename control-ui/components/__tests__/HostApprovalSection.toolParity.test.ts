@@ -11,7 +11,8 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { NATIVE_TOOLS, TOOL_PARITY_EXCLUSIONS } from '../HostApprovalSection/constants'
+import { NATIVE_TOOLS } from '../../lib/approvalNativeTools'
+import { TOOL_PARITY_EXCLUSIONS } from '../../test/fixtures/toolParityExclusions'
 
 type ToolApprovalWire = {
   contexts: Array<{ desktopTools: boolean }>

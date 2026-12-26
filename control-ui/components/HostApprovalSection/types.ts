@@ -2,8 +2,8 @@ import type { RefObject } from 'react'
 import type { HostResource } from '@lib/api'
 import type { EffectiveApproval } from '@lib/approvalEffective'
 import type { LooseningItem } from '@lib/approvalLoosening'
+import type { CodeDefault, NativeToolMeta } from '@lib/approvalNativeTools'
 import type { ToolsSaveInput, ToolsSaveOutcome } from '@lib/hostApprovalSave'
-import type { CodeDefault, NativeToolMeta } from './constants'
 
 export type RowState = 'default' | 'required' | 'skip'
 
@@ -31,7 +31,24 @@ export interface HostApprovalSectionProps {
   stored: HostResource | null
   /** Whether that Host has no `spec.approval` of its own: a save is a first save. */
   inherited: boolean
-  /** The stored ceiling, for the loosening dialog's items. */
+  /**
+   * The block-creating writes of this tab instance: the switch runs that
+   * created the block, the card's first saves and the per-tool first saves.
+   * The count never goes down, and the section counts from the value it
+   * mounts with. When it moves up, a write of this tab created the block
+   * (spec section 6.9, "When a write of this instance creates the block"):
+   * an open dialog of a first save (the policy dialog, or the loosening
+   * dialog after a policy choice) closes with `BLOCK_CREATED_SAVE_AGAIN_TEXT`, an
+   * edit still dirty stops inheriting with its draft kept, so its next Save
+   * writes no policy, and a running first save that stops at the inheritance
+   * check says to save again (step 3). The section's own first save moves it
+   * too; that save has closed its edit session by then. The count is the tab
+   * instance's, and a kept section moves between agents, so the section counts
+   * each rise for the agent it shows then (`CreditedCreations`): a save's stop
+   * says to save again only after writes counted for its own agent (B1 Ruling 45).
+   */
+  ownBlockCreations: number
+  /** The ceiling Desktop chats run under, for the loosening dialog's items. */
   ceiling: ApprovalCeiling
   /**
    * Told the outcome of each save that ends: `saved`, or the outcome that
@@ -45,9 +62,15 @@ export interface HostApprovalSectionProps {
    * nothing written, if they go back. A Retry after an error is a new save. It
    * is the callback the section was rendered with when Save was pressed, so
    * its closure names the save's agent, and it is called even when the
-   * section has since unmounted or shows another agent.
+   * section has since unmounted or shows another agent. `info.firstSave` is
+   * whether the save ran on a base with no approval block: it created the
+   * block, with the policy the first-save dialog chose. `info.createdHere` is
+   * whether a `created_elsewhere` stop came after a block-creating write of
+   * this tab for the save's agent since Save, as of the save's end: the tab's
+   * root toast then gives step 3's own text (spec section 6.9 step 3; B1 Ruling
+   * 45). The section's own message reads the count again at each render.
    */
-  onSettled: (outcome: ToolsSaveOutcome) => void
+  onSettled: (outcome: ToolsSaveOutcome, info: { firstSave: boolean; createdHere: boolean }) => void
   /**
    * The Save release: true while the tab's
    * newest load of this agent has not settled, applied or failed. Save stays
@@ -69,7 +92,11 @@ export interface ApprovalToolsStored {
 export interface ApprovalToolsBase {
   /** `spec.approval.tools` as stored, for the save's base check; undefined when there was none. */
   tools: Record<string, unknown> | undefined
-  /** Whether there was no approval block: the save is a first save. */
+  /**
+   * Whether there was no approval block: the save is a first save. A write of
+   * this tab that created the block ends it for an edit still dirty
+   * (`ownBlockCreations`).
+   */
   inherited: boolean
 }
 
@@ -106,12 +133,33 @@ export interface SaveRun {
   /** The edit session the save started in. */
   editSession: number
   /** The `onSettled` of the render where Save was pressed. */
-  report: (outcome: ToolsSaveOutcome) => void
+  report: HostApprovalSectionProps['onSettled']
+  /**
+   * The block-creating writes of this tab counted for the save's agent when
+   * Save was pressed (`CreditedCreations`): a count above it when the save
+   * stops at the inheritance check means a write of this tab created that
+   * agent's block (spec section 6.9 step 3).
+   */
+  creationsAtSave: number
+}
+
+/**
+ * The tab's `ownBlockCreations` as the section last saw it (`seen`), and each
+ * rise counted for the agent the section showed when it came (`byAgent`).
+ */
+export interface CreditedCreations {
+  seen: number
+  byAgent: ReadonlyMap<string, number>
 }
 
 /** The dialog the section shows: the first save's policy, then the loosening items. */
 export type SectionDialog =
-  | { kind: 'first_save'; editSession: number; report: SaveRun['report'] }
+  | {
+      kind: 'first_save'
+      editSession: number
+      report: SaveRun['report']
+      creationsAtSave: SaveRun['creationsAtSave']
+    }
   | { kind: 'loosening'; items: LooseningItem[]; run: SaveRun }
 
 /**
@@ -121,6 +169,10 @@ export type SectionDialog =
 export type SectionMessage = Exclude<ToolsSaveOutcome, { kind: 'saved' }>
 
 export interface ShownMessage {
+  /**
+   * The outcome. A first-save dialog that a block-creating write of this tab
+   * closed shows as the stop its save would meet, `created_elsewhere`.
+   */
   outcome: SectionMessage
   /**
    * For an error raised in the edit session still open: offer Retry. Retry is
@@ -128,6 +180,15 @@ export interface ShownMessage {
    * and is disabled whenever Save is.
    */
   retry?: boolean
+  /**
+   * The writes counted for the save's agent when Save was pressed
+   * (`SaveRun.creationsAtSave`). While the message shows, a
+   * `created_elsewhere` reads `BLOCK_CREATED_SAVE_AGAIN_TEXT` whenever the
+   * count for that agent now is above it (spec section 6.9 step 3), read at
+   * each render, so a creating write of this tab whose answer comes after the
+   * stop still counts. A message belongs to the agent it was raised for.
+   */
+  creationsAtSave: number
 }
 
 export interface ReadViewProps {
@@ -143,7 +204,7 @@ export interface ReadRowProps {
 
 export interface EditViewProps {
   draft: ApprovalToolsDraft
-  /** The stored ceiling, for each row's live loosening mark. */
+  /** The ceiling Desktop chats run under, for each row's live loosening mark. */
   ceiling: ApprovalCeiling
   saving: boolean
   onSetRow: ApprovalToolsSection['setRow']
@@ -174,10 +235,32 @@ export interface AddCustomToolProps {
 
 export interface OutcomeMessageProps {
   message: ShownMessage
+  /** The writes counted for the agent the section shows now, compared with `message.creationsAtSave`. */
+  creations: number
   messageRef: RefObject<HTMLDivElement>
   /** Retry is disabled whenever Save is. */
   retryDisabled: boolean
   onRetry: () => void
+}
+
+/** The outcomes of a save that stopped before its write landed, with a reason to give. */
+export type SaveStop = Extract<
+  ToolsSaveOutcome,
+  { kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up' }
+>
+
+export interface SaveOutcomeBodyProps {
+  /** An outcome both cards can show; a `reconfirm` reads the same whatever it would ask. */
+  outcome: Exclude<SectionMessage, { kind: 'reconfirm' }> | { kind: 'reconfirm' }
+  /** What the caller says of a `conflict`. */
+  conflictText: string
+  /**
+   * A write of this tab created the block a `created_elsewhere` stopped at:
+   * it says to save again (`BLOCK_CREATED_SAVE_AGAIN_TEXT`).
+   */
+  createdHere: boolean
+  /** Retry after an `error`; null while it is not offered. */
+  retry: { disabled: boolean; onRetry: () => void } | null
 }
 
 export interface FirstSaveDialogProps {

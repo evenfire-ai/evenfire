@@ -19,7 +19,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
-import { offSwitchFailedText } from '../../components/HostApprovalsTab/constants'
+import {
+  MERGE_PATCH_CAVEAT,
+  OLDER_CRD_HINT_TEXT,
+  offSwitchContinuationToast,
+  offSwitchFailedText,
+} from '../../components/HostApprovalsTab/constants'
 import type { FailedOffSwitch } from '../../components/HostApprovalsTab/types'
 import {
   type VirtualClock,
@@ -42,17 +47,24 @@ import {
   getHost,
   setGlobalAuthErrorHandler,
 } from '../api'
+import { approvalBlockOf, cardSettingsOf } from '../approvalEffective'
+import { cardLooseningLines } from '../approvalLoosening'
 import {
-  NO_APPROVAL_BLOCK_MESSAGE,
+  EMPTY_SETTINGS_STORED_MESSAGE,
   type OffSwitchOutcome,
+  type SettingsDraft,
+  type SettingsSaveInput,
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
+  buildSettingsBlock,
   fieldsUnsupportedMessage,
   isSettingManual,
   notStoredMessage,
+  saveSettings,
   saveTools,
   setManualNow,
   subscribeSettingManual,
+  switchRunsStarted,
 } from '../hostApprovalSave'
 import { __resetReadRequestCacheForTests } from '../readRequestCache'
 
@@ -71,8 +83,41 @@ function fallback(namespace: string, name: string): string {
   return FALLBACK.replace('<namespace>', namespace).replace('<name>', name)
 }
 
-// The command for an agent with no spec.approval: a merge patch that adds the block.
+// The fallback for a failed run whose last read had no spec.approval (spec
+// §6.3 B1): step 3's merge patch, which adds the block.
 const NO_BLOCK_FALLBACK = `kubectl -n mcp-host patch host foo --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
+
+type SavedManual = Extract<OffSwitchOutcome, { kind: 'saved' }>
+
+/**
+ * A `saved` outcome of the switch over `stored`: by default its answer carried
+ * no approval warning (D11) and its write was built on a read that had a
+ * block (D6, `created: false`). Its PUT is the one change of `spec` after that
+ * read, so the read's generation is one below the stored one. A run that a
+ * later read decided passes `readGeneration: undefined`.
+ */
+function savedManual(stored: unknown, extra: Partial<SavedManual> = {}): SavedManual {
+  const host = stored as SavedManual['stored']
+  const generation = host.metadata?.generation
+  if (generation === undefined) throw new Error('the stored Host has no generation')
+  return {
+    kind: 'saved',
+    stored: host,
+    warnings: [],
+    created: false,
+    readGeneration: generation - 1,
+    ...extra,
+  }
+}
+
+/**
+ * A `saved` outcome of a run that read Manual and wrote it again: the PUT
+ * changed no `spec`, so the read under it has the stored generation.
+ */
+function savedOverManual(stored: unknown): SavedManual {
+  const host = stored as SavedManual['stored']
+  return savedManual(stored, { readGeneration: host.metadata?.generation })
+}
 
 type WireAnswer = { status: number; body: unknown }
 
@@ -88,6 +133,8 @@ const CONTROL_API_WIRE = '../../../control-api/test/fixtures/wire'
 const HOST_PUT_403 = readWire(`${CONTROL_API_WIRE}/host-put-403.wire.json`)
 const HOST_PUT_409 = readWire(`${CONTROL_API_WIRE}/host-put-409.wire.json`)
 const HOST_PUT_422 = readWire(`${CONTROL_API_WIRE}/host-put-422.wire.json`)
+// A Host PUT answer with control-api's stale-model warning, not an approval one.
+const HOST_PUT_WARNINGS = readWire(`${CONTROL_API_WIRE}/host-put-warnings.wire.json`)
 // clerumErrorHandler's production 500, which it answers for any unexpected
 // error; recorded on a /detail read.
 const CONTROL_API_500 = readWire(`${CONTROL_API_WIRE}/host-detail-500.wire.json`)
@@ -240,6 +287,41 @@ function sentApproval(entry: FakeLogEntry): unknown {
   return (entry.body as { spec: Record<string, unknown> }).spec.approval
 }
 
+/** The `spec.approval` of the Host a logged read answered. */
+function approvalRead(entry: FakeLogEntry): unknown {
+  return (entry.response?.body as HostObject).spec.approval
+}
+
+/**
+ * The Modes and channels card's save (spec §6.9) that raises foo's highest
+ * mode to Auto: its base is foo as the fake stores it now (Edit), its dialog's
+ * lines are confirmed, and no switch run of this page was going at Save or
+ * has started since.
+ */
+function raiseToAuto(fake: FakeControlApi): SettingsSaveInput {
+  const stored = fake.stored('foo')
+  const block = approvalBlockOf(stored)
+  const base = { block, blockExists: block !== undefined, generation: stored.metadata.generation }
+  const shown = cardSettingsOf(block)
+  const policy = shown.policy === 'open' ? 'channel_users' : shown.policy
+  if (typeof policy !== 'string') throw new Error('test bases hold a known policy')
+  const draft: SettingsDraft = {
+    highestMode: 'auto',
+    policy,
+    channels: structuredClone(shown.channels),
+  }
+  return {
+    host: 'foo',
+    base,
+    draft,
+    confirmedLines: cardLooseningLines({
+      before: block,
+      after: buildSettingsBlock(block, base, draft),
+    }),
+    switchMark: { runningAtSave: false, startedAtSave: switchRunsStarted('foo') },
+  }
+}
+
 /** The version of the Host a logged read answered. */
 function versionRead(entry: FakeLogEntry): string | undefined {
   return (entry.response?.body as HostObject).metadata.resourceVersion
@@ -372,7 +454,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       const { fake, starts } = conflictingFake({ modeCeiling: 'auto' }, 6)
       const outcome = await drive(setManualNow('foo'))
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([
         409, 409, 409, 409, 409, 409, 200,
       ])
@@ -396,7 +478,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       const { fake, starts } = conflictingFake({ modeCeiling: 'auto' }, 6)
       const outcome = await drive(setManualNow('foo'))
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(starts).toHaveLength(7)
       expect(Math.max(...starts)).toBeLessThanOrEqual(BUDGET_MS)
       // The largest backoffs there are: just under 250 ms doubling to the 2 s cap.
@@ -411,7 +493,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       const outcome = await setManualNow('foo', { namespace: page.metadata?.namespace })
 
       expect(page.spec?.approval, 'what the page shows').toEqual({ modeCeiling: 'manual' })
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [true, 200],
       ])
@@ -429,7 +511,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       const outcome = await drive(switching)
 
       // The read after the lost answer shows Manual: this run's own write.
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
       expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
       expect(reads(fake)[1].seq).toBeGreaterThan(writes(fake)[0].seq)
@@ -466,7 +548,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(200, undefined)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(
         writes(fake).map(entry => [entry.applied, entry.delivered, entry.response?.status])
       ).toEqual([[true, true, 200]])
@@ -486,7 +568,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [true, 500],
       ])
@@ -506,7 +588,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(answer.status, answer.body)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [false, answer.status],
         [true, 200],
@@ -531,7 +613,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       clock.advance(1)
       const outcome = await drive(switching.promise)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { readGeneration: undefined }))
       expect(writes(fake).map(entry => entry.delivered)).toEqual([false])
       expect(reads(fake)).toHaveLength(2)
       // The read, the PUT and the second read each ran on an 8 s virtual timer.
@@ -553,7 +635,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       read.respondWith(answer.status, answer.body)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(reads(fake).map(entry => entry.response?.status)).toEqual([answer.status, 200])
       expect(writes(fake)).toHaveLength(1)
       expect(backoffs(), 'one backoff between the reads').toHaveLength(1)
@@ -568,7 +650,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       read.respondWith(200, undefined)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(reads(fake).map(entry => [entry.delivered, entry.response?.status])).toEqual([
         [true, 200],
         [true, 200],
@@ -586,7 +668,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       read.respondWith(200, { metadata: fake.stored('foo').metadata })
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(reads(fake).map(entry => [entry.delivered, entry.response?.status])).toEqual([
         [true, 200],
         [true, 200],
@@ -605,7 +687,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(429, undefined)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [false, 429],
         [true, 200],
@@ -632,7 +714,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.respondWith(429, undefined)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([429, 200])
       expect(starts).toHaveLength(2)
       expect(starts[1]).toBeGreaterThanOrEqual(3_000)
@@ -656,7 +738,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       read.respondWith(429, undefined)
       const outcome = await drive(switching)
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(reads(fake).map(entry => entry.response?.status)).toEqual([429, 200])
       expect(writes(fake), 'PUTs').toHaveLength(1)
       expect(starts).toHaveLength(2)
@@ -745,29 +827,123 @@ describe('Set to Manual now (spec §6.3)', () => {
     })
   })
 
-  describe('already Manual, or no approval block (spec §6.3 step 3)', () => {
+  describe('already Manual, or no approval block (spec §6.3 step 3, D6)', () => {
     it.each([
       ['no approval block', undefined],
       ['a null approval block, as mcp-host reads it', null],
-    ])('%s: no write, and the command that adds the block (#1828 M1)', async (_name, approval) => {
-      const fake = createFake(approval)
-      const outcome = await setManualNow('foo', { namespace: 'from-the-page' })
+    ])(
+      'U19 lib step (B16): %s: one PUT creates { modeCeiling: manual }, saved and created',
+      async (_name, approval) => {
+        const fake = createFake(approval)
+        const outcome = await setManualNow('foo', { namespace: 'from-the-page' })
 
-      // Desktop and email are Manual, Telegram, Slack and Teams allow_all.
-      expect(outcome).toEqual({
-        kind: 'failed',
-        message: NO_APPROVAL_BLOCK_MESSAGE,
-        fallback: NO_BLOCK_FALLBACK,
-        mayHaveSaved: false,
-        noApprovalBlock: true,
+        // Email runs at Manual, Telegram, Slack and Teams at allow_all, and
+        // Desktop chats can go up to allow_all: not Manual, so the switch
+        // writes, and its write creates the block.
+        expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+          [true, { modeCeiling: 'manual' }],
+        ])
+        expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+        expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: true }))
+        expect(reads(fake), "the switch's own read").toHaveLength(1)
+      }
+    )
+
+    it('created is false when another writer created the block first: the retry writes Manual into it', async () => {
+      const fake = createFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      // Another writer creates a block between the switch's read and its PUT,
+      // so that PUT meets a 409 and the retry reads the new block.
+      fake.writeExternal('foo', spec => {
+        spec.approval = { modeCeiling: 'auto', tools: { http_request: false } }
       })
-      expect(reads(fake), "the switch's own read").toHaveLength(1)
-      expect(writes(fake), 'PUTs').toEqual([])
-      // The switch never creates the block.
-      expect(storedApproval(fake)).toBe(approval)
+      put.deliverNow()
+      const outcome = await drive(switching)
+
+      expect(writes(fake).map(entry => [entry.response?.status, sentApproval(entry)])).toEqual([
+        [409, { modeCeiling: 'manual' }],
+        [200, { modeCeiling: 'manual', tools: { http_request: false } }],
+      ])
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: false }))
+      expect(storedApproval(fake)).toEqual({
+        modeCeiling: 'manual',
+        tools: { http_request: false },
+      })
     })
 
-    it('a block that went away after a PUT that may have landed: not Manual, nothing pending', async () => {
+    it('a PUT built on a read with no block whose answer was lost, then a read of exactly { modeCeiling: manual }: saved and created', async () => {
+      const fake = createFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      put.dropResponse()
+      const outcome = await drive(switching)
+
+      expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
+      expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+      // A lost answer carries no warning to show.
+      expect(outcome).toEqual(
+        savedManual(fake.stored('foo'), { created: true, readGeneration: undefined })
+      )
+    })
+
+    // After a lost answer the run cannot tell its own write from another
+    // writer's. A block that holds more than the switch writes is not the
+    // run's alone, so `created` is false: a wrong true would move the card's
+    // base past the other writer's change, while false only makes the card's
+    // next Save stop at "created elsewhere" (spec §6.3 B1, §6.9 step 3).
+    it.each([
+      [
+        'the PUT got a 500 and stored nothing; another writer created a Manual block with tools',
+        (put: ReturnType<FakeControlApi['hold']>, fake: FakeControlApi) => {
+          put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
+          fake.writeExternal('foo', spec => {
+            spec.approval = { modeCeiling: 'manual', tools: { http_request: false } }
+          })
+        },
+        [[false, true, 500]],
+        { modeCeiling: 'manual', tools: { http_request: false } },
+      ],
+      [
+        'the PUT stored the block, its answer was lost, and another writer then added a policy',
+        async (put: ReturnType<FakeControlApi['hold']>, fake: FakeControlApi) => {
+          put.dropResponse()
+          await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+          fake.writeExternal('foo', spec => {
+            spec.approval = { ...(spec.approval as object), defaultPolicy: 'cli_only' }
+          })
+        },
+        [[true, false, 200]],
+        { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+      ],
+    ])(
+      'carry 4: after a lost answer, a Manual read holding more than { modeCeiling: manual } is saved, not created: %s',
+      async (_name, between, putLog, stored) => {
+        const fake = createFake(undefined)
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const switching = setManualNow('foo')
+        await put.arrived
+        await between(put, fake)
+        const outcome = await drive(switching)
+
+        expect(
+          writes(fake).map(entry => [entry.applied, entry.delivered, entry.response?.status])
+        ).toEqual(putLog)
+        expect(sentApproval(writes(fake)[0]), 'the PUT was built on a read with no block').toEqual({
+          modeCeiling: 'manual',
+        })
+        expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
+        expect(storedApproval(fake)).toEqual(stored)
+        expect(outcome).toEqual(
+          savedManual(fake.stored('foo'), { created: false, readGeneration: undefined })
+        )
+      }
+    )
+
+    it('a block that went away after a PUT that may have landed: the next PUT creates it, saved and created', async () => {
       const fake = createFake({ modeCeiling: 'auto' })
       const put = fake.hold({ method: 'PUT', path: FOO })
       const switching = setManualNow('foo')
@@ -781,15 +957,56 @@ describe('Set to Manual now (spec §6.3)', () => {
       })
       const outcome = await drive(switching)
 
+      expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+        [true, { modeCeiling: 'manual' }],
+        [true, { modeCeiling: 'manual' }],
+      ])
+      expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
+      expect(outcome).toEqual(savedManual(fake.stored('foo'), { created: true }))
+    })
+
+    it('U29 lib step (B16p, S13): on the v0.12.1 CRD an agent with no block is refused, creates nothing and gets no command', async () => {
+      const fake = createFake(undefined, { crd: 'v0.12.1' })
+      const outcome = await setManualNow('foo')
+
+      // Fallback rule 1 (no command after the older-CRD 422) wins over rule 2
+      // (the merge patch for a run whose last read had no block).
       expect(outcome).toEqual({
         kind: 'failed',
-        message: NO_APPROVAL_BLOCK_MESSAGE,
+        message: fieldsUnsupportedMessage(['spec.approval.modeCeiling']),
+        fallback: null,
+        mayHaveSaved: false,
+      })
+      const [put] = writes(fake)
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect((put.response?.body as { error?: unknown }).error).toBe('approval_field_unsupported')
+      expect(sentApproval(put), 'what the PUT sent').toEqual({ modeCeiling: 'manual' })
+      expect(storedApproval(fake), 'no block created (S13)').toBeUndefined()
+    })
+
+    it('no block, and every PUT refused with 409 until the budget runs out: the fallback is the merge patch that adds the block', async () => {
+      // Fallback rule 2. Its partner, a budget-out on an agent with a block
+      // that gets the JSON patch (rule 3), is in "failure" below.
+      const fake: FakeControlApi = createFake(undefined, {
+        schedule: async (point, entry) => {
+          if (point === 'apply' && entry.kind === 'write') fake.bumpVersion('foo', 'status')
+        },
+      })
+      const outcome = await drive(setManualNow('foo'))
+
+      const puts = writes(fake)
+      expect(puts.length, 'the run retried').toBeGreaterThan(1)
+      expect(new Set(puts.map(entry => entry.response?.status))).toEqual(new Set([409]))
+      const last = puts.at(-1)?.response as WireAnswer
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: putMessage(last),
         fallback: NO_BLOCK_FALLBACK,
         mayHaveSaved: false,
-        noApprovalBlock: true,
       })
-      expect(writes(fake), 'one PUT').toHaveLength(1)
-      expect(reads(fake), 'the fresh read and the read after the lost answer').toHaveLength(2)
+      expect(storedApproval(fake), 'nothing stored').toBeUndefined()
     })
 
     it.each([
@@ -817,15 +1034,301 @@ describe('Set to Manual now (spec §6.3)', () => {
         const fake = createFake(approval)
         const outcome = await setManualNow('foo')
 
-        expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+        expect(outcome).toEqual(savedManual(fake.stored('foo')))
         expect(writes(fake).map(entry => entry.applied)).toEqual([true])
         expect(storedApproval(fake)).toEqual({ ...approval, modeCeiling: 'manual' })
       }
     )
   })
 
-  describe("control-api's warning on a lower ceiling (#1828 M2)", () => {
-    it('a Host with an active Telegram, Slack or Teams channel: saved, with the warning', async () => {
+  describe('a Host CRD that drops the ceiling (spec §6.3 B1)', () => {
+    // Strict field validation is control-api's (B0). Without it, the v0.12.1
+    // CRD, which lacks modeCeiling, prunes the switch's ceiling, and a PUT on
+    // an agent with no block stores `spec.approval: {}`, which replaces the
+    // cluster default. The fake's `ignoresStrictFieldValidation` models that
+    // write path.
+    function strictlessFake(
+      approval: Record<string, unknown> | undefined,
+      options: { schedule?: FakeControlApiOptions['schedule'] } = {}
+    ): FakeControlApi {
+      return createFake(approval, {
+        ...options,
+        crd: 'v0.12.1',
+        ignoresStrictFieldValidation: true,
+      })
+    }
+
+    /** The PUT's answer held an empty block: one failure, with no command. */
+    const EMPTY_SETTINGS_FAILED: OffSwitchOutcome = {
+      kind: 'failed',
+      message: EMPTY_SETTINGS_STORED_MESSAGE,
+      fallback: null,
+      mayHaveSaved: false,
+    }
+
+    /** Each request of the run for foo, in order: method and answer status. */
+    function hostLog(fake: FakeControlApi): Array<[string, number | undefined]> {
+      return fake.log
+        .filter(entry => entry.path === FOO)
+        .map(entry => [entry.method, entry.response?.status])
+    }
+
+    it('an older CRD behind a control-api that does not validate strictly, agent with no block: one failure, no command, no further request', async () => {
+      const fake = strictlessFake(undefined)
+      const outcome = await drive(setManualNow('foo'))
+
+      expect(outcome).toEqual(EMPTY_SETTINGS_FAILED)
+      expect(hostLog(fake), 'nothing after the switch PUT').toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      const [put] = writes(fake)
+      expect(sentApproval(put)).toEqual({ modeCeiling: 'manual' })
+      expect(approvalRead(put), "the PUT's own answer").toEqual({})
+      expect(storedApproval(fake), 'the page leaves the empty block').toEqual({})
+      expect(clock.pending(), 'timers left').toBe(0)
+      expect(offSwitchFailedText(outcome as FailedOffSwitch)).toBe(
+        `Manual was not saved. ${EMPTY_SETTINGS_STORED_MESSAGE} ${OLDER_CRD_HINT_TEXT}`
+      )
+    })
+
+    it("the first PUT got no answer and left {}: the second PUT's answer decides the same failure", async () => {
+      const fake = strictlessFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      put.dropResponse()
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake), 'nothing after the second PUT').toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([
+        [true, false],
+        [true, true],
+      ])
+      expect(approvalRead(reads(fake)[1]), "the run's next read").toEqual({})
+      expect(outcome).toEqual(EMPTY_SETTINGS_FAILED)
+      expect(storedApproval(fake)).toEqual({})
+    })
+
+    it.each([
+      ['a block written under a newer CRD', { modeCeiling: 'auto' }],
+      ['an empty block', {}],
+    ])(
+      'on an agent whose block already exists (%s), an answer with an empty block is the same failure, after one PUT',
+      async (_name, approval) => {
+        const fake = strictlessFake(approval)
+        const outcome = await drive(setManualNow('foo'))
+
+        expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+          [true, { ...approval, modeCeiling: 'manual' }],
+        ])
+        expect(reads(fake), "the switch's own read").toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(EMPTY_SETTINGS_FAILED)
+      }
+    )
+
+    it.each([
+      ['no block', undefined, NO_BLOCK_FALLBACK],
+      ['a block', { modeCeiling: 'auto' }, fallback('mcp-host', 'foo')],
+    ])(
+      'a 2xx answer with no approval block is "did not store", not the empty-settings failure (the read had %s)',
+      async (_name, approval, command) => {
+        const fake = createFake(approval)
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const switching = setManualNow('foo')
+        await put.arrived
+        const answer = fake.stored('foo')
+        delete answer.spec.approval
+        put.respondWith(200, answer)
+        const outcome = await switching
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+        ])
+        expect(approvalRead(writes(fake)[0]), 'the answer holds no block').toBeUndefined()
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message: notStoredMessage(['modeCeiling']),
+          fallback: command,
+          mayHaveSaved: false,
+        })
+      }
+    )
+
+    it('every no-block PUT answered 409 until the budget ends: the budget-out failure with the merge patch and its caveat', async () => {
+      const fake: FakeControlApi = strictlessFake(undefined, {
+        schedule: async (point, entry) => {
+          if (point === 'apply' && entry.kind === 'write') fake.bumpVersion('foo', 'status')
+        },
+      })
+      const outcome = await drive(setManualNow('foo'))
+
+      const puts = writes(fake)
+      expect(puts.length, 'the run retried').toBeGreaterThan(1)
+      expect(new Set(puts.map(entry => entry.response?.status))).toEqual(new Set([409]))
+      expect(reads(fake), 'one read per attempt').toHaveLength(puts.length)
+      expect(storedApproval(fake), 'nothing stored').toBeUndefined()
+      const last = puts.at(-1)?.response as WireAnswer
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: putMessage(last),
+        fallback: NO_BLOCK_FALLBACK,
+        mayHaveSaved: false,
+      })
+      const toast = offSwitchContinuationToast('foo', outcome, null).message
+      expect(toast.endsWith(`${NO_BLOCK_FALLBACK} ${MERGE_PATCH_CAVEAT}`), toast).toBe(true)
+    })
+
+    it('a PUT with no answer, then a read that fails: Manual may have been saved, not the empty-settings failure', async () => {
+      const fake = strictlessFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const reread = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+      const switching = setManualNow('foo')
+      await put.arrived
+      put.dropResponse()
+      // control-api's 403 envelope, recorded on a PUT: a 4xx on the read
+      // ends the run (ruling 35).
+      void reread.arrived.then(() => reread.respondWith(HOST_PUT_403.status, HOST_PUT_403.body))
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake), 'nothing after the failed read').toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 403],
+      ])
+      // The lost PUT did store {} on this profile; nothing the run saw said so.
+      expect(storedApproval(fake)).toEqual({})
+      const message = await readMessage(fake, HOST_PUT_403)
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message,
+        fallback: NO_BLOCK_FALLBACK,
+        mayHaveSaved: true,
+      })
+      expect(offSwitchFailedText(outcome as FailedOffSwitch)).toMatch(
+        /^Manual may have been saved\. Reload to check\. /
+      )
+    })
+
+    it("the run's last read picks the command: a block another writer removed mid-run, then a PUT with no answer and a read that fails", async () => {
+      // The current CRD: the run starts on an empty block of its own, which
+      // another writer then removes; the PUT built on the no-block read gets
+      // no answer (here it stored Manual), and the next read gets
+      // control-api's 403.
+      const fake = createFake({})
+      const first = fake.hold({ method: 'PUT', path: FOO })
+      const second = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const reread = fake.hold({ method: 'GET', path: FOO, nth: 3 })
+      void reread.arrived.then(() => reread.respondWith(HOST_PUT_403.status, HOST_PUT_403.body))
+      void second.arrived.then(() => second.dropResponse())
+      const switching = setManualNow('foo')
+      await first.arrived
+      fake.writeExternal('foo', spec => {
+        delete spec.approval
+      })
+      first.deliverNow()
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 409],
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 403],
+      ])
+      expect(approvalRead(reads(fake)[0]), 'the first read').toEqual({})
+      expect(approvalRead(reads(fake)[1]), 'the last read answered').toBeUndefined()
+      const message = await readMessage(fake, HOST_PUT_403)
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message,
+        fallback: NO_BLOCK_FALLBACK,
+        mayHaveSaved: true,
+      })
+      expect(offSwitchFailedText(outcome as FailedOffSwitch)).toMatch(
+        /^Manual may have been saved\. Reload to check\. /
+      )
+    })
+
+    it('known gap: a strict replica\'s 422 after a PUT another replica may have stored reports "Nothing was saved" and leaves {}', async () => {
+      // A rollout with mixed replicas: the first PUT reaches one without strict
+      // validation, which stores {}, and its answer is lost; the retry reaches
+      // one with it. The 422 is a strict fake's own answer to the same write.
+      const strict = createFakeControlApi({
+        hosts: { foo: seedHost('foo', {}) },
+        crd: 'v0.12.1',
+        versionRule: true,
+      })
+      const seeded = strict.stored('foo')
+      const refused = await strict.fetch(FOO, {
+        method: 'PUT',
+        body: JSON.stringify({
+          metadata: { resourceVersion: seeded.metadata.resourceVersion },
+          spec: { ...seeded.spec, approval: { modeCeiling: 'manual' } },
+        }),
+      })
+      const refusal: WireAnswer = { status: refused.status, body: await refused.json() }
+      expect(refusal.status).toBe(422)
+
+      const fake = strictlessFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const retry = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const switching = setManualNow('foo')
+      void retry.arrived.then(() => retry.respondWith(refusal.status, refusal.body))
+      await put.arrived
+      put.dropResponse()
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake), 'nothing after the 422').toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 422],
+      ])
+      expect(writes(fake)[0].applied, 'the first PUT landed').toBe(true)
+      const message = fieldsUnsupportedMessage(['spec.approval.modeCeiling'])
+      expect(message).toContain('Nothing was saved.')
+      expect(outcome).toEqual({ kind: 'failed', message, fallback: null, mayHaveSaved: false })
+      expect(storedApproval(fake), 'the first PUT left the empty block').toEqual({})
+    })
+
+    it('known gap: a run that read {} and got no 2xx says Manual may have been saved', async () => {
+      const fake = strictlessFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const retry = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const switching = setManualNow('foo')
+      void retry.arrived.then(() => retry.respondWith(HOST_PUT_403.status, HOST_PUT_403.body))
+      await put.arrived
+      put.dropResponse()
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 403],
+      ])
+      expect(writes(fake)[0].applied, 'the first PUT landed').toBe(true)
+      expect(approvalRead(reads(fake)[1]), 'the run read the empty block').toEqual({})
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: putMessage(HOST_PUT_403),
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: true,
+      })
+      expect(storedApproval(fake)).toEqual({})
+    })
+  })
+
+  describe("control-api's approval warnings, read by code (#1828 M2, D11)", () => {
+    it('Lib D11: a Host with an active Telegram, Slack or Teams channel: saved, with approval_ceiling_lowered by code', async () => {
       const fake = createFake(
         { tools: { http_request: false } },
         { activeFixedModeChannels: ['foo'] }
@@ -835,55 +1338,47 @@ describe('Set to Manual now (spec §6.3)', () => {
       // The PUT's own answer carried the warning; the stored Host is without it.
       const [put] = writes(fake)
       expect(put.response?.status).toBe(200)
-      const answered = put.response?.body as { warnings: Array<{ message: string }> }
-      expect(outcome).toEqual({
-        kind: 'saved',
-        stored: fake.stored('foo'),
-        ceilingWarning: answered.warnings[0].message,
-      })
-      expect(answered.warnings).toEqual([
-        expect.objectContaining({ code: 'approval_ceiling_lowered' }),
-      ])
+      const answered = put.response?.body as { warnings: Array<{ code: string }> }
+      expect(answered.warnings.map(entry => entry.code)).toEqual(['approval_ceiling_lowered'])
+      expect(outcome).toEqual(
+        savedManual(fake.stored('foo'), { warnings: ['approval_ceiling_lowered'] })
+      )
       expect(storedApproval(fake)).toEqual({
         tools: { http_request: false },
         modeCeiling: 'manual',
       })
     })
 
-    it("a failed channel list: saved, with control-api's unchecked-channels warning (#1666 pre-merge F1)", async () => {
+    it('Lib D11: a failed channel list: saved, with approval_channels_unchecked by code (#1666 pre-merge F1)', async () => {
       const fake = createFake({ tools: { http_request: false } }, { failedChannelLists: ['foo'] })
       const outcome = await setManualNow('foo')
 
       const [put] = writes(fake)
       expect(put.response?.status).toBe(200)
-      const answered = put.response?.body as { warnings: Array<{ message: string }> }
-      expect(answered.warnings).toEqual([
-        expect.objectContaining({ code: 'approval_channels_unchecked' }),
-      ])
-      expect(outcome).toEqual({
-        kind: 'saved',
-        stored: fake.stored('foo'),
-        ceilingWarning: answered.warnings[0].message,
-      })
+      const answered = put.response?.body as { warnings: Array<{ code: string }> }
+      expect(answered.warnings.map(entry => entry.code)).toEqual(['approval_channels_unchecked'])
+      expect(outcome).toEqual(
+        savedManual(fake.stored('foo'), { warnings: ['approval_channels_unchecked'] })
+      )
     })
 
-    it("reads the ceiling's warning by its field, after a policy warning of the same code (B0 review)", async () => {
+    it('takes every approval code of the answer, in answer order, and skips other codes (D11)', async () => {
       const fake = createFake({ tools: { http_request: false } })
       const put = fake.hold({ method: 'PUT', path: FOO })
       const switching = setManualNow('foo')
       await put.arrived
       put.applyNow()
       await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
-      // Since B0 an answer carries one approval warning per capping change,
-      // and approval_channels_unchecked names that change's field. The policy's
-      // entry comes first here, out of control-api's order, so only the field
-      // tells the ceiling's apart.
+      // Since B0 an answer carries one approval warning per capping change.
+      // control-api's recorded entries: the policy's and the ceiling's
+      // unchecked-channels warnings, and a stale-model warning between them.
       const { failedList } = HOST_PUT_APPROVAL_WARNINGS
       const policy = failedList.find(entry => entry.field === 'spec.approval.defaultPolicy')
       const ceiling = failedList.find(entry => entry.field === 'spec.approval.modeCeiling')
+      const [staleModel] = (HOST_PUT_WARNINGS.body as { warnings: unknown[] }).warnings
       put.respondWith(200, {
         ...(writes(fake)[0].response?.body as object),
-        warnings: [policy, ceiling],
+        warnings: [policy, staleModel, ceiling],
       })
       const outcome = await drive(switching)
 
@@ -891,18 +1386,19 @@ describe('Set to Manual now (spec §6.3)', () => {
         'approval_channels_unchecked',
         'approval_channels_unchecked',
       ])
-      expect(outcome).toEqual({
-        kind: 'saved',
-        stored: fake.stored('foo'),
-        ceilingWarning: ceiling?.message,
-      })
+      expect(staleModel).toMatchObject({ code: 'stale_model_assigned' })
+      expect(outcome).toEqual(
+        savedManual(fake.stored('foo'), {
+          warnings: ['approval_channels_unchecked', 'approval_channels_unchecked'],
+        })
+      )
     })
 
     it('without an active channel: saved, with no warning', async () => {
       const fake = createFake({ tools: { http_request: false } })
       const outcome = await setManualNow('foo')
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake)[0].response?.body).not.toHaveProperty('warnings')
     })
   })
@@ -922,7 +1418,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       put.deliverNow()
       const outcome = await first
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(writes(fake), 'one PUT').toHaveLength(1)
       expect(reads(fake), 'one read').toHaveLength(1)
       expect(isSettingManual('foo')).toBe(false)
@@ -973,7 +1469,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       subscribeSettingManual(() => seen.push(isSettingManual('foo')))
       const outcome = await setManualNow('foo')
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(throwing, 'told at the start and at the end').toHaveBeenCalledTimes(2)
       expect(seen, 'the listener after it, told both times').toEqual([true, false])
       expect(reported.mock.calls).toEqual([
@@ -1001,7 +1497,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(fresh).not.toBe(old)
       await newPut.arrived
       oldPut.deliverNow()
-      expect(await old).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(await old).toEqual(savedManual(fake.stored('foo')))
       expect(isSettingManual('foo'), 'the new run still runs').toBe(true)
       expect(listener, 'the reset dropped the listener').toHaveBeenCalledTimes(1)
       newPut.deliverNow()
@@ -1009,6 +1505,318 @@ describe('Set to Manual now (spec §6.3)', () => {
       // and its next read found Manual, which it did not write.
       expect(await drive(fresh)).toEqual({ kind: 'already', stored: fake.stored('foo') })
       expect(isSettingManual('foo')).toBe(false)
+    })
+  })
+
+  describe('Manual read at the version of a raise this page sent (spec §6.3 B1)', () => {
+    /**
+     * A raise of this page whose PUT control-api holds before it applies: sent
+     * at foo's version now, never answered, and its save over ("may not have
+     * applied"). `release` lets control-api take the PUT at last.
+     */
+    async function unansweredRaise(
+      fake: FakeControlApi
+    ): Promise<{ version: string | undefined; release: () => Promise<FakeLogEntry> }> {
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveSettings(raiseToAuto(fake))
+      await cardPut.arrived
+      const raise = writes(fake)[0]
+      cardPut.hang()
+      // The save's own 10 s timer ends the PUT, then its re-read answers.
+      clock.advance(10_000)
+      expect(await saving, 'the card save').toMatchObject({ kind: 'maybe' })
+      expect(raise.response, 'control-api has not taken the raise').toBeUndefined()
+      return {
+        version: raise.versionSent,
+        release: async () => {
+          cardPut.applyNow()
+          await vi.waitFor(() => expect(raise.response).toBeDefined())
+          return raise
+        },
+      }
+    }
+
+    /** The switch's PUTs: every write that sent a Manual ceiling. */
+    function switchPuts(fake: FakeControlApi): FakeLogEntry[] {
+      return writes(fake).filter(
+        entry => (sentApproval(entry) as { modeCeiling?: unknown }).modeCeiling === 'manual'
+      )
+    }
+
+    it('a raise that got no answer: the switch writes Manual at the version it read, and the raise then stores nothing', async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const raise = await unansweredRaise(fake)
+      const outcome = await setManualNow('foo')
+
+      const puts = switchPuts(fake)
+      expect(puts.map(entry => [entry.versionSent, entry.response?.status])).toEqual([
+        [raise.version, 200],
+      ])
+      expect(outcome).toEqual(savedOverManual(puts[0].response?.body))
+      expect((await raise.release()).response?.status, 'the raise, taken at last').toBe(409)
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it("the raise lands between the switch's read and its PUT: the switch reads again and writes Manual", async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const switchPut = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const saving = saveSettings(raiseToAuto(fake))
+      await cardPut.arrived
+      const switching = setManualNow('foo')
+      await switchPut.arrived
+      cardPut.deliverNow()
+      expect(await saving, 'the raise landed').toMatchObject({ kind: 'saved', via: 'response' })
+      switchPut.deliverNow()
+      const outcome = await drive(switching)
+
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
+      expect(reads(fake).map(approvalRead), 'the card, the switch, its re-read').toEqual([
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'auto' },
+      ])
+      expect(switchPuts(fake).map(entry => entry.response?.status)).toEqual([409, 200])
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it('B1 Ruling 11: the read is served before the raise applies and answered after it: the switch still writes Manual', async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveSettings(raiseToAuto(fake))
+      await cardPut.arrived
+      const switchRead = fake.hold({ method: 'GET', path: FOO })
+      const switching = setManualNow('foo')
+      // control-api serves the switch's read before it applies the raise,
+      // whose answer reaches the browser before the read's.
+      await switchRead.arrived
+      cardPut.deliverNow()
+      expect(await saving, 'the raise landed').toMatchObject({ kind: 'saved', via: 'response' })
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto' })
+      switchRead.deliverNow()
+      const outcome = await drive(switching)
+
+      expect(outcome, 'not Already Manual').toEqual(savedManual(fake.stored('foo')))
+      expect(reads(fake).map(approvalRead), 'the card, the switch, its re-read').toEqual([
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'auto' },
+      ])
+      expect(switchPuts(fake).map(entry => entry.response?.status)).toEqual([409, 200])
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it('a refused raise that nothing followed: one PUT, "saved"', async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveSettings(raiseToAuto(fake))
+      await cardPut.arrived
+      cardPut.respondWith(HOST_PUT_422.status, HOST_PUT_422.body)
+      expect((await saving).kind, 'the raise was refused').not.toBe('saved')
+      const outcome = await setManualNow('foo')
+
+      const puts = switchPuts(fake)
+      expect(puts.map(entry => entry.response?.status)).toEqual([200])
+      expect(outcome).toEqual(savedOverManual(puts[0].response?.body))
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it.each([
+      ['this page sent no raise', false],
+      ['a raise met a 409 after another writer', true],
+    ])(
+      "already Manual and the Host left the raise's version: no PUT (%s)",
+      async (_name, raised) => {
+        const fake = createFake({ modeCeiling: 'manual' })
+        if (raised) {
+          const cardPut = fake.hold({ method: 'PUT', path: FOO })
+          const saving = saveSettings(raiseToAuto(fake))
+          await cardPut.arrived
+          fake.writeExternal('foo', spec => {
+            ;(spec.approval as Record<string, unknown>).channels = {
+              slack: { allowModeChange: false },
+            }
+          })
+          cardPut.deliverNow()
+          expect(await saving, 'the raise was sent, and refused').toEqual({ kind: 'conflict' })
+          expect(writes(fake).map(entry => entry.response?.status)).toEqual([409])
+        }
+        const outcome = await setManualNow('foo')
+
+        expect(outcome).toEqual({ kind: 'already', stored: fake.stored('foo') })
+        const read = reads(fake).at(-1)
+        expect(read?.response?.status, "the switch's read").toBe(200)
+        expect(read && approvalRead(read)).toMatchObject({ modeCeiling: 'manual' })
+        expect(switchPuts(fake), "the switch's PUTs").toEqual([])
+      }
+    )
+
+    it.each<[string, (put: FakeHold) => void, string, boolean]>([
+      ['no answer to the budget', put => put.hang(), REQUEST_TIMED_OUT_MESSAGE, true],
+      [
+        '5xx to the budget',
+        put => put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body),
+        putMessage(CONTROL_API_500),
+        true,
+      ],
+      [
+        '403',
+        put => put.respondWith(HOST_PUT_403.status, HOST_PUT_403.body),
+        putMessage(HOST_PUT_403),
+        false,
+      ],
+    ])(
+      'a fence that fails is a failure, never "already" (%s)',
+      async (_name, end, message, mayHaveSaved) => {
+        const fake = createFake({ modeCeiling: 'manual' })
+        const raise = await unansweredRaise(fake)
+        const started = clock.now()
+        // Every PUT of the switch ends the same way: more holds than a budget fits.
+        for (let nth = 1; nth <= 30; nth += 1) {
+          const put = fake.hold({ method: 'PUT', path: FOO, nth })
+          void put.arrived.then(() => end(put))
+        }
+        const outcome = await driveSilent(fake, setManualNow('foo'))
+
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message,
+          fallback: fallback('mcp-host', 'foo'),
+          mayHaveSaved,
+        })
+        const puts = switchPuts(fake)
+        expect(new Set(puts.map(entry => entry.versionSent))).toEqual(new Set([raise.version]))
+        if (mayHaveSaved) {
+          expect(puts.length, 'the run retried').toBeGreaterThan(1)
+          expect(clock.now() - started, 'to the budget').toBeGreaterThan(BUDGET_MS - 2_000)
+        } else {
+          expect(puts, 'a 403 ends the run').toHaveLength(1)
+        }
+        expect(offSwitchFailedText(outcome as FailedOffSwitch)).toMatch(
+          mayHaveSaved
+            ? /^Manual may have been saved\. Reload to check\. /
+            : /^Manual was not saved\. /
+        )
+      }
+    )
+
+    it('an unanswered fence does not settle a Manual read at the same version', async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const raise = await unansweredRaise(fake)
+      const first = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await first.arrived
+      // control-api has not taken it, and its answer never comes.
+      first.hang()
+      await runOnlyTimer('request')
+      await runOnlyTimer('backoff')
+      const outcome = await switching
+
+      const puts = switchPuts(fake)
+      expect(puts.map(entry => [entry.versionSent, entry.response?.status])).toEqual([
+        [raise.version, undefined],
+        [raise.version, 200],
+      ])
+      expect(outcome).toEqual(savedOverManual(puts[1].response?.body))
+      expect((await raise.release()).response?.status, 'the raise, taken at last').toBe(409)
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it('two raises unanswered at two versions, the older sent last: the switch writes Manual at the version it reads', async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const readA = fake.hold({ method: 'GET', path: FOO })
+      const putB = fake.hold({ method: 'PUT', path: FOO })
+      const putA = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const savingA = saveSettings(raiseToAuto(fake))
+      await readA.arrived
+      fake.bumpVersion('foo', 'status')
+      const newer = fake.stored('foo').metadata.resourceVersion
+      const savingB = saveSettings(raiseToAuto(fake))
+      await putB.arrived
+      readA.deliverNow()
+      await putA.arrived
+      const [raiseB, raiseA] = writes(fake)
+      expect(raiseB.versionSent).toBe(newer)
+      expect(raiseA.versionSent, 'the older version, sent last').toBe(versionRead(reads(fake)[0]))
+      expect(raiseA.versionSent).not.toBe(newer)
+      const outcome = await setManualNow('foo')
+
+      const puts = switchPuts(fake)
+      expect(puts.map(entry => [entry.versionSent, entry.response?.status])).toEqual([[newer, 200]])
+      expect(outcome).toEqual(savedOverManual(puts[0].response?.body))
+      putA.deliverNow()
+      putB.deliverNow()
+      expect(await Promise.all([savingA, savingB])).toEqual([
+        { kind: 'switch_ran' },
+        { kind: 'switch_ran' },
+      ])
+      expect([raiseA, raiseB].map(entry => entry.response?.status)).toEqual([409, 409])
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it.each([
+      ['this page sent no raise', false],
+      ['after a raise of this page', true],
+    ])('a Manual read with no version sends no PUT (%s)', async (_name, raised) => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      if (raised) await unansweredRaise(fake)
+      const read = fake.hold({ method: 'GET', path: FOO })
+      const switching = setManualNow('foo')
+      await read.arrived
+      const unversioned = fake.stored('foo')
+      delete unversioned.metadata.resourceVersion
+      read.respondWith(200, unversioned)
+      const outcome = await switching
+
+      expect(outcome).toEqual({ kind: 'already', stored: unversioned })
+      const answered = reads(fake).at(-1)
+      expect(answered).toMatchObject({ delivered: true, response: { status: 200 } })
+      expect(answered && versionRead(answered)).toBeUndefined()
+      expect(switchPuts(fake), "the switch's PUTs").toEqual([])
+    })
+  })
+
+  describe('the budget and a slow read (spec §6.3 step 4)', () => {
+    it('an attempt that started in time sends its PUT after the deadline; none starts later', async () => {
+      const starts: number[] = []
+      const fake = createFake(
+        { modeCeiling: 'auto' },
+        {
+          schedule: async (point, entry) => {
+            if (point === 'arrival' && entry.kind === 'read') starts.push(clock.now())
+          },
+        }
+      )
+      // A 429 whose Retry-After (the test's own) puts the second attempt at 19 s.
+      withRetryAfter(fake, '19')
+      const first = fake.hold({ method: 'GET', path: FOO })
+      const second = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await first.arrived
+      first.respondWith(429, undefined)
+      await runOnlyTimer('backoff')
+      await second.arrived
+      clock.advance(7_000)
+      second.deliverNow()
+      await put.arrived
+      const sentAt = clock.now()
+      expect(sentAt, 'the PUT is sent past the deadline').toBeGreaterThanOrEqual(26_000)
+      put.hang()
+      await runOnlyTimer('request')
+      const outcome = await switching
+
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: REQUEST_TIMED_OUT_MESSAGE,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: true,
+      })
+      expect(writes(fake)).toHaveLength(1)
+      expect(starts).toHaveLength(2)
+      expect(starts[1]).toBeGreaterThanOrEqual(19_000)
+      expect(Math.max(...starts), 'no attempt starts later').toBeLessThanOrEqual(BUDGET_MS)
+      expect(clock.now(), 'the run ends').toBeLessThanOrEqual(BUDGET_MS + 2 * REQUEST_MS)
     })
   })
 
@@ -1023,8 +1831,13 @@ describe('Set to Manual now (spec §6.3)', () => {
       const saved = await saving
 
       const [firstToolsPut, switchPut, toolsRetry] = writes(fake)
-      expect(switched).toEqual({ kind: 'saved', stored: switchPut.response?.body })
-      expect(saved).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(switched).toEqual(savedManual(switchPut.response?.body))
+      expect(saved).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 2,
+      })
       // The per-tool PUT carried the version of a read before the switch's
       // write, so it met a 409; its retry read again and copied Manual.
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 200, 200])
@@ -1049,7 +1862,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       await vi.waitFor(() => expect(writes(fake)[0].response?.status).toBe(409))
 
       const [abandoned, switchPut] = writes(fake)
-      expect(switched).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(switched).toEqual(savedManual(fake.stored('foo')))
       expect(switchPut.applied, "the switch's write").toBe(true)
       expect(abandoned).toMatchObject({ applied: false, delivered: false })
       expect(sentApproval(abandoned)).toEqual({ modeCeiling: 'auto', tools: DRAFT_TOOLS })
@@ -1070,7 +1883,7 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect((await other).spec?.approval, 'what the other read saw').toEqual({
         modeCeiling: 'manual',
       })
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo') })
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
       expect(
         reads(fake).filter(entry => entry.arrived),
         'GET /hosts/foo arrivals'
@@ -1502,9 +2315,10 @@ describe('Set to Manual now (spec §6.3)', () => {
 
         const message = fieldsUnsupportedMessage(['spec.approval.modeCeiling'])
         expect(outcome).toEqual({ kind: 'failed', message, fallback: null, mayHaveSaved: false })
-        // The lead the tab and the root toast show for it.
+        // The lead the tab and the root toast show for it, then the older-CRD
+        // hint (spec §6.3 B1).
         expect(offSwitchFailedText(outcome as FailedOffSwitch)).toBe(
-          `Manual was not saved. ${message}`
+          `Manual was not saved. ${message} ${OLDER_CRD_HINT_TEXT}`
         )
         expect(writes(fake), 'a PUT per attempt').toHaveLength(2)
         expect(writes(fake)[1]).toMatchObject({

@@ -20,10 +20,10 @@
  *   - manual allows manual;
  *   - auto allows manual and auto;
  *   - allow_all allows all three.
- *   An absent ceiling is per channel (#1828 M1): manual for rpc and email,
- *   allow_all for Telegram, Slack and Teams, where the channel cap still
- *   allows manual. A save passes the function the ceiling Desktop and email
- *   read, manual; a test below checks that it misses nothing there.
+ *   An absent ceiling is per channel (#1828 M1): allow_all for rpc, Telegram,
+ *   Slack and Teams, where a stored mode or the channel cap still allows a
+ *   lower one, and manual for email. A save passes the function the ceiling
+ *   Desktop reads, allow_all; a test below checks that it misses nothing.
  *   A key whose effectiveMode is "*" applies under each ceiling.
  * - Per-call fields are unioned: effectiveMode (within the ceiling),
  *   channelType, cronFired and judge.
@@ -67,10 +67,7 @@ import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import {
-  NATIVE_TOOLS,
-  TOOL_PARITY_EXCLUSIONS,
-} from '../../components/HostApprovalSection/constants'
+import { TOOL_PARITY_EXCLUSIONS } from '../../test/fixtures/toolParityExclusions'
 import { effectiveApproval } from '../approvalEffective'
 import {
   LOOSENING_RULES,
@@ -79,8 +76,8 @@ import {
   TOOL_LOOSENING_EXCEPTIONS,
   looseningItems,
   looseningItemsConfirmed,
-  sameLooseningItems,
 } from '../approvalLoosening'
+import { NATIVE_TOOLS } from '../approvalNativeTools'
 
 type Ceiling = 'manual' | 'auto' | 'allow_all'
 type Override = 'true' | 'false' | 'absent'
@@ -601,10 +598,11 @@ describe('looseningItems against the oracle, single path', () => {
 
 describe('looseningItems under an absent ceiling (#1828 M1)', () => {
   // The modes each channel can run at when the Host stores no ceiling:
-  // Desktop and email read it as manual; Telegram, Slack and Teams request
-  // allow_all and read it as allow_all, and their cap may still keep them at manual.
+  // email reads it as manual; Desktop reads it as allow_all, so a chat runs at
+  // whatever mode it stored; Telegram, Slack and Teams request allow_all and
+  // read it as allow_all, and their cap may still keep them at manual.
   const MODES_UNDER_ABSENT: Record<string, readonly string[]> = {
-    rpc: ['manual'],
+    rpc: ['manual', 'auto', 'allow_all'],
     email: ['manual'],
     telegram: ['manual', 'allow_all'],
     slack: ['manual', 'allow_all'],
@@ -644,7 +642,7 @@ describe('looseningItems under an absent ceiling (#1828 M1)', () => {
   it('the ceiling a save passes for an absent ceiling misses no loosening of any channel', () => {
     // What saveTools passes (step 6): effectiveApproval(freshBlock).modeCeiling.
     const ceiling = effectiveApproval({}).modeCeiling
-    expect(ceiling).toBe('manual')
+    expect(ceiling).toBe('allow_all')
     const missed: string[] = []
     let positives = 0
     for (const tool of ORACLE_TOOLS) {
@@ -666,11 +664,11 @@ describe('looseningItems under an absent ceiling (#1828 M1)', () => {
       }
     }
     expect(missed).toEqual([])
-    // Partner: the absent ceiling does loosen, on rpc and email at manual.
+    // Partner: the absent ceiling does loosen, on rpc at manual and auto and on email at manual.
     expect(positives).toBeGreaterThan(0)
   })
 
-  it('why manual suffices: Telegram, Slack and Teams at allow_all ask for nothing', () => {
+  it('Telegram, Slack and Teams at allow_all ask for nothing', () => {
     const asking: string[] = []
     let checked = 0
     for (const tool of ORACLE_TOOLS) {
@@ -1155,30 +1153,6 @@ describe('looseningItems, first save (spec §6.6)', () => {
         firstSave: true,
       })
     ).toEqual(expected)
-  })
-})
-
-describe('sameLooseningItems', () => {
-  const skip = { path: 'tools.shell_exec', rule: 'tool_to_skip' } as const
-  const custom = { path: 'tools.my_tool', rule: 'custom_row_unknown_default' } as const
-  const policy = { path: 'defaultPolicy', rule: 'policy_open_on_first_save' } as const
-
-  it('compares sets: order does not matter', () => {
-    expect(sameLooseningItems([skip, custom, policy], [policy, skip, custom])).toBe(true)
-    expect(sameLooseningItems([], [])).toBe(true)
-    expect(sameLooseningItems([skip, skip], [skip])).toBe(true)
-  })
-
-  it('differs on a missing or extra item, another rule, or another path', () => {
-    expect(sameLooseningItems([skip, custom], [skip])).toBe(false)
-    expect(sameLooseningItems([skip], [skip, custom])).toBe(false)
-    expect(sameLooseningItems([skip], [{ path: skip.path, rule: 'required_to_default' }])).toBe(
-      false
-    )
-    expect(sameLooseningItems([skip], [{ path: 'tools.http_request', rule: skip.rule }])).toBe(
-      false
-    )
-    expect(sameLooseningItems([skip], [])).toBe(false)
   })
 })
 

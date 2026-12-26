@@ -114,9 +114,8 @@ describe('effectiveApproval parity with mcp-host readers', () => {
         readModeCeiling({ effective: cfg, hostSpec: cfg, hostLoaded: true }, channel)
       )
     }
-    // modeCeiling is the Desktop and email reading.
+    // modeCeiling is the Desktop reading.
     expect(eff.modeCeiling).toBe(eff.ceilings.rpc)
-    expect(eff.modeCeiling).toBe(eff.ceilings.email)
     // Only an absent ceiling reads differently per channel.
     const perChannel = new Set(Object.values(eff.ceilings)).size > 1
     expect(perChannel).toBe(!eff.modeCeilingSet)
@@ -128,7 +127,7 @@ describe('effectiveApproval parity with mcp-host readers', () => {
     )
     // Positive partner: the absent rows above do differ by channel.
     expect(effectiveApproval({}).ceilings).toEqual({
-      rpc: 'manual',
+      rpc: 'allow_all',
       email: 'manual',
       telegram: 'allow_all',
       slack: 'allow_all',

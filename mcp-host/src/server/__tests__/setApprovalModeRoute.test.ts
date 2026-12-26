@@ -296,12 +296,16 @@ describe('handleSetApprovalModeRoute', () => {
     expect(manager.getSessionByKey(rpcKey())?.approval_mode).toBe('allow_all')
   })
 
-  it('the PATCH on a loaded Host with no spec.approval returns ceiling and effective manual', async () => {
+  it('the PATCH on a loaded Host with no spec.approval returns ceiling and effective allow_all', async () => {
     const manager = new ConversationManager(new InMemoryConversationStore())
     await seedRpc(manager)
-    // The env policy carries an allow_all ceiling; the ceiling reads the Host
+    // The env policy carries a manual ceiling; the ceiling reads the Host
     // spec only, so it is ignored.
-    const { effective } = snapshot(undefined)
+    const effective: ApprovalConfig = {
+      defaultPolicy: 'channel_users',
+      channels: {},
+      modeCeiling: 'manual',
+    }
     const captured = makeRes()
     await handleSetApprovalModeRoute(
       makeReq({ caller: RPC_CALLER, body: { mode: 'allow_all' } }),
@@ -317,9 +321,9 @@ describe('handleSetApprovalModeRoute', () => {
     expect(captured.statusCode).toBe(200)
     expect(captured.jsonBody).toEqual({
       approvalMode: 'allow_all',
-      modeCeiling: 'manual',
+      modeCeiling: 'allow_all',
       channelCap: 'allow_all',
-      effectiveApprovalMode: 'manual',
+      effectiveApprovalMode: 'allow_all',
     })
     // Witness: the route stored the requested mode.
     expect(manager.getSessionByKey(rpcKey())?.approval_mode).toBe('allow_all')

@@ -451,7 +451,7 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
 })
 
 describe('createSessionRouteHandlers — approval mode view', () => {
-  it('an rpc session view reports the manual ceiling of a loaded Host that sets none', async () => {
+  it('an rpc session view reports the allow_all ceiling of a loaded Host that sets none', async () => {
     const convManager = new ConversationManager()
     let hostLoaded = true
     let hostSpec: ApprovalConfigSnapshot['hostSpec'] = undefined
@@ -469,7 +469,7 @@ describe('createSessionRouteHandlers — approval mode view', () => {
     })
     await convManager.startTurn(conv, 'q', 'task')
     await convManager.completeTurn(conv, 'a')
-    // A row whose channel type is null reads the same manual ceiling.
+    // A row whose channel type is null reads a manual ceiling.
     const untyped = await convManager.getOrCreate('user-A:rpc:agent-x:chat-2', {
       approvalMode: 'auto',
     })
@@ -479,17 +479,29 @@ describe('createSessionRouteHandlers — approval mode view', () => {
 
     const loaded = await handleSessionsList('user-A', {})
     expect(loaded.items).toHaveLength(2)
-    for (const item of loaded.items) {
-      expect(item).toMatchObject({
-        approvalMode: 'auto',
-        modeCeiling: 'manual',
-        effectiveApprovalMode: 'manual',
-      })
-    }
+    expect(loaded.items.find(item => item.chatId === 'chat-1')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+    expect(loaded.items.find(item => item.chatId === 'chat-2')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
 
-    // Witness: the view reads the live snapshot. A present allow_all ceiling
-    // lets the rpc session's stored auto run; the untyped row stays at its
-    // manual cap.
+    // Witness: the view reads the live snapshot. A present manual ceiling
+    // holds the rpc session's stored auto at manual.
+    hostSpec = { defaultPolicy: 'channel_users', channels: {}, modeCeiling: 'manual' }
+    const lowered = await handleSessionsList('user-A', {})
+    expect(lowered.items.find(item => item.chatId === 'chat-1')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
+
+    // A present allow_all ceiling lets the stored auto run; the untyped row
+    // stays at its manual cap.
     hostSpec = { defaultPolicy: 'channel_users', channels: {}, modeCeiling: 'allow_all' }
     const present = await handleSessionsList('user-A', {})
     expect(present.items.find(item => item.chatId === 'chat-1')).toMatchObject({

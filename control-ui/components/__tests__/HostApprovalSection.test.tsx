@@ -22,7 +22,9 @@ import {
 } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { MODES_CARD_TITLE, MODE_LABELS } from '../../app/constants/approvals'
 import { type HostResource, formatApiError } from '../../lib/api'
+import { NATIVE_TOOLS } from '../../lib/approvalNativeTools'
 import { CRON_MANAGE_CONDITIONS } from '../../lib/approvalToolCatalog'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
@@ -59,6 +61,7 @@ import {
   writes,
 } from '../../test/fixtures/approvalSection'
 import { createFakeControlApi } from '../../test/fixtures/fakeControlApi'
+import { TOOL_PARITY_EXCLUSIONS } from '../../test/fixtures/toolParityExclusions'
 import { HostApprovalSection } from '../HostApprovalSection'
 import {
   CLUSTER_DEFAULT_TEXT,
@@ -66,14 +69,10 @@ import {
   FIRST_SAVE_DIALOG_TITLE,
   FIRST_SAVE_POLICY_LABEL,
   LOOSENING_DIALOG_TITLE,
-  NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
-  TOOL_PARITY_EXCLUSIONS,
 } from '../HostApprovalSection/constants'
 import { useApprovalToolsSection } from '../HostApprovalSection/hooks'
 import type { HostApprovalSectionProps } from '../HostApprovalSection/types'
-
-const controlUiCss = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8')
 
 type WireAnswer = { status: number; body: unknown }
 
@@ -163,8 +162,9 @@ describe('HostApprovalSection — constants', () => {
 describe('HostApprovalSection — useApprovalToolsSection', () => {
   function renderSectionHook(stored: HostResource | null, inherited: boolean) {
     return renderHook(
+      // No block-creating write of the tab, and no save running.
       (props: { stored: HostResource | null; inherited: boolean }) =>
-        useApprovalToolsSection(props.stored, props.inherited),
+        useApprovalToolsSection(props.stored, props.inherited, 0, false),
       { initialProps: { stored, inherited } }
     )
   }
@@ -292,12 +292,25 @@ describe('HostApprovalSection — read view', () => {
     vi.unstubAllGlobals()
   })
 
-  it('keeps approval rows in a horizontal shared layout', () => {
-    const rowRule = controlUiCss.match(/(?:^|\n)\.cu-access-row\s*\{([^}]*)\}/)?.[1] ?? ''
+  it('shows each row as an item of the shared record list, read and edit views (#2007 review AL-3)', () => {
+    renderSection(createSectionFake({ tools: { http_request: false, my_tool: true } }))
 
-    expect(rowRule).toMatch(/display:\s*flex/)
-    expect(rowRule).toMatch(/align-items:\s*center/)
-    expect(rowRule).toMatch(/justify-content:\s*space-between/)
+    const expectRecordListRows = (count: number) => {
+      const rows = Array.from(section().querySelectorAll<HTMLElement>('[data-tool-row]'))
+      expect(rows).toHaveLength(count)
+      for (const row of rows) {
+        expect(row).toHaveAttribute('role', 'listitem')
+        expect(row).toHaveClass('eft-record-list__row')
+        expect(row.parentElement).toHaveAttribute('role', 'list')
+        expect(row.parentElement).toHaveClass('eft-record-list')
+      }
+    }
+    expectRecordListRows(2)
+
+    clickEdit()
+    // Every native row, plus the custom row in its own list.
+    expectRecordListRows(NATIVE_TOOLS.length + 1)
+    expect(within(section()).getAllByRole('list')).toHaveLength(2)
   })
 
   it('lists only the overrides, with Edit', () => {
@@ -305,7 +318,7 @@ describe('HostApprovalSection — read view', () => {
 
     expect(shownRows()).toEqual({ file_write: 'Skip', http_request: 'Skip' })
     expect(within(section()).queryByRole('combobox')).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 
   it('shows the empty state when there are no overrides', () => {
@@ -316,12 +329,23 @@ describe('HostApprovalSection — read view', () => {
     expect(within(section()).queryByText(CLUSTER_DEFAULT_TEXT)).toBeNull()
   })
 
+  it('describes Required at Allow all in the words the tab uses (#2007 review AL-7)', () => {
+    renderSection(createSectionFake({ tools: { http_request: false } }))
+
+    const description =
+      section().querySelector('.cu-host-approval-section__description')?.textContent ?? ''
+    expect(description).toContain(
+      `At ${MODE_LABELS.allow_all}, tools set to Required run with no card too, except that the schedule tool still asks in Desktop and email. ${MODES_CARD_TITLE} sets which chats can run at ${MODE_LABELS.allow_all}.`
+    )
+    expect(description).not.toMatch(/allow_all|mode ceiling/)
+  })
+
   it('shows the cluster default on an inheriting Host', () => {
     renderSection(createSectionFake(undefined))
 
     expect(within(section()).getByText(CLUSTER_DEFAULT_TEXT)).toBeInTheDocument()
     expect(within(section()).queryByText(NO_OVERRIDES_TEXT)).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 
   it('explicit Required on shell_exec reads "Required (explicit): Auto asks on every shell command"', () => {
@@ -360,7 +384,7 @@ describe('HostApprovalSection — read view', () => {
     const mark = (name: string) =>
       within(rowNode(name)).queryByRole('img', { name: /./ })?.getAttribute('aria-label') ?? null
 
-    expect(mark('http_request')).toMatch(/CLERUM_HTTP_ALLOWLIST/)
+    expect(mark('http_request')).toMatch(/HTTP allowlist/)
     // No riskHint: the loosening function still marks it.
     expect(mark('browser_open')).toBe('Set to Skip: calls can run without an approval card.')
     expect(mark('custom_lookup')).toMatch(/its default is not known here/)
@@ -401,9 +425,7 @@ describe('HostApprovalSection — edit view', () => {
     expect(mark('http_request'), 'at Default').toBeNull()
 
     setRow('http_request', 'skip')
-    expect(mark('http_request'), 'set to Skip').toEqual(
-      expect.stringMatching(/CLERUM_HTTP_ALLOWLIST/)
-    )
+    expect(mark('http_request'), 'set to Skip').toEqual(expect.stringMatching(/HTTP allowlist/))
     setRow('http_request', 'default')
     expect(mark('http_request'), 'back to Default').toBeNull()
 
@@ -427,6 +449,28 @@ describe('HostApprovalSection — edit view', () => {
       expect.stringMatching(/its default is not known here/)
     )
     expect(mark('custom_lookup'), 'a Required custom row').toBeNull()
+  })
+
+  it("labels each tool's select with the shared Field (#2007 review AL-4)", () => {
+    renderSection(createSectionFake({ tools: { http_request: false } }))
+    clickEdit()
+
+    for (const tool of NATIVE_TOOLS) {
+      expect(rowSelect(tool.name).labels?.[0]?.parentElement, tool.name).toHaveClass('cu-field')
+    }
+  })
+
+  it('sizes the row select to its content, so the mark beside it stays inside the row (#2007 review AL-3)', () => {
+    const css = readFileSync(resolve(__dirname, '../../app/globals.css'), 'utf8')
+    const rule =
+      css.match(
+        /(?:^|\n)\.cu-host-approval-row \.cu-host-approval-row__select\s*\{([^}]*)\}/
+      )?.[1] ?? ''
+
+    // `.cu-body select` sets width: 100%; in the row's auto column that pushes
+    // the override mark past the record list's clipped edge. Two classes
+    // outrank its class and element.
+    expect(rule).toMatch(/(?:^|[;{\s])width:\s*auto;/)
   })
 
   it('shows Unsaved changes only while the draft differs from the base', () => {
@@ -642,9 +686,10 @@ describe('HostApprovalSection — saving', () => {
       kind: 'saved',
       stored: fake.stored('foo'),
       via: 'response',
+      readGeneration: 1,
     })
     expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
     expect(sectionMessage()).toBeNull()
   })
 
@@ -850,7 +895,7 @@ describe('HostApprovalSection — saving', () => {
     expect(sectionMessage()?.textContent).toBe(MAYBE)
     // No retry from the old base: the next Edit starts from what the tab loads.
     expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 
   it('on an apiserver that ignores strict validation, a field the cluster did not store is named with what is stored now, in the edit view', async () => {
@@ -1023,7 +1068,7 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
 
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
     expect(within(section()).queryByRole('button', { name: 'Save' }), 'the read view').toBeNull()
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
     expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
     expect(document.body).not.toHaveTextContent(APPROVAL_UNCHECKED_SENTENCE)
     expect(noticeRegion(), 'the notice region, empty').toBeEmptyDOMElement()
@@ -1110,7 +1155,7 @@ describe('HostApprovalSection — another agent', () => {
     expect(onSettled.mock.calls[0][0], 'reported to the tab').toMatchObject({ kind: 'error' })
     expect(sectionMessage(), "on b's page").toBeNull()
     expect(shownRows(), "b's read view").toEqual({ file_write: 'Required' })
-    expect(sectionButton('Edit')).toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides')).toBeEnabled()
   })
 })
 
@@ -1146,7 +1191,7 @@ describe('HostApprovalSection — a render React does not commit (review R41(1))
       const props = useMemo(() => propsFromStore(fake, name), [name])
       return (
         <Suspense fallback={null}>
-          <HostApprovalSection {...props} onSettled={onSettled} />
+          <HostApprovalSection {...props} ownBlockCreations={0} onSettled={onSettled} />
           <SuspendedUnlessFoo name={name} />
         </Suspense>
       )
@@ -1228,7 +1273,9 @@ describe('HostApprovalSection — edit session on a kept page (harness)', () => 
       within(perToolSection()!).getByRole('button', { name: 'Cancel' }),
       'the newer edit session is still open'
     ).toBeEnabled()
-    expect(within(perToolSection()!).queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(
+      within(perToolSection()!).queryByRole('button', { name: 'Edit Per-tool overrides' })
+    ).toBeNull()
     page.unmount()
   })
 })
@@ -1243,11 +1290,12 @@ describe('HostApprovalSection — no data', () => {
         stored={null}
         inherited={false}
         ceiling="manual"
+        ownBlockCreations={0}
         onSettled={vi.fn()}
       />
     )
 
     expect(screen.getByRole('status', { name: 'Loading approval tools' })).toBeInTheDocument()
-    expect(within(section()).queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(within(section()).queryByRole('button', { name: 'Edit Per-tool overrides' })).toBeNull()
   })
 })

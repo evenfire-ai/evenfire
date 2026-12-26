@@ -7,6 +7,7 @@ import { HostEnvTable } from '@components/HostEnvTable'
 import { HostGuardrailsSection } from '@components/HostGuardrailsSection'
 import { GUARDRAIL_MARKETPLACE_ROUTE } from '@components/HostGuardrailsSection/constants'
 import { TabBar } from '@components/TabBar'
+import { HOST_TAB_SLUGS } from '@constants/hostDetails'
 import { CONTROL_ROUTES } from '@constants/routes'
 import type { AdvancedSubTab, HostAdvancedTabProps } from './types'
 
@@ -64,7 +65,7 @@ export function HostAdvancedTab({
               Per-tool approval moved to the{' '}
               <Link
                 className="cu-link"
-                href={CONTROL_ROUTES.agents.tab(hostName, 'approval-settings')}
+                href={CONTROL_ROUTES.agents.tab(hostName, HOST_TAB_SLUGS.approvals)}
               >
                 Approvals tab
               </Link>
