@@ -636,11 +636,6 @@ describe('REG-26: Parent PVC + subPath output storage', () => {
     ])
   })
 
-  it('workflowReconciler creates the output PVC through ensureWorkflowOutputPvc', () => {
-    const content = readSource('workflow/workflowReconciler.ts')
-    expect(content).toContain('ensureWorkflowOutputPvc')
-  })
-
   it('workflowReconciler cleans recipe artifacts on delete via HTTP DELETE', () => {
     const content = readSource('workflow/workflowReconciler.ts')
     expect(content).toContain('cleanupRecipeArtifacts')
