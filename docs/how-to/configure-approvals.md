@@ -627,8 +627,9 @@ Open the agent in Control UI and choose the **Approvals** tab, between
 - **Shows and changes the approval settings** in the **Modes and channels**
   card: the highest mode and what it lets run, who can run above Manual from
   a channel, each channel type's switch and listed people, and the mode each
-  kind of chat runs at as a result. It also shows the shell judge (in Auto
-  and Allow all), which it does not change. The card is described next.
+  kind of chat runs at as a result. Unless the highest mode is Manual, it
+  also shows the shell judge, which it does not change. The card is described
+  next.
 - **Lowers the ceiling with one button.** **Set to Manual now** is the off
   switch, described after the card.
 - **Edits per-tool overrides.** Each native tool is **Default / Required /
@@ -662,11 +663,12 @@ link points to [Approval modes](#approval-modes), which explains each setting.
 - **Manual**, **Auto** and **Allow all** store `modeCeiling`. In the edit view
   each shows one line, and **Details** shows its full description; Auto's adds
   that `git_read` runs with no card when it returns only names and metadata.
-- **Allow all in Telegram, Slack and Teams only** removes `modeCeiling`.
-  Telegram, Slack and Teams sessions then run at Allow all, up to each
-  channel's cap, and Desktop and email sessions stay at Manual (see
-  [Ceiling](#ceiling)). The card shows this choice for a block with no
-  `modeCeiling`, and for an agent with no approval settings of its own.
+- **Allow all, except email** removes `modeCeiling`. Telegram, Slack and
+  Teams sessions then run at Allow all, up to each channel's cap. A new
+  Desktop chat starts at Manual, and the person in it can pick Auto or Allow
+  all. Email sessions stay at Manual (see [Ceiling](#ceiling)). The card shows
+  this choice for a block with no `modeCeiling`, and for an agent with no
+  approval settings of its own.
 
 **Who can run above Manual from a channel** writes `defaultPolicy`:
 **Everyone** is `channel_users`, **Only listed people** is
@@ -721,10 +723,9 @@ the draft:
   `Manual, until a sender raises their own chat by command (up to <mode>). Earlier raises apply again.`,
   or the same with `one of <n> listed people` as the sender.
 - A line at Manual says why, with the first reason that applies: the highest
-  mode is Manual (or keeps Desktop and email at Manual), its **May run above
-  Manual** switch is off, the policy is **Nobody (Desktop only)** or a stored
-  value the card does not know, its listed people are blocked, or no one is
-  listed.
+  mode is Manual (or keeps email at Manual), its **May run above Manual**
+  switch is off, the policy is **Nobody (Desktop only)** or a stored value the
+  card does not know, its listed people are blocked, or no one is listed.
 
 In the read view, under **Only listed people**, the line of each channel
 with listed people is followed by `Listed: <IDs>`; for email it adds
@@ -806,14 +807,14 @@ draft is kept. One whose write is already on its way is refused by the
 button's own write, or overwritten by it, as above.
 
 On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
-Allow all, so the button writes there too: it creates the approval block
-`{ modeCeiling: manual }`. mcp-host then uses that block instead of the
-cluster default as a whole, so the page adds that the agent now has its own
-approval settings in place of the cluster default: a tool the default set to
-Required may now run without a card, and "Who can run above Manual from a
-channel" is "Everyone". Review both before you raise the highest mode again.
-To keep the cluster default's `defaultPolicy`, `channels` and `tools`
-for this agent, set them on the Host (see [Dev mode](#dev-mode-no-cluster)).
+Allow all and Desktop chats can go up to it, so the button writes there too: it
+creates the approval block `{ modeCeiling: manual }`. mcp-host then uses that
+block instead of the cluster default as a whole, so the page adds that the
+agent now has its own approval settings in place of the cluster default: a tool
+the default set to Required may now run without a card, and "Who can run above
+Manual from a channel" is "Everyone". Review both before you raise the highest
+mode again. To keep the cluster default's `defaultPolicy`, `channels` and
+`tools` for this agent, set them on the Host (see [Dev mode](#dev-mode-no-cluster)).
 
 If the button fails and its last read found no `spec.approval`, the page
 shows this command, which creates the same block, except after the older-CRD
@@ -830,8 +831,8 @@ This command needs a Host CRD that declares `modeCeiling`. On an older CRD
 empty `spec.approval`, which replaces the cluster default for this agent and
 sets no ceiling. The v0.12.1 mcp-host has no approval modes, but a current
 mcp-host reads an absent ceiling as `allow_all` for Desktop, Telegram, Slack
-and Teams, so that patch does not lower them. Apply the current Host CRD before you run
-the command. The page says so in one line under the command.
+and Teams, so that patch does not lower them. Apply the current Host CRD
+before you run the command. The page says so in one line under the command.
 
 When it writes, it sends the Host with the version it just read, and retries on a version
 conflict, a 429, a server error or no answer, starting no new attempt more
@@ -896,7 +897,8 @@ not saved." followed by the older-CRD message, "This cluster's Host schema is
 older than this Control UI and cannot store: spec.approval.modeCeiling.
 Nothing was saved. Ask your platform team to apply the current CRDs.", then
 'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts
-every chat at Manual.', and shows no command: on that CRD the command stores
+Telegram, Slack, Teams and email chats at Manual. Desktop chats can still go
+up to Allow all.', and shows no command: on that CRD the command stores
 nothing either. On a Host with no `spec.approval` no block is created, so the
 cluster default keeps applying. A per-tool
 save that control-api refuses the same way shows the older-CRD message, with
@@ -920,7 +922,8 @@ page shows this message, and no command:
 > approval settings of its own, which replace the cluster default. To remove
 > them, see "Set to Manual now" in the approvals how-to, then ask your
 > platform team to apply the current CRDs. Until then, choosing "Nobody
-> (Desktop only)" in Modes and channels puts every chat at Manual.
+> (Desktop only)" in Modes and channels puts Telegram, Slack, Teams and email
+> chats at Manual. Desktop chats can still go up to Allow all.
 
 An agent whose own settings held only a highest mode, or nothing, ends the
 same way. To remove the empty block and go back to the cluster default,
@@ -947,10 +950,11 @@ ceiling.
   uses the cluster default, which the page cannot show. mcp-host reads the
   ceiling and the channel switches from the Host's own block only, so such an
   agent runs email sessions at Manual, lets Desktop chats go up to Allow all
-  and runs Telegram, Slack and Teams sessions at Allow all. **Set to Manual now** writes
-  `{ modeCeiling: manual }` as the agent's own block, which replaces the
-  cluster default. Only when that write fails does it show a command: the
-  one that fits its last read (see [Set to Manual now](#set-to-manual-now)),
+  and runs Telegram, Slack and Teams sessions at Allow all. **Set to Manual
+  now** writes `{ modeCeiling: manual }` as the agent's own block, which
+  replaces the cluster default. Only when that write fails does it show a
+  command: the one that fits its last read (see
+  [Set to Manual now](#set-to-manual-now)),
   and none when an older Host CRD refuses the ceiling or drops it (see the
   known limit there). The card's first save
   asks for a policy (see [Modes and channels](#modes-and-channels)). The

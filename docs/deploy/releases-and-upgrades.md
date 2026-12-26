@@ -2096,3 +2096,9 @@ that removes the block (see
 [Set to Manual now](../how-to/configure-approvals.md#set-to-manual-now)). The
 same holds while control-api is rolled back alone. To roll back, roll
 control-ui back first, or together with control-api.
+
+Upgrade mcp-host together with control-ui. The confirmation dialog compares
+modes by the new rule, where an agent with no ceiling lets Desktop chats go up
+to Allow all. While the two versions differ, a save that raises Desktop can go
+through without naming it. See
+[Highest approval mode in Desktop](#highest-approval-mode-in-desktop).
