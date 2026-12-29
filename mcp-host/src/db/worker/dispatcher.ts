@@ -400,10 +400,11 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         const chunkReaped = await withBusyRetry(() => {
           const tx = db.transaction(() => {
             // The inverse orphan case is a pending row whose parent session is
-            // no longer awaiting the same task (for example, a cancel write
-            // that failed, followed by a later turn that moved the session on).
-            // Prune those rows in the same transaction as the session
-            // reconciliation so PHASE 2 can only observe a coherent pair.
+            // no longer awaiting the same task (for example, a failed cancel
+            // write whose row delete failed too, followed by a later turn that
+            // moved the session on). Prune those rows in the same transaction
+            // as the session reconciliation so PHASE 2 can only observe a
+            // coherent pair.
             // Hardening: today a prune never changes a catalog projection. It only
             // removes rows of another task, which pendingConnect ignores, and a
             // session left with no row at all is reaped below in this same
