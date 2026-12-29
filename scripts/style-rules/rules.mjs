@@ -8,8 +8,8 @@
  *     'note' (lists, does not fail even with --strict)
  *   - applies(file): predicate — does this rule apply to this file path?
  *   - check({ file, content, lines }): returns array of { line, message }
- *   - onlyNew: report only what the change adds. Its check() also returns a `key`
- *     that identifies each problem wherever it moves.
+ *   - onlyNew(file): predicate — report only what the change adds to this file? Its
+ *     check() also returns a `key` that identifies each problem wherever it moves.
  *
  * Rules are intentionally kept narrow and project-scoped. Provider-neutral
  * shared and application guidance lives under `docs/agents/`; Desktop visual

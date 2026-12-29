@@ -15,6 +15,8 @@ import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { ToastProvider } from '@components/Toast'
 import CreateCommunicationChannelPage from '../../app/communication-channels/new/page'
 import * as api from '../../lib/api'
@@ -1658,6 +1660,15 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
 
   const MAY_BE_CREATED =
     'Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+  /** control-api's contract test gets the same answer from the route. */
+  const nameTaken = (
+    JSON.parse(
+      readFileSync(
+        resolve(__dirname, '../../../tests/contracts/control-ui-error-codes.json'),
+        'utf8'
+      )
+    ) as { communicationChannel: Record<string, { status: number; body: Record<string, unknown> }> }
+  ).communicationChannel.name_taken_by_secret!
   const apiError = (status: number, body: Record<string, unknown>) =>
     api.formatApiError(new Response(null, { status }), JSON.stringify(body))
 
@@ -1681,7 +1692,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     ],
     [
       'names a channel name that is in use',
-      () => apiError(409, { error: 'secrets "cc-ops-bot-credentials" already exists' }),
+      () => apiError(nameTaken.status, { ...nameTaken.body, correlationId: 'c1' }),
       'The channel was not saved',
       'A channel named "my-channel" already exists. Choose another name in the Channel step.',
     ],

@@ -65,7 +65,8 @@ green for every changed service. PRs without tests may be closed.
     Prettier targets in `scripts/prettier/paths.mjs`.
   - `style-rules:staged` checks staged files against the style rules. One of
     them, `no-text-decision`, covers every service: do not decide by the wording
-    of an error, use its `status` or `code`. When there is no alternative, add a
+    of an error, use its `status` or `code`. `control-ui` allows no case at all;
+    the other services are checked for new ones. When there is no alternative, add a
     [per-line exception](scripts/style-rules/README.md#exceptions) with a reason.
 - **commit-msg** runs commitlint with `@commitlint/config-conventional`
   (`commitlint.config.cjs`). Commit messages must follow

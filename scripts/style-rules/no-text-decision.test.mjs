@@ -144,19 +144,22 @@ test('covers production source only', () => {
   }
 })
 
-test('blocks in the services that are ready for it and informs in the rest', () => {
+test('each service has its mode: zero, only new cases, or only notes', () => {
   const severityIn = service =>
     check("message.includes('x')\n", `${service}/src/a.ts`)[0].severityOverride ??
     noTextDecision.severity
   for (const service of [
-    'control-ui',
     'channel-reader',
     'workflow-recipes',
     'workflow-approval-request-reader',
   ]) {
     assert.equal(severityIn(service), 'error', service)
+    assert.ok(noTextDecision.onlyNew(`${service}/src/a.ts`), service)
   }
   for (const service of ['control-api', 'desktop-app', 'mcp-host', 'packages/workflow-sdk']) {
     assert.equal(severityIn(service), 'note', service)
+    assert.ok(noTextDecision.onlyNew(`${service}/src/a.ts`), service)
   }
+  assert.equal(severityIn('control-ui'), 'error')
+  assert.ok(!noTextDecision.onlyNew('control-ui/src/a.ts'))
 })

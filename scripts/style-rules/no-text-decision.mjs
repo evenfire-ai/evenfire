@@ -8,12 +8,18 @@
  */
 import { createRequire } from 'node:module'
 
-const BLOCKING_SERVICES = new Set([
-  'control-ui',
-  'channel-reader',
-  'workflow-recipes',
-  'workflow-approval-request-reader',
-])
+/**
+ * - zero: every case fails, also one that was already there.
+ * - new: only the cases that a change adds fail.
+ * - inform, for every other service: the cases that a change adds are notes.
+ */
+const SERVICE_MODES = {
+  'control-ui': 'zero',
+  'channel-reader': 'new',
+  'workflow-recipes': 'new',
+  'workflow-approval-request-reader': 'new',
+}
+const modeOf = file => SERVICE_MODES[file.split('/')[0]] ?? 'inform'
 
 const SOURCE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/
 const NON_PRODUCTION_FILE = /\.d\.[cm]?ts$|\.(?:test|spec)\./
@@ -239,9 +245,9 @@ function shorten(expression) {
 export const noTextDecision = {
   id: 'no-text-decision',
   severity: 'error',
-  onlyNew: true,
+  onlyNew: file => modeOf(file) !== 'zero',
   description:
-    'Code must not decide by the wording of an error. Blocks in some services and only informs in the rest.',
+    'Code must not decide by the wording of an error. How strict it is depends on the service.',
   applies(file) {
     return (
       SOURCE_FILE.test(file) &&
@@ -251,7 +257,7 @@ export const noTextDecision = {
     )
   },
   check({ file, content }) {
-    const severityOverride = BLOCKING_SERVICES.has(file.split('/')[0]) ? undefined : 'note'
+    const severityOverride = modeOf(file) === 'inform' ? 'note' : undefined
     return findTextDecisions(file, content).map(({ line, expression, key }) => ({
       line,
       key,
