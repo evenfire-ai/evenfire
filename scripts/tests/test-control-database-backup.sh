@@ -74,6 +74,13 @@ case "${KUBECTL_HOOK:-}:$*" in
     in_pod "$@"
     exec sleep 300
     ;;
+  slow-session-end:*pg_terminate_backend*)
+    : >"$KUBECTL_PIDS.ending"
+    sleep 2
+    in_pod "$@"
+    : >"$KUBECTL_PIDS.ended"
+    exit
+    ;;
   write-during-backup:*'pg_dump '*)
     "$REAL_DOCKER" exec "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles \
       -c "INSERT INTO users (email, password_hash) VALUES ('late@example.com', 'synthetic-late')"
@@ -179,9 +186,9 @@ printf "#!/bin/sh\nexec sleep 300\n" >/tmp/hanging/pg_dump
 chmod 755 /tmp/hanging/pg_dump'
 
 # ── helpers ────────────────────────────────────────────────────────────────
-backup() { # <output dir> [hook]
+backup() { # <output dir> [hook] [context]
   KUBECTL_HOOK="${2:-}" DOCKER_LOG="$TMP/backup-docker.log" "$BASH" "$BACKUP" \
-    --context fixture-context --namespace fixture-namespace --output-dir "$1" >"$TMP/out" 2>&1
+    --context "${3:-fixture-context}" --namespace fixture-namespace --output-dir "$1" >"$TMP/out" 2>&1
 }
 assert_no_secrets() { # <file>...
   ! grep -aF -e "$ROLE_SECRET" -e "$HASH_VALUE" "$@" >/dev/null || fail "a secret or hash appears in $*"
@@ -212,6 +219,13 @@ for hook in failing-dump cut-dump cut-roles; do
   esac
 done
 pass 'a failing or cut-off dump leaves no finished backup'
+
+! backup "$TMP/wrong-context" '' other-context || fail 'a wrong context: the backup reported success'
+assert_no_backup "$TMP/wrong-context" 'a wrong context'
+grep -q 'unexpected kubectl call: --context=other-context' "$TMP/out" || fail 'the kubectl error is hidden'
+grep -q 'the database could not be read' "$TMP/out" || fail 'a wrong context is not reported'
+! grep -q 'WARNING' "$TMP/out" || fail 'a wrong context warns about sessions that never opened'
+pass 'a database that was never reached gives its own error and nothing else'
 
 GOOD="$TMP/good"
 (umask 022 && backup "$GOOD" write-during-backup) || fail 'backup failed'
@@ -317,6 +331,23 @@ assert_stopped 'SIGTERM during the dump' "$TMP/terminated"
 [ "$STOPPED_STATUS" = 143 ] || fail "SIGTERM during the dump: exit status $STOPPED_STATUS"
 release_lock
 pass 'SIGTERM during the dump stops the backup at once and leaves no files and no session'
+
+# An impatient second Ctrl-C, sent while the cleanup ends the sessions.
+hold_lock
+start_backup "$TMP/signalled-twice" 1800 slow-session-end
+wait_until 20 has_rows "SELECT count(*) FROM pg_stat_activity
+  WHERE wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE%'
+  AND application_name <> 'fixture-blocker'" || fail 'the dump never waited for the lock'
+kill -TERM "$BACKUP_PID"
+wait_until 20 test -e "$TMP/kubectl.pids.ending" || fail 'the cleanup never ended the sessions'
+for signal in TERM INT HUP USR1; do kill "-$signal" "$BACKUP_PID"; done
+wait_until 25 process_gone "$BACKUP_PID" || fail 'two signals: the backup is still running'
+[ -e "$TMP/kubectl.pids.ended" ] || fail 'a second signal cut the cleanup short'
+assert_stopped 'two signals' "$TMP/signalled-twice"
+[ "$STOPPED_STATUS" = 143 ] || fail "two signals: exit status $STOPPED_STATUS"
+! grep -q 'WARNING' "$TMP/out" || fail 'a second signal made the cleanup report a failure'
+release_lock
+pass 'a second signal does not cut the cleanup short'
 
 # No cleanup can run here: the pod and the server have to end the sessions.
 hold_lock

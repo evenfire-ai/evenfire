@@ -110,8 +110,9 @@ STREAM_PID=''
 SESSIONS_OPENED=false
 cleanup() {
   local status=$? pid
-  # A second signal must not cut the cleanup short.
-  trap : INT TERM HUP USR1
+  # A second signal must not cut the cleanup short. Ignored, and not only
+  # caught: a caught signal also ends the `wait` below.
+  trap '' INT TERM HUP USR1
   stop_timer
   exec 3>&-
   for pid in $STREAM_PID $HOLDER_PID; do
@@ -178,7 +179,8 @@ SESSIONS_OPENED=true
   sh "$SESSION_NAME" "$LIMIT_SECONDS" <"$WORK/session" >"$WORK/facts" &
 HOLDER_PID=$!
 exec 3>"$WORK/session"
-cat >&3 <<SQL
+# A session that has already ended breaks this pipe; the loop below reports it.
+cat >&3 <<SQL || true
 SET idle_in_transaction_session_timeout = '${LIMIT_SECONDS}s';
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT 'snapshot=' || pg_export_snapshot();
@@ -192,7 +194,11 @@ SELECT 'ready=yes';
 SQL
 waited=0
 until grep -qx 'ready=yes' "$WORK/facts"; do
-  kill -0 "$HOLDER_PID" 2>/dev/null || die 'the database could not be read'
+  if ! kill -0 "$HOLDER_PID" 2>/dev/null; then
+    # It ended by itself without one answer, so it leaves no session to end.
+    [ -s "$WORK/facts" ] || SESSIONS_OPENED=false
+    die 'the database could not be read'
+  fi
   [ "$waited" -lt 600 ] || die 'timed out reading the database'
   sleep 0.2
   waited=$((waited + 1))
