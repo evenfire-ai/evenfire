@@ -13,6 +13,10 @@ to a backup equals access to all accounts.**
 - Docker on the machine that verifies the backup, with free disk for a second
   copy of the database. The check runs `postgres:16-alpine`, so the server must
   be Postgres 16.
+- For a [real restore](#restore-for-real) also `ruby`, `python3`, `openssl` and
+  [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
+  with read access to your image registry, and the right to scale the Deployments
+  and to change persistent volumes and their claims.
 
 ## Take a backup and verify it
 
@@ -130,6 +134,10 @@ This covers the `control-plane` namespace only. Restore into a **new, empty
 volume**. Verify the backup first. A restored backup does not lower the
 [release floor](production.md#install-order): run a release that the floor still
 allows.
+
+Run every block from the root of the checkout of the release that is deployed:
+later steps use its scripts. Step 2 writes `control-postgres-claim.json` into that
+directory. It holds no secret; do not commit it.
 
 1. Close your ingress or tunnel, so that users cannot reach the platform, and stop
    automatic deploys: a deploy during the restore starts the services again and
@@ -379,7 +387,9 @@ allows.
 
    It needs what an upgrade needs: the overlay that is deployed, `ruby`, `crane`
    access to the image registry for the release-floor check, the restored roles
-   (step 3) and the existing Secrets. It runs as the database superuser, so it
+   (step 3) and the existing Secrets. On a minikube profile that builds its own
+   images, put `CONTROL_API_IMAGE_LABEL_SOURCE=docker` in front of the command, so
+   that the check reads them there. The script runs as the database superuser, so it
    does not need the role passwords, and the services stay stopped.
 
 5. Set the role passwords again from the existing Secrets with
