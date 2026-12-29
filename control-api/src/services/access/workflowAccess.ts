@@ -121,3 +121,34 @@ export async function workflowAccessOf(
 export function isWorkflowAccessAllowed(access: WorkflowAccess): boolean {
   return access.direct || access.teams.length > 0
 }
+
+/** Who is asked to approve a trigger: one user, or any active member of one team. */
+export type ApprovalTarget = { userId: string } | { teamId: string }
+
+/**
+ * Who may approve a trigger of `userId`, whose access to the recipe is `access`,
+ * in order of preference. The user approves their own triggers only through a
+ * direct grant.
+ */
+export function approvalCandidates(userId: string, access: WorkflowAccess): ApprovalTarget[] {
+  return [...(access.direct ? [{ userId }] : []), ...access.approvalTeams]
+}
+
+/** Who approves a trigger when nobody chooses, or undefined when nobody may. */
+export function defaultApprover(
+  userId: string,
+  access: WorkflowAccess
+): ApprovalTarget | undefined {
+  return approvalCandidates(userId, access)[0]
+}
+
+/** Whether `target`, whose ids may come in upper case, is one of `approvalCandidates`. */
+export function isApprovalCandidate(
+  userId: string,
+  access: WorkflowAccess,
+  target: ApprovalTarget
+): boolean {
+  const key = (t: ApprovalTarget) =>
+    ('userId' in t ? `user:${t.userId}` : `team:${t.teamId}`).toLowerCase()
+  return approvalCandidates(userId, access).some(candidate => key(candidate) === key(target))
+}

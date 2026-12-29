@@ -10,6 +10,9 @@ import fc from 'fast-check'
 import {
   WORKFLOWS_OF_USER_SQL,
   WORKFLOW_ACCESS_SQL,
+  approvalCandidates,
+  defaultApprover,
+  isApprovalCandidate,
   isWorkflowAccessAllowed,
   resolveWorkflowAccess,
   workflowAccessOf,
@@ -96,5 +99,39 @@ describe('isWorkflowAccessAllowed', () => {
     [{ direct: true, teams, approvalTeams: teams }, true],
   ])('%j → %s', (access, allowed) => {
     expect(isWorkflowAccessAllowed(access)).toBe(allowed)
+  })
+})
+
+describe('approval candidates', () => {
+  const USER = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
+  const [A, B, C] = ['a1', 'b2', 'c3'].map(id => ({
+    teamId: `${id}111111-1111-4111-8111-111111111111`,
+  })) as [{ teamId: string }, { teamId: string }, { teamId: string }]
+  const user = { userId: USER }
+
+  it.each([
+    ['nobody', { direct: false, teams: [], approvalTeams: [] }, []],
+    ['no team that only triggers', { direct: false, teams: [A], approvalTeams: [] }, []],
+    [
+      'the teams in their order',
+      { direct: false, teams: [C, A, B], approvalTeams: [C, B] },
+      [C, B],
+    ],
+    ['the user before the teams', { direct: true, teams: [A], approvalTeams: [A] }, [user, A]],
+    ['the user alone', { direct: true, teams: [A], approvalTeams: [] }, [user]],
+  ])('are %s', (_name, access, expected) => {
+    expect(approvalCandidates(USER, access)).toEqual(expected)
+    expect(defaultApprover(USER, access)).toEqual(expected[0])
+    for (const target of [user, A, B, C]) {
+      expect(isApprovalCandidate(USER, access, target)).toBe(expected.includes(target))
+    }
+  })
+
+  it('matches the ids whatever their case, and never a user with a team', () => {
+    const access = { direct: true, teams: [A], approvalTeams: [A] }
+    expect(isApprovalCandidate(USER, access, { teamId: A.teamId.toUpperCase() })).toBe(true)
+    expect(isApprovalCandidate(USER.toUpperCase(), access, user)).toBe(true)
+    expect(isApprovalCandidate(USER, access, { userId: A.teamId })).toBe(false)
+    expect(isApprovalCandidate(USER, access, { teamId: USER })).toBe(false)
   })
 })

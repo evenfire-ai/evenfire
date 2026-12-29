@@ -43,8 +43,8 @@ export async function userHasUiBearingRecipeAccess(
   const teamId = currentTeamId?.trim() || null
 
   let raw: unknown
-  // Mirrors resolveWorkflowTriggerGrant's direct-user-session semantics while
-  // staying in one DB round-trip for token issuance; keep grant sources in sync.
+  // Counts only the team of the token, so a recipe reached through another team
+  // gives no scope, although the registry endpoint would admit the user.
   try {
     raw = await gateway.listResource('workflowrecipes', config.sandboxNamespace)
   } catch (err) {
