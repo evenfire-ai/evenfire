@@ -42,11 +42,11 @@ describe('useAppController desktop environment handoff', () => {
     const native = await createNativeCommitTestHarness()
     const producer = native.service as unknown as AppControllerDesktopEnvironmentHandoffProducer & {
       authClient: unknown
-      googleLogin: (token: string) => Promise<unknown>
+      passwordLogin: (email: string, password: string) => Promise<unknown>
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
     }
     producer.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({
+      passwordLogin: vi.fn().mockResolvedValue({
         token: 'synthetic-session-a',
         me: {
           id: 'user-1',
@@ -60,7 +60,7 @@ describe('useAppController desktop environment handoff', () => {
       }),
     }
     producer.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {})
-    await producer.googleLogin('synthetic-google-token')
+    await producer.passwordLogin('user-a@example.test', 'synthetic-password')
 
     const { handle } = installAppControllerClerum({
       desktopEnvironmentHandoffProducer: producer,

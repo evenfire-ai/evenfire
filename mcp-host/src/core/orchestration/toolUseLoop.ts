@@ -92,7 +92,7 @@ export async function runToolUseLoop(
   let consecutiveTruncations = 0
   let truncationsThisTurn = 0
   const collectedAttachments: Attachment[] = []
-  const userRequestText = latestUserText(initialMessages)
+  const userRequestText = config.workflowIntentText ?? latestUserText(initialMessages)
 
   const initialTools = toolRegistry.listDefinitions()
   logger.info(

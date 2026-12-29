@@ -380,7 +380,8 @@ describe('reader adapter binding', () => {
       expect(c0Adapter.sendMessage).not.toHaveBeenCalled()
       expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(
-        expect.objectContaining({ providerChannelId: 'chat-c1' })
+        expect.objectContaining({ providerChannelId: 'chat-c1' }),
+        { id: 'm-c1', text: 'message m-c1' }
       )
 
       // Witness: the remaining channel's polled message still reaches the agent.

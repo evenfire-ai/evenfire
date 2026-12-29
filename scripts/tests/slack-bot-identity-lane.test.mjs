@@ -17,8 +17,8 @@ const server = require(path.join(laneDir, 'server.cjs'))
 const fixture = JSON.parse(fs.readFileSync(path.join(laneDir, 'envelopes.json'), 'utf8'))
 
 const RUN_EPOCH = 1800000000
-// The channels of the context-read scenarios M1-M4 (PR11), one each.
-const CONTEXT_CHANNELS = ['C0CTX0001', 'C0CTX0002', 'C0CTX0003', 'C0CTX0004']
+// The channels of the context-read scenarios M1-M6, one each.
+const CONTEXT_CHANNELS = ['C0CTX0001', 'C0CTX0002', 'C0CTX0003', 'C0CTX0004', 'C0CTX0005', 'C0CTX0006']
 
 function fakeAppsConfig() {
   return server.validateAppsConfig({
@@ -313,6 +313,7 @@ test('the fixture carries only generic Slack ids', () => {
     'T00000001',
     'C00000001',
     'U00000001',
+    'U00000002',
     'A0000000A',
     'A0000000B',
     'U0000000A',
@@ -323,8 +324,9 @@ test('the fixture carries only generic Slack ids', () => {
     'T00000002',
     ...CONTEXT_CHANNELS,
   ])
-  const contexts = allDeliveries().map(delivery => {
-    const raw = delivery.payload.event_context.slice(2)
+  const payloads = [...allDeliveries().map(delivery => delivery.payload), fixture.admission.payload]
+  const contexts = payloads.map(payload => {
+    const raw = payload.event_context.slice(2)
     return Buffer.from(raw, 'base64url').toString('utf8')
   })
   const text = [JSON.stringify(fixture), ...contexts].join('\n')
@@ -537,7 +539,8 @@ test("channel-reader's Slack SDK reaches the fake provider through the preload",
       const auth = await client.auth.test()
       const posted = await client.chat.postMessage({ channel: 'C00000009', text: 'working' })
       const updated = await client.chat.update({ channel: posted.channel, ts: posted.ts, text: 'done' })
-      console.log(JSON.stringify({ auth, posted, updated }))
+      const notice = await client.chat.postEphemeral({ channel: posted.channel, user: 'U00000002', text: 'no' })
+      console.log(JSON.stringify({ auth, posted, updated, notice }))
     })().catch(error => { console.error(error); process.exit(1) })`,
     { token: apps.apps.A.token }
   )
@@ -548,6 +551,9 @@ test("channel-reader's Slack SDK reaches the fake provider through the preload",
   assert.match(result.posted.ts, /^\d{10}\.\d{6}$/)
   assert.equal(result.updated.ok, true)
   assert.equal(result.updated.ts, result.posted.ts)
+  // Slack answers chat.postEphemeral with message_ts and no ts.
+  assert.equal(result.notice.ok, true)
+  assert.match(result.notice.message_ts, /^\d{10}\.\d{6}$/)
   // The chat lines name the channel and, for a post, the reply class of its
   // text ('other': not a context-read failure reply), never the text.
   const expectedLines = [
@@ -559,6 +565,8 @@ test("channel-reader's Slack SDK reaches the fake provider through the preload",
     assert.ok(fake.log().includes(`${JSON.stringify(line)}\n`), `${line.event}\n${fake.log()}`)
   }
   assert.equal(fake.log().includes('working'), false, 'no log line holds a message text')
+  assert.equal(evaluator.countNotices('U00000002', fake.log()), 1, fake.log())
+  assert.equal(evaluator.countNotices('U00000001', fake.log()), 0)
 })
 
 test('the preload redirects requests for exactly slack.com and no other', async t => {
@@ -718,6 +726,8 @@ const M1 = 'M1 a channel mention reads mixed senders'
 const M2 = 'M2 a thread mention reads the thread'
 const M3 = 'M3 a channel of 55 unknown senders looks up the newest 50'
 const M4 = 'M4 a history read refused with missing_scope fails closed'
+const M5 = 'M5 a reply without a mention in a followed thread reads the thread'
+const M6 = 'M6 a refused thread read asks for the message again, not for a mention'
 const MENTION_SCENARIOS = [SCENARIO_1, 'a human mention leads, then a mention of bot A', 'a message that mentions both bots']
 
 const fixtureScenario = name => fixture.scenarios.find(scenario => scenario.name === name)
@@ -761,9 +771,9 @@ test('a run that matches every expectation is green', async () => {
   assert.equal(verdict.exitCode, 0, verdict.lines.join('\n'))
   const passes = verdict.lines.filter(line => line.startsWith('SCENARIO PASS'))
   assert.equal(passes.length, fixture.scenarios.length)
-  assert.equal(fixture.scenarios.length, 11)
-  assert.ok(verdict.lines.includes('scenarios: 11 passed, 0 failed'), verdict.lines.join('\n'))
-  assert.ok(verdict.lines.some(line => /^CHECK PASS: every users\.info \(POST\) lookup is expected \(58 ids\)$/.test(line)))
+  assert.equal(fixture.scenarios.length, 13)
+  assert.ok(verdict.lines.includes('scenarios: 13 passed, 0 failed'), verdict.lines.join('\n'))
+  assert.ok(verdict.lines.some(line => /^CHECK PASS: every users\.info \(POST\) lookup is an expected account check \(59 ids\) or a name of an included author \(4 ids\)$/.test(line)))
   assert.equal(evaluator.countProviderEvents(results, text), expected)
   assert.throws(() => evaluator.evaluate(results, text), /the fake provider log is required/)
 })
@@ -863,6 +873,254 @@ test('zero Provider Event lines is a harness failure, not a red scenario', async
 })
 
 // ---------------------------------------------------------------------------
+// The access checks: the second person's messages, the reading of channel-reader's
+// answer to one of them, and the admin API calls.
+// ---------------------------------------------------------------------------
+
+test('the second person is not the first one, and each message is a new event for app A', async () => {
+  const { userId, payload } = fixture.admission
+  assert.notEqual(userId, HUMAN)
+  assert.notEqual(fixture.workspace.users[userId].email, HUMAN_EMAIL)
+  const apps = fakeAppsConfig()
+  const scenarioIds = (await headRun()).results.deliveries.map(delivery => delivery.providerEventId)
+  const ids = []
+  for (const number of [1, 2, 3, 4]) {
+    let posted
+    const post = async (url, secret, rawBody) => {
+      posted = { url, secret, body: JSON.parse(rawBody.toString('utf8')) }
+      return { status: 200, body: { ok: true } }
+    }
+    const record = await server.sendAdmissionMessage(fixture, apps, RUN_EPOCH, number, post)
+    assert.equal(posted.url, server.webhookUrl(apps, 'A'))
+    assert.equal(posted.secret, apps.apps.A.signingSecret)
+    assert.equal(posted.body.event.user, userId)
+    assert.equal(posted.body.event.text, payload.event.text)
+    assert.equal(posted.body.event.ts, posted.body.event.event_ts)
+    assert.ok(Number(posted.body.event.ts) < RUN_EPOCH)
+    assert.equal(record.providerEventId, server.slackProviderEventId(posted.body))
+    assert.equal(record.verdict, 'handoff')
+    ids.push(record.providerEventId, posted.body.event_id, posted.body.event.ts)
+  }
+  assert.equal(new Set(ids).size, 12, 'every message has its own ids and time')
+  assert.equal(ids.some(id => scenarioIds.includes(id)), false)
+  await assert.rejects(server.sendAdmissionMessage(fixture, apps, RUN_EPOCH, 0), /message number/)
+})
+
+test('the outcome of a message is read only from the lines after its own Provider Event line', () => {
+  const id = 'slack:T00000001:C00000001:own'
+  const own = `[Main]   Provider Event: ${id}`
+  const other = '[Main]   Provider Event: slack:T00000001:C00000001:other'
+  const admitted = '[Main] Forwarding message to mcp-host...'
+  const refused = '[Main] Ignoring unauthorized slack message from U00000002 in C00000001'
+  // The line logCaughtError writes for it (channel-reader/src/safeLog.ts).
+  const readFailed = JSON.stringify({ level: 'warn', msg: 'slack_context_read_failed', reason: 'slack_unavailable' })
+  const noise = `[Main] Duplicate provider message ignored: accepted:channels/lane-slack-a:${id}`
+  const cases = [
+    [[own, noise, admitted], 'admitted'],
+    [[own, noise, refused], 'refused'],
+    [[other, admitted, own, refused], 'refused'],
+    [[other, refused, own, admitted], 'admitted'],
+    [[own, readFailed], 'read-failed'],
+    [[other, readFailed, own, admitted], 'admitted'],
+    [[own], 'none'],
+    [[other, admitted], 'none'],
+    [[admitted, own], 'none'],
+    [[own, other, admitted], 'none'],
+    [[noise, admitted], 'none'],
+    [[own, '[Main] Ignoring unauthorized teams message from x in y'], 'none'],
+    [[], 'none'],
+  ]
+  for (const [lines, outcome] of cases) {
+    assert.equal(evaluator.admissionOutcome({ providerEventId: id }, lines.join('\n')), outcome, lines.join(' | '))
+  }
+  assert.equal(cases.length, 13)
+  assert.throws(() => evaluator.admissionOutcome({}, own), /no providerEventId/)
+})
+
+// runAdminOperation: the program the lane pipes into `node -` of the control-api
+// pod, run the same way against `answer(request)`, an HTTP stand-in for
+// control-api. Returns the requests, the output and the status.
+async function runAdminOperation(operation, input, secret, answer) {
+  const requests = []
+  const api = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => (body += chunk))
+    req.on('end', () => {
+      const request = { method: req.method, path: req.url, headers: req.headers, body: body ? JSON.parse(body) : null }
+      requests.push(request)
+      const { status = 200, headers = {}, json } = answer(request)
+      res.writeHead(status, { 'content-type': 'application/json', ...headers })
+      res.end(JSON.stringify(json))
+    })
+  })
+  await new Promise(resolve => api.listen(0, 'localhost', resolve))
+  const args = [path.join(laneDir, 'admin-operations.cjs'), 'program', operation, String(api.address().port)]
+  if (input) args.push(JSON.stringify(input))
+  try {
+    const program = spawnSync(process.execPath, args, { input: secret, encoding: 'utf8' })
+    assert.equal(program.status, 0, program.stderr)
+    const child = spawn(process.execPath, ['-'], { stdio: ['pipe', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', chunk => (stdout += chunk))
+    child.stderr.on('data', chunk => (stderr += chunk))
+    child.stdin.end(program.stdout)
+    const status = await new Promise(resolve => child.on('close', resolve))
+    return { requests, stdout, stderr, status }
+  } finally {
+    api.closeAllConnections()
+    await new Promise(resolve => api.close(resolve))
+  }
+}
+
+const SESSION = 'fixture-admin-session'
+const MEMBER_ID = '00000000-0000-4000-8000-000000000002'
+const callsOf = requests => requests.map(({ method, path: url }) => `${method} ${url.replace('/api/v1/admin', '')}`)
+
+test('the admin login sends the credentials in the body and prints the session cookie', async () => {
+  const secret = 'fixture-admin "password" \\ with $signs'
+  const ok = await runAdminOperation('login', null, `admin\0${secret}`, () => ({
+    headers: { 'set-cookie': `control_ui_admin_session=${SESSION}; Path=/; HttpOnly` },
+    json: { me: {} },
+  }))
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.equal(ok.stdout, `${SESSION}\n`)
+  assert.deepEqual(callsOf(ok.requests), ['POST /auth/login'])
+  assert.deepEqual(ok.requests[0].body, { username: 'admin', password: secret })
+  const refused = await runAdminOperation('login', null, `admin\0${secret}`, () => ({
+    status: 401,
+    json: { error: 'Unauthorized' },
+  }))
+  assert.equal(refused.status, 1)
+  assert.equal(refused.stdout, '')
+  assert.equal(refused.stderr, 'admin-operations: POST /api/v1/admin/auth/login: HTTP 401 Unauthorized\n')
+})
+
+// channelApi: a stand-in for the channel routes that stores what the PUT asks for,
+// by the server's rules: `members` replaces the list, `workspace` keeps it.
+function channelApi(access, { applied = true } = {}) {
+  let spec = { hostRef: 'chatllm', access, slack: [{ channelId: 'C00000001' }], credentialsSecretRef: { name: 'x' } }
+  return ({ method, body }) => {
+    if (method === 'GET') return { json: { metadata: { name: 'lane-slack-a' }, spec } }
+    const next = body.accessChange.access
+    spec = { ...body.spec, access: next.mode === 'workspace' ? { ...spec.access, mode: 'workspace' } : next }
+    return { json: { spec, ...(applied ? { accessChangeApplied: true } : {}) } }
+  }
+}
+
+test('set-access saves the channel as the edit page does after an access edit', async () => {
+  const channelPath = '/communication-channels/lane-slack-a'
+  const closing = await runAdminOperation(
+    'set-access',
+    { channel: 'lane-slack-a', mode: 'members' },
+    SESSION,
+    channelApi({ users: ['u1'] })
+  )
+  assert.equal(closing.status, 0, closing.stderr)
+  assert.deepEqual(callsOf(closing.requests), [`GET ${channelPath}`, `PUT ${channelPath}`, `GET ${channelPath}`])
+  for (const request of closing.requests) assert.equal(request.headers.cookie, `control_ui_admin_session=${SESSION}`)
+  assert.deepEqual(closing.requests[1].body, {
+    spec: {
+      hostRef: 'chatllm',
+      access: { mode: 'members', users: [], teams: [] },
+      slack: [{ channelId: 'C00000001' }],
+      credentialsSecretRef: { name: 'x' },
+    },
+    accessChange: {
+      base: { hostRef: 'chatllm', mode: 'members', users: ['u1'], teams: [] },
+      access: { mode: 'members', users: [], teams: [] },
+    },
+  })
+  const opening = await runAdminOperation(
+    'set-access',
+    { channel: 'lane-slack-a', mode: 'workspace' },
+    SESSION,
+    channelApi({ mode: 'members', users: [], teams: [] })
+  )
+  assert.equal(opening.status, 0, opening.stderr)
+  // The list is not sent with `workspace`: the server refuses it.
+  assert.deepEqual(opening.requests[1].body.accessChange, {
+    base: { hostRef: 'chatllm', mode: 'members', users: [], teams: [] },
+    access: { mode: 'workspace' },
+  })
+})
+
+test('set-access fails when the server ignores accessChange, keeps a list or refuses the save', async () => {
+  const input = { channel: 'lane-slack-a', mode: 'workspace' }
+  const ignored = await runAdminOperation('set-access', input, SESSION, channelApi({ users: [] }, { applied: false }))
+  assert.match(ignored.stderr, /did not process accessChange/)
+  const keeps = await runAdminOperation('set-access', input, SESSION, channelApi({ users: ['u1'] }))
+  assert.match(keeps.stderr, /mode workspace, 1 user\(s\) and 0 team\(s\), not workspace with an empty list/)
+  const api = channelApi({ users: [] })
+  const refused = await runAdminOperation('set-access', input, SESSION, request =>
+    request.method === 'PUT'
+      ? { status: 409, json: { error: 'conflict', reason: 'access_base_changed', detail: 'body text' } }
+      : api(request)
+  )
+  assert.equal(
+    refused.stderr,
+    'admin-operations: PUT /api/v1/admin/communication-channels/lane-slack-a: HTTP 409 conflict access_base_changed\n'
+  )
+  for (const result of [ignored, keeps, refused]) {
+    assert.equal(result.status, 1)
+    assert.ok(result.requests.some(request => request.method === 'PUT'), 'witness: the save was sent')
+    assert.equal(result.stdout, '')
+    assert.equal(result.stderr.includes(SESSION), false)
+  }
+})
+
+test('revoke-agent takes one agent and keeps the others, on the state it read', async () => {
+  const input = { userId: MEMBER_ID, agent: 'chatllm' }
+  const revoked = await runAdminOperation('revoke-agent', input, SESSION, ({ method, body }) => ({
+    json:
+      method === 'GET'
+        ? { agentNames: ['chatllm', 'other'], deletedAgentNames: ['gone'] }
+        : { agentNames: body.agentNames },
+  }))
+  assert.equal(revoked.status, 0, revoked.stderr)
+  assert.deepEqual(callsOf(revoked.requests), [`GET /users/${MEMBER_ID}/agents`, `PUT /users/${MEMBER_ID}/agents`])
+  assert.deepEqual(revoked.requests[1].body, {
+    agentNames: ['other'],
+    expectedCurrentAgentNames: ['chatllm', 'other', 'gone'],
+  })
+  const missing = await runAdminOperation('revoke-agent', input, SESSION, () => ({ json: { agentNames: ['other'] } }))
+  assert.equal(missing.status, 1)
+  assert.match(missing.stderr, /does not hold chatllm/)
+  assert.equal(missing.requests.length, 1)
+})
+
+test('create-user prints the id, and retire-user retires only the active user with that email', async () => {
+  const email = 'slack-lane-member-1800000000@evenfire.local'
+  const created = await runAdminOperation('create-user', { email, name: 'Slack lane member' }, SESSION, () => ({
+    status: 201,
+    json: { id: MEMBER_ID, email, name: 'Slack lane member', picture: null },
+  }))
+  assert.equal(created.status, 0, created.stderr)
+  assert.equal(created.stdout, `{"id":"${MEMBER_ID}"}\n`)
+  assert.deepEqual(callsOf(created.requests), ['POST /users'])
+  assert.deepEqual(created.requests[0].body, { email, name: 'Slack lane member' })
+
+  const input = { email, idempotencyKey: 'slack-lane-1800000000' }
+  const near = { id: 'other', email: `x${email}`, lifecycleState: 'active' }
+  const retire = lifecycleState =>
+    runAdminOperation('retire-user', input, SESSION, ({ method }) => ({
+      json:
+        method === 'GET'
+          ? { items: [near, { id: MEMBER_ID, email, lifecycleState }] }
+          : { deleted: true, id: MEMBER_ID },
+    }))
+  const retired = await retire('active')
+  assert.equal(retired.status, 0, retired.stderr)
+  assert.deepEqual(callsOf(retired.requests), [`GET /users?q=${encodeURIComponent(email)}`, `DELETE /users/${MEMBER_ID}`])
+  assert.equal(retired.requests[1].headers['idempotency-key'], input.idempotencyKey)
+  assert.ok(retired.requests[1].body.reason)
+  const none = await retire('retired')
+  assert.equal(none.status, 0, none.stderr)
+  assert.equal(none.stdout, '{"retired":null}\n')
+  assert.equal(none.requests.length, 1, 'witness: the users were read, and nothing was deleted')
+})
+
+// ---------------------------------------------------------------------------
 // Context reads (PR11): the fake provider's conversations.* and users.info
 // answers, the lane witness in the preload, and the evaluator's context checks.
 // ---------------------------------------------------------------------------
@@ -950,7 +1208,7 @@ test('conversations.replies answers the thread whose shifted root ts is asked, a
 test('each context scenario channel answers the read its expectations need', () => {
   const apps = fakeAppsConfig()
   const scenarios = fixture.scenarios.filter(scenario => scenario.expectForwards !== undefined)
-  assert.equal(scenarios.length, 7)
+  assert.equal(scenarios.length, 9)
   for (const scenario of scenarios) {
     const trigger = scenario.deliveries.find(d => d.app === 'A' && d.expect === 'handoff').payload.event
     const thread = trigger.thread_ts && trigger.thread_ts !== trigger.ts
@@ -1043,6 +1301,9 @@ test('the fake serves conversations.* to the Slack SDK through the preload and l
       } catch (error) {
         refused = error.data
       }
+      for (const [channel, ask] of [['C0CTX0004', 'Mention me'], ['C0CTX0006', 'Send your message']]) {
+        await client.chat.postMessage({ channel, text: 'I could not read this conversation (missing_scope). ' + ask + ' again.' })
+      }
       console.log(JSON.stringify({ history: history.messages.length, replies: replies.messages.length, refused }))
     })().catch(error => { console.error(error); process.exit(1) })`,
     { token: apps.apps.A.token }
@@ -1056,6 +1317,8 @@ test('the fake serves conversations.* to the Slack SDK through the preload and l
     { event: 'conversations.history', app: 'A', channel: 'C0CTX0001', ok: true, messages: 12 },
     { event: 'conversations.replies', app: 'A', channel: 'C0CTX0002', ok: true, thread_ts: rootTs, messages: 4 },
     { event: 'conversations.history', app: 'A', channel: 'C0CTX0004', ok: false, error: 'missing_scope' },
+    { event: 'chat.postMessage', app: 'A', ok: true, channel: 'C0CTX0004', replyClass: 'context_read_failed:missing_scope' },
+    { event: 'chat.postMessage', app: 'A', ok: true, channel: 'C0CTX0006', replyClass: 'context_read_failed:missing_scope', replyAsk: 'message' },
   ]) {
     assert.ok(lines.includes(JSON.stringify(line)), `${JSON.stringify(line)}\n${fake.log()}`)
   }
@@ -1068,8 +1331,11 @@ test('the fake serves conversations.* to the Slack SDK through the preload and l
 // reasons in channel-reader's source, so a change there turns this red.
 test('replyClass names the context-read failure replies channel-reader sends', () => {
   const source = fs.readFileSync(path.resolve(here, '../../channel-reader/src/slackContextRead.ts'), 'utf8')
-  const template = 'return `I could not read this conversation (${reason}). Mention me again.`'
-  assert.ok(source.includes(template), 'slackContextFailureReplyText keeps its text')
+  const requests = ['Mention me again.', 'Send your message again.']
+  for (const request of requests) {
+    const template = 'return `I could not read this conversation (${reason}). ' + request + '`'
+    assert.ok(source.includes(template), `slackContextFailureReplyText keeps its text: ${request}`)
+  }
   const tooLong = 'This thread is too long for me to read. Mention me in a new thread or in the channel.'
   assert.ok(source.includes(`return '${tooLong}'`), 'the thread_too_long reply keeps its text')
   const list = /export const SLACK_CONTEXT_READ_FAILURE_REASONS = \[([^\]]*)\] as const/.exec(source)
@@ -1078,14 +1344,18 @@ test('replyClass names the context-read failure replies channel-reader sends', (
   assert.equal(reasons.length, 8)
   assert.ok(reasons.includes('missing_scope') && reasons.includes('thread_too_long'))
   for (const reason of reasons.filter(reason => reason !== 'thread_too_long')) {
-    const text = `I could not read this conversation (${reason}). Mention me again.`
-    assert.equal(server.replyClass(text), `context_read_failed:${reason}`)
+    for (const request of requests) {
+      const text = `I could not read this conversation (${reason}). ${request}`
+      assert.equal(server.replyClass(text), `context_read_failed:${reason}`)
+      assert.equal(server.replyAsk(text), request === 'Send your message again.' ? 'message' : undefined)
+    }
   }
   assert.equal(server.replyClass(tooLong), 'context_read_failed:thread_too_long')
   assert.equal(server.replyClass(tooLong + ' More'), 'other')
   assert.equal(server.replyClass('Working on it...'), 'other')
   assert.equal(server.replyClass('I could not read this conversation (missing_scope). Mention me again. More'), 'other')
   assert.equal(server.replyClass(undefined), 'none')
+  for (const text of [tooLong, 'Send your message again.', undefined]) assert.equal(server.replyAsk(text), undefined)
 })
 
 test('the request fields come from the query, then a form or a JSON body', () => {
@@ -1192,13 +1462,18 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       kind: 'slack_channel_context',
       scope: 'thread',
       messages: [
-        { ts: '1.1', author: 'workspace_member', authorId: 'U2FULL', text: 'private root words', root: true },
+        { ts: '1.1', author: 'workspace_member', authorId: 'U2FULL', authorName: 'Thread Owner', text: 'private root words <#C0CTX0002|private>', root: true },
         { ts: '1.2', author: 'member', authorId: 'U00000001', text: 'private reply words' },
       ],
       omittedOutside: 1,
       omittedEarlier: 0,
     },
     content: 'private trigger words',
+    senderName: 'Lane Person',
+    // A channel by name, one token left behind, and a link, which is no token.
+    readableContent: 'private #lane-thread <!subteam^S0GROUP001> <https://example.com|private>',
+    // The read has no list, which is logged as an empty one.
+    mentions: [{ kind: 'channel', text: '#lane-thread' }],
   }
   const { out } = await runWithPreloadRaw(
     fake.origin,
@@ -1213,13 +1488,16 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       await keep(await fetch(new Request(origin + '/v1/runtime/messages', post(message))))
       await keep(await fetch(origin + '/v1/runtime/messages', { ...post(message), headers: { 'x-lane-raw': '1' } }))
       await keep(await fetch(origin + '/v1/other', post('{}')))
+      const unmentioned = JSON.parse(message)
+      unmentioned.channelContext.unmentioned = true
+      await keep(await fetch(origin + '/v1/runtime/messages', post(JSON.stringify(unmentioned))))
       process.stderr.write(JSON.stringify(answers))
     })().catch(error => { console.error(error); process.exit(1) })`
   )
   // The calls reached mcp-host's stand-in unchanged.
   assert.deepEqual(
     received.map(r => r.path),
-    ['/v1/runtime/provider-messages/context-senders', '/v1/runtime/messages?wait=1', '/v1/runtime/messages', '/v1/runtime/messages', '/v1/other']
+    ['/v1/runtime/provider-messages/context-senders', '/v1/runtime/messages?wait=1', '/v1/runtime/messages', '/v1/runtime/messages', '/v1/other', '/v1/runtime/messages']
   )
   assert.equal(received[1].body, JSON.stringify(message))
   const lines = out.split('\n').filter(line => line.startsWith('[lane-witness] '))
@@ -1240,6 +1518,10 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       target: 'lane-slack-a',
       channelId: 'C0CTX0002',
       success: true,
+      senderName: 'Lane Person',
+      authorNames: ['Thread Owner', null],
+      mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
+      mentionTokens: 2,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
@@ -1256,6 +1538,10 @@ test('the preload logs one lane witness line per mcp-host context call and passe
       target: 'lane-slack-a',
       channelId: 'C0CTX0002',
       success: null,
+      senderName: 'Lane Person',
+      authorNames: ['Thread Owner', null],
+      mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
+      mentionTokens: 2,
       context: {
         scope: 'thread',
         authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
@@ -1263,6 +1549,26 @@ test('the preload logs one lane witness line per mcp-host context call and passe
         omittedEarlier: 0,
       },
       answerError: 'SyntaxError',
+    },
+    // The same message marked as one that does not mention the app.
+    {
+      event: 'lane_runtime_message',
+      status: 202,
+      providerEventId: message.providerIdentity.providerEventId,
+      target: 'lane-slack-a',
+      channelId: 'C0CTX0002',
+      success: true,
+      senderName: 'Lane Person',
+      authorNames: ['Thread Owner', null],
+      mentions: { own: [{ kind: 'channel', text: '#lane-thread' }], read: [] },
+      mentionTokens: 2,
+      context: {
+        scope: 'thread',
+        authors: [['workspace_member', 'U2FULL', true], ['member', 'U00000001']],
+        omittedOutside: 1,
+        omittedEarlier: 0,
+        unmentioned: true,
+      },
     },
   ])
   assert.equal(out.includes('private'), false, 'no witness line holds a message text')
@@ -1286,7 +1592,7 @@ test('a context read failure reply in the mention scenarios channel is red for e
     )
   )
   // Witness: the other scenarios still pass, so the evaluator read the lines.
-  assert.ok(verdict.lines.includes('scenarios: 8 passed, 3 failed'), verdict.lines.join('\n'))
+  assert.ok(verdict.lines.includes('scenarios: 10 passed, 3 failed'), verdict.lines.join('\n'))
 })
 
 test('a missing, an extra or a refused forward to mcp-host is red', async () => {
@@ -1417,6 +1723,63 @@ test('a forwarded context that differs from the expected one is red: a guest as 
   ])
 })
 
+// One lane_runtime_message line of a scenario, changed.
+const editForward = (scenario, change) =>
+  evaluateEdited(lines => ({
+    ...lines,
+    witness: lines.witness.map(line => {
+      const record = witnessRecord(line)
+      const expected = JSON.stringify(fixtureScenario(scenario).expectContext)
+      if (record.event !== 'lane_runtime_message' || JSON.stringify(record.context) !== expected) return line
+      return witnessLine({ ...record, ...change })
+    }),
+  }))
+
+test('a forward with a wrong name, a wrong mention kind, without names or with a mention token left is red', async () => {
+  const names = fixtureScenario(M1).expectNames
+  const expected = JSON.stringify([names.sender, ...names.authors])
+  const swapped = ['Full Member', 'Lane Person', ...names.authors.slice(2)]
+  const mentions = JSON.stringify(names.mentions)
+  const [bot, channel] = names.mentions.read
+  assert.deepEqual([bot.kind, channel.kind], ['bot', 'channel'])
+  const wrongKind = { own: [], read: [{ ...bot, kind: 'person' }, channel] }
+  for (const [change, line] of [
+    [{ authorNames: swapped }, `expected names ${expected}, saw ${JSON.stringify([names.sender, ...swapped])}`],
+    [{ senderName: null }, `expected names ${expected}, saw ${JSON.stringify([null, ...names.authors])}`],
+    [{ mentions: wrongKind }, `expected mentions ${mentions}, saw ${JSON.stringify(wrongKind)}`],
+    [{ mentions: { own: [], read: [] } }, `expected mentions ${mentions}, saw {"own":[],"read":[]}`],
+    [{ mentions: undefined }, `expected mentions ${mentions}, saw undefined`],
+    [{ mentionTokens: 1 }, 'expected no mention token in the texts, saw 1'],
+    [{ mentionTokens: undefined }, 'expected no mention token in the texts, saw undefined'],
+  ]) {
+    const { verdict } = await editForward(M1, change)
+    assert.equal(verdict.exitCode, 1)
+    assert.deepEqual(redLines(verdict), [`SCENARIO FAIL: ${M1}: forward of lane-slack-a: ${line}`])
+  }
+  const unasked = await evaluateEdited(lines => ({
+    ...lines,
+    fake: lines.fake.filter(line => !line.includes('"conversations.info"')),
+  }))
+  assert.equal(unasked.verdict.exitCode, 1)
+  assert.deepEqual(redLines(unasked.verdict), [
+    `SCENARIO FAIL: ${M1}: expected a conversations.info answer for C0CTX0002, saw none`,
+  ])
+})
+
+test('users.info and conversations.info answer the names of the fixture', () => {
+  const apps = fakeAppsConfig()
+  const profile = id => server.usersInfoAnswer(fixture, apps, apps.apps.A.token, id).body.user.profile
+  assert.equal(profile('U00000001').display_name, 'Lane Person')
+  assert.equal(profile('U1FULL').display_name, 'Full Member')
+  assert.equal(profile('UCAP01').display_name, '')
+  assert.deepEqual(profile('U0000000B'), { display_name: '', real_name: 'fake_bot_b' })
+  const info = (channel, token = apps.apps.A.token) => server.channelInfoAnswer(fixture, apps, token, channel).body
+  assert.equal(info('C0CTX0002').channel.name, 'lane-thread')
+  assert.equal(info('C0CTX0002').channel.is_private, false)
+  assert.deepEqual(info('C0000000Z'), { ok: false, error: 'channel_not_found' })
+  assert.deepEqual(info('C0CTX0002', 'xoxb-fake-stranger'), { ok: false, error: 'invalid_auth' })
+})
+
 const lookupLine = user => JSON.stringify({ event: 'users.info', app: 'A', ok: true, method: 'POST', user })
 const UCAP = n => `UCAP${String(n).padStart(2, '0')}`
 
@@ -1450,13 +1813,27 @@ test('M3 is red unless users.info looked up exactly the newest 50 senders, once 
   assert.match(redLines(oldest.verdict)[0], new RegExp(`^SCENARIO FAIL: ${M3}:`))
 })
 
-test('a users.info lookup of a member, an app bot or an allowlisted bot is a stray lookup', async () => {
-  for (const user of ['U00000001', 'U0000000A', 'U0000000B', 'U1EXTBOT']) {
-    const { verdict } = await evaluateEdited(lines => ({ ...lines, fake: [...lines.fake, lookupLine(user)] }))
-    assert.equal(verdict.exitCode, 1, user)
-    assert.deepEqual(redLines(verdict), [], user)
-    assert.ok(verdict.lines.includes(`CHECK FAIL: users.info (POST) for ids no scenario expects: ["${user}"]`), user)
-  }
+test('a users.info lookup may ask for the name of an included author, and for no other id', async () => {
+  // The green run asks for the names of the member, the app bots and the allowlisted bot.
+  const green = await evaluateEdited(lines => {
+    for (const user of ['U00000001', 'U0000000A', 'U0000000B', 'U1EXTBOT']) {
+      assert.ok(lines.fake.includes(lookupLine(user)), user)
+    }
+    return lines
+  })
+  assert.equal(green.verdict.exitCode, 0, green.verdict.lines.join('\n'))
+  assert.ok(
+    green.verdict.lines.includes(
+      'CHECK PASS: every users.info (POST) lookup is an expected account check (59 ids) or a name of an included author (4 ids)'
+    ),
+    green.verdict.lines.join('\n')
+  )
+  const stranger = await evaluateEdited(lines => ({ ...lines, fake: [...lines.fake, lookupLine('U0STRANGER')] }))
+  assert.equal(stranger.verdict.exitCode, 1)
+  assert.deepEqual(redLines(stranger.verdict), [])
+  assert.ok(
+    stranger.verdict.lines.includes('CHECK FAIL: users.info (POST) for ids no scenario expects: ["U0STRANGER"]')
+  )
   // control-api's own lookup is a GET and is not counted.
   const { verdict } = await evaluateEdited(lines => ({
     ...lines,
@@ -1494,7 +1871,7 @@ test('M4 is red without its one missing_scope reply, with another reason, or wit
   const m4Id = scenarioId(run.results, M4)
   const withForward = evaluator.evaluate(
     run.results,
-    [...run.log, ...run.accepted, ...run.witness, witnessLine({ event: 'lane_runtime_message', status: 202, providerEventId: m4Id, target: 'lane-slack-a', channelId: 'C0CTX0004', success: true, context: null })].join('\n'),
+    [...run.log, ...run.accepted, ...run.witness, witnessLine({ event: 'lane_runtime_message', status: 202, providerEventId: m4Id, target: 'lane-slack-a', channelId: 'C0CTX0004', success: true, mentionTokens: 0, context: null })].join('\n'),
     run.fake
   )
   assert.deepEqual(redLines(withForward), [`SCENARIO FAIL: ${M4}: expected 0 forward(s) to mcp-host, saw 1`])
@@ -1512,6 +1889,62 @@ test('M4 is red without its one missing_scope reply, with another reason, or wit
   ])
 })
 
+test('M5 is red when the reply is not marked as unmentioned, reads no thread, or is not handed off', async () => {
+  const context = fixtureScenario(M5).expectContext
+  assert.equal(context.unmentioned, true)
+  const { unmentioned: _dropped, ...asMention } = context
+  const run = await headRun()
+  const m5Id = scenarioId(run.results, M5)
+  const isForward = line => line.includes('lane_runtime_message') && witnessRecord(line).providerEventId === m5Id
+  assert.equal(run.witness.filter(isForward).length, 1)
+  const marked = await evaluateEdited(lines => ({
+    ...lines,
+    witness: lines.witness.map(line => (isForward(line) ? witnessLine({ ...witnessRecord(line), context: asMention }) : line)),
+  }))
+  assert.deepEqual(redLines(marked.verdict), [
+    `SCENARIO FAIL: ${M5}: forward of lane-slack-a: expected context ${JSON.stringify(context)}, saw ${JSON.stringify(asMention)}`,
+  ])
+  // Without this PR the reply is forwarded with no read and no context.
+  const noRead = await evaluateEdited(lines => ({
+    ...lines,
+    witness: lines.witness.map(line => (isForward(line) ? witnessLine({ ...witnessRecord(line), context: null }) : line)),
+    fake: lines.fake.filter(line => !(line.includes('conversations.replies') && line.includes('"channel":"C0CTX0005"'))),
+  }))
+  assert.equal(noRead.verdict.exitCode, 2)
+  assert.ok(
+    noRead.verdict.lines.includes(`HARNESS FAIL: ${M5}: the fake provider served no context read of C0CTX0005`),
+    noRead.verdict.lines.join('\n')
+  )
+  // The reader's gate: bot A ignores the reply.
+  const ignored = structuredClone(run.results)
+  const delivery = ignored.deliveries.find(entry => entry.scenario === M5 && entry.app === 'A')
+  Object.assign(delivery, { verdict: 'ignored', body: { ok: true, ignored: true } })
+  const verdict = evaluator.evaluate(ignored, [...run.log, ...run.accepted, ...run.witness].join('\n'), run.fake)
+  assert.deepEqual(redLines(verdict), [
+    `SCENARIO FAIL: ${M5}: #1 app A: expected handoff, reader answered ignored (200)`,
+  ])
+})
+
+test('M6 and M4 are red when the failure reply asks for the other thing', async () => {
+  const ofChannel = channel => line => line.includes('chat.postMessage') && line.includes(`"channel":"${channel}"`)
+  const swap = (channel, replyAsk) => lines => ({
+    ...lines,
+    fake: lines.fake.map(line => (ofChannel(channel)(line) ? JSON.stringify({ ...JSON.parse(line), replyAsk }) : line)),
+  })
+  const run = await headRun()
+  for (const channel of ['C0CTX0004', 'C0CTX0006']) {
+    assert.equal(run.fake.split('\n').filter(ofChannel(channel)).length, 1, channel)
+  }
+  const m6 = await evaluateEdited(swap('C0CTX0006', undefined))
+  assert.deepEqual(redLines(m6.verdict), [
+    `SCENARIO FAIL: ${M6}: expected the reply in C0CTX0006 to ask for the message again, saw mention`,
+  ])
+  const m4 = await evaluateEdited(swap('C0CTX0004', 'message'))
+  assert.deepEqual(redLines(m4.verdict), [
+    `SCENARIO FAIL: ${M4}: expected the reply in C0CTX0004 to ask for the mention again, saw message`,
+  ])
+})
+
 test('a context scenario read the wrong way or more than once is red', async () => {
   const historyOf = channel => line => line.includes('"event":"conversations.history"') && line.includes(`"channel":"${channel}"`)
   const twice = await evaluateEdited(lines => ({ ...lines, fake: [...lines.fake, lines.fake.find(historyOf('C0CTX0001'))] }))
@@ -1520,7 +1953,7 @@ test('a context scenario read the wrong way or more than once is red', async () 
   const asChannel = await evaluateEdited(lines => ({
     ...lines,
     fake: lines.fake.map(line =>
-      line.includes('"event":"conversations.replies"')
+      line.includes('"event":"conversations.replies"') && line.includes('"channel":"C0CTX0002"')
         ? JSON.stringify({ event: 'conversations.history', app: 'A', channel: 'C0CTX0002', ok: true, messages: 4 })
         : line
     ),
@@ -1562,8 +1995,8 @@ test('pending counts the context scenarios whose forward or failure reply has no
   assert.deepEqual(evaluator.pendingScenarios(run.results, text, run.fake), [])
   const contextNames = fixture.scenarios.filter(s => s.expectForwards !== undefined).map(s => s.name)
   assert.deepEqual(evaluator.pendingScenarios(run.results, run.log.join('\n'), ''), contextNames)
-  const m4Reply = run.fake.split('\n').filter(line => !line.includes('context_read_failed:missing_scope')).join('\n')
-  assert.deepEqual(evaluator.pendingScenarios(run.results, text, m4Reply), [M4])
+  const noReplies = run.fake.split('\n').filter(line => !line.includes('context_read_failed:missing_scope')).join('\n')
+  assert.deepEqual(evaluator.pendingScenarios(run.results, text, noReplies), [M6, M4])
   // Scenario 3 expects two forwards: one is not enough.
   const third = 'a message that mentions both bots'
   const ids = new Set(run.results.deliveries.filter(d => d.scenario === third).map(d => d.providerEventId))
@@ -1591,15 +2024,15 @@ test('evaluate.cjs pending and verdict read the fake log path and refuse to run 
     const cli = (...args) => spawnSync(process.execPath, [path.join(laneDir, 'evaluate.cjs'), ...args], { encoding: 'utf8' })
     const verdict = cli('verdict', file('replay.json'), file('channel-reader.log'), file('fake.log'))
     assert.equal(verdict.status, 0, verdict.stdout + verdict.stderr)
-    assert.match(verdict.stdout, /scenarios: 11 passed, 0 failed/)
+    assert.match(verdict.stdout, /scenarios: 13 passed, 0 failed/)
     const pending = cli('pending', file('replay.json'), file('no-witness.log'), file('empty.log'))
     assert.equal(pending.status, 0, pending.stderr)
-    assert.equal(pending.stdout, '7\n')
-    assert.equal(pending.stderr.split('\n').filter(line => line.startsWith('pending: ')).length, 7)
-    // With every forward logged, only M4 waits: its signal is in the fake log.
-    const m4 = cli('pending', file('replay.json'), file('channel-reader.log'), file('empty.log'))
-    assert.equal(m4.stdout, '1\n')
-    assert.equal(m4.stderr, `pending: ${M4}\n`)
+    assert.equal(pending.stdout, '9\n')
+    assert.equal(pending.stderr.split('\n').filter(line => line.startsWith('pending: ')).length, 9)
+    // With every forward logged, only M6 and M4 wait: their signal is in the fake log.
+    const refusedReads = cli('pending', file('replay.json'), file('channel-reader.log'), file('empty.log'))
+    assert.equal(refusedReads.stdout, '2\n')
+    assert.equal(refusedReads.stderr, `pending: ${M6}\npending: ${M4}\n`)
     const none = cli('pending', file('replay.json'), file('channel-reader.log'), file('fake.log'))
     assert.equal(none.stdout, '0\n')
     for (const command of ['pending', 'verdict']) {
@@ -1708,29 +2141,36 @@ function processAlive(pid) {
   }
 }
 
-// runLane: one lane run in stub mode A. `during(run)` drives the case while the
+// runLane: one lane run in stub mode A, or in `mode` with `files` in the stub
+// directory. `during(run)` drives the case while the
 // lane runs: run.waitMarker(n), run.signal(name), run.closeOutput(), run.exited().
-async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false, during }) {
+async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false, mode = 'A', files = {}, during }) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-lane-signal-'))
   const bin = path.join(work, 'bin')
   const stubDir = path.join(work, 'stub')
   const evidence = path.join(work, 'evidence')
-  for (const dir of [bin, stubDir, evidence]) fs.mkdirSync(dir)
+  const tmp = path.join(work, 'tmp')
+  for (const dir of [bin, stubDir, evidence, tmp]) fs.mkdirSync(dir)
   fs.copyFileSync(stubSource, path.join(bin, 'kubectl'))
   fs.chmodSync(path.join(bin, 'kubectl'), 0o755)
   fs.writeFileSync(path.join(stubDir, 'state.json'), JSON.stringify(state))
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(stubDir, name), text)
   fs.writeFileSync(path.join(stubDir, 'actions'), actions.map(line => `${line}\n`).join(''))
   const env = {
     HOME: process.env.HOME,
     PATH: `${bin}:${process.env.PATH}`,
     SLACK_LANE_STUB_DIR: stubDir,
     SLACK_LANE_STUB_TABLE: probeTablePath,
-    SLACK_LANE_STUB_MODE: 'A',
+    SLACK_LANE_STUB_MODE: mode,
     SLACK_LANE_STUB_IMAGE: fakeImage,
     KUBECONTEXT: LANE_CONTEXT,
     MINIKUBE_PROFILE: LANE_CONTEXT,
     T2_HEALTHCHECK_KILL_GRACE_SECONDS: '300',
     SLACK_LANE_EVIDENCE_DIR: evidence,
+    // A fixture password, and the developer's .env is not read.
+    E2E_DISABLE_CANONICAL_DOTENV: 'true',
+    ADMIN_PASSWORD: 'fixture-admin-password',
+    TMPDIR: `${tmp}/`,
   }
   const outFd = fs.openSync(path.join(work, 'out.txt'), 'w')
   const child = spawn(shell, [lanePath], {
@@ -1758,9 +2198,9 @@ async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false
       child.stdout.destroy()
       child.stderr.destroy()
     },
-    async waitMarker(n) {
+    async waitMarker(n, limit = 30_000) {
       const marker = path.join(stubDir, `marker-${n}`)
-      for (let waited = 0; waited < 30_000; waited += 50) {
+      for (let waited = 0; waited < limit; waited += 50) {
         if (fs.existsSync(marker)) {
           const pid = Number(fs.readFileSync(marker, 'utf8').trim())
           if (pid > 0) return pid
@@ -1768,7 +2208,7 @@ async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false
         if (exit !== null) throw new Error(`the lane exited before marker-${n}`)
         await sleep(50)
       }
-      throw new Error(`no marker-${n} after 30 s`)
+      throw new Error(`no marker-${n} after ${limit} ms`)
     },
   }
   let timer
@@ -1793,8 +2233,9 @@ async function runLane({ shell, actions = [], state = EMPTY_STATE, pipes = false
     const finalState = JSON.parse(fs.readFileSync(path.join(stubDir, 'state.json'), 'utf8'))
     fs.closeSync(outFd)
     const output = fs.readFileSync(path.join(work, 'out.txt'), 'utf8')
+    const temporary = fs.readdirSync(tmp)
     fs.rmSync(work, { recursive: true, force: true })
-    return { ...result, calls, cleanupLog, state: finalState, output }
+    return { ...result, calls, cleanupLog, state: finalState, output, temporary }
   } catch (error) {
     clearTimeout(timer)
     if (exit === null) process.kill(-child.pid, 'SIGKILL')
@@ -1981,5 +2422,54 @@ test('S22t, S22b, S22p: signals in both attempts, during setup, and with closed 
     }
   }
   assert.equal(subtests.length, shells.length * 7)
+  await Promise.all(subtests)
+})
+
+test('a signal during the access checks still removes the person, the grants and the session', { concurrency: 4 }, async t => {
+  const { results, log, accepted, witness, fake } = await headRun()
+  const files = {
+    'replay.json': `${JSON.stringify(results)}\n`,
+    'channel-reader.log': `${[...log, ...accepted, ...witness].join('\n')}\n`,
+    'fake-slack-provider.log': fake,
+  }
+  const adminLine = '-n control-plane exec deployment/control-api -i -c control-api -- node -'
+  // The user create is the fourth admin call; the second message comes after it.
+  const points = [
+    ['TERM during the user create', 'SIGTERM', `block=3 4 ${adminLine}`],
+    ['INT during the second message', 'SIGINT', 'block=3 2 node /app/server.cjs admission'],
+  ]
+  const subtests = shells.flatMap(shell =>
+    points.map(([name, signal, action]) =>
+      t.test(`${shell}: ${name}`, async () => {
+        const result = await runLane({
+          shell,
+          mode: 'C',
+          files,
+          state: { ...EMPTY_STATE, slackConnected: ['fake_bot_a', 'fake_bot_b'] },
+          actions: [
+            action,
+            `revision=rev-lane 3 ${LINES.crRevisionRead}`,
+            `revision=rev-before 5 ${LINES.crRevisionRead}`,
+          ],
+          async during(run) {
+            await run.waitMarker(1, 60_000)
+            run.signal(signal)
+          },
+        })
+        const why = explain(result)
+        assertEndedByCode(result, EXIT_BY_SIGNAL[signal])
+        assert.equal(result.output.includes('LANE_EXIT='), false, `the lane was stopped\n${why}`)
+        const { admission } = result.state
+        assert.ok(admission.operations.includes('set-access workspace'), `witness: the channel was opened\n${why}`)
+        assert.equal(admission.operations.at(-1), 'retire-user', why)
+        assert.equal(admission.member, undefined, `the person is retired\n${why}`)
+        assert.equal(admission.openedAt, undefined, `the grants are deleted\n${why}`)
+        assert.deepEqual(result.temporary, [], `no session is left on disk\n${why}`)
+        assertRestored(result)
+        assertNoFailLine(result)
+      })
+    )
+  )
+  assert.equal(subtests.length, shells.length * 2)
   await Promise.all(subtests)
 })

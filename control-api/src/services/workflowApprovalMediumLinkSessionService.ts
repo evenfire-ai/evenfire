@@ -1,5 +1,12 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { rootLogger } from '../observability/logger.js'
+import {
+  isExcludedFrom,
+  readActiveExclusions,
+  readKeyLinkState,
+} from './externalChannelExclusions.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import {
   deleteUnmatchedSendersOfKey,
   insertIdentity,
@@ -7,6 +14,7 @@ import {
 } from './externalChannelIdentityService.js'
 import type {
   ExternalChannelIdentityKey,
+  ExternalChannelMedium,
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
 import {
@@ -14,6 +22,8 @@ import {
   type VerifiedMediumAccount,
   normalizeMediumIdentity,
 } from './workflowApprovalMediumIdentityService.js'
+
+const log = rootLogger.child({ module: 'medium-link-session' })
 
 const LINK_SESSION_PROVIDER_USER_ID = '__reader_link__'
 const LINK_SESSION_HASH_PREFIX = 'reader-link-sha256'
@@ -247,10 +257,11 @@ async function confirmMediumLinkSessionInTransaction(
     identity: ReturnType<typeof normalizeMediumIdentity>
   ) => Promise<{ ok: true } | { ok: false; error: string }>
 ): Promise<{ ok: true; account: VerifiedMediumAccount } | { ok: false; error: string }> {
-  // Lock order shared with the retire and the email match: the session's
-  // user `FOR SHARE` before the session `FOR UPDATE`. Old sessions keep their
-  // code, so the peek chooses the unconsumed session that holds the code, else
-  // the newest one, and the session lock takes that row by `id`.
+  // Lock order shared with every writer of an identity key: the session's user
+  // `FOR SHARE`, the key lock, the session `FOR UPDATE`, the key's identities,
+  // the account row, the remembered senders. Old sessions keep their code, so
+  // the peek chooses the unconsumed session that holds the code, else the
+  // newest one, and the session lock takes that row by `id`.
   const peek = await db.query(
     `SELECT id, user_id AS "userId"
        FROM workflow_approval_medium_challenges
@@ -268,6 +279,13 @@ async function confirmMediumLinkSessionInTransaction(
     [peeked.userId]
   )
   if ((activeUser.rowCount ?? 0) === 0) return { ok: false, error: 'link_session_not_found' }
+  const key = adapter.identityKey({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
+  if (!key) throw new Error('external_channel_identity_key_missing')
+  await lockExternalChannelIdentityKey(db, adapter.medium, key)
   const session = await db.query(
     `SELECT id,
             user_id AS "userId",
@@ -308,12 +326,6 @@ async function confirmMediumLinkSessionInTransaction(
     const validation = await validateSession(row.userId, identity)
     if (!validation.ok) return validation
   }
-  const key = adapter.identityKey({
-    providerWorkspaceId: identity.providerWorkspaceId,
-    providerUserId: identity.providerUserId,
-    providerDirectoryUserId: identity.providerDirectoryUserId,
-  })
-  if (!key) throw new Error('external_channel_identity_key_missing')
   const identityResult = await writeCodeIdentity(db, adapter, row.userId, key)
   if (!identityResult.ok) return identityResult
   const identityWritten = identityResult.written
@@ -322,6 +334,7 @@ async function confirmMediumLinkSessionInTransaction(
     if (identityWritten) throw new ConfirmRolledBack(accountResult)
     return accountResult
   }
+  if (identityWritten) await deleteUnmatchedSendersOfKey(db, adapter, key)
   await db.query(
     `UPDATE workflow_approval_medium_challenges
         SET consumed_at = NOW()
@@ -332,23 +345,58 @@ async function confirmMediumLinkSessionInTransaction(
 }
 
 /**
- * The key's identity for a code confirm, before the account write. Another
- * user's active identity refuses the confirm; this user's is kept; this user's
- * `user_unlink` row is re-activated with `origin = 'code'`; otherwise a new
- * `origin = 'code'` identity is inserted. A write deletes the key's unmatched
- * rows in every channel.
+ * The key's identity for a code confirm, before the account write; the caller
+ * holds the user row `FOR SHARE` and the key lock, so an exclusion of this user
+ * is either seen here or waits for the confirm. A user excluded from the key's
+ * workspace or tenant is refused whatever the key holds. Another user's active
+ * identity refuses the confirm; this user's email link becomes a code link in
+ * place and keeps its date, and a code link is kept. With no active identity,
+ * the key of an excluded or removed person is refused for everyone. Both of
+ * these refusals answer as for a person without access to the channel. Otherwise
+ * this user's `user_unlink` row is re-activated with `origin = 'code'` and, as a
+ * new link, with `created_at` set to now, or a new `origin = 'code'` identity is
+ * inserted. `written` tells the caller that a row changed: a refused account
+ * write then rolls the confirm back, and an
+ * accepted one is followed by the delete of the key's unmatched rows in every
+ * channel.
  */
 async function writeCodeIdentity(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
   userId: string,
   key: ExternalChannelIdentityKey
-): Promise<{ ok: true; written: boolean } | { ok: false; error: 'medium_identity_already_bound' }> {
+): Promise<
+  | { ok: true; written: boolean }
+  | {
+      ok: false
+      error: 'medium_identity_already_bound' | `${ExternalChannelMedium}_target_not_found`
+    }
+> {
+  const excluded = { ok: false, error: `${adapter.medium}_target_not_found` } as const
+  const receiving = { medium: adapter.medium, providerScopeId: key.providerScopeId }
+  if (isExcludedFrom(await readActiveExclusions(db, userId), receiving)) return excluded
   const rows = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
   const active = rows.find(candidate => candidate.disabledAt === null)
   if (active) {
     if (active.userId !== userId) return { ok: false, error: 'medium_identity_already_bound' }
-    return { ok: true, written: false }
+    const confirmed = await db.query(
+      `UPDATE external_channel_identities
+          SET origin = 'code'
+        WHERE id = $1 AND origin = 'email'`,
+      [active.id]
+    )
+    return { ok: true, written: confirmed.rowCount === 1 }
+  }
+  const linkState = await readKeyLinkState(db, { medium: adapter.medium, ...key })
+  if (linkState.excluded) {
+    // The key has ended identities only: it is refused because of the last one.
+    const endedAt = (row: (typeof rows)[number]) => new Date(row.disabledAt!).getTime()
+    const last = rows.reduce((latest, row) => (endedAt(row) > endedAt(latest) ? row : latest))
+    log.info(
+      { medium: adapter.medium, userId, lastHolderUserId: last.userId },
+      'link code refused: the last member linked to the account is excluded or was removed'
+    )
+    return excluded
   }
   const unlinked = rows.find(
     candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
@@ -356,7 +404,7 @@ async function writeCodeIdentity(
   if (unlinked) {
     await db.query(
       `UPDATE external_channel_identities
-          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code'
+          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code', created_at = now()
         WHERE id = $1`,
       [unlinked.id]
     )
@@ -364,7 +412,6 @@ async function writeCodeIdentity(
     const { holder } = await insertIdentity(db, adapter, key, userId, 'code')
     if (holder !== userId) return { ok: false, error: 'medium_identity_already_bound' }
   }
-  await deleteUnmatchedSendersOfKey(db, adapter, key)
   return { ok: true, written: true }
 }
 

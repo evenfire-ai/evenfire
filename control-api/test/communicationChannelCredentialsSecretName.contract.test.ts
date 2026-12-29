@@ -31,7 +31,7 @@ const TELEGRAM_SPEC = {
 const gatewayMock = {
   createResource: vi.fn(),
   getResource: vi.fn(),
-  updateResource: vi.fn(),
+  mutateResource: vi.fn(),
   createSecret: vi.fn(),
   getSecret: vi.fn(),
 }
@@ -59,7 +59,6 @@ describe('CommunicationChannel credentials Secret name contract', () => {
         spec: body.spec,
       })
     )
-    gatewayMock.updateResource.mockResolvedValue({})
   })
 
   it('has enough vectors', () => {
@@ -90,10 +89,23 @@ describe('CommunicationChannel credentials Secret name contract', () => {
   it.each(vectors)(
     'credentials PUT on $channel without a ref creates and references $secret',
     async ({ channel, secret }) => {
-      gatewayMock.getResource.mockResolvedValue({
+      let stored = {
         metadata: { name: channel, namespace: 'channels' },
-        spec: { hostRef: 'h1' },
-      })
+        spec: { hostRef: 'h1' } as Record<string, unknown>,
+      }
+      gatewayMock.getResource.mockResolvedValue(stored)
+      gatewayMock.mutateResource.mockImplementation(
+        async (
+          plural: string,
+          name: string,
+          mutate: (current: typeof stored) => { spec: Record<string, unknown> },
+          namespace: string
+        ) => {
+          expect([plural, name, namespace]).toEqual(['communicationchannels', channel, 'channels'])
+          stored = { ...stored, spec: mutate(stored).spec }
+          return stored
+        }
+      )
 
       const res = await request(makeApp())
         .put(`/admin/communication-channels/${channel}/credentials`)
@@ -103,12 +115,7 @@ describe('CommunicationChannel credentials Secret name contract', () => {
       expect(gatewayMock.createSecret).toHaveBeenCalledWith(
         expect.objectContaining({ name: secret })
       )
-      expect(gatewayMock.updateResource).toHaveBeenCalledWith(
-        'communicationchannels',
-        channel,
-        { spec: { hostRef: 'h1', credentialsSecretRef: { name: secret } } },
-        'channels'
-      )
+      expect(stored.spec).toEqual({ hostRef: 'h1', credentialsSecretRef: { name: secret } })
     }
   )
 

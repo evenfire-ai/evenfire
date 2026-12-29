@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Slack bot identity lane: two Slack agent apps in one workspace, both bound to
 # one Host, receive the same channel messages. No replayed message is in a
-# one-to-one DM or is only a mention, and the one thread reply (scenario M2)
-# mentions bot A, so the reader hands a person's message (or edit) to a bot
-# when its text mentions that bot in any position or is a text approval
-# command, and ignores it otherwise. The reader does not read the channels'
-# stored replyOnlyWhenMentioned, which lane-objects.cjs still sets to true.
+# one-to-one DM or is only a mention, so the reader hands a person's message
+# (or edit) to a bot when its text mentions that bot in any position, is a text
+# approval command, or replies in a thread that bot follows alone (scenarios M5
+# and M6: control-api follows a thread whose first post is the bot's), and
+# ignores it otherwise. The reader does not read the channels' stored
+# replyOnlyWhenMentioned, which lane-objects.cjs still sets to true.
 # A fake Slack provider pod replays recorded Events API envelopes to the
 # approval reader's two Slack target routes and the lane checks which bot each
 # message reaches:
@@ -18,22 +19,27 @@
 # The lane sets up no pending approval and asserts nothing about channel-reader's
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
-# Context read (PR11): before channel-reader forwards a mention to mcp-host it
-# reads the channel or thread from Slack, asks mcp-host to classify the
-# senders and looks up the rest with users.info; a failed read is answered in
-# Slack and the message is not forwarded. The fake answers those reads from
+# Context read (PR11): before channel-reader forwards a mention, or any reply in
+# a thread, to mcp-host it reads the channel or thread from Slack, asks
+# mcp-host to classify the senders and looks up the rest with users.info; a
+# failed read is answered in Slack and the message is not forwarded. It then asks Slack for the names of
+# the people, apps and channels the model will read (users.info,
+# conversations.info), and forwards names instead of Slack codes. The fake answers those reads from
 # `context` in envelopes.json (the identity scenarios' channel has an empty
 # history, so their mentions forward with an empty context), and the preload
 # also logs a `[lane-witness]` line for each classification call and each
-# forward with mcp-host's HTTP status and the context's shape. Scenarios M1-M4
+# forward with mcp-host's HTTP status and the context's shape. Scenarios M1-M6
 # run in their own channels: M1 a channel of mixed senders (members, guests,
 # Slack Connect, deleted, unknown, bots), M2 a thread, M3 55 unknown senders
 # (at most 50 users.info lookups, newest first), M4 a
-# history read refused with missing_scope (named failure reply, no forward).
+# history read refused with missing_scope (named failure reply, no forward),
+# M5 a reply without a mention in a thread bot A started (forwarded with its
+# thread, marked as not mentioning the app), M6 the same with the read refused
+# (the reply asks for the message again, not for a mention).
 # After the Provider Event wait, the lane waits up to $CONTEXT_WAIT_SECONDS for
 # each context scenario's terminal line (its forwards, or its failure reply)
 # and fails the run (exit 2) when the deadline passes. evaluate.cjs checks the
-# forwards, contexts, Slack reads, users.info lookups and replies per scenario
+# forwards, contexts, names, Slack reads, users.info lookups and replies per scenario
 # from channel-reader's and the fake pod's logs.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
 # for the run, so auth.test resolves each app's bot identity and scopes, and
@@ -55,11 +61,20 @@
 # While control-api points at the fake, each Slack call it makes through that
 # setting goes there with the bot token of the Slack channel the call is for,
 # which can be a channel bound to any Host. Those calls are:
-#   - the shared-workspace check at every control-api start (auth.test for each
-#     Slack channel whose bot token it reads, when some Slack channel does not
-#     reply only when mentioned);
+#   - the startup report at every control-api start (auth.test for each Slack
+#     channel);
+#   - the one-app check of a save that makes a channel with Slack on start
+#     using a bot token: a create or a credentials PUT that sends a Slack bot
+#     token to such a channel, and a create or a settings save that turns
+#     Slack on over a stored credentials Secret (auth.test for that token and
+#     for the stored token of each other Slack channel of the namespace); no
+#     other save runs it;
+#   - the email permission check of a create or a spec PUT that opens a channel
+#     with Slack on to everyone, or that moves an open one to another agent
+#     (auth.test for that channel's token);
 #   - the approval reader's verify-signature route (auth.test, for a request
-#     that needs the bot's user id and finds none cached);
+#     that needs the bot's user id and finds none cached, and users.info for the
+#     ids named in a thread the bot follows alone);
 #   - the sender email lookup (auth.test, then users.info);
 #   - the admin slack-email-permission route (auth.test);
 #   - the approval reader's send-message and update-message routes of a Slack
@@ -83,6 +98,31 @@
 # external_channel_unmatched_senders: control-api writes one for a sender whose
 # email lookup linked nobody, also when the matched user may not use the channel.
 #
+# Access checks: when the scenarios and the email link are green, the lane checks
+# who a channel lets in. A second Slack person (admission.userId of
+# envelopes.json) writes to app A, one message at a time, while the lane changes
+# channel lane-slack-a and the person's agents through the admin API, as the
+# Control UI pages do:
+#   1. the channel is open to everyone with an empty list, and the person is an
+#      Evenfire user created while it is open: admitted, and linked by email;
+#   2. the channel is restricted to an empty list: refused, and the fake provider
+#      gets the notice to the sender;
+#   3. the channel is open again: admitted;
+#   4. the agent is taken from the person: refused, and the sender gets a second
+#      notice. Every message of the phase mentions the bot, and channel-reader
+#      answers up to five such messages an hour per app, person and conversation,
+#      whatever the cause.
+# The verdict of each message comes from the channel-reader lines after its own
+# `Provider Event:` line. channel-reader reads the channel's context after it let
+# the sender in, so a failed read is reported as such and not as a refusal. The
+# first check that is red ends the phase, because the later ones build on it. When a scenario or the email link is red the phase does
+# not run: messages of the replay can still be waiting in channel-reader, and
+# their lines would be read as the answer to a message of the phase.
+# Opening the channel gives $HOST_REF to every active user of the profile. On exit
+# the lane retires the person and deletes the agent and context grants written
+# since the phase started. The admin calls run inside the control-api pod
+# (admin-operations.cjs); the password and the session go through stdin only.
+#
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
 # Everything the lane creates or changes is restored by its exit trap, and the
@@ -90,15 +130,20 @@
 # The trap's own lines and its kubectl output are kept in
 # <run dir>/cleanup.log, so they survive a closed stdout or stderr.
 #
-# Exit codes: 0 every scenario green and the account linked by email; 1 a
-# scenario is red or the account is not linked by email; 2 harness or
-# precondition failure (including a failed cleanup or a failed database read).
+# Exit codes: 0 every scenario and access check green and the account linked by
+# email; 1 a scenario or an access check is red or the account is not linked by
+# email; 2 harness or precondition failure (including a failed cleanup, database
+# read or admin API call).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LANE_DIR="$SCRIPT_DIR/fake-slack-provider"
 # shellcheck source=scripts/e2e/e2e-lib.sh
 source "$SCRIPT_DIR/e2e-lib.sh"
+# shellcheck source=scripts/e2e/load-dotenv.sh
+source "$SCRIPT_DIR/load-dotenv.sh"
+# shellcheck source=scripts/e2e/admin-credentials.sh
+source "$SCRIPT_DIR/admin-credentials.sh"
 
 CHANNELS_NS=channels
 CONTROL_PLANE_NS=control-plane
@@ -106,12 +151,15 @@ HOST_REF=chatllm
 CHANNEL_READER="channel-reader-${HOST_REF}"
 CHANNEL_READER_SELECTOR="app=channel-reader,clerum.io/host=${HOST_REF}"
 CONTROL_API=control-api
+CONTROL_API_PORT=8090
 READER_SERVICE=workflow-approval-request-reader
 READER_PORT=8098
 FAKE=fake-slack-provider
 FAKE_PORT=8080
 FAKE_APPS_SECRET=fake-slack-provider-apps
 LANE_CHANNELS="lane-slack-a lane-slack-b"
+# The channel of app A, which receives the messages of the access checks.
+ADMISSION_CHANNEL=lane-slack-a
 SLACK_ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 POSTGRES=deployment/control-postgres
 # The minikube overlay's control-api connection string names this role and
@@ -139,6 +187,7 @@ HANDOFF_READY_SECONDS=120
 LOG_WAIT_SECONDS=90
 LOG_SETTLE_SECONDS=10
 CONTEXT_WAIT_SECONDS=120
+ADMISSION_WAIT_SECONDS=90
 
 DRY_RUN=false
 
@@ -196,7 +245,7 @@ validate_environment() {
   command -v node >/dev/null 2>&1 || die 'node is required on PATH'
   local file
   for file in server.cjs envelopes.json evaluate.cjs lane-objects.cjs manifests.yaml \
-    slack-api-redirect.mjs reader-preload.cjs; do
+    slack-api-redirect.mjs reader-preload.cjs admin-operations.cjs; do
     [ -f "$LANE_DIR/$file" ] || die "missing lane file $LANE_DIR/$file"
   done
   read_fixture_identity
@@ -204,18 +253,23 @@ validate_environment() {
 
 # read_fixture_identity: sets FIXTURE_TEAM, FIXTURE_USER and FIXTURE_EMAIL from
 # envelopes.json (workspace.teamId, workspace.humanUserId and that user's email
-# in workspace.users). Each value must match a narrow pattern, because the lane
-# writes them into SQL.
+# in workspace.users), and MEMBER_USER and MEMBER_EMAIL_BASE from admission.userId
+# in the same way. Each value must match a narrow pattern, because the lane writes
+# them into SQL and JSON.
 read_fixture_identity() {
   local values team_re='^T[A-Z0-9]+$' user_re='^U[A-Z0-9]+$' email_re='^[a-z0-9._-]+@[a-z0-9.-]+$'
-  values="$(node -e 'const w=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).workspace;const u=(w.users||{})[w.humanUserId]||{};console.log([w.teamId,w.humanUserId,u.email].join(" "))' \
+  values="$(node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const w=f.workspace;const m=f.admission.userId;const email=id=>((w.users||{})[id]||{}).email;console.log([w.teamId,w.humanUserId,email(w.humanUserId),m,email(m)].join(" "))' \
     "$LANE_DIR/envelopes.json")" || die "cannot read the fixture identity from $LANE_DIR/envelopes.json"
-  FIXTURE_TEAM='' FIXTURE_USER='' FIXTURE_EMAIL=''
-  read -r FIXTURE_TEAM FIXTURE_USER FIXTURE_EMAIL <<<"$values"
+  FIXTURE_TEAM='' FIXTURE_USER='' FIXTURE_EMAIL='' MEMBER_USER='' MEMBER_EMAIL_BASE=''
+  read -r FIXTURE_TEAM FIXTURE_USER FIXTURE_EMAIL MEMBER_USER MEMBER_EMAIL_BASE <<<"$values"
   [[ "$FIXTURE_TEAM" =~ $team_re ]] || die "envelopes.json workspace.teamId '$FIXTURE_TEAM' is not a Slack team id"
   [[ "$FIXTURE_USER" =~ $user_re ]] || die "envelopes.json workspace.humanUserId '$FIXTURE_USER' is not a Slack user id"
   [[ "$FIXTURE_EMAIL" =~ $email_re ]] ||
     die "envelopes.json workspace.users gives $FIXTURE_USER no lowercase email ('$FIXTURE_EMAIL')"
+  [[ "$MEMBER_USER" =~ $user_re ]] && [ "$MEMBER_USER" != "$FIXTURE_USER" ] ||
+    die "envelopes.json admission.userId '$MEMBER_USER' is not a second Slack user id"
+  [[ "$MEMBER_EMAIL_BASE" =~ $email_re ]] && [ "$MEMBER_EMAIL_BASE" != "$FIXTURE_EMAIL" ] ||
+    die "envelopes.json workspace.users gives $MEMBER_USER no lowercase email of its own ('$MEMBER_EMAIL_BASE')"
 }
 
 expected_provider_events() {
@@ -245,12 +299,17 @@ read $POSTGRES in $CONTROL_PLANE_NS: refuse identities or remembered senders of 
   and read that user's id, which the access of each lane CommunicationChannel names
 require Slack account $FIXTURE_USER linked to that user with origin email after the replay
   (<run dir>/email-link.txt)
+then check who $ADMISSION_CHANNEL lets in, with one message at a time from Slack user $MEMBER_USER: open to
+  everyone, restricted to an empty list, open again, and without the agent $HOST_REF
+create one Evenfire user for it through the admin API of $CONTROL_API; retired on exit
+opening the channel gives $HOST_REF to every active user; the grants written since the checks start are deleted on exit
 delete on exit the identities, remembered senders and projected Slack account rows of team $FIXTURE_TEAM
 PLAN
 }
 
 validate_environment
-# The lane's only SQL. The only values substituted into it are $FIXTURE_TEAM,
+# The lane's SQL, except the statements of run_admission, which checks the values
+# it adds to them. The only values substituted here are $FIXTURE_TEAM,
 # $FIXTURE_USER and $FIXTURE_EMAIL, which read_fixture_identity checked; the
 # rest is this script's own text. Keywords are upper case: the tests' kubectl
 # stub classes a call by its lower-case verbs. psql runs the cleanup's three
@@ -277,11 +336,22 @@ BOT_NAMES="$(expected_bot_names)" || die 'cannot read the app user names from en
 FAKE_ORIGIN="http://${FAKE}.${CHANNELS_NS}.svc.cluster.local:${FAKE_PORT}"
 READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READER_PORT}"
 
+# The second person's email is new in each run: a retired user can keep its
+# address, so a fixed one could work only once per profile.
+MEMBER_EMAIL="${MEMBER_EMAIL_BASE%@*}-${RUN_EPOCH}@${MEMBER_EMAIL_BASE#*@}"
+
 CREATED_OBJECTS=false
 CREATED_MANIFESTS=false
 CONTROL_API_PATCHED=false
 DB_ROWS_POSSIBLE=false
 READER_CONFIG_PATCHED=false
+# Set by run_admission: its private directory, the program in it that retires the
+# second person (it holds the admin session) and the statement that deletes the
+# grants written since the phase started.
+PRIVATE_DIR=''
+RETIRE_PROGRAM=''
+SQL_GRANT_CLEANUP=''
+CLEANUP_INPUT=/dev/null
 READER_CONFIG_FIX="kubectl --context $KUBECONTEXT -n $CHANNELS_NS patch configmap $READER_CONFIG --type=merge -p '$READER_CONFIG_REMOVE'"
 READER_PODS_FIX="kubectl --context $KUBECONTEXT -n $CHANNELS_NS delete pod -l app=channel-reader"
 revision_before=''
@@ -341,6 +411,7 @@ cleanup_label() {
 #     limit it is ended with KILL (status 124).
 #   - <out> is `log` (both streams appended to cleanup.log) or a file that
 #     receives stdout (stderr is appended to cleanup.log).
+#   - The call reads stdin from the file $CLEANUP_INPUT, /dev/null by default.
 #   - A call that ends with a status other than 0 while cleanup's handler noted
 #     a signal is run once more. The exit status alone never decides that: the
 #     runner sends one graceful signal, which ends some calls with their own
@@ -367,9 +438,9 @@ cleanup_step() {
     fi
     cleanup_signal=0
     if [ "$out" = log ]; then
-      (exec "${cmd[@]}") >>"$RUN_DIR/cleanup.log" 2>&1 &
+      (exec "${cmd[@]}") <"$CLEANUP_INPUT" >>"$RUN_DIR/cleanup.log" 2>&1 &
     else
-      (exec "${cmd[@]}") >"$out" 2>>"$RUN_DIR/cleanup.log" &
+      (exec "${cmd[@]}") <"$CLEANUP_INPUT" >"$out" 2>>"$RUN_DIR/cleanup.log" &
     fi
     pid=$!
     start=$SECONDS
@@ -431,6 +502,21 @@ cleanup() {
     done
     cleanup_step 10 log -n "$CHANNELS_NS" delete secret "$FAKE_APPS_SECRET" --ignore-not-found || failed=1
   fi
+  if [ -n "$RETIRE_PROGRAM" ]; then
+    # After the channels are gone and before control-api rolls out again. The
+    # program looks the person up by email, so it also finds a user whose create
+    # was interrupted, and a second attempt finds nobody left to retire.
+    CLEANUP_INPUT="$RETIRE_PROGRAM"
+    if ! cleanup_step 25 log -n "$CONTROL_PLANE_NS" exec "deployment/$CONTROL_API" -i -c "$CONTROL_API" -- node -; then
+      cleanup_say "cleanup: cannot confirm that the user $MEMBER_EMAIL was retired"
+      failed=1
+    fi
+    CLEANUP_INPUT=/dev/null
+  fi
+  if [ -n "$PRIVATE_DIR" ] && ! { rm -f "$PRIVATE_DIR/retire-user.cjs" && rmdir "$PRIVATE_DIR"; }; then
+    cleanup_say "cleanup: cannot remove $PRIVATE_DIR, which can hold an admin session"
+    failed=1
+  fi
   if [ "$CONTROL_API_PATCHED" = true ]; then
     cleanup_step 10 log -n "$CONTROL_PLANE_NS" set env "deployment/$CONTROL_API" -c "$CONTROL_API" \
       "${SLACK_ROOT_ENV}-" || failed=1
@@ -451,6 +537,9 @@ cleanup() {
     # Only rows of the fixture's Slack team go; the preconditions refused a
     # profile that already held identities or remembered senders of that team.
     cleanup_step 20 log -n "$CONTROL_PLANE_NS" exec "$POSTGRES" -- "${PSQL_ARGS[@]}" "$SQL_CLEANUP" || failed=1
+  fi
+  if [ -n "$SQL_GRANT_CLEANUP" ]; then
+    cleanup_step 20 log -n "$CONTROL_PLANE_NS" exec "$POSTGRES" -- "${PSQL_ARGS[@]}" "$SQL_GRANT_CLEANUP" || failed=1
   fi
   if [ "$CREATED_MANIFESTS" = true ]; then
     cleanup_step 25 log delete -f "$LANE_DIR/manifests.yaml" --ignore-not-found \
@@ -579,7 +668,7 @@ note_rows_leftover external_channel_unmatched_senders "$lane_unmatched"
 [ -z "$leftovers" ] || die "the profile holds objects from an earlier run:$leftovers"
 fixture_users="$(db_read "$SQL_FIXTURE_USERS")" || die "cannot read the users with the fixture email from $POSTGRES"
 [ "$fixture_users" = 1 ] ||
-  die "exactly one active Evenfire user must have the fixture email $FIXTURE_EMAIL, found '$fixture_users'; the lane creates no user"
+  die "exactly one active Evenfire user must have the fixture email $FIXTURE_EMAIL, found '$fixture_users'; the lane does not create that user"
 fixture_user_id="$(db_read "$SQL_FIXTURE_USER_ID")" || die "cannot read the id of the fixture user from $POSTGRES"
 fixture_user_id_re='^[0-9a-f-]{36}$'
 [[ "$fixture_user_id" =~ $fixture_user_id_re ]] ||
@@ -607,12 +696,16 @@ node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HO
   "$fixture_user_id" secrets |
   kctl create -f - >/dev/null ||
   die 'cannot create the Secrets of the lane channels'
+# The fake provider gets the fixture with this run's email of the second person.
+node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));f.workspace.users[process.argv[2]].email=process.argv[3];console.log(JSON.stringify(f))' \
+  "$LANE_DIR/envelopes.json" "$MEMBER_USER" "$MEMBER_EMAIL" >"$RUN_DIR/envelopes.json" ||
+  die 'cannot write the fixture of this run'
 CREATED_MANIFESTS=true
 # The fake shifts the context messages it serves with the epoch the replay uses.
 printf '{"runEpoch":%s}\n' "$RUN_EPOCH" >"$RUN_DIR/run.json" || die "cannot write $RUN_DIR/run.json"
 kctl -n "$CHANNELS_NS" create configmap "$FAKE" \
   --from-file=server.cjs="$LANE_DIR/server.cjs" \
-  --from-file=envelopes.json="$LANE_DIR/envelopes.json" \
+  --from-file=envelopes.json="$RUN_DIR/envelopes.json" \
   --from-file=run.json="$RUN_DIR/run.json" >/dev/null ||
   die "cannot create configmap $FAKE"
 kctl apply -f "$LANE_DIR/manifests.yaml" >/dev/null || die "cannot apply $LANE_DIR/manifests.yaml"
@@ -767,5 +860,173 @@ else
 fi
 lane_rc=$verdict_rc
 [ "$lane_rc" -ne 0 ] || lane_rc=$email_rc
+
+header 'Access checks'
+admission_say() { printf '%s\n' "$*" | tee -a "$RUN_DIR/verdict.txt"; }
+
+# admission_abort <text>: names a harness failure inside the phase.
+admission_abort() { admission_say "ADMISSION HARNESS FAIL: $*"; }
+
+# admin_program <operation> [<input json>]: prints the program of one admin API
+# operation. Its secret comes from stdin.
+admin_program() {
+  node "$LANE_DIR/admin-operations.cjs" program "$1" "$CONTROL_API_PORT" ${2+"$2"}
+}
+
+# admin_exec: runs the program on stdin inside the control-api pod.
+admin_exec() {
+  kctl -n "$CONTROL_PLANE_NS" exec "deployment/$CONTROL_API" -i -c "$CONTROL_API" -- node -
+}
+
+# admin_operation <operation> <input json>: one operation with the admin session.
+# Its result line is printed and kept in <run dir>/admission-admin.log.
+admin_operation() {
+  printf '%s' "$admin_session" | admin_program "$1" "$2" | admin_exec | tee -a "$RUN_DIR/admission-admin.log"
+}
+
+# admission_check <number> <admitted|refused> <notices> <text>: sends message
+# <number> of the second person, waits for channel-reader's answer to it and
+# compares that answer and the number of notices the fake provider got for the
+# person in this run. channel-reader sends the notice before it logs the refusal,
+# so the number is final once that line is there. Returns 0, 1 (red) or 2
+# (harness).
+admission_check() {
+  local number=$1 want=$2 want_notices=$3 text=$4 outcome wait_end notices
+  local record="$RUN_DIR/admission-$number.json" reader_log="$RUN_DIR/admission-$number-channel-reader.log"
+  local fake_log="$RUN_DIR/admission-$number-fake-slack-provider.log"
+  if ! kctl -n "$CHANNELS_NS" exec "$fake_pod" -c server -- node /app/server.cjs admission "$RUN_EPOCH" "$number" >"$record"; then
+    admission_abort "$text: the reader did not hand the message off, see $record"
+    return 2
+  fi
+  wait_end=$((SECONDS + ADMISSION_WAIT_SECONDS))
+  while :; do
+    if ! kctl -n "$CHANNELS_NS" logs "$channel_reader_pod" >"$reader_log" ||
+      ! outcome="$(node "$LANE_DIR/evaluate.cjs" admission "$record" "$reader_log")"; then
+      admission_abort "$text: cannot read $CHANNEL_READER logs"
+      return 2
+    fi
+    [ "$outcome" = none ] || break
+    [ "$SECONDS" -lt "$wait_end" ] || break
+    sleep 3
+  done
+  if [ "$outcome" = none ]; then
+    admission_say "ADMISSION FAIL: $text: expected $want, no answer in the $CHANNEL_READER log after ${ADMISSION_WAIT_SECONDS}s"
+    return 1
+  fi
+  if [ "$outcome" = read-failed ]; then
+    admission_say "ADMISSION FAIL: $text: expected $want, the sender was let in and then the context read of the message failed"
+    return 1
+  fi
+  if [ "$outcome" != "$want" ]; then
+    admission_say "ADMISSION FAIL: $text: expected $want, the message was $outcome"
+    return 1
+  fi
+  if ! kctl -n "$CHANNELS_NS" logs "$fake_pod" -c server >"$fake_log" ||
+    ! notices="$(node "$LANE_DIR/evaluate.cjs" notices "$MEMBER_USER" "$fake_log")"; then
+    admission_abort "$text: cannot read $FAKE logs"
+    return 2
+  fi
+  if [ "$notices" != "$want_notices" ]; then
+    admission_say "ADMISSION FAIL: $text: expected $want_notices notice(s) to $MEMBER_USER in this run, the fake provider got $notices"
+    return 1
+  fi
+}
+
+# run_admission: the access checks. Returns 0, 1 (red) or 2 (harness). Every step
+# is checked by hand: the caller tests the status, so errexit is off in here.
+run_admission() {
+  local since context_ref admin_secret admin_session member member_id origin mode text
+  local since_re='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?[+-][0-9]{2}(:[0-9]{2})?$'
+  local context_re='^[A-Za-z0-9._-]+$' id_re='^[0-9a-f-]{36}$' tmp_root="${TMPDIR:-/tmp}"
+
+  if ! since="$(db_read 'SELECT now()')" || ! [[ "$since" =~ $since_re ]]; then
+    admission_abort "cannot read the time of $POSTGRES"
+    return 2
+  fi
+  if ! context_ref="$(kctl -n "$MCP_HOST_NS" get host "$HOST_REF" -o 'jsonpath={.spec.contextRef}')" ||
+    ! [[ "$context_ref" =~ $context_re ]]; then
+    admission_abort "cannot read the context of Host $HOST_REF"
+    return 2
+  fi
+  # The seed takes the admin password from the canonical .env, so it is resolved
+  # the same way, with the local default of the generated profiles.
+  if ! admin_secret="$(e2e_resolve_admin_password "$SCRIPT_DIR/../.." "$(printf '%s%s' 'changeme123' '!')")"; then
+    admission_abort 'cannot resolve the admin password'
+    return 2
+  fi
+  if ! admin_session="$(e2e_write_nul_credentials "${ADMIN_USERNAME:-admin}" "$admin_secret" | admin_program login | admin_exec)"; then
+    admission_abort "the admin login on $CONTROL_API failed"
+    return 2
+  fi
+  if ! PRIVATE_DIR="$(mktemp -d "${tmp_root%/}/slack-lane.XXXXXX")" ||
+    ! printf '%s' "$admin_session" |
+    admin_program retire-user "{\"email\":\"$MEMBER_EMAIL\",\"idempotencyKey\":\"slack-lane-$RUN_EPOCH\"}" \
+      >"$PRIVATE_DIR/retire-user.cjs"; then
+    admission_abort 'cannot write the program that retires the second person'
+    return 2
+  fi
+
+  # Saved as a list first: opening a channel leaves its stored list as it is.
+  SQL_GRANT_CLEANUP="DELETE FROM user_agents WHERE agent_name = '$HOST_REF' AND created_at >= '$since'; DELETE FROM user_contexts WHERE context_id = '$context_ref' AND created_at >= '$since'"
+  for mode in members workspace; do
+    if ! admin_operation set-access "{\"channel\":\"$ADMISSION_CHANNEL\",\"mode\":\"$mode\"}"; then
+      admission_abort "cannot save $ADMISSION_CHANNEL with mode $mode"
+      return 2
+    fi
+  done
+  RETIRE_PROGRAM="$PRIVATE_DIR/retire-user.cjs"
+  if ! member="$(admin_operation create-user "{\"email\":\"$MEMBER_EMAIL\",\"name\":\"Slack lane member\"}")"; then
+    admission_abort "cannot create the user $MEMBER_EMAIL"
+    return 2
+  fi
+  member_id="${member#*:\"}"
+  member_id="${member_id%%\"*}"
+  if ! [[ "$member_id" =~ $id_re ]]; then
+    admission_abort "unexpected answer to the user create: '$member'"
+    return 2
+  fi
+
+  text='open channel with an empty list, a member created while it is open'
+  admission_check 1 admitted 0 "$text" || return $?
+  if ! origin="$(db_read "SELECT origin FROM external_channel_identities WHERE medium = 'slack' AND provider_scope_id = '$FIXTURE_TEAM' AND provider_account_id = '$MEMBER_USER' AND user_id = '$member_id' AND disabled_at IS NULL")"; then
+    admission_abort "cannot read the identity of Slack account $MEMBER_USER from $POSTGRES"
+    return 2
+  fi
+  if [ "$origin" != email ]; then
+    admission_say "ADMISSION FAIL: $text: Slack account $MEMBER_USER is not linked to the member by email (origin '${origin:-none}')"
+    return 1
+  fi
+  admission_say "ADMISSION PASS: $text: admitted, linked by email"
+
+  text='channel restricted to an empty list'
+  if ! admin_operation set-access "{\"channel\":\"$ADMISSION_CHANNEL\",\"mode\":\"members\"}"; then
+    admission_abort "$text: cannot save $ADMISSION_CHANNEL"
+    return 2
+  fi
+  admission_check 2 refused 1 "$text" || return $?
+  admission_say "ADMISSION PASS: $text: refused, with a notice"
+
+  text='channel open again'
+  if ! admin_operation set-access "{\"channel\":\"$ADMISSION_CHANNEL\",\"mode\":\"workspace\"}"; then
+    admission_abort "$text: cannot save $ADMISSION_CHANNEL"
+    return 2
+  fi
+  admission_check 3 admitted 1 "$text" || return $?
+  admission_say "ADMISSION PASS: $text: admitted"
+
+  text='open channel, the agent taken from the member'
+  if ! admin_operation revoke-agent "{\"userId\":\"$member_id\",\"agent\":\"$HOST_REF\"}"; then
+    admission_abort "$text: cannot remove $HOST_REF from the member"
+    return 2
+  fi
+  admission_check 4 refused 2 "$text" || return $?
+  admission_say "ADMISSION PASS: $text: refused, with a second notice"
+}
+
+if [ "$lane_rc" -eq 0 ]; then
+  run_admission || lane_rc=$?
+else
+  admission_say 'ADMISSION NOT RUN: a scenario or the email link is red'
+fi
 echo "LANE_EXIT=$lane_rc" | tee -a "$RUN_DIR/verdict.txt"
 exit "$lane_rc"

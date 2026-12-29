@@ -38,7 +38,9 @@ data:
   TRACING_APPROVAL_PROMPT_HISTORY_RETENTION_DAYS: '30'
   TRACING_APPROVAL_PROMPT_HISTORY_KEY_VERSION: 'v1'
   SESSION_CATALOG_TITLE_KEY_VERSION: 'v1'
-  CONTROL_API_GOOGLE_CLIENT_ID: replace-with-google-client-id.apps.googleusercontent.com
+  # Nothing in this version reads it. Images up to v0.14.0 do not start without it,
+  # and deploy/components/ghcr-images still pins them. Delete it when that pin moves on.
+  CONTROL_API_GOOGLE_CLIENT_ID: unused.apps.googleusercontent.com
   # member-registration-service runs as an extracted sibling in the `registration`
   # namespace locally (and centrally at https://registration.evenfire.ai — the
   # gcp overlays override this BASE_URL to the hub). control-api authenticates

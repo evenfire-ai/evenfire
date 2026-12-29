@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { pool, withTransaction } from '../src/db.js'
+import { withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { confirmTelegramProviderEventChallenge } from '../src/services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
@@ -9,8 +9,17 @@ import {
 import { listTelegramApprovalTargets } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
+const mockedQuery = vi.hoisted(() => vi.fn())
+
+// The access check reads the member's exclusions on the pool: nobody is
+// excluded here. Every other pool statement takes the next queued answer.
 vi.mock('../src/db.js', () => ({
-  pool: { query: vi.fn() },
+  pool: {
+    query: (text: string, params?: unknown[]) =>
+      /FROM external_channel_exclusions\s+WHERE user_id = \$1 AND reverted_at IS NULL/.test(text)
+        ? Promise.resolve({ rows: [], rowCount: 0 })
+        : mockedQuery(text, params),
+  },
   withTransaction: vi.fn(),
 }))
 
@@ -20,11 +29,14 @@ vi.mock('../src/services/directory/index.js', () => ({
   listTeams: vi.fn(),
 }))
 
-const mockedQuery = vi.mocked(pool.query) as ReturnType<typeof vi.fn>
 const mockedWithTransaction = vi.mocked(withTransaction)
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
 const mockedListTeams = vi.mocked(listTeams)
+
+// The two reads each confirm transaction makes after it locks the challenge.
+const NO_EXCLUSIONS = { rows: [], rowCount: 0 }
+const ACCOUNT_NOT_EXCLUDED = { rows: [{ excluded: false }], rowCount: 1 }
 
 function telegramProviderTarget(hostRef = 'agent-a') {
   return {
@@ -71,8 +83,12 @@ function seedChallengeMocks(targetId: string) {
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [{ id: 'account-1' }], rowCount: 1 })
     .mockResolvedValueOnce({ rows: [], rowCount: 1 })
   return txQuery
@@ -88,6 +104,8 @@ function seedAlreadyVerifiedByAnotherUserMocks(targetId: string) {
   mockedWithTransaction.mockImplementation(async work => work({ query: txQuery } as never))
   txQuery
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [{ id: 'account-2' }], rowCount: 1 })
   return txQuery
 }
@@ -104,10 +122,16 @@ function seedAssociationRetryMocks(targetId: string) {
       rows: [row],
       rowCount: 1,
     })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [], rowCount: 0 })
     .mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+    .mockResolvedValueOnce(NO_EXCLUSIONS)
+    .mockResolvedValueOnce(ACCOUNT_NOT_EXCLUDED)
     .mockResolvedValueOnce({ rows: [{ id: 'account-1' }], rowCount: 1 })
     .mockResolvedValueOnce({ rows: [], rowCount: 1 })
   return txQuery
@@ -378,7 +402,8 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     ).resolves.toEqual({ ok: false, error: 'telegram_identity_already_verified' })
 
     expect(mutateSpy).not.toHaveBeenCalled()
-    expect(txQuery).toHaveBeenCalledTimes(2)
+    // The challenge lock, the two exclusion reads and the conflicting row.
+    expect(txQuery).toHaveBeenCalledTimes(4)
   })
 
   it('keeps the provider-event challenge reusable when target association fails', async () => {

@@ -71,7 +71,6 @@ const HOST = 'host-fixture'
 const NS = 'channels'
 const CHANNEL = 'slack-kinds'
 const CONV = 'D0CONV1'
-const BOT_TOKEN = 'xoxb-fixture-token'
 const NOT_FOUND = { ok: false, status: 404, error: 'medium_account_not_found' }
 
 function databaseUrl(baseUrl: string, database: string): string {
@@ -118,6 +117,8 @@ describeRealPostgres(
       usersInfoCalls: 0,
     }
     let channelUsers: string[] = []
+    // One token per row: the answer of auth.test is kept for a minute per token.
+    let botToken = ''
 
     const gateway = {
       async getResource(plural: string, name: string, namespace: string) {
@@ -135,7 +136,7 @@ describeRealPostgres(
         }
       },
       async getSecret() {
-        return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
+        return { data: { 'slack-bot-token': Buffer.from(botToken).toString('base64') } }
       },
       async listResource() {
         return []
@@ -213,6 +214,7 @@ describeRealPostgres(
       slack.authCalls = 0
       slack.usersInfoCalls = 0
       channelUsers = []
+      botToken = `xoxb-fixture-token-${randomUUID()}`
     })
 
     async function insertUser(email: string): Promise<string> {

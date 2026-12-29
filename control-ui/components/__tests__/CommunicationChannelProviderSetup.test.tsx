@@ -31,6 +31,23 @@ const SLACK_MENTION_RULE_CLAUSES = [
   'A one-to-one direct message needs no mention.',
 ]
 
+/**
+ * The Teams mention rule, one sentence per clause: channel and group chat
+ * (mention), group chat (quote), a thread the bot follows alone, another bot
+ * named there, typed approval commands against buttons, a one-to-one chat, and
+ * the app permissions the unmentioned messages need.
+ */
+const TEAMS_MENTION_RULE_CLAUSES = [
+  'In a channel or a group chat, mention the bot.',
+  'In a group chat, quoting one of its messages also works.',
+  'In a channel thread the bot follows alone, a reply that names no other bot is answered without a mention.',
+  'A reply there that names another bot is answered only if it also mentions this bot, and the thread becomes shared: each reply then needs a mention.',
+  "Typed approval commands need the bot's name in every channel and group chat; the approval buttons do not.",
+  'A one-to-one chat needs no mention.',
+  'Quotes and replies without a mention reach the bot only when the Teams app has the permissions ChatMessage.Read.Chat and ChannelMessage.Read.Group.',
+  'Add them only after every Evenfire service is upgraded.',
+]
+
 const BASE_DRAFT: ProviderDraft = {
   slackBotHandle: 'Support Bot',
   slackReplyInThreads: false,
@@ -82,6 +99,7 @@ describe('CommunicationChannelProviderSetup Slack mention rule', () => {
 
     const rule = screen.getByTestId('slack-mention-rule')
     expect(rule).toHaveTextContent(SLACK_MENTION_RULE_CLAUSES.join(' '))
+    expect(screen.queryByTestId('teams-mention-rule')).not.toBeInTheDocument()
     for (const clause of SLACK_MENTION_RULE_CLAUSES) {
       expect(rule).toHaveTextContent(clause)
     }
@@ -113,6 +131,13 @@ describe('CommunicationChannelProviderSetup Slack mention rule', () => {
       'Only when mentioned'
     )
     expect(screen.queryByTestId('slack-mention-rule')).not.toBeInTheDocument()
+  })
+
+  it('shows the mention rule and the permissions it needs for a Teams channel', () => {
+    renderSetup('teams', BASE_DRAFT)
+
+    const rule = screen.getByTestId('teams-mention-rule')
+    expect(rule).toHaveTextContent(TEAMS_MENTION_RULE_CLAUSES.join(' '))
   })
 
   it('offers no reply behavior for Teams', () => {

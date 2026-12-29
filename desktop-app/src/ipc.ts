@@ -935,10 +935,6 @@ export function registerIpcHandlers(
     assertTrustedSender(event)
     return service.deleteRuntimeConfig(sanitizeString(payload?.optionId))
   })
-  ipcMain.handle('auth:googleLogin', async (event, payload: { idToken: string }) => {
-    assertTrustedSender(event)
-    return service.googleLogin(sanitizeString(payload?.idToken))
-  })
   ipcMain.handle(
     'auth:passwordLogin',
     async (event, payload: { email: string; password: string }) => {

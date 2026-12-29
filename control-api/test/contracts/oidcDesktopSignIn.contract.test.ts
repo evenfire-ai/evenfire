@@ -21,6 +21,7 @@ import {
   expectContractFile,
   normalizeContractBody,
 } from '../helpers/contractFixture.js'
+import { fakeChannelGateway } from '../helpers/fakeChannelGateway.js'
 import { createOidcMemberSignInFakeProvider } from '../helpers/oidcMemberSignInFakeProvider.js'
 
 /**
@@ -130,7 +131,7 @@ function contractApp(dependencies: ContractDependencies) {
   const app = express()
   app.use(express.json())
   app.use(
-    createExternalOidcProfileFlowRouter({
+    createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
       getProvider,
       createEngine: () => (dependencies.engine ?? {}) as Engine,
       signInMember: dependencies.signInMember ?? notReached('member sign-in'),

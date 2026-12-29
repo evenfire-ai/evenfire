@@ -19,6 +19,7 @@ import {
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
@@ -293,7 +294,11 @@ realProducer('R4-L1 reset password payload through the public route and real pro
       }
       next()
     })
-    controlApp.use('/api/v1', requireInternalToken, createExternalInvitationsRouter())
+    controlApp.use(
+      '/api/v1',
+      requireInternalToken,
+      createExternalInvitationsRouter(fakeChannelGateway({ channels: [] }))
+    )
     controlApp.use(
       (error: unknown, _req: express.Request, res: express.Response, _next: unknown) => {
         if (sendPasswordAdmissionError(error, res)) return

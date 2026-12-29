@@ -64,7 +64,7 @@ function createService() {
   return { service, tokenStore, onSessionCleared }
 }
 
-async function rejectOldSessionDuringReservedLogin(kind: 'google' | 'password') {
+async function rejectOldSessionDuringReservedLogin() {
   const { service, tokenStore, onSessionCleared } = createService()
   const endRejected = vi.spyOn(service, 'endSessionRejectedByMe')
   let rejectMe!: (error: unknown) => void
@@ -72,17 +72,11 @@ async function rejectOldSessionDuringReservedLogin(kind: 'google' | 'password') 
   const pendingLogin = () => new Promise(resolve => (resolveLogin = resolve))
   service.authClient = {
     getMe: vi.fn(() => new Promise((_, reject) => (rejectMe = reject))),
-    googleLogin: vi.fn(pendingLogin),
     passwordLogin: vi.fn(pendingLogin),
   }
-  const dispatched =
-    kind === 'google' ? service.authClient.googleLogin : service.authClient.passwordLogin
   const check = service.confirmCommittedSessionWithMe()
-  const login =
-    kind === 'google'
-      ? service.googleLogin('id-token')
-      : service.passwordLogin('user-b@example.test', 'password')
-  await vi.waitFor(() => expect(dispatched).toHaveBeenCalledTimes(1))
+  const login = service.passwordLogin('user-b@example.test', 'password')
+  await vi.waitFor(() => expect(service.authClient.passwordLogin).toHaveBeenCalledTimes(1))
 
   rejectMe(sessionEnded())
   await check
@@ -101,12 +95,8 @@ async function rejectOldSessionDuringReservedLogin(kind: 'google' | 'password') 
 }
 
 describe('AppService session rejected by /me while a login is in progress', () => {
-  it('keeps a reserved Google login when /me rejects the session it replaces', async () => {
-    await rejectOldSessionDuringReservedLogin('google')
-  })
-
   it('keeps a reserved password login when /me rejects the session it replaces', async () => {
-    await rejectOldSessionDuringReservedLogin('password')
+    await rejectOldSessionDuringReservedLogin()
   })
 
   it('leaves a login committed before the old rejection arrives', async () => {
@@ -114,12 +104,12 @@ describe('AppService session rejected by /me while a login is in progress', () =
     let rejectMe!: (error: unknown) => void
     service.authClient = {
       getMe: vi.fn(() => new Promise((_, reject) => (rejectMe = reject))),
-      googleLogin: vi
+      passwordLogin: vi
         .fn()
         .mockResolvedValue({ token: 'token-b', me: sessionMe('user-b', 'team-b') }),
     }
     const check = service.confirmCommittedSessionWithMe()
-    await service.googleLogin('id-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
     rejectMe(sessionEnded())
     await check

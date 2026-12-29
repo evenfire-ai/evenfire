@@ -20,6 +20,7 @@ import type {
   SendMessageOptions,
   TelegramProviderChatType,
 } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -432,6 +433,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn(async () => []),
     // The Slack context read (PR11) of a mention finds an empty conversation.
     readHistory: vi.fn(async () => []),
@@ -893,7 +895,11 @@ const SESSION_CASES: SessionCase[] = [
         `approval-${n}`,
         'teams-user-1'
       ),
-    typeCommand: h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve')),
+    typeCommand: h =>
+      h.reader.handleTeamsHandoff({
+        ...teamsChannelThreadHandoff('command', '/approve'),
+        mentionedTargetBot: true,
+      }),
     press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
   },
   {
@@ -915,7 +921,11 @@ const SESSION_CASES: SessionCase[] = [
         `approval-${n}`,
         'teams-user-1'
       ),
-    typeCommand: h => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('command', '/approve')),
+    typeCommand: h =>
+      h.reader.handleTeamsHandoff({
+        ...teamsSuffixedReplyHandoff('command', '/approve'),
+        mentionedTargetBot: true,
+      }),
     press: (h, value) => h.reader.handleTeamsHandoff(teamsSuffixedReplyHandoff('press', value)),
   },
   {
@@ -1445,7 +1455,14 @@ describe('S15: a typed command with no entry in its slot', () => {
       h => telegramText(h, BOT_A, update(FORUM, '/approve@bot_a', { topic: TOPIC_T })),
     ],
     ['Slack', h => h.reader.handleSlackHandoff(slackThreadHandoff('command', '/approve', true))],
-    ['Teams', h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve'))],
+    [
+      'Teams',
+      h =>
+        h.reader.handleTeamsHandoff({
+          ...teamsChannelThreadHandoff('command', '/approve'),
+          mentionedTargetBot: true,
+        }),
+    ],
     ['email', h => h.reader.handleMessages([email('email-1', '/approve')])],
   ]
 

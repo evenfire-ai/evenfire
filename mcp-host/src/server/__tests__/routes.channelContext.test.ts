@@ -268,8 +268,8 @@ describe('POST /v1/runtime/messages: channelContext (S23)', () => {
     return { ...context, messages }
   }
 
-  // Each body below has no line break and is accepted at the reviewed head;
-  // only the Slack id forms and the root rules refuse it.
+  // Each body below has no line break; only the Slack id forms, the root rules
+  // and the rule of `unmentioned` refuse it.
   const forgedRows: Array<[string, Record<string, unknown>, string]> = [
     [
       'a ts that forges an author prefix',
@@ -291,6 +291,11 @@ describe('POST /v1/runtime/messages: channelContext (S23)', () => {
       { ...slackChannelContext(), scope: 'channel' },
       'channelContext root is only valid on thread scope',
     ],
+    ...[false, 'true', 1, null].map((unmentioned): [string, Record<string, unknown>, string] => [
+      `unmentioned set to ${JSON.stringify(unmentioned)}`,
+      { ...slackChannelContext(), unmentioned },
+      'channelContext.unmentioned must be true when present',
+    ]),
   ]
 
   it.each(forgedRows)(
@@ -312,6 +317,15 @@ describe('POST /v1/runtime/messages: channelContext (S23)', () => {
       scope: 'channel',
       messages: context.messages.map(({ root: _root, ...entry }) => entry),
     }
+    const result = await send(channelRequest(slackMessageBody({ channelContext })))
+    expect(result.status).toBe(200)
+    expect(messageHandler).toHaveBeenCalledTimes(1)
+    expect(messageHandler.mock.calls[0][0].channelContext).toEqual(channelContext)
+  })
+
+  it('a context of a message that does not mention the app reaches the task with its flag', async () => {
+    const { send, messageHandler } = harness()
+    const channelContext = { ...slackChannelContext(), unmentioned: true }
     const result = await send(channelRequest(slackMessageBody({ channelContext })))
     expect(result.status).toBe(200)
     expect(messageHandler).toHaveBeenCalledTimes(1)

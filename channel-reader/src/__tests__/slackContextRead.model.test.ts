@@ -2,7 +2,7 @@
  * S25 (PR11, R48-R52): a model-based test of the Slack context read.
  *
  * `fc.commands` drives the C2 events: mentions by members and a non-member in
- * two channels (thread or top level) and a DM, unmentioned follow-ups, Slack
+ * two channels (thread or top level) and a DM, the same without a mention, Slack
  * retries, edits, allowlist changes in the Host fake, adapter rebuilds and
  * shutdowns, Slack page failures, pages with a missing field (R71), a thread
  * root repeated on later pages (R72) and classification failures. Posts
@@ -47,6 +47,7 @@ import {
   type SlackContextReadSources,
   slackContextFailureReplyText,
 } from '../slackContextRead'
+import type { SlackNameLookup } from '../slackNames'
 import {
   adapterTestChannel,
   channelAdapterKey,
@@ -61,25 +62,46 @@ import {
   contextSendersAnswer,
 } from './fixtures/contextSendersAnswers'
 
+/** A message of the body without its name: names have a model of their own. */
+type UnnamedMessage = Omit<SlackChannelContextMessageV1, 'authorName'>
+
+function withoutNames(body: SlackChannelContextV1 | undefined) {
+  return (
+    body && {
+      ...body,
+      messages: body.messages.map(({ authorName, ...message }): UnnamedMessage => {
+        if (!authorName) throw new Error(`message ${message.ts} has no authorName`)
+        return message
+      }),
+    }
+  )
+}
+
 type RealReadSlackContext = (
   input: SlackContextReadInput,
-  sources: SlackContextReadSources
+  sources: SlackContextReadSources,
+  lookUpNames: SlackNameLookup
 ) => Promise<SlackContextReadResult>
 
 const observer = vi.hoisted(() => ({
   wrap: null as
     | null
-    | ((input: unknown, sources: unknown, real: (i: unknown, s: unknown) => unknown) => unknown),
+    | ((
+        input: unknown,
+        sources: unknown,
+        lookUpNames: unknown,
+        real: (i: unknown, s: unknown, l: unknown) => unknown
+      ) => unknown),
 }))
 
 vi.mock('../slackContextRead', async importOriginal => {
   const actual = await importOriginal<typeof import('../slackContextRead')>()
   return {
     ...actual,
-    // Observer only: the real read runs with its own input and sources.
-    readSlackContext: (input: unknown, sources: unknown) => {
+    // Observer only: the real read runs with its own arguments.
+    readSlackContext: (input: unknown, sources: unknown, lookUpNames: unknown) => {
       if (!observer.wrap) throw new Error('S25 observer is not installed')
-      return observer.wrap(input, sources, actual.readSlackContext as never)
+      return observer.wrap(input, sources, lookUpNames, actual.readSlackContext as never)
     },
   }
 })
@@ -118,7 +140,12 @@ vi.mock('@slack/web-api', () => ({
         replies: vi.fn(read('replies')),
         info: vi.fn().mockResolvedValue({ ok: true, channel: { id: 'C0MODELX', name: 'x' } }),
       },
-      users: { info: vi.fn(read('usersInfo')) },
+      // The fifth client of a connection asks for names, which this model is not
+      // about: its answers have none.
+      users: {
+        info:
+          instanceId % 5 === 4 ? async () => ({ ok: true, user: {} }) : vi.fn(read('usersInfo')),
+      },
       chat: {
         postMessage: vi.fn().mockResolvedValue({ ok: true, ts: '1700000000.000100' }),
         update: vi.fn().mockResolvedValue({ ok: true }),
@@ -261,7 +288,7 @@ interface Handoff {
   threadTs: string | null
   mentioned: boolean
   fault: Fault
-  /** Read kind thread or channel, mentioned: the hand-off reads (L1); otherwise L2. */
+  /** A thread outside a DM, or a channel with a mention: the hand-off reads (L1); otherwise L2. */
   reads: boolean
   messageId: string
   response?: SlackHandoffResponse
@@ -343,7 +370,10 @@ interface ReadRecord {
 
 type Expected =
   | { kind: 'reply'; reason: SlackContextReadFailureReason }
-  | { kind: 'forward'; body: SlackChannelContextV1 }
+  | {
+      kind: 'forward'
+      body: Omit<SlackChannelContextV1, 'messages'> & { messages: UnnamedMessage[] }
+    }
 
 class Real {
   readonly als = new AsyncLocalStorage<ReadRecord>()
@@ -484,6 +514,7 @@ class Real {
   async observe(
     input: SlackContextReadInput,
     sources: SlackContextReadSources,
+    lookUpNames: SlackNameLookup,
     realRead: RealReadSlackContext
   ): Promise<SlackContextReadResult> {
     const jobMessageIds = this.job.getStore() ?? []
@@ -517,7 +548,7 @@ class Real {
       startedAt: this.tick(),
     }
     this.reads.push(read)
-    const result = await this.als.run(read, () => realRead(input, sources))
+    const result = await this.als.run(read, () => realRead(input, sources, lookUpNames))
     read.result = result
     read.endedAt = this.tick()
     return result
@@ -944,17 +975,14 @@ function reference(
     }
     return workspaceMembers.has(user) ? 'workspace_member' : null
   }
-  const entry = (
-    message: SlackContextRawMessage,
-    isRoot: boolean
-  ): SlackChannelContextMessageV1 => ({
+  const entry = (message: SlackContextRawMessage, isRoot: boolean): UnnamedMessage => ({
     ts: message.ts,
     author: authorOf(message)!,
     authorId: message.user as string,
     text: typeof message.text === 'string' ? message.text : '',
     ...(isRoot ? { root: true as const } : {}),
   })
-  const kept: SlackChannelContextMessageV1[] = []
+  const kept: UnnamedMessage[] = []
   let omittedOutside = 0
   const included = (message: SlackContextRawMessage) => authorOf(message) !== null
   if (root) {
@@ -1027,6 +1055,7 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       }
       if (ownReplies.length !== 0) violations.push(`L2 ${tag}: M-11 reply`)
       coverage.l2 += 1
+      if (!handoff.mentioned && handoff.channel !== 'D') coverage.l2Channel += 1
       continue
     }
     if (ownReads.length !== 1) {
@@ -1048,9 +1077,10 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       if (ownForwards.length !== 1) {
         violations.push(`L1 ${tag}: ${ownForwards.length} forwards`)
       } else {
-        if (!isDeepStrictEqual(ownForwards[0]!.channelContext, expected.body)) {
+        const body = handoff.mentioned ? expected.body : { ...expected.body, unmentioned: true }
+        if (!isDeepStrictEqual(withoutNames(ownForwards[0]!.channelContext), body)) {
           violations.push(
-            `S-a ${tag}: body ${JSON.stringify(ownForwards[0]!.channelContext)} != ${JSON.stringify(expected.body)}`
+            `S-a ${tag}: body ${JSON.stringify(ownForwards[0]!.channelContext)} != ${JSON.stringify(body)}`
           )
         }
         // B, unlinked, is a full workspace member (X-M12); these never are.
@@ -1073,6 +1103,7 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
         }
       }
       coverage.forwards += 1
+      if (!handoff.mentioned) coverage.unmentionedForwards += 1
       if (read.classifications.length === 0) coverage.noCandidates += 1
       if (expected.body.messages.some(message => message.author === 'workspace_member')) {
         coverage.workspaceMember += 1
@@ -1131,7 +1162,9 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
       if (ownForwards.length !== 0) violations.push(`S-c ${tag}: forwarded after a failed read`)
       if (ownReplies.length !== 1) {
         violations.push(`C-d ${tag}: ${ownReplies.length} M-11 replies`)
-      } else if (ownReplies[0]![1] !== slackContextFailureReplyText(expected.reason)) {
+      } else if (
+        ownReplies[0]![1] !== slackContextFailureReplyText(expected.reason, handoff.mentioned)
+      ) {
         violations.push(`L1 ${tag}: reply ${ownReplies[0]![1]} for ${expected.reason}`)
       }
       if (!processed.has(providerEventKey(handoff.eventId))) {
@@ -1143,6 +1176,7 @@ function violationsAtRest(real: Real, coverage: Coverage): string[] {
         )
       }
       coverage.replies.add(expected.reason)
+      if (!handoff.mentioned) coverage.unmentionedReplies += 1
       if (
         read.requests.some(request => request.retiredAtResolve && !request.rejected) ||
         (read.requests.length === 0 && read.adapterRetiredAtStart) ||
@@ -1285,8 +1319,10 @@ class MentionCommand implements Cmd {
     const isDm = this.channel === 'D'
     // Z has no thread root: every message there is top level.
     const mode = this.channel === 'Z' ? 'top' : this.mode
-    // An unmentioned message is a thread follow-up (S4); a DM is always mentioned.
-    const mentioned = isDm ? true : mode === 'top' ? true : this.mentioned
+    // The approval reader hands off no top-level channel message without a
+    // mention; one is sent here to show that it would not start a read.
+    const mentioned = this.mentioned
+    const reads = !isDm && (mode === 'thread' || mentioned)
     let threadTs: string | null = null
     if (!isDm) {
       const world = real.world.get(CHANNELS[this.channel])!
@@ -1309,8 +1345,8 @@ class MentionCommand implements Cmd {
       editTs: null,
       threadTs,
       mentioned,
-      fault: isDm || !mentioned ? 'none' : this.fault,
-      reads: mentioned && !isDm,
+      fault: reads ? this.fault : 'none',
+      reads,
       messageId: ts,
       deliveredAt: real.tick(),
     }
@@ -1546,6 +1582,11 @@ interface Coverage {
   forwards: number
   replies: Set<string>
   l2: number
+  /** Of those, top-level channel messages without a mention. */
+  l2Channel: number
+  /** Forwarded and failed reads of thread replies without a mention. */
+  unmentionedForwards: number
+  unmentionedReplies: number
   skipped: number
   r48: number
   r49: number
@@ -1644,6 +1685,9 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
       forwards: 0,
       replies: new Set(),
       l2: 0,
+      l2Channel: 0,
+      unmentionedForwards: 0,
+      unmentionedReplies: 0,
       skipped: 0,
       r48: 0,
       r49: 0,
@@ -1715,10 +1759,11 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
             method === 'usersInfo'
               ? real.slackUser(instanceId, args)
               : real.slackRead(instanceId, method, args)
-          observer.wrap = (input, sources, realRead) =>
+          observer.wrap = (input, sources, lookUpNames, realRead) =>
             real.observe(
               input as SlackContextReadInput,
               sources as SlackContextReadSources,
+              lookUpNames as SlackNameLookup,
               realRead as RealReadSlackContext
             )
           vi.stubGlobal('fetch', (url: string, init: RequestInit) => real.hostFetch(url, init))
@@ -1759,6 +1804,9 @@ describe('S25 · Slack context read, model-based (R48-R52)', () => {
     expect(coverage.runs).toBe(RUNS)
     expect(coverage.forwards).toBeGreaterThan(0)
     expect(coverage.l2).toBeGreaterThan(0)
+    expect(coverage.l2Channel).toBeGreaterThan(0)
+    expect(coverage.unmentionedForwards).toBeGreaterThan(0)
+    expect(coverage.unmentionedReplies).toBeGreaterThan(0)
     expect(coverage.r48).toBeGreaterThan(0)
     expect(coverage.r49).toBeGreaterThan(0)
     expect(coverage.r50).toBeGreaterThan(0)

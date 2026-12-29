@@ -4,6 +4,7 @@ import { ipKeyGenerator } from 'express-rate-limit'
 import { createHash } from 'node:crypto'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
+import type { K8sGateway } from '../../k8s.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { sendPasswordAdmissionError } from '../../middleware/passwordLoginAdmission.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
@@ -43,6 +44,7 @@ import {
   type MemberPasswordWorkLease,
   withMemberPasswordWorkLease,
 } from '../../services/directory/membership.js'
+import { readOpenChannelAgents } from '../../services/directory/newUserChannelGrants.js'
 import { setupInitialAdminWithDesktopWorkspace } from '../../services/initialAdminSetupService.js'
 import { memberRegistrationErrorResponse } from '../../services/memberRegistrationErrors.js'
 import { signAdminToken } from '../../utils/auth/adminAuthToken.js'
@@ -107,7 +109,7 @@ function publicAdminTokenRateLimits(routeName: string): [RequestHandler, Request
   return [perValue, perIp]
 }
 
-export function createAdminAuthRouter(): Router {
+export function createAdminAuthRouter(gateway: K8sGateway): Router {
   const router = Router()
 
   router.post('/admin/auth/login', async (req, res, next) => {
@@ -492,6 +494,10 @@ export function createAdminAuthRouter(): Router {
 
         const validation = await validateControlAdminInvitationToken(token, email)
         const passwordHash = await bcrypt.hash(password, 12)
+        // Read before the first commit below, so a failed read leaves nothing
+        // half done, and before a password work slot is taken. It follows the
+        // token validation: a refused token reads nothing.
+        const openChannelAgents = desktopAccess ? await readOpenChannelAgents(gateway) : []
         const completeInvitation = async (passwordWorkLease?: MemberPasswordWorkLease) => {
           const result = await completeControlAdminInvitation({
             email: validation.email,
@@ -507,7 +513,7 @@ export function createAdminAuthRouter(): Router {
           }
 
           const acceptedDesktopAccess = desktopAccess
-            ? await acceptInvitationById(validation.email, desktopAccess.id)
+            ? await acceptInvitationById(openChannelAgents, validation.email, desktopAccess.id)
             : null
           if (acceptedDesktopAccess && 'error' in acceptedDesktopAccess) {
             // The control-admin invitation is already committed. A failed desktop

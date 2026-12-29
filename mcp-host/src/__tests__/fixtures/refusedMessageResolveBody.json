@@ -1,0 +1,17 @@
+{
+  "providerIdentity": {
+    "medium": "slack",
+    "providerUserId": "U0FIXTUREUSER",
+    "providerWorkspaceId": "T0FIXTURE",
+    "providerChannelId": "C0FIXTURE",
+    "providerTarget": {
+      "hostRef": "test-host",
+      "communicationChannelNamespace": "channels",
+      "communicationChannelName": "slack-a"
+    }
+  },
+  "message": {
+    "id": "1764500000.000100",
+    "text": "Can you send me the invoice list for March?"
+  }
+}

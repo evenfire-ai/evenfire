@@ -43,6 +43,25 @@ describe('DualConversationStore — dual-write parity', () => {
     }
   })
 
+  it('forwards the pending approval id of a cancelled turn to both stores', async () => {
+    const sqlite = makeSqliteStore({ cacheSize: 4 })
+    try {
+      const memory = new InMemoryConversationStore()
+      const dual = new DualConversationStore(memory, sqlite.store)
+      const manager = new ConversationManager(dual)
+      const conv = await manager.getOrCreate('u-1:rpc:a:default')
+      const memoryCancel = vi.spyOn(memory, 'persistTurnCancel')
+      const sqliteCancel = vi.spyOn(sqlite.store, 'persistTurnCancel')
+
+      await dual.persistTurnCancel(conv, 'req-x')
+
+      expect(memoryCancel).toHaveBeenCalledWith(conv, 'req-x')
+      expect(sqliteCancel).toHaveBeenCalledWith(conv, 'req-x')
+    } finally {
+      await sqlite.shutdown()
+    }
+  })
+
   it('reads come from the memory store (canonical during validation)', async () => {
     const sqlite = makeSqliteStore({ cacheSize: 4 })
     try {

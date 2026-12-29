@@ -6,12 +6,14 @@ export async function readCommunicationChannelOrNull<T extends object>(params: {
   gateway: K8sGateway
   channelName: string
   channelNamespace: string
+  signal?: AbortSignal
 }): Promise<T | null> {
   try {
     return (await params.gateway.getResource(
       'communicationchannels',
       params.channelName,
-      params.channelNamespace
+      params.channelNamespace,
+      ...(params.signal ? ([params.signal] as const) : [])
     )) as T
   } catch (err) {
     if (extractK8sStatus(err) === 404) return null
@@ -27,8 +29,8 @@ export type CommunicationChannelOwnerReadOutcome =
   | { kind: 'not_found' }
   /** The CommunicationChannel exists and its `spec.hostRef` is missing, not a string or blank. */
   | { kind: 'no_owner' }
-  /** The trimmed `spec.hostRef`. */
-  | { kind: 'owner'; owner: string }
+  /** The trimmed `spec.hostRef`, and the `metadata.uid` of the same read. */
+  | { kind: 'owner'; owner: string; uid: string | undefined }
 
 /**
  * Whether a CommunicationChannel ref is exactly `namespace/name` without
@@ -46,19 +48,24 @@ export function isCommunicationChannelRefWellFormed(communicationChannelRef: str
 export async function readCommunicationChannelOwner(params: {
   gateway: K8sGateway
   communicationChannelRef: string
+  signal?: AbortSignal
 }): Promise<CommunicationChannelOwnerReadOutcome> {
   if (!isCommunicationChannelRefWellFormed(params.communicationChannelRef)) {
     return { kind: 'malformed' }
   }
   const parts = params.communicationChannelRef.split('/')
-  const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
+  const channel = await readCommunicationChannelOrNull<{
+    metadata?: { uid?: string }
+    spec?: { hostRef?: unknown }
+  }>({
     gateway: params.gateway,
     channelName: parts[1],
     channelNamespace: parts[0],
+    signal: params.signal,
   })
   if (channel === null) return { kind: 'not_found' }
   const owner = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
-  return owner === '' ? { kind: 'no_owner' } : { kind: 'owner', owner }
+  return owner === '' ? { kind: 'no_owner' } : { kind: 'owner', owner, uid: channel.metadata?.uid }
 }
 
 /** Whether the CommunicationChannel `ns/name` exists and its `spec.hostRef` is `hostRef`, read live. */

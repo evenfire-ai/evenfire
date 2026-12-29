@@ -242,6 +242,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
       ...(input.providerTarget ? { providerTarget: input.providerTarget } : {}),
     }
     const result = await recordProviderApprovalDecision({
+      serviceUrl: null,
       approvalRequestId: input.setup.approvalRequestId,
       decision: input.decision ?? 'approve',
       caller: input.claims ?? input.setup.claims,

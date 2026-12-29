@@ -15,6 +15,7 @@ import type { ProviderDraft } from '@components/CommunicationChannelProviderSetu
 import { ToastProvider } from '@components/Toast'
 import CreateCommunicationChannelPage from '../../app/communication-channels/new/page'
 import * as api from '../../lib/api'
+import { storedChannelAccess } from '../../lib/communicationChannelAccess'
 import {
   buildCommunicationChannelSpec,
   createCommunicationChannelDraft,
@@ -47,7 +48,7 @@ vi.mock('../../lib/api', async () => {
     apiGet: vi.fn().mockResolvedValue({ items: [{ metadata: { name: 'agent-a' } }] }),
     apiSend: vi.fn().mockResolvedValue({}),
     getAgentTeams: vi.fn().mockResolvedValue({ items: [] }),
-    getAgentUsers: vi.fn().mockResolvedValue({ items: [] }),
+    getAgentUsers: vi.fn().mockResolvedValue({ items: [], activeMembersWithoutAgent: 2 }),
   }
 })
 
@@ -75,6 +76,8 @@ function slackChannel(slackSettings: Record<string, unknown>): CommunicationChan
   }
 }
 
+const ACCESS = storedChannelAccess(slackChannel({}))
+
 describe('edit draft round trip', () => {
   it('writes a stored list back unchanged on a save that does not touch it', () => {
     const draft = createCommunicationChannelDraft(
@@ -82,7 +85,7 @@ describe('edit draft round trip', () => {
     )
     expect(draft.slackReadableExternalBots).toEqual(STORED)
 
-    const spec = buildCommunicationChannelSpec(draft)
+    const spec = buildCommunicationChannelSpec(draft, ACCESS)
     expect(spec.slackSettings).toEqual({
       botHandle: 'Support',
       replyInThreads: true,
@@ -96,18 +99,18 @@ describe('edit draft round trip', () => {
     )
     expect(draft.slackReadableExternalBots).toEqual([])
     // Witness: the Slack settings are written, without the list.
-    expect(buildCommunicationChannelSpec(draft).slackSettings).toEqual({
+    expect(buildCommunicationChannelSpec(draft, ACCESS).slackSettings).toEqual({
       botHandle: 'Support',
       replyInThreads: true,
     })
 
     const edited = { ...draft, slackReadableExternalBots: [' U0READBOT01 ', '', 'W0READBOT02'] }
-    expect(buildCommunicationChannelSpec(edited).slackSettings?.readableExternalBots).toEqual(
-      STORED
-    )
+    expect(
+      buildCommunicationChannelSpec(edited, ACCESS).slackSettings?.readableExternalBots
+    ).toEqual(STORED)
 
     const emptied = { ...draft, slackReadableExternalBots: ['', '  '] }
-    expect(buildCommunicationChannelSpec(emptied).slackSettings).toEqual({
+    expect(buildCommunicationChannelSpec(emptied, ACCESS).slackSettings).toEqual({
       botHandle: 'Support',
       replyInThreads: true,
     })
@@ -244,6 +247,8 @@ describe('create page', () => {
   it('sends the list in slackSettings.readableExternalBots', async () => {
     await fillSlackProviderStep('U0READBOT01\n\n W0READBOT02 ')
     fireEvent.click(await screen.findByRole('button', { name: 'Create channel' }))
+    // A new channel is open to everyone, so creating it asks first.
+    fireEvent.click(await screen.findByRole('button', { name: 'Create and give access' }))
 
     await waitFor(() => expect(api.apiSend).toHaveBeenCalled())
     const [, , body] = vi.mocked(api.apiSend).mock.calls[0] as [

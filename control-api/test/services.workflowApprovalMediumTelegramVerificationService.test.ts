@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { pool, withTransaction } from '../src/db.js'
+import { withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { ResourceService } from '../src/services/resourceService.js'
 import {
@@ -11,14 +11,22 @@ import {
   TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
+  readTelegramCommunicationChannelAccess,
   telegramApprovalTargetIdOrNull,
   telegramProviderEventCodeHash,
-  userCanAccessTelegramCommunicationChannel,
 } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
+const mockedQuery = vi.hoisted(() => vi.fn())
+
 vi.mock('../src/db.js', () => ({
-  pool: { query: vi.fn() },
+  pool: {
+    // Nobody here is excluded; every other statement goes to the double.
+    query: async (sql: string, params?: unknown[]) =>
+      sql.includes('FROM external_channel_exclusions')
+        ? { rows: [], rowCount: 0 }
+        : mockedQuery(sql, params),
+  },
   withTransaction: vi.fn(),
 }))
 
@@ -28,7 +36,6 @@ vi.mock('../src/services/directory/index.js', () => ({
   listTeams: vi.fn(),
 }))
 
-const mockedQuery = vi.mocked(pool.query) as ReturnType<typeof vi.fn>
 const mockedWithTransaction = vi.mocked(withTransaction)
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
@@ -224,10 +231,13 @@ describe('Telegram workflow approval medium verification', () => {
       channelNamespace: 'channels',
     }
 
-    await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(true)
+    await expect(readTelegramCommunicationChannelAccess(input)).resolves.toEqual({ allowed: true })
 
     mockedGetUserAgents.mockResolvedValueOnce({ userId: 'user-1', agentNames: [] })
-    await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(false)
+    await expect(readTelegramCommunicationChannelAccess(input)).resolves.toEqual({
+      allowed: false,
+      accessRefusal: 'agent_missing',
+    })
   })
 
   it('a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
@@ -241,19 +251,19 @@ describe('Telegram workflow approval medium verification', () => {
       channelNamespace: 'channels',
     }
 
-    await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(true)
+    await expect(readTelegramCommunicationChannelAccess(input)).resolves.toEqual({ allowed: true })
 
     gateway.failGetResource(
       'communicationchannels',
       Object.assign(new Error('apiserver unavailable'), { statusCode: 503 })
     )
-    await expect(userCanAccessTelegramCommunicationChannel(input)).rejects.toMatchObject({
+    await expect(readTelegramCommunicationChannelAccess(input)).rejects.toMatchObject({
       statusCode: 503,
     })
 
     await expect(
-      userCanAccessTelegramCommunicationChannel({ ...input, channelName: 'missing-telegram' })
-    ).resolves.toBe(false)
+      readTelegramCommunicationChannelAccess({ ...input, channelName: 'missing-telegram' })
+    ).resolves.toEqual({ allowed: false, accessRefusal: null })
   })
 
   it('only a missing channel means not linked', async () => {
@@ -270,8 +280,8 @@ describe('Telegram workflow approval medium verification', () => {
       throw Object.assign(new Error('HTTP-Code: 404 Message: not found'), { code: 404 })
     })
     await expect(
-      userCanAccessTelegramCommunicationChannel(accessInput(missing.gateway))
-    ).resolves.toBe(false)
+      readTelegramCommunicationChannelAccess(accessInput(missing.gateway))
+    ).resolves.toEqual({ allowed: false, accessRefusal: null })
     expect(missing.getResource).toHaveBeenCalledTimes(1)
     expect(missing.customApi.getNamespacedCustomObject).toHaveBeenCalledTimes(1)
 
@@ -282,7 +292,7 @@ describe('Telegram workflow approval medium verification', () => {
       throw serverError
     })
     await expect(
-      userCanAccessTelegramCommunicationChannel(accessInput(unavailable.gateway))
+      readTelegramCommunicationChannelAccess(accessInput(unavailable.gateway))
     ).rejects.toBe(serverError)
     expect(unavailable.getResource).toHaveBeenCalledTimes(1)
 
@@ -291,13 +301,13 @@ describe('Telegram workflow approval medium verification', () => {
       throw timeout
     })
     await expect(
-      userCanAccessTelegramCommunicationChannel(accessInput(timedOut.gateway))
+      readTelegramCommunicationChannelAccess(accessInput(timedOut.gateway))
     ).rejects.toBe(timeout)
     expect(timedOut.getResource).toHaveBeenCalledTimes(1)
 
     const outsideNamespace = gatewayOverCustomApi(async () => ({}))
     await expect(
-      userCanAccessTelegramCommunicationChannel(accessInput(outsideNamespace.gateway, 'other-ns'))
+      readTelegramCommunicationChannelAccess(accessInput(outsideNamespace.gateway, 'other-ns'))
     ).rejects.toThrow('Namespace not allowed: other-ns')
     expect(outsideNamespace.getResource).toHaveBeenCalledTimes(1)
     expect(outsideNamespace.customApi.getNamespacedCustomObject).not.toHaveBeenCalled()

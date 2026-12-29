@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
 import {
+  type ChannelAccessState,
+  type StoredChannelAccess,
+  accessAfterAcceptedSave,
+  buildAccessChange,
+  changeAccessAgent,
+  giveAccessToSubject,
+  hasAccessEdits,
+  opensAgentToEveryone,
+  resetChannelAccess,
+  startAccessList,
+  storedChannelAccess,
+} from '../communicationChannelAccess'
+import {
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
@@ -17,6 +30,13 @@ function channel(overrides: CommunicationChannelItem): CommunicationChannelItem 
     },
     ...overrides,
   }
+}
+
+const ACCESS: StoredChannelAccess = {
+  hostRef: 'chatllm',
+  mode: 'members',
+  users: [],
+  teams: [],
 }
 
 describe('communication channel edit helpers', () => {
@@ -90,9 +110,9 @@ describe('communication channel edit helpers', () => {
     expect(draft.slackBotHandleFromAnnotation).toBe(true)
     expect(hasSlackProviderConfig(draft)).toBe(false)
     expect(communicationChannelInitialTab(item)).toBe('slack')
-    expect(buildCommunicationChannelSpec(draft)).toEqual({
+    expect(buildCommunicationChannelSpec(draft, ACCESS)).toEqual({
       hostRef: 'chatllm',
-      access: { users: [], teams: [] },
+      access: { mode: 'members', users: [], teams: [] },
     })
   })
 
@@ -115,10 +135,10 @@ describe('communication channel edit helpers', () => {
     )
 
     expect(draft.slackBotHandle).toBe('Evenfire')
-    const spec = buildCommunicationChannelSpec(draft)
+    const spec = buildCommunicationChannelSpec(draft, ACCESS)
     // Witness: the spec was built with the Telegram provider.
     expect(spec.hostRef).toBe('chatllm')
-    expect(spec.access).toEqual({ users: [], teams: [] })
+    expect(spec.access).toEqual({ mode: 'members', users: [], teams: [] })
     expect(spec.telegram).toEqual([])
     expect(spec.telegramSettings?.botHandle).toBe('@ops_bot')
     expect(spec).not.toHaveProperty('slack')
@@ -138,7 +158,7 @@ describe('communication channel edit helpers', () => {
     )
     expect(withGroups.slackBotHandleFromAnnotation).toBe(true)
     expect(hasSlackProviderConfig(withGroups)).toBe(true)
-    const groupsSpec = buildCommunicationChannelSpec(withGroups)
+    const groupsSpec = buildCommunicationChannelSpec(withGroups, ACCESS)
     expect(groupsSpec.slack).toEqual([group])
     expect(groupsSpec.slackSettings?.botHandle).toBe('Evenfire')
 
@@ -151,7 +171,7 @@ describe('communication channel edit helpers', () => {
     )
     expect(withWorkspace.slackBotHandleFromAnnotation).toBe(true)
     expect(hasSlackProviderConfig(withWorkspace)).toBe(true)
-    const workspaceSpec = buildCommunicationChannelSpec(withWorkspace)
+    const workspaceSpec = buildCommunicationChannelSpec(withWorkspace, ACCESS)
     expect(workspaceSpec.slackSettings?.botHandle).toBe('Evenfire')
     expect(workspaceSpec.slackSettings?.workspaceId).toBe('T1')
 
@@ -165,7 +185,7 @@ describe('communication channel edit helpers', () => {
     )
     const typed = { ...labelOnly, slackBotHandleFromAnnotation: false }
     expect(hasSlackProviderConfig(typed)).toBe(true)
-    expect(buildCommunicationChannelSpec(typed).slackSettings?.botHandle).toBe('Evenfire')
+    expect(buildCommunicationChannelSpec(typed, ACCESS).slackSettings?.botHandle).toBe('Evenfire')
   })
 
   it('counts a Slack bot handle that came from the spec, not the annotation', () => {
@@ -183,7 +203,7 @@ describe('communication channel edit helpers', () => {
     expect(draft.slackBotHandle).toBe('Evenfire')
     expect(draft.slackBotHandleFromAnnotation).toBe(false)
     expect(hasSlackProviderConfig(draft)).toBe(true)
-    expect(buildCommunicationChannelSpec(draft).slackSettings?.botHandle).toBe('Evenfire')
+    expect(buildCommunicationChannelSpec(draft, ACCESS).slackSettings?.botHandle).toBe('Evenfire')
   })
 
   it('keeps the Slack settings of a label-seeded channel whose spec carries them (R3-M2)', () => {
@@ -208,7 +228,7 @@ describe('communication channel edit helpers', () => {
     expect(draft.slackSettingsPersisted).toBe(true)
     expect(hasSlackSpecConfig(draft)).toBe(true)
     expect(hasSlackProviderConfig(draft)).toBe(false)
-    const spec = buildCommunicationChannelSpec(draft)
+    const spec = buildCommunicationChannelSpec(draft, ACCESS)
     expect(spec.slack).toEqual([])
     expect(spec.slackSettings).toEqual({
       botHandle: 'Evenfire',
@@ -233,38 +253,39 @@ describe('communication channel edit helpers', () => {
     expect(draft.slackBotHandle).toBe('Evenfire')
     expect(draft.slackSettingsPersisted).toBe(false)
     expect(hasSlackSpecConfig(draft)).toBe(false)
-    expect(buildCommunicationChannelSpec(draft)).toEqual({
+    expect(buildCommunicationChannelSpec(draft, ACCESS)).toEqual({
       hostRef: 'chatllm',
-      access: { users: [], teams: [] },
+      access: { mode: 'members', users: [], teams: [] },
     })
   })
 
   it('omits inactive provider settings from the saved spec', () => {
-    const spec = buildCommunicationChannelSpec({
-      accessTeamIds: [],
-      email: [],
-      accessUserIds: ['user-1'],
-      hostRef: ' chatllm ',
-      slack: [],
-      slackBotHandle: 'Eventfire Test App',
-      slackReplyOnlyWhenMentioned: false,
-      slackReplyInThreads: false,
-      slackReadableExternalBots: [],
-      slackSettingsPersisted: false,
-      slackWorkspaceId: '',
-      teams: [],
-      teamsAppName: '',
-      teamsAppId: '',
-      teamsTenantId: '',
-      teamsReplyOnlyWhenMentioned: false,
-      telegram: [],
-      telegramBotHandle: '',
-      telegramReplyOnlyWhenMentioned: false,
-    })
+    const spec = buildCommunicationChannelSpec(
+      {
+        email: [],
+        slack: [],
+        slackBotHandle: 'Eventfire Test App',
+        slackReplyOnlyWhenMentioned: false,
+        slackReplyInThreads: false,
+        slackReadableExternalBots: [],
+        slackSettingsPersisted: false,
+        slackWorkspaceId: '',
+        teams: [],
+        teamsAppName: '',
+        teamsAppId: '',
+        teamsTenantId: '',
+        teamsReplyOnlyWhenMentioned: false,
+        telegram: [],
+        telegramBotHandle: '',
+        telegramReplyOnlyWhenMentioned: false,
+      },
+      { ...ACCESS, hostRef: ' chatllm ', users: ['user-1'] }
+    )
 
     expect(spec).toEqual({
       hostRef: 'chatllm',
       access: {
+        mode: 'members',
         users: ['user-1'],
         teams: [],
       },
@@ -278,31 +299,32 @@ describe('communication channel edit helpers', () => {
   })
 
   it('does not save providers that only have default boolean settings', () => {
-    const spec = buildCommunicationChannelSpec({
-      accessTeamIds: [],
-      email: [],
-      accessUserIds: ['user-1'],
-      hostRef: 'chatllm',
-      slack: [],
-      slackBotHandle: '',
-      slackReplyOnlyWhenMentioned: true,
-      slackReplyInThreads: true,
-      slackReadableExternalBots: [],
-      slackSettingsPersisted: false,
-      slackWorkspaceId: '',
-      teams: [],
-      teamsAppName: '',
-      teamsAppId: '',
-      teamsTenantId: '',
-      teamsReplyOnlyWhenMentioned: true,
-      telegram: [],
-      telegramBotHandle: '',
-      telegramReplyOnlyWhenMentioned: true,
-    })
+    const spec = buildCommunicationChannelSpec(
+      {
+        email: [],
+        slack: [],
+        slackBotHandle: '',
+        slackReplyOnlyWhenMentioned: true,
+        slackReplyInThreads: true,
+        slackReadableExternalBots: [],
+        slackSettingsPersisted: false,
+        slackWorkspaceId: '',
+        teams: [],
+        teamsAppName: '',
+        teamsAppId: '',
+        teamsTenantId: '',
+        teamsReplyOnlyWhenMentioned: true,
+        telegram: [],
+        telegramBotHandle: '',
+        telegramReplyOnlyWhenMentioned: true,
+      },
+      { ...ACCESS, users: ['user-1'] }
+    )
 
     expect(spec).toEqual({
       hostRef: 'chatllm',
       access: {
+        mode: 'members',
         users: ['user-1'],
         teams: [],
       },
@@ -329,7 +351,7 @@ describe('spec fields the edit page does not model', () => {
       },
     })
 
-    const spec = buildCommunicationChannelSpec(createCommunicationChannelDraft(item))
+    const spec = buildCommunicationChannelSpec(createCommunicationChannelDraft(item), ACCESS)
 
     expect(spec.email).toEqual(emailGroups)
   })
@@ -347,7 +369,7 @@ describe('spec fields the edit page does not model', () => {
       },
     })
 
-    const spec = buildCommunicationChannelSpec(createCommunicationChannelDraft(item))
+    const spec = buildCommunicationChannelSpec(createCommunicationChannelDraft(item), ACCESS)
 
     expect('email' in spec).toBe(false)
   })
@@ -364,9 +386,113 @@ describe('spec fields the edit page does not model', () => {
     })
 
     const draft = createCommunicationChannelDraft(item)
-    const spec = buildCommunicationChannelSpec({ ...draft, telegramBotHandle: '@new' })
+    const spec = buildCommunicationChannelSpec({ ...draft, telegramBotHandle: '@new' }, ACCESS)
 
     expect(spec.telegramSettings?.botHandle).toBe('@new')
     expect(spec.email).toEqual(emailGroups)
+  })
+})
+
+describe('the access of a save', () => {
+  const HOLDERS = { users: ['u1', 'u2'], teams: ['t1'] }
+  const list = (users: string[]): StoredChannelAccess => ({ ...ACCESS, users, teams: ['t1'] })
+  const open = (users: string[]): StoredChannelAccess => ({ ...list(users), mode: 'workspace' })
+  const startIn = (state: ChannelAccessState) =>
+    startAccessList({ ...state, mode: 'members' }, HOLDERS)
+
+  it('reads a missing or unknown mode as a list', () => {
+    const access = { users: ['u1'], teams: [] }
+    const read = (mode?: string) =>
+      storedChannelAccess({ spec: { access: { ...access, mode } } } as CommunicationChannelItem)
+    expect(read().mode).toBe('members')
+    expect(read('other').mode).toBe('members')
+    expect(read('workspace').mode).toBe('workspace')
+  })
+
+  it.each<{
+    edit: string
+    from: StoredChannelAccess
+    change: (state: ChannelAccessState) => ChannelAccessState
+    access: object | undefined
+    grants?: string[]
+    stored: Partial<StoredChannelAccess>
+    event: boolean
+  }>([
+    {
+      edit: 'nothing',
+      from: list(['u1']),
+      change: state => state,
+      access: undefined,
+      stored: list(['u1']),
+      event: false,
+    },
+    {
+      edit: 'the same list in another order',
+      from: list(['u1', 'u2']),
+      change: state => ({ ...state, users: ['u2', 'u1'] }),
+      access: undefined,
+      stored: list(['u1', 'u2']),
+      event: false,
+    },
+    {
+      edit: 'the list',
+      from: list(['u1']),
+      change: state => ({ ...state, users: [] }),
+      access: { mode: 'members', users: [], teams: ['t1'] },
+      stored: list([]),
+      event: false,
+    },
+    {
+      edit: 'a mark only',
+      from: list(['u9']),
+      change: state => giveAccessToSubject(state, 'user', 'u9'),
+      access: { mode: 'members', users: ['u9'], teams: ['t1'] },
+      grants: ['u9'],
+      stored: list(['u9']),
+      event: false,
+    },
+    {
+      edit: 'opening a list channel, with a mark left from the list',
+      from: list(['u9']),
+      change: state => ({ ...giveAccessToSubject(state, 'user', 'u9'), mode: 'workspace' }),
+      access: { mode: 'workspace' },
+      stored: open(['u9']),
+      event: true,
+    },
+    {
+      edit: 'moving an open channel to another agent',
+      from: open(['u1']),
+      change: state => changeAccessAgent(state, 'other'),
+      access: { mode: 'workspace' },
+      stored: { hostRef: 'other', mode: 'workspace', users: [], teams: [] },
+      event: true,
+    },
+    {
+      edit: 'restricting an open channel that still stores a list',
+      from: open(['u9']),
+      change: startIn,
+      access: { mode: 'members', ...HOLDERS },
+      stored: { ...ACCESS, ...HOLDERS },
+      event: false,
+    },
+    {
+      edit: 'opening, another agent and back',
+      from: list(['u1']),
+      change: state =>
+        changeAccessAgent(changeAccessAgent({ ...state, mode: 'workspace' }, 'other'), 'chatllm'),
+      access: { mode: 'workspace' },
+      stored: open(['u1']),
+      event: true,
+    },
+  ])('edit: $edit', ({ from, change, access, grants, stored, event }) => {
+    const state = change(resetChannelAccess(from, false))
+    expect(hasAccessEdits(state)).toBe(access !== undefined)
+    expect(buildAccessChange(state)).toEqual(
+      access === undefined
+        ? {}
+        : { base: from, access, ...(grants ? { grantUsers: grants, grantTeams: [] } : {}) }
+    )
+    expect(accessAfterAcceptedSave(state)).toEqual(stored)
+    expect(opensAgentToEveryone(state)).toBe(event)
   })
 })

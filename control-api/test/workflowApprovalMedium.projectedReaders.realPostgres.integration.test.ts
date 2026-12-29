@@ -422,6 +422,12 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
   function profileApp() {
     const app = express()
     app.use(express.json())
+    app.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = {
+        sub: 'administrator-fixture',
+      }
+      next()
+    })
     app.use(createAdminUsersRouter(gateway))
     app.use(createExternalWorkflowApprovalMediumsRouter(gateway))
     app.use(createExternalNotificationsRouter())

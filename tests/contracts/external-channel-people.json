@@ -1,0 +1,70 @@
+{
+  "linkedPeople": {
+    "items": [
+      {
+        "userId": "3b1f6c20-0000-4000-8000-000000000001",
+        "name": "Person One",
+        "email": "one@example.com",
+        "medium": "slack",
+        "providerWorkspaceId": "T0EXAMPLE",
+        "providerAccountId": "U0EXAMPLE1",
+        "linkedBy": "email",
+        "linkedSince": "2026-12-18T12:00:00.000Z"
+      },
+      {
+        "userId": "3b1f6c20-0000-4000-8000-000000000001",
+        "name": "Person One",
+        "email": "one@example.com",
+        "medium": "telegram",
+        "providerWorkspaceId": null,
+        "providerAccountId": "7001",
+        "linkedBy": "code",
+        "linkedSince": "2026-12-17T12:00:00.000Z"
+      },
+      {
+        "userId": "3b1f6c20-0000-4000-8000-000000000002",
+        "name": "Person Two",
+        "email": "two@example.com",
+        "medium": "teams",
+        "providerWorkspaceId": "3b1f6c20-0000-4000-8000-0000000000aa",
+        "providerAccountId": "3b1f6c20-0000-4000-8000-0000000000c2",
+        "linkedBy": "code",
+        "linkedSince": "2026-12-16T12:00:00.000Z"
+      }
+    ],
+    "more": false
+  },
+  "unlinkedSenders": {
+    "items": [
+      {
+        "medium": "slack",
+        "providerWorkspaceId": "T0EXAMPLE",
+        "providerAccountId": "U0EXAMPLE7",
+        "outcome": "no_user_match",
+        "matchedUser": null,
+        "lastSeenAt": "2026-12-22T12:00:00.000Z"
+      },
+      {
+        "medium": "slack",
+        "providerWorkspaceId": "T0EXAMPLE",
+        "providerAccountId": "U0EXAMPLE8",
+        "outcome": "match_denied",
+        "matchedUser": {
+          "userId": "3b1f6c20-0000-4000-8000-000000000002",
+          "name": "Person Two",
+          "email": "two@example.com"
+        },
+        "lastSeenAt": "2026-12-21T12:00:00.000Z"
+      },
+      {
+        "medium": "teams",
+        "providerWorkspaceId": "3b1f6c20-0000-4000-8000-0000000000aa",
+        "providerAccountId": "3b1f6c20-0000-4000-8000-0000000000c9",
+        "outcome": "provider_only",
+        "matchedUser": null,
+        "lastSeenAt": "2026-12-20T12:00:00.000Z"
+      }
+    ],
+    "more": false
+  }
+}
