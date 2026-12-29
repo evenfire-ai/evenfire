@@ -31,9 +31,6 @@ const currentUser: Me = {
   id: 'user-1',
   email: 'josue@example.com',
   name: 'Josue',
-  role: 'member',
-  teamId: null,
-  teamName: null,
   profile: {
     displayName: 'Josue',
     channels: {

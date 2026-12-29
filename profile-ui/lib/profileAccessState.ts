@@ -1,5 +1,5 @@
 import type { ApprovalChannelTarget } from '../app/types/approvalChannels'
-import type { ManageableTeam, Role } from '../app/types/profile'
+import type { ManageableTeam } from '../app/types/profile'
 import { readProfileAccessCache } from './profileAccess'
 
 export type ProfileAccessDataState = {
@@ -7,15 +7,19 @@ export type ProfileAccessDataState = {
   approvalTargetsError: boolean
   approvalTargetsLoading: boolean
   manageableTeams: ManageableTeam[]
+  /** The last answer was a failure. It stays set while a retry is pending. */
   manageableTeamsError: boolean
   manageableTeamsLoading: boolean
 }
 
+/**
+ * Whether to offer the member pages. A failed list says nothing about the user's teams, so it
+ * must not hide them from an administrator; the server authorizes every call behind them.
+ */
 export function canManageMembersForAccess(
-  role: Role | null | undefined,
-  manageableTeams: ManageableTeam[]
+  access: Pick<ProfileAccessDataState, 'manageableTeams' | 'manageableTeamsError'>
 ): boolean {
-  return role === 'admin' || role === 'inviter' || manageableTeams.length > 0
+  return access.manageableTeams.length > 0 || access.manageableTeamsError
 }
 
 export function profileAccessStateForUser(userId: string): ProfileAccessDataState {

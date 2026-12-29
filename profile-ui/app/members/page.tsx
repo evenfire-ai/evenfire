@@ -36,7 +36,8 @@ export default function MembersPage() {
   const router = useRouter()
   const { authState } = useAuth()
   const { confirm, confirmDialog } = useConfirmDialog()
-  const { manageableTeams, refreshManageableTeams } = useProfileAccess()
+  const { manageableTeams, manageableTeamsError, manageableTeamsLoading, refreshManageableTeams } =
+    useProfileAccess()
   const { showToast } = useToast()
   const [state, setState] = useState<LoadState>('loading')
   const [members, setMembers] = useState<ManagedMember[]>([])
@@ -44,6 +45,8 @@ export default function MembersPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const currentUserId = authState.me?.id || ''
+  const managesNoTeam =
+    !manageableTeamsLoading && !manageableTeamsError && manageableTeams.length === 0
   const invitationSort = useTableSort<ManagedPendingInvitation, 'email' | 'teams' | 'expires'>({
     rows: invitations,
     defaultKey: 'email' as const,
@@ -178,7 +181,7 @@ export default function MembersPage() {
 
           {error ? <div className="message message--error">{error}</div> : null}
 
-          {state !== 'loading' && manageableTeams.length === 0 ? (
+          {state !== 'loading' && managesNoTeam ? (
             <div className="message message--plain">
               No member-management permissions available.
             </div>

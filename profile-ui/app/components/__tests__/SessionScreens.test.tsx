@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import DesktopSetupPage from '../../desktop-setup/page'
+import InviteMemberPage from '../../members/invite/page'
+import MembersPage from '../../members/page'
 import { SettingsContent } from '../../settings/SettingsContent'
 import {
   type Answer,
@@ -37,6 +39,8 @@ vi.mock('next/link', () => ({
 const LOGIN = 'Sign in with your Evenfire account credentials.'
 const UNAVAILABLE = 'Profile is temporarily unavailable'
 const LIST = 'GET /members/manageable-teams'
+const NO_PERMISSIONS = 'No member-management permissions available.'
+const NO_TEAMS = 'No teams are available for your current permissions.'
 const PASSWORD_INCORRECT = 'Current password is incorrect.'
 const PASSWORD_NOT_CHANGED =
   'Your password was not changed. Check your current password and try again.'
@@ -526,5 +530,167 @@ describe('editing the profile in Settings', () => {
     expect(screen.queryByText(message)).toBeNull()
     click('Edit')
     expect(screen.queryByText(message)).toBeNull()
+  })
+})
+
+const menu = () => {
+  if (screen.queryByRole('link', { name: 'Members' })) return 'visible'
+  return document.querySelector('.cu-sidebar__item--loading') ? 'loading' : 'hidden'
+}
+
+describe('the Members entry of the menu', () => {
+  async function openChannels(list: Step[], me: Step = edge('meWithoutTeam')) {
+    nav.path = '/channels'
+    network({ 'GET /me': [me], [LIST]: list })
+    const app = openApp(<p>a page</p>)
+    await settle()
+    return app
+  }
+
+  it.each<[string, Answer, string]>([
+    ['with teams', lists.oneTeam, 'visible'],
+    ['without teams', lists.empty, 'hidden'],
+    ['that fails', lists.down, 'visible'],
+  ])('waits for the list and then follows a list %s', async (_name, answer, expected) => {
+    const list = held()
+    await openChannels([list.step])
+    expect(menu()).toBe('loading')
+    await list.release(answer)
+    expect(menu()).toBe(expected)
+  })
+
+  it('stays while a failed list is asked for again, until the answer decides', async () => {
+    const onEntering = held()
+    const onRefresh = held()
+    const app = await openChannels([lists.down, onEntering.step, onRefresh.step])
+    nav.path = '/members'
+    app.goTo(<MembersPage />)
+    await settle()
+    expect(menu()).toBe('visible')
+    await onEntering.release(lists.down)
+    expect(menu()).toBe('visible')
+
+    click('Refresh members')
+    await settle()
+    expect(menu()).toBe('visible')
+    await onRefresh.release(lists.empty)
+    expect(menu()).toBe('hidden')
+  })
+
+  it('does not show one user the late failure of the previous one', async () => {
+    const first = held()
+    await openSettings({
+      'GET /me': [edge('me'), edge('me'), meOfOther],
+      'PUT /me/profile': [edge('profileSaved')],
+      [LIST]: [first.step, lists.empty],
+    })
+    await saveProfile()
+    expect(menu()).toBe('hidden')
+    await first.release(lists.down)
+    expect(menu()).toBe('hidden')
+  })
+
+  it('asks to sign in when the list says that the session ended', async () => {
+    await openChannels([lists.ended])
+    expectLogin()
+  })
+
+  it('ignores the role the session carries', async () => {
+    expect(PAGE_USER).toMatchObject({ role: 'admin' })
+    await openChannels([lists.empty], edge('me'))
+    expect(menu()).toBe('hidden')
+  })
+})
+
+describe('the member pages', () => {
+  async function openMembers(routes: Record<string, Step[]>) {
+    nav.path = '/members'
+    network({ 'GET /me': [edge('meWithoutTeam')], ...routes })
+    const app = openApp(<MembersPage />)
+    await settle()
+    return app
+  }
+
+  async function goToTeamsStep() {
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Invitee' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'invitee@example.test' } })
+    click('Continue')
+    await settle()
+  }
+
+  async function openInvite(routes: Record<string, Step[]>) {
+    nav.path = '/members/invite'
+    network({ 'GET /me': [edge('meWithoutTeam')], ...routes })
+    openApp(<InviteMemberPage />)
+    await settle()
+    await goToTeamsStep()
+  }
+
+  it('show the failure of the list, not a lack of permissions', async () => {
+    await openMembers({ [LIST]: [lists.down] })
+    expect(screen.getByText('500 Internal Server Error')).toBeInTheDocument()
+    expect(screen.queryByText(NO_PERMISSIONS)).toBeNull()
+    expect(button('Invite member')).toBeDisabled()
+  })
+
+  it('do not mention permissions before the list answers', async () => {
+    const list = held()
+    await openMembers({ [LIST]: [list.step], 'GET /members': [lists.down] })
+    expect(screen.getByText('500 Internal Server Error')).toBeInTheDocument()
+    expect(screen.queryByText(NO_PERMISSIONS)).toBeNull()
+    await list.release(lists.empty)
+    expect(screen.getByText(NO_PERMISSIONS)).toBeInTheDocument()
+  })
+
+  it('mention permissions when the list is empty', async () => {
+    await openMembers({ [LIST]: [lists.empty] })
+    expect(screen.getByText(NO_PERMISSIONS)).toBeInTheDocument()
+  })
+
+  it('show the failure of the list in the invitation', async () => {
+    await openInvite({ [LIST]: [lists.down] })
+    expect(screen.getByText('Failed to load teams')).toBeInTheDocument()
+    expect(screen.queryByText(NO_TEAMS)).toBeNull()
+  })
+
+  it('mention permissions in the invitation when the list is empty', async () => {
+    await openInvite({ [LIST]: [lists.empty] })
+    expect(screen.getByText(NO_TEAMS)).toBeInTheDocument()
+    expect(screen.queryByText('Failed to load teams')).toBeNull()
+  })
+
+  it('show in the invitation that a failed list is loading again', async () => {
+    const retry = held()
+    const app = await openMembers({ [LIST]: [lists.down, retry.step] })
+    click('Refresh members')
+    nav.path = '/members/invite'
+    app.goTo(<InviteMemberPage />)
+    await settle()
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Invitee' } })
+    expect(screen.queryByText('Failed to load teams')).toBeNull()
+    await goToTeamsStep()
+    expect(screen.getByText('Loading teams...')).toBeInTheDocument()
+    expect(screen.queryByText('Failed to load teams')).toBeNull()
+    expect(screen.queryByText(NO_TEAMS)).toBeNull()
+    await retry.release(lists.oneTeam)
+    expect(screen.getByText('Teams')).toBeInTheDocument()
+  })
+
+  it.each<[string, string, ReactNode]>([
+    ['Settings', '/settings', <SettingsContent key="settings" />],
+    ['Members', '/members', <MembersPage key="members" />],
+  ])('%s looks the same with and without a team in the session', async (_name, path, page) => {
+    const screens: string[] = []
+    for (const me of [edge('me'), edge('meWithoutTeam')]) {
+      resetBrowser()
+      nav.path = path
+      network({ 'GET /me': [me] })
+      const { container } = openApp(page)
+      await waitFor(() => expect(menu()).toBe('visible'))
+      await settle()
+      screens.push(container.innerHTML)
+      cleanup()
+    }
+    expect(screens[1]).toBe(screens[0])
   })
 })

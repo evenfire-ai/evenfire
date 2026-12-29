@@ -52,9 +52,6 @@ const sessionMember: Me = {
   id: 'user-1',
   email: SESSION_EMAIL,
   name: 'Fixture Member',
-  role: 'member',
-  teamId: null,
-  teamName: null,
   profile: {
     displayName: 'Fixture Member',
     channels: {

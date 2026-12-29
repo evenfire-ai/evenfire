@@ -51,9 +51,6 @@ const member = {
   id: 'recovered-user',
   email: 'member@example.test',
   name: 'Member',
-  teamId: 'team-1',
-  teamName: 'Team One',
-  role: 'admin',
 }
 
 beforeEach(() => {

@@ -51,7 +51,6 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
       setAccessState(prev => ({
         ...(prev.userId === userId ? prev : { userId, ...profileAccessStateForUser(userId) }),
         manageableTeamsLoading: true,
-        manageableTeamsError: false,
       }))
       try {
         const teams = await requestManageableTeams(userId, options)
@@ -129,10 +128,7 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
       approvalTargets: currentAccessState.approvalTargets,
       approvalTargetsError: currentAccessState.approvalTargetsError,
       approvalTargetsLoading: currentAccessState.approvalTargetsLoading,
-      canManageMembers: canManageMembersForAccess(
-        authState.me?.role,
-        currentAccessState.manageableTeams
-      ),
+      canManageMembers: canManageMembersForAccess(currentAccessState),
       manageableTeams: currentAccessState.manageableTeams,
       manageableTeamsError: currentAccessState.manageableTeamsError,
       manageableTeamsLoading: currentAccessState.manageableTeamsLoading,
@@ -140,7 +136,6 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
       refreshManageableTeams,
     }),
     [
-      authState.me?.role,
       currentAccessState.approvalTargets,
       currentAccessState.approvalTargetsError,
       currentAccessState.approvalTargetsLoading,

@@ -34,9 +34,6 @@ function meFromPasswordLoginResponse(me: PasswordLoginResponse['me']): Me {
     email: me.email,
     name: me.name || undefined,
     picture: me.picture || undefined,
-    teamId: me.teamId,
-    teamName: me.teamName,
-    role: me.role,
     profile: {
       displayName: me.name || me.email,
       channels: {
