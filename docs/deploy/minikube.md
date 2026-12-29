@@ -778,22 +778,27 @@ To move such a profile back, check out the older branch and rebuild its images
 first. The images already on the profile come from the newer branch, and the
 migration after the wipe would bring the newer schema back with them. Then delete
 the floor, wipe, and redeploy. On a profile that builds its images
-(`make minikube-setup-local`):
+(`make minikube-setup-local`), these commands build the images, delete the floor,
+wipe the database, apply the manifests of the older branch, and restart the
+services that the reset did not restart. Each one runs only when the one before it
+worked:
 
 ```bash
-make minikube-build-images      # from the older branch, before the wipe
-kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor
-CONTROL_DB_RESET_PVC_UID=<uid> make minikube-db-reset
-make minikube-deploy-all        # the manifests of the older branch
-make minikube-restart-all       # the services the reset did not restart
+make minikube-build-images &&
+  kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor \
+    --ignore-not-found &&
+  CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-db-reset &&
+  make minikube-deploy-all &&
+  make minikube-restart-all
 ```
 
 On a profile that runs published images (the default), setup does this in one
 run: it pulls the images the older branch pins before it wipes.
 
 ```bash
-kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor
-CONTROL_DB_RESET_PVC_UID=<uid> make minikube-setup
+kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor \
+  --ignore-not-found &&
+  CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
 ```
 
 A damaged floor stops the same four commands, before anything is wiped or the
