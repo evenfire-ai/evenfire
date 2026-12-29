@@ -602,6 +602,16 @@ export class TaskExecutor {
     return this.conversation?.pending_approval
   }
 
+  /**
+   * The task that owns the open turn of this executor's conversation, which
+   * every task on the session key shares. The conversation's pending approval
+   * belongs to that task, since only the task that started the turn can
+   * suspend it.
+   */
+  get turnOwnerTaskId(): string | undefined {
+    return this.conversation?.activeTaskId
+  }
+
   private approvedToolCorrelation: { toolCallId: string; approvalRequestId: string } | undefined
 
   /**

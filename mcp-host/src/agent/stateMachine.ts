@@ -2344,23 +2344,23 @@ export class AgentStateMachine extends EventEmitter {
    * loop exits at its next checkpoint, and run()'s finally block handles
    * activeExecutors.delete — do NOT delete here.
    *
-   * Waiting-approval branch: the conversation has a pending approval whose
-   * approvalMap entry names this task, or is gone. When it names this task,
+   * Waiting-approval branch: the conversation has a pending approval that this
+   * task owns. Its approvalMap entry names the owner; when the entry is gone,
+   * the owner of the conversation's open turn does, since only the task that
+   * started the turn can suspend it. When the entry names this task,
    * executor.run() has already returned (suspended), so run()'s finally will
-   * NOT re-fire: we must do ALL cleanup here. The entry is gone while the
-   * approval is still being saved, and after a decision consumed it while its
-   * resume starts. run() or the resume is then still in flight, and abort()
-   * unwinds it.
+   * NOT re-fire: we must do ALL cleanup here. This task's entry is gone while
+   * its approval is still being saved, and after a decision consumed it while
+   * its resume starts. run() or the resume is then still in flight, and
+   * abort() unwinds it.
    *
    * The executor reads the pending approval from its conversation, which every
-   * task on the session key shares. When the entry names another task (a task
-   * stopped before its turn started, while a rehydrated approval waits on the
-   * same chat), this task has not suspended on it: the processing branch runs,
-   * and that approval, its entry, its timer and its turn stay as they are. If
-   * that other task's entry is gone (its approval was just decided), this
-   * task still takes the waiting branch: cancelTurn skips, so the other task's
-   * turn is unharmed, but this task's session is released before its run
-   * unwinds (tracked in #2209).
+   * task on the session key shares. A task stopped before its turn started,
+   * while another task's approval waits on the same chat, is being saved, or
+   * was just decided, has not suspended on it: the entry, or the open turn
+   * when the entry is gone, names the other task. The processing branch runs,
+   * and that approval, its entry, its timer, its turn and its resume stay as
+   * they are.
    */
   private subscribeLifecycle(): void {
     this.lifecycle.on('transition', ev => {
@@ -2377,7 +2377,8 @@ export class AgentStateMachine extends EventEmitter {
       try {
         const pending = executor.pendingApproval
         const entry = pending ? this.approvalMap.get(pending.request_id) : undefined
-        if (pending && (!entry || entry.taskId === ev.taskId)) {
+        const ownsWait = entry ? entry.taskId === ev.taskId : executor.turnOwnerTaskId === ev.taskId
+        if (pending && ownsWait) {
           // Waiting-approval branch (see the doc above): do ALL cleanup here —
           // a suspended run()'s finally block will not re-fire.
           const reqId = pending.request_id
@@ -2390,18 +2391,17 @@ export class AgentStateMachine extends EventEmitter {
           const sessionKey =
             executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
           this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
-          // cancelTurnBySessionKey deletes the approval's stored row in the
-          // same write as the cancel message, when this task owns the open
-          // turn. When another task owns it, cancelTurn skips and deletes
-          // nothing.
+          // This task owns the open turn here, so cancelTurnBySessionKey
+          // deletes the approval's stored row in the same write as the cancel
+          // message.
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // no-op while suspended; unwinds a run or resume still in flight
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return
         }
 
-        // Processing branch: executor is in the tool-use loop.
-        // run()'s finally block handles activeExecutors.delete after the loop exits.
+        // Processing branch: executor's run() is in flight (in the tool-use
+        // loop, or before its turn starts). run()'s finally block handles activeExecutors.delete after the loop exits.
         // The turn's helper cards are withdrawn first, with no next card.
         this.helperApprovalBroker.withdrawTurn(ev.taskId, 'cancel')
         executor.abort()

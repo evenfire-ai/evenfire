@@ -151,6 +151,67 @@ function buildAgent(store: StoreHandle): AgentStateMachine {
   return built
 }
 
+// Pod A saved the approval `req-b` of task tB on a linked chat, then went away
+// without a cancel. Pod B, the agent under test from here on, rehydrates it on
+// boot. Returns pod B's approval map.
+async function rehydrateApprovalB(): Promise<
+  Map<string, { taskId: string; timerId?: ReturnType<typeof setTimeout> }>
+> {
+  await agent.stop()
+  await handle.shutdown()
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clerum-cancel-owner-'))
+  const dbPath = path.join(tempDir, 'state.db')
+  const podA = makeSqliteStore({ dbPath })
+  const managerA = new ConversationManager(podA.store)
+  const convA = await managerA.getOrCreate(SESSION_KEY, {
+    userId: 'user-1',
+    channelType: 'telegram',
+    channelId: 'chat-1',
+    source: 'telegram',
+    linkedUserId: 'linked-1',
+  })
+  await managerA.startTurn(convA, 'second', 'tB')
+  await managerA.suspendForApproval(convA, {
+    request_id: 'req-b',
+    tool_name: 'shell_exec',
+    parameters: { command: 'ls' },
+    description: 'Shell command',
+    tool_call_id: 'tc_b',
+    context_snapshot: [{ role: 'user', content: 'list the files' }],
+    sourceMessage: sourceMessageForResume(
+      {
+        content: 'second',
+        channelType: 'telegram',
+        channelId: 'chat-1',
+        sender: 'user-1',
+        timestamp: new Date().toISOString(),
+        messageId: 'msg-tB',
+        hostRef: 'test-host',
+      },
+      { linkedUserId: 'linked-1' }
+    ),
+    task_budget: {
+      elapsedActiveMs: 0,
+      iterationsUsed: 1,
+      durationMs: 86_400_000,
+      maxIterations: 1000,
+    },
+  })
+  await podA.shutdown()
+
+  handle = makeSqliteStore({ dbPath })
+  agent = buildAgent(handle)
+  agent.setColdStartLoader(new SqliteColdStartLoader(handle.store))
+  await agent.bootstrap()
+  agent.start()
+  cm = agent.getConversationManager()
+  return (
+    agent as unknown as {
+      approvalMap: Map<string, { taskId: string; timerId?: ReturnType<typeof setTimeout> }>
+    }
+  ).approvalMap
+}
+
 beforeEach(() => {
   // clearAllMocks keeps unconsumed once-values, which would shift the replies.
   loop.mockReset()
@@ -256,61 +317,7 @@ describe('a cancel ends only the turn of the cancelled task', () => {
   })
 
   it("a cancel before a linked channel turn starts leaves another task's rehydrated approval pending", async () => {
-    // Pod A saved the approval `req-b` of task tB, then went away without a
-    // cancel. Pod B rehydrates it on boot.
-    await agent.stop()
-    await handle.shutdown()
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clerum-cancel-owner-'))
-    const dbPath = path.join(tempDir, 'state.db')
-    const podA = makeSqliteStore({ dbPath })
-    const managerA = new ConversationManager(podA.store)
-    const convA = await managerA.getOrCreate(SESSION_KEY, {
-      userId: 'user-1',
-      channelType: 'telegram',
-      channelId: 'chat-1',
-      source: 'telegram',
-      linkedUserId: 'linked-1',
-    })
-    await managerA.startTurn(convA, 'second', 'tB')
-    await managerA.suspendForApproval(convA, {
-      request_id: 'req-b',
-      tool_name: 'shell_exec',
-      parameters: { command: 'ls' },
-      description: 'Shell command',
-      tool_call_id: 'tc_b',
-      context_snapshot: [{ role: 'user', content: 'list the files' }],
-      sourceMessage: sourceMessageForResume(
-        {
-          content: 'second',
-          channelType: 'telegram',
-          channelId: 'chat-1',
-          sender: 'user-1',
-          timestamp: new Date().toISOString(),
-          messageId: 'msg-tB',
-          hostRef: 'test-host',
-        },
-        { linkedUserId: 'linked-1' }
-      ),
-      task_budget: {
-        elapsedActiveMs: 0,
-        iterationsUsed: 1,
-        durationMs: 86_400_000,
-        maxIterations: 1000,
-      },
-    })
-    await podA.shutdown()
-
-    handle = makeSqliteStore({ dbPath })
-    agent = buildAgent(handle)
-    agent.setColdStartLoader(new SqliteColdStartLoader(handle.store))
-    await agent.bootstrap()
-    agent.start()
-    cm = agent.getConversationManager()
-    const approvals = (
-      agent as unknown as {
-        approvalMap: Map<string, { taskId: string; timerId?: ReturnType<typeof setTimeout> }>
-      }
-    ).approvalMap
+    const approvals = await rehydrateApprovalB()
     const timerB = approvals.get('req-b')?.timerId
     expect(approvals.get('req-b')?.taskId).toBe('tB')
     expect(timerB).toBeDefined()
@@ -357,6 +364,63 @@ describe('a cancel ends only the turn of the cancelled task', () => {
     respond('second reply')
     expect(await agent.handleApproval('user-1', 'req-b', false)).toEqual({ success: true })
     await eB.waitForCompletion()
+  })
+
+  it("a cancel before a linked channel turn starts, just after another task's approval is decided, leaves that task's resume running", async () => {
+    const approvals = await rehydrateApprovalB()
+    const eB = activeExecutor('tB')!
+    expect(eB.executorState).toBe('waiting_approval')
+
+    // The user approves tB, then stops a linked task tA on the same chat while
+    // tA loads its retained attachments. The decision has consumed tB's entry
+    // and started tB's resume, and the conversation still holds `req-b`.
+    const info = vi.spyOn(logger, 'info')
+    const withdrawTurn = vi.spyOn(agent.getHelperApprovalBroker(), 'withdrawTurn')
+    respond('second reply')
+    const tA = makeTask('tA', 'third', { admittedLinkedUserId: 'linked-1' })
+    let eA: TaskExecutor | undefined
+    let decided: ReturnType<AgentStateMachine['handleApproval']> | undefined
+    let entryAtCancel: boolean | undefined
+    let approvalAtCancel: string | undefined
+    let turnOwnerAtCancel: string | undefined
+    let cancel: ReturnType<TaskLifecycle['transition']> | undefined
+    let executorAfterCancel: TaskExecutor | undefined
+    vi.spyOn(handle.store, 'listActiveChannelAttachments').mockImplementationOnce(async () => {
+      eA = activeExecutor(tA.id)
+      decided = agent.handleApproval('user-1', 'req-b', true)
+      entryAtCancel = approvals.has('req-b')
+      approvalAtCancel = eA?.pendingApproval?.request_id
+      turnOwnerAtCancel = cm.getSessionByKey(SESSION_KEY)?.activeTaskId
+      cancel = lifecycle.transition(tA.id, 'cancelled', 'user_requested')
+      executorAfterCancel = activeExecutor(tA.id)
+      return []
+    })
+    await agent.executeTask(tA)
+    await eA?.waitForCompletion()
+
+    // The window is real: tB's entry is gone, and its approval and turn are
+    // still on the conversation.
+    expect(entryAtCancel).toBe(false)
+    expect(approvalAtCancel).toBe('req-b')
+    expect(turnOwnerAtCancel).toBe('tB')
+    // The processing branch ran: the waiting branch would have removed tA at once.
+    expect(cancel?.kind).toBe('applied')
+    expect(executorAfterCancel).toBe(eA)
+    expect(withdrawTurn).toHaveBeenCalledWith('tA', 'cancel')
+    expect(eA?.signal.aborted).toBe(true)
+    expect(lifecycle.get(tA.id)?.status).toBe('cancelled')
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: 'tA' }),
+      'Cancel skipped: no open turn of this task'
+    )
+
+    // tB's resume completes and stores its reply.
+    expect(await decided).toEqual({ success: true })
+    await eB.waitForCompletion()
+    expect(await storedRows()).toEqual([
+      ['user', 'second', 1],
+      ['assistant', 'second reply', 1],
+    ])
   })
 
   it('a cancel while the tool loop runs still cancels the owned turn', async () => {
