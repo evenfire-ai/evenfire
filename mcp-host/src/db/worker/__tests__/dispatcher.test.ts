@@ -754,6 +754,141 @@ describe('dbWorker dispatcher', () => {
     })
   })
 
+  describe('cancelling a turn with persist_turn_boundary', () => {
+    const CANCEL_TEXT = '[Task cancelled by user before completion]'
+
+    async function seedAwaitingApproval(deps: ReturnType<typeof createDispatcher>) {
+      await dispatch(
+        {
+          kind: 'insert_session',
+          payload: {
+            ...makeSession('conv-cancel', 'u-cancel:rpc:agent:default'),
+            state: 'awaiting_approval',
+            active_task_id: 'task-cancel',
+          },
+        },
+        deps
+      )
+      await dispatch(
+        {
+          kind: 'insert_pending_approval',
+          payload: {
+            request_id: 'req-cancel',
+            session_id: 'conv-cancel',
+            task_id: 'task-cancel',
+            tool_name: 'review-server__write',
+            tool_call_id: 'tc-1',
+            parameters: '{}',
+            description: 'test',
+            context_snapshot: '[]',
+            completed_results: null,
+            intent_summary: null,
+            source_message: null,
+            registered_at: Date.now() / 1000,
+            expires_at: Date.now() / 1000 + 3600,
+            trace_context: null,
+            reason: null,
+            mcp_server_name: null,
+          },
+        },
+        deps
+      )
+    }
+
+    const cancelMessage: MessageRow = {
+      session_id: 'conv-cancel',
+      ordinal: 3,
+      role: 'assistant',
+      content: CANCEL_TEXT,
+      content_parts: null,
+      tool_call_id: null,
+      tool_calls: null,
+      tool_name: null,
+      timestamp: Date.now() / 1000,
+      token_count: null,
+      finish_reason: 'stop',
+      spillover_ref: null,
+      is_error: 0,
+      turn_number: 2,
+    }
+
+    const cancelOp = {
+      kind: 'persist_turn_boundary' as const,
+      message: cancelMessage,
+      sessionId: 'conv-cancel',
+      state: 'idle',
+      activeTaskId: null,
+      activeTraceContext: null,
+      deletePendingRequestId: 'req-cancel',
+    }
+
+    function pendingCount() {
+      return (
+        db
+          .prepare('SELECT COUNT(*) AS n FROM pending_approvals WHERE request_id = ?')
+          .get('req-cancel') as { n: number }
+      ).n
+    }
+
+    function sessionState() {
+      return (
+        db.prepare('SELECT state FROM sessions WHERE id = ?').get('conv-cancel') as {
+          state: string
+        }
+      ).state
+    }
+
+    function storedMessages() {
+      return db
+        .prepare(
+          'SELECT role, content, turn_number FROM messages WHERE session_id = ? ORDER BY ordinal'
+        )
+        .all('conv-cancel')
+    }
+
+    it('consumes the pending row together with the cancel message and the idle state', async () => {
+      const deps = createDispatcher(db)
+      await seedAwaitingApproval(deps)
+      expect(pendingCount()).toBe(1)
+
+      await dispatch(cancelOp, deps)
+
+      expect(pendingCount()).toBe(0)
+      expect(sessionState()).toBe('idle')
+      expect(storedMessages()).toEqual([
+        { role: 'assistant', content: CANCEL_TEXT, turn_number: 2 },
+      ])
+    })
+
+    it('keeps the pending row when the cancel message cannot be stored', async () => {
+      const deps = createDispatcher(db)
+      await seedAwaitingApproval(deps)
+      // Same (session_id, ordinal) as the cancel message: its insert hits the UNIQUE constraint.
+      await dispatch(
+        { kind: 'insert_message', payload: { ...cancelMessage, content: 'earlier reply' } },
+        deps
+      )
+
+      await expect(dispatch(cancelOp, deps)).rejects.toThrow('UNIQUE constraint failed')
+
+      expect(pendingCount()).toBe(1)
+      expect(sessionState()).toBe('awaiting_approval')
+    })
+
+    it('rolls back the cancel when consuming the pending row fails', async () => {
+      const deps = createDispatcher(db)
+      await seedAwaitingApproval(deps)
+      db.exec(`CREATE TRIGGER fail_consume BEFORE DELETE ON pending_approvals
+               BEGIN SELECT RAISE(ABORT, 'injected consume failure'); END`)
+
+      await expect(dispatch(cancelOp, deps)).rejects.toThrow('injected consume failure')
+
+      expect(pendingCount()).toBe(1)
+      expect(sessionState()).toBe('awaiting_approval')
+      expect(storedMessages()).toEqual([])
+    })
+  })
+
   it('COORD-01 · update_session_state leaves a session ended by the reconcile ended, with no live sibling', async () => {
     const deps = createDispatcher(db)
     await dispatch(
