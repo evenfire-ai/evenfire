@@ -235,22 +235,56 @@ allows.
 
    Postgres starts with the superuser from its Secret and an empty database.
 
-3. Restore the roles first, then the database.
+3. Restore the roles first, then the database. This must print 0. Anything else is
+   not an empty volume: stop.
 
    ```bash
    pg() {
      kubectl --context "$KCTX" -n "$NS" exec -i deployment/control-postgres -- sh -c "$1"
    }
 
-   # Must print 0. Anything else is not an empty volume: stop.
-   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = '\''public'\''"'
+   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = '\''public'\''"' </dev/null
+   ```
 
-   # One error is expected: the superuser already exists. Stop on any other.
-   pg 'psql -U "$POSTGRES_USER" -d postgres -f -' <"$BACKUP/roles.sql"
+   One error is expected from the roles, because the superuser already exists. This
+   block leaves that one out and shows every other. Copy the outer braces too, as
+   above:
 
-   # The dump creates the database with its grants and settings.
-   pg 'dropdb -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"'
-   pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"
+   ```bash
+   {
+     ROLES_RESTORED=no
+     ROLES_RAN=yes
+     SUPERUSER=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
+     ROLE_OUTPUT=$(pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' \
+       <"$BACKUP/roles.sql") || ROLES_RAN=no
+     ROLE_ERRORS=$(printf '%s\n' "$ROLE_OUTPUT" | sed 's/^psql:<stdin>:[0-9]*: //' |
+       grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$SUPERUSER\" already exists")
+     if [ "$ROLES_RAN" = yes ] && [ -n "$SUPERUSER" ] && [ -z "$ROLE_ERRORS" ]; then
+       ROLES_RESTORED=yes
+       echo "OK: the roles are restored."
+     else
+       echo "STOP: the roles are not restored, and the database is NOT restored. Errors, here or above:"
+       printf '%s\n' "$ROLE_ERRORS"
+     fi
+   }
+   ```
+
+   Go on only after `OK`. After `STOP`, repair what the errors name and run the block
+   again. If it then stops because other roles already exist, the first try created
+   them: give Postgres an empty volume again, with step 2 from its first block, and
+   repeat this step. The volume of the failed try is kept too.
+
+   The dump creates the database with its grants and settings. This block does
+   nothing in a shell where the roles were not restored:
+
+   ```bash
+   if [ "$ROLES_RESTORED" = yes ] &&
+     pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
+     pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"; then
+     echo "OK: the database is restored."
+   else
+     echo "STOP: the database is NOT restored. Do not go on to step 4."
+   fi
    ```
 
 4. If the release that is deployed is newer than the backup, meaning it has
@@ -296,7 +330,7 @@ allows.
    ready first: they cannot until their login is restored.
 
    ```bash
-   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"'
+   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null
    kubectl --context "$KCTX" -n gfs scale --replicas=<count> deployment/gfsc-writer
    kubectl --context "$KCTX" -n gfs scale --replicas=<count> deployment/gfsc-reader
    GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-writer
