@@ -772,7 +772,7 @@ floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
 branch with a newer database schema, an older branch is refused with
 `release_below_floor` (or `pin_missing`): `make minikube-db-reset` and
 `ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
-and `make minikube-deploy-all` refuse before anything is applied.
+and `make minikube-deploy-all` refuse before the overlay is applied.
 
 To move such a profile back, check out the older branch and rebuild its images
 first. The images already on the profile come from the newer branch, and the
