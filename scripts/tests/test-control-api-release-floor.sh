@@ -564,8 +564,13 @@ grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE="${CONTROL_API_IMAGE_LABEL_SOURCE:-regis
   || fail "full-setup does not pass the label source on both paths"
 grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE=docker' "$ROOT/scripts/minikube/pre-gate-sync.sh" \
   || fail "pre-gate-sync does not use docker labels"
+grep -B3 'make minikube-deploy-all' "$ROOT/scripts/minikube/pre-gate-sync.sh" \
+  | grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE=docker' \
+  || fail "pre-gate-sync deploy-all does not use the same docker labels as the migration"
 grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE=docker' "$ROOT/Makefile" \
   || fail "the local database reset target does not use docker labels"
+grep -q -- '--label-source' "$ROOT/Makefile" \
+  || fail "make minikube-deploy-all does not pass the label source to the preflight"
 pass "every_caller_passes_three_pins"
 
 reset_state; database absent; : >"$STATE/schema-on-job"
@@ -670,6 +675,7 @@ apply_path() {
     printf '{"generated":"g1","imageSource":"%s","imageTag":"%s","images":{}}\n' "$2" "$PINNED_TAG" \
       >"$REPO/deploy/minikube/.image-manifest.json"
     FLOOR_STATE="$STATE" PATH="$BIN:$PATH" \
+      CONTROL_API_IMAGE_LABEL_SOURCE="${CONTROL_API_IMAGE_LABEL_SOURCE:-}" \
       make -C "$REPO" MAKE=: MINIKUBE_PROFILE=test-context MINIKUBE_GFS_MUTATION=false \
       MINIKUBE_REAPPLY_INSTANCES=false minikube-deploy-all-body >"$TMP/stderr" 2>&1 || RC=$?
   fi
@@ -732,6 +738,27 @@ for path in full-setup deploy-all; do
   done
 done
 pass "full_setup_and_deploy_all_check_before_their_overlay_apply"
+
+# After a ghcr shadow build the overlay still names the ghcr ref, but that ref
+# lives in the profile daemon. deploy-all must read the same labels the
+# migration just read.
+reset_state; database present; write_floor control-api:identity-foundation
+publish registry example/control-api:shadow identity-foundation
+publish daemon example/control-api:shadow
+render example/control-api:shadow
+cp "$CAPABLE_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+apply_path deploy-all ghcr
+overlay_applied || fail "ghcr deploy-all without a label-source override did not read registry labels"
+grep -q '^crane config' "$STATE/calls.log" || fail "ghcr deploy-all did not read registry labels"
+CONTROL_API_IMAGE_LABEL_SOURCE=docker apply_path deploy-all ghcr
+cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/" 2>/dev/null \
+  || rm -f "$REPO/deploy/scripts/control-api-release-capabilities.json"
+[ "$RC" != 0 ] && ! overlay_applied || fail "ghcr deploy-all after a shadow build accepted a daemon image below the floor"
+grep -q '^docker\[minikube-daemon\] image inspect example/control-api:shadow$' "$STATE/calls.log" \
+  || fail "ghcr deploy-all with docker labels did not read the daemon"
+! grep -q '^crane' "$STATE/calls.log" || fail "ghcr deploy-all with docker labels still read the registry"
+grep -q 'release_below_floor' "$TMP/stderr" || fail "shadow-build deploy-all does not name the refusal"
+pass "ghcr_deploy_all_uses_the_migration_label_source"
 
 reset_state; database present; : >"$STATE/rollout-error"; render example/control-api:old
 migrate "$OLD_TOOLING"

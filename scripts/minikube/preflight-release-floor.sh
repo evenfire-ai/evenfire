@@ -22,12 +22,14 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 CONTEXT=""
 OVERLAY=""
 IMAGE_SOURCE=""
+LABEL_SOURCE=""
 BEFORE=apply
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --context) CONTEXT="${2:?--context requires a value}" ;;
     --overlay) OVERLAY="${2:?--overlay requires a path}" ;;
     --image-source) IMAGE_SOURCE="${2:?--image-source requires local or ghcr}" ;;
+    --label-source) LABEL_SOURCE="${2:?--label-source requires registry or docker}" ;;
     --before) BEFORE="${2:?--before requires apply or database-reset}" ;;
     *)
       printf '[release-floor] ERROR: unknown argument: %s\n' "$1" >&2
@@ -37,15 +39,31 @@ while [ "$#" -gt 0 ]; do
   shift 2
 done
 # Local builds exist only in the profile's daemon, ghcr images in the registry.
-case "$IMAGE_SOURCE" in
-  local) label_source=docker ;;
-  ghcr) label_source=registry ;;
-  *)
-    printf "[release-floor] ERROR: --image-source must be local or ghcr, got '%s'\n" \
-      "$IMAGE_SOURCE" >&2
-    exit 2
-    ;;
-esac
+# --label-source, then CONTROL_API_IMAGE_LABEL_SOURCE, override that mapping so
+# a caller that already chose where labels live can keep the same source.
+if [ -z "$LABEL_SOURCE" ]; then
+  LABEL_SOURCE="${CONTROL_API_IMAGE_LABEL_SOURCE:-}"
+fi
+if [ -n "$LABEL_SOURCE" ]; then
+  case "$LABEL_SOURCE" in
+    docker | registry) label_source="$LABEL_SOURCE" ;;
+    *)
+      printf "[release-floor] ERROR: label source must be registry or docker, got '%s'\n" \
+        "$LABEL_SOURCE" >&2
+      exit 2
+      ;;
+  esac
+else
+  case "$IMAGE_SOURCE" in
+    local) label_source=docker ;;
+    ghcr) label_source=registry ;;
+    *)
+      printf "[release-floor] ERROR: --image-source must be local or ghcr, got '%s'\n" \
+        "$IMAGE_SOURCE" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 refuse() {
   printf '[release-floor] ERROR: refusing to continue with %s: %s\n' "$OVERLAY" "$1" >&2

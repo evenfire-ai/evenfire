@@ -443,8 +443,15 @@ minikube-deploy-all-body:
 	@# further down resolves again.
 	@render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
 	image_source="$$(bash scripts/minikube/image-mode.sh --image-source)" && \
+	label_source="$${CONTROL_API_IMAGE_LABEL_SOURCE:-}" && \
+	if [ -z "$$label_source" ]; then \
+	  case "$$image_source" in local) label_source=docker ;; ghcr) label_source=registry ;; \
+	    *) echo "[minikube-deploy-all] ERROR: image source must be local or ghcr, got '$$image_source'" >&2; exit 1 ;; \
+	  esac; \
+	fi && \
 	bash scripts/minikube/preflight-release-floor.sh \
-		--context $(MINIKUBE_PROFILE) --overlay "$$render_dir" --image-source "$$image_source"
+		--context $(MINIKUBE_PROFILE) --overlay "$$render_dir" --image-source "$$image_source" \
+		--label-source "$$label_source"
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
 	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
 	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
