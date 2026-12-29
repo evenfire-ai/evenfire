@@ -55,6 +55,8 @@ export type TeamsMessageHandoff = {
   content: string
   workflowRunId?: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
@@ -66,6 +68,11 @@ export type TeamsMessageHandoff = {
    * that predates the field.
    */
   providerSourceMessageId?: string
+  /**
+   * True when the message names the receiving bot: its own mention, or a quote of
+   * it in a group chat. Absent from a reader that predates the field.
+   */
+  mentionedTargetBot?: boolean
   providerChannelType?: string | null
   providerEventId: string
   providerMessageId: string
@@ -80,6 +87,8 @@ export type TeamsEnrollmentHandoff = {
   kind: 'teams.enrollment'
   nonce: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string
@@ -100,6 +109,8 @@ export type TeamsFileConsentHandoff = {
   workflowRunId: string
   artifactName: string
   providerUserId: string
+  /** Optional Microsoft Entra object id (GUID) of the sender. */
+  providerDirectoryUserId?: string | null
   providerWorkspaceId: string
   providerChannelId: string
   providerConversationId: string

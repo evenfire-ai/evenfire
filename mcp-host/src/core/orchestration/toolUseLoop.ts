@@ -13,6 +13,7 @@ import type {
   ToolResult,
 } from '../types'
 import type { LoopConfig } from './loopConfig'
+import { projectModelOnlyContext } from './modelOnlyContext'
 import {
   handleLoopErrorRecovery,
   hasToolResultForCurrentUserTurn,
@@ -91,7 +92,7 @@ export async function runToolUseLoop(
   let consecutiveTruncations = 0
   let truncationsThisTurn = 0
   const collectedAttachments: Attachment[] = []
-  const userRequestText = latestUserText(initialMessages)
+  const userRequestText = config.workflowIntentText ?? latestUserText(initialMessages)
 
   const initialTools = toolRegistry.listDefinitions()
   logger.info(
@@ -141,8 +142,13 @@ export async function runToolUseLoop(
 
       messages = await manageMessagesForIteration(config, messages, iteration, tools, true)
 
+      // Model-only input: only the reasoning call's copy carries the block;
+      // `messages` (saved contexts, recovery, history) never does.
       const context: ReasoningContext = {
-        messages,
+        messages:
+          config.modelOnlyContext !== undefined
+            ? projectModelOnlyContext(messages, config.modelOnlyContext)
+            : messages,
         available_tools: tools,
         job_description: jobDescription,
         signal: config.abortSignal,

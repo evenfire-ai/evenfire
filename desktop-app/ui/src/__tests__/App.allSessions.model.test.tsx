@@ -71,12 +71,15 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * Parts of the model mirror app rules on purpose, because they are the declared
  * rule the gesture must follow, not a re-derivation of the result: `drawerBlank`
  * and `enter` restate how the drawer reconcile places `(agent, no chat)` (reuse
- * the first blank, else append), and `expectedLabels` calls the label allocator
+ * the first blank, else append), `openDrawer` restates how the drawer reopens a
+ * last chat tab that is a blank bound to an agent (in place, adopting its
+ * agent), and `expectedLabels` calls the label allocator
  * on the model's full list. The allocator's own rules are proven in
  * `agentDisplayLabels.test.ts`; here it only fixes what each surface must show.
  *
  * Runs: ALL_SESSIONS_MODEL_RUNS (default 20) × up to 16 gestures over every
- * gesture, plus half as many over the drawer-intent gestures. Each run mounts
+ * gesture, plus half as many over the drawer-intent gestures; pinned
+ * counterexamples that once escaped run first, on top of those. Each run mounts
  * the full App and costs ~2.3–3.5 s, so the default 30 runs take ~70–105 s in
  * isolation and several times that inside the full suite, where this is the
  * slowest file. Set ALL_SESSIONS_MODEL_RUNS lower to shorten a CI or local run.
@@ -746,9 +749,14 @@ const openDrawer = (mode: Settle) =>
     async (m, real) => {
       fireEvent.click(screen.getByTestId('chat-drawer-toggle'))
       m.drawerIntent = true
-      // The drawer restores the last chat tab when it is a real chat; otherwise it
-      // shows a new chat of the selected agent.
-      if (m.lastChat === null || m.tabs[m.lastChat]!.kind !== 'chat') drawerBlank(m)
+      // The drawer reopens on the last chat tab: a real chat is restored, and a
+      // blank bound to an agent is reused in place (its agent becomes the
+      // selection; neither the tab nor the last-chat slot moves). With no last chat
+      // tab, or a blank without an agent, it shows a new chat of the selected
+      // agent in the first blank.
+      const last = m.lastChat === null ? undefined : m.tabs[m.lastChat]
+      if (last?.kind === 'blank' && last.agentRef) m.selectedAgent = last.agentRef
+      else if (last?.kind !== 'chat') drawerBlank(m)
       await finish(real, mode)
     }
   )
@@ -927,7 +935,18 @@ describe('All sessions — reference model', () => {
     await tearDownShellEnvironment()
   })
 
-  const property = (arbs: Array<fc.Arbitrary<Cmd>>, runs: number) =>
+  // A fixed sequence runs before the generated ones, with a scheduler drawn from a
+  // fixed seed, so a counterexample that once escaped keeps running on every pass.
+  const pinned = (commands: Cmd[]): [Scheduler, Cmd[]] => [
+    fc.sample(fc.scheduler(), { seed: 1, numRuns: 1 })[0]!,
+    commands,
+  ]
+
+  const property = (
+    arbs: Array<fc.Arbitrary<Cmd>>,
+    runs: number,
+    examples: Array<[Scheduler, Cmd[]]> = []
+  ) =>
     fc.assert(
       fc.asyncProperty(
         fc.scheduler(),
@@ -944,8 +963,11 @@ describe('All sessions — reference model', () => {
         }
       ),
       {
-        numRuns: runs,
+        // fast-check counts examples inside numRuns and runs them first, so a
+        // reported path includes them: they stay in place for a seed/path replay.
+        numRuns: runs + examples.length,
         endOnFailure: true,
+        examples,
         ...(process.env.FC_SEED
           ? { seed: Number(process.env.FC_SEED), path: process.env.FC_PATH }
           : {}),
@@ -953,10 +975,31 @@ describe('All sessions — reference model', () => {
     )
 
   it('agrees with the reference model at rest for scheduled gesture sequences', async () => {
-    await property(commandArbs, RUNS)
+    await property(commandArbs, RUNS, [
+      // The drawer reopens on the blank of the agent opened last, leaving the
+      // boot blank of the other agent untouched.
+      pinned([
+        clickShowAll('rest'),
+        openAllSessionsRow(12, 1),
+        newChat('rest'),
+        clickShowAll(1),
+        goFiles('rest'),
+        openDrawer('rest'),
+      ]),
+    ])
   }, 600_000)
 
   it('agrees with the reference model across drawer-intent gestures', async () => {
-    await property(drawerIntentArbs, Math.ceil(RUNS / 2))
+    await property(drawerIntentArbs, Math.ceil(RUNS / 2), [
+      // Reopening the drawer on a blank keeps it as the last chat tab, so
+      // "Chats" focuses it rather than the first blank.
+      pinned([
+        clickShowAll('rest'),
+        newChat('raw'),
+        goFiles('rest'),
+        openDrawer('rest'),
+        clickChats(2),
+      ]),
+    ])
   }, 600_000)
 })

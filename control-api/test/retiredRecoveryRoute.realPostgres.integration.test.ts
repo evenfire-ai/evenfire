@@ -15,6 +15,7 @@ import {
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
@@ -109,7 +110,11 @@ realPg('R6 retired-user password reset route and public mapping (PostgreSQL)', (
 
     producerApp = express()
     producerApp.use(express.json())
-    producerApp.use('/api/v1', requireInternalToken, createExternalInvitationsRouter())
+    producerApp.use(
+      '/api/v1',
+      requireInternalToken,
+      createExternalInvitationsRouter(fakeChannelGateway({ channels: [] }))
+    )
     server = producerApp.listen(0, '127.0.0.1')
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)

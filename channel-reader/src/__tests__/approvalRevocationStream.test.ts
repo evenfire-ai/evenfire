@@ -4,6 +4,7 @@ import { createProgressStream } from '../progressClient'
 import { TaskResultHttpError } from '../rpcClient'
 import { TASK_NO_LONGER_AVAILABLE_TEXT } from '../sendErrorText'
 import type { ChannelAdapter, Message } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 interface CapturedStream {
   taskId: string
@@ -68,6 +69,7 @@ function makeStubAdapter(
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'status-msg-1'),
     editMessage: vi.fn(async () => undefined),

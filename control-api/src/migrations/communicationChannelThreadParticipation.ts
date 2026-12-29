@@ -4,7 +4,7 @@ export const COMMUNICATION_CHANNEL_THREAD_PARTICIPATION_MIGRATION =
   '0167_communication_channel_thread_participation'
 
 /**
- * The Slack threads each External channel's bot takes part in.
+ * The Slack and Teams threads each External channel's bot takes part in.
  *
  * One row per (receiving channel, conversation, thread root). A row means the
  * channel's bot was addressed in that thread, or that a person replied under a

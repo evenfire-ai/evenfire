@@ -33,7 +33,7 @@ export const PROFILE_SOCIAL_CHANNEL_TABS: SocialChannelTab[] = [
   {
     key: 'teams',
     label: 'Teams',
-    description: 'Connect Microsoft Teams conversations for agent chat and workflow approvals.',
+    description: 'Connect Teams conversations for agent chat and workflow approvals.',
     sections: [],
     status: 'active',
   },

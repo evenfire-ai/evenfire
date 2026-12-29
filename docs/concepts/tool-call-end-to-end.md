@@ -41,7 +41,7 @@ what is waiting:
   "approval": { "taskId": "…", "requestId": "…", "userId": "…",
                 "notification": "The agent wants to run shell_exec: …" } }
 
-// POST /v1/runtime/approvals/approve   { "userId", "requestId" }
+// POST /v1/runtime/approvals/approve   { "userId", "requestId", "channelType", "channelId" }
 { "success": true }
 
 // GET /v1/runtime/tasks/{taskId}/result   → poll until done

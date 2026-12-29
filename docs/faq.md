@@ -94,9 +94,12 @@ allowlist it in the Context: [Add an MCP server](how-to/add-mcp-server.md).
 
 ### Telegram bot ignores me
 
-The sender must be allowed on the channel: the access list of a channel
-created in the Control UI's External Channels page, or the numeric Telegram
-user ids in CRD `userIds` (usernames alone are not enough). On minikube,
+Link your Telegram account with a code first
+([Confirm your Telegram identity](how-to/connect-telegram.md#confirm-your-telegram-identity)).
+You also need the agent and, when the channel uses a member list, a place in it
+([Agent access through external channels](how-to/manage-users-and-teams.md#agent-access-through-external-channels)).
+If the CRD entry has `userIds`, they must include your numeric Telegram user id
+(usernames alone are not enough). On minikube,
 `.env` Telegram variables do not configure the channel; create it in the
 Control UI. See [Connect Telegram](how-to/connect-telegram.md).
 

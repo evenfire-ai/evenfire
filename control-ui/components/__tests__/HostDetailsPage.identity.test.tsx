@@ -318,6 +318,7 @@ describe('HostDetailsPage identity integration', () => {
       'Identity',
       'Models & creds',
       'Connectors',
+      'Channels',
       'Access',
       'Approvals',
       'Advanced',

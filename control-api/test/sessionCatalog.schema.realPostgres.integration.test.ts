@@ -62,9 +62,11 @@ describeRealPostgres('session catalog schema (0168) on real PostgreSQL', () => {
     }
   })
 
-  it('records 0168_session_catalog as the latest migration and creates the four tables', async () => {
+  it('records 0168_session_catalog right after 0167 and creates the four tables', async () => {
     const versions = CONTROL_API_MIGRATIONS.map(m => m.version)
-    expect(versions.indexOf('0168_session_catalog')).toBe(versions.length - 1)
+    expect(versions.indexOf('0168_session_catalog')).toBe(
+      versions.indexOf('0167_communication_channel_thread_participation') + 1
+    )
     const receipt = await db.admin.query(
       `SELECT version FROM schema_migrations WHERE version = '0168_session_catalog'`
     )

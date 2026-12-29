@@ -2,7 +2,8 @@
  * X1 (fix8): in a Telegram group or supergroup a typed approval command decides
  * only when it names the receiving bot, so the server prompt must teach
  * `/approve@<bot>` and `/deny@<bot>`, or only the buttons when the bot username
- * is unknown. Every other conversation keeps the sentences it had before.
+ * is unknown. In a Teams conversation that is not personal the prompt names only
+ * the buttons. Every other conversation keeps the sentences it had before.
  *
  * Each prompt is produced through the real call site: `executeTask` suspends on
  * a tool approval and the state machine emits `tool:approval_needed` with the
@@ -155,14 +156,15 @@ function newAgent(): AgentStateMachine {
 async function promptFor(
   msg: IncomingMessage,
   variant: Variant,
-  defaultPolicy: 'channel_users' | 'cli_only' = 'channel_users'
+  defaultPolicy: 'channel_users' | 'cli_only' = 'channel_users',
+  requestId?: string
 ): Promise<string> {
   const agent = newAgent()
   agent.setApprovalConfig({ defaultPolicy, channels: {} }, undefined, false)
   counter += 1
   ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
     type: 'need_approval',
-    approval: { ...VARIANTS[variant], request_id: `req-th-${counter}` },
+    approval: { ...VARIANTS[variant], request_id: requestId ?? `req-th-${counter}` },
   })
   const notifications: string[] = []
   agent.on('tool:approval_needed', (e: { data: { notification: string } }) =>
@@ -256,7 +258,7 @@ describe('S3: every other conversation keeps the sentences of R (X1)', () => {
       workflow: 'Use the approval buttons to continue or cancel.',
     },
     {
-      name: 'Teams',
+      name: 'Teams with no provider identity',
       msg: () => sourceMessage('teams'),
       generic: 'Reply /approve or /deny to this message.',
       workflow: 'Reply /approve to continue or /deny to cancel.',
@@ -295,6 +297,97 @@ describe('S3: every other conversation keeps the sentences of R (X1)', () => {
     )
     const cron = await promptFor(group(), 'cron', 'cli_only')
     expect(cron).toMatch(/Please approve via CLI: POST \/v1\/runtime\/approvals\/approve$/)
+  })
+})
+
+const GENERIC_LEAD = 'Tool `shell_exec` requires approval. Parameters: {"command":"ls"}. '
+const CRON_LEAD = `${STATELESS_CRON_APPROVAL_PROMPT} Parameters: {"action":"create","name":"daily"}. `
+const WORKFLOW_LEAD = 'Approval needed to run workflow nightly-report. '
+
+/** The identity channel-reader sends for a Teams message; `undefined` leaves the type out. */
+function teamsIdentity(conversationType: string | null | undefined): ProviderIdentity {
+  return {
+    medium: 'teams',
+    providerUserId: '29:user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: 'conversation-1',
+    ...(conversationType === undefined ? {} : { providerChannelType: conversationType }),
+    providerEventId: 'event-1',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'ns',
+      communicationChannelName: 'teams-channel',
+    },
+  }
+}
+
+describe('a Teams prompt outside a personal chat names only the buttons', () => {
+  const BUTTONS = 'Use the approval buttons to continue or cancel.'
+
+  for (const conversationType of ['channel', 'groupChat', null, undefined]) {
+    for (const [variant, lead] of [
+      ['generic', GENERIC_LEAD],
+      ['cron', CRON_LEAD],
+      ['workflow', WORKFLOW_LEAD],
+    ] as const) {
+      it(`conversation type ${conversationType}: ${variant} prompt`, async () => {
+        const msg = sourceMessage('teams', teamsIdentity(conversationType))
+        expect(await promptFor(msg, variant)).toBe(lead + BUTTONS)
+      })
+    }
+  }
+
+  it('a personal chat keeps the typed commands', async () => {
+    const msg = () => sourceMessage('teams', teamsIdentity('personal'))
+    const reply = 'Reply /approve or /deny to this message.'
+    expect(await promptFor(msg(), 'generic')).toBe(GENERIC_LEAD + reply)
+    expect(await promptFor(msg(), 'cron')).toBe(CRON_LEAD + reply)
+    expect(await promptFor(msg(), 'workflow')).toBe(
+      WORKFLOW_LEAD + 'Reply /approve to continue or /deny to cancel.'
+    )
+  })
+
+  it('a scheduled task that reports to a Teams conversation keeps the typed commands', async () => {
+    const scheduled = () => {
+      const { sourceMessage: msg } = new MessageQueue().createTaskFromCron('job-1', 'run it', {
+        channelType: 'teams',
+        channelId: 'conversation-1',
+        sender: '29:user-1',
+      })
+      if (!msg) throw new Error('the scheduled task has no source message')
+      return msg
+    }
+    const reply = 'Reply /approve or /deny to this message.'
+    expect(await promptFor(scheduled(), 'generic')).toBe(GENERIC_LEAD + reply)
+    expect(await promptFor(scheduled(), 'cron')).toBe(CRON_LEAD + reply)
+    expect(await promptFor(scheduled(), 'workflow')).toBe(
+      WORKFLOW_LEAD + 'Reply /approve to continue or /deny to cancel.'
+    )
+  })
+
+  it('cli_only keeps the CLI and configured-channel texts in a Teams channel', async () => {
+    const msg = () => sourceMessage('teams', teamsIdentity('channel'))
+    const cli = 'Request ID: req-cli. Please approve via CLI: POST /v1/runtime/approvals/approve'
+    expect(await promptFor(msg(), 'generic', 'cli_only', 'req-cli')).toBe(GENERIC_LEAD + cli)
+    expect(await promptFor(msg(), 'cron', 'cli_only', 'req-cli')).toBe(CRON_LEAD + cli)
+    expect(await promptFor(msg(), 'workflow', 'cli_only', 'req-cli')).toBe(
+      WORKFLOW_LEAD + 'Please approve through the configured approval channel.'
+    )
+  })
+
+  it('a Slack channel message with a provider identity keeps the Slack texts', async () => {
+    const msg = () =>
+      sourceMessage('slack', {
+        medium: 'slack',
+        providerUserId: 'user-1',
+        providerWorkspaceId: 'workspace-1',
+        providerChannelId: 'channel-1',
+        providerChannelType: 'channel',
+      })
+    const controls = 'Use the approval controls to continue or cancel.'
+    expect(await promptFor(msg(), 'generic')).toBe(GENERIC_LEAD + controls)
+    expect(await promptFor(msg(), 'cron')).toBe(CRON_LEAD + controls)
+    expect(await promptFor(msg(), 'workflow')).toBe(WORKFLOW_LEAD + BUTTONS)
   })
 })
 

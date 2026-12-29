@@ -98,6 +98,11 @@ vi.mock('@slack/web-api', () => ({
         update: vi.fn(async () => ({ ok: true })),
         postEphemeral: vi.fn(async () => ({ ok: true })),
       },
+      // The Slack context read (PR11) of a mention finds an empty conversation.
+      conversations: {
+        history: vi.fn(async () => ({ ok: true, messages: [] })),
+        replies: vi.fn(async () => ({ ok: true, messages: [] })),
+      },
     }
     sdk.slackClients.push(client)
     return client

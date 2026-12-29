@@ -421,6 +421,7 @@ it('rehydrates a waiting GFS shell approval into a fresh executor', async () => 
       redactTitle: text => text,
       // No Host approval config and no Host model, as main.ts reports them.
       approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
+      openHelperCard: () => undefined,
       sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
     })
     const snapshot = await handlers.handleSessionMessages(

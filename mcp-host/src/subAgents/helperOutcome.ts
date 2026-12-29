@@ -1,6 +1,7 @@
 import { LlmErrorCode } from '../core/errors'
 import type { Attachment } from '../core/types'
 import { HELPER_TEXT_MAX_CHARS } from './limits'
+import type { DeniedReason } from './spawnDenials'
 
 export type HelperStatus = 'completed' | 'timed_out' | 'cancelled' | 'failed' | 'refused'
 export type HelperFailReason =
@@ -19,6 +20,28 @@ export interface NeedsApprovalEntry {
   arguments_truncated?: true
 }
 
+/**
+ * One call the person refused on its card, one whose card expired, or a later
+ * identical request in the same spawn. A `shell_exec` entry also carries the
+ * command; no other entry carries arguments.
+ */
+export interface DeniedEntry {
+  tool: string
+  reason: DeniedReason
+  command?: string
+}
+
+export function deniedEntry(
+  toolName: string,
+  params: Record<string, unknown>,
+  reason: DeniedReason
+): DeniedEntry {
+  const command = params.command
+  return toolName === 'shell_exec' && typeof command === 'string'
+    ? { tool: toolName, reason, command }
+    : { tool: toolName, reason }
+}
+
 export interface HelperResult {
   label: string
   status: HelperStatus
@@ -27,7 +50,8 @@ export interface HelperResult {
   partial: boolean
   needs_approval: NeedsApprovalEntry[]
   needs_approval_omitted?: number
-  denied: []
+  /** Empty unless approval cards apply. */
+  denied: DeniedEntry[]
   files: string[]
   /** Internal: the spawn tool removes it from the JSON it returns. */
   attachments: Attachment[]
