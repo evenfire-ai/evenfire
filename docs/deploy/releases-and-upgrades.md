@@ -92,7 +92,12 @@ do not bump it:
 
 ```bash
 (cd <service> && npm version --no-git-tag-version <version on the base>)
-git checkout <base sha> -- external-rest-api/src/releaseManifest.ts   # external-rest-api and rpc-proxy only
+```
+
+For external-rest-api and rpc-proxy, also restore the release manifest:
+
+```bash
+git checkout <base sha> -- external-rest-api/src/releaseManifest.ts
 ```
 
 What counts as a code change is the same for the bump script and for the check: every file under a root, except what a running service does not
@@ -333,11 +338,16 @@ make minikube-setup
 ```
 
 `MINIKUBE_IMAGE_TAG` overrides the pinned tag for one run. It edits a temporary
-copy of the deploy tree, never the committed file:
+copy of the deploy tree, never the committed file. For the newest dev builds:
 
 ```bash
-MINIKUBE_IMAGE_TAG=latest make minikube-setup   # newest dev builds
-MINIKUBE_IMAGE_TAG=v0.9.0 make minikube-setup   # an older release
+MINIKUBE_IMAGE_TAG=latest make minikube-setup
+```
+
+For an older release:
+
+```bash
+MINIKUBE_IMAGE_TAG=v0.9.0 make minikube-setup
 ```
 
 On a branch where the release-prep commit has landed but the tag has not been

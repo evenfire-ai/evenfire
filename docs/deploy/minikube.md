@@ -1159,11 +1159,12 @@ The key in the Secret `rpc-proxy-secrets` was renamed:
 
 The Makefile (`minikube-sync-auth-key`) and `generate-keys.sh` already use the new name.
 If you have an older cluster, force a regeneration (plain `make minikube-gen-keys` skips
-when `control-api-secrets` already exists):
+when `control-api-secrets` already exists). This regenerates and applies the keys and syncs
+the public key, then restarts the pods so that they pick up the new keys:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # regenerates, applies, and syncs the public key
-make minikube-restart-all                 # restart pods so they pick up the new keys
+FORCE_REGEN=true make minikube-gen-keys &&
+  make minikube-restart-all
 ```
 
 ---
@@ -1279,19 +1280,21 @@ CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> \
 ### JWT 401 errors after key regeneration
 
 First try a plain re-sync — this fixes the common case where mcp-host-config drifted away
-from `rpc-proxy-secrets` (for example after a manual `kubectl apply` of the ConfigMap):
+from `rpc-proxy-secrets` (for example after a manual `kubectl apply` of the ConfigMap).
+This copies the public key from there again and restarts all pods to pick it up:
 
 ```bash
-make minikube-sync-auth-key   # Re-copies the public key from rpc-proxy-secrets
-make minikube-restart-all     # Restart all pods to pick up the key
+make minikube-sync-auth-key &&
+  make minikube-restart-all
 ```
 
 If the keys themselves must be replaced, force it — plain `make minikube-gen-keys` is a
-no-op once `control-api-secrets` exists:
+no-op once `control-api-secrets` exists. This regenerates, applies and syncs them, then
+restarts all pods to pick them up:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # Regenerates + applies + auto-syncs
-make minikube-restart-all                 # Restart all pods to pick up new keys
+FORCE_REGEN=true make minikube-gen-keys &&
+  make minikube-restart-all
 ```
 
 ---
@@ -1329,11 +1332,16 @@ make minikube-restart-all                 # Restart all pods to pick up new keys
 New RSA-4096 key pairs are generated only on a cluster that has no
 `control-api-secrets` Secret yet, or when `FORCE_REGEN=true` is set. On any existing
 cluster, plain `make minikube-gen-keys` (and `make minikube-apply-secrets`) deliberately
-**skips** key generation to avoid invalidating every token and session:
+**skips** key generation to avoid invalidating every token and session. This one really
+regenerates, applies and syncs them:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # Actually regenerates, applies, and syncs
-# or:
+FORCE_REGEN=true make minikube-gen-keys
+```
+
+Or, as part of a full setup:
+
+```bash
 make minikube-setup ARGS="--force-keys"
 ```
 

@@ -662,8 +662,13 @@ command; do not rely on your kubeconfig's current context. The examples use
 `KCTX`, and the same value goes into each script's `CONTEXT`:
 
 ```bash
-KCTX=<your-context>
-kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
+KCTX='<your-context>'
+```
+
+Confirm that this is the cluster you mean:
+
+```bash
+kubectl --context "${KCTX:?set it first}" cluster-info
 ```
 
 1. **CRDs.**

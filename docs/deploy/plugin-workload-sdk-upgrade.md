@@ -82,11 +82,15 @@ code and manifests fails the config deploy-mirror test.
 
 Limits are tunable without a code deploy. Edit the key in the
 `control-api-config` ConfigMap for the target environment, then restart the
-Control API so the new environment is picked up:
+Control API so the new environment is picked up. Confirm first that you mean the
+right cluster: this must print the target environment's context, the value of
+`K8S_CONTEXT`:
 
 ```bash
-# Preflight: confirm you are pointed at the intended cluster before mutating it.
-kubectl config current-context   # must print the target environment's context ("$K8S_CONTEXT")
+kubectl config current-context
+```
+
+```bash
 kubectl --context "$K8S_CONTEXT" -n control-plane rollout restart deployment/control-api
 kubectl --context "$K8S_CONTEXT" -n control-plane rollout status deployment/control-api --timeout=240s
 ```
