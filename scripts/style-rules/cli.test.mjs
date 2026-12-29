@@ -263,102 +263,6 @@ test('a case removed but not staged does not make up for a staged one', () => {
   assertFails(repo.staged(), [`error ${OTHER_UI}:1 no-text-decision`])
 })
 
-/** Leaves `feature` in the middle of a merge of dev that conflicts in README.md only. */
-function conflictingMerge(base, ours, theirs) {
-  const repo = new Repository({ 'README.md': 'base\n', ...base })
-  repo.git('checkout', '-q', '-b', 'feature')
-  repo.commit({ 'README.md': 'ours\n', ...ours })
-  repo.git('checkout', '-q', 'dev')
-  repo.commit({ 'README.md': 'theirs\n', ...theirs })
-  repo.git('checkout', '-q', 'feature')
-  assert.notEqual(repo.tryGit('merge', 'dev').status, 0, 'the merge has to conflict')
-  repo.stage({ 'README.md': 'resolved\n' })
-  return repo
-}
-
-const FILLER = Array.from({ length: 12 }, (_, i) => `export const line${i} = ${i}\n`).join('')
-
-test('a merge does not blame the branch for what dev added to a file the branch renamed', () => {
-  const repo = conflictingMerge(
-    { [UI]: FILLER },
-    { [UI]: null, [OTHER_UI]: FILLER },
-    { [UI]: FILLER + decide(MISSING) }
-  )
-  assert.match(readFileSync(join(repo.root, OTHER_UI), 'utf8'), /missing/)
-  assertPasses(repo.staged())
-
-  repo.stage({ [OTHER_UI]: FILLER + decide(MISSING, EXPIRED) })
-  assertFails(repo.staged(), [`error ${OTHER_UI}:14 no-text-decision`])
-})
-
-const COPY = 'control-ui/lib/copy.ts'
-const OLD_CASE = FILLER + decide(EXPIRED)
-const DEV_EDIT = `export const first = 1\n${OLD_CASE}`
-
-test('a merge does not let a copy through because dev edited a file the branch renamed', () => {
-  const repo = conflictingMerge(
-    { [UI]: OLD_CASE },
-    { [UI]: null, [OTHER_UI]: OLD_CASE },
-    { [UI]: DEV_EDIT }
-  )
-  assertPasses(repo.staged())
-  repo.stage({ [COPY]: decide(EXPIRED) })
-  assertFails(repo.staged(), [`error ${COPY}:1 no-text-decision`])
-})
-
-test('a merge does not let a copy through because the branch removed the case dev kept', () => {
-  const repo = conflictingMerge({ [UI]: OLD_CASE }, { [UI]: FILLER }, { [UI]: DEV_EDIT })
-  assertPasses(repo.staged())
-  // Keeping the branch's side leaves the file as it is in HEAD.
-  repo.stage({ [UI]: FILLER, [COPY]: decide(EXPIRED) })
-  assertFails(repo.staged(), [`error ${COPY}:1 no-text-decision`])
-})
-
-test('a merge does not let a copy through because both branches already had the case', () => {
-  // As when dev squashed a branch that this one was stacked on.
-  const repo = conflictingMerge(
-    { [UI]: FILLER },
-    { [UI]: FILLER + decide(EXPIRED) },
-    { [UI]: FILLER + decide(EXPIRED) }
-  )
-  assertPasses(repo.staged())
-  repo.stage({ [OTHER_UI]: decide(EXPIRED) })
-  assertFails(repo.staged(), [`error ${OTHER_UI}:1 no-text-decision`])
-  repo.stage({ [UI]: `${FILLER}${decide(EXPIRED)}export {}\n` })
-  assertFails(repo.staged(), [`error ${OTHER_UI}:1 no-text-decision`])
-})
-
-test('a merge of unrelated histories does not blame the branch for what the other brings', () => {
-  const repo = new Repository({ 'README.md': 'ours\n' })
-  repo.git('checkout', '-q', '--orphan', 'other')
-  repo.commit({ 'README.md': 'theirs\n', [UI]: decide(EXPIRED) })
-  repo.git('checkout', '-q', 'dev')
-  assert.notEqual(repo.tryGit('merge', '--allow-unrelated-histories', 'other').status, 0)
-  repo.stage({ 'README.md': 'resolved\n' })
-  assertPasses(repo.staged())
-})
-
-test('resolving a conflict does not blame the branch for what dev brings', () => {
-  const repo = new Repository({ [UI]: 'export const version = 0\n' })
-  repo.git('checkout', '-q', '-b', 'feature')
-  repo.commit({ [UI]: `export const version = 1\n${decide(EXPIRED)}` })
-  repo.git('checkout', '-q', 'dev')
-  repo.commit({
-    [UI]: `export const version = 2\n${decide(EXPIRED, MISSING)}`,
-    [OTHER_UI]: decide(MISSING),
-  })
-  repo.git('checkout', '-q', 'feature')
-  assert.notEqual(repo.tryGit('merge', 'dev').status, 0, 'the merge has to conflict')
-
-  // Both sides added EXPIRED on their own, and the resolution keeps the two.
-  const resolved = `export const version = 3\n${decide(EXPIRED, MISSING, EXPIRED)}`
-  repo.stage({ [UI]: resolved })
-  assertPasses(repo.staged())
-
-  repo.stage({ [UI]: `${resolved}export const own = message.startsWith('own')\n` })
-  assertFails(repo.staged(), [`error ${UI}:5 no-text-decision`])
-})
-
 const IGNORE = 'style-rules-ignore-next-line'
 const REASON = 'the provider returns no error code'
 const EXCEPTION = `${IGNORE} no-text-decision -- ${REASON}`
@@ -477,6 +381,37 @@ test('an exception in an unchanged file still counts as used, and removing it fa
   repo.git('checkout', '-q', '-b', 'without-exception')
   repo.commit({ [UI]: decide(EXPIRED) })
   assertFails(repo.ci(), [`error ${UI}:1 no-text-decision`])
+})
+
+test('committing a merge skips no-text-decision, says so once and runs the other rules', () => {
+  const repo = new Repository({ [UI]: 'export const version = 0\n' })
+  repo.git('checkout', '-q', '-b', 'feature')
+  repo.commit({ [UI]: `export const version = 1\n// ${EXCEPTION}\n${decide(EXPIRED)}` })
+  repo.git('checkout', '-q', 'dev')
+  repo.commit({ [UI]: `export const version = 2\n`, [OTHER_UI]: decide(MISSING) })
+  repo.git('checkout', '-q', 'feature')
+  assert.notEqual(repo.tryGit('merge', 'dev').status, 0, 'the merge has to conflict')
+
+  // Without the skip, what dev brings in OTHER_UI is blamed on the branch.
+  repo.stage({ [UI]: `export const version = 3\n// ${EXCEPTION}\n${decide(EXPIRED)}` })
+  for (const result of [repo.staged(), repo.run('run-all.mjs')]) {
+    assertPasses(result)
+    assert.equal(
+      result.stderr,
+      'style-rules: skipping no-text-decision during a merge, CI checks it\n'
+    )
+  }
+
+  assertFails(repo.run('run-all.mjs', '--base', 'HEAD'), [`error ${OTHER_UI}:1 no-text-decision`])
+
+  repo.stage({ [TSX]: 'const t = <table />\n' })
+  assertFails(repo.staged(), [`error ${TSX}:1 web-no-app-local-table`])
+
+  repo.stage({ [TSX]: null, [UI]: decide(EXPIRED, "message.includes('own')") })
+  repo.git('commit', '-q', '-m', 'merge')
+  repo.git('checkout', '-q', 'dev')
+  repo.git('merge', '-q', '--no-ff', '--no-edit', 'feature')
+  assertFails(repo.ci(), [`error ${UI}:1 no-text-decision`, `error ${UI}:2 no-text-decision`])
 })
 
 test('without typescript CI fails, and a commit gets one warning and the other rules', () => {

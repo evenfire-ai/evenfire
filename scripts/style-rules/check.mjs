@@ -8,7 +8,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { onlyNewFindings, repoRoot } from './comparison.mjs'
+import { isMerging, onlyNewFindings, repoRoot } from './comparison.mjs'
 import { EXCEPTION_MARKER, EXCEPTION_RULE_ID, parseExceptions } from './exceptions.mjs'
 import { loadTypescript, noTextDecision } from './no-text-decision.mjs'
 import { rules, rulesForFile } from './rules.mjs'
@@ -63,15 +63,20 @@ function exceptionViolations(file, exceptions, skippedRuleIds) {
 }
 
 /**
- * The rules this run has to leave out because `typescript` is not installed.
- * Outside CI that is a warning, so that a commit does not depend on it.
+ * The rules this run has to leave out. In CI, where `required` is set, there are none.
  */
-export function rulesWithoutTypescript({ required }) {
+export function rulesToSkip({ required }) {
+  const { id } = noTextDecision
+  if (!required && isMerging()) {
+    // What the incoming branch brings also differs from HEAD, and would look like new.
+    process.stderr.write(`style-rules: skipping ${id} during a merge, CI checks it\n`)
+    return new Set([id])
+  }
   if (loadTypescript()) return new Set()
-  const missing = `${noTextDecision.id} needs the root dependencies — run \`npm ci\` in the repository root`
+  const missing = `${id} needs the root dependencies — run \`npm ci\` in the repository root`
   if (required) throw new Error(`style-rules: ${missing}`)
   process.stderr.write(`style-rules: skipping a rule: ${missing}\n`)
-  return new Set([noTextDecision.id])
+  return new Set([id])
 }
 
 /**
@@ -119,7 +124,7 @@ export function checkFiles(files, comparison, skippedRuleIds = new Set()) {
     violations.push(
       ...onlyNewFindings(
         candidates.filter(({ ruleId }) => ruleId === rule.id),
-        [...comparison.changed, ...comparison.broughtByMerge].filter(file => rule.applies(file)),
+        [...comparison.changed].filter(file => rule.applies(file)),
         comparison,
         (file, content) => inspect(file, content, [rule]).findings
       )

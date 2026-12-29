@@ -83,9 +83,10 @@ each `case` counts on its own. There is no baseline file:
   commit or without `typescript`, the step fails. It runs on every pull request
   except those into `main`, where everything `dev` has accumulated would count
   as new, and in the merge queue.
-- The pre-commit hook compares with `HEAD` and, during a merge, also with the
-  incoming branch. Without `typescript` it prints a warning and runs the other
-  rules; run `npm ci` in the repository root to install it.
+- The pre-commit hook compares with `HEAD`. During a merge it skips this rule,
+  because what the incoming branch brings would look new, and leaves it to CI.
+  Without `typescript` it skips it too; run `npm ci` in the repository root to
+  install it. In both cases it says so and runs the other rules.
 
 ## Exceptions
 

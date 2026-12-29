@@ -74,30 +74,13 @@ function addedLines(tree, file) {
   return added
 }
 
-function changedPaths(...args) {
-  return gitPaths(['diff', '--name-only', '--no-renames', '-z', ...args])
-}
-
-function createComparison(base, { staged = false, incoming = null, ancestors = [] } = {}) {
-  const changed = new Set(changedPaths(...(staged ? ['--cached'] : []), base))
-  // Git moves what the incoming branch did to a file that this branch renamed into the new
-  // name. The old name is then in neither HEAD nor the result, so `changed` lacks it.
-  const broughtByMerge = new Set(
-    incoming
-      ? (ancestors.length > 0 ? ancestors : [base])
-          .flatMap(ancestor => changedPaths(ancestor, incoming))
-          .filter(file => !changed.has(file))
-      : []
-  )
+function createComparison(base, { staged = false } = {}) {
   return {
-    changed,
-    broughtByMerge,
+    changed: new Set(
+      gitPaths(['diff', '--name-only', '--no-renames', '-z', ...(staged ? ['--cached'] : []), base])
+    ),
     addedLines: file => addedLines(base, file),
-    readBefore: files => ({
-      base: readFilesAt(base, files),
-      incoming: incoming ? readFilesAt(incoming, files) : new Map(),
-      ancestors: ancestors.map(ancestor => readFilesAt(ancestor, files)),
-    }),
+    readBefore: files => readFilesAt(base, files),
   }
 }
 
@@ -107,19 +90,14 @@ export function compareWithRef(ref) {
   return base && createComparison(base)
 }
 
-/**
- * Compares with HEAD. While a merge is being committed, what the incoming branch
- * brings also differs from HEAD, so that branch counts as a base too.
- */
 export function compareWithHead({ staged = false } = {}) {
   const base = resolveTree('HEAD')
   if (!base) throw new Error('style-rules: there is no commit to compare with')
-  const incoming = resolveTree('MERGE_HEAD')
-  if (!incoming) return createComparison(base, { staged })
-  // It exits with 1 and prints nothing when the histories are unrelated.
-  const mergeBases = run(['merge-base', '--all', 'HEAD', 'MERGE_HEAD']).stdout.toString()
-  const ancestors = mergeBases.split('\n').filter(Boolean).map(resolveTree)
-  return createComparison(base, { staged, incoming, ancestors })
+  return createComparison(base, { staged })
+}
+
+export function isMerging() {
+  return resolveTree('MERGE_HEAD') !== null
 }
 
 function countByKey(findings) {
@@ -133,33 +111,16 @@ function countByKey(findings) {
  * over every changed file, so that moving, renaming or splitting code adds nothing.
  *
  * @param {Array<{ file: string, line: number, key: string }>} after - in the changed files
- * @param {string[]} files - files the rule covers that changed, deleted ones included, or
- *   that a merge brings
+ * @param {string[]} files - changed files the rule covers, deleted ones included
  * @param {(file: string, content: string) => Array<{ key: string }>} findIn
  */
 export function onlyNewFindings(after, files, comparison, findIn) {
   if (after.length === 0) return []
 
   const before = comparison.readBefore(files)
-  const countIn = (contents, file) =>
-    countByKey(contents.has(file) ? findIn(file, contents.get(file)) : [])
   const credits = []
-  for (const file of files) {
-    const base = countIn(before.base, file)
-    const incoming = countIn(before.incoming, file)
-    const ancestors = before.ancestors.map(contents => countIn(contents, file))
-    const result = countByKey(after.filter(finding => finding.file === file))
-    for (const key of new Set([...base.keys(), ...incoming.keys()])) {
-      const [ours, theirs, kept] = [base, incoming, result].map(counts => counts.get(key) ?? 0)
-      const shared =
-        ancestors.length > 0 ? Math.min(...ancestors.map(counts => counts.get(key) ?? 0)) : 0
-      const count = comparison.changed.has(file)
-        ? // Both sides of a merge may have added the same expression to this file.
-          Math.max(ours, theirs, Math.min(ours + theirs - shared, kept))
-        : // `after` leaves this file out, so only what the incoming branch added to it counts.
-          Math.max(theirs - Math.max(ours, shared), 0)
-      credits.push({ file, key, count })
-    }
+  for (const [file, content] of before) {
+    for (const [key, count] of countByKey(findIn(file, content))) credits.push({ file, key, count })
   }
 
   const linesAdded = new Map()
