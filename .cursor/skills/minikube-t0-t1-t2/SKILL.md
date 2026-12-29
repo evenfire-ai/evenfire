@@ -61,9 +61,10 @@ Before running anything, verify ALL of these:
       that hold with `make minikube-pf-all-bg`. Do not start UI PFs from a
       sandboxed agent shell. A `make ... branch-profile-pf` that prints `PF`
       lines and exits 0 can still leave registered-but-dead pidfiles when the
-      runner reaps `nohup kubectl` children. The planner then fail-louds
-      `PORT_FORWARD_CONFLICT` + `DEVELOPMENT_SCOPE_REQUIRED` before a
-      transition; `T2_PORT_FORWARD_COMMAND` has not run yet. Restore with a
+      runner reaps `nohup kubectl` children. `make minikube-t2` then
+      fail-louds `PORT_FORWARD_CONFLICT` before T0, and the standalone
+      planner fail-louds `PORT_FORWARD_CONFLICT` + `DEVELOPMENT_SCOPE_REQUIRED`
+      before a transition; `T2_PORT_FORWARD_COMMAND` has not run yet. Restore with a
       lasting host hold + `branch-profile-health`, then re-enter T2. Do not
       kill this lane's `branch-profile-pf`.
       `branch-profile-pf-health` stops PFs on EXIT — not a lasting hold.

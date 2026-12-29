@@ -1130,22 +1130,31 @@ t2_pid_file_matches_process() {
     "$PF_OWNER_RECORD_LOCAL_PORT" "$PF_OWNER_RECORD_REMOTE_PORT"
 }
 
-t2_process_check() {
-  local uid pid ppid rest command_line comm pid_file recorded_pid
-  local matching_records invalid_record
-  # A dead or reused registered forward is still an ownership failure even
-  # when ps(1) no longer lists a kubectl process. Scan the profile's durable
-  # records first so a stale pidfile cannot disappear from the verdict.
+# A dead or reused registered forward is still an ownership failure even when
+# ps(1) no longer lists a kubectl process. This scan reads only the profile's
+# durable records and the recorded processes, never the cluster, so the
+# orchestrator also runs it before T0: a stale record then fails in seconds
+# instead of after the static lane.
+t2_registered_forward_records_check() {
+  local pid_file recorded_pid
   for pid_file in "$T2_PROFILE_ROOT/$T2_PROFILE"/pids/*.pid; do
     [ -f "$pid_file" ] || continue
     recorded_pid="$(sed -n '1p' "$pid_file" 2>/dev/null || true)"
     if ! pf_owner_validate_pid "$recorded_pid" ||
        ! t2_pid_file_matches_process "$pid_file" "$recorded_pid"; then
-      T2_NEXT_COMMAND='repair the exact profile-owned port-forward record before rerunning T2'
+      T2_NEXT_COMMAND='clear dead records with make -f scripts/minikube-profiles/branch.mk branch-profile-stop-pf from the owner worktree, then rerun T2'
       t2_fail PORT_FORWARD_CONFLICT "registered port-forward ownership is stale or invalid: $pid_file"
       return 1
     fi
   done
+}
+
+t2_process_check() {
+  local uid pid ppid rest command_line comm pid_file recorded_pid
+  local matching_records invalid_record
+  # Scan the durable records first so a stale pidfile cannot disappear from
+  # the verdict.
+  t2_registered_forward_records_check || return 1
   # Only real kubectl port-forward processes. A wrapper whose argv merely
   # mentions those words is not a port-forward (rejected by exact argv0/comm).
   # Default IFS so UID/PID/PPID split. `IFS=` left pid empty and skipped every line.

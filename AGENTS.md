@@ -65,8 +65,10 @@ MINIKUBE_PROFILE=<owned-profile> \
 This is the host-side hold for Control UI / Desktop. Run it on the host, not
 from a sandboxed agent shell. A `make ... branch-profile-pf` that prints `PF`
 lines and exits 0 can still leave registered-but-dead pidfiles when the
-runner reaps `nohup kubectl` children. The planner then fail-louds
-`PORT_FORWARD_CONFLICT` + `DEVELOPMENT_SCOPE_REQUIRED` before a transition;
+runner reaps `nohup kubectl` children. `make minikube-t2` then fail-louds
+`PORT_FORWARD_CONFLICT` before T0, and the standalone planner
+(`make minikube-t2-preflight`) fail-louds `PORT_FORWARD_CONFLICT` +
+`DEVELOPMENT_SCOPE_REQUIRED` before a transition;
 `T2_PORT_FORWARD_COMMAND` has not run yet. Restore with a lasting host hold
 and `branch-profile-health`, then re-enter `make minikube-t2`. Not a new
 profile. `make minikube-pf-all-bg` is a gate refresh only and must not
