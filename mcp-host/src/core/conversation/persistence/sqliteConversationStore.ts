@@ -835,7 +835,7 @@ export class SqliteConversationStore implements ConversationStore {
     )
   }
 
-  async persistTurnCancel(conv: Conversation): Promise<void> {
+  async persistTurnCancel(conv: Conversation, pendingRequestId?: string): Promise<void> {
     const sessionKey = this.sessionKeyById.get(conv.id)
     if (!sessionKey) return
     this.reconcilePinning(sessionKey, conv)
@@ -849,42 +849,79 @@ export class SqliteConversationStore implements ConversationStore {
     state.nextTurnNumber += 1
     // Stamp the partial per-turn total accumulated before cancellation.
     const turn = conv.turns[conv.turns.length - 1]
-    // ATOMIC boundary (matches persistTurnComplete): the cancel message insert
-    // and the state='idle' + activeTaskId=null clear commit as ONE transaction.
-    // A torn write here (two separate async ops) could crash between them and
-    // leave active_task_id dirty on an 'idle' session that NO boot reaper
-    // matches — the D8 gate would then report activeWork forever and the Host
-    // would never suspend. One op = no torn state.
-    await this.persistQueue.enqueueSync(
-      {
-        kind: 'persist_turn_boundary',
-        message: {
-          session_id: conv.id,
-          ordinal,
-          role: 'assistant',
-          content: '[Task cancelled by user before completion]',
-          content_parts: null,
-          tool_call_id: null,
-          tool_calls: null,
-          tool_name: null,
-          timestamp: Date.now() / 1000,
-          token_count: null,
-          finish_reason: 'stop',
-          spillover_ref: null,
-          is_error: 0,
-          turn_number: turnNumber,
-          input_tokens: turn?.input_tokens ?? null,
-          output_tokens: turn?.output_tokens ?? null,
-          cache_read_tokens: turn?.cache_read_tokens ?? null,
-          cache_write_tokens: turn?.cache_write_tokens ?? null,
+    // ATOMIC boundary (matches persistTurnComplete): the cancel message insert,
+    // the state='idle' + activeTaskId=null clear and, when the turn waited for
+    // an approval, the deletion of its pending_approvals row commit as ONE
+    // transaction. A torn write here (two separate async ops) could crash
+    // between them and leave active_task_id dirty on an 'idle' session that NO
+    // boot reaper matches — the D8 gate would then report activeWork forever
+    // and the Host would never suspend — or leave the approval row on an idle
+    // session. One op = no torn state.
+    // A failed write leaves the row and the awaiting state, so a restart would
+    // bring back the approval the user stopped. Unless a turn has started since
+    // the cancel, the catch consumes the row like a failed decision does (state,
+    // then the row alone). After a turn has started it deletes the row alone.
+    // It always rethrows.
+    try {
+      await this.persistQueue.enqueueSync(
+        {
+          kind: 'persist_turn_boundary',
+          message: {
+            session_id: conv.id,
+            ordinal,
+            role: 'assistant',
+            content: '[Task cancelled by user before completion]',
+            content_parts: null,
+            tool_call_id: null,
+            tool_calls: null,
+            tool_name: null,
+            timestamp: Date.now() / 1000,
+            token_count: null,
+            finish_reason: 'stop',
+            spillover_ref: null,
+            is_error: 0,
+            turn_number: turnNumber,
+            input_tokens: turn?.input_tokens ?? null,
+            output_tokens: turn?.output_tokens ?? null,
+            cache_read_tokens: turn?.cache_read_tokens ?? null,
+            cache_write_tokens: turn?.cache_write_tokens ?? null,
+          },
+          sessionId: conv.id,
+          state: 'idle',
+          activeTaskId: null, // D.1 — cancel clears the in-flight task
+          activeTraceContext: null,
+          ...(pendingRequestId !== undefined ? { deletePendingRequestId: pendingRequestId } : {}),
         },
-        sessionId: conv.id,
-        state: 'idle',
-        activeTaskId: null, // D.1 — cancel clears the in-flight task
-        activeTraceContext: null,
-      },
-      sessionKey
-    )
+        sessionKey
+      )
+    } catch (err) {
+      // Read before any await. A turn started since the cancel has its start
+      // write queued behind this one, so the state fallback would run after it
+      // and clear that turn's task id: skip the state fallback, and delete the
+      // stopped approval's row alone. That delete leaves the new turn's
+      // approval, which has another request id. A restart then does not bring
+      // the stopped approval back, even if the start write fails too: the boot
+      // reaper takes a session left awaiting with no row.
+      const noTurnSinceCancel =
+        conv.activeTaskId === undefined && conv.state === ConversationState.Idle
+      if (pendingRequestId !== undefined && noTurnSinceCancel) {
+        // If the store rejects both fallback writes (e.g. a dead worker), the
+        // row can still come back on restart, as for a failed decision.
+        await this.consumeAfterFailedDecision(conv, pendingRequestId, 'cancel', sessionKey)
+      } else if (pendingRequestId !== undefined) {
+        await this.persistQueue
+          .enqueueSync({ kind: 'delete_pending_approval', requestId: pendingRequestId }, sessionKey)
+          .catch(deleteErr => {
+            // Logged, not thrown: the caller gets the cancel write's error.
+            // The row can then come back on restart, as for a failed decision.
+            logger.error(
+              { err: deleteErr, requestId: pendingRequestId, sessionId: conv.id },
+              'Failed to delete a stopped approval after its cancel write failed'
+            )
+          })
+      }
+      throw err
+    }
   }
 
   /**
@@ -903,12 +940,10 @@ export class SqliteConversationStore implements ConversationStore {
     // Reserve before the durability await. If persistTurnComplete already
     // reserved this completed turn, keep that reservation rather than skipping
     // another number while failing the same in-RAM turn. After a cold load the
-    // counter sits on the open turn's stored number, which can exceed the turn count.
-    state.nextTurnNumber = Math.max(
-      state.nextTurnNumber,
-      conv.turns.length + 1,
-      (conv.turns.at(-1)?.number ?? 0) + 1
-    )
+    // counter sits on the open turn's stored number; the turn's number in memory
+    // is the floor, so the next turn follows it. The turn count is not a term:
+    // legacy rows with no number put it above the stored numbers.
+    state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
     await this.persistQueue.enqueueSync(
       {
         kind: 'update_session_state',
@@ -1159,8 +1194,8 @@ export class SqliteConversationStore implements ConversationStore {
     if (decision === 'cancel') {
       // Today only SqliteColdStartLoader.releaseDropped reaches this arm: its cold
       // load left the counter on the dropped (last) turn, so the next turn starts one
-      // past that turn's number. clearPendingApproval does not reach it, because
-      // cancelTurn has already cleared pending_approval. The max is defensive: a
+      // past that turn's number. clearPendingApproval does not reach it in
+      // production: it has no production caller. The max is defensive: a
       // cancel resolution after persistTurnCancel advanced the counter leaves it.
       // Both arms adjust an existing counter only: a conversation returned uncached
       // (CacheOverflowError in getOrLoad) has none, and creating one here would leak.
@@ -1171,8 +1206,9 @@ export class SqliteConversationStore implements ConversationStore {
     } else if (decision === 'deny') {
       // A deny needs AwaitingApproval, so no cancel or completion has advanced the
       // counter and the denied turn's user row sits at it: the next turn is one past.
+      // The turn count is no term: legacy rows with no number would put it above memory.
       const state = this.ordinals.get(conv.id)
-      if (state) state.nextTurnNumber = Math.max(state.nextTurnNumber + 1, conv.turns.length + 1)
+      if (state) state.nextTurnNumber += 1
     }
     try {
       await this.persistQueue.enqueueSync(
