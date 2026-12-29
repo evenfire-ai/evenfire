@@ -234,7 +234,7 @@ export function RegistryInstallForm({
 
                   <EgressEditor
                     allowCidr
-                    description="Review and adjust the egress contract that will be installed from this Marketplace entry. The final CRD is created from this selection, not from the Marketplace warning alone."
+                    description="Review and adjust the egress contract that will be installed from this Marketplace entry. The connector is created from this selection, not from the Marketplace warning alone."
                     initialBindings={registryInitialEgressBindings}
                     key={`${entry.name}-${entry.version}-${JSON.stringify(registryInitialEgressBindings ?? [])}`}
                     onChange={(nextBindings, status) => {
