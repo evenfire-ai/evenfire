@@ -943,6 +943,57 @@ describeRealPostgres('OIDC plain sign-in with a pending invitation on real Postg
     expect(picked).toEqual([newerInvitationId])
   })
 
+  it.each([
+    ['someone else', (local: string) => `other-${local}`],
+    ['the same name with a plus-tag', (local: string) => `${local}+team`],
+    ['the same name with a dot', (local: string) => `${local.slice(0, 2)}.${local.slice(2)}`],
+  ])('never creates an account from a pending invitation to %s', async (_label, otherLocalPart) => {
+    const local = uniqueLabel('bea')
+    const alice = `${local}@fixture.test`
+    const invited = `${otherLocalPart(local)}@fixture.test`
+    const subject = uniqueLabel('plain-other-address-subject')
+    const otherTeamId = await seedTeam('plain-other-address-team')
+    const otherInvitationId = await seedInvitation({ email: invited, teamId: otherTeamId })
+    const claims = { sub: subject, email: alice, email_verified: true }
+    const proof = await defaultFake.signIn(claims)
+    const before = await watchedTables()
+
+    expect(await signIn(defaultFake, proof)).toEqual({ status: 'refused', reason: 'no_account' })
+    expect(await watchedTables()).toEqual(before)
+    expect(await userCount(alice)).toBe(0)
+    expect(await invitationState(otherInvitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+
+    // With an invitation of their own, older than the other one, the person
+    // gets their own, whatever the case of the claim.
+    const ownTeamId = await seedTeam('plain-own-address-team')
+    const ownInvitationId = await seedInvitation({ email: alice, teamId: ownTeamId })
+    await testPool.query(
+      `UPDATE invitations SET created_at = created_at - INTERVAL '1 hour' WHERE id = $1`,
+      [ownInvitationId]
+    )
+    const upperCased = await defaultFake.signIn({ ...claims, email: alice.toUpperCase() })
+    const result = signedIn(await signIn(defaultFake, upperCased))
+    expect(result.created).toStrictEqual({
+      account: true,
+      link: true,
+      byInvitation: true,
+      plainSignIn: true,
+    })
+    expect(await storedEmailOf(result.userId)).toBe(alice)
+    expect(await invitationState(ownInvitationId)).toEqual({
+      status: 'accepted',
+      accepted_user_id: result.userId,
+    })
+    expect(await invitationState(otherInvitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+    expect(await membershipsOf(result.userId)).toEqual([{ team_id: ownTeamId, role: 'member' }])
+  })
+
   it('ignores case between the invitation address and the claim', async () => {
     const local = uniqueLabel('ana')
     const teamId = await seedTeam('plain-case-team')

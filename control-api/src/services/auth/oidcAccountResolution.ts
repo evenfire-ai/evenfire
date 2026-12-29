@@ -240,18 +240,18 @@ async function invitationQualifies(
 
 /**
  * The newest pending, unexpired member invitation to the verified address,
- * read without a lock. The address is compared, and returned, as PostgreSQL
- * lower-cases it, so the locked re-check (invitationQualifies) matches the
- * same row.
+ * read without a lock. The returned address is the claim's, not the row's, as
+ * PostgreSQL lower-cases it: the locked re-check (invitationQualifies) then
+ * holds the invitation to the verified address too.
  */
 async function newestPendingInvitation(
   db: Query,
   claimEmail: string
 ): Promise<OidcInvitationContext | null> {
   const result = await db.query(
-    `SELECT id, lower(email) AS invited_email
+    `SELECT id, lower($1::text) AS claim_email
        FROM invitations
-      WHERE lower(email) = lower($1)
+      WHERE lower(email) = lower($1::text)
         AND purpose = 'member_invitation'
         AND status = 'pending'
         AND expires_at > now()
@@ -259,8 +259,8 @@ async function newestPendingInvitation(
       LIMIT 1`,
     [claimEmail]
   )
-  const row = result.rows[0] as { id: string; invited_email: string } | undefined
-  return row ? { invitationId: row.id, invitedEmail: row.invited_email } : null
+  const row = result.rows[0] as { id: string; claim_email: string } | undefined
+  return row ? { invitationId: row.id, invitedEmail: row.claim_email } : null
 }
 
 /**
