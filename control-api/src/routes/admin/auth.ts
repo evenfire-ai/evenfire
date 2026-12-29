@@ -375,7 +375,10 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           password.length < ADMIN_PASSWORD_MIN_LENGTH ||
           password.length > ADMIN_PASSWORD_MAX_LENGTH
         ) {
-          res.status(400).json({ error: 'password must be between 8 and 256 characters' })
+          res.status(400).json({
+            error: 'password must be between 8 and 256 characters',
+            code: 'invalid_password',
+          })
           return
         }
 
@@ -476,6 +479,7 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           res.status(400).json({
             error:
               'username must be 3-64 characters and use letters, numbers, dots, dashes or underscores',
+            code: 'invalid_username',
           })
           return
         }
@@ -483,12 +487,18 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           password.length < ADMIN_PASSWORD_MIN_LENGTH ||
           password.length > ADMIN_PASSWORD_MAX_LENGTH
         ) {
-          res.status(400).json({ error: 'password must be between 8 and 256 characters' })
+          res.status(400).json({
+            error: 'password must be between 8 and 256 characters',
+            code: 'invalid_password',
+          })
           return
         }
         const desktopAccess = await getPendingMemberInvitationForEmail(email)
         if (desktopAccess && (memberPassword.length < 8 || memberPassword.length > 256)) {
-          res.status(400).json({ error: 'member password must be between 8 and 256 characters' })
+          res.status(400).json({
+            error: 'member password must be between 8 and 256 characters',
+            code: 'invalid_member_password',
+          })
           return
         }
 

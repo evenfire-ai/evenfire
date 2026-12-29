@@ -1,0 +1,105 @@
+{
+  "description": "Refusals that Control UI recognises by `code`. Read by control-api/test/controlUiErrorCodes.contract.test.ts, which gets each answer from its route, and by the control-ui tests, which give each answer to the client. The bodies of `communicationChannel` that come from a Kubernetes error also carry a `correlationId`, which is not listed here.",
+  "adminInvitation": {
+    "invalid_username": {
+      "status": 400,
+      "body": {
+        "error": "username must be 3-64 characters and use letters, numbers, dots, dashes or underscores",
+        "code": "invalid_username"
+      }
+    },
+    "invalid_password": {
+      "status": 400,
+      "body": {
+        "error": "password must be between 8 and 256 characters",
+        "code": "invalid_password"
+      }
+    },
+    "invalid_member_password": {
+      "status": 400,
+      "body": {
+        "error": "member password must be between 8 and 256 characters",
+        "code": "invalid_member_password"
+      }
+    }
+  },
+  "adminPasswordReset": {
+    "invalid_password": {
+      "status": 400,
+      "body": {
+        "error": "password must be between 8 and 256 characters",
+        "code": "invalid_password"
+      }
+    }
+  },
+  "communicationChannel": {
+    "name_taken_by_channel": {
+      "status": 409,
+      "body": {
+        "error": "communicationchannels.clerum.io \"sales\" already exists",
+        "code": "communication_channel_name_taken"
+      }
+    },
+    "name_taken_by_secret": {
+      "status": 409,
+      "body": {
+        "error": "secrets \"cc-sales-credentials\" already exists",
+        "code": "communication_channel_name_taken"
+      }
+    },
+    "not_found_on_read": {
+      "status": 404,
+      "body": {
+        "error": "communicationchannels/sales not found in namespace channels",
+        "code": "communication_channel_not_found"
+      }
+    },
+    "not_found_on_write": {
+      "status": 404,
+      "body": {
+        "error": "communicationchannels.clerum.io \"sales\" not found",
+        "code": "communication_channel_not_found"
+      }
+    },
+    "credential_required_on_create": {
+      "status": 400,
+      "body": {
+        "error": "credentials[\"slack-signing-secret\"] is required to enable the slack provider on this CommunicationChannel",
+        "code": "channel_credential_required",
+        "params": {
+          "key": "slack-signing-secret"
+        }
+      }
+    },
+    "credential_required_on_edit": {
+      "status": 400,
+      "body": {
+        "error": "credentials[\"slack-bot-token\"] is required to enable the slack provider on this CommunicationChannel",
+        "code": "channel_credential_required",
+        "params": {
+          "key": "slack-bot-token"
+        }
+      }
+    },
+    "credential_required_in_envelope": {
+      "status": 400,
+      "body": {
+        "error": "credentials[\"slack-signing-secret\"] is required for this CommunicationChannel provider",
+        "code": "channel_credential_required",
+        "params": {
+          "key": "slack-signing-secret"
+        }
+      }
+    },
+    "bot_token_required_to_open": {
+      "status": 400,
+      "body": {
+        "error": "credentials[\"slack-bot-token\"] is required for this CommunicationChannel provider",
+        "code": "channel_credential_required",
+        "params": {
+          "key": "slack-bot-token"
+        }
+      }
+    }
+  }
+}
