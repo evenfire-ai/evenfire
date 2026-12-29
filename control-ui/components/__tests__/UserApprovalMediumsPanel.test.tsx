@@ -153,11 +153,6 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     await chooseRemove(teamsIdentity)
 
     await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledTimes(2))
-    expect(mocks.confirm).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: `Remove the teams identity in workspace ${teamsIdentity.providerWorkspaceId}?`,
-      })
-    )
     expect(mocks.apiSend).toHaveBeenCalledTimes(1)
     expect(mocks.apiSend).toHaveBeenCalledWith(
       'DELETE',
@@ -205,6 +200,37 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     expect(screen.getByText(otherWorkspaceIdentity.providerWorkspaceId)).toBeInTheDocument()
     expect(mocks.showToast).toHaveBeenCalledWith('Identity removed.', { tone: 'success' })
   })
+
+  it.each([
+    {
+      identity: slackIdentity,
+      message:
+        'Remove this Slack identity? This ends every link this member has in Slack workspace TFIXTURE01 and excludes them from it until an administrator reverts the exclusion.',
+    },
+    {
+      identity: teamsIdentity,
+      message:
+        'Remove this Microsoft Teams identity? This ends every link this member has in Microsoft Teams tenant 3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f and excludes them from it until an administrator reverts the exclusion.',
+    },
+  ])(
+    'says that removing a $identity.medium identity excludes the member',
+    async ({ identity, message }) => {
+      mocks.apiGet.mockResolvedValue({ items: [], identities: [identity], endedIdentities: [] })
+      mocks.confirm.mockResolvedValue(false)
+
+      renderPanel()
+      await chooseRemove(identity)
+
+      await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
+      expect(mocks.confirm).toHaveBeenCalledWith({
+        title: 'Remove Identity',
+        message,
+        confirmLabel: 'Remove',
+        tone: 'danger',
+      })
+      expect(mocks.apiSend).not.toHaveBeenCalled()
+    }
+  )
 
   it('disables the identity actions while the delete is in flight', async () => {
     let finishDelete!: () => void

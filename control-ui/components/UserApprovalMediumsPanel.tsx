@@ -26,11 +26,16 @@ const END_REASON_LABELS: Record<ExternalChannelLinkEndReason, string> = {
 }
 
 /**
+ * What revoking an account or removing an identity ends.
+ *
  * control-api excludes the member from the account's whole workspace, tenant or Telegram, not
  * only from one conversation. An account stored without a workspace has no such scope, so only
  * its own link ends.
  */
-function revokeEffect({ medium, providerWorkspaceId }: WorkflowApprovalMediumAccount): string {
+function removalEffect({
+  medium,
+  providerWorkspaceId,
+}: Pick<WorkflowApprovalMediumAccount, 'medium' | 'providerWorkspaceId'>): string {
   if (medium !== 'telegram' && !providerWorkspaceId) return 'This ends only this link.'
   const scope = {
     telegram: 'Telegram',
@@ -136,7 +141,7 @@ export function UserApprovalMediumsPanel({
     const provider = communicationChannelProviderLabel(account.medium)
     const shouldRevoke = await confirm({
       title: `Revoke ${provider} Account`,
-      message: `Revoke the ${provider} account of ${approvalMediumAccountName(account, memberName)} (${account.providerUserId})? ${revokeEffect(account)}`,
+      message: `Revoke the ${provider} account of ${approvalMediumAccountName(account, memberName)} (${account.providerUserId})? ${removalEffect(account)}`,
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -160,7 +165,7 @@ export function UserApprovalMediumsPanel({
   async function removeIdentity(identity: ExternalChannelIdentityWithoutConversation) {
     const shouldRemove = await confirm({
       title: 'Remove Identity',
-      message: `Remove the ${identity.medium} identity in workspace ${identity.providerWorkspaceId}?`,
+      message: `Remove this ${communicationChannelProviderLabel(identity.medium)} identity? ${removalEffect(identity)}`,
       confirmLabel: 'Remove',
       tone: 'danger',
     })
