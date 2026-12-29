@@ -219,7 +219,23 @@ allows.
    pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = '\''public'\''"'
 
    # One error is expected: the superuser already exists. Stop on any other.
-   pg 'psql -U "$POSTGRES_USER" -d postgres -f -' <"$BACKUP/roles.sql"
+   superuser="$(pg 'printf %s "$POSTGRES_USER"')"
+   roles_err="$(mktemp)"
+   pg 'psql -XAtq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f -' \
+     <"$BACKUP/roles.sql" >/dev/null 2>"$roles_err" || {
+     echo "STOP: restore of the roles failed to run" >&2
+     cat "$roles_err" >&2
+     rm -f "$roles_err"
+     exit 1
+   }
+   unexpected="$(sed 's/^psql:<stdin>:[0-9]*: //' "$roles_err" |
+     awk -v expected="ERROR:  role \"$superuser\" already exists" \
+       '$0 != expected && !/^(NOTICE|WARNING):/')"
+   rm -f "$roles_err"
+   if [ -n "$unexpected" ]; then
+     echo "STOP: restore of the roles failed: $unexpected" >&2
+     exit 1
+   fi
 
    # The dump creates the database with its grants and settings.
    pg 'dropdb -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"'
