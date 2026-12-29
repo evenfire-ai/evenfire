@@ -415,7 +415,16 @@ Read the notes for every release you skip over, not only the target release.
    [`charts/clerum-crds/crds/host.yaml`](../../charts/clerum-crds/crds/host.yaml)
    mark these fields. See also the [CRD reference](../crds/README.md).
 
-3. **Then roll out the images** for the new release, all from the same tag.
+3. **Check the release floor**, from the checkout of the release you are about
+   to roll out. The check applies nothing. Continue only if it exits 0; the
+   [install steps](production.md#install-order) explain each code it prints.
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" bash deploy/scripts/run-control-api-db-migration.sh \
+     --check-release-floor --overlay <your-overlay>
+   ```
+
+4. **Then roll out the images** for the new release, all from the same tag.
    Before you do, check the feature-specific notes below for an order that
    replaces this step. The [user access foundation
    upgrade](user-access-foundation-upgrade.md) is one: it runs the migration
@@ -430,7 +439,7 @@ Read the notes for every release you skip over, not only the target release.
    it rolls first, runs already in progress continue, and new runs stay
    `Pending` and are retried on each run poll until the migrations are
    applied.
-4. **Follow any feature-specific runbook** below.
+5. **Follow any feature-specific runbook** below.
 
 ### Feature-specific notes
 
