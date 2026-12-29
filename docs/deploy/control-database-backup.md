@@ -259,8 +259,8 @@ volume](#go-back-to-the-old-volume).
 
    Go on only after `OK`. After `STOP`, repair what the errors name and run this block
    again. If the error is that the claim was not found, it was already being deleted
-   and is gone now. Its volume is kept: go on with **If the claim is gone** at the end
-   of this step.
+   and is gone now. Its volume is kept: go on with **If the claim is gone** further
+   down in this step.
 
    The next block deletes the old claim and creates the new one. If the old claim was
    already being deleted, it only creates the new one. It does nothing in a shell
@@ -317,8 +317,7 @@ volume](#go-back-to-the-old-volume).
    after step 1: control-api must not run against the empty database. The label selects
    only the claim, the Deployment and the Service of `control-postgres`, so everything
    that step 1 stopped stays stopped. An old volume that still exists stays untouched,
-   because the new claim gets its own. After `successfully rolled out`, go on with
-   step 3.
+   because the new claim gets its own.
 
    ```bash
    kubectl --context "${KCTX:?set it as in step 1}" apply -k '<your-overlay>' -l app=control-postgres &&
@@ -326,7 +325,41 @@ volume](#go-back-to-the-old-volume).
        rollout status deployment/control-postgres --timeout=300s
    ```
 
-   Postgres starts with the superuser from its Secret and an empty database.
+   After `successfully rolled out`, on every way through this step, **check where the
+   new volume is stored**. Some storage names the place after the namespace and the
+   claim, which are the same as before, so the new volume can be the old directory
+   again. Storage that uses directories on a node, such as minikube's `standard`, may
+   do this. This block changes nothing:
+
+   ```bash
+   {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     OWN_PLACE=no
+     PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+     kubectl --context "$KCTX" get pv -o json | ruby -rjson -e '
+       place = lambda do |v|
+         s = v["spec"]
+         skip = s["local"] ? %w[capacity claimRef] : %w[capacity claimRef nodeAffinity]
+         s.dig("csi", "volumeHandle") || s.select { |k, x| x.is_a?(Hash) && skip.include?(k) == false }
+       end
+       used, others = JSON.parse(STDIN.read)["items"].partition { |v| v["metadata"]["name"] == ARGV[0] }
+       abort("the volume of the claim is not known") if used.empty? || place[used[0]].empty?
+       same = others.select { |v| place[v] == place[used[0]] }.map { |v| v["metadata"]["name"] }
+       abort("SAME PLACE as #{same.join(" ")}") if same.any?
+     ' "$PV" && OWN_PLACE="yes $KCTX/$NS"
+     [ "$OWN_PLACE" = no ] && echo "STOP: volume $PV" || echo "OK: volume $PV has its own place."
+   }
+   ```
+
+   Go on with step 3 only after `OK`. Postgres then runs on an empty database, with
+   the superuser from its Secret.
+
+   `SAME PLACE` before `STOP` means that the new volume is the old directory, so this
+   guide cannot restore on this storage. Nothing is lost: Postgres runs on your old
+   database. Do not do step 3. Delete neither the claim nor any of the volumes that the
+   block names, now or later: that can delete the directory they share. Start the
+   platform again with steps 5 to 7; there is nothing to repeat in step 7. After any
+   other `STOP`, repair what the errors name and run the block again.
 
 3. Restore the roles first, then the database. This must print 0. Anything else is
    not an empty volume: stop.
