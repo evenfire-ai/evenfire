@@ -796,6 +796,14 @@ kubectl --context clerum-test -n control-plane delete configmap control-api-rele
 CONTROL_DB_RESET_PVC_UID=<uid> make minikube-setup
 ```
 
+A damaged floor stops the same four commands, before anything is wiped or the
+overlay is applied: `requiredCapabilities` is there but empty or malformed, or
+the ConfigMap cannot be parsed. The two that wipe also stop when the ConfigMap
+cannot be read at all. The message names the cause. If the cluster did not
+answer, bring it back and run the command again. If the floor itself is damaged,
+delete the ConfigMap as above and run the command again: a wipe then goes ahead,
+and an apply is judged by the database instead.
+
 Do not do this on a cluster with data you need: going back below a recorded
 floor is not supported there.
 

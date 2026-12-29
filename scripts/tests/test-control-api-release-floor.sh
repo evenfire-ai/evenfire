@@ -193,6 +193,24 @@ write_floor() {
     "$FLOOR_KEY" "$1" >"$STATE/floor.json"
 }
 
+# damage_floor <empty|invalid|garbled|forbidden>: a floor the check cannot use.
+# Sets DAMAGE to what the minikube paths must say about it.
+damage_floor() {
+  DAMAGE='requiredCapabilities in ConfigMap .* could not be used'
+  case "$1" in
+    empty) write_floor '' ;;
+    invalid) write_floor 'identity foundation' ;;
+    garbled)
+      printf '{not json' >"$STATE/floor.json"
+      DAMAGE='ConfigMap .* could not be parsed'
+      ;;
+    forbidden)
+      : >"$STATE/floor-error"
+      DAMAGE='ConfigMap .* could not be read'
+      ;;
+  esac
+}
+
 # guard <tooling-dir> [extra arguments]; sets REASON and RC.
 guard() {
   local tooling="$1"
@@ -809,14 +827,25 @@ for path in full-setup make; do
   cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
   storage_reset || fail "$name of a capable release is blocked by an unready database"
 
+  # Nothing is wiped while the floor is unknown: the migration after the wipe
+  # would refuse the release with the data already gone.
   for resume in false true; do
-    reset_state; database present
-    write_floor ''
-    render example/control-api:old
+    for damage in empty invalid garbled forbidden; do
+      reset_state; database present
+      damage_floor "$damage"
+      render example/control-api:old
+      reset_path "$path" "$resume"
+      [ "$RC" != 0 ] && ! storage_reset \
+        || fail "$name (resume=$resume) wiped the database over a floor that is $damage"
+      applies_nothing "$name (resume=$resume) over a floor that is $damage"
+      grep -q "ERROR.*$DAMAGE" "$TMP/stderr" \
+        || fail "$name (resume=$resume) does not say that the floor is $damage"
+      grep -q 'kubectl --context=test-context -n control-plane delete configmap control-api-release-floor' \
+        "$TMP/stderr" || fail "$name (resume=$resume) gives no way out of a floor that is $damage"
+    done
+    rm "$STATE/floor-error" # and no ConfigMap: what the message says to do
     reset_path "$path" "$resume"
-    storage_reset || fail "$name (resume=$resume) is blocked by an unreadable target"
-    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
-      || fail "$name (resume=$resume) continues without a warning"
+    storage_reset || fail "$name (resume=$resume) is still refused after the floor ConfigMap is deleted"
     if [ "$resume" = true ]; then
       grep -q '^storage-reset .*--resume' "$STATE/calls.log" || fail "$name lost --resume"
     fi
@@ -851,19 +880,6 @@ for path in full-setup make; do
   printf '{"apiVersion":"v1","kind":"ConfigMap","data":{}}\n' >"$STATE/floor.json"
   reset_path "$path" false
   storage_reset || fail "$name counts a ConfigMap without requiredCapabilities as a floor"
-
-  for unreadable in forbidden garbled; do
-    schema_without_floor
-    if [ "$unreadable" = forbidden ]; then
-      : >"$STATE/floor-error"
-    else
-      printf '{not json' >"$STATE/floor.json"
-    fi
-    reset_path "$path" false
-    storage_reset || fail "$name is blocked by a $unreadable floor ConfigMap"
-    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
-      || fail "$name continues past a $unreadable floor ConfigMap without a warning"
-  done
 done
 pass "before_a_database_reset_only_the_recorded_floor_counts"
 
@@ -874,6 +890,41 @@ for path in full-setup deploy-all; do
   applies_nothing "a refused $path apply without a recorded floor"
 done
 pass "before_an_apply_the_database_schema_still_counts"
+
+# Only a floor that is not there, or that the cluster does not show, may be left
+# unchecked before an apply. An unready database does not change that.
+for path in full-setup deploy-all; do
+  for db in ready unready; do
+    for damage in empty invalid garbled; do
+      name="$path apply over a floor that is $damage, database $db"
+      schema_without_floor
+      [ "$db" = ready ] || : >"$STATE/rollout-error"
+      damage_floor "$damage"
+      apply_path "$path" local
+      [ "$RC" != 0 ] && ! overlay_applied || fail "$name continued"
+      applies_nothing "$name"
+      grep -q "ERROR.*$DAMAGE" "$TMP/stderr" || fail "$name does not say what is wrong"
+      grep -q 'kubectl --context=test-context -n control-plane delete configmap control-api-release-floor' \
+        "$TMP/stderr" || fail "$name gives no way out"
+    done
+  done
+
+  schema_without_floor
+  damage_floor forbidden
+  apply_path "$path" local
+  overlay_applied || fail "$path apply is blocked by a cluster that does not show the floor"
+  grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+    || fail "$path apply continues past an unread floor without a warning"
+
+  schema_without_floor
+  printf '{"apiVersion":"v1","kind":"ConfigMap","data":{}}\n' >"$STATE/floor.json"
+  : >"$STATE/rollout-error"
+  apply_path "$path" local
+  overlay_applied || fail "$path apply counts a ConfigMap without requiredCapabilities as a floor"
+  grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+    || fail "$path apply continues over an unready database without a warning"
+done
+pass "a_damaged_floor_stops_an_apply_and_an_unready_target_does_not"
 
 # ---- how long the migration script lets the guard wait for the database ----
 
