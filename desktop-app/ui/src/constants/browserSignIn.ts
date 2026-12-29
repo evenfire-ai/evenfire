@@ -50,7 +50,7 @@ export const BROWSER_SIGN_IN_REFUSAL_COPY: Readonly<Record<DesktopLoginRefusalRe
       "Your sign-in provider hasn't verified your email address. Verify it there, then sign in again.",
     not_eligible: "Your account isn't allowed to sign in to Evenfire. Contact your administrator.",
     no_account:
-      "There's no Evenfire account for this sign-in. If you were invited, open the invitation link in your email. Otherwise ask your administrator to add you.",
+      "There's no Evenfire account for this sign-in. If you were invited, the invitation may have expired or been sent to another address. Ask your administrator for a new one.",
     provider_configuration: "Sign-in isn't configured correctly. Contact your administrator.",
   })
 
