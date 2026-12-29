@@ -14,6 +14,8 @@ const FLAGGED = [
   "errorText.indexOf('expired')",
   "(err.message ?? '').toLowerCase().trim().includes('expired')",
   "String(err).includes('expired')",
+  "String(err.message).includes('expired')",
+  "String(body.error ?? '').includes('expired')",
   '/already exists/i.test(message)',
   'RE.exec(body.error)',
   "message === 'expired'",
@@ -32,6 +34,7 @@ const ALLOWED = [
   'message === previous',
   "name.includes('x')",
   "String(count).includes('4')",
+  "String(body.error) === 'not_found'",
   '/expired/.test(label)',
   'MESSAGES.includes(message)',
 ]

@@ -110,7 +110,9 @@ function findTextDecisions(file, content) {
       const callee = node.expression
       if (ts.isIdentifier(callee) && callee.text === 'String' && node.arguments.length > 0) {
         const argument = unwrap(node.arguments[0])
-        return ts.isIdentifier(argument) && CAUGHT_ERROR_NAME.test(argument.text) ? 'text' : null
+        return ts.isIdentifier(argument) && CAUGHT_ERROR_NAME.test(argument.text)
+          ? 'text'
+          : kindOf(argument, followVariable)
       }
       if (ts.isPropertyAccessExpression(callee) && TEXT_PRESERVING_METHODS.has(callee.name.text)) {
         return kindOf(callee.expression, followVariable)

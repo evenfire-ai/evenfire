@@ -65,9 +65,18 @@ failing test, when that wording is corrected or translated.
 
 It goes by names (`message`, `msg`, `errorText`, `statusText`, names ending in
 `Message`, `ErrorText` or `StatusText`, and `String(err)`) and follows one local
-variable. It does not see text that arrives through a parameter with another
-name or through several variables. Tests, e2e, fixtures, scripts and docs are
-out of scope.
+variable. Tests, e2e, fixtures, scripts and docs are out of scope.
+
+It does not see:
+
+- text that arrives through a parameter with another name, through several
+  variables, or through a variable assigned after its declaration;
+- a renamed destructuring, such as `const { message: text } = err`;
+- a lookup of the text in a list, set or map, such as
+  `['expired', 'gone'].includes(err.message)`;
+- `err['message']`, `err.toString()` or `` `${err}` ``;
+- text passed through a method other than `toLowerCase`, `toUpperCase`, `trim`,
+  `toString`, `slice` or `replace`, such as `split` or `substring`.
 
 To fix it, decide by `status` or `code`. If the error comes from a third party
 that returns no code, add an [exception](#exceptions).
