@@ -158,7 +158,7 @@ describe('a request whose token has expired', () => {
       [SAVE]: [expired, edge('profileSaved')],
     })
     await saveProfile()
-    expect(button('Saving...')).toBeDisabled()
+    expect(button('Saving...')).toHaveAttribute('aria-disabled', 'true')
     nav.path = '/channels'
     app.goTo(<p>another page</p>)
     await me.release(edge('meSessionEnded'))

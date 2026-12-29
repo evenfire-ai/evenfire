@@ -163,7 +163,7 @@ export function SettingsContent() {
   }
 
   async function saveProfile() {
-    if (!me) return
+    if (!me || busy) return
     setBusy(true)
     setEditError('')
     try {
@@ -201,6 +201,7 @@ export function SettingsContent() {
   }
 
   async function submitPasswordUpdate() {
+    if (passwordBusy) return
     setPasswordError('')
     if (newPassword.length < 8) {
       setPasswordError('New password must be at least 8 characters.')
@@ -412,9 +413,11 @@ export function SettingsContent() {
               <Button variant="secondary" onClick={closePasswordModal} disabled={passwordBusy}>
                 Cancel
               </Button>
+              {/* Not `disabled` while it sends: the browser would take the focus away from it. */}
               <Button
                 onClick={() => void submitPasswordUpdate()}
-                disabled={passwordBusy || !currentPassword || !newPassword || !confirmPassword}
+                disabled={!currentPassword || !newPassword || !confirmPassword}
+                aria-disabled={passwordBusy}
               >
                 {passwordBusy ? 'Updating...' : 'Update password'}
               </Button>
@@ -606,7 +609,8 @@ function SettingsEditModal({
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button onClick={onSubmit} disabled={busy}>
+          {/* Not `disabled`: the browser would take the focus away from whoever just pressed it. */}
+          <Button onClick={onSubmit} aria-disabled={busy}>
             {busy ? 'Saving...' : 'Save'}
           </Button>
         </div>

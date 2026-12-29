@@ -315,6 +315,7 @@ describe('a page that is already open', () => {
 })
 
 const passwordDialog = () => screen.getByRole('dialog', { name: 'Update password' })
+const profileDialog = () => screen.getByRole('dialog', { name: 'Edit profile' })
 
 async function submitPassword(current = 'mistyped-password') {
   if (!screen.queryByRole('dialog')) click('Update password')
@@ -544,6 +545,42 @@ describe('changing the password', () => {
     await check.release(edge('me'))
     expect(screen.queryByText(PASSWORD_INCORRECT)).toBeNull()
     expect(screen.getByText('another page')).toBeInTheDocument()
+  })
+})
+
+// As with `Try again`: jsdom does not move the focus when a button is disabled, and browsers do.
+describe('the button that was just pressed in Settings', () => {
+  it.each<[string, string, string, Answer, () => Promise<void>, () => HTMLElement]>([
+    ['Save', 'Saving...', 'PUT /me/profile', lists.down, saveProfile, profileDialog],
+    [
+      'Update password',
+      'Updating...',
+      'PUT /me/password',
+      edge('passwordRefused'),
+      submitPassword,
+      passwordDialog,
+    ],
+  ])('%s stays focusable while it sends, and sends once', async (...row) => {
+    const [name, sending, route, refusal, submit, dialog] = row
+    const answer = held()
+    await openSettings({ 'GET /me': [edge('me')], [route]: [answer.step] })
+    await submit()
+    const pressed = within(dialog()).getByRole('button', { name: sending })
+    pressed.focus()
+    expect(pressed).toBeEnabled()
+    expect(pressed).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(pressed)
+    await settle()
+    const [method, path] = route.split(' ') as [string, string]
+    expect(sentTo(method, path)).toHaveLength(1)
+
+    await answer.release(refusal)
+    expect(within(dialog()).getByRole('button', { name })).toBe(pressed)
+    expect(pressed).toHaveFocus()
+    expect(pressed).toHaveAttribute('aria-disabled', 'false')
+    fireEvent.click(pressed)
+    await settle()
+    expect(sentTo(method, path)).toHaveLength(2)
   })
 })
 
