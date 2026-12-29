@@ -659,8 +659,8 @@ function CreateSecretPageContent() {
                                 className="cu-btn cu-btn--icon cu-btn--danger-icon"
                                 onClick={() => removeMcpDraftRow(index)}
                                 disabled={saving || mcpRows.length === 1}
-                                aria-label={`Remove MCP secret key row ${index + 1}`}
-                                title={`Remove MCP secret key row ${index + 1}`}
+                                aria-label={`Remove connector secret key row ${index + 1}`}
+                                title={`Remove connector secret key row ${index + 1}`}
                               >
                                 <IconX width={16} height={16} />
                               </button>

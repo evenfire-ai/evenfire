@@ -88,6 +88,17 @@ describe('Create connector secret flow — name availability', () => {
     })
   })
 
+  it('names the remove button of each key row after the connector', async () => {
+    render(<CreateSecretPage />)
+
+    fireEvent.change(secretNameInput(), { target: { value: 'brand-new-creds' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+    expect(
+      screen.getByRole('button', { name: 'Remove connector secret key row 1' })
+    ).toBeInTheDocument()
+  })
+
   it('refuses at submit when the name was taken after the debounce check', async () => {
     render(<CreateSecretPage />)
 
