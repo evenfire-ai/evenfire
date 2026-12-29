@@ -473,6 +473,14 @@ test('committing a merge skips no-text-decision, says so once and runs the other
   assertFails(repo.ci(), [`error ${UI}:1 no-text-decision`, `error ${UI}:2 no-text-decision`])
 })
 
+test('an old case in an unchanged file is not reported because the file has an exception', () => {
+  const repo = new Repository({
+    [UI]: `// ${EXCEPTION}\nexport const known = ${MISSING}\n${decide(EXPIRED)}`,
+  })
+  repo.mergePullRequest({ 'README.md': 'change\n' })
+  assertPasses(repo.ci())
+})
+
 test('without typescript CI fails, and a commit gets one warning and the other rules', () => {
   const repo = new Repository({ [UI]: `// ${EXCEPTION}\n${decide(EXPIRED)}` })
   repo.mergePullRequest({ 'README.md': 'change\n' })
@@ -520,10 +528,11 @@ test('a file name with a line break fails instead of shifting what is read from 
 
 test('the report cannot be read as a runner command', () => {
   const inExpression = new Repository({ [UI]: 'export {}\n' })
-  inExpression.mergePullRequest({ [UI]: decide("message.includes('##[error]x')") })
+  inExpression.mergePullRequest({ [UI]: decide("message.includes('##[error]50%0A')") })
   const expression = inExpression.ci()
   assert.equal(expression.status, 1)
-  assert.match(expression.stderr, /includes\('## \[error\]x'\)/)
+  assert.match(expression.stderr, /includes\('## \[error\]50%0A'\)/)
+  assert.match(expression.stdout, /includes\('##\[error\]50%250A'\)/)
   assert.doesNotMatch(expression.stderr, /##\[/)
 
   const inName = new Repository({ [UI]: 'export {}\n' })
@@ -531,6 +540,10 @@ test('the report cannot be read as a runner command', () => {
   const name = inName.ci()
   assertFails(name, ['error control-ui/a\\x0a::add-mask::b.tsx:1 web-no-app-local-table'])
   assert.doesNotMatch(name.stderr, /^\s*::/m)
+  assert.match(
+    name.stdout,
+    /^::error file=control-ui\/a%0A%3A%3Aadd-mask%3A%3Ab\.tsx,line=1,title=web-no-app-local-table::[^\n]*\n$/
+  )
 })
 
 test('a mistyped option fails instead of being ignored', () => {
