@@ -74,6 +74,25 @@ test('follows one local variable, and stops at a parameter that hides it', () =>
   assert.deepEqual(check(`const text = err.message\nconst lower = text\n${uses}\n`), [])
 })
 
+test('stops at a block variable that hides an outer one', () => {
+  const content = declaration =>
+    `const text = err.message\nfunction f() {\n  ${declaration}\n  return text.startsWith('/')\n}\n`
+  assert.equal(check(content('')).length, 1)
+  assert.deepEqual(check(content('const text = getInput()')), [])
+})
+
+for (const [kind, content] of [
+  ['parameter', "function send(message: string) {\n  if (message.startsWith('/')) return\n}\n"],
+  [
+    'block variable',
+    "function send() {\n  const message = getInput()\n  if (message.startsWith('/')) return\n}\n",
+  ],
+]) {
+  test(`flags a listed name even when it is a ${kind}`, () => {
+    assert.equal(check(content).length, 1)
+  })
+}
+
 test('identifies a case by its expression, regardless of layout, quotes and comments', () => {
   const [oneLine] = check("const a = err.message.toLowerCase().includes('expired')\n")
   const [broken] = check(
