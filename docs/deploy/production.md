@@ -727,13 +727,52 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    - Secrets for LLM keys and channel credentials are separate; see
      [LLM providers (operator guide)](llm-providers.md).
 
-4. **Apply your overlay** (`kubectl --context "$KCTX" apply -k <your-overlay>`), with the
-   ghcr component pinned to one release tag.
+4. **Check the release floor, then apply your overlay**, with the ghcr
+   component pinned to one release tag. Run the check before every apply,
+   the first install and each upgrade. Take the three image references from
+   your rendered overlay:
+
+   ```bash
+   kubectl kustomize <your-overlay> | grep -E -A1 'image: .*(control-api|workflow-recipes)|CONTEXT_MAPPER_GFSC_IMAGE$'
+   bash deploy/scripts/check-control-api-release-floor.sh \
+     --context "$KCTX" --namespace control-plane --tooling-dir deploy/scripts \
+     --image control-api=<ref> \
+     --image workflow-recipes=<ref> \
+     --image gfs-controller=<ref>
+   ```
+
+   Run it from the checkout of the release you are about to apply. Leave out
+   an image your overlay does not name. Apply only if it exits 0:
+
+   ```bash
+   kubectl --context "$KCTX" apply -k <your-overlay>
+   ```
+
+   The script needs `kubectl`, `ruby` and
+   [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane),
+   with read access to your image registry. `crane` is called only when a floor
+   is recorded or the database already has the new schema. The script prints one
+   reason code:
+
+   | Code                                  | Exit | Meaning                                                                                                   |
+   | ------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------- |
+   | `floor_not_crossed`, `eligible`       | 0    | Apply.                                                                                                    |
+   | `floor_missing`                       | 0    | Apply. The database has the new schema and no floor is recorded yet; step 5 records it when it completes. |
+   | `release_below_floor`                 | 3    | This release, or the checkout you run it from, is older than the database allows. Use a newer one.        |
+   | `pin_missing`                         | 3    | The floor names a service you passed no `--image` for.                                                    |
+   | `pin_unreadable`, `target_unreadable` | 3    | An image label, the floor or the database could not be read. The error above the code says which.         |
+
+   **Going back to a release below a recorded floor is not supported.** The
+   floor is the ConfigMap `control-api-release-floor` in `control-plane`. No
+   command clears it, and a restored backup from before the floor still needs
+   the newer release.
 
 5. **Database migrations and roles.** Run
    [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
    `--overlay <your-overlay>`, then
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
+   The migration script runs the same release-floor check itself, and records
+   the floor after a verified migration.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).
@@ -790,8 +829,9 @@ must send both a non-empty `reason` and an `Idempotency-Key`.
 
 ## Upgrades
 
-Back up Postgres, apply the CRDs from the new checkout, then roll out every
-image from the same release tag. The full order and the feature-specific
+Back up Postgres, apply the CRDs from the new checkout, run the release-floor
+check of [install step 4](#install-order), then roll out every image from the
+same release tag. The full order and the feature-specific
 runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
 
 - [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)

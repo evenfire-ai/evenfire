@@ -1851,6 +1851,11 @@ write_external_rest_api_origin() {
   bash "${SCRIPT_DIR}/sync-external-rest-api-cors-origin.sh" --context="${PROFILE}" --write-era-only
 }
 
+# The release-floor check in the migration script reads image labels where the
+# images are: the registry in ghcr mode, the profile's daemon for local builds.
+MIGRATION_LABEL_SOURCE=docker
+[ "$IMAGE_SOURCE" != ghcr ] || MIGRATION_LABEL_SOURCE=registry
+
 log "Applying kustomize overlay (${ACTIVE_MINIKUBE_RENDER_DIR})..."
 if [ "$RESET_DB" = true ]; then
   # Keep control-api scaled to zero until migrations and role restoration are
@@ -1868,7 +1873,8 @@ ok "Kustomize overlay applied or safely deferred"
 if [ "$RESET_DB" = true ]; then
   log "Rebuilding database contracts and restoring GFS roles after reset..."
   $KC rollout status deployment/control-postgres -n control-plane --timeout=180s >/dev/null
-  CONTEXT="${PROFILE}" bash "${PROJECT_DIR}/deploy/scripts/converge-control-db-after-reset.sh" \
+  CONTEXT="${PROFILE}" CONTROL_API_IMAGE_LABEL_SOURCE="$MIGRATION_LABEL_SOURCE" \
+    bash "${PROJECT_DIR}/deploy/scripts/converge-control-db-after-reset.sh" \
     --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" \
     --job-name control-api-db-migrate-reset
   check_profile_ui_origin_patch
@@ -1900,6 +1906,7 @@ else
     ensure_control_postgres_ready
     log "Applying control-api database migrations and runtime roles..."
     CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \
+      CONTROL_API_IMAGE_LABEL_SOURCE="$MIGRATION_LABEL_SOURCE" \
       bash "${PROJECT_DIR}/deploy/scripts/run-control-api-db-migration.sh" \
       --overlay "$ACTIVE_MINIKUBE_RENDER_DIR"
     CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \

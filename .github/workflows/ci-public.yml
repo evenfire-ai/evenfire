@@ -1642,6 +1642,9 @@ jobs:
       - name: Test single-writer validator fails loud on an absent local deploy
         run: bash scripts/tests/test-postgres-single-writer-strategy.sh
 
+      - name: Test the control-api release-floor guard
+        run: bash scripts/tests/test-control-api-release-floor.sh
+
       - name: Test control-api migration bounds and Job ownership contract
         run: bash scripts/tests/test-control-api-migration-bounds.sh
 

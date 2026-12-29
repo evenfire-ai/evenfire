@@ -778,7 +778,10 @@ if [[ "${cluster_changed}" == "true" ]]; then
     # running an overridden tag would run a release nobody pulled. Follow the
     # coordinate the cluster actually runs, which is also the ref the shadow
     # build above just retagged.
+    # The release-floor check reads labels from the daemon: the shadow-built
+    # refs exist only there.
     CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \
+      CONTROL_API_IMAGE_LABEL_SOURCE=docker \
       bash "${PROJECT_DIR}/deploy/scripts/run-control-api-db-migration.sh" \
       --overlay "${PRE_GATE_RENDER_DIR}"
     CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \

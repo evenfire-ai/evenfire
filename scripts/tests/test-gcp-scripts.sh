@@ -292,6 +292,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -330,7 +340,10 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: none of the identity migration schema exists.
+    echo "f|f|f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -459,6 +472,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -491,7 +514,10 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: none of the identity migration schema exists.
+    echo "f|f|f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -809,7 +835,10 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: none of the identity migration schema exists.
+    echo "f|f|f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -961,6 +990,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -994,7 +1033,10 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: none of the identity migration schema exists.
+    echo "f|f|f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -1109,6 +1151,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -1143,7 +1195,10 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: none of the identity migration schema exists.
+    echo "f|f|f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"

@@ -1259,6 +1259,7 @@ minikube-db-reset-body:
 	@$(KC) wait --for=condition=Available deploy/control-postgres -n control-plane --timeout=90s
 	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
 		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" CONTEXT=$(MINIKUBE_PROFILE) \
+		CONTROL_API_IMAGE_LABEL_SOURCE=docker \
 		bash deploy/scripts/converge-control-db-after-reset.sh \
 		  --overlay deploy/overlays/minikube --job-name control-api-db-migrate-reset
 	@echo "DB reset complete. First-time admin setup is available again."
