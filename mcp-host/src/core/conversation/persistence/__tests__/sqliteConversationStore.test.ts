@@ -1012,7 +1012,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
         const manager = new ConversationManager(handle.store)
         const conv = await manager.getOrCreate(SESSION_KEY)
         await manager.startTurn(conv, 'hola', 'task-xyz')
-        if (variant === 'cancel') manager.cancelTurn(conv)
+        if (variant === 'cancel') manager.cancelTurn(conv, 'task-xyz')
         else await manager.failTurn(conv)
         await handle.persistQueue.drainSessionKey(SESSION_KEY)
 
@@ -1031,7 +1031,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
 
       await manager.startTurn(conv, 'first', 'task-cancelled')
-      manager.cancelTurn(conv)
+      manager.cancelTurn(conv, 'task-cancelled')
       // Deliberately do not drain or await the fire-and-forget cancel write.
       await manager.startTurn(conv, 'second', 'task-next')
       await manager.completeTurn(conv, 'second response')
@@ -1837,6 +1837,17 @@ describe('turn counter after a cold load', () => {
       .all() as Array<{ role: string; content: string; turn_number: number }>
     return rows.map(row => [row.role, row.content, row.turn_number])
   }
+  const pendingRows = async (handle: Handle) => {
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    return handle.worker.db.prepare('SELECT request_id FROM pending_approvals').all()
+  }
+  const sessionState = async (handle: Handle) => {
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    const row = handle.worker.db
+      .prepare('SELECT state FROM sessions WHERE session_key = ?')
+      .get(SESSION_KEY) as { state: string }
+    return row.state
+  }
   // Stored histories can skip a turn number: move every row from `from` on up by one.
   const skipTurnNumber = (handle: Handle, sessionId: string, from: number) =>
     handle.worker.db
@@ -1959,7 +1970,7 @@ describe('turn counter after a cold load', () => {
       dropFromRam(handle)
 
       const conv = (await handle.store.getOrLoad(SESSION_KEY))!
-      manager.cancelTurn(conv)
+      manager.cancelTurn(conv, 'task-2')
       await manager.startTurn(conv, 'third', 'task-3')
 
       const rows = await readRows(handle)
@@ -2190,7 +2201,7 @@ describe('turn counter after a cold load', () => {
       const conv = (await handle.store.getOrLoad(SESSION_KEY))!
       const requestId = conv.pending_approval?.request_id
       expect(requestId).toBe('req-open')
-      manager.cancelTurn(conv)
+      manager.cancelTurn(conv, 'task-2')
       await handle.store.persistApprovalResolved(conv, requestId!, 'cancel')
       await manager.startTurn(conv, 'third', 'task-3')
 
@@ -2200,6 +2211,85 @@ describe('turn counter after a cold load', () => {
         ['user', 'third', 3],
       ])
       expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cancel with no open turn of its task leaves stored numbers and the failed turn intact', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      manager.cancelTurn(conv, 'task-3')
+      await manager.startTurn(conv, 'third-fails', 'task-4')
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'fourth', 'task-5')
+      await manager.completeTurn(conv, 'fourth reply')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const reloaded = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(reloaded.turns.map(t => t.user_input)).toEqual([
+        'first',
+        'second',
+        'third-fails',
+        'fourth',
+      ])
+      expect(reloaded.turns.map(t => t.number)).toEqual(conv.turns.map(t => t.number))
+      expect(
+        (await readRows(handle)).filter(r => r[1] === '[Task cancelled by user before completion]')
+      ).toEqual([])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cancel from another task leaves the open turn running, and its own task still cancels it', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const conv = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(conv, 'first', 'task-1')
+      await manager.completeTurn(conv, 'first reply')
+      await manager.startTurn(conv, 'second', 'task-2')
+
+      manager.cancelTurn(conv, 'task-other')
+      expect(conv.state).toBe(ConversationState.Processing)
+      expect(conv.activeTaskId).toBe('task-2')
+      manager.cancelTurn(conv, 'task-2')
+      expect(conv.state).toBe(ConversationState.Idle)
+      expect((await readRows(handle)).at(-1)).toEqual([
+        'assistant',
+        '[Task cancelled by user before completion]',
+        2,
+      ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('cancelling a turn that waits for approval deletes its stored approval', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(await pendingRows(handle)).toEqual([{ request_id: 'req-open' }])
+
+      manager.cancelTurn(conv, 'task-2')
+
+      expect((await readRows(handle)).at(-1)).toEqual([
+        'assistant',
+        '[Task cancelled by user before completion]',
+        2,
+      ])
+      expect(await pendingRows(handle)).toEqual([])
+      expect(await sessionState(handle)).toBe('idle')
+      dropFromRam(handle)
+      const reloaded = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(reloaded.pending_approval).toBeUndefined()
+      expect(reloaded.state).toBe(ConversationState.Idle)
     } finally {
       await handle.shutdown()
     }
@@ -2326,6 +2416,57 @@ describe('turn counter after a cold load', () => {
         [cancelledKey, 'idle'],
         [deniedKey, 'idle'],
       ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  // A stored row with no turn number sits below the first numbered one, so a cold
+  // load numbers memory 0, 1 and the next turn must follow memory, not the turn count.
+  const legacyUnnumberedHistory = async (handle: Handle) => {
+    const manager = new ConversationManager(handle.store)
+    const first = await manager.getOrCreate(SESSION_KEY)
+    for (const input of ['legacy', 'first']) {
+      await manager.startTurn(first, input, `task-${input}`)
+      await manager.completeTurn(first, `${input} reply`)
+    }
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    handle.worker.db.prepare('UPDATE messages SET turn_number = NULL WHERE turn_number = 1').run()
+    handle.worker.db
+      .prepare('UPDATE messages SET turn_number = turn_number - 1 WHERE turn_number >= 2')
+      .run()
+    dropFromRam(handle)
+    const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+    expect(conv.turns.map(t => t.number)).toEqual([0, 1])
+    return { manager, conv }
+  }
+
+  it('a failed turn after a legacy unnumbered row keeps the next stored number equal to memory', async () => {
+    const handle = await freshStore()
+    try {
+      const { manager, conv } = await legacyUnnumberedHistory(handle)
+      await manager.startTurn(conv, 'second-fails', 'task-2')
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(conv.turns.map(t => t.number)).toEqual([0, 1, 2, 3])
+      expect((await readRows(handle)).at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a denied turn after a legacy unnumbered row keeps the next stored number equal to memory', async () => {
+    const handle = await freshStore()
+    try {
+      const { manager, conv } = await legacyUnnumberedHistory(handle)
+      await manager.startTurn(conv, 'second', 'task-2')
+      await suspend(manager, conv)
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(conv.turns.map(t => t.number)).toEqual([0, 1, 2, 3])
+      expect((await readRows(handle)).at(-1)).toEqual(['user', 'third', 3])
     } finally {
       await handle.shutdown()
     }
