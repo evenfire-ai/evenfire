@@ -1,7 +1,9 @@
 import { expect, vi } from 'vitest'
+import { noSlackNames } from '../src/__tests__/fixtures/noSlackNames'
 import { config } from '../src/config'
 import { CredentialsResolver } from '../src/credentials'
 import type { ChannelReader } from '../src/main'
+import type { SlackNameLookup } from '../src/slackNames'
 import type { CommunicationChannelCRD, Message } from '../src/types'
 
 /**
@@ -84,6 +86,8 @@ export type FakeAdapter = {
   chats: Set<string>
   /** Telegram only. */
   dropChats: ReturnType<typeof vi.fn>
+  /** Slack only. */
+  lookUpNames?: SlackNameLookup
   fetchMessages: ReturnType<typeof vi.fn>
   sendMessage: ReturnType<typeof vi.fn>
   editMessage: ReturnType<typeof vi.fn>
@@ -120,6 +124,7 @@ function fakeAdapter(channelType: FakeAdapter['channelType']): FakeAdapter {
         `disconnect:${String(adapter.credentials?.telegramBotToken ?? channelType)}`
       )
     }),
+    lookUpNames: channelType === 'slack' ? noSlackNames : undefined,
     fetchMessages: vi.fn(async (channelId: string) => {
       adapter.chats.add(channelId)
       const messages = state.pendingMessages.get(channelId) ?? []

@@ -239,7 +239,15 @@ export class IncomingMessageHandler {
     private readonly deps: MessageHandlerDeps
   ) {
     const { isBackground, content } = parseBackgroundPrefix(message.content)
-    const effectiveMessage = isBackground ? { ...message, content } : message
+    const effectiveMessage = isBackground
+      ? {
+          ...message,
+          content,
+          ...(message.readableContent !== undefined
+            ? { readableContent: parseBackgroundPrefix(message.readableContent).content }
+            : {}),
+        }
+      : message
 
     const responseCallback = this.handleResponse.bind(this)
     this.task = deps.messageQueue.createTaskFromMessage(

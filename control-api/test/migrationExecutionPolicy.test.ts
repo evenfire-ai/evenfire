@@ -232,7 +232,7 @@ describe('D34 migration execution policy', () => {
       '0155_workflow_run_failure_reason',
       '0156_workflow_authorization_pause',
     ])
-    expect(RUNNER_MIGRATION_VERSIONS.slice(-14)).toEqual([
+    expect(RUNNER_MIGRATION_VERSIONS.slice(-17)).toEqual([
       '0157_governed_trace_retention_indexed',
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
@@ -247,6 +247,9 @@ describe('D34 migration execution policy', () => {
       '0168_session_catalog',
       '0169_workflow_approval_link_code_limits',
       '0170_workflow_approval_medium_directory_user_id',
+      '0171_external_channel_link_revalidation',
+      '0172_external_channel_exclusions',
+      '0173_external_channel_refused_messages',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -299,7 +302,7 @@ describe('D34 migration execution policy', () => {
     ).toBe(false)
   })
 
-  it('classifies the PR2 online indexes and the eight post-schema constraint validations', () => {
+  it('classifies the PR2 online indexes and the ten post-schema constraint validations', () => {
     expect(
       PR2_ONLINE_INDEX_PLAN.map(index => [
         index.migrationVersion,
@@ -352,6 +355,16 @@ describe('D34 migration execution policy', () => {
       ['0155_workflow_run_failure_reason', 'workflow_runs', 'workflow_runs_failure_reason_check'],
       ['0156_workflow_authorization_pause', 'workflow_runs', 'workflow_runs_phase_check'],
       ['0156_workflow_authorization_pause', 'workflow_runs', 'workflow_runs_failure_reason_check'],
+      [
+        '0171_external_channel_link_revalidation',
+        'administrative_events',
+        'administrative_events_action_check',
+      ],
+      [
+        '0171_external_channel_link_revalidation',
+        'administrative_events',
+        'administrative_events_target_type_check',
+      ],
     ])
     // A version with only constraint validations (0152, 0155) still has
     // post-schema work; the versions without either have none.
@@ -362,6 +375,7 @@ describe('D34 migration execution policy', () => {
       '0156_workflow_authorization_pause',
     ])
     expect(PR1_MIGRATION_VERSIONS.filter(version => hasPostSchemaWork(version))).toEqual([])
+    expect(hasPostSchemaWork('0171_external_channel_link_revalidation')).toBe(true)
   })
 
   it('pins the reviewed PR1 migration bodies byte-for-byte', async () => {
@@ -592,14 +606,16 @@ describe('D34 PR1 migration runner', () => {
 
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
-    // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id); a
-    // version with it commits its schema, each validation and its receipt
-    // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
-    const transactions = 30 + 6 + 3 + 3 + 4
+    // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id,
+    // 0172_external_channel_exclusions and 0173_external_channel_refused_messages);
+    // a version with it commits its schema, each validation and its receipt
+    // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1,
+    // 0171 1 + 2 + 1.
+    const transactions = 32 + 6 + 3 + 3 + 4 + 4
     expect(queries.filter(({ sql }) => sql === 'BEGIN')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'COMMIT')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'ROLLBACK')).toHaveLength(0)
-    expect(queries.filter(({ sql }) => VALIDATE_CONSTRAINT.test(sql))).toHaveLength(8)
+    expect(queries.filter(({ sql }) => VALIDATE_CONSTRAINT.test(sql))).toHaveLength(10)
   })
 
   it('runs after-schema online indexes, then each constraint validation, before recording', async () => {
@@ -878,7 +894,7 @@ describe('D34 PR1 migration runner', () => {
     }
   })
 
-  it('registers lock retries only on the migrations that take a lock on users, team_members, user_notification_preferences or notification_deliveries', async () => {
+  it('registers lock retries only on the migrations that take a lock on a table that requests or polls use', async () => {
     const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
     const withRetries = CONTROL_API_MIGRATIONS.filter(
       migration => (migration as { lockRetries?: number }).lockRetries !== undefined
@@ -909,6 +925,13 @@ describe('D34 PR1 migration runner', () => {
       // workflow_approval_medium_accounts and user_notification_preferences,
       // which the channel claim poll reads.
       ['0170_workflow_approval_medium_directory_user_id', 2],
+      // 0171 replaces CHECK constraints, which needs exclusive locks on
+      // external_channel_identities, which every External channel message reads,
+      // and on administrative_events; its schema transaction is retried, its
+      // validations are not.
+      ['0171_external_channel_link_revalidation', 2],
+      // 0172's foreign key to users needs the same lock as the OIDC ones.
+      ['0172_external_channel_exclusions', 2],
     ])
   })
 
@@ -917,17 +940,28 @@ describe('D34 PR1 migration runner', () => {
   // pin the runner's bounds around it.
   describe('lock retries', () => {
     const retried = '0147_gfs_watch_session_users_notify'
+    const validated = '0171_external_channel_link_revalidation'
 
-    function lockFailingRun(failures: Array<{ code?: string }>, lockRetries?: number) {
+    // Runs one pending version, `retried` unless named. `failures` are thrown by
+    // its first applies, `validationFailure` by every VALIDATE it sends.
+    function lockFailingRun(
+      failures: Array<{ code?: string }>,
+      lockRetries?: number,
+      {
+        version: pending = retried,
+        validationFailure,
+      }: { version?: string; validationFailure?: { code: string } } = {}
+    ) {
       const transactions: string[] = []
+      const validations: string[] = []
       const sleeps: number[] = []
       const recorded: string[] = []
       let calls = 0
       const migrations = RUNNER_MIGRATION_VERSIONS.map(version => ({
         version,
-        ...(version === retried && lockRetries !== undefined ? { lockRetries } : {}),
+        ...(version === pending && lockRetries !== undefined ? { lockRetries } : {}),
         apply: vi.fn(async () => {
-          if (version !== retried) return
+          if (version !== pending) return
           const failure = failures[calls]
           calls += 1
           if (failure) throw Object.assign(new Error('lock'), failure)
@@ -937,11 +971,16 @@ describe('D34 PR1 migration runner', () => {
         db: {
           query: vi.fn(async (sql: string) => {
             if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') transactions.push(sql)
+            const validation = VALIDATE_CONSTRAINT.exec(sql)
+            if (validation) {
+              validations.push(validation[2]!)
+              if (validationFailure) throw Object.assign(new Error('lock'), validationFailure)
+            }
             return { rows: [], rowCount: 0 }
           }),
         },
         migrations,
-        appliedVersions: new Set(RUNNER_MIGRATION_VERSIONS.filter(version => version !== retried)),
+        appliedVersions: new Set(RUNNER_MIGRATION_VERSIONS.filter(version => version !== pending)),
         recordMigration: async (_db, version) => {
           recorded.push(version)
         },
@@ -949,7 +988,7 @@ describe('D34 PR1 migration runner', () => {
           sleeps.push(ms)
         },
       })
-      return { run, transactions, sleeps, recorded, attempts: () => calls }
+      return { run, transactions, validations, sleeps, recorded, attempts: () => calls }
     }
 
     it('retries the whole transaction after a lock timeout and then records once', async () => {
@@ -979,6 +1018,49 @@ describe('D34 PR1 migration runner', () => {
       await expect(noRetries.run).rejects.toMatchObject({ code: '55P03' })
       expect(noRetries.attempts()).toBe(1)
       expect(noRetries.sleeps).toEqual([])
+    })
+
+    it('retries only the schema transaction of a version with constraint validations', async () => {
+      const r = lockFailingRun([{ code: '55P03' }], 2, { version: validated })
+      await r.run
+      expect(r.attempts()).toBe(2)
+      expect(r.validations).toEqual([
+        'administrative_events_action_check',
+        'administrative_events_target_type_check',
+      ])
+      expect(r.recorded).toEqual([validated])
+      // The lost attempt, then the schema, two validations and the receipt.
+      expect(r.transactions).toEqual([
+        'BEGIN',
+        'ROLLBACK',
+        ...Array.from({ length: 4 }, () => ['BEGIN', 'COMMIT']).flat(),
+      ])
+      expect(r.sleeps).toEqual([1_000])
+    })
+
+    it('does not retry the schema transaction of a validated version without lockRetries', async () => {
+      const r = lockFailingRun([{ code: '55P03' }], undefined, {
+        version: '0155_workflow_run_failure_reason',
+      })
+      await expect(r.run).rejects.toMatchObject({ code: '55P03' })
+      expect(r.attempts()).toBe(1)
+      expect(r.transactions).toEqual(['BEGIN', 'ROLLBACK'])
+      expect(r.validations).toEqual([])
+      expect(r.recorded).toEqual([])
+      expect(r.sleeps).toEqual([])
+    })
+
+    it('does not retry a constraint validation that loses its lock wait', async () => {
+      const r = lockFailingRun([], 2, {
+        version: validated,
+        validationFailure: { code: '55P03' },
+      })
+      await expect(r.run).rejects.toMatchObject({ code: '55P03' })
+      expect(r.attempts()).toBe(1)
+      expect(r.validations).toEqual(['administrative_events_action_check'])
+      expect(r.transactions).toEqual(['BEGIN', 'COMMIT', 'BEGIN', 'ROLLBACK'])
+      expect(r.recorded).toEqual([])
+      expect(r.sleeps).toEqual([])
     })
   })
 
@@ -1215,6 +1297,9 @@ describe('PR1 earlier-head guard', () => {
       '0168_session_catalog',
       '0169_workflow_approval_link_code_limits',
       '0170_workflow_approval_medium_directory_user_id',
+      '0171_external_channel_link_revalidation',
+      '0172_external_channel_exclusions',
+      '0173_external_channel_refused_messages',
     ])
   })
 })

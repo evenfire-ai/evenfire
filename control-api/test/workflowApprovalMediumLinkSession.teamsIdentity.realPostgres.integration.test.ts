@@ -253,7 +253,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     ])
   })
 
-  it('a person with an email identity keeps it and an existing projected row becomes confirmed', async () => {
+  it('a person with an email identity keeps it as a code link and an existing projected row becomes confirmed', async () => {
     const user = await insertUser('r60@example.test')
     const identity = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
@@ -280,7 +280,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
       expect.objectContaining({
         id: identity.rows[0]!.id,
         user_id: user,
-        origin: 'email',
+        origin: 'code',
         active: true,
       }),
     ])
@@ -343,7 +343,7 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
     expect(state.accounts).toHaveLength(1)
   })
 
-  it('a key ended by admin_removal inserts a new active code identity and keeps the old one disabled', async () => {
+  it('a key ended by admin_removal is refused, writes nothing and leaves the code unused', async () => {
     const user = await insertUser('r62-admin@example.test')
     const prior = await pool.query<{ id: string }>(
       `INSERT INTO external_channel_identities
@@ -357,18 +357,21 @@ describeRealPostgres('Teams code confirm and identity (real PostgreSQL)', () => 
 
     const result = await confirm(user, session.nonce)
 
-    expect(result).toMatchObject({ ok: true })
+    expect(result).toEqual({ ok: false, error: 'teams_target_not_found' })
     const state = await levels()
-    expect(state.identities).toHaveLength(2)
-    const oldRow = state.identities.find((row: { id: string }) => row.id === prior.rows[0]!.id) as
-      | { disabled_reason: string; active: boolean }
-      | undefined
-    expect(oldRow).toMatchObject({ disabled_reason: 'admin_removal', active: false })
-    const newRow = state.identities.find((row: { id: string }) => row.id !== prior.rows[0]!.id) as
-      | { origin: string; active: boolean }
-      | undefined
-    expect(newRow).toMatchObject({ origin: 'code', active: true })
-    expect(state.accounts).toHaveLength(1)
+    expect(state.identities).toEqual([
+      expect.objectContaining({
+        id: prior.rows[0]!.id,
+        origin: 'email',
+        disabled_reason: 'admin_removal',
+        active: false,
+      }),
+    ])
+    expect(state.accounts).toEqual([])
+
+    // The refusal did not use the code up.
+    await pool.query(`DELETE FROM external_channel_identities`)
+    expect(await confirm(user, session.nonce)).toMatchObject({ ok: true })
   })
 
   it('the confirm route answers 409 teams_directory_id_missing without consuming the session, and the same code still confirms later', async () => {

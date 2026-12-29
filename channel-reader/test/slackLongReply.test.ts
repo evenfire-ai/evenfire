@@ -1509,9 +1509,9 @@ describe('Slack runs with an approval or a long reply', () => {
     const clientsBefore = slackClients.length
     await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
     // connect builds the chat client first, then the client that reads file
-    // details, the one that sends the thread status and the one that reads a
-    // mention's context (SlackAdapter.connect in src/channels/slack.ts).
-    expect(slackClients.length).toBe(clientsBefore + 4)
+    // details, the one that sends the thread status, the one that reads a
+    // mention's context and the one that asks for names (SlackAdapter.connect in src/channels/slack.ts).
+    expect(slackClients.length).toBe(clientsBefore + 5)
     const client = slackClients[clientsBefore]!
     // Production builds a SlackAdapter for every Slack channel (main.ts
     // initializeAdapters: `new SlackAdapter()`).

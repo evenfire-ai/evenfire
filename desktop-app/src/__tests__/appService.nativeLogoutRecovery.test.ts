@@ -11,9 +11,9 @@ describe('AppService logout recovery ownership', () => {
   it('keeps the current session when token removal fails on the same runtime boundary', async () => {
     const { service } = await createNativeCommitTestHarness()
     service.authClient = {
-      googleLogin: vi.fn().mockResolvedValue(testLoginResult()),
+      passwordLogin: vi.fn().mockResolvedValue(testLoginResult()),
     } as never
-    await service.googleLogin('initial-login')
+    await service.passwordLogin('user-a@example.test', 'initial-login')
     service.tokenStore.clearSessionToken = vi
       .fn()
       .mockRejectedValue(new Error('keychain unavailable'))

@@ -833,7 +833,11 @@ describe('Teams placement of an enrollment reply', () => {
     confirmTeamsLinkSession: vi.fn(async () => ({ ok: true, account: {} })),
   }
   const refused = {
-    confirmTeamsLinkSession: vi.fn(async () => ({ ok: false, error: 'code_expired' })),
+    confirmTeamsLinkSession: vi.fn(async () => ({
+      ok: false,
+      error: 'link_session_expired',
+      refused: true,
+    })),
   }
   const topLevel = { conversation: PLACEMENT_CHANNEL, message: undefined }
   const under = (handoff: TeamsEnrollmentHandoff) => ({

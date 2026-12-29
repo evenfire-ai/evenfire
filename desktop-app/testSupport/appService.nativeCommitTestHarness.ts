@@ -23,7 +23,7 @@ export function deferred<T>(): Deferred<T> {
 }
 
 export type NativeCommitTestService = {
-  authClient: { googleLogin: ReturnType<typeof vi.fn> }
+  authClient: { passwordLogin: ReturnType<typeof vi.fn> }
   tokenStore: {
     clearSessionToken: ReturnType<typeof vi.fn>
     getSessionToken: ReturnType<typeof vi.fn>
@@ -32,7 +32,7 @@ export type NativeCommitTestService = {
   sessionToken: string | null
   me: { id: string } | null
   gfsScopeIdentity: { ownerId: string; environmentKey: string; baseUrl: string } | null
-  googleLogin: (token: string) => Promise<unknown>
+  passwordLogin: (email: string, password: string) => Promise<unknown>
   logout: () => Promise<number>
   selectRuntimeConfig: (optionId: string) => Promise<unknown>
   getSessionState: () => Promise<unknown>

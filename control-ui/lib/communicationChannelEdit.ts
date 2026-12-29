@@ -1,9 +1,12 @@
+import type { StoredChannelAccess } from './communicationChannelAccess'
 import type { CommunicationChannelProvider } from './communicationChannelProviders'
 import type { CommunicationChannelGroup, CommunicationChannelItem } from './communicationChannels'
 
+/**
+ * Every field of the edit page except the agent and who can talk to it, which
+ * `ChannelAccessState` holds with its own loaded copy.
+ */
 export type CommunicationChannelDraftState = {
-  accessTeamIds: string[]
-  accessUserIds: string[]
   credentialsSecretRef?: { name: string }
   /**
    * Carried through untouched. The edit page has no email controls, but the
@@ -13,7 +16,6 @@ export type CommunicationChannelDraftState = {
    * unrelated change silently stopped the inbox being polled (#386).
    */
   email: CommunicationChannelGroup[]
-  hostRef: string
   slack: CommunicationChannelGroup[]
   slackBotHandle: string
   /**
@@ -249,13 +251,10 @@ export function createCommunicationChannelDraft(
   const teamsAppNameFromSpec = spec.teamsSettings?.appName || ''
   const teamsAppNameFromAnnotation = annotationValue(item, ['clerum.io/teams-app-name'])
   return {
-    accessTeamIds: spec.access?.teams || [],
-    accessUserIds: spec.access?.users || [],
     ...(spec.credentialsSecretRef?.name
       ? { credentialsSecretRef: { name: spec.credentialsSecretRef.name } }
       : {}),
     email: spec.email || [],
-    hostRef: spec.hostRef || '',
     slack: spec.slack || [],
     slackBotHandle: slackBotHandleFromSpec || slackBotHandleFromLabel,
     slackBotHandleFromAnnotation: !slackBotHandleFromSpec && Boolean(slackBotHandleFromLabel),
@@ -291,7 +290,7 @@ export function communicationChannelInitialTab(
 /**
  * Every top-level `spec` field, and how the edit page treats it.
  *
- * `edited` means the draft models it and the operator can change it.
+ * `edited` means the page models it and the operator can change it.
  * `carried` means the page has no controls for it and passes it through
  * untouched.
  *
@@ -320,13 +319,13 @@ export const COMMUNICATION_CHANNEL_SPEC_FIELD_HANDLING = {
   telegramSettings: 'edited',
 } satisfies Record<CommunicationChannelSpecField, 'edited' | 'carried'>
 
-export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftState) {
+/** The part of the spec a save takes from the draft: everything but agent and access. */
+export function buildCommunicationChannelSettings(draft: CommunicationChannelDraftState) {
   const telegramEnabled = hasTelegramConfig(draft)
   const slackEnabled = hasSlackSpecConfig(draft)
   const teamsEnabled = hasTeamsConfig(draft)
   const slackReadableBots = slackReadableExternalBotIds(draft.slackReadableExternalBots)
   return {
-    hostRef: draft.hostRef.trim(),
     // Emitted only when populated. `email: []` is not the same as absent:
     // channel-reader guards on `spec.email?.length`, and writing empty provider
     // arrays onto every channel is the defect that made a Teams channel look
@@ -335,10 +334,6 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
     ...(draft.credentialsSecretRef?.name
       ? { credentialsSecretRef: { name: draft.credentialsSecretRef.name } }
       : {}),
-    access: {
-      users: draft.accessUserIds,
-      teams: draft.accessTeamIds,
-    },
     ...(telegramEnabled
       ? {
           telegram: draft.telegram,
@@ -381,5 +376,21 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
           },
         }
       : {}),
+  }
+}
+
+/**
+ * The full spec of a save. The server takes the access from `accessChange` and
+ * ignores `spec.access`; it is still sent whole, so that a server without
+ * `accessChange` stores `access` instead of an empty list.
+ */
+export function buildCommunicationChannelSpec(
+  draft: CommunicationChannelDraftState,
+  access: StoredChannelAccess
+) {
+  return {
+    hostRef: access.hostRef.trim(),
+    access: { mode: access.mode, users: access.users, teams: access.teams },
+    ...buildCommunicationChannelSettings(draft),
   }
 }

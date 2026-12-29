@@ -34,7 +34,7 @@ vi.mock(
 const authMocks = vi.hoisted(() => ({
   getDesktopEnvironment: vi.fn(),
   getMe: vi.fn(),
-  googleLogin: vi.fn(),
+  passwordLogin: vi.fn(),
   health: vi.fn(),
 }))
 
@@ -112,7 +112,7 @@ vi.mock('../authClient.js', () => ({
   AuthClient: class {
     health = authMocks.health
     getMe = authMocks.getMe
-    googleLogin = authMocks.googleLogin
+    passwordLogin = authMocks.passwordLogin
     getDesktopEnvironment = authMocks.getDesktopEnvironment
   },
 }))
@@ -225,7 +225,7 @@ beforeEach(async () => {
   config.rpcProxyBaseUrl = 'https://rpc.example'
   authMocks.health.mockResolvedValue({ status: 'ok' })
   authMocks.getMe.mockResolvedValue(null)
-  authMocks.googleLogin.mockReset()
+  authMocks.passwordLogin.mockReset()
   authMocks.getDesktopEnvironment.mockReset()
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   electronMocks.views.length = 0
@@ -273,7 +273,7 @@ describe('AppService sandbox-ui effective RPC endpoint', () => {
         rpcProxyBaseUrl: discoveredRpcUrl,
         appName: 'Discovered environment',
       })
-    authMocks.googleLogin.mockResolvedValue({
+    authMocks.passwordLogin.mockResolvedValue({
       token: 'fake-session-token',
       me: {
         id: 'user-a',
@@ -286,7 +286,7 @@ describe('AppService sandbox-ui effective RPC endpoint', () => {
       },
     })
     const service = new AppService()
-    await service.googleLogin('google-id-token')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     await service.getDependenciesHealth()
     expect(config.rpcProxyBaseUrl).toBe('')
 
@@ -730,11 +730,11 @@ describe('AppService sandbox-ui embed across a session clear', () => {
     await service.logout()
     __setChatStoreBaseDirForTests(userDataDir)
     const authClient = (service as unknown as { authClient: Record<string, unknown> }).authClient
-    authClient.googleLogin = vi.fn().mockResolvedValue({
+    authClient.passwordLogin = vi.fn().mockResolvedValue({
       token: 'fake-session-token-b',
       me: { id: 'user-b', teamId: 'team-b' },
     })
-    await service.googleLogin('id-token-b')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
     answerMint(mintOk('first-app'))
 
     const settled = await outcome
@@ -878,11 +878,11 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
 
   async function loginAs(service: AppService, token: string, userId: string): Promise<void> {
     const authClient = (service as unknown as { authClient: Record<string, unknown> }).authClient
-    authClient.googleLogin = vi.fn().mockResolvedValue({
+    authClient.passwordLogin = vi.fn().mockResolvedValue({
       token,
       me: { id: userId, teamId: `team-${userId}` },
     })
-    await service.googleLogin(`id-token-${userId}`)
+    await service.passwordLogin(`${userId}@example.test`, 'synthetic-password')
   }
 
   async function drainSandboxUiQueue(service: AppService): Promise<void> {

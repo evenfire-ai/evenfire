@@ -140,7 +140,7 @@ export function teamsFixtureSecretData(
 
 /** The Secret data of F-S: only `slack-bot-token`. */
 export function slackFixtureSecretData(
-  value = TEAMS_FIXTURE.slackBotToken
+  value: string = TEAMS_FIXTURE.slackBotToken
 ): Record<string, string> {
   return { 'slack-bot-token': b64(value) }
 }

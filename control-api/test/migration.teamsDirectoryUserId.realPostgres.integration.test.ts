@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
+import { EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION } from '../src/migrations/externalChannelLinkRevalidation.js'
 import {
   WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
   applyWorkflowApprovalMediumDirectoryUserId,
@@ -53,6 +54,14 @@ const migration0170 = () => {
   return migration
 }
 
+const migration0171 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION
+  )
+  if (!migration) throw new Error('0171 is not registered')
+  return migration
+}
+
 describeRealPostgres('0170 Teams directory user id migration on real PostgreSQL', () => {
   let adminPool: Pool
   const pools: Pool[] = []
@@ -73,19 +82,24 @@ describeRealPostgres('0170 Teams directory user id migration on real PostgreSQL'
   }
 
   // A database as it stands before 0170 ran: initDb runs every migration with
-  // 0170's body replaced by nothing, then its receipt is removed so the next
-  // initDb applies the real body.
+  // the bodies of 0170 and 0171 replaced by nothing, then their receipts are
+  // removed so the next initDb applies the real bodies. 0171 is held back too
+  // because it reads the column 0170 adds.
   async function databaseWithout0170(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
-    const migration = migration0170()
-    const realApply = migration.apply
-    migration.apply = async () => {}
+    const heldBack = [migration0170(), migration0171()]
+    const realApplies = heldBack.map(migration => migration.apply)
+    for (const migration of heldBack) migration.apply = async () => {}
     try {
       await runInitDb(pool)
     } finally {
-      migration.apply = realApply
+      heldBack.forEach((migration, index) => {
+        migration.apply = realApplies[index]!
+      })
     }
-    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [migration.version])
+    await pool.query('DELETE FROM schema_migrations WHERE version = ANY($1::text[])', [
+      heldBack.map(migration => migration.version),
+    ])
     return pool
   }
 
@@ -409,7 +423,11 @@ describeRealPostgres('0170 Teams directory user id migration on real PostgreSQL'
       childSpy.mockRestore()
     }
 
-    expect(info).toHaveBeenCalledTimes(1)
+    // 0170 logs once, then 0171, which this upgrade applies next, logs once.
+    expect(info.mock.calls.map(([fields]) => fields.migration)).toEqual([
+      WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
+      EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
+    ])
     expect(info.mock.calls[0]?.[0]).toMatchObject({
       migration: WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
       disabledTeamsAccounts: 3,

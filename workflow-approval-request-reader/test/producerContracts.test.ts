@@ -28,6 +28,17 @@ const CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body-thread-state.json',
   import.meta.url
 )
+// The 200 bodies control-api's verify-signature route returns for a `required` request
+// whose thread state is `sole` or `shared`; its route tests assert the route output equals
+// each file.
+const CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE_SOLE = new URL(
+  '../../control-api/test/fixtures/verify-signature-slack-success-body-thread-state-sole.json',
+  import.meta.url
+)
+const CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE_SHARED = new URL(
+  '../../control-api/test/fixtures/verify-signature-slack-success-body-thread-state-shared.json',
+  import.meta.url
+)
 // The 200 body control-api's verify-signature route returns for a `not_required` request.
 const CONTROL_API_VERIFY_SIGNATURE_BODY_NO_IDENTITY = new URL(
   '../../control-api/test/fixtures/verify-signature-slack-success-body-no-identity.json',
@@ -120,6 +131,29 @@ describe('bodies exchanged with the real producers and consumers', () => {
       opensThread: false,
     })
   })
+
+  it.each([
+    ['sole', CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE_SOLE],
+    ['shared', CONTROL_API_VERIFY_SIGNATURE_BODY_THREAD_STATE_SHARED],
+  ])(
+    'the result follows the identity request: required reads the thread state %s control-api produces',
+    async (expectedState, file) => {
+      const body = readBody(file)
+      expect(body.botUserId).toBe('U0FIXTUREA')
+      expect(body.threadState).toBe(expectedState)
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => body })
+      vi.stubGlobal('fetch', fetchMock)
+
+      await expect(
+        verifySlackTargetSignature(cfg(), {
+          ...verifyRequest,
+          botIdentity: 'required',
+          opensThread: false,
+        })
+      ).resolves.toEqual(readTarget(body))
+      expect(fetchMock).toHaveBeenCalledOnce()
+    }
+  )
 
   // The one row that reads control-api's body without `threadState`: a reader that
   // sends `opensThread` to a control-api older than it gets the bot's id and no thread

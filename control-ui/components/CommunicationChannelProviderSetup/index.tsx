@@ -321,7 +321,7 @@ export function CommunicationChannelProviderSetup({
             />
           </Field>
           <Field
-            description="One member ID per line (U... or W..., from the bot's Slack profile: Copy member ID). When the app is mentioned, it may read these bots' posts in the thread or channel as context. Their posts never trigger the app. Posts of any other bot that is not an Evenfire app are left out."
+            description="One member ID per line (U... or W..., from the bot's Slack profile: Copy member ID). The app may read these bots' posts in the thread or channel as context. Their posts never trigger the app. Posts of any other bot that is not an Evenfire app are left out."
             error={slackReadableBotsError}
             errorId="slack-readable-external-bots-error"
             htmlFor="slack-readable-external-bots"
@@ -421,6 +421,18 @@ export function CommunicationChannelProviderSetup({
                 Run the Teams CLI command, then copy the generated bot values into this channel.
               </p>
             </div>
+            <p className="cu-field__hint" data-testid="teams-mention-rule">
+              In a channel or a group chat, mention the bot. In a group chat, quoting one of its
+              messages also works. In a channel thread the bot follows alone, a reply that names no
+              other bot is answered without a mention. A reply there that names another bot is
+              answered only if it also mentions this bot, and the thread becomes shared: each reply
+              then needs a mention. Typed approval commands need the bot&apos;s name in every
+              channel and group chat; the approval buttons do not. A one-to-one chat needs no
+              mention. Quotes and replies without a mention reach the bot only when the Teams app
+              has the permissions <code>ChatMessage.Read.Chat</code> and{' '}
+              <code>ChannelMessage.Read.Group</code>. Add them only after every Evenfire service is
+              upgraded.
+            </p>
             <Field
               description={`Display name for the bot, up to ${TEAMS_APP_NAME_MAX_LENGTH} characters. Spaces and capitals are fine.`}
               htmlFor="teams-app-name"

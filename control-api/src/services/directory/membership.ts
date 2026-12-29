@@ -23,6 +23,7 @@ import {
   normalizeInvitationTeamAssignments,
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
+import type { OpenChannelAgents, OpenChannelAgentsInput } from './newUserChannelGrants.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
   normalizeChannels,
@@ -896,21 +897,22 @@ const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
  * Lock order: the user row, then the invitation, then that user's
  * team_members. Every transaction that writes an invitation and a user of the
  * same person takes the user first (user deletion with its ON DELETE SET NULL
- * on invitations.accepted_user_id, Google login, password reset, first
- * password setup, managed resend and revoke), so acceptance must not hold the
+ * on invitations.accepted_user_id, password reset, first password setup,
+ * managed resend and revoke), so acceptance must not hold the
  * invitation row while it waits for the user. The unlocked first read only
  * spares the user insert on an obviously refused call: every refusal is
  * decided again on the locked invitation row, and the lifecycle decision, the
  * response and session issuance use the locked user row.
  *
  * Every refusal decided after ensureInvitationUser rolls back to a savepoint
- * taken before it, so the user and profile rows inserted for a refused call
+ * taken before it, so the user, profile and agent rows inserted for a refused call
  * are not committed with the refusal (#1541). Both callers run inside a
  * transaction. An error propagates with the savepoint still open; the caller's
  * transaction is then rolled back whole.
  */
 async function acceptInvitationInTransaction(
   db: Pick<DbClient, 'query'>,
+  openChannelAgents: OpenChannelAgentsInput,
   email: string,
   lookup: InvitationAcceptanceLookup
 ) {
@@ -927,9 +929,16 @@ async function acceptInvitationInTransaction(
   }
 
   // ensureInvitationUser locks the user before the profile insert (users ->
-  // profiles, the order Google login uses). This by-id read re-locks the row
+  // profiles, the order provisionMemberFromAdmin uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
-  const ensured = await ensureInvitationUser(db, candidate.email, candidate.invitee_name)
+  // Someone already used an accepted invitation. If that user was deleted since,
+  // the user created here gets no agents: nobody invited the person again.
+  const ensured = await ensureInvitationUser(
+    db,
+    candidate.status === 'accepted' ? [] : openChannelAgents,
+    candidate.email,
+    candidate.invitee_name
+  )
   const locked = await db.query(
     `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE`,
     [ensured.id]
@@ -972,21 +981,37 @@ async function acceptInvitationInTransaction(
 
 export async function acceptInvitationForEmailInTransaction(
   db: Pick<DbClient, 'query'>,
+  openChannelAgents: OpenChannelAgentsInput,
   email: string,
   token: string,
   invitationId = ''
 ) {
-  return acceptInvitationInTransaction(db, email, { by: 'token_or_id', token, invitationId })
+  return acceptInvitationInTransaction(db, openChannelAgents, email, {
+    by: 'token_or_id',
+    token,
+    invitationId,
+  })
 }
 
-export async function acceptInvitationForEmail(email: string, token: string, invitationId = '') {
+export async function acceptInvitationForEmail(
+  openChannelAgents: OpenChannelAgentsInput,
+  email: string,
+  token: string,
+  invitationId = ''
+) {
   return withTransaction(db =>
-    acceptInvitationForEmailInTransaction(db, email, token, invitationId)
+    acceptInvitationForEmailInTransaction(db, openChannelAgents, email, token, invitationId)
   )
 }
 
-export async function acceptInvitationById(email: string, invitationId: string) {
-  return withTransaction(db => acceptInvitationInTransaction(db, email, { by: 'id', invitationId }))
+export async function acceptInvitationById(
+  openChannelAgents: OpenChannelAgents,
+  email: string,
+  invitationId: string
+) {
+  return withTransaction(db =>
+    acceptInvitationInTransaction(db, openChannelAgents, email, { by: 'id', invitationId })
+  )
 }
 
 export const DIRECTORY_SEARCH_MAX_QUERY_LENGTH = 100

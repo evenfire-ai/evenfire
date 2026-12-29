@@ -34,7 +34,7 @@ const FIXTURE_PATH = new URL(
 const PROVIDER_PATH = new URL('../../scripts/e2e/fake-slack-provider/server.cjs', import.meta.url)
 const HANDOFF_TOKEN = 'fixture-handoff-token'
 // The lane's context-read scenarios, by the id each name starts with.
-const CONTEXT_SCENARIO_IDS = ['M1', 'M2', 'M3', 'M4'] as const
+const CONTEXT_SCENARIO_IDS = ['M1', 'M2', 'M3', 'M4', 'M5', 'M6'] as const
 
 type AppKey = 'A' | 'B'
 type Verdict = 'handoff' | 'ignored' | 'rejected' | 'unexpected'
@@ -141,9 +141,10 @@ afterEach(() => {
 
 /**
  * control-api, faked per app: the target of each app's route answers with that app's
- * bot user id from the fixture and thread state `none` (neither bot follows a thread of
- * the fixture: M2's thread holds human posts only, and its mentions are acted on for their
- * text), as the real client returns it: the bot id only for a `required` request,
+ * bot user id from the fixture and thread state `sole` for a reply in a thread whose first
+ * post is that bot's (M5 and M6: control-api inserts the row of such a thread and then
+ * reads it), else `none` (M2's thread holds human posts only, and its mentions are acted on
+ * for their text), as the real client returns it: the bot id only for a `required` request,
  * the thread state only for a request that sent `opensThread`.
  */
 function fakeControlApiPerApp(): void {
@@ -156,11 +157,16 @@ function fakeControlApiPerApp(): void {
   verifySlackTargetSignature.mockImplementation(
     async (
       _cfg: unknown,
-      params: { targetId: string; botIdentity: string; opensThread?: boolean }
+      params: { targetId: string; botIdentity: string; opensThread?: boolean; rawBody: Buffer }
     ) => {
       const app = appByTarget.get(params.targetId)
       if (!app) throw new Error(`verify request for an unknown target ${params.targetId}`)
       const channel = LANE_CHANNELS[app]
+      const { event } = JSON.parse(params.rawBody.toString('utf8')) as {
+        event: { parent_user_id?: string }
+      }
+      const follows =
+        params.opensThread === true && event.parent_user_id === fixture.apps[app].botUserId
       return {
         ok: true,
         hostRef: 'test-host',
@@ -170,7 +176,7 @@ function fakeControlApiPerApp(): void {
         channelName: channel.name,
         channelNamespace: channel.namespace,
         botUserId: params.botIdentity === 'required' ? fixture.apps[app].botUserId : null,
-        threadState: params.opensThread === undefined ? null : 'none',
+        threadState: params.opensThread === undefined ? null : follows ? 'sole' : 'none',
       }
     }
   )
@@ -219,7 +225,7 @@ describe('Slack bot identity lane fixture (envelopes.json)', () => {
       )
       expect(mcpHost.received).toHaveLength(0)
 
-      // The context-read scenarios (E2E-0, M1-M4) are among those replayed, each with
+      // The context-read scenarios (E2E-0, M1-M6) are among those replayed, each with
       // every one of its deliveries: the count above holds whatever the fixture's names.
       for (const id of CONTEXT_SCENARIO_IDS) {
         const named = fixture.scenarios.filter(scenario => scenario.name.startsWith(`${id} `))

@@ -370,7 +370,7 @@ describe('PR1087 App-root native visibility owners', () => {
     const producer = native.service as any
     const newRest = 'https://api-c.example.test'
     producer.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({
+      passwordLogin: vi.fn().mockResolvedValue({
         token: 'synthetic-session-a',
         me: {
           id: 'user-1',
@@ -389,7 +389,7 @@ describe('PR1087 App-root native visibility owners', () => {
       }),
     }
     producer.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {})
-    await producer.googleLogin('synthetic-google-token')
+    await producer.passwordLogin('user-a@example.test', 'synthetic-password')
     uninstallMockClerum()
     installPlatformBoundary(false, producer)
     ;(window.clerum as any).auth.saveRuntimeConfig = producer.saveRuntimeConfig.bind(producer)

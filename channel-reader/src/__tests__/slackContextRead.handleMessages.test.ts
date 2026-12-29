@@ -1,8 +1,9 @@
 /**
  * PR11 X4: the Slack context read inside handleMessages, run through a real
  * SlackAdapter whose WebClient is a stub (the Slack boundary) and an rpc stub
- * (the Host boundary). A mention outside a 1:1 DM reads its thread or channel
- * before the forward; a failed read ends the message with one M-11 reply.
+ * (the Host boundary). Outside a 1:1 DM, a message in a thread reads the thread
+ * and a mention outside a thread reads the channel, before the forward; a failed
+ * read ends the message with one M-11 reply.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRequire } from 'node:module'
@@ -23,7 +24,13 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
-import { MEMBER_IDS, NON_MEMBER_ID, contextSendersAnswer } from './fixtures/contextSendersAnswers'
+import { validateChannelContext as olderHostValidates } from './fixtures/channelContextValidationWithoutNames'
+import {
+  MEMBER_IDS,
+  NON_MEMBER_ID,
+  THIS_BOT_ID,
+  contextSendersAnswer,
+} from './fixtures/contextSendersAnswers'
 
 type StubClient = {
   auth: { test: ReturnType<typeof vi.fn> }
@@ -173,7 +180,7 @@ async function slackReader(
   })
   await reader.initializeAdapters(channelCredentials([SLACK_CC]))
   awaitQueuedHandoffs(reader)
-  expect(slackState.instances).toHaveLength(4)
+  expect(slackState.instances).toHaveLength(5)
   const [shared, , , readClient] = slackState.instances as StubClient[]
   const sendReply = vi.spyOn(reader, 'sendReply')
   const sent = () =>
@@ -283,10 +290,17 @@ describe('Slack context read in handleMessages (X4)', () => {
           ts: ROOT_TS,
           author: 'member',
           authorId: MEMBER_IDS[1],
+          authorName: 'unnamed account (2)',
           text: 'shall we ship B?',
           root: true,
         },
-        { ts: ts(1), author: 'member', authorId: MEMBER_IDS[2], text: 'yes, B' },
+        {
+          ts: ts(1),
+          author: 'member',
+          authorId: MEMBER_IDS[2],
+          authorName: 'unnamed account (3)',
+          text: 'yes, B',
+        },
       ],
       omittedOutside: 0,
       omittedEarlier: 0,
@@ -360,21 +374,182 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(rpc.contextSenders).not.toHaveBeenCalled()
   })
 
-  it('unmentioned sole follow-up is not read', async () => {
-    const { reader, rpc, sent } = await slackReader()
+  it('a thread reply reads the thread with or without a mention; only the flag differs', async () => {
+    const bodies: Array<Message['channelContext']> = []
+    for (const mentionedTargetBot of [false, true]) {
+      slackState.instances.length = 0
+      const { reader, rpc, readClient, sent, sendReply } = await slackReader()
+      // Ana asks the app and the app answers; then Luis replies.
+      readClient.conversations.replies.mockResolvedValueOnce({
+        ok: true,
+        messages: [
+          { ts: ROOT_TS, user: MEMBER_IDS[1], text: 'which plan is cheaper?' },
+          { ts: ts(1), user: THIS_BOT_ID, bot_id: 'B0THISBOT1', text: 'plan B' },
+          { ts: ts(3), user: MEMBER_IDS[0], text: 'what did we decide?' },
+        ],
+      })
+
+      await reader.handleSlackHandoff(
+        slackHandoff({
+          providerEventId: `reply-${String(mentionedTargetBot)}`,
+          providerMessageTs: ts(3),
+          threadTs: ROOT_TS,
+          mentionedTargetBot,
+        })
+      )
+
+      expect(readClient.conversations.replies).toHaveBeenCalledTimes(1)
+      expect(conversationCalls()).toBe(1)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(sendReply).not.toHaveBeenCalled()
+      bodies.push(sent()[0]!.channelContext)
+    }
+    const [unmentioned, mentioned] = bodies
+    expect(mentioned!.messages.map(({ author, text }) => [author, text])).toEqual([
+      ['member', 'which plan is cheaper?'],
+      ['this_bot', 'plan B'],
+    ])
+    expect(mentioned).not.toHaveProperty('unmentioned')
+    expect(unmentioned).toEqual({ ...mentioned, unmentioned: true })
+  })
+
+  it('mcp-host accepts the wire body of a reply without a mention, and so does one that does not know the flag', async () => {
+    // The real RPCClient call, with the Host answer stubbed at fetch.
+    const fetchMock = vi.fn(async () =>
+      Response.json({ success: true, status: 'completed', response: 'ok' })
+    )
+    const host = new RPCClient('http://mcp-host.test')
+    const { reader, readClient } = await slackReader({ sendMessage: host.sendMessage.bind(host) })
+    readClient.conversations.replies.mockResolvedValueOnce({
+      ok: true,
+      messages: [{ ts: ROOT_TS, user: MEMBER_IDS[1], text: 'shall we ship B?' }],
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await reader.handleSlackHandoff(
+      slackHandoff({ providerEventId: 'wire', threadTs: ROOT_TS, mentionedTargetBot: false })
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(url).toBe('http://mcp-host.test/v1/runtime/messages?async=true')
+    const { channelContext } = JSON.parse(String(init.body)) as { channelContext: object }
+    expect(channelContext).toMatchObject({ scope: 'thread', unmentioned: true })
+    // A variable path keeps mcp-host's source out of this package's build.
+    const source = path.join(__dirname, '../../../mcp-host/src/server/channelContextValidation.ts')
+    const current = (await import(source)) as { validateChannelContext: typeof olderHostValidates }
+    const accepted = { ok: true, value: channelContext }
+    expect(current.validateChannelContext(channelContext)).toEqual(accepted)
+    expect(olderHostValidates(channelContext)).toEqual(accepted)
+    // Witness: the first validator is the one that knows the flag.
+    expect(current.validateChannelContext({ ...channelContext, unmentioned: false }).ok).toBe(false)
+  })
+
+  it.each([
+    { name: 'at the top level', threadTs: null },
+    { name: 'whose thread ts is its own ts', threadTs: ts(5000) },
+    { name: 'in a DM', threadTs: null, providerChannelId: 'D0FIXTURE' },
+    { name: 'in a DM thread', threadTs: ROOT_TS, providerChannelId: 'D0FIXTURE' },
+  ])(
+    'a message without a mention $name is forwarded without a read',
+    async ({ name, ...where }) => {
+      const { reader, rpc, sent } = await slackReader()
+
+      await reader.handleSlackHandoff(
+        slackHandoff({ providerEventId: `plain ${name}`, mentionedTargetBot: false, ...where })
+      )
+
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(sent()[0]!.channelContext).toBeUndefined()
+      expect(conversationCalls()).toBe(0)
+    }
+  )
+
+  it('an approval command without a mention in a thread gets its notice and no read', async () => {
+    const { reader, rpc, sendReply } = await slackReader()
 
     await reader.handleSlackHandoff(
       slackHandoff({
-        providerEventId: 'follow-up',
-        providerMessageTs: ts(3),
+        providerEventId: 'approve-plain',
+        threadTs: ROOT_TS,
+        content: '/approve',
+        mentionedTargetBot: false,
+      })
+    )
+
+    // Witness: the command branch answered.
+    expect(sendReply).toHaveBeenCalledTimes(1)
+    expect(sendReply.mock.calls[0]![1]).toContain('Approval commands must mention this bot.')
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(conversationCalls()).toBe(0)
+  })
+
+  it('a tool-approval click in a thread is decided without a read', async () => {
+    const { reader, rpc, sendReply } = await slackReader()
+
+    // As workflow-approval-request-reader hands a click off: never a mention,
+    // with the thread of the prompt.
+    await reader.handleSlackHandoff(
+      slackHandoff({
+        providerEventId: 'click-in-thread',
+        slackEventKind: 'block_actions',
+        content: 'tool:a:abcdefghijklmnop',
         threadTs: ROOT_TS,
         mentionedTargetBot: false,
       })
     )
 
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-    expect(sent()[0]!.channelContext).toBeUndefined()
+    // Witness: the click branch answered; no approval waits in this reader.
+    expect(sendReply.mock.calls.map(call => call[1])).toEqual([
+      'No pending approval found. Send a message first that triggers a tool requiring approval.',
+    ])
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
     expect(conversationCalls()).toBe(0)
+  })
+
+  it('a thread reply of a person without a linked account reads nothing', async () => {
+    const authorizeProviderMessage = vi.fn(async () => ({
+      authorized: false as const,
+      reason: 'unresolved' as const,
+    }))
+    const { reader, rpc, processed } = await slackReader({ authorizeProviderMessage })
+
+    await reader.handleSlackHandoff(
+      slackHandoff({
+        providerEventId: 'reply-unlinked',
+        threadTs: ROOT_TS,
+        mentionedTargetBot: false,
+      })
+    )
+
+    // Witness: the sender was checked and the message ended there.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(processed().has(providerEventKey('reply-unlinked'))).toBe(true)
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(conversationCalls()).toBe(0)
+  })
+
+  it('a failed read of a reply without a mention stops the message and asks to send it again', async () => {
+    const { reader, rpc, readClient, sendReply, processed } = await slackReader()
+    readClient.conversations.replies.mockRejectedValueOnce(
+      Object.assign(new Error('rate limited'), { code: 'slack_webapi_rate_limited_error' })
+    )
+
+    await reader.handleSlackHandoff(
+      slackHandoff({
+        providerEventId: 'reply-failed',
+        threadTs: ROOT_TS,
+        mentionedTargetBot: false,
+      })
+    )
+
+    expect(readClient.conversations.replies).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(sendReply).toHaveBeenCalledTimes(1)
+    expect(sendReply.mock.calls[0]![1]).toBe(
+      'I could not read this conversation (rate_limited). Send your message again.'
+    )
+    expect(processed().has(providerEventKey('reply-failed'))).toBe(true)
   })
 
   it('bare mention and approval command end before the read', async () => {
@@ -530,7 +705,10 @@ describe('Slack context read in handleMessages (X4)', () => {
       expect(rpc.contextSenders, name).not.toHaveBeenCalled()
       expect(sendReply, name).toHaveBeenCalledTimes(1)
       expect(sendReply.mock.calls[0]![1], name).toBe(
-        slackContextFailureReplyText(reason as (typeof SLACK_CONTEXT_READ_FAILURE_REASONS)[number])
+        slackContextFailureReplyText(
+          reason as (typeof SLACK_CONTEXT_READ_FAILURE_REASONS)[number],
+          true
+        )
       )
       expect(processed().has(providerEventKey(eventId)), name).toBe(true)
       reasonsSeen.add(reason)
@@ -558,7 +736,13 @@ describe('Slack context read in handleMessages (X4)', () => {
     await ok.reader.handleSlackHandoff(slackHandoff({ providerEventId: 'textless' }))
     expect(ok.rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(ok.sent()[0]!.channelContext!.messages).toEqual([
-      { ts: ts(1), author: 'member', authorId: MEMBER_IDS[1], text: '' },
+      {
+        ts: ts(1),
+        author: 'member',
+        authorId: MEMBER_IDS[1],
+        authorName: 'unnamed account (2)',
+        text: '',
+      },
     ])
   })
 
@@ -598,7 +782,7 @@ describe('Slack context read in handleMessages (X4)', () => {
       )
       expect(rpc.sendMessage, name).not.toHaveBeenCalled()
       expect(sendReply, name).toHaveBeenCalledTimes(1)
-      expect(sendReply.mock.calls[0]![1], name).toBe(slackContextFailureReplyText(reason))
+      expect(sendReply.mock.calls[0]![1], name).toBe(slackContextFailureReplyText(reason, true))
       expect(processed().has(providerEventKey(eventId)), name).toBe(true)
       vi.unstubAllGlobals()
     }
@@ -685,7 +869,9 @@ describe('Slack context read in handleMessages (X4)', () => {
     // Witnesses: the lookup ran and the failure was replied to.
     expect(scope.readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_FULL_ID })
     expect(scope.sendReply).toHaveBeenCalledTimes(1)
-    expect(scope.sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('missing_scope'))
+    expect(scope.sendReply.mock.calls[0]![1]).toBe(
+      slackContextFailureReplyText('missing_scope', true)
+    )
     expect(scope.processed().has(providerEventKey('lookup-scope'))).toBe(true)
 
     slackState.instances.length = 0
@@ -710,6 +896,7 @@ describe('Slack context read in handleMessages (X4)', () => {
         ts: ts(1),
         author: 'workspace_member',
         authorId: UNLINKED_FULL_ID,
+        authorName: 'unnamed account (2)',
         text: 'the deploy finished',
       },
     ])
@@ -733,7 +920,9 @@ describe('Slack context read in handleMessages (X4)', () => {
     // Witnesses: the lookup ran and its failure was replied to.
     expect(readClient.users.info).toHaveBeenCalledWith({ user: UNLINKED_ID })
     expect(sendReply).toHaveBeenCalledTimes(1)
-    expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('slack_unavailable'))
+    expect(sendReply.mock.calls[0]![1]).toBe(
+      slackContextFailureReplyText('slack_unavailable', true)
+    )
     expect(processed().has(providerEventKey('lookup-shapeless'))).toBe(true)
   })
 
@@ -780,7 +969,7 @@ describe('Slack context read in handleMessages (X4)', () => {
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(descriptors.length)
     expect(readClient.conversations.history).toHaveBeenCalledTimes(1)
     expect(sendReply).toHaveBeenCalledTimes(1)
-    expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('not_in_channel'))
+    expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('not_in_channel', true))
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
 
@@ -805,11 +994,13 @@ describe('Slack context read in handleMessages (X4)', () => {
     )
 
     expect(page).toHaveBeenCalledTimes(1)
-    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 8 : 4)
+    expect(slackState.instances).toHaveLength(during === 'rebuild' ? 10 : 5)
     expect(rpc.contextSenders).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
     expect(sendReply).toHaveBeenCalledTimes(1)
-    expect(sendReply.mock.calls[0]![1]).toBe(slackContextFailureReplyText('slack_unavailable'))
+    expect(sendReply.mock.calls[0]![1]).toBe(
+      slackContextFailureReplyText('slack_unavailable', true)
+    )
     expect(processed().has(providerEventKey(eventId))).toBe(true)
   })
 

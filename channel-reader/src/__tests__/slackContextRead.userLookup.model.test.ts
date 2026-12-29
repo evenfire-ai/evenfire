@@ -26,6 +26,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { SlackAdapter } from '../channels/slack'
 import { slackErrorCode } from '../channels/slackDelivery'
 import { SlackContextReadError, type SlackContextUserAccount } from '../slackContextRead'
+import { newSlackUserLookupBudget } from '../slackNames'
 
 type FakeInstance = { instanceId: number }
 
@@ -306,7 +307,7 @@ class Real {
     }
     this.reads.push(read)
     void this.als.run(read, () =>
-      this.adapter.readUserAccounts(ids).then(
+      this.adapter.readUserAccounts(ids, newSlackUserLookupBudget()).then(
         accounts => {
           read.result = { settled: true, ok: true, accounts }
         },

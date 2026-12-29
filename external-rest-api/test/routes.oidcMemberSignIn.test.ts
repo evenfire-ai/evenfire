@@ -11,7 +11,6 @@ import {
 } from '../src/routes/oidcProfileFlow.js'
 
 const authServiceMock = vi.hoisted(() => ({
-  loginWithGoogle: vi.fn(),
   loginWithPassword: vi.fn(),
   requestPasswordReset: vi.fn(),
   logoutUserSession: vi.fn(),

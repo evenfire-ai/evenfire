@@ -1449,8 +1449,15 @@ export type AdminUserContext = {
   channels: AdminUserChannels
 }
 
-export async function getAdminUsers(q = '') {
-  return apiGet('/api/v1/admin/users', { q }) as Promise<{ items?: AdminUser[] }>
+/**
+ * One page of users matching `q`. With `active`, the server leaves retired
+ * users out before it cuts the page.
+ */
+export async function getAdminUsers(q = '', options: { active?: boolean } = {}) {
+  return apiGet('/api/v1/admin/users', {
+    q,
+    ...(options.active ? { active: 'true' } : {}),
+  }) as Promise<{ items?: AdminUser[] }>
 }
 
 export async function getHostDetailBundle(name: string, options?: ApiRequestOptions) {
@@ -2911,16 +2918,45 @@ export async function getContextTeams(contextId: string) {
   }>
 }
 
-export async function getAgentUsers(agentName: string) {
-  return apiGet(`/api/v1/admin/agents/${encodeURIComponent(agentName)}/users`) as Promise<{
+/**
+ * The users granted an agent directly. `activeMembersWithoutAgent` is the number
+ * of active users without a direct grant; a control-api older than that field
+ * does not send it.
+ */
+export async function getAgentUsers(agentName: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/users`,
+    {},
+    options
+  ) as Promise<{
     items?: AgentUser[]
+    activeMembersWithoutAgent?: number
   }>
 }
 
-export async function getAgentTeams(agentName: string) {
-  return apiGet(`/api/v1/admin/agents/${encodeURIComponent(agentName)}/teams`) as Promise<{
+export async function getAgentTeams(agentName: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/teams`,
+    {},
+    options
+  ) as Promise<{
     items?: AgentTeam[]
   }>
+}
+
+/**
+ * Give an agent to several users and teams in one request. It adds and never
+ * removes: all of them receive the agent, or none does.
+ */
+export async function grantAgentAccess(
+  agentName: string,
+  subjects: { userIds: string[]; teamIds: string[] }
+) {
+  return apiSend(
+    'POST',
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/grants`,
+    subjects
+  ) as Promise<{ agentName: string; userIds: string[]; teamIds: string[] }>
 }
 
 /**

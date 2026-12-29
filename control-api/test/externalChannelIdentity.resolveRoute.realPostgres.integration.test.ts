@@ -82,7 +82,6 @@ const LIMITED_HOST = 'host-limited'
 const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
-const BOT_TOKEN = 'xoxb-fixture-token'
 const SCOPE = 'workflow:approval:resolve'
 const MEMBER_U = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01'
 const MEMBER_V = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d02'
@@ -97,6 +96,7 @@ type SlackFake = {
   scopes: string | null
   usersInfoStatus: number
   email: string | null
+  botToken: string
   authCalls: number
   usersInfoCalls: number
 }
@@ -154,6 +154,7 @@ describeRealPostgres(
       scopes: 'users:read,users:read.email',
       usersInfoStatus: 200,
       email: null,
+      botToken: '',
       authCalls: 0,
       usersInfoCalls: 0,
     }
@@ -183,7 +184,7 @@ describeRealPostgres(
         }
       },
       async getSecret() {
-        return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
+        return { data: { 'slack-bot-token': Buffer.from(slack.botToken).toString('base64') } }
       },
       async listResource() {
         return []
@@ -288,7 +289,8 @@ describeRealPostgres(
     beforeEach(async () => {
       await pool.query(
         `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
+                external_channel_lookup_pauses, workflow_approval_medium_accounts,
+                workflow_approval_medium_challenges,
                 user_notification_preferences, user_agents, users CASCADE`
       )
       Object.assign(slack, {
@@ -296,6 +298,8 @@ describeRealPostgres(
         scopes: 'users:read,users:read.email',
         usersInfoStatus: 200,
         email: MEMBER_U_EMAIL,
+        // The service keeps an `auth.test` answer per token for a minute.
+        botToken: `xoxb-fixture-${randomUUID()}`,
         authCalls: 0,
         usersInfoCalls: 0,
       })
@@ -858,19 +862,26 @@ describeRealPostgres(
       record('key disabled by a user unlink of an account row', answer)
     })
 
-    it('answers 404 without a lookup for a key an admin removed', async () => {
+    it('answers 403 without a lookup for a key an admin removed', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       await linkMemberUByEmail()
       const [row] = await accounts()
       await expect(
-        disableVerifiedMediumAccount({ userId: MEMBER_U, accountId: row!.id })
+        disableVerifiedMediumAccount({
+          userId: MEMBER_U,
+          accountId: row!.id,
+          removedBy: 'admin-fixture',
+        })
       ).resolves.toBe(true)
 
       const answer = await resolveThroughRoute([HOST], {
         providerIdentity: slackIdentity('slack-a'),
       })
 
-      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      expect(answer).toEqual({
+        status: 403,
+        body: { error: 'communication_channel_access_denied' },
+      })
       expect(slack.usersInfoCalls).toBe(1)
       expect((await identities()).map(identity => identity.disabled_reason)).toEqual([
         'admin_removal',
@@ -923,7 +934,7 @@ describeRealPostgres(
       record('code link by another user after the owner unlinked the key', answer)
     })
 
-    it('links the new user created with the address of a deleted user', async () => {
+    it('answers 404 to a new user created with the address of a deleted user until a code links the key', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       await linkMemberUByEmail()
       const actorId = randomUUID()
@@ -945,17 +956,47 @@ describeRealPostgres(
       expect(remaining.rows).toEqual([])
       await insertUser(MEMBER_V, MEMBER_U_EMAIL)
 
+      // The address matches the new user, but the key ended with a retirement:
+      // no lookup runs and nothing is linked by email.
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(await identities()).toEqual([
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'retire', active: false },
+      ])
+
+      const session = await createMediumLinkSession({
+        userId: MEMBER_V,
+        medium: 'slack',
+        providerWorkspaceId: WORKSPACE,
+        communicationChannelRef: `${NS}/slack-a`,
+      })
+      await expect(
+        confirmMediumLinkSessionFromReader({
+          nonce: session.nonce,
+          identity: {
+            medium: 'slack',
+            providerUserId: SENDER,
+            providerWorkspaceId: WORKSPACE,
+            providerChannelId: CONV,
+            communicationChannelRef: `${NS}/slack-a`,
+          },
+          adapter: slackChannelMediumAdapter,
+        })
+      ).resolves.toMatchObject({ ok: true })
+
       const answer = await resolveThroughRoute([HOST], {
         providerIdentity: slackIdentity('slack-a'),
       })
 
       expect(answer).toEqual({ status: 200, body: { userId: MEMBER_V } })
-      expect(slack.usersInfoCalls).toBe(2)
+      expect(slack.usersInfoCalls).toBe(1)
       expect(await identities()).toEqual([
         { user_id: MEMBER_U, origin: 'email', disabled_reason: 'retire', active: false },
-        { user_id: MEMBER_V, origin: 'email', disabled_reason: null, active: true },
+        { user_id: MEMBER_V, origin: 'code', disabled_reason: null, active: true },
       ])
-      record('new user created with the address of a deleted user', answer)
+      record('new user with the address of a deleted user who links with a code', answer)
     })
 
     it('answers 404 without a lookup for a key its owner unlinked after the user who linked it next is deleted', async () => {
@@ -1113,7 +1154,7 @@ describeRealPostgres(
       ).resolves.toEqual(answer)
       expect(slack.usersInfoCalls).toBe(1)
       expect(await unmatched()).toEqual([
-        { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
+        { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
         { communication_channel_ref: 'channels/slack-z', attempt_count: 1 },
       ])
       expect(await identities()).toEqual([])

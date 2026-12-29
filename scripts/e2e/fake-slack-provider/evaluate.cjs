@@ -19,15 +19,27 @@
 //     checks the forwards channel-reader sent mcp-host (expectForwards: one per
 //     hand-off delivery, each to the CommunicationChannel of the app that
 //     received it, each answered 2xx with `success: true`; expectContext, from
-//     the `[lane-witness]` lines of slack-api-redirect.mjs), the Slack reads
-//     and users.info lookups the fake served (expectSlackCalls), the failure
-//     reply as the only post in the scenario's channel (expectReadFailure), and
+//     the `[lane-witness]` lines of slack-api-redirect.mjs), that no Slack
+//     mention token is left in the texts it forwarded, the names it forwarded,
+//     what it says each mention is and the channels whose name it asked for
+//     (expectNames), the Slack reads
+//     and account checks the fake served (expectSlackCalls), the failure
+//     reply as the only post in the scenario's channel (expectReadFailure) and
+//     whether it asks for the message again (expectReplyAsk), and
 //     that no context_read_failed reply was sent in the channel of a scenario
 //     that must forward. Every
-//     channel-reader users.info lookup (POST) must belong to one scenario's
-//     expected set. Prints one line per check and exits 0 (every scenario
+//     channel-reader users.info lookup (POST) must be an expected account check
+//     or ask for the name of an author some scenario includes. Prints one line per check and exits 0 (every scenario
 //     green), 1 (a scenario or a run-wide check is red) or 2 (the harness
 //     itself failed).
+//   node evaluate.cjs admission <message.json> <channel-reader.log>
+//     prints what channel-reader did with one message of `server.cjs admission`:
+//     admitted, refused, read-failed (the sender was let in, but the context
+//     read failed and nothing was forwarded) or none (no line yet). Only the
+//     lines between the message's `Provider Event:` line and the next one count,
+//     because the admitted and refused lines carry no event id.
+//   node evaluate.cjs notices <Slack user id> <fake-slack-provider.log>
+//     prints the number of notices the fake provider accepted for that user.
 
 const fs = require('node:fs')
 const { APPS } = require('./lane-objects.cjs')
@@ -179,6 +191,26 @@ function contextFailures(results, scenario, witness, fakeRecords) {
         `forward of ${forward.target}: expected context ${JSON.stringify(scenario.expectContext)}, saw ${JSON.stringify(forward.context)}`
       )
     }
+    if (forward.mentionTokens !== 0) {
+      failures.push(
+        `forward of ${forward.target}: expected no mention token in the texts, saw ${JSON.stringify(forward.mentionTokens)}`
+      )
+    }
+    if (scenario.expectNames) {
+      const expected = [scenario.expectNames.sender, ...scenario.expectNames.authors]
+      const saw = [forward.senderName, ...(forward.authorNames || [])]
+      if (!sameJson(saw, expected)) {
+        failures.push(
+          `forward of ${forward.target}: expected names ${JSON.stringify(expected)}, saw ${JSON.stringify(saw)}`
+        )
+      }
+      const { mentions } = scenario.expectNames
+      if (mentions && !sameJson(forward.mentions, mentions)) {
+        failures.push(
+          `forward of ${forward.target}: expected mentions ${JSON.stringify(mentions)}, saw ${JSON.stringify(forward.mentions)}`
+        )
+      }
+    }
   }
   if (!scenario.expectReadFailure && forwards.length === scenario.expectForwards) {
     const expected = expectedForwardKeys(results, scenario)
@@ -196,6 +228,10 @@ function contextFailures(results, scenario, witness, fakeRecords) {
       failures.push(
         `expected one ${named} reply in ${scenario.channel}, saw ${JSON.stringify(posts.map(record => record.replyClass ?? null))}`
       )
+    } else if (posts[0].replyAsk !== scenario.expectReplyAsk) {
+      failures.push(
+        `expected the reply in ${scenario.channel} to ask for the ${scenario.expectReplyAsk ?? 'mention'} again, saw ${posts[0].replyAsk ?? 'mention'}`
+      )
     }
   } else {
     const failed = failureReplies(fakeRecords, scenario.channel)
@@ -204,6 +240,13 @@ function contextFailures(results, scenario, witness, fakeRecords) {
       failures.push(
         `expected no context read failure reply in ${scenario.channel}, saw ${JSON.stringify(failed.map(record => record.replyClass))}`
       )
+    }
+  }
+  // Paired with the mention token count above: the name of each channel a text
+  // mentions was asked for, so the count is zero because it was replaced.
+  for (const channel of (scenario.expectNames || {}).channels || []) {
+    if (!fakeRecords.some(record => record.event === 'conversations.info' && record.channel === channel && record.ok)) {
+      failures.push(`expected a conversations.info answer for ${channel}, saw none`)
     }
   }
   const calls = scenario.expectSlackCalls
@@ -352,39 +395,91 @@ function evaluate(results, logText, fakeLogText) {
   }
   lines.push(`scenarios: ${results.scenarios.length - red} passed, ${red} failed`)
   // Every users.info lookup channel-reader made (POST; control-api's are GET)
-  // belongs to one scenario's expected set: no linked member, app bot or
-  // allowlisted bot is looked up, and no sender past the lookup cap. Paired
-  // with the per-scenario sets above, which require their lookups to exist.
+  // is an account check a scenario expects, or asks for the name of an author
+  // whose messages a scenario includes. A sender past the lookup cap is
+  // neither. Paired with the per-scenario sets above, which require the account
+  // checks to exist, and with the expected names, which need the name lookups.
   const expectedLookups = new Set(
     results.scenarios.flatMap(scenario => (scenario.expectSlackCalls ? scenario.expectSlackCalls.usersInfo : []))
   )
+  const namedAuthors = new Set(
+    results.scenarios
+      .flatMap(scenario => ((scenario.expectContext || {}).authors || []).map(author => author[1]))
+      .filter(id => !expectedLookups.has(id))
+  )
   const stray = fakeRecords
-    .filter(record => record.event === 'users.info' && record.method === 'POST' && !expectedLookups.has(record.user))
+    .filter(
+      record =>
+        record.event === 'users.info' &&
+        record.method === 'POST' &&
+        !expectedLookups.has(record.user) &&
+        !namedAuthors.has(record.user)
+    )
     .map(record => record.user)
   if (stray.length) {
     lines.push(`CHECK FAIL: users.info (POST) for ids no scenario expects: ${JSON.stringify(stray)}`)
   } else {
-    lines.push(`CHECK PASS: every users.info (POST) lookup is expected (${expectedLookups.size} ids)`)
+    lines.push(`CHECK PASS: every users.info (POST) lookup is an expected account check (${expectedLookups.size} ids) or a name of an included author (${namedAuthors.size} ids)`)
   }
   return { exitCode: red || stray.length ? 1 : 0, lines }
 }
 
+const ADMITTED_LINE = '[Main] Forwarding message to mcp-host...'
+const REFUSED_PREFIX = '[Main] Ignoring unauthorized slack message '
+// channel-reader reads the context after it authorized the sender and before it
+// logs ADMITTED_LINE; a failed read logs this instead.
+const READ_FAILED_MSG = '"msg":"slack_context_read_failed"'
+
+function admissionOutcome(record, logText) {
+  if (!record.providerEventId) throw new Error('the message record has no providerEventId')
+  let own = false
+  for (const line of logText.split('\n')) {
+    const event = PROVIDER_EVENT_RE.exec(line)
+    if (event) {
+      if (own) return 'none'
+      own = event[1] === record.providerEventId
+    } else if (own && line === ADMITTED_LINE) {
+      return 'admitted'
+    } else if (own && line.startsWith(REFUSED_PREFIX)) {
+      return 'refused'
+    } else if (own && line.includes(READ_FAILED_MSG)) {
+      return 'read-failed'
+    }
+  }
+  return 'none'
+}
+
+function countNotices(userId, logText) {
+  return parseFakeLog(logText).filter(
+    entry => entry.event === 'chat.postEphemeral' && entry.ok === true && entry.user === userId
+  ).length
+}
+
 function main(argv) {
   const [command, resultsPath, logPath, fakeLogPath] = argv
+  const needsFakeLog = command === 'pending' || command === 'verdict'
   if (
-    !['count', 'pending', 'verdict'].includes(command) ||
+    !['count', 'pending', 'verdict', 'admission', 'notices'].includes(command) ||
     !resultsPath ||
     !logPath ||
-    (command !== 'count' && !fakeLogPath)
+    (needsFakeLog && !fakeLogPath)
   ) {
     throw new Error(
-      'usage: evaluate.cjs count <results.json> <channel-reader.log>, or pending|verdict <results.json> <channel-reader.log> <fake-slack-provider.log>'
+      'usage: evaluate.cjs count <results.json> <channel-reader.log> | pending|verdict <results.json> <channel-reader.log> <fake-slack-provider.log> | admission <message.json> <channel-reader.log> | notices <Slack user id> <fake-slack-provider.log>'
     )
+  }
+  if (command === 'notices') {
+    process.stdout.write(`${countNotices(resultsPath, fs.readFileSync(logPath, 'utf8'))}\n`)
+    return 0
   }
   const results = JSON.parse(fs.readFileSync(resultsPath, 'utf8'))
   const logText = fs.readFileSync(logPath, 'utf8')
   if (command === 'count') {
     process.stdout.write(`${countProviderEvents(results, logText)}\n`)
+    return 0
+  }
+  if (command === 'admission') {
+    process.stdout.write(`${admissionOutcome(results, logText)}\n`)
     return 0
   }
   const fakeLogText = fs.readFileSync(fakeLogPath, 'utf8')
@@ -409,6 +504,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  admissionOutcome,
+  countNotices,
   countProviderEvents,
   evaluate,
   parseFakeLog,

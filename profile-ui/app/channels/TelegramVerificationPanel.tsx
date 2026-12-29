@@ -559,18 +559,19 @@ export function TelegramVerificationPanel({
                                 botHandle || `the selected ${providerLabel} App`
                               } in the conversation you want to connect.`}
                       </p>
-                      {/* The Slack and Teams readers decide from the mentions (and, for
-                          Slack, the thread), not from the stored reply option, so their
-                          hint does not read it. Telegram still follows the option. */}
+                      {/* The Slack and Teams readers decide from the mentions and the
+                          thread (Teams also from a quote in a group chat), not from the
+                          stored reply option, so their hint does not read it. Telegram
+                          still follows the option. */}
                       {activeTarget &&
                       (medium === 'slack' ||
                         medium === 'teams' ||
                         activeTarget.replyOnlyWhenMentioned) ? (
                         <p className="cu-connect-flow__step-text">
                           {medium === 'teams'
-                            ? 'Mention the Microsoft Teams bot in each channel message so it responds.'
+                            ? 'In a channel or a group chat, mention the Microsoft Teams bot so it responds. If the app is allowed to receive all channel messages, it also answers replies without a mention in a thread where someone with access to it mentioned it, or that started under one of its posts, until another bot is mentioned there after that.'
                             : medium === 'slack'
-                              ? 'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there or one reply mentions more than 50 other users or bots.'
+                              ? 'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there after that, or one reply mentions more than 50 other users or bots.'
                               : 'When adding the bot to a group, mention it in each message so it responds.'}
                         </p>
                       ) : null}

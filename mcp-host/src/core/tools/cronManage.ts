@@ -22,6 +22,8 @@ export const STATELESS_CRON_FORBIDDEN_MESSAGE = `cron_manage create/enable is di
 
 const STATELESS_FORBIDDEN_ACTIONS = new Set(['create', 'enable'])
 
+type CronJobOutput = Omit<CronJob, 'origin'> & { origin?: Partial<CronJob['origin']> }
+
 /**
  * Native tool for managing cron jobs.
  *
@@ -199,12 +201,17 @@ export class CronManageTool implements Tool {
     return this.success(this.jobOutput(job), startTime)
   }
 
-  /** The tool output shows the origin without the Teams address; the stored job keeps it. */
-  private jobOutput(job: CronJob): CronJob {
+  /**
+   * The tool output shows the origin without the Teams address and without the
+   * Slack ids of the sender and the channel, which the model would repeat to
+   * people. The stored job keeps them for ownership and delivery.
+   */
+  private jobOutput(job: CronJob): CronJobOutput {
     if (!job.origin) return job
-    const origin = { ...job.origin }
-    delete origin.serviceUrl
-    return { ...job, origin }
+    const { serviceUrl: _serviceUrl, ...origin } = job.origin
+    if (origin.channelType !== 'slack') return { ...job, origin }
+    const { sender: _sender, channelId: _channelId, ...slackOrigin } = origin
+    return { ...job, origin: slackOrigin }
   }
 
   private handleDelete(params: Record<string, unknown>, startTime: number): ToolOutput {

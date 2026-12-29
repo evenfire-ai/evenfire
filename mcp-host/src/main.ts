@@ -3007,7 +3007,9 @@ export async function handleProviderMessageAuthorization(
         hostRef: identity.providerTarget?.hostRef || '',
         providerIdentity: identity,
       },
-      key => process.env[key]
+      key => process.env[key],
+      undefined,
+      input.message
     )
     const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
     if (liveLinkedUserId) {

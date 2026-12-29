@@ -127,7 +127,6 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 
 ### External and RPC-access
 
-- `POST /api/v1/external/auth/google-login`
 - `POST /api/v1/external/auth/verify`
 - `POST /api/v1/external/auth/session-token`
 - `POST /api/v1/external/rpc/token`
@@ -240,7 +239,6 @@ local key data.
 - `CONTROL_API_RPC_JWT_PRIVATE_KEY`: RSA private key used to sign RPC access JWTs for `rpc-proxy` (RS256).
 - `CONTROL_API_JWT_ISSUER`: expected `iss` for session token signing and verification.
 - `CONTROL_API_JWT_AUDIENCE`: expected `aud` for session token signing and verification.
-- `CONTROL_API_GOOGLE_CLIENT_ID`: Google OAuth client ID used when `control-api` verifies incoming Google ID tokens for `/external/auth/google-login`.
 - `CONTROL_API_RPC_JWT_ISSUER`: expected `iss` claim for RPC access tokens.
 - `CONTROL_API_RPC_JWT_AUDIENCE`: expected `aud` claim for RPC access tokens (must match `rpc-proxy`).
 - `CONTROL_API_RPC_TOKEN_TTL_SECONDS`: lifetime of RPC access tokens in seconds.

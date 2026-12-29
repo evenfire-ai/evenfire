@@ -455,6 +455,8 @@ describe('buildHelperLoop over the parent executor', () => {
     })
     // runAgentLoop assigns the channel context block after buildLoopConfig (X9).
     parent.modelOnlyContext = 'channel context block'
+    // Both callers of the loop assign the intent text just before they run it.
+    parent.workflowIntentText = 'the text the member typed'
     const loop = await buildHelperLoop(ctx, spec())
     const helper = loop.config as unknown as Record<string, unknown>
     const parentFields = parent as unknown as Record<string, unknown>
@@ -462,6 +464,7 @@ describe('buildHelperLoop over the parent executor', () => {
     // The fixture sets every conditional field, so the census is not vacuous.
     for (const key of [
       'modelOnlyContext',
+      'workflowIntentText',
       'servedProviderName',
       'guardrails',
       'approvalMode',
@@ -484,6 +487,7 @@ describe('buildHelperLoop over the parent executor', () => {
     expect(unset).toEqual([])
     // The parent's Slack channel context never reaches a helper (S22).
     expect(helper.modelOnlyContext).toBeUndefined()
+    expect(helper.workflowIntentText).toBeUndefined()
 
     // Settings that are the parent's own values, not rebuilt for the helper.
     for (const key of [

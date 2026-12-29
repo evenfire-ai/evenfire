@@ -136,6 +136,76 @@ describe('control-api startup wiring of the shared-workspace report', () => {
   })
 })
 
+describe('control-api startup report log lines', () => {
+  it('a header-refused token and a failed read are logged without a token or a message', async () => {
+    const realCheck = await vi.importActual<
+      typeof import('../src/services/slackSharedWorkspaceCheck.js')
+    >('../src/services/slackSharedWorkspaceCheck.js')
+    const tokenMarker = 'fixture-startup-refused-marker'
+    const refusedToken = `${['xoxb', 'fixture', tokenMarker].join('-')}\n${'more'}`
+    const errorMarker = 'fixture-startup-error-marker'
+    const gateway = {
+      listResource: vi.fn(async () => [
+        {
+          metadata: { name: 'bad-token', namespace: 'channels' },
+          spec: {
+            credentialsSecretRef: { name: 'cc-bad-credentials' },
+            slackSettings: { botHandle: 'Fixture Bot' },
+          },
+        },
+        {
+          metadata: { name: 'unreadable', namespace: 'channels' },
+          spec: {
+            credentialsSecretRef: { name: 'cc-unreadable-credentials' },
+            slackSettings: { botHandle: 'Fixture Bot' },
+          },
+        },
+      ]),
+      getSecret: vi.fn(async (name: string) => {
+        if (name === 'cc-bad-credentials') {
+          return {
+            data: {
+              'slack-bot-token': Buffer.from(refusedToken, 'utf8').toString('base64'),
+            },
+          }
+        }
+        throw new Error(errorMarker)
+      }),
+    }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const errorSpy = vi.spyOn(realCheck.slackSharedWorkspaceLogger, 'error')
+    const infoSpy = vi.spyOn(realCheck.slackSharedWorkspaceLogger, 'info')
+    try {
+      await realCheck.runSlackSharedWorkspaceStartupCheck(gateway as never)
+
+      // Witness: both lines are present, with the new fields.
+      expect(errorSpy.mock.calls.map(call => call[0])).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_auth_test_failed',
+          channel: 'channels/bad-token',
+          providerError: 'invalid_token_format',
+        },
+        {
+          event: 'slack_shared_workspace_startup_channel_unreadable',
+          channel: 'channels/unreadable',
+          errorName: 'Error',
+        },
+      ])
+      expect(infoSpy).toHaveBeenCalledOnce()
+      expect(fetchSpy).not.toHaveBeenCalled()
+      // Negative: no captured line holds the token or the marker message.
+      const logged = JSON.stringify([...errorSpy.mock.calls, ...infoSpy.mock.calls])
+      expect(logged).not.toContain(refusedToken)
+      expect(logged).not.toContain(tokenMarker)
+      expect(logged).not.toContain(errorMarker)
+    } finally {
+      fetchSpy.mockRestore()
+      errorSpy.mockRestore()
+      infoSpy.mockRestore()
+    }
+  })
+})
+
 // The wiring test above replaces the report module; the report itself runs
 // here from the real module, against a CommunicationChannel and Secret stub
 // and a local Slack auth.test fake.

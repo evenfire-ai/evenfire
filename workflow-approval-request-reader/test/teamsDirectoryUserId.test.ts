@@ -242,7 +242,7 @@ describe('Teams providerDirectoryUserId', () => {
       expect(enrollment).not.toBeNull()
 
       await expect(
-        handoffTeamsMessageToChannelReader(cfg, TEAMS_TARGET, message!)
+        handoffTeamsMessageToChannelReader(cfg, TEAMS_TARGET, message!, false)
       ).resolves.toEqual({ ok: true })
       await expect(
         handoffTeamsFileConsentToChannelReader(cfg, TEAMS_TARGET, fileConsent!)
@@ -269,7 +269,7 @@ describe('Teams providerDirectoryUserId', () => {
       const absentEnrollment = normalizeTeamsEnrollment(
         teamsEnrollmentActivity({ directoryUserId: null })
       )
-      await handoffTeamsMessageToChannelReader(cfg, TEAMS_TARGET, absentMessage!)
+      await handoffTeamsMessageToChannelReader(cfg, TEAMS_TARGET, absentMessage!, false)
       await handoffTeamsFileConsentToChannelReader(cfg, TEAMS_TARGET, absentConsent!)
       await handoffTeamsEnrollmentToChannelReader(cfg, TEAMS_TARGET, absentEnrollment!)
 

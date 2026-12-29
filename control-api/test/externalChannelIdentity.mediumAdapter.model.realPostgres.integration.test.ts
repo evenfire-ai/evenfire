@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
+import { listExclusions, revertExclusion } from '../src/services/externalChannelExclusionService.js'
 import {
   disableIdentityByIdForUser,
   listActiveIdentitiesWithoutAccount,
@@ -36,6 +37,7 @@ import {
 } from '../src/services/workflowApprovalMediumPreferenceService.js'
 import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { resetChannelIdentityModel } from './helpers/resetChannelIdentityModel.js'
 import {
   type TeamsBotConnectorFake,
   createTeamsBotConnectorFake,
@@ -59,7 +61,8 @@ import './realPostgres.requirement.ts'
 // fast-check scheduler decides which parked command goes next. After every
 // round, with no command in flight, the database is compared with a trivial
 // reference model: which person holds each provider account, which accounts
-// were blocked by an unlink or a removal, and the rows each person sees.
+// were blocked by an unlink, a removal or a retirement, and the rows each
+// person sees.
 // A command does not park inside a transaction; a separate two-client
 // property holds an email link inside its transaction while another client
 // links and ends the same key.
@@ -151,7 +154,6 @@ const OTHER_HOST = TEAMS_FIXTURE.otherHostRef
 const TENANT = TEAMS_FIXTURE.tenantId
 const WORKSPACE = 'T0MODELWS'
 const SLACK_ROOT = 'https://slack.fixture.invalid/api'
-const SLACK_TOKEN = TEAMS_FIXTURE.slackBotToken
 const SERVICE_URL = TEAMS_FIXTURE.serviceUrl
 
 type Medium = 'slack' | 'teams'
@@ -329,9 +331,12 @@ function accountsTouched(op: Op): Acct[] {
     case 'resolve':
     case 'confirm':
     case 'unlink':
-    case 'adminRemove':
     case 'deleteDisabledRow':
       return [op.acct]
+    // An administrator's removal ends every link the member has in the workspace
+    // or tenant, and both accounts of a medium are in the same one.
+    case 'adminRemove':
+      return [...ACCOUNTS_OF[mediumOf(op.acct)]]
     case 'deleteIdentity':
       return [...ACCOUNTS_OF[op.medium]]
     default:
@@ -520,6 +525,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   let retireActorId: string
   let interleaver: Interleaver | null = null
   let userIds: string[] = []
+  let slackToken = ''
   let env: Env
   let previousRoot: string
   let botConnector: TeamsBotConnectorFake
@@ -570,7 +576,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   async function slackFetch(url: URL, init: RequestInit | undefined): Promise<Response> {
     const headers = new Headers(init?.headers)
     const token = (headers.get('authorization') ?? '').split(' ')[1] ?? ''
-    if (token !== SLACK_TOKEN)
+    if (token !== slackToken)
       return new Response(JSON.stringify({ ok: false, error: 'invalid_auth' }), { status: 200 })
     if (url.pathname.endsWith('/auth.test')) {
       return new Response(JSON.stringify({ ok: true, user_id: 'U0BOT', team_id: WORKSPACE }), {
@@ -613,13 +619,6 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
        VALUES ($1, $2, 'model-retire-fixture', 'admin', 'active')`,
       [retireActorId, `model-retire-actor-${retireActorId}`]
     )
-    for (const ch of CHANNELS) {
-      gatewayFake.setSecret(
-        NS,
-        `cc-${CHANNEL_NAME[ch]}-credentials`,
-        mediumOf(ch) === 'teams' ? teamsFixtureSecretData() : slackFixtureSecretData(SLACK_TOKEN)
-      )
-    }
     // A resolve parks before each channel read; a read made by the access check
     // is counted for the per-resolve bound.
     gatewayFake.setOnGetResource(async () => {
@@ -629,7 +628,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       Error.stackTraceLimit = 64
       const stack = new Error('channel read').stack ?? ''
       Error.stackTraceLimit = limit
-      if (/userCanAccess(Teams|Slack)CommunicationChannel/.test(stack)) actor.accessReads += 1
+      if (/read(Teams|Slack)CommunicationChannelAccess/.test(stack)) actor.accessReads += 1
       await parkResolve(interleaver, 'C')
     })
     // The member lookup answers with the email of the asked account, then the
@@ -706,6 +705,12 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   function adminApp() {
     const instance = express()
     instance.use(express.json())
+    instance.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = {
+        sub: 'administrator-fixture',
+      }
+      next()
+    })
     instance.use(createAdminUsersRouter(gateway))
     return instance
   }
@@ -716,15 +721,17 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   }
 
   async function setupRun(initial: Initial): Promise<void> {
-    await pool.query(
-      `TRUNCATE external_channel_identities, external_channel_unmatched_senders,
-                workflow_approval_medium_accounts, workflow_approval_medium_challenges,
-                user_notification_preferences, notification_deliveries,
-                workflow_approval_trigger_intents, workflow_approval_requests,
-                team_members, teams, user_agents, desktop_user_retirement_operations,
-                users CASCADE`
-    )
+    await resetChannelIdentityModel(pool)
     userIds = PEOPLE.map(() => randomUUID())
+    // The service keeps an `auth.test` answer per token for a minute.
+    slackToken = `xoxb-fixture-${randomUUID()}`
+    for (const ch of CHANNELS) {
+      gatewayFake.setSecret(
+        NS,
+        `cc-${CHANNEL_NAME[ch]}-credentials`,
+        mediumOf(ch) === 'teams' ? teamsFixtureSecretData() : slackFixtureSecretData(slackToken)
+      )
+    }
     env = {
       exists: { TA: true, TB: true, SA: true, SB: true },
       access: Object.fromEntries(CHANNELS.map(ch => [ch, new Set(initial.access[ch])])) as Record<
@@ -1088,6 +1095,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
         const removed = await disableVerifiedMediumAccount({
           userId: row.userId,
           accountId: row.id,
+          removedBy: 'admin-fixture',
         })
         return { kind: 'removed', removed, owner: row.userId }
       }
@@ -1224,7 +1232,8 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
   // Teams object id is compared lower-case); every active row has an active
   // identity of its key held by the row's person; no active identity of a
   // person who is not active; no active email identity of a key that was
-  // unlinked or removed; no preference that points at a projected row.
+  // unlinked or removed; no active identity of a person who is excluded from its
+  // workspace or tenant; no preference that points at a projected row.
   async function invariantViolations(): Promise<string[]> {
     const rowKey = `CASE wama.medium WHEN 'teams' THEN lower(wama.provider_directory_user_id)
                      ELSE wama.provider_user_id END`
@@ -1254,13 +1263,23 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           WHERE eci.disabled_at IS NULL AND (u.id IS NULL OR u.lifecycle_state <> 'active')`,
       ],
       [
-        'active email identity of an unlinked or removed key',
+        'active email identity of a key that was unlinked, removed or retired',
         `SELECT a.id FROM external_channel_identities a
            JOIN external_channel_identities d
              ON d.medium = a.medium AND d.provider_scope_id = a.provider_scope_id
             AND lower(d.provider_account_id) = lower(a.provider_account_id)
           WHERE a.disabled_at IS NULL AND a.origin = 'email'
-            AND d.disabled_reason IN ('user_unlink', 'admin_removal')`,
+            AND d.disabled_reason IN ('user_unlink', 'admin_removal', 'retire')`,
+      ],
+      [
+        'active identity of an excluded person',
+        `SELECT eci.id FROM external_channel_identities eci
+           JOIN external_channel_exclusions e
+             ON e.user_id = eci.user_id AND e.reverted_at IS NULL
+            AND e.scope_kind = CASE eci.medium WHEN 'teams' THEN 'teams_tenant'
+                                 ELSE 'slack_workspace' END
+            AND lower(e.provider_scope_id) = lower(eci.provider_scope_id)
+          WHERE eci.disabled_at IS NULL`,
       ],
       [
         'preference on a projected row',
@@ -1542,14 +1561,49 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       }
     }
 
-    // The blocked accounts: an unlink, a removal or a delete that ended the
-    // identity blocks the account until a code confirm links it again. While
-    // blocked, no identity of the account is active.
+    // An administrator's removal that ran alone left the member no account of
+    // the medium.
+    if (solo) {
+      const op = round.ops[0]!
+      const result = opResults[0]!
+      const removedFrom =
+        op.kind === 'adminRemove' && result.kind === 'removed' && result.removed
+          ? { medium: mediumOf(op.acct), userId: result.owner }
+          : op.kind === 'deleteIdentity' &&
+              op.via === 'admin' &&
+              result.kind === 'deleteIdentity' &&
+              result.removed
+            ? { medium: op.medium, userId: userIds[op.caller]! }
+            : null
+      if (removedFrom) {
+        for (const acct of ACCOUNTS_OF[removedFrom.medium]) {
+          expect(holderEnd.get(acct)).not.toBe(removedFrom.userId)
+        }
+      }
+    }
+
+    // The other account of the medium that the removed member held and lost.
+    const endedWithTheRemoval = (acct: Acct, medium: Medium, userId: string) =>
+      mediumOf(acct) === medium && holderStart.get(acct) === userId && !holderEnd.has(acct)
+
+    // The blocked accounts: an unlink, a removal, a delete that ended the
+    // identity or the retirement of its holder blocks the account until a code
+    // confirm links it again. While blocked, no identity of the account is active.
     for (const acct of ACCOUNTS) {
-      const blockedNow = round.ops.some((op, index) => {
+      const holderBefore = holderStart.get(acct)
+      const holderRetired = holderBefore !== undefined && envEnd.retired.has(personOf(holderBefore))
+      const endedByCommand = round.ops.some((op, index) => {
         const result = opResults[index]!
         if (op.kind === 'deleteIdentity') {
-          return result.kind === 'deleteIdentity' && result.removed && result.acct === acct
+          if (result.kind !== 'deleteIdentity' || !result.removed) return false
+          return (
+            result.acct === acct ||
+            (op.via === 'admin' && endedWithTheRemoval(acct, op.medium, userIds[op.caller]!))
+          )
+        }
+        if (op.kind === 'adminRemove') {
+          if (result.kind !== 'removed' || !result.removed) return false
+          return op.acct === acct || endedWithTheRemoval(acct, mediumOf(op.acct), result.owner!)
         }
         if (op.kind === 'deleteDisabledRow') {
           return (
@@ -1562,12 +1616,10 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           )
         }
         return (
-          (op.kind === 'unlink' || op.kind === 'adminRemove') &&
-          op.acct === acct &&
-          result.kind === 'removed' &&
-          result.removed
+          op.kind === 'unlink' && op.acct === acct && result.kind === 'removed' && result.removed
         )
       })
+      const blockedNow = endedByCommand || holderRetired
       const confirmedNow = round.ops.some(
         (op, index) =>
           op.kind === 'confirm' &&
@@ -1898,7 +1950,7 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     'admin removal': 'admin_removal',
   }
 
-  it('an email link held before its identity insert writes nothing for a key linked and ended meanwhile, on both media', async () => {
+  it('an email link held before it locks the key links nobody when the key is linked and ended meanwhile or right after, on both media', async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom<Medium>('slack', 'teams'),
@@ -1911,9 +1963,9 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           })
           const acct = ACCOUNTS_OF[medium][0]
           const ch = CHANNELS_OF[medium][0]
-          // Hold the email link of person 0 after its read of the key's
-          // identities and before its identity insert.
-          const park = parkPoint(/INSERT INTO external_channel_identities/)
+          // Hold the email link of person 0 after its lookup and before it locks
+          // the key. Once it has the lock, every other writer of the key waits.
+          const park = parkPoint(/pg_advisory_xact_lock/)
           const resolving = settle(
             lockStore.run({ park }, () =>
               resolve({ kind: 'resolve', acct, ch, named: 'own', conv: 'x', upper: false })
@@ -1939,7 +1991,11 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
                       userId: row.userId,
                       accountId: row.id,
                     })
-                  : await disableVerifiedMediumAccount({ userId: row.userId, accountId: row.id })
+                  : await disableVerifiedMediumAccount({
+                      userId: row.userId,
+                      accountId: row.id,
+                      removedBy: 'admin-fixture',
+                    })
               return { linked, removed }
             })()
           )
@@ -1947,10 +2003,14 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           park.release.resolve()
           const resolved = await resolving
           const ended = await linkAndEnd
-          // The held link reached its insert, and the second client finished
-          // while it was held: the key was linked and ended inside the gap.
+          // The held link reached the key lock, and the second client finished
+          // while it was held: the key was linked and ended inside the gap. The
+          // administrator's removal of the person whose link is held is the
+          // exception: that link holds the person's row, so the removal waits
+          // for it and ends the key after it.
+          const removalWaits = disabler === 'admin removal' && confirmer === 0
           expect(park.hit).toBe(true)
-          expect(witness).toBe('done')
+          expect(witness).toBe(removalWaits ? 'waiting' : 'done')
           expect(ended).toEqual({
             ok: true,
             value: { linked: expect.objectContaining({ ok: true }), removed: true },
@@ -1963,8 +2023,15 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           expect(identities.rows).toEqual([
             { origin: 'code', disabled_reason: DISABLED_REASON[disabler], active: false },
           ])
-          // The held link answers without a person and leaves no active row.
-          expect(resolved).toEqual({ ok: true, value: expect.objectContaining({ ok: false }) })
+          // The held link answers without a person. When the removal waited for
+          // it, the two then race: the link answers with the person if it reads
+          // the code link before the removal ends it. No active row is left in
+          // any case.
+          const refused = expect.objectContaining({ ok: false })
+          const answered = expect.objectContaining({ ok: true, userId: userIds[0] })
+          expect(removalWaits ? [refused, answered] : [refused]).toContainEqual(
+            resolved.ok && resolved.value
+          )
           const activeRows = await pool.query(
             `SELECT id FROM workflow_approval_medium_accounts WHERE disabled_at IS NULL`
           )
@@ -1985,13 +2052,14 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
     return rows.map(row => row.query)
   }
 
-  // The key is ended (`admin_removal`) between the email link's
-  // blocked-key read and its insert. The link's in-transaction read of the key
-  // waits on the lock of the removed identity, held by a code confirm of the
-  // same person that inserts a new identity, and then sees only the removed
-  // identity: the link writes nothing and answers without a person.
+  // The key is ended (`admin_removal`), and the person let in again, between the
+  // email link's blocked-key read and its transaction. The link waits for the key lock, held
+  // by a code confirm of the same person that inserts a new identity, and then
+  // reads both identities: it writes no identity and answers as a message sent
+  // after the confirm does, with the person and the account row of its own
+  // conversation.
   it.each(MEDIA)(
-    'a %s email link that waits on a removed identity locked by a code re-link of the same person answers without a person and writes no row',
+    'a %s email link that waits for a code re-link of a removed key by the same person answers with that person and writes no identity',
     async medium => {
       await setupRun({
         access: { TA: [0, 1, 2], TB: [0, 1, 2], SA: [0, 1, 2], SB: [0, 1, 2] },
@@ -2019,14 +2087,29 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       const linkedRow = await rowOfKey(acct, 'active')
       expect(linkedRow).not.toBeNull()
       await expect(
-        disableVerifiedMediumAccount({ userId: linkedRow!.userId, accountId: linkedRow!.id })
+        disableVerifiedMediumAccount({
+          userId: linkedRow!.userId,
+          accountId: linkedRow!.id,
+          removedBy: 'admin-fixture',
+        })
       ).resolves.toBe(true)
       const removed = await pool.query<{ id: string }>(
         `SELECT id FROM external_channel_identities WHERE disabled_reason = 'admin_removal'`
       )
       expect(removed.rows).toHaveLength(1)
+      // The administrator lets the person in again, so that a code links the key.
+      const userId = userIds[0]!
+      const [exclusion, ...others] = (await listExclusions(userId)).items
+      expect(others).toEqual([])
+      expect(exclusion).toMatchObject({
+        scope: { providerScopeId: scopeOf(medium) },
+        revertedAt: null,
+      })
+      await expect(
+        revertExclusion({ userId, exclusionId: exclusion!.id, revertedBy: 'fixture-admin' })
+      ).resolves.toBe(true)
 
-      // C: a second code confirm of person 0 locks the removed identity and is
+      // C: a second code confirm of person 0 locks the key and is
       // held before it inserts the new one.
       const parkC = parkPoint(/INSERT INTO external_channel_identities/)
       const relinking = settle(
@@ -2036,12 +2119,12 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
       )
       await withTimeout(parkC.reached.promise, 10_000, 'code_confirm_park_not_reached')
 
-      // E's locking read of the key waits on C's lock of the removed identity.
+      // E waits for the key lock that C holds.
       parkE.release.resolve()
       expect(await lockWaiterOrDone(resolving)).toBe('waiting')
       const waiting = await lockWaitingStatements()
       expect(waiting).toHaveLength(1)
-      expect(waiting[0]).toMatch(/FROM external_channel_identities[\s\S]*FOR UPDATE/)
+      expect(waiting[0]).toMatch(/pg_advisory_xact_lock/)
 
       parkC.release.resolve()
       const relinked = await relinking
@@ -2072,17 +2155,20 @@ describeRealPostgres('Slack and Teams identity commands, reference model (real P
           active: true,
         },
       ])
-      // The held link answers without a person and writes no row: the only
-      // active row is the code confirm's own row, and no projected row exists.
-      expect(resolved).toEqual({ ok: true, value: expect.objectContaining({ ok: false }) })
+      // The link answers with the person who re-linked the key. Beside the code
+      // confirm's own row it writes the projected row of its conversation.
+      expect(resolved).toEqual({
+        ok: true,
+        value: expect.objectContaining({ ok: true, userId: userIds[0] }),
+      })
       const rows = await pool.query(
         `SELECT user_id, projected, disabled_at IS NULL AS active
            FROM workflow_approval_medium_accounts ORDER BY created_at, id`
       )
       expect(rows.rows.filter(row => row.active)).toEqual([
         { user_id: userIds[0], projected: false, active: true },
+        { user_id: userIds[0], projected: true, active: true },
       ])
-      expect(rows.rows.filter(row => row.projected)).toEqual([])
     },
     60_000
   )
