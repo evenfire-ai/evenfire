@@ -50,6 +50,9 @@ Environment:
                Where the release-floor check reads image labels: registry
                (default, needs crane) or docker (a minikube profile's local
                builds).
+  CONTROL_API_FLOOR_DB_WAIT_SECONDS
+               Bound on the release-floor check's wait for control-postgres
+               (default: the --timeout value).
 EOF
 }
 
@@ -619,8 +622,11 @@ extract_optional_image() {
   ' "$RENDERED_MANIFEST_FILE" "$1"
 }
 
+# The guard waits for control-postgres before the rollout wait below does, so it
+# gets the same budget unless the caller chose one.
 run_release_floor_guard() {
-  bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
+  CONTROL_API_FLOOR_DB_WAIT_SECONDS="${CONTROL_API_FLOOR_DB_WAIT_SECONDS:-$TIMEOUT_SECONDS}" \
+    bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
     --context "$CONTEXT" --namespace control-plane --tooling-dir "$SCRIPT_DIR" \
     --label-source "${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" \
     "${RELEASE_IMAGE_ARGS[@]}" "$@"

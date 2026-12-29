@@ -532,12 +532,14 @@ pass "first_minikube_run_then_second_run_both_pass"
 
 # ---- check-only mode and the pre-apply check of the minikube paths ----
 
-# check_only <scripts dir>; sets RC and REASON.
+# check_only <scripts dir> [extra arguments]; sets RC and REASON.
 check_only() {
+  local scripts="$1"
+  shift
   RC=0
   REASON="$(FLOOR_STATE="$STATE" PATH="$BIN:$PATH" CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
-    "$BASH" "$1/run-control-api-db-migration.sh" --check-release-floor --overlay "$TMP/overlay" \
-    2>"$TMP/stderr")" || RC=$?
+    "$BASH" "$scripts/run-control-api-db-migration.sh" --check-release-floor --overlay "$TMP/overlay" \
+    "$@" 2>"$TMP/stderr")" || RC=$?
 }
 applies_nothing() {
   ! grep -Eq '^(job-created|floor-written|kubectl (apply|create|replace|delete|scale))' "$STATE/calls.log" \
@@ -760,5 +762,26 @@ reset_path full-setup false ghcr
 [ "$RC" != 0 ] && ! storage_reset && grep -q '^crane config' "$STATE/calls.log" \
   || fail "full-setup reset in ghcr mode did not refuse from registry labels"
 pass "a_database_reset_is_refused_before_the_data_is_wiped"
+
+# ---- how long the migration script lets the guard wait for the database ----
+
+guard_wait() { sed -n 's/^kubectl rollout status deployment\/control-postgres .*--timeout=//p' \
+  "$STATE/calls.log" | head -1; }
+
+reset_state; database present; write_floor control-api:identity-foundation
+render example/control-api:new
+check_only "$CAPABLE_TOOLING"
+[ "$(guard_wait)" = 360s ] || fail "the guard does not wait as long as the migration: $(guard_wait)"
+: >"$STATE/calls.log"
+check_only "$CAPABLE_TOOLING" --timeout 10m
+[ "$(guard_wait)" = 600s ] || fail "--timeout does not reach the guard: $(guard_wait)"
+: >"$STATE/calls.log"
+CONTROL_API_FLOOR_DB_WAIT_SECONDS=7 check_only "$CAPABLE_TOOLING"
+[ "$(guard_wait)" = 7s ] || fail "an explicit database wait is overridden: $(guard_wait)"
+: >"$STATE/calls.log"
+migrate "$CAPABLE_TOOLING"
+[ "$RC" = 0 ] && [ "$(guard_wait)" = 360s ] \
+  || fail "the check before the migration does not wait as long as the migration: $(guard_wait)"
+pass "the_migration_script_waits_as_long_for_the_guard_as_for_the_database"
 
 printf 'PASS: control-api release floor guard\n'
