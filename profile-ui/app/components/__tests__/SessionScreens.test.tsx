@@ -30,6 +30,7 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => new URLSearchParams(),
 }))
 vi.mock('next/image', () => ({ default: () => null }))
+vi.mock('@lib/reloadPage', () => ({ reloadPage: vi.fn() }))
 vi.mock('next/link', () => ({
   default: ({ children, href }: { children: ReactNode; href: string }) => (
     <a href={href}>{children}</a>
@@ -80,9 +81,9 @@ async function openSettings(routes: Record<string, Step[]>) {
   return app
 }
 
-async function logIn() {
+async function logIn(email = PAGE_USER.email) {
   fireEvent.change(await screen.findByLabelText('Email'), {
-    target: { value: PAGE_USER.email },
+    target: { value: email },
   })
   fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'fixture-password' } })
   click('Sign in')
@@ -374,20 +375,10 @@ describe('a refused current password', () => {
   it('does not blame the password, nor change user, when the session is of another account', async () => {
     await openSettings({ ...meThen(meOfOther), ...refused, [LIST]: [lists.oneTeam, lists.empty] })
     await submitPassword()
-    expect(within(passwordDialog()).getByText(PASSWORD_NOT_CHANGED)).toBeInTheDocument()
+    expect(within(passwordDialog()).queryByRole('alert')).toBeNull()
     expectSettingsOf(PAGE_USER.email)
     // The other account manages no team: its menu would have no such entry.
     expect(screen.getByRole('link', { name: 'Members' })).toBeInTheDocument()
-  })
-
-  it('compares with the user the page shows, not with the one who opened it', async () => {
-    await openSettings({ ...meThen(meOfOther), ...refused })
-    click('Refresh settings')
-    await settle()
-    expectSettingsOf(OTHER_USER.email)
-
-    await submitPassword()
-    expect(within(passwordDialog()).getByText(PASSWORD_INCORRECT)).toBeInTheDocument()
   })
 
   it('compares with the signed-in user when Settings could not load its own', async () => {
@@ -626,11 +617,20 @@ describe('the Members entry of the menu', () => {
   it('does not show one user the late failure of the previous one', async () => {
     const first = held()
     await openSettings({
-      'GET /me': [edge('me'), edge('me'), meOfOther],
-      'PUT /me/profile': [edge('profileSaved')],
+      'GET /me': [
+        edge('me'),
+        edge('me'),
+        edge('meSessionEnded'),
+        edge('meSessionEnded'),
+        meOfOther,
+      ],
+      'PUT /me/profile': [lists.ended],
+      'POST /auth/password-login': [loginAnswer(OTHER_USER)],
       [LIST]: [first.step, lists.empty],
     })
     await saveProfile()
+    await logIn(OTHER_USER.email)
+    expectSettingsOf(OTHER_USER.email)
     expect(menu()).toBe('hidden')
     await first.release(lists.down)
     expect(menu()).toBe('hidden')

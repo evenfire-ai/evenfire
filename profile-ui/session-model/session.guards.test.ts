@@ -150,13 +150,16 @@ describe('guards of the session coordinator', () => {
     await b.f.until(b.w, /reloads/)
     expect(b.op('me').outcome).toEqual({ kind: 'dropped' })
     expect(b.w.tabs[0]!.shown).toEqual(ANA)
-    // Until it unloads, the page sends nothing more, and a second reading does not reload again.
+    // Until it unloads, the page sends nothing more. Each click asks for the reload again, in case
+    // the user cancelled it, and none of them makes the new page reload.
     const before = b.w.requests.length
+    const { generation } = b.w.tabs[0]!
     await b.run(act.mutate(0), act.check(0), act.readMe(0), act.password(0, true))
     expect(b.paths(before)).toEqual([])
     await b.run(act.rest())
     expect(b.count('painted')).toBe(0)
-    expect(b.count('reload')).toBe(1)
+    expect(b.count('reload')).toBe(5)
+    expect(b.w.tabs[0]!.generation).toBe(generation + 1)
     expect(b.w.seen.filter(e => e.type === 'notice')).toMatchObject([{ me: LUIS }])
   })
 
@@ -1191,7 +1194,7 @@ describe('guards of the session coordinator', () => {
         tabStorage: noStorage,
         clock: { wall: () => 0, mono: () => 0, after: () => () => {} },
         issuanceHeaders: {},
-        accountSwitch: null,
+        accountSwitch: { reload: () => {}, announce: () => {} },
         onSessionEnded: () => {},
       })
       await coordinator.request('POST', '/api/v1/mutate', {}, { headers })

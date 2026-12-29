@@ -1,9 +1,13 @@
-/** The page changed session while the request was on its way: its answer is for nobody. */
+/**
+ * The page changed session while the request was on its way: its answer is for nobody. It has no
+ * message because the pages show whatever an error says, and there is nobody to tell.
+ */
 export class RequestDroppedError extends Error {
   silent = true
 
-  constructor() {
-    super('Request dropped')
+  /** `reloading`: the page is about to load again, so what it shows now must not change. */
+  constructor(readonly reloading = false) {
+    super('')
     this.name = 'RequestDroppedError'
   }
 }
@@ -16,7 +20,14 @@ export class RequestNotCompletedError extends Error {
   }
 }
 
-/** For the pages that explain a failure with their own text: this one says more than any of them. */
+/** The page is about to load again: nothing on it should change, not even to show a failure. */
+export function isReloading(error: unknown): boolean {
+  return error instanceof RequestDroppedError && error.reloading
+}
+
+/** For the pages that explain a failure with their own text: these say more than any of them. */
 export function errorMessageOr(error: unknown, fallback: string): string {
-  return error instanceof RequestNotCompletedError ? error.message : fallback
+  const speaksForItself =
+    error instanceof RequestNotCompletedError || error instanceof RequestDroppedError
+  return speaksForItself ? error.message : fallback
 }

@@ -160,6 +160,7 @@ export function network(routes: Record<string, Step[]>) {
 
 export function resetBrowser() {
   sent.length = 0
+  window.sessionStorage.clear()
   clearUnconfirmedLogout()
   resetSession()
   resetProfileAccessCache()
@@ -180,7 +181,12 @@ export function openApp(page: ReactNode) {
   return { ...view, goTo: (next: ReactNode) => view.rerender(tree(next)) }
 }
 
-export const settle = () => act(async () => void (await new Promise(next => setTimeout(next, 20))))
+/** Turns of the event loop and not a time, which a busy machine can spend without running any. */
+export async function rest() {
+  for (let turn = 0; turn < 30; turn += 1) await new Promise(next => setImmediate(next))
+}
+
+export const settle = () => act(rest)
 
 /** An answer the test releases when it wants. */
 export function held() {

@@ -1,11 +1,9 @@
 import type { PasswordLoginResponse } from '@/app/types/api'
 import type { Me } from '@/app/types/profile'
 
-export type AuthCheckResult =
-  | { status: 'authenticated'; me: Me }
-  | { status: 'unauthenticated' }
-  | { status: 'unavailable' }
-  | { status: 'superseded' }
+export type AuthCheckResult = {
+  status: 'authenticated' | 'unauthenticated' | 'unavailable' | 'superseded' | 'reloading'
+}
 
 export type AuthState = {
   isLoggedIn: boolean
@@ -18,16 +16,11 @@ export type AuthState = {
   me: Me | null
 }
 
-export type CheckAuthOptions = {
-  /** Keeps the signed-in user when `/me` answers with another account. */
-  keepUser?: boolean
-}
-
 export type AuthContextValue = {
   authState: AuthState
   login: (email: string, password: string) => Promise<PasswordLoginResponse>
   logout: () => void
-  checkAuth: (options?: CheckAuthOptions) => Promise<AuthCheckResult>
+  checkAuth: () => Promise<AuthCheckResult>
   signOutIncomplete: boolean
   signOutPending: boolean
   retrySignOut: () => void

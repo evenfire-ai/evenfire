@@ -36,16 +36,12 @@ export type SessionDeps = {
   clock: SessionClock
   /** Sent with the requests that issue a session. */
   issuanceHeaders: Record<string, string>
-  /**
-   * What the page does when `/me` names another account than its own. `null` for a page that cannot
-   * reload: it then goes to the sign-in form if one of its requests was refused, and a `/me` it
-   * reads is delivered as it is.
-   */
+  /** What the page does when `/me` names another account than its own. */
   accountSwitch: {
     reload: () => void
     /** This page was reloaded for that reason: say so, once. */
     announce: (me: SessionUser) => void
-  } | null
+  }
   /** The session is over: the page shows the sign-in form. */
   onSessionEnded: () => void
 }

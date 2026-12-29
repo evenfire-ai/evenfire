@@ -17,17 +17,22 @@ import {
   isSilentApiError,
   loginWithPassword,
   logoutProfileUI,
+  setAccountSwitchHandler,
   setGlobalAuthErrorHandler,
 } from '@lib/api'
 import { resetProfileAccessCache } from '@lib/profileAccess'
+import { isReloading } from '@lib/sessionErrors'
 import type { PasswordLoginResponse } from '@/app/types/api'
 import type { Me } from '@/app/types/profile'
-import type { AuthCheckResult, AuthContextValue, AuthState, CheckAuthOptions } from './types'
+import type { AuthCheckResult, AuthContextValue, AuthState } from './types'
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
 
 const UNCONFIRMED_REVOCATION_MESSAGE =
   'You are signed out here, but the server could not confirm that your session was revoked. The old session may remain valid until it expires.'
+
+const accountSwitchedMessage = (email: string) =>
+  `Another account signed in from a different tab. This page now shows ${email}. Unsaved changes were discarded.`
 
 function meFromPasswordLoginResponse(me: PasswordLoginResponse['me']): Me {
   return {
@@ -65,22 +70,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // ignored. A failed login leaves it in place: the old cookie may still be valid.
   const pendingRevocationRef = useRef<object | null>(null)
 
-  const checkAuth = useCallback(async (options?: CheckAuthOptions): Promise<AuthCheckResult> => {
+  const showSignedOut = useCallback(() => {
+    resetProfileAccessCache()
+    setAuthState({ isLoggedIn: false, isLoading: false, me: null })
+  }, [])
+
+  const checkAuth = useCallback(async (): Promise<AuthCheckResult> => {
     const sequence = ++authCheckSequenceRef.current
     try {
       const me = await checkSession()
       if (sequence !== authCheckSequenceRef.current) return { status: 'superseded' }
       sessionExpiredHandledRef.current = false
-      setAuthState(current =>
-        options?.keepUser && current.me && current.me.id !== me.id
-          ? current
-          : { isLoggedIn: true, isLoading: false, me }
-      )
-      return { status: 'authenticated', me }
+      setAuthState({ isLoggedIn: true, isLoading: false, me })
+      return { status: 'authenticated' }
     } catch (error) {
       if (sequence !== authCheckSequenceRef.current) return { status: 'superseded' }
+      if (isReloading(error)) return { status: 'reloading' }
       if (isSilentApiError(error)) {
-        setAuthState({ isLoggedIn: false, isLoading: false, me: null })
+        showSignedOut()
         return { status: 'unauthenticated' }
       }
       // The session was not found to be over, only not confirmed: it leaves whatever was already
@@ -92,16 +99,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       )
       return { status: 'unavailable' }
     }
-  }, [])
+  }, [showSignedOut])
 
   useEffect(() => {
     setGlobalAuthErrorHandler(() => {
       if (sessionExpiredHandledRef.current) return
       sessionExpiredHandledRef.current = true
-      resetProfileAccessCache()
-      setAuthState({ isLoggedIn: false, isLoading: false, me: null })
+      showSignedOut()
     })
-  }, [])
+    setAccountSwitchHandler(({ email }) =>
+      showToast(accountSwitchedMessage(email), { durationMs: 10_000 })
+    )
+  }, [showSignedOut, showToast])
 
   useEffect(() => {
     void checkAuth()

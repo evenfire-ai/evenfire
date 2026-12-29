@@ -59,17 +59,21 @@ export function createSessionCoordinator(deps: SessionDeps) {
 
   // ── Who the page belongs to ──────────────────────────────────────────────
 
-  /** What was sent before this is discarded. Who is signed in is unknown until the next `/me`. */
+  /**
+   * What was sent before this is discarded. Who is signed in is unknown until the next `/me`, so
+   * there is no longer a reason to reload: the user may have cancelled it and signed out instead.
+   */
   function forgetIdentity(): void {
     epoch += 1
     identity = null
+    reloading = false
   }
 
   /** The server has just issued a session for this person to this page. */
   function signedIn(user: SessionUser): void {
     fence.lower()
     takeSwitchMark()
-    epoch += 1
+    forgetIdentity()
     identity = user
   }
 
@@ -99,14 +103,14 @@ export function createSessionCoordinator(deps: SessionDeps) {
     }
   }
 
-  function reloadPage(reload: () => void): void {
+  function reloadPage(): void {
     reloading = true
     try {
       deps.tabStorage.setItem(ACCOUNT_SWITCHED, 'true')
     } catch {
       // It reloads without the notice.
     }
-    reload()
+    accountSwitch.reload()
   }
 
   /** Every `/me` a page reads ends here: another person's data never reaches the page. */
@@ -115,12 +119,11 @@ export function createSessionCoordinator(deps: SessionDeps) {
     const me = userIn(answer.body)
     if (!me) return { kind: 'unavailable' }
     if (identity && identity.id !== me.id) {
-      if (!accountSwitch) return responded(answer)
-      reloadPage(accountSwitch.reload)
+      reloadPage()
       return DROPPED
     }
     identity = me
-    if (takeSwitchMark()) accountSwitch?.announce(me)
+    if (takeSwitchMark()) accountSwitch.announce(me)
     return responded(answer)
   }
 
@@ -146,12 +149,8 @@ export function createSessionCoordinator(deps: SessionDeps) {
       const cause = moved() ?? (verdict.kind === 'stopped' ? verdict.cause : signedOutElsewhere())
       if (cause) verdict = { kind: 'stopped', cause }
       if (verdict.kind === 'live' && identity && identity.id !== verdict.me.id) {
-        if (accountSwitch) {
-          reloadPage(accountSwitch.reload)
-          verdict = { kind: 'stopped', cause: 'reloading' }
-        } else {
-          verdict = { kind: 'ended' }
-        }
+        reloadPage()
+        verdict = { kind: 'stopped', cause: 'reloading' }
       }
       if (isOver(verdict) && mine.waiters.some(w => !w.silent)) endSession()
       for (const w of mine.waiters) w.settle(verdict)
@@ -162,7 +161,11 @@ export function createSessionCoordinator(deps: SessionDeps) {
 
   /** Refuses a request before it is sent, when this page may not talk for a session. */
   function blocked(silent = false): RequestOutcome | null {
-    if (reloading) return DROPPED
+    if (reloading) {
+      // Whoever still uses the page cancelled the reload, and it has nothing to show without one.
+      if (!silent) accountSwitch.reload()
+      return DROPPED
+    }
     if (!fence.isUp()) return null
     if (!silent) endSession()
     return { kind: 'ended' }
@@ -450,6 +453,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
     hasUnconfirmedLogout: fence.isUp,
     clearUnconfirmedLogout: fence.lower,
     identity: () => identity,
+    isReloading: () => reloading,
   }
 }
 

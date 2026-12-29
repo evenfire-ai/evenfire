@@ -39,8 +39,11 @@ import {
  *   4. what was sent before a logout, a login or the end of the session is ignored;
  *   5. of two checks, only the newest counts.
  *
- * Two behaviours the model takes as they are: the `/me` that follows an accepted login never signs
- * the user out, and a renewal that finds another account goes to the sign-in form.
+ *   6. a `/me` that names another account changes nothing on the screen: the page loads again, sends
+ *      nothing meanwhile, and then says why, once.
+ *
+ * One behaviour the model takes as it is: the `/me` that follows an accepted login never signs the
+ * user out.
  */
 
 vi.mock('next/image', () => ({ default: () => null }))
@@ -49,6 +52,9 @@ vi.mock('next/link', () => ({
     <a href={href}>{children}</a>
   ),
 }))
+
+const page = vi.hoisted(() => ({ reload: vi.fn() }))
+vi.mock('@lib/reloadPage', () => ({ reloadPage: page.reload }))
 
 type Kind = 'me' | 'renew' | 'save' | 'password' | 'list' | 'login' | 'logout'
 
@@ -117,7 +123,7 @@ function Page() {
       await updatePassword('mistyped-password', 'fixture-next-password')
     } catch (error) {
       if (!(error instanceof ProfileApiError) || error.status !== 401) return
-      if (mounted.current) await checkAuth({ keepUser: true })
+      if (mounted.current) await checkAuth()
     }
   }
 
@@ -202,6 +208,10 @@ class Model {
   session = 1
   /** Whose requests may be sent again. */
   user: string | null = null
+  /** The page that is opening was reloaded because of another account, and has not said so yet. */
+  marked = false
+  /** Whose account the notice on the screen names. */
+  notice: string | null = null
   /** The last one is the only one that may still be of the current epoch. */
   readonly renewals: Renewal[] = []
   readonly endedSessions = new Set<number>()
@@ -246,6 +256,7 @@ class Model {
   }
 
   private endSession() {
+    this.marked = false
     this.epoch += 1
     this.user = null
     this.verdict = 'out'
@@ -312,6 +323,7 @@ class Model {
       this.pending.clear()
       this.renewals.length = 0
       this.verdict = 'loading'
+      this.notice = null
       this.epoch += 1
       this.user = null
       this.check('check')
@@ -338,6 +350,7 @@ class Model {
       this.fenced = false
       this.session += 1
       this.epoch += 1
+      this.marked = false
       this.user = PAGE_USER.email
       this.send('me', { asks: 'login' })
     } else if (kind === 'logout') {
@@ -361,11 +374,25 @@ class Model {
   }
 
   /** Without an email, the check learned nothing. */
-  private checked({ asks, order }: ModelRequest, email: string | undefined) {
-    if (email) this.user ??= email
+  private checked({ order }: ModelRequest, email: string | undefined) {
+    if (email) {
+      if (this.user && this.user !== email) return this.reloadForAnother()
+      this.user = email
+      if (this.marked) {
+        this.reached.add('said why')
+        this.marked = false
+        this.notice = email
+      }
+    }
     if (order !== this.order) return
-    if (!email) this.verdict = this.verdict === 'loading' ? 'unavailable' : this.verdict
-    else if (asks === 'check' || typeof this.verdict === 'string') this.enter(email)
+    if (email) this.enter(email)
+    else if (this.verdict === 'loading') this.verdict = 'unavailable'
+  }
+
+  private reloadForAnother() {
+    this.reached.add('another account')
+    this.act('reload')
+    this.marked = true
   }
 
   private renew(request: ModelRequest) {
@@ -402,11 +429,7 @@ class Model {
     } else {
       close()
       const email = kind === 'me' ? EMAIL[outcome] : undefined
-      if (email && this.user && email !== this.user) {
-        this.reached.add('another account')
-        this.endSession()
-        return
-      }
+      if (email && this.user && email !== this.user) return this.reloadForAnother()
       for (const request of renewal.waiting) {
         if (request.kind === 'me') this.checked(request, email)
         else if (email && request.user === email) {
@@ -449,6 +472,14 @@ async function open() {
   await settle()
 }
 
+/** What a page load leaves: nothing of the one before, except what the browser keeps. */
+function load() {
+  cleanup()
+  requests.clear()
+  resetSession()
+  return open()
+}
+
 /** By text: finding each button by its role takes most of the time of a run. */
 const press = (name: string) => fireEvent.click(screen.getByText(name, { selector: 'button' }))
 
@@ -460,10 +491,7 @@ async function perform(step: string) {
     requests.delete(id)
     request.release(ANSWERS[request.kind][outcome]!)
   } else if (id === 'reload') {
-    cleanup()
-    requests.clear()
-    resetSession()
-    return open()
+    return load()
   } else if (id === 'login') {
     fireEvent.change(screen.getByLabelText('Email'), { target: { value: PAGE_USER.email } })
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'fixture-password' } })
@@ -473,16 +501,24 @@ async function perform(step: string) {
     press(name)
   }
   await settle()
+  if (page.reload.mock.calls.length === 0) return
+  expect(page.reload).toHaveBeenCalledTimes(1)
+  page.reload.mockClear()
+  await load()
 }
 
 async function start(): Promise<Model> {
   cleanup()
   resetBrowser()
   installNetwork()
+  page.reload.mockClear()
   mounts = 0
   await open()
   return new Model()
 }
+
+const switchNotice = (email: string) =>
+  `Another account signed in from a different tab. This page now shows ${email}. Unsaved changes were discarded.`
 
 /** Text typed in the page, which must live exactly as long as that page. */
 function checkDraft(drafts: Map<number, string>, mount: number) {
@@ -501,6 +537,8 @@ async function run(nextStep: (model: Model) => string | undefined) {
     const trace = `after ${done.join(', ') || 'opening'}`
     expect(visible(), trace).toBe(model.screen())
     expect(counts, trace).toEqual(model.sent)
+    const notice = screen.queryByText(/^Another account signed in/)?.textContent ?? null
+    expect(notice, trace).toBe(model.notice && switchNotice(model.notice))
     if (typeof model.verdict === 'object') checkDraft(drafts, model.mount)
   }
   check()
@@ -570,6 +608,7 @@ describe('the session follows its reference model', () => {
       'late refusal',
       'loading',
       'out',
+      'said why',
       'sent again',
       'session over',
       'shared renewal',
@@ -623,6 +662,18 @@ describe('the session follows its reference model', () => {
         .concat(over(4, 1))
         .concat('me#2 ok'),
       'out',
+    ],
+    [
+      'a check that finds another account loads the page again',
+      ['me#1 ok', 'save', 'save#1 ok', 'me#2 other', 'me#3 other'],
+      `page of ${OTHER_USER.email}, mount 2`,
+    ],
+    [
+      'the notice of the other account does not outlive a session that is over',
+      ['me#1 ok', 'save', 'save#1 ok', 'me#2 other', 'me#3 ended', ...over(4, 1)]
+        .concat('login', 'login#1 ok', 'me#6 ok')
+        .concat('save', 'save#2 ok', 'me#7 ok'),
+      `page of ${PAGE_USER.email}, mount 2`,
     ],
     [
       'the /me of an accepted login cannot refuse it',

@@ -1,5 +1,6 @@
 import { EXTERNAL_REST_API_BASE_URL } from '../../app/constants/api'
-import type { SessionDeps, SessionStorage } from './types'
+import { reloadPage } from '../reloadPage'
+import type { SessionDeps, SessionStorage, SessionUser } from './types'
 
 /** Reads the storage on every use: where it is blocked, even naming it throws. */
 function storageOf(name: 'localStorage' | 'sessionStorage'): SessionStorage {
@@ -11,7 +12,11 @@ function storageOf(name: 'localStorage' | 'sessionStorage'): SessionStorage {
 }
 
 /** What the coordinator needs, from the page it runs in. */
-export function browserSessionDeps(onSessionEnded: () => void): SessionDeps {
+export function browserSessionDeps(page: {
+  onSessionEnded: () => void
+  /** The page was reloaded because this account signed in from another tab. */
+  onAccountSwitched: (me: SessionUser) => void
+}): SessionDeps {
   return {
     fetch: (path, init) => fetch(`${EXTERNAL_REST_API_BASE_URL}${path}`, init),
     // Absent on plain HTTP, whatever the types say.
@@ -27,7 +32,7 @@ export function browserSessionDeps(onSessionEnded: () => void): SessionDeps {
       },
     },
     issuanceHeaders: {},
-    accountSwitch: null,
-    onSessionEnded,
+    accountSwitch: { reload: reloadPage, announce: page.onAccountSwitched },
+    onSessionEnded: page.onSessionEnded,
   }
 }

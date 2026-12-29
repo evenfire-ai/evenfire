@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { resetProfileAccessCache } from '@lib/profileAccess'
 import { AuthProvider, useAuth } from '../AuthContext'
 import { ToastProvider } from '../Toast'
 
@@ -10,6 +11,7 @@ const apiMocks = vi.hoisted(() => ({
   isSilentApiError: vi.fn(),
   loginWithPassword: vi.fn(),
   logoutProfileUI: vi.fn(),
+  setAccountSwitchHandler: vi.fn(),
   setGlobalAuthErrorHandler: vi.fn(),
 }))
 
@@ -117,5 +119,23 @@ describe('AuthProvider verified recovery session', () => {
 
     expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-in:member@example.test')
     expect(apiMocks.clearToken).not.toHaveBeenCalled()
+  })
+
+  it('forgets the teams of the user when the check finds no session', async () => {
+    apiMocks.getMe.mockResolvedValueOnce(member).mockRejectedValueOnce(new Error('Session expired'))
+    render(
+      <ToastProvider>
+        <AuthProvider>
+          <AuthProbe />
+        </AuthProvider>
+      </ToastProvider>
+    )
+    await waitFor(() => expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-in:'))
+    expect(resetProfileAccessCache).not.toHaveBeenCalled()
+
+    apiMocks.isSilentApiError.mockReturnValue(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Check recovered session' }))
+    await waitFor(() => expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-out'))
+    expect(resetProfileAccessCache).toHaveBeenCalledTimes(1)
   })
 })

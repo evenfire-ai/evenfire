@@ -29,12 +29,13 @@ import type {
 } from '../app/types/profile'
 import { type SessionCoordinator, createSessionCoordinator } from './sessionCoordinator'
 import { browserSessionDeps } from './sessionCoordinator/browser'
-import type { Reply, RequestOptions, RequestOutcome } from './sessionCoordinator/types'
+import type { Reply, RequestOptions, RequestOutcome, SessionUser } from './sessionCoordinator/types'
 import { RequestDroppedError, RequestNotCompletedError } from './sessionErrors'
 
 export type { InvitationPreview } from '../app/types/api'
 
 let globalHandleAuthError: (() => void) | null = null
+let handleAccountSwitch: ((me: SessionUser) => void) | null = null
 
 const SESSION_UNCONFIRMED =
   "We couldn't confirm your session. Your request was not completed. Try again in a moment."
@@ -44,9 +45,12 @@ let coordinator: SessionCoordinator | null = null
 
 function session(): SessionCoordinator {
   coordinator ??= createSessionCoordinator(
-    browserSessionDeps(() => {
-      clearToken()
-      globalHandleAuthError?.()
+    browserSessionDeps({
+      onSessionEnded: () => {
+        clearToken()
+        globalHandleAuthError?.()
+      },
+      onAccountSwitched: me => handleAccountSwitch?.(me),
     })
   )
   return coordinator
@@ -93,6 +97,11 @@ export function setGlobalAuthErrorHandler(handler: () => void): void {
   globalHandleAuthError = handler
 }
 
+/** Called once in a page that was reloaded because another account signed in from another tab. */
+export function setAccountSwitchHandler(handler: (me: SessionUser) => void): void {
+  handleAccountSwitch = handler
+}
+
 export function isSilentApiError(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && (error as { silent?: unknown }).silent)
 }
@@ -115,7 +124,7 @@ function answerOf(outcome: RequestOutcome): Reply {
       clearToken()
       throw new AuthExpiredError()
     case 'dropped':
-      throw new RequestDroppedError()
+      throw new RequestDroppedError(session().isReloading())
     case 'unavailable':
     case 'rejected':
       throw new RequestNotCompletedError(SESSION_UNCONFIRMED)

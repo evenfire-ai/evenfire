@@ -62,7 +62,7 @@ const PASSWORD_NOT_CHANGED =
 export function SettingsContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const { authState, checkAuth, logout } = useAuth()
+  const { checkAuth, logout } = useAuth()
   const { refreshApprovalTargets } = useProfileAccess()
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
@@ -216,12 +216,11 @@ export function SettingsContent() {
   async function explainRefusedPassword() {
     // The user who sent the form is gone: whoever is signed in now did not type this password.
     if (!mountedRef.current) return
-    const pageUserId = me?.id ?? authState.me?.id
-    const session = await checkAuth({ keepUser: true })
-    if (session.status === 'unauthenticated') return
-    // A session of another account compared the password with that account's.
-    const comparedWithPageUser = session.status === 'authenticated' && session.me.id === pageUserId
-    setPasswordError(comparedWithPageUser ? 'Current password is incorrect.' : PASSWORD_NOT_CHANGED)
+    const { status } = await checkAuth()
+    if (status === 'unauthenticated' || status === 'reloading') return
+    setPasswordError(
+      status === 'authenticated' ? 'Current password is incorrect.' : PASSWORD_NOT_CHANGED
+    )
   }
 
   async function submitPasswordUpdate() {

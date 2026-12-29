@@ -11,14 +11,12 @@ import { ApprovalChannelsContent } from '../../settings/ApprovalChannelsContent'
 import { SettingsContent } from '../../settings/SettingsContent'
 import {
   type Answer,
-  OTHER_USER,
   PAGE_USER,
   type Step,
   edge,
   held,
   lists,
   loginAnswer,
-  meOfOther,
   network,
   openApp,
   resetBrowser,
@@ -170,19 +168,6 @@ describe('a request whose token has expired', () => {
     expect(screen.getByText('another page')).toBeInTheDocument()
     expect(errors).not.toHaveBeenCalled()
     errors.mockRestore()
-  })
-
-  it('goes to the login, and is not sent again, when the cookie is of another account', async () => {
-    await openSettings({
-      ...meThen(edge('meSessionEnded'), meOfOther),
-      [RENEW]: [edge('renewed')],
-      [SAVE]: [expired, edge('profileSaved')],
-    })
-    await saveProfile()
-    expect(renewals()).toBe(1)
-    expect(inside()).toBe(false)
-    expect(screen.queryByText(OTHER_USER.email)).toBeNull()
-    expect(sentTo('PUT', '/me/profile')).toHaveLength(1)
   })
 })
 

@@ -12,6 +12,7 @@ import {
   profileAccessStateAfterManageableTeamsError,
   profileAccessStateForUser,
 } from '@lib/profileAccessState'
+import { isReloading } from '@lib/sessionErrors'
 import type { ApprovalChannelTarget } from '@/app/types/approvalChannels'
 import type { ManageableTeam } from '@/app/types/profile'
 
@@ -64,7 +65,7 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
         }
         return teams
       } catch (error) {
-        if (activeUserIdRef.current === userId) {
+        if (activeUserIdRef.current === userId && !isReloading(error)) {
           setAccessState(prev => ({
             userId,
             ...profileAccessStateAfterManageableTeamsError(
@@ -99,7 +100,7 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
         }
         return targets
       } catch (error) {
-        if (activeUserIdRef.current === userId) {
+        if (activeUserIdRef.current === userId && !isReloading(error)) {
           setAccessState(prev => ({
             userId,
             ...profileAccessStateAfterApprovalTargetsError(

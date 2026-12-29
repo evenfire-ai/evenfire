@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   isSilentApiError: vi.fn(),
   loginWithPassword: vi.fn(),
   logoutProfileUI: vi.fn(),
+  setAccountSwitchHandler: vi.fn(),
   setGlobalAuthErrorHandler: vi.fn(),
   resetProfileAccessCache: vi.fn(),
 }))
@@ -21,6 +22,7 @@ vi.mock('@lib/api', () => ({
   isSilentApiError: mocks.isSilentApiError,
   loginWithPassword: mocks.loginWithPassword,
   logoutProfileUI: mocks.logoutProfileUI,
+  setAccountSwitchHandler: mocks.setAccountSwitchHandler,
   setGlobalAuthErrorHandler: mocks.setGlobalAuthErrorHandler,
 }))
 
