@@ -151,39 +151,73 @@ allows.
 2. Give `control-postgres` an empty volume and keep the old one. Stop Postgres
    first: a claim that a pod still uses is never deleted. `Retain` keeps the old
    disk when its claim goes. This block deletes nothing: it prepares the change
-   and reads back what the next block relies on.
+   and reads back what the next block relies on. Run it in the directory where
+   you will keep the saved claim.
 
    ```bash
    OLD_DISK_KEPT=no
+   CLAIM_SAVED=no
    kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres
    kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
 
-   OLD_PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
-   kubectl --context "$KCTX" patch pv "$OLD_PV" \
-     -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+   CLAIM_JSON=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json) || CLAIM_JSON=
+   DELETING=
+   OLD_PV=
+   if [ -n "$CLAIM_JSON" ]; then
+     DELETING=$(printf '%s' "$CLAIM_JSON" | ruby -rjson -e 'c = JSON.parse(STDIN.read); print c.dig("metadata", "deletionTimestamp").to_s')
+     OLD_PV=$(printf '%s' "$CLAIM_JSON" | ruby -rjson -e 'c = JSON.parse(STDIN.read); print c.dig("spec", "volumeName").to_s')
+   fi
+   SAVED_PV=
+   [ -s control-postgres-old-volume.txt ] && SAVED_PV=$(cat control-postgres-old-volume.txt)
 
-   # A claim with the same settings and no volume, saved before the delete.
-   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json | ruby -rjson -e '
-     c = JSON.parse(STDIN.read)
-     puts JSON.generate("apiVersion" => "v1", "kind" => "PersistentVolumeClaim",
-       "metadata" => c["metadata"].slice("name", "namespace", "labels"),
-       "spec" => c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode"))
-   ' >control-postgres-claim.json
-
-   POLICY=$(kubectl --context "$KCTX" get pv "$OLD_PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
-   if [ -n "$OLD_PV" ] && [ "$POLICY" = Retain ] && [ -s control-postgres-claim.json ]; then
-     OLD_DISK_KEPT=yes
-     echo "OK: volume $OLD_PV will be kept. Write its name down."
+   if [ -z "$CLAIM_JSON" ]; then
+     echo "STOP: claim control-postgres-data is missing. Keep control-postgres-claim.json and use the recovery steps below."
+     ls -l control-postgres-claim.json control-postgres-old-volume.txt
+   elif [ -n "$DELETING" ]; then
+     echo "STOP: claim control-postgres-data is still Terminating. Keep the saved files and use the recovery steps below."
+     ls -l control-postgres-claim.json control-postgres-old-volume.txt
+   elif [ -n "$SAVED_PV" ] && [ "$OLD_PV" != "$SAVED_PV" ]; then
+     echo "STOP: this claim is not volume $SAVED_PV, which was saved earlier. Keep the saved files and use the recovery steps below."
+     ls -l control-postgres-claim.json control-postgres-old-volume.txt
    else
-     echo "STOP: deleting the claim could destroy the only copy. Volume: '$OLD_PV', reclaim policy: '$POLICY'"
-     ls -l control-postgres-claim.json
+     kubectl --context "$KCTX" patch pv "$OLD_PV" \
+       -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+
+     # A claim with the same settings and no volume, saved before the delete.
+     # Write a second file first: a redirect truncates its target at once, so a
+     # failed read must not open control-postgres-claim.json.
+     if printf '%s\n' "$CLAIM_JSON" | ruby -rjson -e '
+       c = JSON.parse(STDIN.read)
+       puts JSON.generate("apiVersion" => "v1", "kind" => "PersistentVolumeClaim",
+         "metadata" => c["metadata"].slice("name", "namespace", "labels"),
+         "spec" => c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode"))
+     ' >control-postgres-claim.json.new && [ -s control-postgres-claim.json.new ]; then
+       mv control-postgres-claim.json.new control-postgres-claim.json
+       CLAIM_SAVED=yes
+     else
+       rm -f control-postgres-claim.json.new
+     fi
+
+     POLICY=$(kubectl --context "$KCTX" get pv "$OLD_PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
+     if [ -n "$OLD_PV" ] && [ "$POLICY" = Retain ] && [ "$CLAIM_SAVED" = yes ] &&
+       [ -s control-postgres-claim.json ]; then
+       printf '%s\n' "$OLD_PV" >control-postgres-old-volume.txt
+       OLD_DISK_KEPT=yes
+       echo "OK: volume $OLD_PV will be kept. Write its name down."
+     else
+       echo "STOP: deleting the claim could destroy the only copy. Volume: '$OLD_PV', reclaim policy: '$POLICY'"
+       ls -l control-postgres-claim.json control-postgres-claim.json.new control-postgres-old-volume.txt
+     fi
    fi
    ```
 
-   Go on only when the last line starts with `OK`. After `STOP`, repair what the
-   errors above it name and run the block again. The next block deletes the old
-   claim. It does nothing in a shell where the check did not pass, or when it is
-   run a second time, which would delete the new claim:
+   Go on only when the last line starts with `OK`. The check requires a claim
+   file written by this run. After `STOP` while the original claim is still
+   there, repair what the errors above it name and run the block again. After
+   `STOP` because the claim is missing, Terminating, or bound to another volume,
+   use the recovery steps below. The next block deletes the old claim. It does
+   nothing in a shell where the check did not pass, or when it is run a second
+   time, which would delete the new claim:
 
    ```bash
    [ "$OLD_DISK_KEPT" = yes ] && OLD_DISK_KEPT=no &&
@@ -192,6 +226,53 @@ allows.
      kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
      kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
    ```
+
+   If that block stops, read the claim and stay in the directory that holds the
+   saved files. The second block already set `OLD_DISK_KEPT` to `no`, and a new
+   shell never had it, so running that block again does nothing.
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data
+   ls -l control-postgres-claim.json control-postgres-old-volume.txt
+   ```
+
+   The claim is still Terminating. Wait until it is gone. A pod that still uses
+   it keeps it in that state. Then follow the steps for a missing claim.
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres
+   kubectl --context "$KCTX" -n "$NS" wait --for=delete pvc/control-postgres-data --timeout=180s
+   ```
+
+   The claim is gone. The saved claim file must still name
+   `control-postgres-data`. The old volume must still exist with reclaim policy
+   `Retain`. Then create the new claim and start Postgres. These commands
+   replace the second block.
+
+   ```bash
+   ruby -rjson -e 'c = JSON.parse(File.read("control-postgres-claim.json"));
+     abort("saved claim is not control-postgres-data") unless c.dig("metadata", "name") == "control-postgres-data"'
+   OLD_PV=$(cat control-postgres-old-volume.txt)
+   kubectl --context "$KCTX" get pv "$OLD_PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}{"\n"}'
+   kubectl --context "$KCTX" create -f control-postgres-claim.json
+   kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres
+   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   ```
+
+   The new claim exists, and scale-up or the rollout failed. Leave that claim
+   in place. Start Postgres and wait for the rollout. If the claim stays
+   `Pending`, read its events and repair the volume before you try the rollout
+   again.
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data
+   kubectl --context "$KCTX" -n "$NS" describe pvc control-postgres-data
+   kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres
+   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   ```
+
+   If the saved claim file is missing or empty, stop. The retained volume is
+   then the remaining copy of the old disk.
 
    Postgres starts with the superuser from its Secret and an empty database.
 
