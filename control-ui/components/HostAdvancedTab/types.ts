@@ -1,10 +1,15 @@
 import type { ReactNode } from 'react'
+import type { AgentLifecycleType } from '@lib/agentLifecycle'
 import type { HostGuardrailsSectionProps } from '../HostGuardrailsSection/types'
 
-export type AdvancedSubTab = 'hooks' | 'env'
+export type AdvancedSubTab = 'hooks' | 'env' | 'lifecycle'
 
 export type HostAdvancedTabProps = {
+  alwaysOnReason?: string
+  typeUnavailable?: boolean
   busy: boolean
+  agentType: AgentLifecycleType
+  onSaveAgentType: (value: AgentLifecycleType) => Promise<boolean>
   hostName: string
   initialLoading: boolean
   initialGuardrails: HostGuardrailsSectionProps['initialGuardrails']

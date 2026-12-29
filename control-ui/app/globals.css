@@ -7014,10 +7014,20 @@ td.cu-registry-description {
   font-size: 0.8125rem;
 }
 
+.cu-agent-direct-members {
+  margin-bottom: var(--cu-space-2);
+}
+
+.cu-agent-mcp-picker {
+  display: grid;
+  min-width: 0;
+}
+
 .cu-agent-mcp-grid {
   display: grid;
+  align-content: start;
   gap: var(--cu-space-2);
-  max-height: 14rem;
+  max-height: 21rem;
   overflow: auto;
   padding: var(--cu-space-2);
   border: 1px solid var(--cu-border);
@@ -7057,6 +7067,13 @@ td.cu-registry-description {
   height: 1.15rem;
   min-width: 1.15rem;
   min-height: 1.15rem;
+}
+
+.cu-agent-mcp-option__identity {
+  display: flex;
+  align-items: center;
+  gap: var(--cu-space-3);
+  min-width: 0;
 }
 
 .cu-agent-mcp-option__label {
@@ -7635,7 +7652,11 @@ td.cu-registry-description {
   cursor: pointer;
 }
 
-.cu-selection-dropdown__option:hover,
+.cu-selection-dropdown__option[aria-disabled='true'] {
+  cursor: default;
+}
+
+.cu-selection-dropdown__option:not([aria-disabled='true']):not([data-selected='true']):hover,
 .cu-selection-dropdown__option:focus-visible {
   color: var(--cu-text);
   background: rgba(var(--cu-accent-rgb), 0.16);
@@ -7675,6 +7696,10 @@ td.cu-registry-description {
   border: 1px solid var(--cu-border-hover);
   border-radius: var(--cu-radius-sm);
   background: var(--cu-bg-elevated);
+}
+
+.cu-selection-dropdown__check--unknown {
+  color: var(--cu-text-soft);
 }
 
 .cu-selection-dropdown__option[data-selected='true'] .cu-selection-dropdown__check {
@@ -7717,6 +7742,72 @@ td.cu-registry-description {
   line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Keep inherited team labels together in the trailing column of each row. */
+.cu-selection-dropdown__option-row--badges {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(min(22rem, 50%));
+  align-items: center;
+  gap: var(--cu-space-2);
+  padding-right: var(--cu-space-2);
+  border-radius: var(--cu-radius-sm);
+}
+
+.cu-selection-dropdown__option-row--badges[data-selected='true'] {
+  background: var(--cu-option-selected-bg);
+  box-shadow: inset 0 0 0 1px var(--cu-accent);
+}
+
+.cu-selection-dropdown__option-row--badges .cu-selection-dropdown__option[data-selected='true'] {
+  background: transparent;
+  box-shadow: none;
+}
+
+.cu-selection-dropdown__option-row--badges .cu-selection-dropdown__option:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--cu-text);
+}
+
+@media (max-width: 640px) {
+  .cu-selection-dropdown__option-row--badges {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.cu-selection-dropdown__team-badges {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--cu-space-1);
+  min-width: 0;
+  max-width: min(100%, 22rem);
+}
+
+.cu-selection-dropdown__team-badge,
+.cu-selection-dropdown__team-overflow {
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--cu-space-0) var(--cu-space-05);
+  color: var(--cu-text-soft);
+  border: 1px solid var(--cu-border-subtle);
+  border-radius: var(--cu-radius-sm);
+  background: rgba(var(--cu-panel-rgb), 0.46);
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cu-selection-dropdown__team-overflow {
+  flex: none;
+  cursor: default;
+}
+
+.cu-selection-dropdown__team-overflow:focus-visible {
+  outline: 2px solid var(--cu-text);
+  outline-offset: 2px;
 }
 
 .cu-selection-dropdown__empty {

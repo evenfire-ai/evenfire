@@ -13,12 +13,17 @@ import type { AdvancedSubTab, HostAdvancedTabProps } from './types'
 const ADVANCED_SUB_TABS: { key: AdvancedSubTab; label: string }[] = [
   { key: 'hooks', label: 'Hooks' },
   { key: 'env', label: 'Env vars' },
+  { key: 'lifecycle', label: 'Agent type' },
 ]
 
 const DEFAULT_SUB_TAB: AdvancedSubTab = 'hooks'
 
 export function HostAdvancedTab({
   busy,
+  alwaysOnReason,
+  typeUnavailable,
+  agentType,
+  onSaveAgentType,
   hostName,
   initialGuardrails,
   initialLoading,
@@ -28,6 +33,8 @@ export function HostAdvancedTab({
   const router = useRouter()
   const routerRef = useRef(router)
   routerRef.current = router
+  const [draftType, setDraftType] = useState(agentType)
+  useEffect(() => setDraftType(agentType), [agentType])
   const [subTab, setSubTab] = useState<AdvancedSubTab>(DEFAULT_SUB_TAB)
 
   useEffect(() => {
@@ -87,6 +94,41 @@ export function HostAdvancedTab({
             )}
           </>
         )}
+
+        {subTab === 'lifecycle' &&
+          (initialLoading || typeUnavailable ? (
+            <p role="status">{initialLoading ? 'Loading…' : 'Reload to view the agent type.'}</p>
+          ) : (
+            <div className="cu-form-stack">
+              {alwaysOnReason && (
+                <p role="status">This agent is running continuously. {alwaysOnReason}</p>
+              )}
+              <label htmlFor="agent-lifecycle-type">Agent type</label>
+              <select
+                id="agent-lifecycle-type"
+                value={draftType}
+                disabled={busy || initialLoading}
+                onChange={event => setDraftType(event.target.value as typeof agentType)}
+              >
+                <option value="stateless">Stateless (suspends when idle)</option>
+                <option value="stateful">Stateful (always on)</option>
+              </select>
+              <p className="cu-muted">
+                Stateless agents suspend when idle and wake on demand. Desktop agents and agents
+                with communication channels stay on even when configured as stateless. Changing the
+                type restarts the agent. If scheduling is restricted, choose Stateful to create or
+                enable scheduled tasks.
+              </p>
+              <button
+                type="button"
+                className="cu-btn cu-btn--primary"
+                disabled={busy || initialLoading || draftType === agentType}
+                onClick={() => void onSaveAgentType(draftType)}
+              >
+                Save
+              </button>
+            </div>
+          ))}
 
         {subTab === 'env' && <HostEnvTable hostRef={hostName} onActionsChange={onActionsChange} />}
       </div>

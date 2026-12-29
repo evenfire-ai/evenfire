@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react'
+import type { Metadata } from '@/lib/api'
 import type { LlmPolicy, LlmProvider } from '@/lib/llm'
 
 export type McpServer = {
-  metadata?: { name?: string; namespace?: string }
+  metadata?: Metadata
   spec?: Record<string, unknown>
 }
 
