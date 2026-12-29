@@ -428,7 +428,7 @@ class Model {
 /** Everything the user could tell apart; more than one screen at once shows up here too. */
 function visible(): string {
   const screens = [
-    screen.queryByRole('status', { name: 'Loading profile session' }) && 'loading',
+    screen.queryByLabelText('Loading profile session') && 'loading',
     screen.queryByText('Profile is temporarily unavailable') && 'unavailable',
     screen.queryByText('Sign in with your Evenfire account credentials.') && 'out',
     screen.queryByText(/^page of/)?.textContent,
@@ -449,6 +449,9 @@ async function open() {
   await settle()
 }
 
+/** By text: finding each button by its role takes most of the time of a run. */
+const press = (name: string) => fireEvent.click(screen.getByText(name, { selector: 'button' }))
+
 async function perform(step: string) {
   const [id, outcome] = step.split(' ') as [string, string | undefined]
   if (outcome !== undefined) {
@@ -464,10 +467,10 @@ async function perform(step: string) {
   } else if (id === 'login') {
     fireEvent.change(screen.getByLabelText('Email'), { target: { value: PAGE_USER.email } })
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'fixture-password' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    press('Sign in')
   } else {
     const name = { retry: 'Try again', logout: 'Log out' }[id] ?? id
-    fireEvent.click(screen.getByRole('button', { name }))
+    press(name)
   }
   await settle()
 }
@@ -605,6 +608,11 @@ describe('the session follows its reference model', () => {
     [
       'an answer from before a logout does not enter',
       ['me#1 outage', 'retry', 'logout', 'me#2 ok'],
+      'out',
+    ],
+    [
+      'an answer from before a login does not enter while it is pending',
+      ['me#1 ok', 'password', 'list', 'password#1 refused', 'list#1 ended', 'login', 'me#2 ok'],
       'out',
     ],
     [

@@ -65,7 +65,7 @@ function call(app: Express, method: Method, path: string, body: object, signedIn
   return method === 'get' || method === 'head' ? req : req.send(body)
 }
 
-const LINK = { token: 'flow-token', email: 'member@example.test' }
+const LINK = { token: 'fixture-flow-token', email: 'member@example.test' }
 
 describe('a refused service credential is an outage of the edge', () => {
   it.each<[string, Method, string, object, boolean]>([
@@ -87,7 +87,7 @@ describe('a refused service credential is an outage of the edge', () => {
     ['the profile', 'get', '/me', {}, true],
     ['the renewal', 'post', '/auth/session/renew', {}, true],
     ['accepting an invitation', 'post', '/invitations/accept', LINK, false],
-    ['reading an invitation link', 'get', '/invitations/token/flow-token', {}, false],
+    ['reading an invitation link', 'get', '/invitations/token/fixture-flow-token', {}, false],
     [
       'setting a password with an invitation link',
       'post',
