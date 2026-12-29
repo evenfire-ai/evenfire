@@ -8,6 +8,14 @@
 # when none is recorded.
 # --before database-reset: only a recorded floor counts, because the reset
 # removes the schema the guard would otherwise look at.
+#
+# Continue unchecked only when no floor is recorded and the database cannot be
+# read: that is the unready database a full-reconcile is meant to repair (the
+# self-healing T2 contract). A floor ConfigMap that cannot be read or parsed,
+# or a recorded floor that is malformed, refuses. Reading that ConfigMap does
+# not need a ready database, so a fresh profile (no ConfigMap) and a repairable
+# unready database still proceed. A failed kubectl read of the ConfigMap is
+# not that repair path: the apply or reset that follows needs the same API.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -39,43 +47,68 @@ case "$IMAGE_SOURCE" in
     ;;
 esac
 
-# target_unreadable: the floor could not be read, or none is recorded and the
-# database could not be read either. That must not block these steps: they are
-# what repairs an unready database or cluster (the self-healing T2 contract,
-# CLAUDE.md and docs/testing/minikube-t2-runbook.md). The next control-api
-# migration run checks again and still refuses there.
+refuse() {
+  printf '[release-floor] ERROR: refusing to continue with %s: %s\n' "$OVERLAY" "$1" >&2
+  exit 3
+}
+
+# target_unreadable with no recorded floor: the database could not be read.
+# That must not block an apply: it is what repairs an unready database (the
+# self-healing T2 contract, CLAUDE.md and docs/testing/minikube-t2-runbook.md).
+# The next control-api migration run checks again and still refuses there.
 continue_unchecked() {
   printf '[release-floor] WARNING: target_unreadable: the release floor was NOT checked; continuing so the profile can be repaired. The next control-api migration checks it again.\n' >&2
   exit 0
 }
 
+# Prints none, recorded, or unreadable. A missing ConfigMap, or one without
+# requiredCapabilities, is none. A failed read, JSON that does not parse, or a
+# malformed requiredCapabilities value is unreadable.
+inspect_floor() {
+  local floor parsed
+  if ! floor="$(kubectl --context="$CONTEXT" get configmap control-api-release-floor \
+    -n control-plane -o json --ignore-not-found)"; then
+    printf 'unreadable\n'
+    return 0
+  fi
+  if [ -z "$floor" ]; then
+    printf 'none\n'
+    return 0
+  fi
+  if ! parsed="$(printf '%s' "$floor" | ruby -rjson -e '
+    data = JSON.parse(STDIN.read).fetch("data", nil) || {}
+    unless data.key?("requiredCapabilities")
+      puts "none"
+      exit 0
+    end
+    entries = data["requiredCapabilities"].to_s.split(",").map(&:strip)
+    abort("malformed requiredCapabilities") if entries.empty? ||
+      !entries.all? { |entry| entry.match?(/\A[a-z0-9-]+:[a-z0-9-]+\z/) }
+    puts "recorded"
+  ')"; then
+    printf 'unreadable\n'
+    return 0
+  fi
+  printf '%s\n' "$parsed"
+}
+
 case "$BEFORE" in
-  apply) ;;
-  database-reset)
-    floor="$(kubectl --context="$CONTEXT" get configmap control-api-release-floor \
-      -n control-plane -o json --ignore-not-found)" || continue_unchecked
-    recorded=10
-    if [ -n "$floor" ]; then
-      recorded=0
-      printf '%s' "$floor" | ruby -rjson -e '
-        data = JSON.parse($stdin.read)["data"] || {}
-        exit(data.key?("requiredCapabilities") ? 0 : 10)
-      ' 2>/dev/null || recorded=$?
-    fi
-    case "$recorded" in
-      0) ;;
-      10)
-        printf '[release-floor] no release floor is recorded; the reset removes the schema the check protects.\n' >&2
-        exit 0
-        ;;
-      *) continue_unchecked ;;
-    esac
-    ;;
+  apply | database-reset) ;;
   *)
     printf "[release-floor] ERROR: --before must be apply or database-reset, got '%s'\n" "$BEFORE" >&2
     exit 2
     ;;
 esac
+
+floor_state="$(inspect_floor)"
+if [ "$floor_state" = unreadable ]; then
+  refuse target_unreadable
+fi
+
+if [ "$BEFORE" = database-reset ] && [ "$floor_state" = none ]; then
+  printf '[release-floor] no release floor is recorded; the reset removes the schema the check protects.\n' >&2
+  exit 0
+fi
 
 status=0
 reason="$(CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
@@ -85,7 +118,13 @@ reason="$(CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
   --check-release-floor --overlay "$OVERLAY")" || status=$?
 
 if [ "$status" = 3 ] && [ "$reason" = target_unreadable ]; then
-  continue_unchecked
+  # The floor was readable above. target_unreadable now means no floor is
+  # recorded and the database cannot be read. Before a reset that path already
+  # returned; a recorded floor is judged without the database.
+  if [ "$BEFORE" = apply ] && [ "$floor_state" = none ]; then
+    continue_unchecked
+  fi
+  refuse target_unreadable
 fi
 if [ "$status" != 0 ]; then
   printf '[release-floor] ERROR: refusing to continue with %s: %s\n' "$OVERLAY" "${reason:-the check failed}" >&2

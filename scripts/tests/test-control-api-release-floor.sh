@@ -713,6 +713,22 @@ for path in full-setup deploy-all; do
     apply_path "$path" "$mode"
     [ "$RC" != 0 ] && ! overlay_applied || fail "$name continued past pin_unreadable"
     grep -q 'pin_unreadable' "$TMP/stderr" || fail "$name: expected pin_unreadable"
+
+    # A floor that cannot be read or parsed is not an unready database: refuse
+    # and apply nothing. Continuing here would skip a recorded floor.
+    for unreadable in forbidden garbled empty; do
+      reset_state; database present; render example/control-api:old
+      case "$unreadable" in
+        forbidden) : >"$STATE/floor-error" ;;
+        garbled) printf '{not json' >"$STATE/floor.json" ;;
+        empty) write_floor '' ;;
+      esac
+      apply_path "$path" "$mode"
+      [ "$RC" != 0 ] && ! overlay_applied || fail "$name continued past a $unreadable floor ConfigMap"
+      grep -q 'target_unreadable' "$TMP/stderr" || fail "$name: expected target_unreadable for a $unreadable floor"
+      ! grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+        || fail "$name continued unchecked past a $unreadable floor ConfigMap"
+    done
   done
 done
 pass "full_setup_and_deploy_all_check_before_their_overlay_apply"
@@ -814,12 +830,11 @@ for path in full-setup make; do
     write_floor ''
     render example/control-api:old
     reset_path "$path" "$resume"
-    storage_reset || fail "$name (resume=$resume) is blocked by an unreadable target"
-    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
-      || fail "$name (resume=$resume) continues without a warning"
-    if [ "$resume" = true ]; then
-      grep -q '^storage-reset .*--resume' "$STATE/calls.log" || fail "$name lost --resume"
-    fi
+    [ "$RC" != 0 ] && ! storage_reset || fail "$name (resume=$resume) wiped the database over a malformed floor"
+    grep -q 'target_unreadable' "$TMP/stderr" \
+      || fail "$name (resume=$resume) does not name the malformed floor"
+    ! grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+      || fail "$name (resume=$resume) continued unchecked past a malformed floor"
   done
 done
 reset_state; database present; write_floor control-api:identity-foundation
@@ -860,9 +875,11 @@ for path in full-setup make; do
       printf '{not json' >"$STATE/floor.json"
     fi
     reset_path "$path" false
-    storage_reset || fail "$name is blocked by a $unreadable floor ConfigMap"
-    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
-      || fail "$name continues past a $unreadable floor ConfigMap without a warning"
+    [ "$RC" != 0 ] && ! storage_reset || fail "$name wiped the database over a $unreadable floor ConfigMap"
+    grep -q 'target_unreadable' "$TMP/stderr" \
+      || fail "$name does not name a $unreadable floor ConfigMap"
+    ! grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+      || fail "$name continued unchecked past a $unreadable floor ConfigMap"
   done
 done
 pass "before_a_database_reset_only_the_recorded_floor_counts"
