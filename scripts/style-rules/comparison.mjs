@@ -90,14 +90,15 @@ export function compareWithRef(ref) {
   return base && createComparison(base)
 }
 
+/**
+ * @returns the comparison with HEAD, or null while a merge is being committed: what the
+ *   incoming branch brings also differs from HEAD, and would look like new.
+ */
 export function compareWithHead({ staged = false } = {}) {
+  if (resolveTree('MERGE_HEAD')) return null
   const base = resolveTree('HEAD')
   if (!base) throw new Error('style-rules: there is no commit to compare with')
   return createComparison(base, { staged })
-}
-
-export function isMerging() {
-  return resolveTree('MERGE_HEAD') !== null
 }
 
 function countByKey(findings) {

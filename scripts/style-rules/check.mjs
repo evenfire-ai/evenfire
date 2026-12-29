@@ -8,7 +8,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isMerging, onlyNewFindings, repoRoot } from './comparison.mjs'
+import { onlyNewFindings, repoRoot } from './comparison.mjs'
 import { EXCEPTION_MARKER, EXCEPTION_RULE_ID, parseExceptions } from './exceptions.mjs'
 import { loadTypescript, noTextDecision } from './no-text-decision.mjs'
 import { rules, rulesForFile } from './rules.mjs'
@@ -40,7 +40,7 @@ function inspect(file, content, applicable) {
         severity: v.severityOverride || rule.severity,
         ruleId: rule.id,
         message: v.message,
-        key: v.key,
+        key: rule.onlyNew?.(file) ? v.key : undefined,
       })
     }
   }
@@ -63,15 +63,11 @@ function exceptionViolations(file, exceptions, skippedRuleIds) {
 }
 
 /**
- * The rules this run has to leave out. In CI, where `required` is set, there are none.
+ * The rules this run has to leave out because `typescript` is not installed.
+ * In CI, where `required` is set, that is an error.
  */
 export function rulesToSkip({ required }) {
   const { id } = noTextDecision
-  if (!required && isMerging()) {
-    // What the incoming branch brings also differs from HEAD, and would look like new.
-    process.stderr.write(`style-rules: skipping ${id} during a merge, CI checks it\n`)
-    return new Set([id])
-  }
   if (loadTypescript()) return new Set()
   const missing = `${id} needs the root dependencies — run \`npm ci\` in the repository root`
   if (required) throw new Error(`style-rules: ${missing}`)
@@ -81,13 +77,22 @@ export function rulesToSkip({ required }) {
 
 /**
  * @param {string[]} files - paths relative to repo root
- * @param {object} comparison - see comparison.mjs; rules marked `onlyNew` report against it
+ * @param {object | null} comparison - see comparison.mjs; rules report against it where they
+ *   are `onlyNew`, and are left out there without it
  * @param {Set<string>} [skippedRuleIds]
  * @returns {{ errors: number, warnings: number, notes: number, violations: Array }}
  */
 export function checkFiles(files, comparison, skippedRuleIds = new Set()) {
   const violations = []
   const candidates = []
+
+  const needsComparison = file =>
+    rulesForFile(file).some(rule => !skippedRuleIds.has(rule.id) && rule.onlyNew?.(file))
+  if (!comparison && files.some(needsComparison)) {
+    process.stderr.write(
+      `style-rules: ${noTextDecision.id} does not look for new cases during a merge, CI does\n`
+    )
+  }
 
   for (const file of files) {
     const applicable = rulesForFile(file)
@@ -102,25 +107,30 @@ export function checkFiles(files, comparison, skippedRuleIds = new Set()) {
       continue
     }
 
-    const changed = comparison.changed.has(file)
+    const changed = comparison?.changed.has(file)
+    const skipped = new Set(
+      applicable
+        .filter(rule => skippedRuleIds.has(rule.id) || (!comparison && rule.onlyNew?.(file)))
+        .map(rule => rule.id)
+    )
     const { findings, exceptions } = inspect(
       file,
       content,
       applicable.filter(
         rule =>
-          !skippedRuleIds.has(rule.id) &&
+          !skipped.has(rule.id) &&
           // An unchanged file adds nothing; its exceptions still have to be of use.
-          (!rule.onlyNew || changed || content.includes(EXCEPTION_MARKER))
+          (!rule.onlyNew?.(file) || changed || content.includes(EXCEPTION_MARKER))
       )
     )
     for (const finding of findings) {
       if (finding.key === undefined) violations.push(finding)
       else if (changed) candidates.push(finding)
     }
-    violations.push(...exceptionViolations(file, exceptions, skippedRuleIds))
+    violations.push(...exceptionViolations(file, exceptions, skipped))
   }
 
-  for (const rule of rules.filter(({ onlyNew }) => onlyNew)) {
+  for (const rule of comparison ? rules.filter(({ onlyNew }) => onlyNew) : []) {
     violations.push(
       ...onlyNewFindings(
         candidates.filter(({ ruleId }) => ruleId === rule.id),

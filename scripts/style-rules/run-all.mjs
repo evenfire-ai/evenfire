@@ -28,7 +28,7 @@ function run() {
 
   const explicitBase = values.base !== undefined
   const comparison = explicitBase ? compareWithRef(values.base) : compareWithHead()
-  if (!comparison) {
+  if (explicitBase && !comparison) {
     throw new Error(
       `style-rules: base "${values.base}" not found — a shallow clone has to include it`
     )
