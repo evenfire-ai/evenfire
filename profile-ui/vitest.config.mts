@@ -22,7 +22,10 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./vitest.setup.ts'],
-    include: ['app/components/**/__tests__/**/*.{test,spec}.{ts,tsx}'],
+    include: [
+      'app/components/**/__tests__/**/*.{test,spec}.{ts,tsx}',
+      'session-model/**/*.test.ts',
+    ],
     exclude: ['node_modules', '.next'],
   },
 })

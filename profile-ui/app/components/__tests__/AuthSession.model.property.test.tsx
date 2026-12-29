@@ -6,7 +6,13 @@ import fc from 'fast-check'
 import { AuthProvider, useAuth } from '@components/AuthContext'
 import { AuthGate } from '@components/AuthGate'
 import { ToastProvider } from '@components/Toast'
-import { ProfileApiError, getManagedMembers, updatePassword, updateProfile } from '@lib/api'
+import {
+  ProfileApiError,
+  getManagedMembers,
+  resetSession,
+  updatePassword,
+  updateProfile,
+} from '@lib/api'
 import {
   type Answer,
   NO_SIGN_IN_PROVIDER,
@@ -24,16 +30,17 @@ import {
 /*
  * Model-based oracle for the session. The real provider, gate, login form and network layer run
  * against a network where every answer waits until the test releases it. After each step the
- * screen must be the one of a small reference model with four rules:
+ * screen, and how many requests have left, must be those of a small reference model:
  *
- *   1. a 401 ends the session, except the one of a refused password;
- *   2. any other failure changes nothing that is already known;
- *   3. a `/me` sent before a logout or a login is ignored;
- *   4. of two `/me` checks, only the newest counts.
+ *   1. a 401 asks `/me`; only if that is refused, and then the renew, and then `/me` again, is the
+ *      session over. If it is alive, the request is sent again once;
+ *   2. the 401 of a refused password asks nothing by itself: its page checks the session;
+ *   3. any other failure changes nothing that is already known;
+ *   4. what was sent before a logout, a login or the end of the session is ignored;
+ *   5. of two checks, only the newest counts.
  *
- * Two behaviours the model takes as they are: the `/me` that follows an accepted login never
- * signs the user out, and the 401 of any other request signs out whoever is signed in when it
- * arrives, even if it belongs to an earlier session.
+ * Two behaviours the model takes as they are: the `/me` that follows an accepted login never signs
+ * the user out, and a renewal that finds another account goes to the sign-in form.
  */
 
 vi.mock('next/image', () => ({ default: () => null }))
@@ -43,10 +50,11 @@ vi.mock('next/link', () => ({
   ),
 }))
 
-type Kind = 'me' | 'save' | 'password' | 'list' | 'login' | 'logout'
+type Kind = 'me' | 'renew' | 'save' | 'password' | 'list' | 'login' | 'logout'
 
 const KIND_OF_ROUTE: Record<string, Kind> = {
   'GET /me': 'me',
+  'POST /auth/session/renew': 'renew',
   'PUT /me/profile': 'save',
   'PUT /me/password': 'password',
   'GET /members': 'list',
@@ -62,6 +70,12 @@ const ANSWERS: Record<Kind, Record<string, Answer | typeof OFFLINE>> = {
     ended: edge('meSessionEnded'),
     outage: edge('meOutage'),
     unavailable: edge('meBackendUnavailable'),
+    offline: OFFLINE,
+  },
+  renew: {
+    ok: edge('renewed'),
+    refused: edge('renewRefused'),
+    unavailable: edge('renewUnavailable'),
     offline: OFFLINE,
   },
   save: { ok: edge('profileSaved'), ended: lists.ended, failed: lists.down },
@@ -128,7 +142,7 @@ let counts: Record<Kind, number>
 
 function installNetwork() {
   requests = new Map()
-  counts = { me: 0, save: 0, password: 0, list: 0, login: 0, logout: 0 }
+  counts = { me: 0, renew: 0, save: 0, password: 0, list: 0, login: 0, logout: 0 }
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const { method, path } = requestOf(input, init)
     if (path === '/oidc/profile-flow/configuration') {
@@ -160,21 +174,42 @@ type ModelRequest = {
   mount: number
   /** The server session of the cookie it carried. */
   session: number
+  /** Goes up whenever the page signs in, signs out or finds its session over. */
+  epoch: number
+  /** Whose page sent it. */
+  user: string | null
+  replay?: boolean
   /** For `/me`: who asked, and its place among checks, logins and logouts. */
-  asks?: 'check' | 'password' | 'login'
+  asks?: 'check' | 'password' | 'login' | 'renewal'
   order?: number
 }
+
+type Renewal = {
+  epoch: number
+  waiting: ModelRequest[]
+  sent: number
+  answer: 'none' | 'ok' | 'refused'
+}
+
+const EMAIL: Record<string, string | undefined> = { ok: PAGE_USER.email, other: OTHER_USER.email }
 
 class Model {
   verdict: Verdict = 'loading'
   mount = 0
   order = 0
+  epoch = 0
   fenced = false
   session = 1
+  /** Whose requests may be sent again. */
+  user: string | null = null
+  /** The last one is the only one that may still be of the current epoch. */
+  readonly renewals: Renewal[] = []
   readonly endedSessions = new Set<number>()
   readonly pending = new Map<string, ModelRequest>()
+  readonly reached = new Set<string>()
   readonly sent: Record<Kind, number> = {
     me: 0,
+    renew: 0,
     save: 0,
     password: 0,
     list: 0,
@@ -192,6 +227,8 @@ class Model {
       kind,
       mount: this.mount,
       session: this.session,
+      epoch: this.epoch,
+      user: this.user,
       ...extra,
     })
   }
@@ -199,7 +236,7 @@ class Model {
   private check(asks: 'check' | 'password') {
     this.order += 1
     // An unconfirmed logout answers for the server: nothing is sent.
-    if (this.fenced) this.verdict = 'out'
+    if (this.fenced) this.endSession()
     else this.send('me', { asks, order: this.order })
   }
 
@@ -208,16 +245,28 @@ class Model {
     this.verdict = { email }
   }
 
+  private endSession() {
+    this.epoch += 1
+    this.user = null
+    this.verdict = 'out'
+  }
+
   private waits(kind: Kind, ofThisPage = false) {
     return [...this.pending.values()].some(
       request => request.kind === kind && (!ofThisPage || request.mount === this.mount)
     )
   }
 
-  private savePending() {
-    return (
-      this.waits('save') || [...this.pending.values()].some(request => request.asks === 'check')
-    )
+  private checking() {
+    const waiting = this.renewals.flatMap(renewal => renewal.waiting)
+    return [...this.pending.values(), ...waiting].some(request => request.asks === 'check')
+  }
+
+  /** The answers that take the renewal of this page one step further. */
+  renewing(): string[] {
+    return [...this.pending]
+      .filter(([, r]) => r.epoch === this.epoch && (r.asks === 'renewal' || r.kind === 'renew'))
+      .flatMap(([id, { kind }]) => (kind === 'me' ? [`${id} ended`] : [`${id} refused`]))
   }
 
   /** Only what a user or the network can do now. */
@@ -228,17 +277,21 @@ class Model {
         if (!this.waits(kind, true)) steps.push(kind)
       }
     }
-    if (this.verdict === 'unavailable' && !this.waits('me')) steps.push('retry')
+    if (this.verdict === 'unavailable' && !this.checking()) steps.push('retry')
     // A second logout while the first is unanswered releases its fence too early; not under test.
     const canLogOut = typeof this.verdict === 'object' || this.verdict === 'unavailable'
     if (canLogOut && !this.waits('logout')) steps.push('logout')
     const signingIn =
       this.waits('login') || [...this.pending.values()].some(request => request.asks === 'login')
     // A save left behind by the previous session has its own fixed sequence.
-    if (this.verdict === 'out' && !signingIn && !this.savePending()) steps.push('login')
+    if (this.verdict === 'out' && !signingIn && !this.waits('save') && !this.checking()) {
+      steps.push('login')
+    }
     for (const [id, request] of this.pending) {
       for (const outcome of Object.keys(ANSWERS[request.kind])) {
-        const needsSession = request.kind === 'me' && (outcome === 'ok' || outcome === 'other')
+        const needsSession =
+          (request.kind === 'me' && (outcome === 'ok' || outcome === 'other')) ||
+          (request.kind === 'renew' && outcome === 'ok')
         if (needsSession && this.endedSessions.has(request.session)) continue
         steps.push(`${id} ${outcome}`)
       }
@@ -257,13 +310,16 @@ class Model {
   private act(action: string) {
     if (action === 'reload') {
       this.pending.clear()
+      this.renewals.length = 0
       this.verdict = 'loading'
+      this.epoch += 1
+      this.user = null
       this.check('check')
     } else if (action === 'retry') {
       this.check('check')
     } else if (action === 'logout') {
       this.order += 1
-      this.verdict = 'out'
+      this.endSession()
       this.fenced = true
       this.send('logout')
     } else if (action === 'login') {
@@ -276,28 +332,88 @@ class Model {
 
   private receive(request: ModelRequest, outcome: string) {
     const { kind, asks } = request
-    if (kind === 'me') {
-      const email = { ok: PAGE_USER.email, other: OTHER_USER.email }[outcome]
-      if (asks === 'login') this.enter(email ?? PAGE_USER.email)
-      else if (request.order !== this.order) return
-      else if (outcome === 'ended') this.verdict = 'out'
-      else if (!email) this.verdict = this.verdict === 'loading' ? 'unavailable' : this.verdict
-      else if (asks === 'check' || typeof this.verdict === 'string') this.enter(email)
-    } else if (kind === 'login') {
+    if (asks === 'renewal' || kind === 'renew') return this.renewalAnswered(request, outcome)
+    if (kind === 'login') {
       if (outcome !== 'ok') return
       this.fenced = false
       this.session += 1
+      this.epoch += 1
+      this.user = PAGE_USER.email
       this.send('me', { asks: 'login' })
     } else if (kind === 'logout') {
       if (outcome !== 'ok') return
       this.fenced = false
       this.endedSessions.add(request.session)
+    } else if (asks === 'login') {
+      this.enter(EMAIL[outcome] ?? PAGE_USER.email)
     } else if (outcome === 'ended') {
-      this.verdict = 'out'
+      if (request.epoch !== this.epoch) this.reached.add('late refusal')
+      // Refused again after renewing, it is an error of the request.
+      else if (!request.replay) this.renew(request)
+    } else if (kind === 'me') {
+      if (request.epoch === this.epoch) this.checked(request, EMAIL[outcome])
     } else if (kind === 'save' && outcome === 'ok') {
       this.check('check')
     } else if (kind === 'password' && outcome === 'refused') {
-      if (typeof this.verdict === 'object' && request.mount === this.mount) this.check('password')
+      const samePage = typeof this.verdict === 'object' && request.mount === this.mount
+      if (samePage && request.epoch === this.epoch) this.check('password')
+    }
+  }
+
+  /** Without an email, the check learned nothing. */
+  private checked({ asks, order }: ModelRequest, email: string | undefined) {
+    if (email) this.user ??= email
+    if (order !== this.order) return
+    if (!email) this.verdict = this.verdict === 'loading' ? 'unavailable' : this.verdict
+    else if (asks === 'check' || typeof this.verdict === 'string') this.enter(email)
+  }
+
+  private renew(request: ModelRequest) {
+    const open = this.renewals.at(-1)
+    if (open?.epoch === this.epoch) {
+      this.reached.add('shared renewal')
+      open.waiting.push(request)
+      return
+    }
+    this.renewals.push({ epoch: this.epoch, waiting: [request], sent: 0, answer: 'none' })
+    this.send('me', { asks: 'renewal' })
+  }
+
+  private renewalAnswered({ kind, epoch }: ModelRequest, outcome: string) {
+    const renewal = this.renewals.find(open => open.epoch === epoch)!
+    const close = () => void this.renewals.splice(this.renewals.indexOf(renewal), 1)
+    // The page moved on: nobody waits for this any more, and nothing else is sent.
+    if (epoch !== this.epoch) return close()
+    if (kind === 'renew' && outcome !== 'unavailable') {
+      renewal.answer = outcome === 'offline' ? 'none' : (outcome as 'ok' | 'refused')
+      this.send('me', { asks: 'renewal' })
+    } else if (kind === 'me' && outcome === 'ended' && renewal.answer === 'refused') {
+      close()
+      this.reached.add('session over')
+      this.endSession()
+    } else if (
+      kind === 'me' &&
+      outcome === 'ended' &&
+      renewal.answer === 'none' &&
+      renewal.sent < 2
+    ) {
+      renewal.sent += 1
+      this.send('renew')
+    } else {
+      close()
+      const email = kind === 'me' ? EMAIL[outcome] : undefined
+      if (email && this.user && email !== this.user) {
+        this.reached.add('another account')
+        this.endSession()
+        return
+      }
+      for (const request of renewal.waiting) {
+        if (request.kind === 'me') this.checked(request, email)
+        else if (email && request.user === email) {
+          this.reached.add('sent again')
+          this.send(request.kind, { mount: request.mount, replay: true })
+        }
+      }
     }
   }
 
@@ -343,6 +459,7 @@ async function perform(step: string) {
   } else if (id === 'reload') {
     cleanup()
     requests.clear()
+    resetSession()
     return open()
   } else if (id === 'login') {
     fireEvent.change(screen.getByLabelText('Email'), { target: { value: PAGE_USER.email } })
@@ -402,6 +519,13 @@ afterEach(() => {
   globalThis.fetch = originalFetch
 })
 
+/** The answers with which a renewal finds the session over: `me` and `renew` of these numbers. */
+const over = (me: number, renew: number) => [
+  `me#${me} ended`,
+  `renew#${renew} refused`,
+  `me#${me + 1} ended`,
+]
+
 describe('the session follows its reference model', () => {
   it('for any order of user actions and answers', async () => {
     const reached = new Set<string>()
@@ -415,8 +539,17 @@ describe('the session follows its reference model', () => {
             const choice = left.shift()
             if (choice === undefined) return undefined
             const steps = current.enabled()
-            return steps[choice % steps.length]
+            // Uniform orders would hardly ever expire a token and follow its renewal to the end.
+            const n = Math.floor(choice / 4)
+            const preferred = {
+              0: current.renewing(),
+              1: steps.filter(step => /^(list|save)$| (ended|ok)$/.test(step)),
+              2: steps.filter(step => step !== 'reload'),
+            }[choice % 4]
+            const from = preferred?.length ? preferred : steps
+            return from[n % from.length]
           })
+          for (const what of model.reached) reached.add(what)
           if (model.verdict !== 'unavailable') return
           // From there, one click is enough once the server answers.
           if (!model.enabled().includes('retry')) return
@@ -428,7 +561,17 @@ describe('the session follows its reference model', () => {
       ),
       { numRuns: 1000 }
     )
-    expect([...reached].sort()).toEqual(['in', 'loading', 'out', 'unavailable'])
+    expect([...reached].sort()).toEqual([
+      'another account',
+      'in',
+      'late refusal',
+      'loading',
+      'out',
+      'sent again',
+      'session over',
+      'shared renewal',
+      'unavailable',
+    ])
   }, 180_000)
 
   it.each<[string, string[], string]>([
@@ -439,8 +582,24 @@ describe('the session follows its reference model', () => {
       `page of ${PAGE_USER.email}, mount 1`,
     ],
     [
+      'an expired token does not take away an open page either',
+      ['me#1 ok', 'list', 'list#1 ended', 'me#2 ended', 'renew#1 ok', 'me#3 ok', 'list#2 ok'],
+      `page of ${PAGE_USER.email}, mount 1`,
+    ],
+    [
+      'opening with an expired token enters',
+      ['me#1 ended', 'me#2 ended', 'renew#1 ok', 'me#3 ok'],
+      `page of ${PAGE_USER.email}, mount 1`,
+    ],
+    ['opening with the session over asks to sign in', ['me#1 ended', ...over(2, 1)], 'out'],
+    [
+      'opening without knowing whether it was renewed offers to try again',
+      ['me#1 ended', 'me#2 ended', 'renew#1 unavailable'],
+      'unavailable',
+    ],
+    [
       'a failure does not cover the end of the session',
-      ['me#1 ok', 'save', 'list', 'save#1 ok', 'list#1 ended', 'me#2 outage'],
+      ['me#1 ok', 'save', 'list', 'save#1 ok', 'list#1 ended', ...over(3, 1), 'me#2 outage'],
       'out',
     ],
     [
@@ -450,24 +609,47 @@ describe('the session follows its reference model', () => {
     ],
     [
       'the older of two checks cannot end the session',
-      ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ok', 'me#2 ended'],
+      ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ok', 'me#2 ended']
+        // Its refusal is asked again, and the session is alive.
+        .concat('me#4 ok'),
       `page of ${PAGE_USER.email}, mount 1`,
     ],
     [
       'the older of two checks cannot bring the session back',
-      ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ended', 'me#2 ok'],
+      ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ended']
+        .concat(over(4, 1))
+        .concat('me#2 ok'),
       'out',
     ],
     [
       'the /me of an accepted login cannot refuse it',
-      ['me#1 ended', 'login', 'login#1 ok', 'me#2 ended'],
+      ['me#1 ended', ...over(2, 1), 'login', 'login#1 ok', 'me#4 ended'],
       `page of ${PAGE_USER.email}, mount 1`,
     ],
     [
       'a password refused in an earlier session asks nothing',
-      ['me#1 ok', 'password', 'list', 'list#1 ended', 'login', 'login#1 ok', 'me#2 ok'].concat(
-        'password#1 refused'
-      ),
+      ['me#1 ok', 'password', 'list', 'list#1 ended', ...over(2, 1)]
+        .concat('login', 'login#1 ok', 'me#4 ok')
+        .concat('password#1 refused'),
+      `page of ${PAGE_USER.email}, mount 2`,
+    ],
+    [
+      'a request refused in an earlier session asks nothing',
+      ['me#1 ok', 'list', 'save', 'save#1 ended', ...over(2, 1)]
+        .concat('login', 'login#1 ok', 'me#4 ok')
+        .concat('list#1 ended'),
+      `page of ${PAGE_USER.email}, mount 2`,
+    ],
+    [
+      'a request refused again after renewing leaves the page alone',
+      ['me#1 ok', 'list', 'list#1 ended', 'me#2 ok', 'list#2 ended'],
+      `page of ${PAGE_USER.email}, mount 1`,
+    ],
+    [
+      'a renewal of an earlier session does not end the new one',
+      ['me#1 ok', 'list', 'list#1 ended', 'me#2 ended', 'logout', 'logout#1 ok']
+        .concat('login', 'login#1 ok', 'me#3 ok')
+        .concat('renew#1 refused'),
       `page of ${PAGE_USER.email}, mount 2`,
     ],
   ])('%s', async (_name, steps, expected) => {
@@ -475,11 +657,12 @@ describe('the session follows its reference model', () => {
     expect(visible()).toBe(expected)
   })
 
-  it('lets the check after a save of an earlier session end the new one', async () => {
-    await play('me#1 ok', 'save', 'list', 'list#1 ended')
-    for (const step of ['login', 'login#1 ok', 'me#2 ok', 'save#1 ok', 'me#3 ended']) {
+  it('does not let the check after a save of an earlier session end the new one', async () => {
+    await play('me#1 ok', 'save', 'list', 'list#1 ended', ...over(2, 1))
+    for (const step of ['login', 'login#1 ok', 'me#4 ok', 'save#1 ok', 'me#5 ended', 'me#6 ok']) {
       await perform(step)
     }
-    expect(visible()).toBe('out')
+    expect(visible()).toBe(`page of ${PAGE_USER.email}, mount 2`)
+    expect(counts).toMatchObject({ me: 6, renew: 1 })
   })
 })

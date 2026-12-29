@@ -212,12 +212,19 @@ export function TelegramVerificationPanel({
     if (busy) return
     setBypassTargetSelection(false)
     setModalOpen(false)
-    void onAccountsRefresh().catch((err: unknown) => {
+    void refreshAccounts()
+  }
+
+  /** Its failure is only of the list, and is shown outside the dialogs. */
+  async function refreshAccounts() {
+    try {
+      await onAccountsRefresh()
+    } catch (err) {
       // A silent error is an expired session that the API client has already handled.
       if (isSilentApiError(err)) return
       setErrorFromCloseRefresh(true)
       setError(err instanceof Error ? err.message : `Failed to refresh ${providerLabel} channels`)
-    })
+    }
   }
 
   async function handleCopy(value: string, label: string) {
@@ -249,7 +256,7 @@ export function TelegramVerificationPanel({
     setDisplayNameError('')
     try {
       await updateWorkflowApprovalMediumDisplayName(editingAccount.id, nextDisplayName)
-      await onAccountsRefresh()
+      await refreshAccounts()
       setEditingAccount(null)
       setDisplayNameError('')
       showToast('Conversation display name saved.', { tone: 'success' })

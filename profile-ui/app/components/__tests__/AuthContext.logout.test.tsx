@@ -15,8 +15,9 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@lib/api', () => ({
+  checkSession: mocks.getMe,
   clearToken: mocks.clearToken,
-  getMe: mocks.getMe,
+  getMeAfterLogin: mocks.getMe,
   isSilentApiError: mocks.isSilentApiError,
   loginWithPassword: mocks.loginWithPassword,
   logoutProfileUI: mocks.logoutProfileUI,

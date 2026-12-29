@@ -13,7 +13,7 @@ type ControlApiAnswer =
   | { status: number; body: unknown; headers?: Record<string, string> }
 
 type ContractEntry = {
-  request: { method: 'GET' | 'PUT'; path: string; body?: object }
+  request: { method: 'GET' | 'PUT' | 'POST'; path: string; body?: object }
   /** Whose session the browser holds: the account the page shows, another one, or none. */
   session: 'page' | 'other' | 'none'
   /** Each answer must lead to the same response. Empty: the edge must not call control-api. */
@@ -97,7 +97,7 @@ function answerWith(answer: ControlApiAnswer) {
 /** The request as the browser sends it from Profile UI: the session travels in the cookie. */
 function send({ request: { method, path, body }, session }: ContractEntry, version: 'v1' | 'v2') {
   const call = request(createApp())
-    [method === 'GET' ? 'get' : 'put'](`/api/v1${path}`)
+    [({ GET: 'get', PUT: 'put', POST: 'post' } as const)[method]](`/api/v1${path}`)
     .set('origin', ORIGIN)
     .set('x-correlation-id', 'contract-correlation')
   if (session !== 'none') {

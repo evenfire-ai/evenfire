@@ -11,8 +11,9 @@ import React, {
 } from 'react'
 import { useToast } from '@components/Toast'
 import {
+  checkSession,
   clearToken,
-  getMe,
+  getMeAfterLogin,
   isSilentApiError,
   loginWithPassword,
   logoutProfileUI,
@@ -67,7 +68,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const checkAuth = useCallback(async (options?: CheckAuthOptions): Promise<AuthCheckResult> => {
     const sequence = ++authCheckSequenceRef.current
     try {
-      const me = await getMe({ silentUnauthorized: true })
+      const me = await checkSession()
       if (sequence !== authCheckSequenceRef.current) return { status: 'superseded' }
       sessionExpiredHandledRef.current = false
       setAuthState(current =>
@@ -82,8 +83,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthState({ isLoggedIn: false, isLoading: false, me: null })
         return { status: 'unauthenticated' }
       }
-      // Only a 401 ends the session. The edge reports most control-api outages as a 404, so no
-      // other status is evidence either: it leaves whatever was already known in place.
+      // The session was not found to be over, only not confirmed: it leaves whatever was already
+      // known in place.
       setAuthState(current =>
         current.isLoading
           ? { isLoggedIn: false, isLoading: false, isUnavailable: true, me: null }
@@ -113,7 +114,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       pendingRevocationRef.current = null
       setSignOutPending(false)
       resetProfileAccessCache()
-      const current = await getMe().catch(() => {
+      const current = await getMeAfterLogin().catch(() => {
         return meFromPasswordLoginResponse(result.me)
       })
       sessionExpiredHandledRef.current = false

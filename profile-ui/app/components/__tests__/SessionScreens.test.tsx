@@ -247,25 +247,27 @@ describe('a page that is already open', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it.each<[string, Step, boolean]>([
-    ['a failure keeps the login', edge('meOutage'), true],
-    ['a 200 enters again', edge('me'), false],
-  ])('after another request ended the session, %s', async (_name, me, signedOut) => {
-    const check = held()
-    const list = held()
-    await openSettings({
-      'GET /me': [edge('me'), edge('me'), check.step],
-      [LIST]: [list.step, lists.oneTeam],
-      ...save,
-    })
-    await saveProfile()
-    await list.release(lists.ended)
-    expectLogin()
+  it.each<[string, Step]>([
+    ['a failure', edge('meOutage')],
+    ['a 200', edge('me')],
+  ])(
+    'goes to the login when its session is over, and %s from before stays there',
+    async (_n, me) => {
+      const check = held()
+      const list = held()
+      await openSettings({
+        'GET /me': [edge('me'), edge('me'), check.step, edge('meSessionEnded')],
+        [LIST]: [list.step, lists.oneTeam],
+        ...save,
+      })
+      await saveProfile()
+      await list.release(lists.ended)
+      expectLogin()
 
-    await check.release(me)
-    expect(screen.queryByText(UNAVAILABLE)).toBeNull()
-    expect(Boolean(screen.queryByText(LOGIN))).toBe(signedOut)
-  })
+      await check.release(me)
+      expectLogin()
+    }
+  )
 
   // Settings reads `/me` for its own data; that read never decides about the session.
   it('shows the failure of the Settings read inside Settings', async () => {
@@ -405,10 +407,13 @@ describe('a refused current password', () => {
 
     it.each<[string, Step, boolean]>([
       ['a 200 says nothing', edge('me'), false],
-      ['a 401 still ends the session', edge('meSessionEnded'), true],
+      ['the end of the session is still noticed', edge('meSessionEnded'), true],
     ])('leaving Settings: %s', async (_name, me, signedOut) => {
       const check = held()
-      const app = await openSettings({ ...meThen(check.step), ...refused })
+      const app = await openSettings({
+        ...meThen(check.step, edge('meSessionEnded')),
+        ...refused,
+      })
       await submitPassword()
       app.goTo(<p>another page</p>)
       await check.release(me)
@@ -422,7 +427,13 @@ describe('a refused current password', () => {
     const attempt = held()
     const list = held()
     await openSettings({
-      ...meThen(edge('me'), edge('me'), edge('meSessionEnded')),
+      ...meThen(
+        edge('meSessionEnded'),
+        edge('meSessionEnded'),
+        edge('me'),
+        edge('me'),
+        edge('meSessionEnded')
+      ),
       [PUT]: [attempt.step],
       [LIST]: [list.step, lists.oneTeam],
       'POST /auth/password-login': [loginAnswer(PAGE_USER)],
@@ -539,9 +550,9 @@ const menu = () => {
 }
 
 describe('the Members entry of the menu', () => {
-  async function openChannels(list: Step[], me: Step = edge('meWithoutTeam')) {
+  async function openChannels(list: Step[], ...me: Step[]) {
     nav.path = '/channels'
-    network({ 'GET /me': [me], [LIST]: list })
+    network({ 'GET /me': me.length > 0 ? me : [edge('meWithoutTeam')], [LIST]: list })
     const app = openApp(<p>a page</p>)
     await settle()
     return app
@@ -591,7 +602,7 @@ describe('the Members entry of the menu', () => {
   })
 
   it('asks to sign in when the list says that the session ended', async () => {
-    await openChannels([lists.ended])
+    await openChannels([lists.ended], edge('me'), edge('meSessionEnded'))
     expectLogin()
   })
 

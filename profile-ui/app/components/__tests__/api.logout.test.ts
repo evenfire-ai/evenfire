@@ -7,13 +7,17 @@ import {
   clearUnconfirmedLogout,
   loginWithPassword,
   logoutProfileUI,
+  resetSession,
   setupInvitationPasswordWithToken,
 } from '@lib/api'
+
+const member = { id: 'user-1', email: 'user@example.invalid' }
 
 describe('Profile logout client boundary', () => {
   beforeEach(() => {
     window.localStorage.clear()
     clearUnconfirmedLogout()
+    resetSession()
     vi.stubGlobal('fetch', vi.fn())
   })
 
@@ -86,7 +90,7 @@ describe('Profile logout client boundary', () => {
   it('confirms revocation only when the edge answered for a presented session', async () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(jsonResponse('{"ok":true,"sessionPresented":true}'))
-      .mockResolvedValueOnce(jsonResponse('{"id":"user-1"}'))
+      .mockResolvedValueOnce(jsonResponse('{"id":"user-1","email":"user@example.invalid"}'))
 
     await expect(logoutProfileUI()).resolves.toEqual({
       revocationConfirmed: true,
@@ -96,7 +100,7 @@ describe('Profile logout client boundary', () => {
 
     expect(window.localStorage.getItem('profile_logout_unconfirmed')).toBeNull()
     // Liveness: the released fence lets the next session request reach the network.
-    await expect(apiGet('/api/v1/me')).resolves.toEqual({ id: 'user-1' })
+    await expect(apiGet('/api/v1/me')).resolves.toEqual(member)
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
@@ -187,13 +191,13 @@ describe('Profile logout client boundary', () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response('', { status: 503 }))
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ token: 'new-test-token', me: { id: 'user-1' } }), {
+        new Response(JSON.stringify({ token: 'new-test-token', me: member }), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
       )
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ id: 'user-1' }), {
+        new Response(JSON.stringify(member), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -201,7 +205,7 @@ describe('Profile logout client boundary', () => {
 
     await logoutProfileUI()
     await loginWithPassword('user@example.invalid', 'new-password')
-    await expect(apiGet('/api/v1/me')).resolves.toEqual({ id: 'user-1' })
+    await expect(apiGet('/api/v1/me')).resolves.toEqual(member)
 
     expect(vi.mocked(fetch).mock.calls[2]?.[1]?.credentials).toBe('include')
   })
@@ -216,7 +220,7 @@ describe('Profile logout client boundary', () => {
         })
       )
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ id: 'user-1' }), {
+        new Response(JSON.stringify(member), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -241,7 +245,7 @@ describe('Profile logout client boundary', () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response('', { status: 503 }))
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ id: 'user-1' }), {
+        new Response(JSON.stringify(member), {
           status: 200,
           headers: { 'content-type': 'application/json' },
         })
@@ -259,7 +263,7 @@ describe('Profile logout client boundary', () => {
     clearUnconfirmedLogout()
 
     expect(window.localStorage.getItem('profile_logout_unconfirmed')).toBeNull()
-    await expect(apiGet('/api/v1/me')).resolves.toEqual({ id: 'user-1' })
+    await expect(apiGet('/api/v1/me')).resolves.toEqual(member)
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
@@ -346,7 +350,7 @@ describe('Profile logout client boundary', () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response('', { status: 503 }))
       .mockResolvedValueOnce(jsonResponse(JSON.stringify(acceptedInvitation)))
-      .mockResolvedValueOnce(jsonResponse('{"id":"user-2"}'))
+      .mockResolvedValueOnce(jsonResponse('{"id":"user-2","email":"invitee@example.invalid"}'))
 
     await logoutProfileUI()
     expect(window.localStorage.getItem('profile_logout_unconfirmed')).toBe('true')
@@ -364,7 +368,10 @@ describe('Profile logout client boundary', () => {
     )
     // The edge set the invitee's session cookie, so the fence is released.
     expect(window.localStorage.getItem('profile_logout_unconfirmed')).toBeNull()
-    await expect(apiGet('/api/v1/me')).resolves.toEqual({ id: 'user-2' })
+    await expect(apiGet('/api/v1/me')).resolves.toEqual({
+      id: 'user-2',
+      email: 'invitee@example.invalid',
+    })
     expect(fetch).toHaveBeenCalledTimes(3)
   })
 

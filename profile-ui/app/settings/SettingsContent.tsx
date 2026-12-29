@@ -39,6 +39,7 @@ import {
   updateDraftRow,
 } from '@lib/profileSettings'
 import { refreshReleaseIdentity } from '@lib/releaseIdentity'
+import { RequestNotCompletedError } from '@lib/sessionErrors'
 import type { DesktopEnvironmentResponse } from '@/app/types/api'
 import type { Me } from '@/app/types/profile'
 import { SettingsChannelSection } from './SettingsChannelSection'
@@ -261,8 +262,10 @@ export function SettingsContent() {
     setDesktopEnvironment(null)
     try {
       setDesktopEnvironment(await getDesktopEnvironment())
-    } catch {
+    } catch (err) {
       setDesktopEnvironment(null)
+      // Any other failure leaves the address this page is configured with, which works.
+      if (err instanceof RequestNotCompletedError) showToast(err.message, { tone: 'error' })
     } finally {
       setDesktopSetupBusy(false)
     }

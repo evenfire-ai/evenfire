@@ -13,7 +13,11 @@ const apiMocks = vi.hoisted(() => ({
   setGlobalAuthErrorHandler: vi.fn(),
 }))
 
-vi.mock('@lib/api', () => apiMocks)
+vi.mock('@lib/api', () => ({
+  ...apiMocks,
+  checkSession: apiMocks.getMe,
+  getMeAfterLogin: apiMocks.getMe,
+}))
 vi.mock('@lib/profileAccess', () => ({ resetProfileAccessCache: vi.fn() }))
 
 function AuthProbe() {

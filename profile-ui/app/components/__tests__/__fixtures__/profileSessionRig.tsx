@@ -13,7 +13,7 @@ import { resolve } from 'node:path'
 import { AuthProvider } from '@components/AuthContext'
 import { ProfileAppFrame } from '@components/ProfileAppFrame'
 import { ToastProvider } from '@components/Toast'
-import { clearUnconfirmedLogout } from '@lib/api'
+import { clearUnconfirmedLogout, resetSession } from '@lib/api'
 import { resetProfileAccessCache } from '@lib/profileAccess'
 import { resetReleaseIdentityCache } from '@lib/releaseIdentity'
 import type { Me } from '@/app/types/profile'
@@ -138,6 +138,8 @@ export function network(routes: Record<string, Step[]>) {
     'GET /members': [lists.empty],
     'GET /members/invitations': [lists.empty],
     'GET /workflow-approval-mediums/targets': [lists.empty],
+    // As with a V1 cookie, which the server never renews.
+    'POST /auth/session/renew': [edge('renewRefused')],
     'POST /auth/logout': [{ status: 200, body: { ok: true, sessionPresented: true } }],
     ...routes,
   }
@@ -159,6 +161,7 @@ export function network(routes: Record<string, Step[]>) {
 export function resetBrowser() {
   sent.length = 0
   clearUnconfirmedLogout()
+  resetSession()
   resetProfileAccessCache()
   resetReleaseIdentityCache()
 }

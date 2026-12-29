@@ -1,0 +1,33 @@
+import { EXTERNAL_REST_API_BASE_URL } from '../../app/constants/api'
+import type { SessionDeps, SessionStorage } from './types'
+
+/** Reads the storage on every use: where it is blocked, even naming it throws. */
+function storageOf(name: 'localStorage' | 'sessionStorage'): SessionStorage {
+  return {
+    getItem: key => window[name].getItem(key),
+    setItem: (key, value) => window[name].setItem(key, value),
+    removeItem: key => window[name].removeItem(key),
+  }
+}
+
+/** What the coordinator needs, from the page it runs in. */
+export function browserSessionDeps(onSessionEnded: () => void): SessionDeps {
+  return {
+    fetch: (path, init) => fetch(`${EXTERNAL_REST_API_BASE_URL}${path}`, init),
+    // Absent on plain HTTP, whatever the types say.
+    locks: (globalThis.navigator?.locks as LockManager | undefined) ?? null,
+    storage: storageOf('localStorage'),
+    tabStorage: storageOf('sessionStorage'),
+    clock: {
+      wall: () => Date.now(),
+      mono: () => performance.now(),
+      after: (ms, fn) => {
+        const timer = setTimeout(fn, ms)
+        return () => clearTimeout(timer)
+      },
+    },
+    issuanceHeaders: {},
+    accountSwitch: null,
+    onSessionEnded,
+  }
+}

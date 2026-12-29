@@ -353,5 +353,84 @@
     "body": {
       "error": "You can only update your own profile details"
     }
+  },
+  "renewed": {
+    "request": {
+      "method": "POST",
+      "path": "/auth/session/renew"
+    },
+    "session": "page",
+    "controlApi": [
+      {
+        "status": 200,
+        "body": {
+          "token": "fixture-renewed-token",
+          "sessionContract": "v2",
+          "expiresInSeconds": 3600,
+          "absoluteExpiresAt": "2027-01-28T00:00:00.000Z"
+        }
+      }
+    ],
+    "status": 200,
+    "body": {
+      "expiresInSeconds": 3600
+    }
+  },
+  "renewRefused": {
+    "request": {
+      "method": "POST",
+      "path": "/auth/session/renew"
+    },
+    "session": "page",
+    "controlApi": [
+      {
+        "status": 401,
+        "body": {
+          "error": {
+            "code": "invalid_session",
+            "message": "The session is not valid.",
+            "correlationId": "contract-correlation",
+            "retryable": false
+          }
+        }
+      }
+    ],
+    "status": 401,
+    "body": {
+      "error": "Unauthorized"
+    }
+  },
+  "renewWithoutSession": {
+    "request": {
+      "method": "POST",
+      "path": "/auth/session/renew"
+    },
+    "session": "none",
+    "controlApi": [],
+    "status": 401,
+    "body": {
+      "error": "Unauthorized"
+    }
+  },
+  "renewUnavailable": {
+    "request": {
+      "method": "POST",
+      "path": "/auth/session/renew"
+    },
+    "session": "page",
+    "controlApi": [
+      {
+        "status": 503,
+        "body": {
+          "error": "session_backend_unavailable",
+          "retryAfterSeconds": 2
+        }
+      }
+    ],
+    "status": 503,
+    "body": {
+      "error": "session_backend_unavailable",
+      "retryAfterSeconds": 2
+    }
   }
 }
