@@ -510,4 +510,13 @@ done
 [ -s "$TMP/truncated-resealed/restore-error.log" ] || fail 'the restore error was not kept'
 pass 'the container is removed after success, after failure and on interruption'
 
+GUIDE="$ROOT/docs/deploy/control-database-backup.md"
+resume="$(sed -n '/If that block stops after the old claim is deleted/,/Keep `control-postgres-claim.json`/p' "$GUIDE")"
+[ -n "$resume" ] || fail 'the guide does not say how to resume restore step 2 after the old PVC is deleted'
+printf '%s\n' "$resume" | grep -q 'create -f control-postgres-claim.json' \
+  || fail 'the guide does not recreate the claim from control-postgres-claim.json'
+printf '%s\n' "$resume" | grep -q 'scale --replicas=1 deployment/control-postgres' \
+  || fail 'the resume steps do not bring control-postgres back'
+pass 'the restore guide resumes step 2 after the old PVC is deleted'
+
 printf 'All control database backup tests passed.\n'

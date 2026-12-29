@@ -193,7 +193,20 @@ allows.
      kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
    ```
 
-   Postgres starts with the superuser from its Secret and an empty database.
+   If that block stops after the old claim is deleted, do not run it again: it
+   does nothing once `OLD_DISK_KEPT` is `no`, and a second delete would remove
+   the new claim. Recreate the claim from the file saved above and bring
+   Postgres back:
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data >/dev/null 2>&1 ||
+     kubectl --context "$KCTX" create -f control-postgres-claim.json
+   kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres
+   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   ```
+
+   Keep `control-postgres-claim.json` until this step has finished. Postgres
+   starts with the superuser from its Secret and an empty database.
 
 3. Restore the roles first, then the database.
 
