@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { format, resolveConfig } from 'prettier'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TYPESCRIPT = dirname(createRequire(import.meta.url).resolve('typescript/package.json'))
@@ -373,6 +374,39 @@ for (const [name, file, content, expected] of EXCEPTIONS) {
   })
 }
 
+test('an exception in a branch of a ternary still counts after Prettier moves it', async () => {
+  const config = await resolveConfig(join(HERE, '../../control-ui/app/page.tsx'))
+  const long = '<Spinner size="large" label="Loading the page" className="spinner" />'
+  const exception = `\n// ${EXCEPTION}\n${EXPIRED}`
+  const branches = {
+    '?': `const result = condition ?${exception} : other`,
+    ':': `const result = condition ? other :${exception}`,
+    ') :': `const View = () => <p>{loading ? ${long} :${exception} ? ${long} : ${long}}</p>`,
+  }
+  for (const [operator, source] of Object.entries(branches)) {
+    const formatted = await format(source, { ...config, filepath: TSX })
+    assert.ok(formatted.includes(`  ${operator} // ${EXCEPTION}\n`), formatted)
+
+    const repo = new Repository({ 'README.md': 'base\n' })
+    repo.mergePullRequest({ [TSX]: formatted })
+    assertPasses(repo.ci())
+  }
+})
+
+const MENTIONS = {
+  'commented-out code': `// // ${IGNORE} no-text-decision\n// decide()\n`,
+  'an example in JSDoc': `/**\n * Example:\n *   // ${IGNORE} <rule-id> -- <reason>\n */\n`,
+  'a string': `export const help = '// ${IGNORE} <rule-id>'\n`,
+  'a template': `export const help = \`Write // ${IGNORE} <rule-id>\`\n`,
+}
+for (const [name, content] of Object.entries(MENTIONS)) {
+  test(`a mention of an exception in ${name} is not one`, () => {
+    const repo = new Repository({ 'README.md': 'base\n', [OTHER_UI]: content })
+    repo.mergePullRequest({ [UI]: content, [API]: content })
+    assertPasses(repo.ci())
+  })
+}
+
 test('an exception in an unchanged file still counts as used, and removing it fails', () => {
   const repo = new Repository({ [UI]: `// ${EXCEPTION}\n${decide(EXPIRED)}` })
   repo.mergePullRequest({ 'README.md': 'change\n' })
@@ -439,6 +473,14 @@ test('committing a merge skips no-text-decision, says so once and runs the other
   assertFails(repo.ci(), [`error ${UI}:1 no-text-decision`, `error ${UI}:2 no-text-decision`])
 })
 
+test('an old case in an unchanged file is not reported because the file has an exception', () => {
+  const repo = new Repository({
+    [UI]: `// ${EXCEPTION}\nexport const known = ${MISSING}\n${decide(EXPIRED)}`,
+  })
+  repo.mergePullRequest({ 'README.md': 'change\n' })
+  assertPasses(repo.ci())
+})
+
 test('without typescript CI fails, and a commit gets one warning and the other rules', () => {
   const repo = new Repository({ [UI]: `// ${EXCEPTION}\n${decide(EXPIRED)}` })
   repo.mergePullRequest({ 'README.md': 'change\n' })
@@ -486,10 +528,11 @@ test('a file name with a line break fails instead of shifting what is read from 
 
 test('the report cannot be read as a runner command', () => {
   const inExpression = new Repository({ [UI]: 'export {}\n' })
-  inExpression.mergePullRequest({ [UI]: decide("message.includes('##[error]x')") })
+  inExpression.mergePullRequest({ [UI]: decide("message.includes('##[error]50%0A')") })
   const expression = inExpression.ci()
   assert.equal(expression.status, 1)
-  assert.match(expression.stderr, /includes\('## \[error\]x'\)/)
+  assert.match(expression.stderr, /includes\('## \[error\]50%0A'\)/)
+  assert.match(expression.stdout, /includes\('##\[error\]50%250A'\)/)
   assert.doesNotMatch(expression.stderr, /##\[/)
 
   const inName = new Repository({ [UI]: 'export {}\n' })
@@ -497,6 +540,10 @@ test('the report cannot be read as a runner command', () => {
   const name = inName.ci()
   assertFails(name, ['error control-ui/a\\x0a::add-mask::b.tsx:1 web-no-app-local-table'])
   assert.doesNotMatch(name.stderr, /^\s*::/m)
+  assert.match(
+    name.stdout,
+    /^::error file=control-ui\/a%0A%3A%3Aadd-mask%3A%3Ab\.tsx,line=1,title=web-no-app-local-table::[^\n]*\n$/
+  )
 })
 
 test('a mistyped option fails instead of being ignored', () => {

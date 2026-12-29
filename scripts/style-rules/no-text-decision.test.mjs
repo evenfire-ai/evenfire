@@ -80,8 +80,16 @@ test('identifies a case by its expression, regardless of layout, quotes and comm
     'const a = err.message\n  // lower case\n  .toLowerCase()\n  .includes(\n    "expired",\n  )\n'
   )
   const [other] = check("const a = err.message.toLowerCase().includes('expired ')\n")
+  const [backticks] = check('const a = err.message.toLowerCase().includes(`expired`)\n')
+  assert.equal(backticks.key, oneLine.key)
   assert.equal(broken.key, oneLine.key)
   assert.notEqual(other.key, oneLine.key)
+})
+
+test('tells tagged templates apart by their raw text', () => {
+  const [digits] = check('const a = err.message.match(String.raw`\\d+`)\n')
+  const [letters] = check('const a = err.message.match(String.raw`d+`)\n')
+  assert.notEqual(digits.key, letters.key)
 })
 
 test('parses JSX', () => {
