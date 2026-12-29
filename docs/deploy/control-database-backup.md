@@ -198,9 +198,9 @@ allows.
        kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres && {
        kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
        PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres -o name) &&
-         [ -z "$PODS" ] && CLAIM_FREE=yes
+         [ -z "$PODS" ] && CLAIM_FREE="yes $KCTX"
      }
-     [ "$CLAIM_FREE" = yes ] && echo "OK: Postgres is stopped." || echo "STOP: see the errors above."
+     [ "$CLAIM_FREE" = "yes $KCTX" ] && echo "OK: Postgres is stopped." || echo "STOP: see the errors above."
    }
    ```
 
@@ -211,11 +211,11 @@ allows.
 
    The next block deletes the old claim and creates the new one. If the old claim was
    already being deleted, it only creates the new one. It does nothing in a shell
-   where the block before did not end with `OK`, or when it is run a second time,
-   which would delete the new claim:
+   where the block before did not end with `OK`, when `KCTX` has changed since then, or
+   when it is run a second time, which would delete the new claim:
 
    ```bash
-   [ "$CLAIM_FREE" = yes ] && CLAIM_FREE=no &&
+   [ "$CLAIM_FREE" = "yes $KCTX" ] && CLAIM_FREE=no &&
      kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data --ignore-not-found &&
      kubectl --context "$KCTX" create -f control-postgres-claim.json &&
      kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&

@@ -247,6 +247,9 @@ echo '--- second run ---'"
       "$BASH" -c "$first
 $KEEP_BLOCK
 $STOP_BLOCK
+KCTX=other-context
+$DELETE_BLOCK
+KCTX=fixture-context
 $DELETE_BLOCK
 $RESUME_BLOCK
 $STOP_BLOCK
@@ -263,6 +266,8 @@ $DELETE_BLOCK"
         ;;
     esac
   fi
+  ! grep -q -- '--context other-context' "$dir/cluster/calls" ||
+    fail "$name: the claim of another cluster was deleted"
   # The last two blocks ran again over the new claim.
   [ "$(grep -c 'delete pvc' "$dir/cluster/calls")" -le 1 ] || fail "$name: the new claim was deleted"
   [ -s "$dir/work/control-postgres-claim.json" ] || fail "$name: the saved claim is empty"
