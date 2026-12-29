@@ -769,11 +769,11 @@ http_request POST "${EXT_URL}/api/v1/workflows/${RECIPE_NS}/${RECIPE_TEAM_NAME}/
 if [[ "$HTTP_STATUS" == "201" ]]; then
   RUN_ID_2E_DIRECT=$(json_field "$HTTP_BODY" "o.id")
   [[ -n "$RUN_ID_2E_DIRECT" ]] || fail "Case 2e.8: direct team-grant trigger response missing id: $HTTP_BODY"
-  DIRECT_TEAM_RUN_COUNT=$(pg_psql "SELECT COUNT(*) FROM workflow_runs WHERE run_id='${RUN_ID_2E_DIRECT}' AND recipe_namespace='${RECIPE_NS}' AND recipe_name='${RECIPE_TEAM_NAME}' AND actor_type='user' AND team_id='${TEAM_GRANT_ID}';" 2>/dev/null | tr -d ' \n' || echo "0")
+  DIRECT_TEAM_RUN_COUNT=$(pg_psql "SELECT COUNT(*) FROM workflow_runs WHERE run_id='${RUN_ID_2E_DIRECT}' AND recipe_namespace='${RECIPE_NS}' AND recipe_name='${RECIPE_TEAM_NAME}' AND actor_type='user' AND team_id IS NULL AND usage_team_id IS NULL;" 2>/dev/null | tr -d ' \n' || echo "0")
   if [[ "$DIRECT_TEAM_RUN_COUNT" == "1" ]]; then
-    pass "Case 2e.8: direct-user-session Team B grant created a user run with Team B context"
+    pass "Case 2e.8: direct-user-session Team B grant created a user run that carries no team"
   else
-    fail "Case 2e.8: expected direct team run ${RUN_ID_2E_DIRECT} to carry Team B context"
+    fail "Case 2e.8: expected direct team-grant run ${RUN_ID_2E_DIRECT} to carry no team"
   fi
 else
   fail "Case 2e.8: direct-user-session Team B trigger expected HTTP 201, got $HTTP_STATUS: $HTTP_BODY"

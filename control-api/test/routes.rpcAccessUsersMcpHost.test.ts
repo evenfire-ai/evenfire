@@ -195,7 +195,7 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
     svc.getTeamAgents.mockReset()
   })
 
-  it('authorizes once, derives identity from verified claims, and records the binding', async () => {
+  it('authorizes once, derives identity from verified claims, and records the binding without a team', async () => {
     const userId = '00000000-0000-4000-8000-000000000001'
     const teamId = '00000000-0000-4000-8000-000000000002'
     svc.getUserAgents.mockResolvedValue({ userId, agentNames: ['host-a'] })
@@ -229,7 +229,7 @@ describe('POST /rpc/access/users/:userId/mcp-hosts/:hostRef — atomic access an
       identityIssuer: expect.any(String),
       actorHumanSub: userId,
       userId,
-      teamId,
+      teamId: null,
     })
   })
 

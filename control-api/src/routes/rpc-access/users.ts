@@ -75,10 +75,14 @@ function denyHostAccess(
 }
 
 /**
- * Signs the Host edge assertion for an authorized V1 Host access. Every claim comes from the
- * verified RPC token or from the authorized connection; the lifetime ends no later than the
- * token. Returns null, after answering 401 as for an expired token, when the token ends in the
- * second of issue.
+ * Signs the Host edge assertion for an authorized V1 Host access. Every claim but the team comes
+ * from the verified RPC token or from the authorized connection; the lifetime ends no later than
+ * the token. Returns null, after answering 401 as for an expired token, when the token ends in
+ * the second of issue.
+ *
+ * The team is always null, even for a team token: the Host attributes usage to this claim, and
+ * the session's team only says which team the user signed in with, not on whose behalf they act.
+ * rpc-proxy must send no team header either, because the Host refuses a pair that differs.
  */
 function issueV1HostEdgeAssertion(
   res: Response,
@@ -91,7 +95,7 @@ function issueV1HostEdgeAssertion(
       sub: claims.sub,
       host: `${config.hostsNamespace}/${connection.hostRef}`,
       expBound: claims.exp,
-      fields: { teamId: claims.teamId, scopes: claims.scopes },
+      fields: { teamId: null, scopes: claims.scopes },
     })
   } catch (error) {
     if (!(error instanceof HostEdgeAssertionBindingError)) throw error
@@ -296,7 +300,7 @@ export function createRpcAccessUsersRouter(
             identityIssuer: config.rpcJwtIssuer,
             actorHumanSub: claims.sub,
             userId: claims.sub,
-            teamId: claims.teamId,
+            teamId: null,
           },
           bindingBudgetMs
         )

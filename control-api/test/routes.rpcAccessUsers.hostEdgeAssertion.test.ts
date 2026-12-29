@@ -117,7 +117,7 @@ afterEach(() => {
 })
 
 describe('V1 Host access route issues a Host edge assertion', () => {
-  it('returns the connection and an assertion whose claims come from the verified token and the authorized Host', async () => {
+  it('returns the connection and an assertion whose claims come from the verified token and the authorized Host, without the team of the token', async () => {
     const { app, gateway } = buildApp()
     const rpcToken = token()
     const verified = verifyRpcAccessToken(rpcToken)!
@@ -145,10 +145,11 @@ describe('V1 Host access route issues a Host edge assertion', () => {
       jti: expect.stringMatching(UUID_V4),
       iat: expect.any(Number),
       exp: Math.min(payload.iat! + 300, verified.exp),
-      teamId: TEAM_ID,
+      teamId: null,
       scopes: verified.scopes,
     })
-    // Witness: the route authorized the request once.
+    // Witnesses: the token named a team, and the route authorized the request once.
+    expect(verified.teamId).toBe(TEAM_ID)
     expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
     expect(gateway.listResource).toHaveBeenCalledTimes(1)
   })
@@ -169,7 +170,7 @@ describe('V1 Host access route issues a Host edge assertion', () => {
           iss: config.rpcJwtIssuer,
           host: `${config.hostsNamespace}/${HOST_REF}`,
           sub: USER_ID,
-          teamId: TEAM_ID,
+          teamId: null,
           requiredScope: 'host:status:read',
         },
         Math.floor(Date.now() / 1000)
@@ -191,7 +192,7 @@ describe('V1 Host access route issues a Host edge assertion', () => {
       iss: config.rpcJwtIssuer,
       host: `${config.hostsNamespace}/${HOST_REF}`,
       sub: USER_ID,
-      teamId: TEAM_ID,
+      teamId: null,
       requiredScope: 'host:status:read',
     }
     // Liveness witness: the same payload passes on a Host clock equal to the issuer clock.
@@ -259,7 +260,7 @@ describe('V1 Host access route issues a Host edge assertion', () => {
     const payload = verifyAsHost(response.body.edgeAssertion)
     expect(payload).toMatchObject({
       sub: USER_ID,
-      teamId: TEAM_ID,
+      teamId: null,
       scopes: ['host:status:read'],
       host: `${config.hostsNamespace}/${HOST_REF}`,
     })
@@ -318,7 +319,7 @@ describe('V1 Host access route (POST, direct-run binding) issues a Host edge ass
       v: 1,
       sub: USER_ID,
       host: `${config.hostsNamespace}/${HOST_REF}`,
-      teamId: TEAM_ID,
+      teamId: null,
     })
     expect(bindingService.bind).toHaveBeenCalledTimes(1)
   })

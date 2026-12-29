@@ -10,9 +10,11 @@
  * window is idempotent: GROUP BY produces the same dimension row, and
  * EXCLUDED.* overwrites the prior aggregate.
  *
- * The 5-min rollup is the only tier that resolves `team_id`. New events carry
- * the effective team snapshot in `usage_events.team_id`; context-bound channel
- * usage can still resolve through `context_ref -> team_contexts`. Workflow
+ * The 5-min rollup is the only tier that resolves `team_id`. An event that
+ * carries a team in `usage_events.team_id` keeps it; an event without one,
+ * whatever its source (channel, Desktop chat, cron, a workflow run without a
+ * team), takes the canonical team of its Context through
+ * `context_ref -> team_contexts`, or none if the Context has no team. Workflow
  * usage must carry the canonical run_id prefix in `task_id`, but rollup does
  * not infer ownership from mutable actor/team membership.
  * Once resolved at that tier, hourly/daily rollups carry the `team_id` forward

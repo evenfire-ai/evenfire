@@ -186,7 +186,7 @@ describe('RPC signed identity validation', () => {
           hostRef: HOST_REF,
           actorHumanSub: 'user-1',
           userId: 'user-1',
-          teamId: claims.teamId,
+          teamId: null,
         })
       )
       expect(directory.getCurrentTeam).toHaveBeenCalledTimes(name === 'user' ? 0 : 2)

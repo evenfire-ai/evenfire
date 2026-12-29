@@ -495,13 +495,17 @@ export async function triggerWorkflow(params: {
     }
   }
 
+  // Without an approval, a V1 run belongs to no team: its team would be the one
+  // the user signed in with. A V2 run keeps the team of its selected path, which
+  // is also its authority: resuming it requires the same team on the run.
+  const carriesNoTeam = caller.kind === 'user-session' && caller.session.contract === 'v1'
   try {
     const result = await createRun({
       recipe_namespace: ns,
       recipe_name: name,
       actor_type: dbActorType,
-      team_id: teamId,
-      usage_team_id: usageTeamId,
+      team_id: carriesNoTeam ? null : teamId,
+      usage_team_id: carriesNoTeam ? null : usageTeamId,
       actor_id: principalId,
       idempotency_key: idempotencyKey,
       trigger_source: triggerSource,

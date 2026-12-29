@@ -5,6 +5,7 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { resolve as resolvePath } from 'node:path'
 import request from 'supertest'
 import {
   HOST_EDGE_ASSERTION_AUDIENCE,
@@ -13,6 +14,7 @@ import {
   HOST_EDGE_ASSERTION_JWT_TYPE,
   HOST_EDGE_RPC_PROXY_ROUTE_SCOPES,
   type HostEdgeRpcProxyRoute,
+  validateHostEdgeAssertionClaims,
 } from '@clerum/action-context-contracts'
 import {
   type GateAnswer,
@@ -20,7 +22,7 @@ import {
   gateAnswer,
   responseFromGateAnswer,
 } from '../../test/support/internalServiceGateAnswers.js'
-import { producerBudgetMs } from '../../test/support/producerChild.js'
+import { producerBudgetMs, runProducerChild } from '../../test/support/producerChild.js'
 import { config } from '../config.js'
 import { apiErrorHandler } from '../errorHandler.js'
 import { createRpcRouter } from '../routes/rpc.js'
@@ -444,7 +446,7 @@ describe('V1 Host requests carry the control-api edge assertion', () => {
     }
   )
 
-  it('sends the assertion together with the clear edge headers an older Host still reads', async () => {
+  it('sends the assertion together with the clear edge headers, and no team', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes(['host:status:read']))
 
     await send(ROUTE_SCOPE_ROWS[0]!)
@@ -454,9 +456,10 @@ describe('V1 Host requests carry the control-api edge assertion', () => {
       [HOST_EDGE_ASSERTION_HEADER]: edgeAssertion,
       'x-clerum-edge-caller': 'rpc-proxy',
       'x-clerum-edge-user-id': USER_ID,
-      'x-clerum-edge-team-id': 'team-1',
+      'x-clerum-edge-access-scope': 'user',
       'x-clerum-edge-host-ref': 'chatllm',
     })
+    expect(hostCalls[0]!.headers['x-clerum-edge-team-id']).toBeUndefined()
     expect(hostCalls[0]!.headers['x-service-token']).toBeUndefined()
     expect(hostCalls[0]!.headers['authorization']).toBeUndefined()
   })
@@ -1016,7 +1019,7 @@ function signEdgeAssertion(expSeconds: number, scopes: string[]): string {
       jti: randomUUID(),
       iat: Math.floor(Date.now() / 1000),
       exp: expSeconds,
-      teamId: 'team-1',
+      teamId: null,
       scopes,
     },
     EDGE_KEYS.privateKey,
@@ -1670,4 +1673,106 @@ describe('V1 re-resolve outcome', () => {
       }
     }
   )
+})
+
+// The RPC token names a team and the assertion is the one control-api's real
+// route issues for that token. The verdict is the shared claim validator the
+// Host runs, given the headers it received, as the Host edge guard calls it.
+describe('a user with a team is accepted by the Host', () => {
+  const TEAM_USER = '44444444-4444-4444-8444-444444444444'
+  const TEAM = '55555555-5555-4555-8555-555555555555'
+  const GUARDED_ROWS = FIRST_RESOLVE_ROWS.filter(
+    row => row.hostPath !== null && row.label !== 'health'
+  )
+  let issuedForTeamUser: Record<string, unknown> & { edgeAssertion: string }
+
+  beforeAll(async () => {
+    const repositoryRoot = resolvePath(process.cwd(), '..')
+    const stdout = await runProducerChild(
+      resolvePath(repositoryRoot, 'rpc-proxy/node_modules/.bin/tsx'),
+      resolvePath(
+        repositoryRoot,
+        'control-api/test/fixtures/emitRpcHostAccessEdgeAssertionFixture.ts'
+      ),
+      [
+        JSON.stringify({
+          userId: TEAM_USER,
+          hostRef: 'chatllm',
+          accessScope: 'team',
+          teamId: TEAM,
+          scopes: [...new Set(GUARDED_ROWS.map(row => row.scope))],
+        }),
+      ],
+      {
+        cwd: repositoryRoot,
+        env: { ...process.env, CONTROL_API_HOSTS_NAMESPACE: config.hostNamespace },
+      }
+    )
+    issuedForTeamUser = JSON.parse(stdout).hostAccess
+  }, producerBudgetMs(1))
+
+  function teamUserClaims(scopes: string[]) {
+    return { ...claimsWithScopes(scopes), sub: TEAM_USER, teamId: TEAM }
+  }
+
+  function hostVerdict(call: HostCall, requiredScope: string) {
+    return validateHostEdgeAssertionClaims(
+      jwt.decode(call.headers[HOST_EDGE_ASSERTION_HEADER]!),
+      {
+        v: 1,
+        iss: 'control-api',
+        host: `${config.hostNamespace}/chatllm`,
+        sub: call.headers['x-clerum-edge-user-id']!,
+        teamId: call.headers['x-clerum-edge-team-id'] ?? null,
+        requiredScope,
+      },
+      Math.floor(Date.now() / 1000)
+    )
+  }
+
+  it.each(GUARDED_ROWS)('$label: on the first resolve', async row => {
+    authTokenMock.verifyRpcToken.mockReturnValue(teamUserClaims([row.scope]))
+    controlApiBody = issuedForTeamUser
+
+    await sendUntilHostCall(row)
+
+    expect(hostCalls).toHaveLength(1)
+    expect(hostCalls[0]!.path).toBe(row.hostPath)
+    expect(hostVerdict(hostCalls[0]!, row.scope)).toEqual({ ok: true })
+    expect(hostCalls[0]!.headers['x-clerum-edge-team-id']).toBeUndefined()
+    expect(hostCalls[0]!.headers['x-clerum-edge-access-scope']).toBe('user')
+  })
+
+  describe('after a re-resolve near the assertion exp', () => {
+    const originalWakeMaxHoldMs = config.wakeMaxHoldMs
+
+    beforeEach(() => {
+      config.wakeMaxHoldMs = 3_000
+      controlApiBody = {
+        ...issuedForTeamUser,
+        edgeAssertion: signEdgeAssertion(nearExpSeconds(), []),
+      }
+      controlApiHostAccessAnswer = firstResolveThen(() => jsonResponse(200, issuedForTeamUser))
+      hostAnswer = hostDownThen(() => jsonResponse(200, {}))
+    })
+
+    afterEach(() => {
+      config.wakeMaxHoldMs = originalWakeMaxHoldMs
+    })
+
+    it.each(V1_WAKE_ROWS)('$label', async row => {
+      authTokenMock.verifyRpcToken.mockReturnValue(teamUserClaims([row.scope, 'host:wake:write']))
+
+      const res = await send(row)
+
+      expect(res.status).toBe(200)
+      expect(hostAccessCalls()).toHaveLength(2)
+      expect(hostCalls).toHaveLength(2)
+      const retry = hostCalls[1]!
+      expect(retry.headers[HOST_EDGE_ASSERTION_HEADER]).toBe(issuedForTeamUser.edgeAssertion)
+      expect(hostVerdict(retry, row.scope)).toEqual({ ok: true })
+      expect(retry.headers['x-clerum-edge-team-id']).toBeUndefined()
+      expect(retry.headers['x-clerum-edge-access-scope']).toBe('user')
+    })
+  })
 })

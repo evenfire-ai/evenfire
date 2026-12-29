@@ -20,8 +20,8 @@ function unexpectedCall(name: string): never {
 
 /**
  * Stands for rpc-proxy's call to the V1 Host access route: it signs a real RPC access token,
- * sends it through the real router and its token middleware, and prints the route's 200 body,
- * whose `edgeAssertion` is the assertion control-api issues for the Host.
+ * sends it through the real router and its token middleware, and prints that token and the
+ * route's 200 body, whose `edgeAssertion` is the assertion control-api issues for the Host.
  */
 async function main(): Promise<void> {
   installControlApiJwtTestKeys()
@@ -71,7 +71,7 @@ async function main(): Promise<void> {
   if (response.status !== 200) {
     throw new Error(`V1 Host access route answered ${response.status}`)
   }
-  process.stdout.write(`${JSON.stringify(response.body)}\n`)
+  process.stdout.write(`${JSON.stringify({ rpcAccessToken, hostAccess: response.body })}\n`)
 }
 
 void main()
