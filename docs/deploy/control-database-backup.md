@@ -119,8 +119,8 @@ owner of the deployment decides and records the actual values.
 ## Restore for real
 
 > **Not rehearsed yet.** These steps have not been run against a cluster. Only
-> the database commands of step 3 were run, against local containers. Treat the
-> rest as a plan until a restore drill confirms it.
+> the commands of step 3 that restore the roles and the database were run, against
+> local containers. Treat the rest as a plan until a restore drill confirms it.
 
 A restore returns the database to the moment of the backup:
 
@@ -410,6 +410,27 @@ volume](#go-back-to-the-old-volume).
      echo "STOP: the database is NOT restored. Do not go on to step 4."
    fi
    ```
+
+   After `STOP`, repair what the errors name and run this block again. It removes what
+   the failed try left. After `OK`, compare the database with the manifest, before
+   step 4 changes it:
+
+   ```bash
+   {
+     KEYS='^(newest_migration|users_rows|control_admin_users_rows|schema_migrations_rows)='
+     WANTED=$(grep -E "$KEYS" "$BACKUP/manifest.txt" | sort)
+     FOUND=$(bash -c '. deploy/scripts/lib/control-db-backup.sh && printf "%s\n" "$FACTS_SQL"' |
+       pg 'psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' | sort)
+     if [ -n "$WANTED" ] && [ "$FOUND" = "$WANTED" ]; then
+       echo "OK: the database matches the manifest."
+     else
+       printf 'STOP: they differ.\nManifest:\n%s\nDatabase:\n%s\n' "$WANTED" "$FOUND"
+     fi
+   }
+   ```
+
+   Go on only after `OK`. After `STOP`, run the block before this one again. If the
+   database still differs, [go back to the old volume](#go-back-to-the-old-volume).
 
 4. If the release that is deployed is newer than the backup, meaning it has
    migrations after the manifest's `newest_migration`, apply them now with
