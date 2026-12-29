@@ -2401,7 +2401,8 @@ export class AgentStateMachine extends EventEmitter {
         }
 
         // Processing branch: executor's run() is in flight (in the tool-use
-        // loop, or before its turn starts). run()'s finally block handles activeExecutors.delete after the loop exits.
+        // loop, or before its turn starts). run()'s finally block handles
+        // activeExecutors.delete once it settles.
         // The turn's helper cards are withdrawn first, with no next card.
         this.helperApprovalBroker.withdrawTurn(ev.taskId, 'cancel')
         executor.abort()
