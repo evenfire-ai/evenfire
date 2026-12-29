@@ -403,7 +403,9 @@ describe('RecipeStatusContent — failure analysis', () => {
     expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
     expect(screen.getByText(message)).toBeInTheDocument()
     expect(
-      screen.getByText('Check the coordinator and mcp-host logs for the full error trace.')
+      screen.getByText(
+        'Start with the error above and the recipe spec. If the run started, check the coordinator and mcp-host logs.'
+      )
     ).toBeInTheDocument()
     expect(debugCommands()).toEqual([
       'kubectl --context=<context> -n sandbox-recipes get workflowrecipe -l clerum.io/parent-recipe=test-recipe --sort-by=.metadata.creationTimestamp',
