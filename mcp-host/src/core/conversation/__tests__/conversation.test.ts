@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { logger } from '../../../logger'
 import { type SessionKey, serializeSessionKey } from '../../../session/types'
 import { ConversationError } from '../../errors'
 import { UnifiedApprovalGateController } from '../../extensions/mcpApprovalGateController'
@@ -688,6 +689,35 @@ describe('cancelTurn (BUG-9)', () => {
     expect(conv.pending_approval).toBeUndefined()
     const lastTurn = conv.turns[conv.turns.length - 1]
     expect(lastTurn.response).toBe('[Task cancelled by user before completion]')
+  })
+
+  it('logs a failed cancel write with the task, session and request ids', async () => {
+    const cm = new ConversationManager()
+    const conv = await cm.getOrCreate('user-1')
+    await cm.startTurn(conv, 'use a tool', 'test-task')
+    await cm.suspendForApproval(conv, {
+      request_id: 'r1',
+      tool_name: 't',
+      tool_call_id: 'c1',
+      parameters: {},
+      description: '',
+      context_snapshot: [],
+    })
+    const failure = new Error('injected cancel failure')
+    const save = vi.spyOn(cm.getStore(), 'persistTurnCancel').mockRejectedValueOnce(failure)
+    const errors = vi.spyOn(logger, 'error')
+
+    cm.cancelTurn(conv, 'test-task')
+
+    expect(conv.state).toBe(ConversationState.Idle)
+    expect(save).toHaveBeenCalledWith(conv, 'r1')
+    await vi.waitFor(() =>
+      expect(errors).toHaveBeenCalledWith(
+        { err: failure, taskId: 'test-task', sessionId: conv.id, requestId: 'r1' },
+        expect.any(String)
+      )
+    )
+    errors.mockRestore()
   })
 
   it('cancelTurnBySessionKey is no-op on unknown session key', () => {

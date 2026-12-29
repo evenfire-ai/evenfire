@@ -557,7 +557,15 @@ export class ConversationManager {
       currentTurn.response = '[Task cancelled by user before completion]'
       currentTurn.completed_at = new Date()
     }
-    void this.store.persistTurnCancel(conversation, pendingRequestId)
+    // Nothing awaits this write, so a failure is logged here with its ids.
+    void Promise.resolve(this.store.persistTurnCancel(conversation, pendingRequestId)).catch(
+      err => {
+        logger.error(
+          { err, taskId, sessionId: conversation.id, requestId: pendingRequestId },
+          'Failed to save a cancelled turn'
+        )
+      }
+    )
   }
 
   /**
