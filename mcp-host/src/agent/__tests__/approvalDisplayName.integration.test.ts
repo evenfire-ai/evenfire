@@ -229,6 +229,7 @@ function sessionRoutes(manager: ConversationManager) {
     redactTitle: text => text,
     redactToolError: (_tool, text) => text,
     approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
+    openHelperCard: () => undefined,
     sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
   })
 }

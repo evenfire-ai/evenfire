@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
+import { CHALLENGE_CODE_UNAVAILABLE } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 
 const identityServiceMock = vi.hoisted(() => ({
   confirmMediumChallenge: vi.fn(),
@@ -21,6 +22,7 @@ const providerEventMock = vi.hoisted(() => ({
 }))
 
 const telegramTargetMock = vi.hoisted(() => ({
+  CHALLENGE_CODE_UNAVAILABLE: 'challenge_code_unavailable',
   createTelegramProviderEventChallenge: vi.fn(),
   listTelegramApprovalTargets: vi.fn(),
 }))
@@ -38,6 +40,7 @@ const teamsTargetMock = vi.hoisted(() => ({
 }))
 
 const linkSessionMock = vi.hoisted(() => ({
+  LINK_SESSION_CODE_UNAVAILABLE: 'link_session_code_unavailable',
   createMediumLinkSession: vi.fn(),
 }))
 const identityRevocationMock = vi.hoisted(() => ({
@@ -182,6 +185,19 @@ describe('external workflow approval medium routes', () => {
       userId: 'user-1',
       targetId: 'telegram:target',
     })
+  })
+
+  it('answers 503 challenge_code_unavailable when no code can be issued', async () => {
+    telegramTargetMock.createTelegramProviderEventChallenge.mockRejectedValueOnce(
+      new Error(CHALLENGE_CODE_UNAVAILABLE)
+    )
+
+    await request(makeApp())
+      .post('/external/workflow-approval-mediums/challenges')
+      .send({ medium: 'telegram', targetId: 'telegram:target' })
+      .expect(503, { error: 'challenge_code_unavailable' })
+
+    expect(telegramTargetMock.createTelegramProviderEventChallenge).toHaveBeenCalledTimes(1)
   })
 
   it('rejects Telegram link sessions because Telegram verification must be target-scoped', async () => {

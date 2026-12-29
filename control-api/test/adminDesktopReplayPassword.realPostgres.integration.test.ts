@@ -12,6 +12,7 @@ import {
   createSilentInvitationForTeams,
   setInvitationPasswordForUser,
 } from '../src/services/directory/index.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -74,7 +75,7 @@ function app(): express.Express {
   const a = express()
   a.set('trust proxy', 1)
   a.use(express.json())
-  a.use(createAdminAuthRouter())
+  a.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const message = err instanceof Error ? err.message : 'unknown route failure'
@@ -225,7 +226,7 @@ describeRealPostgres('control admin completion desktop password on real PostgreS
     }).then(response => response)
     await validationStarted.promise
 
-    const concurrent = await acceptInvitationById(pair.email, pair.desktopInvitationId)
+    const concurrent = await acceptInvitationById([], pair.email, pair.desktopInvitationId)
     if ('error' in concurrent) throw new Error(concurrent.error)
     const userId = concurrent.data.userId
     await expect(

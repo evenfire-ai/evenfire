@@ -343,7 +343,7 @@ spec:
         matchLabels:
           app: control-api
 ---
-# ─── L2: control-api → external OAuth (Google token validation) ───────────────
+# ─── L2: control-api → external OAuth/OIDC providers ─────────────────────────
 # OAuth/OIDC endpoints can resolve to dynamic public IPs. This policy allows
 # public internet only. The ipBlock.except list below is not a hardcoded provider
 # allowlist; it excludes private, metadata, link-local, loopback, documentation,

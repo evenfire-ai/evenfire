@@ -213,14 +213,6 @@ const bumpEvents = {
       if (model.active !== null) signIn(model)
     },
   },
-  googleLogin: {
-    id: 'E14',
-    label: 'E14 Google login',
-    check: model => model.active !== null,
-    expect: () => ({ bump: true }),
-    act: real => real.harness.service.googleLogin('fake-google-id-token'),
-    next: signIn,
-  },
   restore: {
     id: 'E15',
     label: 'E15 session restore (getSessionState)',
@@ -539,7 +531,7 @@ describe('tier 0 baseline', () => {
           })
         }
       ),
-      { numRuns: 24, seed: 24112026 }
+      { numRuns: 24, seed: 22122026 }
     )
 
     // Coverage. Every reachable event ran, each conditional one was seen both bumping and not,
@@ -550,7 +542,6 @@ describe('tier 0 baseline', () => {
     expect([...bumpOutcomesSeen.keys()].sort()).toEqual(
       [
         'E13',
-        'E14',
         'E15',
         'E16',
         'E19',

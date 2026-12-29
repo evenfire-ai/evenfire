@@ -572,7 +572,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
   )
 
   it.each(workflowRecipesColumnPrincipals)(
-    'rejects unexpected $principal whole-table access and retains approved table profiles',
+    'rejects unexpected %s whole-table access and retains approved table profiles',
     async principal => {
       await ensureMigratedSchema()
       expect(runWorkflowRecipesRuntimeVerifier(connectionString)).toEqual({ passed: true })

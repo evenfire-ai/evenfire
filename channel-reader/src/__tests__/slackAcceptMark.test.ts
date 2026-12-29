@@ -10,6 +10,7 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -87,6 +88,7 @@ function slackAdapter(): ChannelAdapter & { deliverable: boolean } {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => adapter.deliverable,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'sent'),
     editMessage: vi.fn(async () => undefined),

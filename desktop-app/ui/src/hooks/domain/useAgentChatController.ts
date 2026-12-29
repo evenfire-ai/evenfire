@@ -1357,9 +1357,11 @@ export function useAgentChatController({
             break
           case 'schedule_reconcile':
             // §4.3: the FSM's reconcile order routes to the single-flight
-            // `reconcileChat` gate. Fires for events dispatched through THIS effects
-            // runner that emit `schedule_reconcile` — the `window 'online'` →
-            // BACK_ONLINE recovery above. The approval-decision path reconciles via
+            // `reconcileChat` gate. Fires for the events whose effects reach THIS
+            // runner and emit `schedule_reconcile`: the `window 'online'` →
+            // BACK_ONLINE recovery below, and a catalog row that shows a held
+            // card's task live without an approval (the chat list controller
+            // passes its effects here). The approval-decision path reconciles via
             // `decideApproval`'s own `reconcile` dep (approvalDecision.ts).
             void reconcileChatRef.current?.(chatKey, { reason: effect.reason })
             break
@@ -1941,6 +1943,7 @@ export function useAgentChatController({
       clearActiveChat,
       scrollChatToBottom,
       dispatchSession,
+      runSessionEffects,
       discardComposerDraft,
       getActiveChatId: () => activeChatVisibilityRef.current.activeChatId,
       getActiveChatKey: () => {

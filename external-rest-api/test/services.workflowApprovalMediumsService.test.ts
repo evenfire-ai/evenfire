@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { controlApiRequest, controlApiRequestWithStatus } from '../src/controlApiClient.js'
 import {
+  type ExternalChannelIdentityWithoutAccount,
   confirmWorkflowApprovalMediumChallenge,
   createWorkflowApprovalMediumChallenge,
   createWorkflowApprovalMediumLinkSession,
@@ -210,6 +211,26 @@ describe('workflowApprovalMediumsService', () => {
     vi.mocked(controlApiRequest).mockResolvedValueOnce(listed)
 
     await expect(listWorkflowApprovalMediums('session-token')).resolves.toEqual(listed)
+    expect(controlApiRequest).toHaveBeenCalledWith('GET', '/external/workflow-approval-mediums', {
+      userSessionToken: 'session-token',
+      query: { includeDisabled: undefined },
+    })
+  })
+
+  it("returns the person's Teams identities without an account row as control-api lists them", async () => {
+    // The field set of control-api's ExternalChannelIdentityWithoutAccount for a Teams identity:
+    // providerWorkspaceId holds the Teams tenant id, createdAt is an ISO 8601 string.
+    const teamsIdentity: ExternalChannelIdentityWithoutAccount = {
+      id: '22222222-3333-4444-8555-666666666666',
+      medium: 'teams',
+      providerWorkspaceId: '3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f',
+      createdAt: '2026-06-06T18:00:00.000Z',
+    }
+    const listed = { items: [], identities: [teamsIdentity] }
+    vi.mocked(controlApiRequest).mockResolvedValueOnce(listed)
+
+    await expect(listWorkflowApprovalMediums('session-token')).resolves.toEqual(listed)
+    expect(controlApiRequest).toHaveBeenCalledTimes(1)
     expect(controlApiRequest).toHaveBeenCalledWith('GET', '/external/workflow-approval-mediums', {
       userSessionToken: 'session-token',
       query: { includeDisabled: undefined },

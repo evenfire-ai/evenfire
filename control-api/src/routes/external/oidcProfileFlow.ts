@@ -2,6 +2,7 @@ import { type Request, type Response, Router } from 'express'
 import { createHash } from 'node:crypto'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
+import type { K8sGateway } from '../../k8s.js'
 import {
   createExternalClientRateLimiters,
   externalClientIp,
@@ -158,6 +159,7 @@ function defaultEngine(provider: Provider): OidcProtocolEngine {
  * unique-key conflict only when the PostgreSQL error code reaches it unchanged.
  */
 async function defaultSignInMember(
+  gateway: K8sGateway,
   proof: VerifiedOidcIdentityProof,
   provider: Provider
 ): Promise<OidcMemberSignInResult> {
@@ -168,6 +170,7 @@ async function defaultSignInMember(
     switch (context.kind) {
       case 'desktop_sign_in':
         return signInOidcMember({
+          gateway,
           proof,
           provider,
           policy,
@@ -190,6 +193,7 @@ async function defaultSignInMember(
     throw new Error('Profile UI session representation is unavailable')
   }
   return signInOidcMember({
+    gateway,
     proof,
     provider,
     policy,
@@ -314,11 +318,14 @@ function desktopSignInField(value: unknown): DesktopSignInField {
 }
 
 export function createExternalOidcProfileFlowRouter(
+  gateway: K8sGateway,
   dependencies: ExternalOidcProfileFlowDependencies = {}
 ): Router {
   const getProvider = dependencies.getProvider ?? defaultProvider
   const createEngine = dependencies.createEngine ?? defaultEngine
-  const signInMember = dependencies.signInMember ?? defaultSignInMember
+  const signInMember: SignInMember =
+    dependencies.signInMember ??
+    ((proof, provider) => defaultSignInMember(gateway, proof, provider))
   const writeDesktopSignInContext =
     dependencies.writeDesktopSignInContext ?? defaultWriteDesktopSignInContext
   // Built once for the route set: its bucket counts every request's check.

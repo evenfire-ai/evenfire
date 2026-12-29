@@ -37,7 +37,6 @@ const svc = vi.hoisted(() => ({
   getTeamContexts: vi.fn(),
   getUserAgents: vi.fn(),
   getUserContexts: vi.fn(),
-  googleLoginData: vi.fn(),
   listAllTeams: vi.fn(),
   listMembers: vi.fn(),
   listPendingInvitations: vi.fn(),
@@ -63,6 +62,13 @@ const svc = vi.hoisted(() => ({
 }))
 
 vi.mock('../src/services/directory/index.js', () => svc)
+
+const agentReads = vi.hoisted(() => ({ countActiveUsersWithoutAgent: vi.fn(async () => 7) }))
+
+vi.mock('../src/services/directory/agentAccess.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/directory/agentAccess.js')>()),
+  ...agentReads,
+}))
 
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
 
@@ -100,7 +106,16 @@ describe('routes/admin/agents — GET endpoints (regression coverage)', () => {
     })
   })
 
-  it('GET /admin/agents/:agentName/users returns listUsersByAgent result wrapped in items', async () => {
+  it('GET /admin/agents/:agentName/users fails when the members without the agent cannot be counted', async () => {
+    svc.listUsersByAgent.mockResolvedValue([])
+    agentReads.countActiveUsersWithoutAgent.mockRejectedValueOnce(new Error('db connection lost'))
+    const app = buildApp()
+    const res = await request(app).get('/admin/agents/chatllm/users').expect(500)
+    expect(svc.listUsersByAgent).toHaveBeenCalledOnce()
+    expect(res.body).not.toHaveProperty('items')
+  })
+
+  it('GET /admin/agents/:agentName/users returns the holders and the number of active members without the agent', async () => {
     svc.listUsersByAgent.mockResolvedValue([
       { id: 'u1', email: 'alice@example.com', name: 'Alice', displayName: null },
       { id: 'u2', email: 'bob@example.com', name: null, displayName: 'Bob' },
@@ -113,7 +128,9 @@ describe('routes/admin/agents — GET endpoints (regression coverage)', () => {
         { id: 'u1', email: 'alice@example.com', name: 'Alice', displayName: null },
         { id: 'u2', email: 'bob@example.com', name: null, displayName: 'Bob' },
       ],
+      activeMembersWithoutAgent: 7,
     })
+    expect(agentReads.countActiveUsersWithoutAgent).toHaveBeenLastCalledWith('chatllm')
   })
 
   it('GET /admin/agents/:agentName/teams returns listTeamsByAgent result wrapped in items', async () => {

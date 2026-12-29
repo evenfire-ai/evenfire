@@ -120,7 +120,7 @@ export interface ConversationSessionSummary {
   cache_read_tokens?: number
   cache_write_tokens?: number
   cacheTokensReported?: boolean
-  /** Server-authoritative session title (spec 15). `undefined` until turn 1. */
+  /** Server-authoritative session title (spec 15). `undefined` until a turn sets the auto-title or a rename. */
   title?: string
   /** Stored `sessions.approval_mode`. Not the ceiling, cap, or effective mode. */
   approvalMode?: ApprovalMode
@@ -329,8 +329,11 @@ export interface ConversationStore {
    *  caller MUST await before ACKing the client; the in-memory store stays a
    *  sync no-op. */
   persistTurnComplete(conv: Conversation, response: string): Promise<void> | void
-  /** Called when a turn is cancelled (synthetic response injected). */
-  persistTurnCancel(conv: Conversation): Promise<void> | void
+  /** Called when a turn is cancelled (synthetic response injected). Durable
+   *  stores delete the `pendingRequestId` approval row, when one is given, in
+   *  the same transaction as the cancel message and the state flip; the
+   *  in-memory store stays a sync no-op. */
+  persistTurnCancel(conv: Conversation, pendingRequestId?: string): Promise<void> | void
   /** Called when a turn fails (no response written). */
   persistTurnFail(conv: Conversation): Promise<void> | void
   /** Called when a tool call records a result. */
@@ -404,6 +407,10 @@ export interface ConversationStore {
     requestId: string,
     decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void>
+  /** Sync write-through of the denial list alone. Unlike `persistApprovalResolved`
+   *  it leaves the active task id, the trace context and the pending approval row
+   *  as they are, because the turn it belongs to is still running. */
+  persistDeniedTools(conv: Conversation): Promise<void>
 
   /** Migration 020 — durable channel attachment ops and the atomic end of an obsolete session. */
   insertChannelAttachment?(
@@ -586,7 +593,7 @@ export class InMemoryConversationStore implements ConversationStore {
   persistTurnComplete(_conv: Conversation, _response: string): void {
     /* no-op */
   }
-  persistTurnCancel(_conv: Conversation): void {
+  persistTurnCancel(_conv: Conversation, _pendingRequestId?: string): void {
     /* no-op */
   }
   persistTurnFail(_conv: Conversation): void {
@@ -656,6 +663,10 @@ export class InMemoryConversationStore implements ConversationStore {
     _requestId: string,
     _decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void> {
+    /* no-op */
+  }
+
+  async persistDeniedTools(_conv: Conversation): Promise<void> {
     /* no-op */
   }
 

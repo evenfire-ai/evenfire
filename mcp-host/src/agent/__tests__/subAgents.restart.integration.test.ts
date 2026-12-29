@@ -1,14 +1,20 @@
 /**
- * Helper sub-agents stage 1, spec test 18: a Host that dies with a helper
- * running leaves nothing a reboot could resume. The real state machine runs a
- * real spawn on the SQLite store; pod A is abandoned without stop(), and pod B
- * boots on the same database.
+ * Helper sub-agents, spec tests 18 (stage 1) and 40 (stage 2): a Host that
+ * dies with a helper running, or with a helper card open, leaves nothing a
+ * reboot could resume. The real state machine runs a real spawn on the SQLite
+ * store; pod A is abandoned without stop(), and pod B boots on the same
+ * database.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import * as path from 'node:path'
 import { config as appConfig } from '../../config'
 import { WITHHELD_RESULT_TEXT } from '../../subAgents/limits'
-import { type SubAgentHarness, createSubAgentHarness, spawnCall } from './helpers/subAgentHarness'
+import {
+  HARNESS_SENDER,
+  type SubAgentHarness,
+  createSubAgentHarness,
+  spawnCall,
+} from './helpers/subAgentHarness'
 
 const savedApproval = appConfig.enableApproval
 let harness: SubAgentHarness | undefined
@@ -87,4 +93,68 @@ it('[18] abandoned with a helper blocked: stored state is processing; after reop
   await new Promise(resolve => setTimeout(resolve, 100))
   expect(harness.toolSpy('jira__search').count).toBe(0)
   expect(harness.modelCalls.filter(c => c.key === 'HK-restart')).toHaveLength(2)
+})
+
+it('[40] abandoned with a helper card open: before the restart the stored state is processing and the card is visible; after reopen and bootstrap zero pending_approvals rows, getPendingApprovals() empty, an allow of the old request id is approval_not_pending, the tool spy is 0, and the session is idle with the synthetic error', async () => {
+  harness = createSubAgentHarness({
+    channelType: 'rpc',
+    mode: 'auto',
+    store: 'sqlite',
+    // Stage 2: the helper's connector call shows a card on this Desktop turn.
+    subAgents: { enabled: true, helperTimeoutMs: 300_000, helperApprovalCards: true },
+    mcpTools: [{ name: 'jira__create', server: 'jira' }],
+    script: {
+      parent: [spawnCall([{ task: 'HK-restart-card file the issue', label: 'card' }]), 'unused'],
+      helpers: {
+        'HK-restart-card': [
+          [{ id: 'restart-card', name: 'jira__create', arguments: { query: 'open' } }],
+          'unused',
+        ],
+      },
+    },
+  })
+  const dbA = harness.storeHandle!.worker.db
+  const state = (db: typeof dbA) =>
+    (
+      db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(harness!.sessionKey) as
+        | { state: string }
+        | undefined
+    )?.state
+  const rows = (db: typeof dbA) =>
+    (db.prepare('SELECT COUNT(*) AS n FROM pending_approvals').get() as { n: number }).n
+  // The turn never settles: its helper waits on the card when the Host dies.
+  const started = await harness.startTurn()
+  const card = await harness.waitForCard(started.taskId)
+
+  // Control: the card is visible and the stored session is processing.
+  expect(harness.agent.getPendingApprovals().map(p => p.requestId)).toEqual([card.requestId])
+  expect(
+    harness.progressEvents.filter(
+      e => e.type === 'suspended' && e.data?.requestId === card.requestId
+    )
+  ).toHaveLength(1)
+  await vi.waitFor(() => expect(state(dbA)).toBe('processing'), { timeout: 5000 })
+  expect(rows(dbA)).toBe(0)
+  expect(harness.toolSpy('jira__create').count).toBe(0)
+
+  const { agent: podB, store } = await harness.abandonAndReopen()
+  const dbB = store.worker.db
+  expect(path.resolve(dbB.name)).toBe(path.resolve(dbA.name))
+  expect(rows(dbB)).toBe(0)
+  expect(podB.getPendingApprovals()).toEqual([])
+  // The old request id is not decidable on the rebooted Host.
+  expect(
+    await podB.handleApproval(HARNESS_SENDER, card.requestId, false, 'rpc', 'fixture-host')
+  ).toEqual(expect.objectContaining({ success: false, code: 'approval_not_pending' }))
+  expect(state(dbB)).toBe('idle')
+  const last = dbB
+    .prepare(
+      `SELECT m.role, m.content FROM messages m JOIN sessions s ON s.id = m.session_id
+        WHERE s.session_key = ? ORDER BY m.ordinal DESC LIMIT 1`
+    )
+    .get(harness.sessionKey) as { role: string; content: string }
+  expect(last).toEqual({ role: 'assistant', content: '[Task interrupted by server restart]' })
+  await new Promise(resolve => setTimeout(resolve, 100))
+  expect(harness.toolSpy('jira__create').count).toBe(0)
+  expect(harness.modelCalls.filter(c => c.key === 'HK-restart-card')).toHaveLength(1)
 })

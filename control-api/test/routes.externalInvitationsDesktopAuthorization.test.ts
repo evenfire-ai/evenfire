@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const flow = vi.hoisted(() => ({
   validateInvitationFlowToken: vi.fn(),
@@ -84,7 +85,7 @@ function accountRow(overrides: Record<string, unknown> = {}): Record<string, unk
 function app(): express.Express {
   const value = express()
   value.use(express.json())
-  value.use(createExternalInvitationsRouter())
+  value.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
   return value
 }
 

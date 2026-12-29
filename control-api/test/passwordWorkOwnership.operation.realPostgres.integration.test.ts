@@ -113,7 +113,7 @@ realPg('password-work operation preservation on PostgreSQL 16', () => {
       purpose: 'admin_desktop_access',
     })
     const result = await withMemberPasswordWorkLease(async lease => {
-      const accepted = await acceptInvitationForEmail(email, invitation.token, invitation.id)
+      const accepted = await acceptInvitationForEmail([], email, invitation.token, invitation.id)
       if (!('data' in accepted)) throw new Error('fixture acceptance failed')
       expect(await ownerCount()).toBe(1)
       return setInvitationPasswordForUser(

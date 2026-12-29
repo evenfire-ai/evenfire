@@ -15,6 +15,18 @@ import {
   applyDeliveryClaimedMedium,
 } from './migrations/deliveryClaimedMedium.js'
 import {
+  EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
+  applyExternalChannelExclusions,
+} from './migrations/externalChannelExclusions.js'
+import {
+  EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
+  applyExternalChannelLinkRevalidation,
+} from './migrations/externalChannelLinkRevalidation.js'
+import {
+  EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
+  applyExternalChannelRefusedMessages,
+} from './migrations/externalChannelRefusedMessages.js'
+import {
   EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
   applyExternalChannelRememberedSenders,
 } from './migrations/externalChannelRememberedSenders.js'
@@ -41,9 +53,17 @@ import {
   applyNotificationPreferredMediumAllowsTeams,
 } from './migrations/notificationPreferredMediumAllowsTeams.js'
 import {
+  WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+  applyWorkflowApprovalLinkCodeLimits,
+} from './migrations/workflowApprovalLinkCodeLimits.js'
+import {
   WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
   applyWorkflowApprovalLinkCodeUnique,
 } from './migrations/workflowApprovalLinkCodeUnique.js'
+import {
+  WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
+  applyWorkflowApprovalMediumDirectoryUserId,
+} from './migrations/workflowApprovalMediumDirectoryUserId.js'
 import { rootLogger } from './observability/logger.js'
 import {
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
@@ -1151,7 +1171,14 @@ export async function applyWorkflowRunCompletedNotificationTrigger(db: DbClient)
                 THEN 'Workflow ' || NEW.recipe_name || ' completed.'
               ELSE 'Workflow ' || NEW.recipe_name || ' finished with status ' || NEW.phase || '.'
             END
-          ),
+          ) || CASE
+            WHEN NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,serviceUrl}', '') IS NOT NULL
+              THEN jsonb_build_object(
+                'serviceUrl',
+                war.payload #>> '{metadata,workflowTrigger,providerBinding,serviceUrl}'
+              )
+            ELSE '{}'::jsonb
+          END,
           'normal',
           'queued',
           NOW() + INTERVAL '7 days'
@@ -2325,9 +2352,9 @@ async function applyWorkflowApprovalMediumChannelRef(db: DbClient): Promise<void
 // Preferred delivery instance: a single verified medium account a user picks to
 // receive non-conversational deliveries (push notifications + approvals that did
 // not originate from a chat). NULL = automatic default (most-recently-verified).
-// ON DELETE SET NULL covers a physical row delete; the soft-disable path clears
-// it explicitly in disableVerifiedMediumAccount so a disabled preferred account
-// degrades to the default instead of silently blocking delivery.
+// ON DELETE SET NULL covers a physical row delete; a removal, an unlink and an
+// exclusion clear it explicitly, so a disabled preferred account degrades to the
+// default instead of silently blocking delivery.
 async function applyUserNotificationPreferencesPreferredAccount(db: DbClient): Promise<void> {
   // Self-contained: user_notification_preferences was added to the BASELINE
   // schema, so clusters that ran 0001 before that table existed (e.g. example-dev)
@@ -3534,15 +3561,17 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
  *
  * - `external_channel_identities` maps one provider key (medium, Slack team or
  *   Teams tenant, provider account) to exactly one user while active. `origin`
- *   records how the link was made; `disabled_reason` is set exactly when
- *   `disabled_at` is. `user_id` has no foreign key, as
+ *   records how the link was made, and a code confirm of the person's own email
+ *   link turns it into `code`; `disabled_reason` is set exactly when
+ *   `disabled_at` is. 0171 adds `email_checked_at` and the reason
+ *   `email_revalidation`. `user_id` has no foreign key, as
  *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
  *   disabled identity stays as history. The runtime role cannot delete an
  *   identity; a link ends by disabling its row.
  * - `external_channel_unmatched_senders` records senders the email lookup did
  *   not match, or whose Slack team is not the bot's, per External channel ref
  *   and provider key. It stores no email address. 0165 adds what the lookup
- *   found.
+ *   found; 0171 gives `attempt_count` a default, and nothing writes it since.
  * - `workflow_approval_medium_accounts.projected` marks account rows the email
  *   link projects; code-confirmed rows keep the default `false`.
  * - The active-account unique index excludes Slack; Slack gets its own unique
@@ -7084,6 +7113,41 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     version: SESSION_CATALOG_MIGRATION,
     apply: applySessionCatalogSchema,
     lockRetries: 2,
+  },
+  {
+    version: WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
+    apply: applyWorkflowApprovalLinkCodeLimits,
+  },
+  {
+    // Its ALTER TABLE and preference clear need exclusive locks on
+    // workflow_approval_medium_accounts and user_notification_preferences,
+    // which the channel claim poll reads; the registry entry also installs the
+    // trigger that copies the Teams address into the run-completed payload.
+    version: WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION,
+    apply: async db => {
+      await applyWorkflowApprovalMediumDirectoryUserId(db)
+      await applyWorkflowRunCompletedNotificationTrigger(db)
+    },
+    lockRetries: 2,
+  },
+  {
+    // Replacing its CHECK constraints needs exclusive locks on
+    // external_channel_identities, which every External channel message reads,
+    // and on administrative_events. The retries cover the schema transaction,
+    // not the validations that follow it.
+    version: EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
+    apply: applyExternalChannelLinkRevalidation,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign key to users needs a lock on users, as 0159's does.
+    version: EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
+    apply: applyExternalChannelExclusions,
+    lockRetries: 2,
+  },
+  {
+    version: EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
+    apply: applyExternalChannelRefusedMessages,
   },
 ]
 

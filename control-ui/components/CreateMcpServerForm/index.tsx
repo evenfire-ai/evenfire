@@ -156,17 +156,7 @@ function parseCommaSeparated(input: string): string[] {
 
 function formatCreateError(err: unknown): string {
   const message = err instanceof Error ? err.message : String(err)
-  const bodyStart = message.indexOf(' - ')
-  if (bodyStart === -1) return message || 'Failed to create connector'
-
-  const body = message.slice(bodyStart + 3).trim()
-  try {
-    const parsed = JSON.parse(body) as { message?: string }
-    if (parsed?.message) return parsed.message
-  } catch {
-    // Fall through to the raw apiSend error when the response body is not JSON.
-  }
-  return message
+  return message || 'Failed to create connector'
 }
 
 export function CreateMcpServerForm({

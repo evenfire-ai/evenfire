@@ -1,6 +1,7 @@
-// X206: no request consumes a rate-limit bucket before it authenticates. A Teams request
-// consumes its target's bucket, and a Telegram request the medium's one bucket, once,
-// right after provider authentication. These tests run the real reader and clients
+// X206: no request consumes a rate-limit bucket before it authenticates. A Telegram
+// request consumes the medium's one bucket, once, right after provider authentication. A
+// Teams request consumes its target's bucket, once, only where the reader acts on it: a
+// file consent, an enrollment, a message or a decision. These tests run the real reader and clients
 // against fake control-api, channel-reader and mcp-host servers on loopback ports chosen
 // at run time. The Bot Framework token check is mocked at the module, as
 // `server.test.ts` does; `providerAuthorized` still runs and calls the mock.
@@ -10,6 +11,16 @@ import type { AddressInfo } from 'node:net'
 import type { ReaderConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import { verifyTeamsAuthorization } from '../src/teamsAuth.js'
+import {
+  TEAMS_ACTIVITY,
+  teamsCardPress,
+  teamsChannelPost,
+  teamsMessageEdit,
+  teamsOtherBotMention,
+  teamsOwnMention,
+  teamsPersonalMessage,
+  teamsThreadReply,
+} from './fixtures/teamsActivities.js'
 import {
   type FakeChannelReader,
   type FakeControlApi,
@@ -66,6 +77,70 @@ const TARGET_DUPLICATE = teamsTarget('duplicate')
 const TARGET_A = teamsTarget('a')
 const TARGET_B = teamsTarget('b')
 const TARGET_DISABLED = teamsTarget('disabled')
+
+const CAPTURED_HOST_REF = 'host-limiter-captured'
+
+/** A target for the captured activities, whose decisions reach the fake mcp-host. */
+function capturedTarget(name: string): FakeTeamsTarget {
+  return {
+    ...teamsTarget(name),
+    hostRef: CAPTURED_HOST_REF,
+    providerWorkspaceId: TEAMS_ACTIVITY.tenantId,
+  }
+}
+
+type ActSite = {
+  name: string
+  target: FakeTeamsTarget
+  build: (id: string) => Record<string, unknown>
+  /** What the act is handed off as; null for a decision, which goes to mcp-host. */
+  kind: string | null
+}
+
+const ACT_SITES: ActSite[] = [
+  {
+    name: 'a file consent',
+    target: capturedTarget('site-consent'),
+    build: id =>
+      teamsPersonalMessage({
+        id,
+        overrides: {
+          type: 'invoke',
+          name: 'fileConsent/invoke',
+          value: {
+            action: 'decline',
+            context: { workflowRunId: APPROVAL_ID, artifactName: 'result.pdf' },
+          },
+        },
+      }),
+    kind: 'teams.file-consent',
+  },
+  {
+    name: 'an enrollment',
+    target: capturedTarget('site-enrollment'),
+    build: id => teamsPersonalMessage({ id, text: 'verify 123456' }),
+    kind: 'teams.enrollment',
+  },
+  {
+    name: 'a message',
+    target: capturedTarget('site-message'),
+    build: id => teamsChannelPost({ id }),
+    kind: 'teams.message',
+  },
+  {
+    name: 'a decision',
+    target: capturedTarget('site-decision'),
+    build: id => teamsCardPress(`approve:${APPROVAL_ID}`, { id }),
+    kind: null,
+  },
+]
+const TARGET_IGNORED = capturedTarget('ignored')
+const TARGET_THREAD_REPLIES = capturedTarget('thread-replies')
+const TARGET_OPENING_MENTION = capturedTarget('opening-mention')
+const TARGET_OPENING_EMPTY = capturedTarget('opening-empty')
+const TARGET_OPENING_FAILED = capturedTarget('opening-failed')
+const TARGET_FAILED_THREAD = capturedTarget('failed-thread')
+const TARGET_DECISION_TWICE = capturedTarget('decision-twice')
 
 type FakeMcpHost = {
   baseUrl: string
@@ -142,6 +217,8 @@ function teamsMessage(activityId: string): Record<string, unknown> {
     text: `<at>Fixture Bot</at> status of the deploy ${activityId}`,
     serviceUrl: 'https://smba.trafficmanager.net/amer/',
     from: { id: 'teams-user-1' },
+    recipient: { id: TEAMS_ACTIVITY.botId },
+    entities: [teamsOwnMention()],
     conversation: {
       id: '19:limiter-channel@thread.tacv2;messageid=root-post-1',
       conversationType: 'channel',
@@ -189,9 +266,14 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     authenticated: boolean,
     readerCfg: ReaderConfig = cfg
   ): Promise<WebhookAnswer> {
-    return post(readerCfg, `/webhooks/teams/${encodeURIComponent(target.targetId)}`, JSON.stringify(activity), {
-      authorization: authenticated ? AUTHENTICATED_TEAMS_HEADER : UNAUTHENTICATED_TEAMS_HEADER,
-    })
+    return post(
+      readerCfg,
+      `/webhooks/teams/${encodeURIComponent(target.targetId)}`,
+      JSON.stringify(activity),
+      {
+        authorization: authenticated ? AUTHENTICATED_TEAMS_HEADER : UNAUTHENTICATED_TEAMS_HEADER,
+      }
+    )
   }
 
   function deliverTelegram(
@@ -237,6 +319,14 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
         TARGET_A,
         TARGET_B,
         TARGET_DISABLED,
+        ...ACT_SITES.map(site => site.target),
+        TARGET_IGNORED,
+        TARGET_THREAD_REPLIES,
+        TARGET_OPENING_MENTION,
+        TARGET_OPENING_EMPTY,
+        TARGET_OPENING_FAILED,
+        TARGET_FAILED_THREAD,
+        TARGET_DECISION_TWICE,
       ],
     })
     channelReader = await startFakeChannelReader()
@@ -245,7 +335,10 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
       port: 0,
       mcpHostBaseUrl: mcpHost.baseUrl,
       mcpHostRef: MCP_HOST_REF,
-      mcpHostTargets: [{ hostRef: MCP_HOST_REF, baseUrl: mcpHost.baseUrl }],
+      mcpHostTargets: [
+        { hostRef: MCP_HOST_REF, baseUrl: mcpHost.baseUrl },
+        { hostRef: CAPTURED_HOST_REF, baseUrl: mcpHost.baseUrl },
+      ],
       enabledMedia: new Set(['teams', 'telegram']),
       mcpHostTimeoutMs: 5000,
       mcpHostMessageTimeoutMs: 120_000,
@@ -274,6 +367,7 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     clock += 10 * WINDOW_MS
     vi.setSystemTime(clock)
     controlApi.teamsResolveCalls.length = 0
+    controlApi.teamsThreadRequests.length = 0
     channelReader.handoffs.length = 0
     channelReader.endings.length = 0
     mcpHost.decisions.length = 0
@@ -294,9 +388,9 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
   // (1) R238, L-204.
   it('Teams: unauthenticated requests on a valid target spend no bucket', async () => {
     for (let request = 0; request < MAX + 2; request += 1) {
-      expect(await deliverTeams(TARGET_UNAUTHENTICATED, teamsMessage(nextActivityId()), false)).toEqual(
-        TEAMS_REFUSED
-      )
+      expect(
+        await deliverTeams(TARGET_UNAUTHENTICATED, teamsMessage(nextActivityId()), false)
+      ).toEqual(TEAMS_REFUSED)
     }
     expect(resolveCallsFor(TARGET_UNAUTHENTICATED)).toBe(MAX + 2)
 
@@ -378,9 +472,14 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     const oversize = 'x'.repeat(1024 * 1024 + 1)
     for (let request = 0; request < MAX; request += 1) {
       expect(
-        await post(cfg, `/webhooks/teams/${encodeURIComponent(TARGET_OVERSIZE.targetId)}`, oversize, {
-          authorization: AUTHENTICATED_TEAMS_HEADER,
-        })
+        await post(
+          cfg,
+          `/webhooks/teams/${encodeURIComponent(TARGET_OVERSIZE.targetId)}`,
+          oversize,
+          {
+            authorization: AUTHENTICATED_TEAMS_HEADER,
+          }
+        )
       ).toEqual({ status: 413, body: { error: 'payload_too_large' } })
     }
     expect(resolveCallsFor(TARGET_OVERSIZE)).toBe(0)
@@ -423,9 +522,7 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
     for (let request = 0; request < MAX; request += 1) {
       expect(await deliverTeams(TARGET_A, teamsMessage(nextActivityId()), true)).toEqual(ACCEPTED)
     }
-    expect(await deliverTeams(TARGET_A, teamsMessage(nextActivityId()), true)).toEqual(
-      RATE_LIMITED
-    )
+    expect(await deliverTeams(TARGET_A, teamsMessage(nextActivityId()), true)).toEqual(RATE_LIMITED)
     expect(await deliverTeams(TARGET_B, teamsMessage(nextActivityId()), true)).toEqual(ACCEPTED)
     await waitForHandoffs(channelReader, MAX + 1)
     expect(handoffsTo(TARGET_A)).toHaveLength(MAX)
@@ -441,5 +538,163 @@ describe('X206 consumes no limiter bucket before provider authentication', () =>
       ).toEqual({ status: 404, body: { error: 'medium_disabled' } })
     }
     expect(resolveCallsFor(TARGET_DISABLED)).toBe(0)
+  })
+
+  /** Hand-offs of one kind, or decisions, that the acts of one case produced. */
+  function actsDone(kind: string | null): number {
+    return kind === null
+      ? mcpHost.decisions.length
+      : channelReader.handoffs.filter(handoff => handoff.body.kind === kind).length
+  }
+
+  it('Teams: ignored activities spend no budget, however many they are', async () => {
+    for (let round = 0; round < 50; round += 1) {
+      for (const ignored of [
+        teamsChannelPost({ id: nextActivityId(), text: 'hello all', entities: [] }),
+        teamsThreadReply({ id: nextActivityId() }),
+        teamsMessageEdit({ id: nextActivityId() }),
+      ]) {
+        expect(await deliverTeams(TARGET_IGNORED, ignored, true)).toEqual(IGNORED)
+      }
+    }
+    expect(resolveCallsFor(TARGET_IGNORED)).toBe(150)
+
+    const mention = teamsChannelPost({ id: nextActivityId() })
+    expect(await deliverTeams(TARGET_IGNORED, mention, true)).toEqual(ACCEPTED)
+    const press = teamsCardPress(`approve:${APPROVAL_ID}`, { id: nextActivityId() })
+    expect(await deliverTeams(TARGET_IGNORED, press, true)).toEqual(ACCEPTED)
+    await vi.waitFor(() => expect(mcpHost.decisions).toHaveLength(1))
+    await waitForHandoffs(channelReader, 1)
+    expect(channelReader.handoffs.map(handoff => handoff.body.providerMessageId)).toEqual([
+      mention.id,
+    ])
+
+    // The limiter is live for this target: those two were the only charges.
+    for (let act = 2; act < MAX; act += 1) {
+      const next = teamsChannelPost({ id: nextActivityId() })
+      expect(await deliverTeams(TARGET_IGNORED, next, true)).toEqual(ACCEPTED)
+    }
+    const past = teamsChannelPost({ id: nextActivityId() })
+    expect(await deliverTeams(TARGET_IGNORED, past, true)).toEqual(RATE_LIMITED)
+  })
+
+  it.each(ACT_SITES)(
+    'Teams: $name past the budget is refused and leaves no seen mark',
+    async ({ target, build, kind }) => {
+      for (let act = 0; act < MAX; act += 1) {
+        expect(await deliverTeams(target, build(nextActivityId()), true)).toEqual(ACCEPTED)
+      }
+      await vi.waitFor(() => expect(actsDone(kind)).toBe(MAX))
+      const refused = build(nextActivityId())
+      expect(await deliverTeams(target, refused, true)).toEqual(RATE_LIMITED)
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(actsDone(kind)).toBe(MAX)
+
+      // The same activity is handled once the window has passed.
+      vi.setSystemTime(clock + WINDOW_MS)
+      expect(await deliverTeams(target, refused, true)).toEqual(ACCEPTED)
+      await vi.waitFor(() => expect(actsDone(kind)).toBe(MAX + 1))
+    }
+  )
+
+  it('Teams: a decision delivered twice is charged and submitted twice', async () => {
+    const press = teamsCardPress(`approve:${APPROVAL_ID}`, { id: nextActivityId() })
+    expect(await deliverTeams(TARGET_DECISION_TWICE, press, true)).toEqual(ACCEPTED)
+    expect(await deliverTeams(TARGET_DECISION_TWICE, press, true)).toEqual(ACCEPTED)
+    await vi.waitFor(() => expect(mcpHost.decisions).toHaveLength(2))
+    for (let act = 2; act < MAX; act += 1) {
+      const next = teamsChannelPost({ id: nextActivityId() })
+      expect(await deliverTeams(TARGET_DECISION_TWICE, next, true)).toEqual(ACCEPTED)
+    }
+    expect(await deliverTeams(TARGET_DECISION_TWICE, press, true)).toEqual(RATE_LIMITED)
+    expect(mcpHost.decisions).toHaveLength(2)
+  })
+
+  it('Teams: an ignored thread reply costs its checks and one thread question, no budget', async () => {
+    const authenticationsBefore = vi.mocked(verifyTeamsAuthorization).mock.calls.length
+    for (let reply = 0; reply < MAX + 2; reply += 1) {
+      expect(
+        await deliverTeams(TARGET_THREAD_REPLIES, teamsThreadReply({ id: nextActivityId() }), true)
+      ).toEqual(IGNORED)
+    }
+    expect(resolveCallsFor(TARGET_THREAD_REPLIES)).toBe(MAX + 2)
+    expect(vi.mocked(verifyTeamsAuthorization).mock.calls.length - authenticationsBefore).toBe(
+      MAX + 2
+    )
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX + 2)
+
+    for (let act = 0; act < MAX; act += 1) {
+      const next = teamsChannelPost({ id: nextActivityId() })
+      expect(await deliverTeams(TARGET_THREAD_REPLIES, next, true)).toEqual(ACCEPTED)
+    }
+    const past = teamsChannelPost({ id: nextActivityId() })
+    expect(await deliverTeams(TARGET_THREAD_REPLIES, past, true)).toEqual(RATE_LIMITED)
+  })
+
+  it('Teams: a mention that opens a thread spends once, and past the budget starts no follow-up', async () => {
+    const opening = () => teamsChannelPost({ id: nextActivityId() })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_MENTION, opening(), true)).toEqual(ACCEPTED)
+    }
+    // Witness: each accepted mention asked control-api to open its thread.
+    const asked = () => controlApi.teamsThreadRequests.map(request => request.body.opensThread)
+    expect(asked()).toEqual(Array(MAX).fill(true))
+
+    expect(await deliverTeams(TARGET_OPENING_MENTION, opening(), true)).toEqual(RATE_LIMITED)
+    expect(asked()).toHaveLength(MAX)
+  })
+
+  it('Teams: a mention with no other text that opens a thread spends', async () => {
+    const opening = () =>
+      teamsChannelPost({ id: nextActivityId(), text: `<at>${TEAMS_ACTIVITY.botName}</at>` })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_EMPTY, opening(), true)).toEqual(IGNORED)
+    }
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+
+    expect(await deliverTeams(TARGET_OPENING_EMPTY, opening(), true)).toEqual(RATE_LIMITED)
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+  })
+
+  it('Teams: a mention that opens a thread spends when the thread call fails', async () => {
+    controlApi.setTeamsThreadResponse(TARGET_OPENING_FAILED.targetId, {
+      status: 502,
+      body: { error: 'fixture_refusal' },
+    })
+    const opening = () =>
+      teamsChannelPost({
+        id: nextActivityId(),
+        text: `<at>${TEAMS_ACTIVITY.botName}</at> <at>${TEAMS_ACTIVITY.otherBotName}</at> hello`,
+        entities: [teamsOwnMention(), teamsOtherBotMention()],
+      })
+    for (let act = 0; act < MAX; act += 1) {
+      expect(await deliverTeams(TARGET_OPENING_FAILED, opening(), true)).toEqual({
+        status: 502,
+        body: { error: 'teams_thread_participation_failed' },
+      })
+    }
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+
+    expect(await deliverTeams(TARGET_OPENING_FAILED, opening(), true)).toEqual(RATE_LIMITED)
+    expect(controlApi.teamsThreadRequests).toHaveLength(MAX)
+  })
+
+  it('Teams: a reply whose thread state is unknown spends no budget', async () => {
+    controlApi.setTeamsThreadResponse(TARGET_FAILED_THREAD.targetId, {
+      status: 502,
+      body: { error: 'fixture_refusal' },
+    })
+    for (let reply = 0; reply < MAX + 2; reply += 1) {
+      expect(
+        await deliverTeams(TARGET_FAILED_THREAD, teamsThreadReply({ id: nextActivityId() }), true)
+      ).toEqual({ status: 502, body: { error: 'teams_thread_participation_failed' } })
+    }
+    controlApi.setTeamsThreadResponse(TARGET_FAILED_THREAD.targetId, null)
+    for (let act = 0; act < MAX; act += 1) {
+      const next = teamsChannelPost({ id: nextActivityId() })
+      expect(await deliverTeams(TARGET_FAILED_THREAD, next, true)).toEqual(ACCEPTED)
+    }
+    const past = teamsChannelPost({ id: nextActivityId() })
+    expect(await deliverTeams(TARGET_FAILED_THREAD, past, true)).toEqual(RATE_LIMITED)
   })
 })

@@ -30,7 +30,7 @@ import {
   SHARE_CAPTURE_TEAM_ID,
 } from './fixtures/slackShareCapture.js'
 
-const FORWARDED_ORIGINAL = `Forwarded message from Fixture Person (${SHARE_CAPTURE_HUMAN_USER_ID}):\nBUG-344 original`
+const FORWARDED_ORIGINAL = 'Forwarded message from Fixture Person:\nBUG-344 original'
 
 describe('Slack shared messages', () => {
   it('shares render the forwarded author and text', () => {
@@ -72,9 +72,7 @@ describe('Slack shared messages', () => {
       normalizeSlackEventMessage(CAPTURE_A_SHARE_BOT_POST, {
         botUserId: SHARE_CAPTURE_BOT_A_USER_ID,
       })?.content
-    ).toBe(
-      `Forwarded message from PR21 Capture A (${SHARE_CAPTURE_BOT_A_USER_ID}):\nStage 1 capture: message posted by bot A`
-    )
+    ).toBe(`Forwarded message from PR21 Capture A:\nStage 1 capture: message posted by bot A`)
 
     // Positive control: a message without attachments keeps its text alone.
     expect(
@@ -197,7 +195,7 @@ describe('empty shares', () => {
     [
       'without author_name',
       ['author_name'],
-      `Forwarded message from ${SHARE_CAPTURE_HUMAN_USER_ID}:`,
+      `Forwarded message from <@${SHARE_CAPTURE_HUMAN_USER_ID}>:`,
     ],
     ['without author_id', ['author_id'], 'Forwarded message from Fixture Person:'],
     ['without either', ['author_name', 'author_id'], 'Forwarded message:'],
@@ -208,6 +206,18 @@ describe('empty shares', () => {
     )
   })
 
+  it.each(['B0APP00001', 'fixture-author', 'U0PERSON001>', ''])(
+    'a share without a name does not show the author id %j, which is no user id',
+    authorId => {
+      const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [
+        { ...shareWithout('author_name'), author_id: authorId },
+      ])
+      expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
+        'Forwarded message:\nBUG-344 original'
+      )
+    }
+  )
+
   it('R194: empty shares are dropped and the others keep their order', () => {
     const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [
       EMPTY_SHARE,
@@ -216,7 +226,7 @@ describe('empty shares', () => {
       BOT_SHARE,
     ])
     expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
-      `${FORWARDED_ORIGINAL}\n\nForwarded message from PR21 Capture A (${SHARE_CAPTURE_BOT_A_USER_ID}):\nStage 1 capture: message posted by bot A`
+      `${FORWARDED_ORIGINAL}\n\nForwarded message from PR21 Capture A:\nStage 1 capture: message posted by bot A`
     )
   })
 

@@ -6,6 +6,7 @@ import { GET as profileCallback } from '../../profile-ui/app/api/oidc/callback/r
 import { POST as profileStart } from '../../profile-ui/app/api/oidc/start/route'
 import type { PinnedFetchOptions } from '../src/http/pinnedFetch.js'
 import { createExternalOidcProfileFlowRouter } from '../src/routes/external/oidcProfileFlow.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { OIDC_R5_PUBLIC_IP, createOidcR5ProtocolFixture } from './helpers/oidcR5ProtocolFixture.js'
 
 const CALLBACK_URI = 'https://profile.example.test/api/oidc/callback'
@@ -47,7 +48,7 @@ function makeControlApi(fixture: ReturnType<typeof createOidcR5ProtocolFixture>)
   const app = express()
   app.use(express.json())
   app.use(
-    createExternalOidcProfileFlowRouter({
+    createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
       getProvider: () => fixture.provider,
       createEngine: () => fixture.engine,
     })

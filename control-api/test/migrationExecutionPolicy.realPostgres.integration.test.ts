@@ -1027,8 +1027,8 @@ describeRealPostgres('D34 migration execution on real PostgreSQL', () => {
         latestDevReceipts
       )
       expect(pending).toEqual([...RUNNER_MIGRATION_VERSIONS])
-      // On this upgrade every PR2 constraint lands on a table readers already
-      // use: each is added NOT VALID (no scan under ACCESS EXCLUSIVE), is still
+      // On this upgrade every planned constraint, of PR2 and of 0171, lands on a
+      // table readers already use: each is added NOT VALID (no scan under ACCESS EXCLUSIVE), is still
       // unvalidated after its schema commit, and is validated afterwards.
       expect(validations).toEqual(
         PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => ({

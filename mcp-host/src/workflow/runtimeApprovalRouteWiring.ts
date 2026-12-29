@@ -3,6 +3,7 @@ import type {
   ProviderMessageAuthorizationHandler,
   ProviderWorkflowApprovalDecisionHandler,
   ProviderWorkflowApprovalResolveHandler,
+  SlackContextSendersHandler,
   TelegramWorkflowApprovalVerificationHandler,
   WorkflowApprovalMediumEnrollmentHandler,
   WorkflowApprovalNotificationClaimHandler,
@@ -12,6 +13,7 @@ import type {
 export type WorkflowApprovalRuntimeRouteServer = Pick<
   RPCServer,
   | 'onProviderMessageAuthorization'
+  | 'onSlackContextSenders'
   | 'onProviderWorkflowApprovalDecision'
   | 'onProviderWorkflowApprovalResolve'
   | 'onWorkflowApprovalNotificationClaim'
@@ -22,6 +24,7 @@ export type WorkflowApprovalRuntimeRouteServer = Pick<
 
 export type WorkflowApprovalRuntimeRouteHandlers = {
   providerMessageAuthorization: ProviderMessageAuthorizationHandler
+  slackContextSenders: SlackContextSendersHandler
   providerWorkflowApprovalDecision: ProviderWorkflowApprovalDecisionHandler
   providerWorkflowApprovalResolve: ProviderWorkflowApprovalResolveHandler
   workflowApprovalNotificationClaim: WorkflowApprovalNotificationClaimHandler
@@ -35,6 +38,7 @@ export function wireWorkflowApprovalRuntimeRoutes(
   handlers: WorkflowApprovalRuntimeRouteHandlers
 ): void {
   server.onProviderMessageAuthorization(handlers.providerMessageAuthorization)
+  server.onSlackContextSenders(handlers.slackContextSenders)
   server.onProviderWorkflowApprovalDecision(handlers.providerWorkflowApprovalDecision)
   server.onProviderWorkflowApprovalResolve(handlers.providerWorkflowApprovalResolve)
   server.onWorkflowApprovalNotificationClaim(handlers.workflowApprovalNotificationClaim)
