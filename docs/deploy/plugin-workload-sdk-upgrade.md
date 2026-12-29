@@ -12,7 +12,9 @@ not run beside the new policy/ledger contract.
 2. Back up the database and record `schema_migrations`, the SDK grant inventory,
    and the target policy hashes. Do not copy secret values into the backup
    report.
-3. Apply the compatible CRDs and deploy the new Control API migration image.
+3. Run the release-floor check (step 2 of the
+   [general order](releases-and-upgrades.md#general-order)). Only if it exits 0,
+   apply the compatible CRDs and deploy the new Control API migration image.
 4. Stop old SDK writers before allowing the new Control API to accept writes.
    `pre-gate-sync` fences both `workflow-recipes` and `control-api` at zero
    replicas, and the Control API Deployment uses `strategy: Recreate`; this is

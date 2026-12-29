@@ -398,11 +398,28 @@ Read the notes for every release you skip over, not only the target release.
 
 1. **Back up the database** (`control-postgres`) before any upgrade, and
    [verify that the backup restores](control-database-backup.md).
-2. **Apply the CRDs first.**
+2. **Check the release floor**, from the checkout of the release you are about
+   to roll out. It comes before the CRDs, because a refused release must not
+   leave its older CRDs under the newer pods that keep running. Set `KCTX` to
+   the cluster you are upgrading; never rely on the current context:
 
    ```bash
-   KCTX=<your-context>   # the cluster you are upgrading; never rely on the current context
-   kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+   KCTX='<your-context>'
+   ```
+
+   The check applies nothing. Continue only if it exits 0; the
+   [install steps](production.md#install-order) explain each code it prints.
+
+   ```bash
+   CONTEXT="${KCTX:?set it first}" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/run-control-api-db-migration.sh \
+     --check-release-floor --overlay '<your-overlay>'
+   ```
+
+3. **Apply the CRDs**, from the same checkout and before any image.
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 2}" apply -f ./charts/clerum-crds/crds/
    ```
 
    `helm upgrade` does not update files in a chart's `crds/` directory, so you
@@ -414,15 +431,6 @@ Read the notes for every release you skip over, not only the target release.
    comments in
    [`charts/clerum-crds/crds/host.yaml`](../../charts/clerum-crds/crds/host.yaml)
    mark these fields. See also the [CRD reference](../crds/README.md).
-
-3. **Check the release floor**, from the checkout of the release you are about
-   to roll out. The check applies nothing. Continue only if it exits 0; the
-   [install steps](production.md#install-order) explain each code it prints.
-
-   ```bash
-   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" bash deploy/scripts/run-control-api-db-migration.sh \
-     --check-release-floor --overlay <your-overlay>
-   ```
 
 4. **Then roll out the images** for the new release, all from the same tag.
    Before you do, check the feature-specific notes below for an order that
@@ -734,9 +742,8 @@ To repair one, see
 
 Before you roll the new HCC image:
 
-1. Apply the CRDs
-   (`kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/`). The
-   CommunicationChannel CRD now declares `status.conditions`.
+1. Apply the CRDs, after the release floor check (steps 2 and 3 of the
+   [general order](#general-order)). The CommunicationChannel CRD now declares `status.conditions`.
 2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
    gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
    `rolebindings`, `update` on `roles` and `rolebindings`, and `get` and `patch` on

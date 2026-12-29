@@ -393,7 +393,9 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
     and repair those first, see
     [Per-Host channel-reader RBAC](releases-and-upgrades.md#per-host-channel-reader-rbac).
     Before HCC rolls out, in this order:
-    1. Apply the CRDs, so the CommunicationChannel schema keeps `status`:
+    1. Run the release-floor check of [step 4](#install-order) below. Only if
+       it exits 0, apply the CRDs, so the CommunicationChannel schema keeps
+       `status`:
 
        ```bash
        kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
@@ -667,9 +669,14 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
 1. **CRDs.**
 
    ```bash
-   helm --kube-context "$KCTX" install clerum-crds ./charts/clerum-crds
-   # After chart upgrades, re-apply the CRD YAML (Helm 3 does not upgrade crds/):
-   kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+   helm --kube-context "${KCTX:?set it first}" install clerum-crds ./charts/clerum-crds
+   ```
+
+   Helm 3 does not upgrade `crds/`, so on every upgrade apply the CRD YAML
+   yourself, after the release-floor check of step 4 has exited 0:
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" apply -f ./charts/clerum-crds/crds/
    ```
 
 2. **Namespaces.** The key scripts write into existing namespaces, so create
@@ -731,7 +738,7 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
 4. **Check the release floor, then apply your overlay**, with the ghcr
    component pinned to one release tag. Run the check before every apply,
    the first install and each upgrade, from the checkout of the release you
-   are about to apply:
+   are about to apply. On an upgrade, run it before you apply the CRDs too:
 
    ```bash
    CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" bash deploy/scripts/run-control-api-db-migration.sh \
@@ -836,10 +843,11 @@ must send both a non-empty `reason` and an `Idempotency-Key`.
 
 ## Upgrades
 
-[Back up Postgres and verify the backup](control-database-backup.md), apply the
-CRDs from the new checkout, run the release-floor
-check of [install step 4](#install-order), then roll out every image from the
-same release tag. The full order and the feature-specific
+[Back up Postgres and verify the backup](control-database-backup.md), run the
+release-floor check of [install step 4](#install-order) from the new checkout,
+apply the CRDs from it, then roll out every image from the same release tag.
+The check comes before the CRDs, because a refused release must not leave its
+older CRDs under the newer pods that keep running. The full order and the feature-specific
 runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
 
 - [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)
