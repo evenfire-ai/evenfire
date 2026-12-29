@@ -127,7 +127,12 @@ describe('approval decisions across a restart', () => {
     expect(reloaded.denials?.get('shell_exec')).toBeUndefined()
   })
 
-  it('consumes the pending row when an approval is cancelled', async () => {
+  // Exercises ConversationManager.clearPendingApproval, which has no
+  // production caller (kept for tests; its removal is tracked). A real cancel
+  // goes through cancelTurn -> persistTurnCancel; for its failed write see
+  // 'a cancel whose write fails' > 'consumes the stopped approval and leaves
+  // the session idle'.
+  it('clearPendingApproval consumes the pending row of a cancelled approval', async () => {
     const podA = pod()
     const manager = new ConversationManager(podA.store)
     await suspendOn(manager, 'req-1', 'shell_exec')
@@ -168,7 +173,11 @@ describe('approval decisions across a restart', () => {
       )
     })
 
-    it('cancel', async () => {
+    // Exercises clearPendingApproval (no production caller; kept for tests, its
+    // removal is tracked). The production cancel path is covered by
+    // 'a cancel whose write fails' > 'consumes the stopped approval and leaves
+    // the session idle'.
+    it('cancel through clearPendingApproval', async () => {
       const podA = pod()
       const manager = new ConversationManager(podA.store)
       await suspendOn(manager, 'req-1', 'shell_exec')
