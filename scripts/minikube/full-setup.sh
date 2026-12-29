@@ -1176,12 +1176,13 @@ if [ "$RESET_DB" = true ]; then
   # Step 6b writes the patch again (idempotent) for every render that follows.
   bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
     --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
-  # Likewise for a release the profile's release floor refuses. The check
+  # Likewise for a release the profile's recorded release floor refuses. The check
   # renders the overlay, which also needs the API server patch.
   CONTEXT="${PROFILE}" OVERLAY_DIR="${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}" \
     "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
   bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
-    --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE"
+    --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE" \
+    --before database-reset
   log "Resetting postgres database (--reset-db)..."
   CONTEXT="${PROFILE}" bash "${PROJECT_DIR}/deploy/scripts/reset-control-db-storage.sh" "${RESET_STORAGE_ARGS[@]}"
   RESET_REPLICA_STATE="$($KC -n control-plane get configmap control-db-reset-state -o \

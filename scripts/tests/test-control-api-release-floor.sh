@@ -763,6 +763,52 @@ reset_path full-setup false ghcr
   || fail "full-setup reset in ghcr mode did not refuse from registry labels"
 pass "a_database_reset_is_refused_before_the_data_is_wiped"
 
+# Before a reset only the recorded floor counts: the reset removes the schema.
+schema_without_floor() { reset_state; database present; render example/control-api:old; }
+for path in full-setup make; do
+  name="$path database reset"
+  schema_without_floor
+  reset_path "$path" false
+  storage_reset || fail "$name without a recorded floor is refused for the schema it removes"
+  grep -q 'the reset removes the schema' "$TMP/stderr" || fail "$name does not say why it continues"
+  no_label_read "$name without a recorded floor"
+
+  schema_without_floor
+  write_floor control-api:identity-foundation
+  reset_path "$path" false
+  [ "$RC" != 0 ] && ! storage_reset || fail "$name accepted a release below the recorded floor"
+  rm "$STATE/floor.json" # what the minikube guide says to do
+  reset_path "$path" false
+  storage_reset || fail "$name is still refused after the floor ConfigMap is deleted"
+
+  schema_without_floor
+  printf '{"apiVersion":"v1","kind":"ConfigMap","data":{}}\n' >"$STATE/floor.json"
+  reset_path "$path" false
+  storage_reset || fail "$name counts a ConfigMap without requiredCapabilities as a floor"
+
+  for unreadable in forbidden garbled; do
+    schema_without_floor
+    if [ "$unreadable" = forbidden ]; then
+      : >"$STATE/floor-error"
+    else
+      printf '{not json' >"$STATE/floor.json"
+    fi
+    reset_path "$path" false
+    storage_reset || fail "$name is blocked by a $unreadable floor ConfigMap"
+    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+      || fail "$name continues past a $unreadable floor ConfigMap without a warning"
+  done
+done
+pass "before_a_database_reset_only_the_recorded_floor_counts"
+
+for path in full-setup deploy-all; do
+  schema_without_floor
+  apply_path "$path" local
+  [ "$RC" != 0 ] || fail "$path apply with the schema and no floor accepted an older release"
+  applies_nothing "a refused $path apply without a recorded floor"
+done
+pass "before_an_apply_the_database_schema_still_counts"
+
 # ---- how long the migration script lets the guard wait for the database ----
 
 guard_wait() { sed -n 's/^kubectl rollout status deployment\/control-postgres .*--timeout=//p' \
