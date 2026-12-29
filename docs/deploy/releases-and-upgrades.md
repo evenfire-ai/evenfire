@@ -2050,8 +2050,9 @@ product used this sign-in by default.
 This applies if you turned on the unreleased OIDC member sign-in and account
 creation is off. A plain sign-in, without the invitation link, now creates the
 account from a pending member invitation to the same address when the issuer
-sends `email_verified: true`. That claim alone decides who may use the
-invitation, so configure an issuer that verifies addresses. Check your pending
-invitations before you upgrade, and cancel those you no longer want accepted.
+sends `email_verified: true`. That claim is the only proof that the person holds
+the invited address, so configure an issuer that verifies addresses. A
+configured required claim still applies. Check your pending invitations before
+you upgrade, and cancel those you no longer want accepted.
 See "OIDC member sign-in" in the
 [control-api README](../../control-api/README.md).

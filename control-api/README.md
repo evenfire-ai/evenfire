@@ -448,9 +448,9 @@ Provider checklist:
   account is created only for an address with a pending member invitation:
   from that invitation's link, or from a plain sign-in when the issuer sends
   `email_verified: true`. OpenID Connect leaves how an address is verified to
-  the issuer. With account creation off, this claim alone decides who may use
-  a pending invitation on a plain sign-in, so configure an issuer that
-  verifies addresses.
+  the issuer. On a plain sign-in with account creation off, this claim is the
+  only proof that the person holds the invited address, so configure an issuer
+  that verifies addresses.
 - **New-member team.** Don't set one for an issuer that isn't bound to your
   company: every account the sign-in creates joins that team, except one a
   pending invitation creates while account creation is off.
