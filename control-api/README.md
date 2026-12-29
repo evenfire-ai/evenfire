@@ -324,10 +324,10 @@ Settings:
   account does. Unset, a non-Entra issuer signs in only existing accounts,
   with one exception: a pending member invitation creates the account it was
   sent to. That happens from a sign-in started from its link when the
-  verified email matches the invited address, or from a plain sign-in, by
-  someone who is not a guest, when the issuer sends `email_verified: true`
-  for that address. The required claim still applies, and that account joins
-  only the teams of the person's pending invitations. The
+  verified email matches the invited address, or from a plain sign-in when
+  the issuer sends `email_verified: true` for that address. The required
+  claim still applies, and that account joins only the teams of the person's
+  pending invitations. The
   setting is refused for Entra ID, which always creates accounts for the
   pinned tenant. Two values turn creation on for other issuers. With either,
   an account is created only when the ID token has an `email` claim and
