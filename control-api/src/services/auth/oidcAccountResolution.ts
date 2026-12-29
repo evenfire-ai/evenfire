@@ -278,14 +278,14 @@ async function newestPendingInvitation(
  * the one account it was sent to. From the link, that is the link's own
  * invitation. A plain sign-in takes the newest pending member invitation to
  * the verified address, and only when the provider proves the mailbox
- * (oidcMailboxProof) and the person is not a guest.
- * The account gets neither the new-member team nor its check: only the teams of the person's pending invitations,
- * which the sign-in applies afterwards. Whether the invitation qualifies is
- * read before the email lookup, so a password acceptance of it that commits
- * during the sign-in leads to the account that acceptance created, never to
- * `no_account`. If the invitation stops qualifying while the sign-in waits on
- * its lock, this throws OidcInvitationWithdrawnError, so the caller's
- * transaction rolls back whole.
+ * (oidcMailboxProof) and the person is not a guest. The account gets neither
+ * the new-member team nor its check: only the teams of the person's pending
+ * invitations, which the sign-in applies afterwards. Whether the invitation
+ * qualifies is read before the email lookup, so a password acceptance of it
+ * that commits during the sign-in leads to the account that acceptance
+ * created, never to `no_account`. If the invitation stops qualifying while the
+ * sign-in waits on its lock, this throws OidcInvitationWithdrawnError, so the
+ * caller's transaction rolls back whole.
  *
  * A created account gets no agents here: the caller grants those of the open
  * channels after it applied the invitations.
