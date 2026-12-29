@@ -1,75 +1,95 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useParams, useRouter } from 'next/navigation'
 import { AuthGate } from '@components/AuthGate'
 import { FormSectionsSkeleton } from '@components/BodyLoadingSkeleton'
 import { ChannelCredentialsPanel } from '@components/ChannelCredentialsPanel'
 import type { CredentialEditStates, CredentialKey } from '@components/ChannelCredentialsPanel/types'
+import { useGrantEveryoneDialog } from '@components/ChannelGrantEveryoneDialog'
 import { CommunicationChannelAccessSelector } from '@components/CommunicationChannelAccessSelector'
+import { useChannelAccess } from '@components/CommunicationChannelAccessSelector/hooks'
 import { CommunicationChannelConversationsTable } from '@components/CommunicationChannelConversations'
 import type { CommunicationChannelConversation } from '@components/CommunicationChannelConversations/types'
+import { CommunicationChannelIdentity } from '@components/CommunicationChannelIdentity'
+import { CommunicationChannelProviderSetup } from '@components/CommunicationChannelProviderSetup'
+import { CommunicationChannelCredentialsBadge } from '@components/CommunicationChannelsTable'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
+import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
-import { SegmentedControl } from '@components/SegmentedControl'
-import { SelectionDropdown } from '@components/SelectionDropdown'
 import { IconBroadcast } from '@components/Sidebar/icons'
-import { TeamsSetupPrerequisites } from '@components/TeamsSetupPrerequisites'
+import { SlackEmailPermissionNotice } from '@components/SlackEmailPermissionNotice'
+import { useSlackEmailPermission } from '@components/SlackEmailPermissionNotice/hooks'
 import { useToast } from '@components/Toast'
-import { IconCopy } from '@components/icons'
-import { Button } from '@components/ui'
-import { CONTROL_ROUTES } from '@constants/routes'
-import { apiGet, apiSend, isSilentApiError } from '@lib/api'
 import {
+  CHANNEL_SAVE_TITLES,
+  EMAIL_CHANNEL_NEEDS_LIST,
+  MEMBER_COUNT_UNAVAILABLE,
+  SAVE_AND_GIVE_ACCESS,
+  SAVE_MAY_BE_INCOMPLETE,
+  grantedEveryoneText,
+} from '@constants/communicationChannelAccess'
+import { CHANNEL_STEP_DETAILS, CHANNEL_STEP_LABELS } from '@constants/communicationChannelFlow'
+import { CONTROL_ROUTES } from '@constants/routes'
+import { type HostResource, apiGet, apiSend, isSilentApiError } from '@lib/api'
+import {
+  type CredentialOperation,
   buildCredentialOperationPlan,
   cleanCredentialStates,
   credentialStateIsDirty,
 } from '@lib/channelCredentialSave'
 import type { ChannelType } from '@lib/channelTypes'
-import { copyTextToClipboard } from '@lib/clipboard'
+import {
+  type ChannelSaveAnswer,
+  type StoredChannelAccess,
+  accessAfterAcceptedSave,
+  accessListIsMissing,
+  buildAccessChange,
+  changeAccessAgent,
+  hasAccessEdits,
+  opensAgentToEveryone,
+  resetChannelAccess,
+  storedChannelAccess,
+} from '@lib/communicationChannelAccess'
 import {
   type CommunicationChannelDraftState,
+  buildCommunicationChannelSettings,
   buildCommunicationChannelSpec,
   communicationChannelInitialTab,
   createCommunicationChannelDraft,
-  hasSlackConfigForRequestUrl,
+  hasSlackProviderConfig,
+  hasSlackSpecConfig,
   hasTeamsConfigForRequestUrl,
+  slackReadableExternalBotsError,
 } from '@lib/communicationChannelEdit'
+import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
-  COMMUNICATION_CHANNEL_PROVIDERS,
-  COMMUNICATION_CHANNEL_PROVIDER_OPTIONS,
-  type CommunicationChannelProvider,
-  communicationChannelProviderServiceLabel,
-} from '@lib/communicationChannelProviders'
+  type ChannelSaveError,
+  asSentence,
+  channelRefusalText,
+  channelWriteErrorText,
+  channelWriteFailure,
+  failedSaveOutcome,
+  unprocessedAccessText,
+} from '@lib/communicationChannelSave'
 import {
+  type CommunicationChannelCondition,
   type CommunicationChannelItem,
+  communicationChannelCredentialsBadge,
   slackWebhookUrlForChannelName,
   teamsWebhookUrlForChannelName,
 } from '@lib/communicationChannels'
-import { canGenerateSlackAppManifest, slackAppManifest } from '@lib/slackAppManifest'
-import {
-  LOCAL_TEAMS_ENDPOINT_ORIGIN,
-  TEAMS_APP_NAME_MAX_LENGTH,
-  buildTeamsAppCreateCommand,
-  canGenerateTeamsCommand,
-  teamsAppNameError,
-  teamsPlaceholderEndpoint,
-} from '@lib/teamsSetup'
+import { teamsAppNameError } from '@lib/teamsSetup'
 
 type ChannelProvider = CommunicationChannelProvider
 type DraftState = CommunicationChannelDraftState
 
-const DEFAULT_SLACK_APP_NAME = 'Evenfire'
-
-type HostItem = {
-  metadata?: { name?: string; namespace?: string }
-}
-
 type HostsResponse = {
-  hosts?: HostItem[]
-  items?: HostItem[]
+  hosts?: HostResource[]
+  items?: HostResource[]
 }
 
 function extractChannel(response: unknown, name: string): CommunicationChannelItem | null {
@@ -92,6 +112,16 @@ const CREDENTIALS_SHAPE_ERROR = 'The credentials response did not list the store
 /** Same, when the request threw something that is not an Error. */
 const CREDENTIALS_REQUEST_ERROR = 'The credentials request failed.'
 
+/** Copy of the "Confirmed conversations" panel and its Delete confirm. */
+const CONFIRMED_CONVERSATIONS_SUBTITLE =
+  'Conversations are connected from Profile UI and can be removed here.'
+const SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE =
+  'Conversations confirmed with a code from Profile UI. This list no longer decides who receives Slack approvals, and removing a conversation here does not unlink anyone.'
+const DELETE_CONVERSATION_MESSAGE =
+  'Delete this confirmed conversation from the communication channel?'
+const SLACK_DELETE_CONVERSATION_MESSAGE =
+  'Delete this confirmed conversation from the communication channel? It removes the conversation from this list only: no one is unlinked, and the list does not decide who receives Slack approvals.'
+
 /**
  * Key names from `GET .../credentials`, or `undefined` when the answer is not
  * usable. Undefined is never "nothing stored": callers turn it into the panel's
@@ -102,6 +132,29 @@ function extractCredentialKeys(response: unknown): string[] | undefined {
   const keys = (response as { keys?: unknown }).keys
   if (!Array.isArray(keys)) return undefined
   return keys.filter((key): key is string => typeof key === 'string')
+}
+
+/** The provider types a channel's settings configure, as the credential plan reads them. */
+function credentialChannelTypesOfSettings(
+  spec: ReturnType<typeof buildCommunicationChannelSettings>
+): ChannelType[] {
+  return [
+    ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
+    ...(spec.slack || spec.slackSettings ? (['slack'] as const) : []),
+    ...(spec.teams || spec.teamsSettings ? (['teams'] as const) : []),
+    ...(spec.email ? (['email'] as const) : []),
+  ]
+}
+
+/**
+ * What one Save learned about its channel spec `PUT`: a 2xx answer, one of the
+ * two failures of `channelWriteFailure`, or nothing because the channel had no
+ * change to send.
+ */
+type SpecOutcome = 'accepted' | 'refused' | 'unknown' | 'notSent'
+
+function saveErrorText(error: unknown): string {
+  return error instanceof Error ? error.message : 'Failed to save communication channel'
 }
 
 function conversationsForProvider(
@@ -127,8 +180,15 @@ export default function EditCommunicationChannelPage() {
   const [draft, setDraft] = useState<DraftState | null>(null)
   const [savedDraft, setSavedDraft] = useState<DraftState | null>(null)
   const [credentialEditStates, setCredentialEditStates] = useState<CredentialEditStates>({})
+  const [step, setStep] = useState(0)
+  // Agent, mode, list and marks, with the loaded copy they are compared with.
+  // Only `setAccess(resetChannelAccess(...))` replaces that copy.
+  const channelAccess = useChannelAccess(step === 2, '')
+  const { access, setAccess } = channelAccess
+  const { confirmGrantEveryone, grantEveryoneDialog } = useGrantEveryoneDialog(SAVE_AND_GIVE_ACCESS)
+  const formRef = useRef<HTMLFormElement | null>(null)
   const [activeTab, setActiveTab] = useState<ChannelProvider>('telegram')
-  const [hosts, setHosts] = useState<HostItem[]>([])
+  const [hosts, setHosts] = useState<HostResource[]>([])
   // Which credential keys the channel's Secret actually holds. Undefined until
   // the read lands, so the panel renders pending instead of "nothing stored".
   const [storedCredentialKeys, setStoredCredentialKeys] = useState<string[] | undefined>(undefined)
@@ -139,11 +199,26 @@ export default function EditCommunicationChannelPage() {
   const [credentialKeysError, setCredentialKeysError] = useState('')
   // Drops a stale credentials response when the read is retried or `name` changes.
   const credentialsRequestId = useRef(0)
+  // The loaded channel when it is stored with Slack, else null. Its email
+  // permission is read once per load and on Retry; a failure never fails the page.
+  const [storedSlackChannel, setStoredSlackChannel] = useState<string | null>(null)
+  const slackEmailPermission = useSlackEmailPermission(storedSlackChannel)
+  const emailLinkingNoticeShown = slackEmailPermission.view === 'missing'
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState('')
+  const [saveError, setSaveError] = useState<ChannelSaveError | null>(null)
   const [saveRefreshPending, setSaveRefreshPending] = useState(false)
+  // The channel's status conditions, kept apart from `item`: the status poll
+  // must never rebuild the draft, the step or the provider tab, which `load()`
+  // resets. `statusError` is set while the newest status read has failed.
+  const [statusConditions, setStatusConditions] = useState<
+    CommunicationChannelCondition[] | undefined
+  >(undefined)
+  const [statusError, setStatusError] = useState('')
+  // Counts the polls that brought a status, so a page load that answers after
+  // one of them does not replace it with an older status.
+  const statusPollsApplied = useRef(0)
 
   function backToChannels() {
     router.push(CONTROL_ROUTES.externalChannels.root)
@@ -182,6 +257,7 @@ export default function EditCommunicationChannelPage() {
     async function load() {
       setLoading(true)
       setLoadError('')
+      const pollsAppliedAtStart = statusPollsApplied.current
       try {
         const [channelResponse, hostsResponse] = await Promise.all([
           apiGet(`/api/v1/admin/communication-channels/${encodeURIComponent(name)}`).catch(
@@ -190,7 +266,7 @@ export default function EditCommunicationChannelPage() {
               return apiGet('/api/v1/admin/communication-channels')
             }
           ),
-          apiGet('/api/v1/admin/hosts') as Promise<HostsResponse | HostItem[]>,
+          apiGet('/api/v1/admin/hosts') as Promise<HostsResponse | HostResource[]>,
           // Runs alongside the other two, but owns its own state: a credentials
           // failure is reported in the panel, not by failing the page load.
           loadCredentialKeys(name),
@@ -205,13 +281,21 @@ export default function EditCommunicationChannelPage() {
           ? hostsResponse
           : hostsResponse.items || hostsResponse.hosts || []
         setItem(nextItem)
+        if (pollsAppliedAtStart === statusPollsApplied.current) {
+          setStatusConditions(nextItem.status?.conditions)
+          setStatusError('')
+        }
         const nextDraft = createCommunicationChannelDraft(nextItem)
         setDraft(nextDraft)
         setSavedDraft(nextDraft)
+        setAccess(resetChannelAccess(storedChannelAccess(nextItem), nextDraft.email.length > 0))
         setCredentialEditStates({})
         setSaveRefreshPending(false)
         setActiveTab(communicationChannelInitialTab(nextItem))
         setHosts(nextHosts)
+        // Keyed on the stored channel, not the draft: editing the draft never
+        // re-reads it or hides its answer.
+        setStoredSlackChannel(hasSlackSpecConfig(nextDraft) ? name : null)
       } catch (error) {
         if (isSilentApiError(error)) return
         if (!cancelled) {
@@ -227,29 +311,65 @@ export default function EditCommunicationChannelPage() {
     return () => {
       cancelled = true
     }
-  }, [name, loadCredentialKeys])
+  }, [name, loadCredentialKeys, setAccess])
+
+  // Every 10 s, re-read the channel for its status conditions only. The poll
+  // passes a signal: `apiGet` shares an in-flight read only between reads
+  // without one, so the read after a save never gets a poll's older answer.
+  // A tick that finds the previous poll still pending does nothing.
+  useEffect(() => {
+    if (!name) return
+    const controller = new AbortController()
+    let pending = false
+    async function pollStatus() {
+      if (pending) return
+      pending = true
+      try {
+        const response = await apiGet(
+          `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
+          {},
+          { signal: controller.signal }
+        )
+        if (controller.signal.aborted) return
+        const polled = extractChannel(response, name)
+        if (!polled) {
+          setStatusError(`Communication channel ${name} was not found.`)
+          return
+        }
+        statusPollsApplied.current += 1
+        setStatusConditions(polled.status?.conditions)
+        setStatusError('')
+      } catch (error) {
+        // A silent error is an expired session: the app is already redirecting.
+        if (controller.signal.aborted || isSilentApiError(error)) return
+        setStatusError(error instanceof Error ? error.message : 'The status request failed.')
+      } finally {
+        pending = false
+      }
+    }
+    const timer = setInterval(() => void pollStatus(), 10_000)
+    return () => {
+      clearInterval(timer)
+      controller.abort()
+    }
+  }, [name])
 
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeTab], [activeTab])
   const validCredentialChannelTypes = useMemo<ChannelType[]>(() => {
     if (!draft) return []
-    const spec = buildCommunicationChannelSpec(draft)
-    return [
-      ...(spec.telegram || spec.telegramSettings ? (['telegram'] as const) : []),
-      ...(spec.slack || spec.slackSettings ? (['slack'] as const) : []),
-      ...(spec.teams || spec.teamsSettings ? (['teams'] as const) : []),
-      ...(spec.email ? (['email'] as const) : []),
-    ]
+    return credentialChannelTypesOfSettings(buildCommunicationChannelSettings(draft))
   }, [draft])
-  const specDirty = useMemo(
+  const settingsDirty = useMemo(
     () =>
       Boolean(
         draft &&
         savedDraft &&
-        JSON.stringify(buildCommunicationChannelSpec(draft)) !==
-          JSON.stringify(buildCommunicationChannelSpec(savedDraft))
+        JSON.stringify(buildCommunicationChannelSettings(draft)) !==
+          JSON.stringify(buildCommunicationChannelSettings(savedDraft))
       ),
     [draft, savedDraft]
   )
+  const specDirty = settingsDirty || hasAccessEdits(access)
   const credentialsDirty = Object.values(credentialEditStates).some(credentialStateIsDirty)
   const formDirty = specDirty || credentialsDirty || saveRefreshPending
   const activeConversations = draft ? conversationsForProvider(activeTab, draft) : []
@@ -263,8 +383,10 @@ export default function EditCommunicationChannelPage() {
   // non-Slack channel is kept: no Slack config in the draft, no URL. A bot
   // handle the draft only inherited from the clerum.io/slack-bot-label
   // annotation is not Slack config, which is why this is not hasSlackConfig.
+  // It is not hasSlackSpecConfig either: that one counts the annotation when the
+  // spec carries Slack settings, so the save keeps them; this gate does not.
   const slackRequestUrl =
-    draft && hasSlackConfigForRequestUrl(draft)
+    draft && hasSlackProviderConfig(draft)
       ? slackWebhookUrlForChannelName(
           item?.metadata?.name?.trim() || name,
           item?.metadata?.namespace
@@ -283,76 +405,118 @@ export default function EditCommunicationChannelPage() {
           item?.metadata?.namespace
         )
       : null
-  // A relative request_url is invalid to Slack, so warn instead of handing over a manifest that
-  // cannot work. slackWebhookUrlForChannelName falls back to a bare path when the deployment has
-  // no public webhook address.
-  const slackManifest =
-    slackRequestUrl && canGenerateSlackAppManifest(slackRequestUrl)
-      ? slackAppManifest(draft?.slackBotHandle.trim() || DEFAULT_SLACK_APP_NAME, slackRequestUrl)
+
+  // Why the badge is not "Credentials ready", as text: its tooltip cannot be
+  // reached with the keyboard.
+  const credentialsBadge = communicationChannelCredentialsBadge(statusConditions)
+  const credentialsReason = statusError
+    ? 'The channel status could not be read. The page tries again every 10 seconds.'
+    : credentialsBadge.tone === 'ready'
+      ? undefined
+      : credentialsBadge.title
+
+  /** Both Save and conversation deletion validate before writing a full spec. */
+  function draftValidationError(nextDraft: DraftState): string | null {
+    const spec = buildCommunicationChannelSettings(nextDraft)
+    const teamsAppName = spec.teamsSettings?.appName
+    const nameError = teamsAppName === undefined ? null : teamsAppNameError(teamsAppName)
+    if (nameError) return nameError
+    // Read from the spec a save would write, not from the open tab: the list
+    // travels in slackSettings whichever provider tab is showing.
+    if (spec.slackSettings) {
+      const botsError = slackReadableExternalBotsError(nextDraft.slackReadableExternalBots)
+      if (botsError) return botsError
+    }
+
+    // Legacy email-only/providerless records remain editable through their URL.
+    // Once a record has a supported provider, an edit must not remove its last
+    // one: that would make it unreachable through all three provider tabs.
+    // "Has a provider" is read from the spec a save would write, so the guard
+    // and the PUT body cannot disagree: a provider the save would drop does not
+    // count, so a stale Slack label on a spec without Slack settings is not one.
+    const hasProvider = (value: DraftState) => {
+      const providerSpec = buildCommunicationChannelSettings(value)
+      return Boolean(providerSpec.telegram || providerSpec.slack || providerSpec.teams)
+    }
+    return savedDraft && hasProvider(savedDraft) && !hasProvider(nextDraft)
+      ? 'Keep at least one channel provider configured before saving.'
       : null
-  // A relative endpoint would point the Teams CLI at a host that does not
-  // exist, so a deployment with no public webhook origin falls back to
-  // teamsAppCreatePlaceholderCommand below instead of a command built from
-  // that relative path. This is also the repair path when a channel is
-  // recreated under a new name: retyping the Name field alone is enough to
-  // regenerate this command.
-  const teamsAppCreateCommand =
-    teamsRequestUrl && canGenerateTeamsCommand(teamsRequestUrl)
-      ? buildTeamsAppCreateCommand({
-          botName: draft?.teamsAppName || '',
-          endpoint: teamsRequestUrl,
-        })
-      : null
-  // The minikube case: no public origin to build a real command from. Still
-  // render a runnable-looking command rather than nothing, using the marker
-  // origin LOCAL_TEAMS_ENDPOINT_ORIGIN, because substituting a real origin by
-  // hand for that marker is the documented self-hosted workflow.
-  const teamsAppCreatePlaceholderCommand =
-    teamsRequestUrl && !canGenerateTeamsCommand(teamsRequestUrl)
-      ? buildTeamsAppCreateCommand({
-          botName: draft?.teamsAppName || '',
-          endpoint: teamsPlaceholderEndpoint(teamsRequestUrl),
-        })
-      : null
-  // hasTeamsConfigForRequestUrl is satisfied by CLIENT_ID or TENANT_ID alone,
-  // so teamsAppCreateCommand can render with a blank Name -- which
-  // buildTeamsAppCreateCommand fills with the literal placeholder <bot-name>.
-  // Gate Copy on a usable name the same way the create page does, so that
-  // placeholder is never handed over as if it were runnable.
-  const teamsBotNameError = teamsAppNameError(draft?.teamsAppName || '')
+  }
 
   /**
-   * The single validation boundary for this page: every path that persists a
-   * full spec goes through here, Save and deleteConversation alike. Validating
-   * in handleSave instead let deleteConversation persist a value Save refuses.
+   * Conversation deletion persists a full spec independently of handleSave.
+   * Keep its validation aligned with Save through draftValidationError, so a
+   * conversation action cannot persist a value Save would refuse.
    *
-   * It validates the SPEC, not the draft, because the spec is what is sent: an
-   * empty name is omitted by buildCommunicationChannelSpec rather than written
-   * as an empty string, which is exactly what the server accepts.
+   * After the PUT the channel is read back, as handleSave does, and the draft
+   * and saved draft are rebuilt from what the server now stores. Copying
+   * nextDraft instead kept the flags createCommunicationChannelDraft derived
+   * from the spec loaded with the page (slackSettingsPersisted,
+   * slackBotHandleFromAnnotation): on a channel whose Slack handle comes from
+   * the clerum.io/slack-bot-label annotation, the first delete writes
+   * slackSettings, but a second delete in the same page session still read the
+   * handle as a leftover label and dropped Slack from the CR.
+   *
+   * It changes no access: the request carries the loaded access and an empty
+   * `accessChange`, so the server keeps the access it stores, and the access
+   * fields of the page stay as they are, with their unsaved edits.
    *
    * Returns false when nothing was persisted, so callers do not navigate away
    * from an unsaved page -- neither on a rejected value nor on a failed PUT.
+   * When the PUT succeeded and only the read-back failed it returns true, says
+   * so, and leaves a refresh pending that Save performs.
    */
   async function persistDraft(nextDraft: DraftState, successMessage: string): Promise<boolean> {
-    const spec = buildCommunicationChannelSpec(nextDraft)
-    const teamsAppName = spec.teamsSettings?.appName
-    const nameError = teamsAppName === undefined ? null : teamsAppNameError(teamsAppName)
-    if (nameError) {
-      setSaveError(nameError)
+    if (!access.loaded) return false
+    const spec = buildCommunicationChannelSpec(nextDraft, access.loaded)
+    const validationError = draftValidationError(nextDraft)
+    if (validationError) {
+      setSaveError({ outcome: 'notSaved', text: validationError })
       return false
     }
     setSaving(true)
-    setSaveError('')
+    setSaveError(null)
+    let persisted = false
     try {
       await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
         spec,
+        accessChange: {},
       })
-      setDraft(nextDraft)
-      setSavedDraft(nextDraft)
+      persisted = true
+      const channelResponse = await apiGet(
+        `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
+      )
+      const storedItem = extractChannel(channelResponse, name)
+      if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
+      const storedDraft = createCommunicationChannelDraft(storedItem)
+      setItem(storedItem)
+      setDraft(storedDraft)
+      setSavedDraft(storedDraft)
       showToast(successMessage, { tone: 'success' })
       return true
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : 'Failed to save communication channel')
+      if (persisted) {
+        // The write landed; only the read-back failed. Show the change that was
+        // written and leave the refresh to Save, which re-reads the channel.
+        setDraft(nextDraft)
+        setSavedDraft(nextDraft)
+        setSaveRefreshPending(true)
+        setSaveError({
+          outcome: 'notRefreshed',
+          text: 'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh before changing the channel again.',
+        })
+        return true
+      }
+      setSaveError({
+        outcome: failedSaveOutcome(false, channelWriteFailure(error) === 'unknown'),
+        text:
+          channelWriteErrorText(
+            error,
+            channelAccess.nameOf,
+            SAVE_MAY_BE_INCOMPLETE,
+            emailLinkingNoticeShown
+          ) ?? saveErrorText(error),
+      })
       return false
     } finally {
       setSaving(false)
@@ -362,136 +526,390 @@ export default function EditCommunicationChannelPage() {
   async function handleSave(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!draft || saving) return
-    const spec = buildCommunicationChannelSpec(draft)
-    const teamsName = spec.teamsSettings?.appName
-    const nameError = teamsName === undefined ? null : teamsAppNameError(teamsName)
-    const plan = buildCredentialOperationPlan(credentialEditStates, validCredentialChannelTypes)
-    if (nameError || plan.invalidLabels.length) {
-      setSaveError(
-        nameError || `Credential changes are no longer valid for: ${plan.invalidLabels.join(', ')}.`
-      )
+    // The access step shows the list a save would send: while it loads there is
+    // nothing to send yet.
+    if (step === 2 && !channelAccess.ready) return
+    // What the server stores when it accepts this save, and what the page shows
+    // when it accepts it and cannot be read back.
+    const acceptedAccess = accessAfterAcceptedSave(access)
+    const spec = buildCommunicationChannelSpec(draft, acceptedAccess)
+    const plan = buildCredentialOperationPlan(
+      credentialEditStates,
+      validCredentialChannelTypes,
+      storedCredentialKeys ?? null
+    )
+    const validationError = draftValidationError(draft)
+    if (validationError || plan.invalidLabels.length) {
+      setSaveError({
+        outcome: 'notSaved',
+        text:
+          validationError ||
+          `Credential changes are no longer valid for: ${plan.invalidLabels.join(', ')}.`,
+      })
       return
     }
     if (!specDirty && plan.operations.length === 0 && !saveRefreshPending) return
+    if (accessListIsMissing(access)) {
+      // The operator has not seen the list of the selected agent. The access
+      // step starts it; the next Save sends it.
+      setSaveError(null)
+      setStep(2)
+      return
+    }
 
     setSaving(true)
-    setSaveError('')
-    let mutationCommitted = saveRefreshPending
-    let channelSettingsSaved = false
-    const failedLabels: string[] = []
-    try {
-      if (specDirty) {
-        await apiSend('PUT', `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`, {
-          spec,
+    setSaveError(null)
+    // Everything below uses the values of this press: the form is disabled
+    // until the save ends or the operator cancels.
+    if (opensAgentToEveryone(access)) {
+      const previousAgent = access.loaded?.hostRef
+      const decision = await confirmGrantEveryone({
+        agent: access.hostRef,
+        previousAgent: previousAgent && previousAgent !== access.hostRef ? previousAgent : null,
+      })
+      // The dialog has just read who has the agent, so that works again.
+      if (decision !== 'countUnavailable') channelAccess.retryFailedHolders()
+      if (decision !== 'confirmed') {
+        // The button is disabled until now, so the dialog could not return the
+        // focus to it.
+        flushSync(() => {
+          if (decision === 'countUnavailable') {
+            setSaveError({ outcome: 'notSaved', text: MEMBER_COUNT_UNAVAILABLE })
+          }
+          setSaving(false)
         })
-        mutationCommitted = true
-        channelSettingsSaved = true
-        setSavedDraft(draft)
-        setSaveRefreshPending(true)
-      }
-
-      const channelResponse = await apiGet(
-        `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
-      )
-      const authoritativeItem = extractChannel(channelResponse, name)
-      if (!authoritativeItem) throw new Error(`Communication channel ${name} was not found.`)
-      const authoritativeDraft = createCommunicationChannelDraft(authoritativeItem)
-      const authoritativeSpec = buildCommunicationChannelSpec(authoritativeDraft)
-      const authoritativeTypes: ChannelType[] = [
-        ...(authoritativeSpec.telegram || authoritativeSpec.telegramSettings
-          ? (['telegram'] as const)
-          : []),
-        ...(authoritativeSpec.slack || authoritativeSpec.slackSettings ? (['slack'] as const) : []),
-        ...(authoritativeSpec.teams || authoritativeSpec.teamsSettings ? (['teams'] as const) : []),
-        ...(authoritativeSpec.email ? (['email'] as const) : []),
-      ]
-      const validatedPlan = buildCredentialOperationPlan(credentialEditStates, authoritativeTypes)
-      if (validatedPlan.invalidLabels.length) {
-        setItem(authoritativeItem)
-        setDraft(authoritativeDraft)
-        setSavedDraft(authoritativeDraft)
-        setSaveError(
-          `${channelSettingsSaved ? 'Channel settings were saved, but ' : ''}credential changes are no longer valid for: ${validatedPlan.invalidLabels.join(', ')}.`
-        )
+        formRef.current?.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus()
         return
       }
+    }
+    const channelPath = `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
+    // Facts of this submit only. No message is chosen from what an earlier
+    // submit or a conversation delete did: `saveRefreshPending` says that the
+    // page owes a refresh, never what this submit saved.
+    let specOutcome: SpecOutcome = 'notSent'
+    let specError: unknown = undefined
+    let credentialsSaved = false
+    // The stored access this submit learned last, from an accepted PUT or from
+    // a read of the channel. The access fields are reset to it when the submit
+    // ends; a refused or unanswered PUT teaches nothing and resets nothing.
+    let knownAccess: StoredChannelAccess | null = null
+    let answer: ChannelSaveAnswer | undefined
+    let accessWarning = ''
+    const failedCredentials: {
+      label: string
+      kind: 'replace' | 'clear'
+      text: string
+      unknown: boolean
+    }[] = []
+    const successful: CredentialKey[] = []
+    const replacements = plan.operations.filter(operation => operation.kind === 'replace')
+    let clears: CredentialOperation[] = plan.operations.filter(
+      operation => operation.kind === 'clear'
+    )
 
-      const successful: CredentialKey[] = []
-      for (const operation of validatedPlan.operations) {
-        try {
-          if (operation.kind === 'replace') {
-            await apiSend(
-              'PUT',
-              `/api/v1/admin/communication-channels/${encodeURIComponent(name)}/credentials`,
-              { [operation.key]: operation.value }
-            )
-          } else {
-            await apiSend(
-              'DELETE',
-              `/api/v1/admin/communication-channels/${encodeURIComponent(name)}/credentials/${encodeURIComponent(operation.key)}`
-            )
-          }
-          successful.push(operation.key)
-          mutationCommitted = true
-        } catch {
-          failedLabels.push(operation.label)
+    /**
+     * `head` followed by one sentence per failed credential write of this
+     * submit, in send order, one space apart: the label, what failed, and the
+     * error text. Only `head` when no write failed.
+     */
+    function withCredentialFailures(head: string): string {
+      const failures = failedCredentials
+        .map(
+          failure =>
+            `${failure.label} ${failure.kind === 'replace' ? 'save failed' : 'clear failed'}: ${asSentence(failure.text)}`
+        )
+        .join(' ')
+      if (!failures) return head
+      return head ? `${head} ${failures}` : failures
+    }
+
+    /** What this submit left when at least one of its writes failed. */
+    function failedOutcome(): ChannelSaveError['outcome'] {
+      const unknown =
+        specOutcome === 'unknown' || failedCredentials.some(failure => failure.unknown)
+      // Only credentials were sent, so the title names them and not the channel.
+      if (specOutcome === 'notSent' && !credentialsSaved) {
+        return unknown ? 'credentialsMaybeNotSaved' : 'credentialsNotSaved'
+      }
+      return failedSaveOutcome(credentialsSaved || specOutcome === 'accepted', unknown)
+    }
+
+    async function readStoredChannel() {
+      const storedItem = extractChannel(await apiGet(channelPath), name)
+      if (!storedItem) throw new Error(`Communication channel ${name} was not found.`)
+      const storedDraft = createCommunicationChannelDraft(storedItem)
+      knownAccess = storedChannelAccess(storedItem)
+      return {
+        storedItem,
+        storedDraft,
+        storedTypes: credentialChannelTypesOfSettings(
+          buildCommunicationChannelSettings(storedDraft)
+        ),
+      }
+    }
+
+    async function sendCredentialOperation(operation: CredentialOperation) {
+      try {
+        if (operation.kind === 'replace') {
+          await apiSend('PUT', `${channelPath}/credentials`, { [operation.key]: operation.value })
+        } else {
+          await apiSend('DELETE', `${channelPath}/credentials/${encodeURIComponent(operation.key)}`)
+        }
+        successful.push(operation.key)
+        credentialsSaved = true
+      } catch (error) {
+        // Not dropped: the failure is named in this submit's message, with what
+        // to do or else with the error's own text, and the field stays dirty so the next Save sends
+        // it again.
+        failedCredentials.push({
+          label: operation.label,
+          kind: operation.kind,
+          text: channelRefusalText(error, emailLinkingNoticeShown) ?? saveErrorText(error),
+          unknown: channelWriteFailure(error) === 'unknown',
+        })
+      }
+    }
+
+    function cleanSavedCredentials() {
+      const saved = [...successful]
+      setCredentialEditStates(current => cleanCredentialStates(current, saved))
+      setSaveRefreshPending(true)
+    }
+
+    let storedItem: CommunicationChannelItem | null = null
+    try {
+      if (!specDirty) {
+        // A clean spec writes no provider, so every operation is checked
+        // against the providers the channel stores now, before any write.
+        const stored = await readStoredChannel()
+        storedItem = stored.storedItem
+        const storedPlan = buildCredentialOperationPlan(
+          credentialEditStates,
+          stored.storedTypes,
+          storedCredentialKeys ?? null
+        )
+        if (storedPlan.invalidLabels.length) {
+          setItem(stored.storedItem)
+          setDraft(stored.storedDraft)
+          setSavedDraft(stored.storedDraft)
+          setSaveError({
+            outcome: 'notSaved',
+            text: `Credential changes are no longer valid for: ${storedPlan.invalidLabels.join(', ')}.`,
+          })
+          return
         }
       }
 
-      if (successful.length) {
-        setCredentialEditStates(current => cleanCredentialStates(current, successful))
-        setSaveRefreshPending(true)
+      // Replacements go before the spec: the server checks a spec that enables
+      // a provider against the keys the stored Secret holds, so a key the spec
+      // depends on must be stored first. A failed replacement does not stop the
+      // spec; the server refuses the spec when it depended on that key.
+      for (const operation of replacements) await sendCredentialOperation(operation)
+      if (successful.length) cleanSavedCredentials()
+
+      if (specDirty) {
+        try {
+          answer = (await apiSend('PUT', channelPath, {
+            spec,
+            accessChange: buildAccessChange(access),
+          })) as ChannelSaveAnswer | undefined
+          specOutcome = 'accepted'
+          knownAccess = acceptedAccess
+          const unprocessed = unprocessedAccessText(access, answer)
+          accessWarning = unprocessed ? `${unprocessed} ` : ''
+          setSavedDraft(draft)
+          setSaveRefreshPending(true)
+        } catch (error) {
+          // Not dropped: the outcome and the error choose this submit's message.
+          specOutcome = channelWriteFailure(error)
+          specError = error
+        }
       }
 
+      if (specOutcome === 'refused' || specOutcome === 'unknown') {
+        // No clear and no read back: the spec may not be stored, and a clear
+        // could leave a provider the stored spec keeps without its key. The
+        // spec stays dirty, so the next Save sends the same PUT again. A
+        // replacement stored here is read back into the key list, so the panel
+        // and the next plan see it; a failure of that read shows in the panel.
+        if (successful.length) await loadCredentialKeys(name)
+        // A text that names the next step replaces the "Retry Save" advice,
+        // which would contradict it.
+        const nextStepText = channelWriteErrorText(
+          specError,
+          channelAccess.nameOf,
+          SAVE_MAY_BE_INCOMPLETE,
+          emailLinkingNoticeShown
+        )
+        const errorText = nextStepText ?? saveErrorText(specError)
+        const errorSentence = asSentence(errorText)
+        if (specOutcome === 'refused') {
+          // The server answered before it wrote the channel, so this message
+          // carries no Retry sentence: a refusal such as the 400 for a missing
+          // required credential needs a change to the draft or the credentials
+          // first. A 409 `resource_changed` can pass on a resend; the draft
+          // stays dirty and Save stays enabled.
+          setSaveError({
+            outcome: failedOutcome(),
+            text: credentialsSaved
+              ? withCredentialFailures(
+                  `Credential changes were saved, but channel settings were not: ${errorSentence}`
+                )
+              : failedCredentials.length
+                ? withCredentialFailures(`Channel settings were not saved: ${errorSentence}`)
+                : errorText,
+          })
+        } else {
+          setSaveError({
+            outcome: failedOutcome(),
+            text: withCredentialFailures(
+              credentialsSaved
+                ? `Credential changes were saved, but channel settings may not have been saved: ${errorSentence}${nextStepText ? '' : ' Retry Save to send the channel settings again.'}`
+                : (nextStepText ??
+                    `Channel settings may not have been saved: ${errorSentence} Retry Save to send them again.`)
+            ),
+          })
+        }
+        return
+      }
+
+      if (specOutcome === 'accepted') {
+        // The channel is read back after the accepted spec, which may have
+        // removed a provider: each clear of this submit is checked against the
+        // providers now stored. The replacements were already sent and are not
+        // checked or sent again. The key list is the page's list when this
+        // submit started; a key this submit clears is never one it replaced.
+        const stored = await readStoredChannel()
+        storedItem = stored.storedItem
+        const clearStates: CredentialEditStates = Object.fromEntries(
+          clears.map(operation => [operation.key, { status: 'cleared' as const }])
+        )
+        const clearPlan = buildCredentialOperationPlan(
+          clearStates,
+          stored.storedTypes,
+          storedCredentialKeys ?? null
+        )
+        if (clearPlan.invalidLabels.length) {
+          setItem(stored.storedItem)
+          setDraft(stored.storedDraft)
+          setSavedDraft(stored.storedDraft)
+          setSaveError({
+            outcome: failedOutcome(),
+            text: withCredentialFailures(
+              `${accessWarning}Channel settings were saved, but credential changes are no longer valid for: ${clearPlan.invalidLabels.join(', ')}.`
+            ),
+          })
+          return
+        }
+        clears = clearPlan.operations
+      }
+
+      const savedBeforeClears = successful.length
+      for (const operation of clears) await sendCredentialOperation(operation)
+      if (successful.length > savedBeforeClears) cleanSavedCredentials()
+
       const [refreshedChannel, refreshedKeys] = await Promise.all([
-        apiGet(`/api/v1/admin/communication-channels/${encodeURIComponent(name)}`),
+        apiGet(channelPath),
         loadCredentialKeys(name),
       ])
       if (!refreshedKeys) {
         throw new Error('Could not refresh authoritative credential presence after saving.')
       }
-      const refreshedItem = extractChannel(refreshedChannel, name) ?? authoritativeItem
+      const refreshedItem = extractChannel(refreshedChannel, name) ?? storedItem
+      if (!refreshedItem) throw new Error(`Communication channel ${name} was not found.`)
       const refreshedDraft = createCommunicationChannelDraft(refreshedItem)
+      knownAccess = storedChannelAccess(refreshedItem)
       setItem(refreshedItem)
       setDraft(refreshedDraft)
       setSavedDraft(refreshedDraft)
       setSaveRefreshPending(false)
 
-      if (failedLabels.length) {
-        setSaveError(
-          `${channelSettingsSaved ? 'Channel settings were saved, but ' : ''}some credential changes failed: ${failedLabels.join(', ')}. Retry Save to apply the remaining changes.`
-        )
+      if (failedCredentials.length) {
+        setSaveError({
+          outcome: failedOutcome(),
+          text: withCredentialFailures(
+            specOutcome === 'accepted' ? `${accessWarning}Channel settings were saved, but` : ''
+          ),
+        })
         return
       }
       setCredentialEditStates({})
-      showToast(`Communication channel ${name} updated.`, { tone: 'success' })
+      if (accessWarning) {
+        setSaveError({ outcome: 'accessNotProcessed', text: accessWarning.trim() })
+        return
+      }
+      const granted = answer?.grantedEveryone
+      showToast(
+        granted
+          ? `Communication channel ${name} updated. ${grantedEveryoneText(granted)}`
+          : `Communication channel ${name} updated.`,
+        { tone: 'success' }
+      )
       backToChannels()
     } catch (error) {
-      if (failedLabels.length) {
-        const refreshError = error instanceof Error ? error.message : 'refresh failed'
-        setSaveError(
-          `${channelSettingsSaved ? 'Channel settings were saved, but ' : ''}credential changes failed for: ${failedLabels.join(', ')}. The authoritative refresh also failed: ${refreshError}. Retry Save to apply remaining changes and refresh.`
-        )
-      } else if (mutationCommitted) {
+      // A read of the stored channel or of the key list failed: before any
+      // write, after the accepted spec, or in the final refresh. Not dropped:
+      // the error is named in the message.
+      if (specOutcome === 'accepted') {
         setSaveRefreshPending(true)
-        setSaveError(
-          'Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
-        )
+        setSaveError({
+          outcome: failedCredentials.length
+            ? failedOutcome()
+            : accessWarning
+              ? 'accessNotProcessed'
+              : 'notRefreshed',
+          text: withCredentialFailures(
+            `${accessWarning}Channel settings were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.`
+          ),
+        })
+      } else if (credentialsSaved) {
+        setSaveRefreshPending(true)
+        setSaveError({
+          outcome: failedCredentials.length ? failedOutcome() : 'notRefreshed',
+          text: withCredentialFailures(
+            'Credential changes were saved, but the authoritative refresh failed. Retry Save to refresh without resending successful credential changes.'
+          ),
+        })
+      } else if (failedCredentials.length) {
+        // Every write of this submit failed, so the read that threw is the
+        // final refresh: it is named as such, then what the writes did.
+        // `saveRefreshPending` keeps the value an earlier write left.
+        setSaveError({
+          outcome: failedOutcome(),
+          text: withCredentialFailures(
+            `The authoritative refresh failed: ${asSentence(saveErrorText(error))}`
+          ),
+        })
       } else {
-        setSaveError(
-          error instanceof Error ? error.message : 'Failed to save communication channel'
-        )
+        // Nothing was written by this submit. `saveRefreshPending` keeps the
+        // value an earlier write left, so the form stays dirty when a refresh
+        // is still owed. With no change to send, this submit was only that
+        // refresh.
+        setSaveError({
+          outcome: specDirty || plan.operations.length ? 'notSaved' : 'notRefreshed',
+          text: saveErrorText(error),
+        })
       }
     } finally {
+      if (knownAccess) setAccess(resetChannelAccess(knownAccess, draft.email.length > 0))
       setSaving(false)
     }
   }
 
   async function deleteConversation(conversation: CommunicationChannelConversation) {
     if (!draft || saving) return
+    if (access.listOnly && access.loaded?.mode === 'workspace') {
+      // The deletion keeps the stored access, which the server refuses here.
+      setSaveError({ outcome: 'notSaved', text: EMAIL_CHANNEL_NEEDS_LIST })
+      setStep(2)
+      return
+    }
     const shouldDelete = await confirm({
       title: 'Delete Conversation',
-      message: 'Delete this confirmed conversation from the communication channel?',
+      message:
+        conversation.provider === 'slack'
+          ? SLACK_DELETE_CONVERSATION_MESSAGE
+          : DELETE_CONVERSATION_MESSAGE,
       confirmLabel: 'Delete conversation',
       tone: 'danger',
     })
@@ -512,61 +930,6 @@ export default function EditCommunicationChannelPage() {
               teams: draft.teams.filter(group => group.channelId !== conversation.channelId),
             }
     await persistDraft(nextDraft, 'Conversation deleted.')
-  }
-
-  async function copySlackRequestUrl() {
-    if (!slackRequestUrl) return
-    const copied = await copyTextToClipboard(slackRequestUrl)
-    showToast(
-      copied
-        ? 'Slack Request URL copied.'
-        : 'Could not copy to clipboard. Select the URL and copy it manually.',
-      { tone: copied ? 'success' : 'error' }
-    )
-  }
-
-  async function copySlackAppManifest() {
-    if (!slackManifest) return
-    const copied = await copyTextToClipboard(slackManifest)
-    showToast(
-      copied
-        ? 'Slack app manifest copied.'
-        : 'Could not copy to clipboard. Select the manifest and copy it manually.',
-      { tone: copied ? 'success' : 'error' }
-    )
-  }
-
-  async function copyTeamsRequestUrl() {
-    if (!teamsRequestUrl) return
-    const copied = await copyTextToClipboard(teamsRequestUrl)
-    showToast(
-      copied
-        ? 'Teams Request URL copied.'
-        : 'Could not copy to clipboard. Select the URL and copy it manually.',
-      { tone: copied ? 'success' : 'error' }
-    )
-  }
-
-  async function copyTeamsAppCreateCommand() {
-    if (!teamsAppCreateCommand) return
-    const copied = await copyTextToClipboard(teamsAppCreateCommand)
-    showToast(
-      copied
-        ? 'Teams bot command copied.'
-        : 'Could not copy to clipboard. Select the command and copy it manually.',
-      { tone: copied ? 'success' : 'error' }
-    )
-  }
-
-  async function copyTeamsAppCreatePlaceholderCommand() {
-    if (!teamsAppCreatePlaceholderCommand) return
-    const copied = await copyTextToClipboard(teamsAppCreatePlaceholderCommand)
-    showToast(
-      copied
-        ? 'Teams bot command copied.'
-        : 'Could not copy to clipboard. Select the command and copy it manually.',
-      { tone: copied ? 'success' : 'error' }
-    )
   }
 
   return (
@@ -597,503 +960,159 @@ export default function EditCommunicationChannelPage() {
               </div>
             </div>
           ) : item && draft ? (
-            <form className="cu-create-content cu-channel-edit-form" onSubmit={handleSave}>
-              <div className="cu-field">
-                <label htmlFor="ch-host-ref">Agent reference</label>
-                <SelectionDropdown
-                  id="ch-host-ref"
-                  multiple={false}
-                  value={draft.hostRef ? [draft.hostRef] : []}
-                  onChange={next =>
-                    setDraft(current =>
-                      current
-                        ? {
-                            ...current,
-                            accessTeamIds:
-                              current.hostRef === (next[0] || '') ? current.accessTeamIds : [],
-                            accessUserIds:
-                              current.hostRef === (next[0] || '') ? current.accessUserIds : [],
-                            hostRef: next[0] || '',
-                          }
-                        : current
-                    )
-                  }
-                  options={hosts.map(host => ({
-                    value: host.metadata?.name || '',
-                    label: host.metadata?.name || '-',
-                    description: host.metadata?.namespace || 'default',
-                  }))}
-                  placeholder="Select an agent..."
-                  searchPlaceholder="Search agents..."
-                  emptyLabel="No available agents."
-                  disabled={saving}
-                />
-                <span className="cu-field__hint">
-                  Changing the agent clears communication access until you reselect users or teams.
-                </span>
-              </div>
-
-              <SegmentedControl<ChannelProvider>
-                ariaLabel="Communication channel providers"
-                value={activeTab}
-                className="cu-segmented-control--flush cu-segmented-control--full"
-                disabled={saving}
-                onChange={setActiveTab}
-                options={COMMUNICATION_CHANNEL_PROVIDER_OPTIONS}
-              />
-
-              <section className="cu-channel-provider-panel">
-                <div className="cu-channel-provider-panel__head">
-                  <div>
-                    <p className="cu-section-title">
-                      {communicationChannelProviderServiceLabel(activeTab)}
-                    </p>
-                    <p className="cu-muted">
-                      {activeTab === 'slack'
-                        ? 'Slack app credentials are write-only. Rotate regenerated values here.'
-                        : 'Credentials are write-only. Stored values render masked and can be rotated.'}
-                    </p>
-                  </div>
-                </div>
-                <div className="cu-toggle-field">
-                  <label className="cu-toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={
-                        activeTab === 'telegram'
-                          ? draft.telegramReplyOnlyWhenMentioned
-                          : activeTab === 'slack'
-                            ? draft.slackReplyOnlyWhenMentioned
-                            : draft.teamsReplyOnlyWhenMentioned
-                      }
-                      disabled={saving}
-                      onChange={event =>
-                        setDraft(current =>
-                          current
-                            ? activeTab === 'telegram'
-                              ? {
-                                  ...current,
-                                  telegramReplyOnlyWhenMentioned: event.target.checked,
-                                }
-                              : activeTab === 'slack'
-                                ? { ...current, slackReplyOnlyWhenMentioned: event.target.checked }
-                                : { ...current, teamsReplyOnlyWhenMentioned: event.target.checked }
-                            : current
-                        )
-                      }
-                    />
-                    <span>
-                      Answer only when the {activeTab === 'slack' ? 'app' : 'bot'} is mentioned
+            <form ref={formRef} className="cu-channel-create-panel" onSubmit={handleSave}>
+              <div className="cu-create-content cu-channel-edit-form">
+                <SlackEmailPermissionNotice {...slackEmailPermission} />
+                <p className="cu-muted">
+                  Credentials:{' '}
+                  {statusError ? (
+                    <span
+                      className="cu-connector-badge cu-connector-badge--status-unknown"
+                      title={statusError}
+                    >
+                      Status unavailable
                     </span>
-                  </label>
-                  {activeTab === 'slack' ? (
-                    // Operators assume a thread is an implicit mention. It is not:
-                    // with "Reply in threads" on, the app answers in a thread and
-                    // then drops every unmentioned follow-up posted there.
-                    <p className="cu-field__hint cu-toggle-row__hint">
-                      Replies inside a thread still require a mention: even in a thread the app
-                      started, a follow-up that does not mention the app is ignored.
-                    </p>
+                  ) : (
+                    <CommunicationChannelCredentialsBadge conditions={statusConditions} />
+                  )}{' '}
+                  {credentialsReason ? (
+                    <span className="cu-field__hint">{credentialsReason}</span>
                   ) : null}
-                </div>
-                {activeTab === 'slack' ? (
-                  <label className="cu-toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={draft.slackReplyInThreads}
-                      disabled={saving}
-                      onChange={event =>
-                        setDraft(current =>
-                          current
-                            ? { ...current, slackReplyInThreads: event.target.checked }
-                            : current
-                        )
-                      }
-                    />
-                    <span>
-                      Reply in threads{' '}
-                      <span
-                        className="cu-help-tooltip"
-                        tabIndex={0}
-                        aria-label="When enabled, app responses are posted in a Slack thread and follow-up messages in that thread continue there. New top-level messages start a new thread."
-                        data-tooltip="When enabled, app responses are posted in a Slack thread and follow-up messages in that thread continue there. New top-level messages start a new thread."
-                      >
-                        ?
-                      </span>
-                    </span>
-                  </label>
-                ) : null}
-                {activeTab === 'telegram' ? (
-                  <div className="cu-field">
-                    <label htmlFor="telegram-bot-handle">
-                      Telegram bot handle{' '}
-                      <span
-                        className="cu-help-tooltip"
-                        tabIndex={0}
-                        aria-label="We use this handle to show users which Telegram bot to message when connecting their account or a group."
-                        data-tooltip="We use this handle to show users which Telegram bot to message when connecting their account or a group."
-                      >
-                        ?
-                      </span>
-                    </label>
-                    <input
-                      id="telegram-bot-handle"
-                      className="cu-input"
-                      value={draft.telegramBotHandle}
-                      onChange={event =>
-                        setDraft(current =>
-                          current ? { ...current, telegramBotHandle: event.target.value } : current
-                        )
-                      }
-                      placeholder="@your_bot"
-                      disabled={saving}
-                      autoComplete="off"
-                    />
-                    <span className="cu-field__hint">
-                      Public bot username, with or without the leading @.
-                    </span>
-                  </div>
-                ) : activeTab === 'slack' ? (
-                  <>
-                    <div className="cu-banner cu-banner--info">
-                      Store the Slack app Signing Secret and Bot User OAuth token here. The Signing
-                      Secret verifies Slack requests; the bot token lets us read and reply through
-                      the Slack Web API. The workspace is detected when a user verifies a Slack
-                      conversation.
-                    </div>
-                    <div className="cu-field">
-                      <label htmlFor="slack-bot-handle">
-                        Slack App Name{' '}
-                        <span
-                          className="cu-help-tooltip"
-                          tabIndex={0}
-                          aria-label="We use this name to show users which Slack App to message"
-                          data-tooltip="We use this name to show users which Slack App to message"
-                        >
-                          ?
-                        </span>
-                      </label>
-                      <input
-                        id="slack-bot-handle"
-                        className="cu-input"
-                        value={draft.slackBotHandle}
-                        onChange={event =>
-                          setDraft(current =>
-                            current
-                              ? {
-                                  ...current,
-                                  slackBotHandle: event.target.value,
-                                  // Typed, so no longer just an inherited label.
-                                  slackBotHandleFromAnnotation: false,
-                                }
-                              : current
-                          )
-                        }
-                        placeholder="Your Slack App"
-                        disabled={saving}
-                        autoComplete="off"
-                      />
-                      <span className="cu-field__hint">
-                        Slack App name shown in Profile UI setup instructions.
-                      </span>
-                    </div>
-                    <div className="cu-field">
-                      <span className="cu-field__label">Slack Request URL</span>
-                      <div className="cu-copy-field">
-                        <div className="cu-readonly-field cu-copy-field__value">
-                          {slackRequestUrl || 'Available once this channel has a Slack App Name'}
-                        </div>
-                        <button
-                          type="button"
-                          className="cu-btn"
-                          onClick={copySlackRequestUrl}
-                          disabled={!slackRequestUrl || saving}
-                        >
-                          Copy
-                        </button>
-                      </div>
-                      <span className="cu-field__hint">
-                        {slackRequestUrl
-                          ? 'Use this URL for Slack Event Subscriptions and Interactivity.'
-                          : 'Enter the Slack App Name above and this channel gets its Request URL and app manifest.'}
-                      </span>
-                    </div>
-                    {slackRequestUrl ? (
-                      slackManifest ? (
-                        <div className="cu-field">
-                          <span className="cu-field__label">Slack App Manifest</span>
-                          <div className="cu-command-block">
-                            <div className="cu-command-block__toolbar">
-                              <span>YAML</span>
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                className="cu-command-block__copy"
-                                onClick={copySlackAppManifest}
-                                disabled={saving}
-                                aria-label="Copy Slack app manifest"
-                              >
-                                <IconCopy width={15} height={15} />
-                                Copy
-                              </Button>
-                            </div>
-                            <pre className="cu-command-block__pre cu-slack-manifest__pre">
-                              <code>{slackManifest}</code>
-                            </pre>
-                          </div>
-                          <span className="cu-field__hint">
-                            Paste this into Slack, either at Create New App → From an app manifest
-                            for a new app, or in an existing app under Settings → App Manifest. It
-                            fills in both Request URLs, on Event Subscriptions and on Interactivity
-                            &amp; Shortcuts. Setting only Event Subscriptions leaves approval
-                            buttons dead with nothing in the logs.
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="cu-banner cu-banner--warning">
-                          No app manifest: this deployment has no public webhook address, so the
-                          Request URL above is a path and Slack cannot reach it. Expose the webhook
-                          proxy publicly and set NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL to
-                          that address, or prefix the path with it by hand in Slack.
-                        </div>
-                      )
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <TeamsSetupPrerequisites />
-
-                    <div className="cu-banner cu-banner--info">
-                      Store the CLIENT_SECRET value here, not the Microsoft secret ID. CLIENT_ID and
-                      TENANT_ID identify the Microsoft Teams bot that receives messages for this
-                      channel.
-                    </div>
-                    <div className="cu-field">
-                      <label htmlFor="teams-app-name">Name</label>
-                      <input
-                        id="teams-app-name"
-                        className="cu-input"
-                        value={draft.teamsAppName}
-                        onChange={event =>
-                          setDraft(current =>
-                            current
-                              ? {
-                                  ...current,
-                                  teamsAppName: event.target.value,
-                                  // Typed, so no longer just an inherited label.
-                                  teamsAppNameFromAnnotation: false,
-                                }
-                              : current
-                          )
-                        }
-                        placeholder="Evenfire Bot"
-                        disabled={saving}
-                        autoComplete="off"
-                      />
-                      <span className="cu-field__hint">
-                        Display name shown in the Teams bot creation output and Profile UI setup
-                        instructions, up to {TEAMS_APP_NAME_MAX_LENGTH} characters.
-                      </span>
-                    </div>
-                    <div className="cu-field">
-                      <label htmlFor="teams-app-id">CLIENT_ID</label>
-                      <input
-                        id="teams-app-id"
-                        className="cu-input"
-                        value={draft.teamsAppId}
-                        onChange={event =>
-                          setDraft(current =>
-                            current ? { ...current, teamsAppId: event.target.value } : current
-                          )
-                        }
-                        placeholder="00000000-0000-0000-0000-000000000000"
-                        disabled={saving}
-                        autoComplete="off"
-                      />
-                      <span className="cu-field__hint">
-                        CLIENT_ID from the generated .env file.
-                      </span>
-                    </div>
-                    <div className="cu-field">
-                      <label htmlFor="teams-tenant-id">TENANT_ID</label>
-                      <input
-                        id="teams-tenant-id"
-                        className="cu-input"
-                        value={draft.teamsTenantId}
-                        onChange={event =>
-                          setDraft(current =>
-                            current ? { ...current, teamsTenantId: event.target.value } : current
-                          )
-                        }
-                        placeholder="00000000-0000-0000-0000-000000000000"
-                        disabled={saving}
-                        autoComplete="off"
-                      />
-                      <span className="cu-field__hint">
-                        TENANT_ID from the generated .env file.
-                      </span>
-                    </div>
-                    <div className="cu-field">
-                      <span className="cu-field__label">Teams Request URL</span>
-                      <div className="cu-copy-field">
-                        <div className="cu-readonly-field cu-copy-field__value">
-                          {teamsRequestUrl || 'Unavailable'}
-                        </div>
-                        <button
-                          type="button"
-                          className="cu-btn"
-                          onClick={copyTeamsRequestUrl}
-                          disabled={!teamsRequestUrl || saving}
-                        >
-                          Copy
-                        </button>
-                      </div>
-                      <span className="cu-field__hint">
-                        {!teamsRequestUrl
-                          ? 'Enter the Name above and this channel gets its Teams Request URL.'
-                          : canGenerateTeamsCommand(teamsRequestUrl)
-                            ? 'Use this URL as the Messaging endpoint for the Teams bot app.'
-                            : 'This is a path, not a full URL. Prefix it with your public webhook origin before using it as the Messaging endpoint.'}
-                      </span>
-                    </div>
-                    {teamsRequestUrl ? (
-                      teamsAppCreateCommand ? (
-                        <div className="cu-field">
-                          <span className="cu-field__label">Create the Teams bot</span>
-                          <div className="cu-command-block">
-                            <div className="cu-command-block__toolbar">
-                              <span>Bash</span>
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                className="cu-command-block__copy"
-                                onClick={copyTeamsAppCreateCommand}
-                                disabled={saving || Boolean(teamsBotNameError)}
-                                aria-label="Copy Teams bot create command"
-                              >
-                                <IconCopy width={15} height={15} />
-                                Copy
-                              </Button>
-                            </div>
-                            <pre className="cu-command-block__pre">
-                              <code>{teamsAppCreateCommand}</code>
-                            </pre>
-                          </div>
-                          <span className="cu-field__hint">
-                            Run this to create or recreate the Teams bot, then paste the generated
-                            CLIENT_ID, TENANT_ID, and CLIENT_SECRET above. This is also the repair
-                            path when this channel was recreated under a new name.
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="cu-field">
-                          <div className="cu-banner cu-banner--warning">
-                            This deployment has no public webhook origin. The command below uses the
-                            placeholder origin <code>{LOCAL_TEAMS_ENDPOINT_ORIGIN}</code>, which
-                            must be replaced before running it, or set{' '}
-                            <code>NEXT_PUBLIC_WORKFLOW_APPROVAL_READER_BASE_URL</code> to have it
-                            filled in automatically.
-                          </div>
-                          {teamsAppCreatePlaceholderCommand && (
-                            <div className="cu-command-block">
-                              <div className="cu-command-block__toolbar">
-                                <span>Bash</span>
-                                <Button
-                                  type="button"
-                                  variant="secondary"
-                                  size="sm"
-                                  className="cu-command-block__copy"
-                                  onClick={copyTeamsAppCreatePlaceholderCommand}
-                                  disabled={saving || Boolean(teamsBotNameError)}
-                                  aria-label="Copy Teams bot create command"
-                                >
-                                  <IconCopy width={15} height={15} />
-                                  Copy
-                                </Button>
-                              </div>
-                              <pre className="cu-command-block__pre">
-                                <code>{teamsAppCreatePlaceholderCommand}</code>
-                              </pre>
-                            </div>
-                          )}
-                        </div>
-                      )
-                    ) : null}
-                  </>
-                )}
-                <ChannelCredentialsPanel
-                  ccName={item.metadata?.name || name}
-                  visibleChannelTypes={visibleChannelTypes}
-                  storedKeys={storedCredentialKeys}
-                  storedKeysError={credentialKeysError}
-                  onRetryStoredKeys={() => void loadCredentialKeys(name)}
-                  editStates={credentialEditStates}
-                  onEditStateChange={(key, state) =>
-                    setCredentialEditStates(current => ({ ...current, [key]: state }))
-                  }
-                  saving={saving}
-                />
-              </section>
-
-              <CommunicationChannelAccessSelector
-                agentName={draft.hostRef}
-                disabled={saving}
-                inlineDropdowns
-                selectedTeamIds={draft.accessTeamIds}
-                selectedUserIds={draft.accessUserIds}
-                onSelectedTeamIdsChange={accessTeamIds =>
-                  setDraft(current => (current ? { ...current, accessTeamIds } : current))
-                }
-                onSelectedUserIdsChange={accessUserIds =>
-                  setDraft(current => (current ? { ...current, accessUserIds } : current))
-                }
-              />
-
-              <section className="cu-channel-provider-panel">
-                <div className="cu-channel-provider-panel__head">
-                  <div>
-                    <p className="cu-section-title">Confirmed conversations</p>
-                    <p className="cu-muted">
-                      Conversations are connected from Profile UI and can be removed here.
-                    </p>
-                  </div>
-                </div>
-                <CommunicationChannelConversationsTable
-                  conversations={activeConversations}
-                  onDelete={deleteConversation}
-                />
-              </section>
-
-              {saveError ? (
-                <div className="cu-banner cu-banner--error" role="alert">
-                  {saveError}
-                </div>
-              ) : null}
-
-              <div className="cu-create-actions">
-                <button
-                  type="button"
-                  className="cu-btn cu-btn--ghost"
-                  onClick={backToChannels}
-                  disabled={saving}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="cu-btn cu-btn--primary"
-                  disabled={saving || !formDirty}
-                >
-                  {saving ? 'Saving...' : 'Save changes'}
-                </button>
+                </p>
               </div>
+              <CreateStepFlow
+                ariaLabel="Channel details steps"
+                currentStep={step}
+                onStepChange={setStep}
+                canSelectStep={() => !saving}
+                steps={CHANNEL_STEP_DETAILS}
+                stepLabels={CHANNEL_STEP_LABELS}
+                titleId="edit-channel-title"
+              >
+                <div hidden={step !== 0}>
+                  <CommunicationChannelIdentity
+                    channelName={item.metadata?.name || name}
+                    agentName={access.hostRef}
+                    onAgentChange={hostRef =>
+                      setAccess(current => changeAccessAgent(current, hostRef))
+                    }
+                    agentOptions={hosts.map(host => ({
+                      value: host.metadata?.name || '',
+                      label: host.metadata?.name || '-',
+                    }))}
+                    disabled={saving}
+                  />
+                </div>
+                <div hidden={step !== 1}>
+                  <CommunicationChannelProviderSetup
+                    channelName={item.metadata?.name || name}
+                    activeProvider={activeTab}
+                    draft={draft}
+                    onChange={(next, field) =>
+                      setDraft(current =>
+                        current
+                          ? {
+                              ...current,
+                              ...next,
+                              slackBotHandleFromAnnotation:
+                                field === 'slackBotHandle'
+                                  ? false
+                                  : current.slackBotHandleFromAnnotation,
+                              teamsAppNameFromAnnotation:
+                                field === 'teamsAppName'
+                                  ? false
+                                  : current.teamsAppNameFromAnnotation,
+                            }
+                          : current
+                      )
+                    }
+                    onProviderChange={setActiveTab}
+                    saving={saving}
+                    slackRequestUrlOverride={slackRequestUrl}
+                    teamsRequestUrlOverride={teamsRequestUrl}
+                    showRequestUrls
+                    credentials={
+                      <ChannelCredentialsPanel
+                        ccName={item.metadata?.name || name}
+                        presentation="inline"
+                        visibleChannelTypes={visibleChannelTypes}
+                        storedKeys={storedCredentialKeys}
+                        storedKeysError={credentialKeysError}
+                        onRetryStoredKeys={() => void loadCredentialKeys(name)}
+                        editStates={credentialEditStates}
+                        onEditStateChange={(key, state) =>
+                          setCredentialEditStates(current => ({ ...current, [key]: state }))
+                        }
+                        saving={saving}
+                      />
+                    }
+                  />
+
+                  <section className="cu-channel-provider-panel">
+                    <div className="cu-channel-provider-panel__head">
+                      <div>
+                        <p className="cu-section-title">Confirmed conversations</p>
+                        <p className="cu-muted">
+                          {activeTab === 'slack'
+                            ? SLACK_CONFIRMED_CONVERSATIONS_SUBTITLE
+                            : CONFIRMED_CONVERSATIONS_SUBTITLE}
+                        </p>
+                      </div>
+                    </div>
+                    <CommunicationChannelConversationsTable
+                      conversations={activeConversations}
+                      onDelete={deleteConversation}
+                    />
+                  </section>
+                </div>
+                {step === 2 ? (
+                  <CommunicationChannelAccessSelector
+                    editor={channelAccess}
+                    agentHost={hosts.find(host => host.metadata?.name === access.hostRef)}
+                    disabled={saving}
+                    provider={activeTab}
+                  />
+                ) : null}
+
+                {saveError ? (
+                  <div className="cu-warning-card cu-warning-card--error" role="alert">
+                    <strong>{CHANNEL_SAVE_TITLES[saveError.outcome]}</strong>
+                    <span>{saveError.text}</span>
+                  </div>
+                ) : null}
+
+                <div className="cu-create-actions">
+                  <button
+                    type="button"
+                    className="cu-btn cu-btn--ghost"
+                    onClick={backToChannels}
+                    disabled={saving}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="cu-btn cu-btn--secondary"
+                    onClick={() => setStep(step < 2 ? step + 1 : step - 1)}
+                    disabled={saving}
+                  >
+                    {step < 2 ? 'Continue' : 'Back'}
+                  </button>
+                  <button
+                    type="submit"
+                    className="cu-btn cu-btn--primary"
+                    disabled={saving || !formDirty || (step === 2 && !channelAccess.ready)}
+                  >
+                    {saving ? 'Saving...' : 'Save changes'}
+                  </button>
+                </div>
+              </CreateStepFlow>
             </form>
           ) : null}
         </CreateFlowPanel>
       </DashboardLayout>
       {confirmDialog}
+      {grantEveryoneDialog}
     </AuthGate>
   )
 }

@@ -42,54 +42,8 @@ import type {
   OAuthSecretInput,
 } from '@lib/oauthInstall.types'
 import { GenericEndpointsStep } from './GenericEndpointsStep'
+import { GENERIC_STEPS, STEPS } from './constants'
 import type { OAuthInstallFormProps } from './types'
-
-const STEPS = ['Provider', 'Credentials', 'Install'] as const
-// The generic carril inserts an Endpoints step (S3-B4); baked stays 3 steps (F1).
-const GENERIC_STEPS = ['Provider', 'Endpoints', 'Credentials', 'Install'] as const
-
-const STEP_DETAILS = [
-  {
-    description: 'Register the redirect URI',
-    title: 'Provider setup',
-    subtitle: 'Register this redirect URI in the provider’s OAuth app before you continue.',
-  },
-  {
-    description: 'Add client credentials',
-    title: 'Client credentials',
-    subtitle: 'Provide the OAuth client the broker uses to exchange tokens.',
-  },
-  {
-    description: 'Scopes and install',
-    title: 'Scopes and install',
-    subtitle: 'Set the grant type and scopes, then install the connector.',
-  },
-] as const
-
-const GENERIC_STEP_DETAILS = [
-  {
-    description: 'Register the redirect URI',
-    title: 'Provider setup',
-    subtitle:
-      'Register this redirect URI (and, for a public client, the client id) in your authorization server before you continue.',
-  },
-  {
-    description: 'Authorization server',
-    title: 'Endpoints & configuration',
-    subtitle: 'Point the broker at your OAuth 2.0 authorization server and set its wire behaviour.',
-  },
-  {
-    description: 'Client credentials',
-    title: 'Client credentials',
-    subtitle:
-      'Choose a public or confidential client. A confidential client needs a client secret.',
-  },
-  {
-    description: 'Scopes and install',
-    title: 'Scopes and install',
-    subtitle: 'Set the grant type and scopes, then install the connector.',
-  },
-] as const
 
 // Canonical field names in every baked provider's credential manifest. control-api
 // keys the managed Secret by these exact names (OAUTH_CLIENT_ID_KEY /
@@ -112,7 +66,6 @@ export function OAuthInstallForm({
   const docUrl = OAUTH_PROVIDER_DOC_URLS[provider]
 
   const steps = isGeneric ? GENERIC_STEPS : STEPS
-  const stepDetails = isGeneric ? GENERIC_STEP_DETAILS : STEP_DETAILS
 
   const [step, setStep] = useState(0)
   const [serverName, setServerName] = useState(toK8sName(entry.name))
@@ -279,17 +232,17 @@ export function OAuthInstallForm({
 
   const step0Ready = nameValid && Boolean(derivedId)
   const isLastStep = step === steps.length - 1
-  const currentKey = steps[step]
+  const currentStepId = steps[step].id
 
   function stepReadyAt(index: number): boolean {
-    switch (steps[index]) {
-      case 'Provider':
+    switch (steps[index].id) {
+      case 'provider':
         return step0Ready
-      case 'Endpoints':
+      case 'endpoints':
         return endpointsReady
-      case 'Credentials':
+      case 'credentials':
         return credentialsComplete
-      default:
+      case 'install':
         return true
     }
   }
@@ -397,8 +350,8 @@ export function OAuthInstallForm({
         currentStep={step}
         onStepChange={setStep}
         canSelectStep={canSelectStep}
-        steps={stepDetails}
-        stepLabels={steps}
+        steps={steps}
+        stepLabels={steps.map(({ label }) => label)}
         titleId="oauth-install-step-title"
       >
         <form
@@ -412,7 +365,7 @@ export function OAuthInstallForm({
             void handleInstall()
           }}
         >
-          {currentKey === 'Provider' ? (
+          {currentStepId === 'provider' ? (
             <div className="cu-form-section">
               <div className="cu-form-section__header">
                 <h3 className="cu-form-section__title">Register the OAuth app</h3>
@@ -513,7 +466,7 @@ export function OAuthInstallForm({
             </div>
           ) : null}
 
-          {currentKey === 'Endpoints' ? (
+          {currentStepId === 'endpoints' ? (
             <GenericEndpointsStep
               state={genericState}
               issues={genericIssues}
@@ -536,7 +489,7 @@ export function OAuthInstallForm({
             />
           ) : null}
 
-          {currentKey === 'Credentials' ? (
+          {currentStepId === 'credentials' ? (
             <div className="cu-form-section">
               <div className="cu-form-section__header">
                 <h3 className="cu-form-section__title">Client credentials</h3>
@@ -684,7 +637,7 @@ export function OAuthInstallForm({
             </div>
           ) : null}
 
-          {currentKey === 'Install' ? (
+          {currentStepId === 'install' ? (
             <div className="cu-form-section">
               <div className="cu-form-section__header">
                 <h3 className="cu-form-section__title">Scopes and install</h3>

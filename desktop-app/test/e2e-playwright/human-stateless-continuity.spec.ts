@@ -18,6 +18,8 @@
 import { type ElectronApplication, type Locator, type Page, expect, test } from '@playwright/test'
 import { type ChildProcess } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
+import { fleetAgentActions } from './helpers/agentIdentity.js'
+import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
 import {
   jsonKubectl,
   readHostSnapshot,
@@ -132,19 +134,7 @@ async function desktopProfilePath(app: ElectronApplication): Promise<string> {
 
 async function newChatFromAgentsPage(page: Page, hostName: string): Promise<void> {
   await openAgentsPage(page)
-  await page.getByRole('button', { name: `More actions for ${hostName}`, exact: true }).click()
-  const menu = page.getByRole('menu')
-  await expect(menu).toBeVisible({ timeout: 15_000 })
-  const newChat = menu
-    .getByRole('button', { name: /^New chat$/ })
-    .or(menu.getByRole('menuitem', { name: /^New chat$/ }))
-  await expect(newChat).toBeVisible()
-  await newChat.click()
-  const composer = page.getByRole('textbox', { name: 'Agent message composer' })
-  await expect(composer).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByRole('button', { name: /^Switch chat agent$/ })).toContainText(hostName, {
-    timeout: 30_000,
-  })
+  await startAgentChatFromFleet(page, hostName)
 }
 
 async function openExactSession(page: Page, title: string, hostName: string): Promise<void> {
@@ -166,9 +156,9 @@ async function renameSessionByMarker(page: Page, marker: string, title: string):
   await expect(page.getByTestId('agent-response').filter({ hasText: marker })).toBeVisible()
   const row = page.locator('.nav-latest-session.active')
   await expect(row).toBeVisible({ timeout: 30_000 })
-  const options = row.getByRole('button', { name: /^Session options for / })
-  await options.click()
-  await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
+  // Rename is visually hidden until the row is hovered or holds keyboard focus.
+  await row.hover()
+  await row.getByRole('button', { name: /^Rename / }).click()
   const input = page.getByRole('textbox', { name: 'Rename session', exact: true })
   await expect(input).toBeVisible()
   await input.fill(title)
@@ -442,12 +432,8 @@ test('human journey — two Hosts, restart, cache, and two verified stateless wa
       firstProfilePath = await desktopProfilePath(app)
       await login(page, desktopCredentials())
       await openAgentsPage(page)
-      await expect(
-        page.getByRole('button', { name: `More actions for ${STATEFUL_HOST}`, exact: true })
-      ).toBeVisible({ timeout: 30_000 })
-      await expect(
-        page.getByRole('button', { name: `More actions for ${STATELESS_HOST}`, exact: true })
-      ).toBeVisible({ timeout: 30_000 })
+      await expect(fleetAgentActions(page, STATEFUL_HOST)).toBeVisible({ timeout: 30_000 })
+      await expect(fleetAgentActions(page, STATELESS_HOST)).toBeVisible({ timeout: 30_000 })
       await screenshotAndLog(page, testInfo, '01-authenticated-fleet')
 
       await newChatFromAgentsPage(page, STATELESS_HOST)
@@ -532,8 +518,11 @@ test('human journey — two Hosts, restart, cache, and two verified stateless wa
       await authenticatedWithoutRelogin(page)
       metrics.second_launch_to_authenticated_ms = Date.now() - launchStarted
 
-      // Observe the catalog-driven prewarm wake from authentication while the
-      // retained conversation opens from local cache before Ready is observed.
+      // Logging in asks no wake. Opening the session asks its host to wake
+      // (and its transcript read is wake-eligible), while the retained
+      // conversation paints from the local cache before Ready is observed.
+      // Until the session list moves off `listSessions`, reading the sidebar
+      // list can also wake the host, so readiness is observed from here.
       let readyObserved = false
       const readyObservation = waitForStatelessReady(
         270_000,
@@ -591,10 +580,10 @@ test('human journey — two Hosts, restart, cache, and two verified stateless wa
       const followPrompt = `Earlier I gave you a token. Reply with exactly that token followed by ${statelessFollowMarker}.`
       await humanType(composer, followPrompt)
       await expect(currentPage().getByTestId('send-button')).toBeEnabled()
-      // The catalog prewarm after reopen is measured separately by
+      // The wake after reopen (opening the session) is measured separately by
       // second_launch_to_stateless_ready_ms. This fresh snapshot proves that
       // the second send is itself a cold wake intent, not a continuation of
-      // that earlier prewarm window.
+      // that earlier wake window.
       const preClick = await readHostSnapshot(
         STATELESS_DEPLOYMENT,
         STATELESS_HOST_RESOURCE,

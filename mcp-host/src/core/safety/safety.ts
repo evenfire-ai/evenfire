@@ -1,3 +1,4 @@
+import { configuredSecretForms } from '../../artifacts/artifactRedaction'
 import { logger } from '../../logger'
 import { Safety } from '../interfaces'
 import { isPrivateIp } from '../tools/httpRequest'
@@ -860,20 +861,13 @@ export class BasicSafety implements Safety {
 
   /**
    * The ConfigStore secret values to redact by literal match, each with every
-   * form it takes in output: the plain value and, when different, its JSON
-   * string encoding (a value holding `"`, `\` or a control character appears
-   * escaped inside raw JSON). The encoded form, never shorter, comes first so
-   * the plain pass cannot split it.
+   * form it takes in output.
    */
   private configuredSecretForms(): Array<{ name: string; forms: string[] }> {
     const secrets: Array<{ name: string; forms: string[] }> = []
     for (const entry of this.secretEntriesProvider?.() ?? []) {
       if (!entry.value || entry.value.length < 4) continue // ignore trivially-short values
-      const encoded = JSON.stringify(entry.value).slice(1, -1)
-      secrets.push({
-        name: entry.name,
-        forms: encoded === entry.value ? [entry.value] : [encoded, entry.value],
-      })
+      secrets.push({ name: entry.name, forms: configuredSecretForms(entry.value) })
     }
     return secrets
   }

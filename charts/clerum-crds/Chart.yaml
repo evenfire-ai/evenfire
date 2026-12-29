@@ -2,7 +2,7 @@ apiVersion: v2
 name: clerum-crds
 description: Custom Resource Definitions for Clerum (CommunicationChannel, Context, GlobalFileSystem, Host, LlmHook, McpServer, SharedFileSystem, WorkflowRecipe, WorkflowRecipePolicy). WorkflowRun CRD has been removed; workflow runs are now DB-first in control-postgres.
 type: application
-version: 0.8.0
+version: 0.8.1
 appVersion: "1"
 keywords:
   - clerum

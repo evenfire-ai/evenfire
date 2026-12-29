@@ -12,6 +12,8 @@ import type {
   DesktopEnvironmentResponse,
   DesktopReleaseResponse,
   InvitationPreview,
+  OidcProfileFlowConfigurationResponse,
+  OidcSignInMethod,
   PasswordLoginResponse,
 } from '../app/types/api'
 import type {
@@ -72,9 +74,10 @@ function markLogoutUnconfirmed(): boolean {
 
 /**
  * Clears the logout fence. The fence is released only after a successful
- * password login (parsed response), a confirmed logout, an accepted recovery submission, or a
- * non-replay invitation acceptance that set a new session cookie; a recovery page view never
- * releases it.
+ * password login (parsed response), a confirmed logout, an accepted recovery submission, a
+ * non-replay invitation acceptance that set a new session cookie, or an OIDC callback that
+ * just set a new session (it leaves a short-lived marker cookie that `/oidc/signed-in` checks).
+ * A recovery page view never releases it, and neither does opening `/oidc/signed-in` by hand.
  */
 export function clearUnconfirmedLogout(): void {
   if (typeof window === 'undefined') return
@@ -240,10 +243,11 @@ export async function apiSend(
     if (res.status === 401) handleUnauthorized()
     const publicError = publicErrorFields(text)
     const detail = publicError.detail || res.statusText
-    // Substring match is REQUIRED here (not === like control-ui): profile-ui reaches
-    // control-api through external-rest-api, whose error middleware collapses any 5xx
-    // into { message: "Control API ... failed (503): <code>" }, so the code arrives
-    // embedded in a wrapper string rather than as the bare { error: '<code>' } body.
+    // profile-ui reaches control-api through external-rest-api, whose error handler
+    // forwards control-api's status and { error: '<code>' } body
+    // (externalRestPublicErrorHandler in external-rest-api/src/app.ts), so
+    // publicErrorFields reads the code. The substring match on the detail also
+    // accepts the code when it arrives inside a message string.
     if (
       publicError.code === 'member_registration_unavailable' ||
       detail.includes('member_registration_unavailable')
@@ -258,6 +262,19 @@ export async function apiSend(
     ) {
       throw new Error(
         'Invitations are unavailable — member registration is misconfigured. Check the server logs for details.'
+      )
+    }
+    // A 503 with either code means no verification code could be created for
+    // this request, so the same action can be sent again.
+    if (
+      res.status === 503 &&
+      (publicError.code === 'challenge_code_unavailable' ||
+        publicError.code === 'link_session_code_unavailable')
+    ) {
+      throw new ProfileApiError(
+        res.status,
+        publicError.code,
+        'A verification code could not be created right now. Try again in a moment.'
       )
     }
     throw new ProfileApiError(
@@ -291,6 +308,23 @@ export async function loginWithPassword(
   clearToken()
   clearUnconfirmedLogout()
   return body
+}
+
+// Plain fetch on purpose: the login panel runs while signed out, so this call must not trip the
+// logout fence or the global auth-expired handler that apiGet enforces.
+export async function getOidcSignInMethod(): Promise<OidcSignInMethod | null> {
+  try {
+    const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/oidc/profile-flow/configuration`)
+    if (res.status !== 200) return null
+    const body = (await res.json()) as OidcProfileFlowConfigurationResponse | null
+    const label = typeof body?.displayLabel === 'string' ? body.displayLabel.trim() : ''
+    if (body?.memberAuthenticationActivated !== true || !label) return null
+    return { label }
+  } catch {
+    // Member sign-in is optional: a network error or malformed body must leave the password
+    // form unchanged, never surface an error on the login panel.
+    return null
+  }
 }
 
 export async function logoutProfileUI(): Promise<{
@@ -530,12 +564,13 @@ export async function updateNotificationPreferences(
   ) as Promise<NotificationPreferences>
 }
 
-export async function createDesktopAuthorization(
-  password: string
-): Promise<DesktopAuthorizationResponse> {
-  return apiSend('POST', '/api/v1/invitations/desktop-authorization', {
-    password,
-  }) as Promise<DesktopAuthorizationResponse>
+// The signed-in session is the only authority, so the body names nothing.
+export async function createDesktopAuthorization(): Promise<DesktopAuthorizationResponse> {
+  return apiSend(
+    'POST',
+    '/api/v1/invitations/desktop-authorization',
+    {}
+  ) as Promise<DesktopAuthorizationResponse>
 }
 
 export async function getDesktopEnvironment(): Promise<DesktopEnvironmentResponse> {

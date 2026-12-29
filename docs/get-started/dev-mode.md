@@ -14,7 +14,7 @@ native tool, guardrails or an MCP server.
 
 ## Run mcp-host locally
 
-You need Node.js 24.22.1 or later in the Node 24 line and an API key for one
+You need Node.js 24.22.3 or later in the Node 24 line and an API key for one
 [supported provider](../llm-providers/README.md).
 
 mcp-host has no setting to bind only to localhost, and with
@@ -116,8 +116,10 @@ for the other routes.
   channel config from `CLERUM_CHANNEL` and needs a real bot token. Point it at
   mcp-host with `CLERUM_MCP_HOST_URL`, and set `CLERUM_HOST_REF` to the
   mcp-host Host name (`dev-host` by default). channel-reader's own dev
-  default is `dev`, which mcp-host rejects with `403`. See
-  [channel-reader](../../channel-reader/README.md#dev-mode).
+  default is `dev`, which mcp-host rejects with `403`. channel-reader also
+  refuses to start without `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
+  `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` (the cluster ConfigMap uses `64` and
+  `256`). See [channel-reader](../../channel-reader/README.md#dev-mode).
 
 Each of these variables is read at startup, so restart mcp-host after you
 change one. The full list is in the

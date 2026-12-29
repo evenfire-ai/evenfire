@@ -5,6 +5,25 @@ export type McpHostTarget = {
   baseUrl: string
 }
 
+/**
+ * The time the reader gives itself to answer a Slack request, from its arrival. Slack
+ * retries a delivery that is not acknowledged within 3 seconds.
+ */
+export const SLACK_ACK_BUDGET_MS = 2500
+/** The share of `SLACK_ACK_BUDGET_MS` kept for the channel-reader handoff after verification. */
+export const SLACK_HANDOFF_RESERVE_MS = 1000
+/**
+ * The highest `x-slack-retry-num` Slack sends for an Events API delivery (it retries a
+ * delivery up to three times). After that retry Slack sends the event no more, so the
+ * reader acknowledges a retryable hand-off failure instead of asking for another retry.
+ */
+export const SLACK_LAST_RETRY_NUM = 3
+/**
+ * How long after the arrival of a Teams request the reader may still wait for the thread
+ * state. Microsoft documents that an unanswered activity times out within 10 to 15 seconds.
+ */
+export const TEAMS_THREAD_STATE_DEADLINE_MS = 9500
+
 export type ReaderConfig = {
   port: number
   mcpHostBaseUrl: string

@@ -99,7 +99,9 @@ async function loginControlUi(page: Page, baseUrl: string): Promise<void> {
     await signInButton.click()
   }
   await expect(externalChannelsNav(page)).toBeVisible({ timeout: 30_000 })
-  await expect(page.getByRole('button', { name: 'Log out' })).toBeVisible({ timeout: 30_000 })
+  await expect(
+    page.locator('.cu-sidebar__footer').getByRole('button', { name: 'Settings', exact: true })
+  ).toBeVisible({ timeout: 30_000 })
 }
 
 async function dismissOptionalAdminEmailAlert(page: Page): Promise<void> {

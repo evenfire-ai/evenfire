@@ -127,7 +127,7 @@ describe('bounded upstream error excerpts', () => {
   })
 
   it.each([
-    ['prewarmHost', (c: RpcProxyClient) => c.prewarmHost('t', 'host'), 'Prewarm failed (500): '],
+    ['wakeHost', (c: RpcProxyClient) => c.wakeHost('t', 'host'), 'Wake failed (500): '],
     [
       'approveToolCall',
       (c: RpcProxyClient) => c.approveToolCall('t', 'host', 'task', 'tool'),

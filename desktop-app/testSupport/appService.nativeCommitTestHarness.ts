@@ -23,7 +23,7 @@ export function deferred<T>(): Deferred<T> {
 }
 
 export type NativeCommitTestService = {
-  authClient: { googleLogin: ReturnType<typeof vi.fn> }
+  authClient: { passwordLogin: ReturnType<typeof vi.fn> }
   tokenStore: {
     clearSessionToken: ReturnType<typeof vi.fn>
     getSessionToken: ReturnType<typeof vi.fn>
@@ -32,7 +32,7 @@ export type NativeCommitTestService = {
   sessionToken: string | null
   me: { id: string } | null
   gfsScopeIdentity: { ownerId: string; environmentKey: string; baseUrl: string } | null
-  googleLogin: (token: string) => Promise<unknown>
+  passwordLogin: (email: string, password: string) => Promise<unknown>
   logout: () => Promise<number>
   selectRuntimeConfig: (optionId: string) => Promise<unknown>
   getSessionState: () => Promise<unknown>
@@ -70,7 +70,9 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
     process.env.PROFILE_UI_BASE_URL = options.profileUiBaseUrl
   }
   vi.resetModules()
+  const openExternal = vi.fn(async (_url: string) => undefined)
   vi.doMock('electron', () => ({
+    shell: { openExternal },
     app: {
       getPath: vi.fn((name: string) =>
         name === 'appData' ? path.dirname(userDataDir) : userDataDir
@@ -113,7 +115,7 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
     getSessionToken: vi.fn().mockResolvedValue(null),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   } as never
-  return { service, runtimeConfig, restA, restB, optionA, optionB }
+  return { service, runtimeConfig, restA, restB, optionA, optionB, userDataDir, openExternal }
 }
 
 export async function cleanupNativeCommitTestHarness(): Promise<void> {

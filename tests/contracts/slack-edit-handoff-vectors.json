@@ -1,0 +1,39 @@
+{
+  "originalMessage": {
+    "kind": "slack.message",
+    "content": "please summarise the report",
+    "providerUserId": "U0PERSON001",
+    "providerWorkspaceId": "T0WORKSPACE1",
+    "providerChannelId": "C0CHANNEL01",
+    "providerEventId": "slack:T0WORKSPACE1:C0CHANNEL01:00000000-0000-4000-8000-0000000000e1",
+    "providerMessageTs": "1710009100.000001",
+    "threadTs": null,
+    "responseThreadTs": "1710009100.000001",
+    "slackEventKind": "event_callback",
+    "mentionedTargetBot": true,
+    "providerTarget": {
+      "hostRef": "test-host",
+      "communicationChannelNamespace": "channels",
+      "communicationChannelName": "bot-a"
+    }
+  },
+  "editedMessage": {
+    "kind": "slack.message",
+    "content": "please summarise the final report",
+    "providerUserId": "U0PERSON001",
+    "providerWorkspaceId": "T0WORKSPACE1",
+    "providerChannelId": "C0CHANNEL01",
+    "providerEventId": "slack:T0WORKSPACE1:C0CHANNEL01:1710009100.000001:edited:1710009160.000002",
+    "providerMessageTs": "1710009100.000001",
+    "providerMessageEditTs": "1710009160.000002",
+    "threadTs": null,
+    "responseThreadTs": "1710009100.000001",
+    "slackEventKind": "event_callback",
+    "mentionedTargetBot": true,
+    "providerTarget": {
+      "hostRef": "test-host",
+      "communicationChannelNamespace": "channels",
+      "communicationChannelName": "bot-a"
+    }
+  }
+}

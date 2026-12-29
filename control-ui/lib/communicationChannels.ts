@@ -1,3 +1,5 @@
+import type { CommunicationChannelProvider } from './communicationChannelProviders'
+
 export type CommunicationChannelChatType = 'private' | 'group' | 'supergroup' | 'channel' | ''
 
 export type CommunicationChannelGroup = {
@@ -19,10 +21,32 @@ export type CommunicationChannelGroup = {
   title?: string
 }
 
+/** One entry of `status.conditions`, as host-context-controller writes it. */
+export type CommunicationChannelCondition = {
+  type: string
+  status: 'True' | 'False' | 'Unknown'
+  reason?: string
+  message?: string
+  lastTransitionTime?: string
+}
+
+export type CommunicationChannelStatus = {
+  conditions?: CommunicationChannelCondition[]
+}
+
+/**
+ * Who can talk to the channel's agent. `workspace`: every active member who has
+ * the agent. `members`: only the listed users and teams who have it. A channel
+ * without a mode reads as `members`.
+ */
+export type CommunicationChannelAccessMode = 'workspace' | 'members'
+
 export type CommunicationChannelItem = {
   metadata?: { annotations?: Record<string, string>; name?: string; namespace?: string }
+  status?: CommunicationChannelStatus
   spec?: {
     access?: {
+      mode?: CommunicationChannelAccessMode
       users?: string[]
       teams?: string[]
     }
@@ -40,6 +64,8 @@ export type CommunicationChannelItem = {
       botHandle?: string
       replyOnlyWhenMentioned?: boolean
       replyInThreads?: boolean
+      /** Bot user ids (U... or W...) whose posts the app may read as context; never triggers. */
+      readableExternalBots?: string[]
     }
     teams?: CommunicationChannelGroup[]
     teamsSettings?: {
@@ -49,6 +75,46 @@ export type CommunicationChannelItem = {
       replyOnlyWhenMentioned?: boolean
     }
   }
+}
+
+/** Badge tones; each one names a `cu-connector-badge--status-*` class. */
+export type CommunicationChannelCredentialsTone = 'ready' | 'error' | 'unknown'
+
+export type CommunicationChannelCredentialsBadge = {
+  label: string
+  tone: CommunicationChannelCredentialsTone
+  title?: string
+}
+
+/**
+ * What the reader's credentials look like for one channel, read from the first
+ * `SecretResolved` condition host-context-controller stored on it. The title is
+ * the condition's own message. `False` shows `Missing Secret` for reason
+ * `SecretNotFound` and `Reader access failed` for any other reason (the
+ * controller writes only `ReaderAccessNotGranted` there). `True` shows
+ * `Credentials ready` for `SecretFound` and `No credentials Secret` for
+ * `NoSecretRef`. No condition, status `Unknown` (`ReaderNotReconciled`: the
+ * controller could not set up the reader for the channel's current Host or
+ * reference), or `True` with another reason shows `Unknown`.
+ */
+export function communicationChannelCredentialsBadge(
+  conditions: CommunicationChannelCondition[] | undefined
+): CommunicationChannelCredentialsBadge {
+  const condition = conditions?.find(entry => entry.type === 'SecretResolved')
+  if (!condition) return { label: 'Unknown', tone: 'unknown' }
+  const title = condition.message
+  if (condition.status === 'False') {
+    return condition.reason === 'SecretNotFound'
+      ? { label: 'Missing Secret', tone: 'error', title }
+      : { label: 'Reader access failed', tone: 'error', title }
+  }
+  if (condition.status === 'True' && condition.reason === 'SecretFound') {
+    return { label: 'Credentials ready', tone: 'ready', title }
+  }
+  if (condition.status === 'True' && condition.reason === 'NoSecretRef') {
+    return { label: 'No credentials Secret', tone: 'unknown', title }
+  }
+  return { label: 'Unknown', tone: 'unknown', title }
 }
 
 export function formatCommunicationChannelConfirmedAt(value: string | null | undefined): string {
@@ -170,4 +236,43 @@ export function teamsWebhookUrlForChannelName(name: string, namespace = 'channel
       namespace,
     },
   })
+}
+
+function hasConversationEntries(
+  conversations: NonNullable<CommunicationChannelItem['spec']>['telegram']
+): boolean {
+  return Array.isArray(conversations) && conversations.length > 0
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+export function configuredCommunicationChannelProviders(
+  item: CommunicationChannelItem
+): CommunicationChannelProvider[] {
+  const spec = item.spec || {}
+  const providers: CommunicationChannelProvider[] = []
+  if (
+    hasConversationEntries(spec.telegram) ||
+    hasNonEmptyString(spec.telegramSettings?.botHandle)
+  ) {
+    providers.push('telegram')
+  }
+  if (
+    hasConversationEntries(spec.slack) ||
+    hasNonEmptyString(spec.slackSettings?.botHandle) ||
+    hasNonEmptyString(spec.slackSettings?.workspaceId)
+  ) {
+    providers.push('slack')
+  }
+  if (
+    hasConversationEntries(spec.teams) ||
+    hasNonEmptyString(spec.teamsSettings?.appName) ||
+    hasNonEmptyString(spec.teamsSettings?.appId) ||
+    hasNonEmptyString(spec.teamsSettings?.tenantId)
+  ) {
+    providers.push('teams')
+  }
+  return providers
 }

@@ -12,8 +12,18 @@ import {
   retireDesktopUser,
   updateAdminUserContext,
 } from '../../services/directory/index.js'
+import {
+  excludeMember,
+  listExclusions,
+  parseExclusionScope,
+  revertExclusion,
+} from '../../services/externalChannelExclusionService.js'
+import {
+  disableIdentityByIdForUser,
+  listActiveIdentitiesWithoutAccount,
+  listEndedIdentities,
+} from '../../services/externalChannelIdentityRevocationService.js'
 import { disableVerifiedMediumAccount } from '../../services/workflowApprovalMediumIdentityService.js'
-import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
   preferVerifiedMediumAccount,
@@ -26,27 +36,37 @@ async function userExists(userId: string): Promise<boolean> {
   return Boolean(await getAdminUserContext(userId))
 }
 
-function mediumLifecycleStatus(error: string): number {
-  if (error === 'unsupported_medium') return 400
-  if (error === 'telegram_target_required') return 400
-  if (error === 'slack_workspace_id_required') return 400
-  if (error === 'invalid_provider_workspace_id') return 400
-  return 500
-}
-
 export function createAdminUsersRouter(gateway: K8sGateway): Router {
   const router = Router()
+
+  // Every route of this router with a :userId or :teamId segment, including the access and
+  // agent-grant routes registered below, refuses a malformed id before its handler runs.
+  router.param('userId', (_req, res, next, value: string) => {
+    if (!UUID_RE.test(value)) {
+      res.status(400).json({ error: 'Invalid user id format' })
+      return
+    }
+    next()
+  })
+  router.param('teamId', (_req, res, next, value: string) => {
+    if (!UUID_RE.test(value)) {
+      res.status(400).json({ error: 'Invalid team id format' })
+      return
+    }
+    next()
+  })
 
   router.get('/admin/users', async (req, res, next) => {
     try {
       const q = String(req.query.q || '')
-      res.status(200).json({ items: await listUsers(q) })
+      const activeOnly = req.query.active === 'true'
+      res.status(200).json({ items: await listUsers(q, { includeRetired: !activeOnly }) })
     } catch (error) {
       next(error)
     }
   })
 
-  router.post('/admin/users', async (req, res, next) => {
+  router.post('/admin/users', async (req: UiAuthedRequest, res, next) => {
     try {
       const email = String(req.body?.email || '')
         .trim()
@@ -56,7 +76,12 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         res.status(400).json({ error: 'email is required' })
         return
       }
-      const user = await createAdminUser(email, name)
+      const user = await createAdminUser({
+        gateway,
+        operatorSub: req.adminAuth!.sub,
+        email,
+        name,
+      })
       res.status(201).json(user)
     } catch (error) {
       const code = (error as { code?: string } | null)?.code
@@ -86,40 +111,42 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         res.status(404).json({ error: 'not_found' })
         return
       }
-      res
-        .status(200)
-        .json({ items: await listVerifiedMediumAccountsWithPreference(req.params.userId) })
+      res.status(200).json({
+        items: await listVerifiedMediumAccountsWithPreference(req.params.userId),
+        identities: await listActiveIdentitiesWithoutAccount(req.params.userId),
+        endedIdentities: await listEndedIdentities(req.params.userId),
+      })
     } catch (error) {
       next(error)
     }
   })
 
-  router.post(
-    '/admin/users/:userId/workflow-approval-mediums/link-sessions',
-    async (req, res, next) => {
+  router.delete(
+    '/admin/users/:userId/workflow-approval-mediums/identities/:identityId',
+    async (req: UiAuthedRequest, res, next) => {
       try {
-        if (!(await userExists(req.params.userId))) {
-          res.status(404).json({ error: 'not_found' })
+        const removedBy = req.adminAuth?.sub
+        if (!removedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
           return
         }
-        const result = await createMediumLinkSession({
-          userId: req.params.userId,
-          medium: String(req.body?.medium || '').trim(),
-          providerWorkspaceId: req.body?.providerWorkspaceId,
+        const userId = req.params.userId
+        const identityId = String(req.params.identityId || '').trim()
+        if (!UUID_RE.test(identityId)) {
+          res.status(400).json({ error: 'Invalid identity id format' })
+          return
+        }
+        const disabled = await disableIdentityByIdForUser({
+          userId,
+          identityId,
+          reason: 'admin_removal',
+          removedBy,
         })
-        res.status(202).json({
-          linkSessionId: result.id,
-          nonce: result.nonce,
-          expiresAt: result.expiresAt,
-          deepLinkUrl: result.deepLinkUrl,
-        })
+        res.status(disabled ? 204 : 404).send()
       } catch (error) {
-        if (error instanceof Error) {
-          const status = mediumLifecycleStatus(error.message)
-          if (status !== 500) {
-            res.status(status).json({ error: error.message })
-            return
-          }
+        if (error instanceof Error && error.message === 'identity_has_account') {
+          res.status(409).json({ error: error.message })
+          return
         }
         next(error)
       }
@@ -149,8 +176,13 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
 
   router.delete(
     '/admin/users/:userId/workflow-approval-mediums/:accountId',
-    async (req, res, next) => {
+    async (req: UiAuthedRequest, res, next) => {
       try {
+        const removedBy = req.adminAuth?.sub
+        if (!removedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
         const accountId = String(req.params.accountId || '').trim()
         if (!UUID_RE.test(accountId)) {
           res.status(400).json({ error: 'Invalid account id format' })
@@ -159,8 +191,79 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         const disabled = await disableVerifiedMediumAccount({
           userId: req.params.userId,
           accountId,
+          removedBy,
         })
         res.status(disabled ? 204 : 404).send()
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  // Whom an administrator keeps out of the External channels (Slack, Teams,
+  // Telegram). It changes nothing on the web, in Desktop or in the agent grants.
+  // A retired member is accepted, so an exclusion can still be read and reverted.
+  router.get(
+    '/admin/users/:userId/external-channel-exclusions',
+    async (req: UiAuthedRequest, res, next) => {
+      try {
+        if (!req.adminAuth?.sub) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+        if (!(await userExists(req.params.userId))) {
+          res.status(404).json({ error: 'not_found' })
+          return
+        }
+        res.status(200).json(await listExclusions(req.params.userId))
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  router.post(
+    '/admin/users/:userId/external-channel-exclusions',
+    async (req: UiAuthedRequest, res, next) => {
+      try {
+        const createdBy = req.adminAuth?.sub
+        if (!createdBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+        const scope = parseExclusionScope(req.body?.scope)
+        if (!scope) {
+          res.status(400).json({ error: 'invalid_exclusion_scope' })
+          return
+        }
+        const result = await excludeMember({ userId: req.params.userId, scope, createdBy })
+        if (result.kind !== 'excluded') {
+          res.status(404).json({ error: 'not_found' })
+          return
+        }
+        res.status(result.created ? 201 : 200).json(result.exclusion)
+      } catch (error) {
+        next(error)
+      }
+    }
+  )
+
+  router.delete(
+    '/admin/users/:userId/external-channel-exclusions/:exclusionId',
+    async (req: UiAuthedRequest, res, next) => {
+      try {
+        const revertedBy = req.adminAuth?.sub
+        if (!revertedBy) {
+          res.status(401).json({ error: 'Unauthorized' })
+          return
+        }
+        const { userId, exclusionId } = req.params
+        if (!UUID_RE.test(exclusionId)) {
+          res.status(400).json({ error: 'Invalid exclusion id format' })
+          return
+        }
+        const reverted = await revertExclusion({ userId, exclusionId, revertedBy })
+        res.status(reverted ? 204 : 404).send()
       } catch (error) {
         next(error)
       }
@@ -181,6 +284,10 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         }
         if (result.error === 'no_accepted_invitation') {
           res.status(409).json({ error: 'no_accepted_invitation' })
+          return
+        }
+        if (result.error === 'oidc_linked') {
+          res.status(409).json({ error: 'oidc_linked' })
           return
         }
       }

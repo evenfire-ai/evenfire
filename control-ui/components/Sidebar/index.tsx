@@ -4,11 +4,11 @@ import { useState } from 'react'
 import Image from 'next/image'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
+import { SettingsMenu } from '@components/SettingsMenu'
 import packageJson from '../../package.json'
 import { IconChevronRight } from '../icons'
 import { activeSidebarChildHref } from './activeChild'
-import { SIDEBAR_TABS, SIDEBAR_TAB_ORDER } from './constants'
-import { IconLogout } from './icons'
+import { SIDEBAR_SECTION_STARTS, SIDEBAR_TABS, SIDEBAR_TAB_ORDER } from './constants'
 import type { SidebarItem, SidebarProps, SidebarTab } from './types'
 
 export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: SidebarProps) {
@@ -19,7 +19,6 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
   const entries = (Object.entries(SIDEBAR_TABS) as Array<[SidebarTab, SidebarItem]>)
     .filter(([tabKey, item]) => !item.hidden && tabKey !== 'settings')
     .sort(([a], [b]) => SIDEBAR_TAB_ORDER.indexOf(a) - SIDEBAR_TAB_ORDER.indexOf(b))
-  const settings = SIDEBAR_TABS.settings
 
   function toggleGroup(tabKey: SidebarTab) {
     setExpandedGroups(current => {
@@ -59,7 +58,11 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
           if (item.children?.length) {
             const activeChildHref = activeSidebarChildHref(pathname, item.children)
             return (
-              <div key={tabKey} className="cu-sidebar__group">
+              <div
+                key={tabKey}
+                className="cu-sidebar__group"
+                data-section-start={SIDEBAR_SECTION_STARTS.has(tabKey) ? 'true' : undefined}
+              >
                 <button
                   type="button"
                   className="cu-sidebar__item cu-sidebar__item--expandable"
@@ -105,6 +108,7 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
               key={tabKey}
               href={item.href}
               className="cu-sidebar__item"
+              data-section-start={SIDEBAR_SECTION_STARTS.has(tabKey) ? 'true' : undefined}
               data-active={active ? 'true' : 'false'}
               aria-current={active ? 'page' : undefined}
               onClick={onNavigate}
@@ -118,27 +122,11 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
         })}
       </nav>
       <div className="cu-sidebar__footer">
-        <Link
-          href={settings.href}
-          className="cu-sidebar__item cu-sidebar__item--utility"
-          data-active={currentTab === 'settings' ? 'true' : 'false'}
-          onClick={onNavigate}
-        >
-          <span className="cu-sidebar__icon">{settings.icon}</span>
-          <span className="cu-sidebar__label">Settings</span>
-        </Link>
-        {onLogout ? (
-          <button
-            type="button"
-            className="cu-sidebar__item cu-sidebar__item--utility"
-            onClick={onLogout}
-          >
-            <span className="cu-sidebar__icon">
-              <IconLogout />
-            </span>
-            <span className="cu-sidebar__label">Log out</span>
-          </button>
-        ) : null}
+        <SettingsMenu
+          active={currentTab === 'settings'}
+          onNavigate={onNavigate}
+          onLogout={onLogout}
+        />
       </div>
     </aside>
   )

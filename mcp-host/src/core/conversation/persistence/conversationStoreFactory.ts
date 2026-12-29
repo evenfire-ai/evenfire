@@ -43,6 +43,8 @@ export interface ConversationStoreFactoryOptions {
    * exit or a failed async write). `main.ts` ends the process here.
    */
   onPersistFailure?: (err: Error) => void
+  /** Called after each acked write (see `PersistQueueOptions.onWriteAcked`). */
+  onWriteAcked?: () => void
 }
 
 export interface ConversationStoreHandle {
@@ -105,6 +107,7 @@ export function createConversationStore(
       logger.error({ code }, '[ConversationStore] worker exited; writes are rejected')
     },
     onFailure: opts.onPersistFailure,
+    onWriteAcked: opts.onWriteAcked,
   })
   // The worker answers only after it has opened and migrated the database, so
   // the path is logged once that is true. One line per process names the

@@ -17,6 +17,7 @@ import {
   createSilentPasswordResetInvitation,
   setInvitationPasswordForUser,
 } from '../src/services/directory/index.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -102,8 +103,8 @@ function app(): express.Express {
   const a = express()
   a.set('trust proxy', 1)
   a.use(express.json())
-  a.use(createExternalInvitationsRouter())
-  a.use(createAdminAuthRouter())
+  a.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
+  a.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
   a.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
       const message = err instanceof Error ? err.message : 'unknown route failure'
@@ -186,7 +187,7 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
       teamAssignments: [{ teamId, role: 'member' }],
       fallbackRole: 'member',
     })
-    const accepted = await acceptInvitationById(email, invitation.id)
+    const accepted = await acceptInvitationById([], email, invitation.id)
     if ('error' in accepted) throw new Error(accepted.error)
     return { email, invitationId: invitation.id, userId: accepted.data.userId }
   }
@@ -371,6 +372,41 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
       status: 'authenticated',
       claims: { userId: member.userId },
     })
+  })
+
+  // Sibling of #1541. Without the external route's pre-lock, first-password setup resolves
+  // the invitee by the invitation's address. When that address no longer names the
+  // caller's account, ensureInvitationUser inserts a new user and the call is refused as
+  // forbidden; those inserted rows must not commit with the refusal.
+  it('refuses a first-password setup whose invitation address moved off the caller, leaving no new user', async () => {
+    const member = await acceptedMember('moved-address')
+    const movedEmail = `moved-${randomUUID()}@example.test`
+    await holder.pool.query(`UPDATE users SET email = $2 WHERE id = $1`, [
+      member.userId,
+      movedEmail,
+    ])
+
+    const result = await setInvitationPasswordForUser(
+      member.userId,
+      member.email,
+      member.invitationId,
+      'Moved-Member-Password-1!'
+    )
+
+    // Liveness: the refusal decided after the invitee was resolved was reached.
+    expect(result).toEqual({ error: 'forbidden' })
+    const left = await holder.pool.query<{ users: number; profiles: number }>(
+      `SELECT (SELECT count(*)::int FROM users WHERE email = $1) AS users,
+              (SELECT count(*)::int FROM profiles p JOIN users u ON u.id = p.user_id
+                WHERE u.email = $1) AS profiles`,
+      [member.email]
+    )
+    expect(left.rows[0]).toEqual({ users: 0, profiles: 0 })
+    const caller = await holder.pool.query<{ password_hash: string | null }>(
+      `SELECT password_hash FROM users WHERE id = $1`,
+      [member.userId]
+    )
+    expect(caller.rows[0]!.password_hash).toBeNull()
   })
 
   it('sets the Desktop password on the admin finalization first acceptance', async () => {

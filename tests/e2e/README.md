@@ -12,7 +12,7 @@ Per-service **unit tests** live inside each service's own `test/` directory. Thi
 | -------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `mcp-host/`          | Service-specific | 16 test files covering mcp-host endpoints: approval flow, context compaction, CRD reconciliation, cron scheduling, extension config, health, legacy removal, MCP compaction, message flow, native tools, resilience, software creation (generic + specialized), Telegram channel E2E, and tool discovery.                                                                   |
 | `rpc-proxy/`         | Service-specific | Security-focused E2E suite for the internet-facing `rpc-proxy`. Tests JWT hardening, auth header enforcement, route authorization, JSON-RPC validation, upstream error mapping, and MCP session bootstrap. Starts a real rpc-proxy process with local stubs. See `rpc-proxy/README.md`.                                                                                     |
-| `external-rest-api/` | Service-specific | Security-focused E2E suite for `external-rest-api`. Covers password/google login, session token hardening, claim binding, RPC token brokerage, and upstream failure handling. Starts a real external-rest-api process with local stubs. See `external-rest-api/README.md`.                                                                                                  |
+| `external-rest-api/` | Service-specific | Security-focused E2E suite for `external-rest-api`. Covers password login, session token hardening, claim binding, RPC token brokerage, and upstream failure handling. Starts a real external-rest-api process with local stubs. See `external-rest-api/README.md`.                                                                                                         |
 | `integration/`       | Cross-service    | Tests that span multiple services on a live cluster: API contract validation (`contracts`), channel-reader to mcp-host forwarding, control-api K8s reconciliation (HostOverview, WorkflowRecipe CRUD), MCP proxy routing, profiles chain (external-rest-api -> control-api -> rpc-proxy -> mcp-host), and full WorkflowRecipe lifecycle (coordinator + mcp_host Pod model). |
 | `playwright/`        | UI               | Playwright browser tests for **control-ui** (auth, channels, contexts, CRD config validation, hosts, MCP servers, recipes, users/teams) and **desktop** app (agents, auth, navigation). Includes global setup, auth fixtures, API client helpers, and CSS selectors.                                                                                                        |
 | `benchmark/`         | Performance      | LLM provider benchmark suite. Sends identical prompts at three difficulty levels to each configured provider, measuring response quality, latency, and tool-use accuracy. Results are stored as JSON in `benchmark/results/` for post-hoc analysis via `report.ts`.                                                                                                         |
@@ -53,9 +53,10 @@ Additionally, **bash E2E scripts** in `scripts/e2e/` exercise full WorkflowRecip
   for ad-hoc suites.
 - LLM/external-service suites are opt-in because they require dedicated model,
   credential, and runtime-policy profiles:
-  `E2E_RUN_SOFTWARE_CREATION=1`, `E2E_RUN_NATIVE_TOOLS=1`,
-  `E2E_RUN_CONTEXT_COMPACTION=1`, `E2E_RUN_MCP_COMPACTION=1`,
-  `E2E_RUN_CRON_SCHEDULER=1`, or `E2E_RUN_TELEGRAM_HTTP_DIRECT=1`.
+  `E2E_RUN_TOOL_DISCOVERY_MESSAGE=1`, `E2E_RUN_SOFTWARE_CREATION=1`,
+  `E2E_RUN_NATIVE_TOOLS=1`, `E2E_RUN_CONTEXT_COMPACTION=1`,
+  `E2E_RUN_MCP_COMPACTION=1`, `E2E_RUN_CRON_SCHEDULER=1`, or
+  `E2E_RUN_TELEGRAM_HTTP_DIRECT=1`.
 
 ### Canonical Seeded Identity
 

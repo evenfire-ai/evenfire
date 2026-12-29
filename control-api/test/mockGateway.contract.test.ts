@@ -480,4 +480,37 @@ describe('MockGateway Kubernetes identity contract', () => {
       spec: { image: 'example:replacement' },
     })
   })
+
+  it('stores a resource before yielding when no carrier check is passed', async () => {
+    const gateway = new MockGateway('mcp-server')
+    void gateway.createResource('mcpservers', {
+      metadata: { name: 'my-srv' },
+      spec: { image: 'test:1.0' },
+    })
+
+    await expect(gateway.getResource('mcpservers', 'my-srv', 'mcp-server')).resolves.toMatchObject({
+      spec: { image: 'test:1.0' },
+    })
+  })
+
+  it('leaves the store unchanged when the carrier check rejects', async () => {
+    const gateway = new MockGateway('mcp-server')
+
+    await expect(
+      gateway.createResource(
+        'mcpservers',
+        { metadata: { name: 'my-srv' }, spec: { image: 'test:1.0' } },
+        'mcp-server',
+        {
+          beforeKubernetesWrite: async () => {
+            throw new Error('carrier connection terminated')
+          },
+        }
+      )
+    ).rejects.toThrow('carrier connection terminated')
+
+    await expect(gateway.getResource('mcpservers', 'my-srv', 'mcp-server')).rejects.toThrow(
+      'not found'
+    )
+  })
 })

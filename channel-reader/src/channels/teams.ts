@@ -3,18 +3,131 @@ import {
   AdapterCredentials,
   Attachment,
   ChannelAdapter,
+  ChannelAttachmentDownloadResult,
+  DownloadAttachmentOptions,
   FetchMessagesOptions,
   Message,
+  ProviderAttachmentDescriptorV1,
   SendMessageOptions,
 } from '../types'
+import { readBoundedResponseBytes } from './downloadStream'
 
 type BotToken = {
   accessToken: string
   expiresAtMs: number
 }
 
+export interface TeamsFileDownloadRequest {
+  downloadUrl: string
+  uniqueId?: string | null
+  descriptor: ProviderAttachmentDescriptorV1
+}
+
+export interface TeamsFileDownloadAuthStrategy {
+  prepareDownloadRequest(
+    request: TeamsFileDownloadRequest
+  ): Promise<
+    | { ok: true; url: URL; headers: Record<string, string> }
+    | { ok: false; code: string; message: string; retryable?: boolean }
+  >
+}
+
+export class DefaultTeamsFileDownloadAuthStrategy implements TeamsFileDownloadAuthStrategy {
+  async prepareDownloadRequest(
+    request: TeamsFileDownloadRequest
+  ): Promise<
+    | { ok: true; url: URL; headers: Record<string, string> }
+    | { ok: false; code: string; message: string; retryable?: boolean }
+  > {
+    const rawUrl = request.downloadUrl?.trim()
+    if (!rawUrl) {
+      return {
+        ok: false,
+        code: 'provider_scope_unsupported',
+        message: 'Teams did not provide a downloadable file URL for this attachment.',
+        retryable: false,
+      }
+    }
+    if (!isAllowedTeamsFileUploadUrl(rawUrl)) {
+      return {
+        ok: false,
+        code: 'provider_download_host_rejected',
+        message: 'Teams file download URL host is not an allowlisted SharePoint or OneDrive host.',
+        retryable: false,
+      }
+    }
+    return {
+      ok: true,
+      url: new URL(rawUrl),
+      headers: {},
+    }
+  }
+}
+
+export interface TeamsAdapterOptions {
+  fileDownloadAuthStrategy?: TeamsFileDownloadAuthStrategy
+}
+
+type TeamsCredentialsSnapshot = {
+  appId: string | null
+  appPassword: string | null
+  tenantId: string | null
+  token: BotToken | null
+  fileDownloadAuthStrategy: TeamsFileDownloadAuthStrategy
+}
+
 type TeamsActivityResponse = {
   id?: string
+}
+
+/**
+ * The request that posts an activity failed. `status` is the HTTP status Teams
+ * answered, or null when no answer arrived (a timeout or a network error, kept
+ * as `cause`): then Teams may have posted the activity. An error raised before
+ * that request, such as a missing token or service URL, is never this class.
+ * `providerCode` is the code of Teams' error answer, or null. The message of an
+ * error object is not kept; an error that is a plain string is the message.
+ */
+export class TeamsActivityError extends Error {
+  readonly status: number | null
+  readonly providerCode: string | null
+  /** `providerCode` under the name `caughtErrorSummary` logs; absent without one. */
+  readonly code?: string
+
+  constructor(
+    message: string,
+    status: number | null,
+    providerCode: string | null,
+    options?: ErrorOptions
+  ) {
+    super(message, options)
+    this.name = 'TeamsActivityError'
+    this.status = status
+    this.providerCode = providerCode
+    if (providerCode !== null) this.code = providerCode
+  }
+}
+
+/** Log fields of a failed Teams post: its HTTP status and provider code. None for any other error. */
+export function teamsActivityErrorLogFields(
+  error: unknown
+): Record<string, string | number | null> {
+  return error instanceof TeamsActivityError
+    ? { httpStatus: error.status, providerCode: error.providerCode }
+    : {}
+}
+
+/** Bot Connector's error codes are short identifiers such as `BotNotInConversationRoster`. */
+const TEAMS_PROVIDER_ERROR_CODE_RE = /^[A-Za-z0-9_.-]{1,64}$/
+
+/**
+ * The `error.code` of Bot Connector's error answer, `{ error: { code, message } }`, or null
+ * when the answer has no code of that form. The answer's message is never read.
+ */
+function teamsProviderErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const code = (error as { code?: unknown }).code
+  return typeof code === 'string' && TEAMS_PROVIDER_ERROR_CODE_RE.test(code) ? code : null
 }
 
 export type TeamsFileConsentContext = {
@@ -32,6 +145,8 @@ export type TeamsFileUploadInfo = {
 
 const BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
 const MICROSOFT_REQUEST_TIMEOUT_MS = 15_000
+const TEAMS_DOWNLOAD_TIMEOUT_MS = 30_000
+const TEAMS_MAX_REDIRECTS = 3
 const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000
 const TEXT_ATTACHMENT_MIME = new Set([
   'application/json',
@@ -44,21 +159,21 @@ function trimTrailingSlash(value: string): string {
   return value.replace(/\/+$/, '')
 }
 
-function rootTeamsConversationId(value: string): string {
+export function rootTeamsConversationId(value: string): string {
   return value.replace(/[;?&]messageid=[^;?&]+.*/i, '')
 }
 
+/**
+ * Exact Teams service host rule: https, hostname exactly
+ * `smba.trafficmanager.net`, no credentials and no port; any path.
+ */
 export function isAllowedTeamsServiceUrl(value: string): boolean {
   try {
     const url = new URL(value.trim())
     if (url.protocol !== 'https:') return false
-    const hostname = url.hostname.toLowerCase()
-    return (
-      hostname === 'botframework.com' ||
-      hostname.endsWith('.botframework.com') ||
-      hostname === 'trafficmanager.net' ||
-      hostname.endsWith('.trafficmanager.net')
-    )
+    if (url.hostname.toLowerCase() !== 'smba.trafficmanager.net') return false
+    if (url.username || url.password || url.port) return false
+    return true
   } catch {
     return false
   }
@@ -76,6 +191,43 @@ export function isAllowedTeamsFileUploadUrl(value: string): boolean {
       'onedrive.com',
       '1drv.com',
     ].some(suffix => hostname === suffix || hostname.endsWith(`.${suffix}`))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strictly allow Bot Framework bearer tokens ONLY on the exact HTTPS origin of
+ * the JWT-verified `serviceUrl` or explicitly pinned Microsoft attachment hosts
+ * (`smba.trafficmanager.net`, `*.botframework.com`, `*.asm.skype.com`).
+ * NEVER allows wildcard `*.trafficmanager.net` (R14, R15, SF4).
+ */
+export function isAllowedTeamsInlineContentUrl(
+  contentUrl: string,
+  verifiedServiceUrl?: string | null
+): boolean {
+  try {
+    const parsedContent = new URL(contentUrl.trim())
+    if (parsedContent.protocol !== 'https:' || parsedContent.username || parsedContent.password) {
+      return false
+    }
+    const hostname = parsedContent.hostname.toLowerCase()
+    if (
+      hostname === 'smba.trafficmanager.net' ||
+      hostname === 'botframework.com' ||
+      hostname.endsWith('.botframework.com') ||
+      hostname === 'asm.skype.com' ||
+      hostname.endsWith('.asm.skype.com')
+    ) {
+      return true
+    }
+    if (verifiedServiceUrl?.trim() && isAllowedTeamsServiceUrl(verifiedServiceUrl)) {
+      const parsedService = new URL(verifiedServiceUrl.trim())
+      if (parsedService.protocol === 'https:' && parsedContent.origin === parsedService.origin) {
+        return true
+      }
+    }
+    return false
   } catch {
     return false
   }
@@ -111,7 +263,8 @@ function adaptiveCard(
   options?: SendMessageOptions
 ): Record<string, unknown> | null {
   const actions = options?.teamsActions ?? []
-  if (actions.length === 0) return null
+  const plainText = options?.teamsPlainText === true
+  if (actions.length === 0 && !plainText) return null
   return {
     contentType: 'application/vnd.microsoft.card.adaptive',
     content: {
@@ -120,26 +273,29 @@ function adaptiveCard(
       version: '1.4',
       body: [
         {
-          type: 'TextBlock',
-          text: content,
-          wrap: true,
+          type: 'RichTextBlock',
+          inlines: [{ type: 'TextRun', text: content }],
         },
       ],
-      actions: actions.map(action => ({
-        type: 'Action.Submit',
-        title: action.title,
-        data: {
-          action: action.value,
-          msteams: {
-            type: 'messageBack',
-            displayText: action.title,
-            text: action.value,
-            value: { action: action.value },
-          },
-        },
-        ...(action.style === 'destructive' ? { style: 'destructive' } : {}),
-        ...(action.style === 'positive' ? { style: 'positive' } : {}),
-      })),
+      ...(actions.length > 0
+        ? {
+            actions: actions.map(action => ({
+              type: 'Action.Submit',
+              title: action.title,
+              data: {
+                action: action.value,
+                msteams: {
+                  type: 'messageBack',
+                  displayText: action.title,
+                  text: action.value,
+                  value: { action: action.value },
+                },
+              },
+              ...(action.style === 'destructive' ? { style: 'destructive' } : {}),
+              ...(action.style === 'positive' ? { style: 'positive' } : {}),
+            })),
+          }
+        : {}),
     },
   }
 }
@@ -152,6 +308,16 @@ export class TeamsAdapter implements ChannelAdapter {
   private tenantId: string | null = null
   private token: BotToken | null = null
   private serviceUrlByConversationId = new Map<string, string>()
+  private fileDownloadAuthStrategy: TeamsFileDownloadAuthStrategy
+
+  constructor(options: TeamsAdapterOptions = {}) {
+    this.fileDownloadAuthStrategy =
+      options.fileDownloadAuthStrategy ?? new DefaultTeamsFileDownloadAuthStrategy()
+  }
+
+  setFileDownloadAuthStrategy(strategy: TeamsFileDownloadAuthStrategy): void {
+    this.fileDownloadAuthStrategy = strategy
+  }
 
   async connect(credentials?: AdapterCredentials): Promise<void> {
     this.appId = credentials?.teamsAppId?.trim() || null
@@ -174,6 +340,15 @@ export class TeamsAdapter implements ChannelAdapter {
     this.serviceUrlByConversationId.clear()
   }
 
+  /**
+   * True when `connect` set the app id, password and tenant id that every
+   * token request needs; `disconnect` clears them. A wrong but non-empty
+   * secret is not seen here: the token is requested on the first send.
+   */
+  canDeliver(): boolean {
+    return Boolean(this.appId && this.appPassword && this.tenantId)
+  }
+
   rememberConversation(conversationId: string, serviceUrl: string): void {
     const normalizedConversationId = conversationId.trim()
     const normalizedServiceUrl = serviceUrl.trim()
@@ -194,20 +369,30 @@ export class TeamsAdapter implements ChannelAdapter {
   }
 
   private async accessToken(): Promise<string> {
-    if (!this.appId || !this.appPassword || !this.tenantId) {
+    return this.accessTokenWithSnapshot({
+      appId: this.appId,
+      appPassword: this.appPassword,
+      tenantId: this.tenantId,
+      token: this.token,
+      fileDownloadAuthStrategy: this.fileDownloadAuthStrategy,
+    })
+  }
+
+  private async accessTokenWithSnapshot(snapshot: TeamsCredentialsSnapshot): Promise<string> {
+    if (!snapshot.appId || !snapshot.appPassword || !snapshot.tenantId) {
       throw new Error('teams_credentials_missing')
     }
-    if (this.token && Date.now() < this.token.expiresAtMs - TOKEN_REFRESH_SKEW_MS) {
-      return this.token.accessToken
+    if (snapshot.token && Date.now() < snapshot.token.expiresAtMs - TOKEN_REFRESH_SKEW_MS) {
+      return snapshot.token.accessToken
     }
 
     const body = new URLSearchParams()
-    body.set('client_id', this.appId)
-    body.set('client_secret', this.appPassword)
+    body.set('client_id', snapshot.appId)
+    body.set('client_secret', snapshot.appPassword)
     body.set('grant_type', 'client_credentials')
     body.set('scope', BOT_CONNECTOR_SCOPE)
     const response = await fetch(
-      `https://login.microsoftonline.com/${encodeURIComponent(this.tenantId)}/oauth2/v2.0/token`,
+      `https://login.microsoftonline.com/${encodeURIComponent(snapshot.tenantId)}/oauth2/v2.0/token`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -229,11 +414,18 @@ export class TeamsAdapter implements ChannelAdapter {
           .join(':')
       )
     }
-    this.token = {
+    const nextToken: BotToken = {
       accessToken: payload.access_token,
       expiresAtMs: Date.now() + Math.max(60, Number(payload.expires_in || 3600)) * 1000,
     }
-    return this.token.accessToken
+    if (
+      this.appId === snapshot.appId &&
+      this.appPassword === snapshot.appPassword &&
+      this.tenantId === snapshot.tenantId
+    ) {
+      this.token = nextToken
+    }
+    return nextToken.accessToken
   }
 
   async verifyCredentials(): Promise<void> {
@@ -258,26 +450,67 @@ export class TeamsAdapter implements ChannelAdapter {
     activity: Record<string, unknown>,
     replyToActivityId?: string
   ): Promise<string | undefined> {
+    return this.postToActivities(
+      channelId,
+      activity,
+      replyToActivityId ? `/${encodeURIComponent(replyToActivityId)}` : ''
+    )
+  }
+
+  /** `suffix` is what follows `/activities` in the URL: a reply's activity id, or a query. */
+  private async postToActivities(
+    channelId: string,
+    activity: Record<string, unknown>,
+    suffix: string
+  ): Promise<string | undefined> {
     const token = await this.accessToken()
     const serviceUrl = this.serviceUrlForConversation(channelId)
-    const base = `${serviceUrl}/v3/conversations/${encodeURIComponent(channelId)}/activities`
-    const url = replyToActivityId ? `${base}/${encodeURIComponent(replyToActivityId)}` : base
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify(activity),
-      signal: AbortSignal.timeout(MICROSOFT_REQUEST_TIMEOUT_MS),
-    })
+    const url = `${serviceUrl}/v3/conversations/${encodeURIComponent(channelId)}/activities${suffix}`
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(activity),
+        signal: AbortSignal.timeout(MICROSOFT_REQUEST_TIMEOUT_MS),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new TeamsActivityError(message, null, null, { cause: error })
+    }
     const payload = (await response.json().catch(() => ({}))) as TeamsActivityResponse & {
-      error?: string
+      error?: unknown
     }
     if (!response.ok) {
-      throw new Error(payload.error || `teams_activity_failed_${response.status}`)
+      const { error } = payload
+      throw new TeamsActivityError(
+        typeof error === 'string' && error ? error : `teams_activity_failed_${response.status}`,
+        response.status,
+        teamsProviderErrorCode(error)
+      )
     }
     return payload.id
+  }
+
+  /**
+   * Post a text only `userId` sees, in a channel, a channel thread (`channelId`
+   * with `;messageid=`) or a group chat. Rejects when it was not posted.
+   * `channelId` names the thread, so `_threadTs` is not read.
+   */
+  async sendEphemeral(
+    channelId: string,
+    userId: string,
+    content: string,
+    _threadTs: string | null
+  ): Promise<void> {
+    await this.postToActivities(
+      channelId,
+      { type: 'message', text: content, recipient: { id: userId } },
+      '?isTargetedActivity=true'
+    )
   }
 
   async sendMessage(
@@ -288,22 +521,26 @@ export class TeamsAdapter implements ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<string | undefined> {
     const card = adaptiveCard(content, options)
-    const activity: Record<string, unknown> = card
-      ? {
-          type: 'message',
-          summary: content,
-          attachments: [card],
-        }
-      : {
-          type: 'message',
-          text: content || ' ',
-        }
-    if (replyToMessageId) {
-      activity.replyToId = replyToMessageId
+    const documents = (attachments ?? []).slice(0, config.attachmentMaxCount)
+    const postedIds: Array<string | undefined> = []
+    // Without a text or a card the attachments are the message: no blank one goes before them.
+    if (content || card || documents.length === 0) {
+      const activity: Record<string, unknown> = card
+        ? {
+            type: 'message',
+            summary: content,
+            attachments: [card],
+          }
+        : {
+            type: 'message',
+            text: content || ' ',
+          }
+      if (replyToMessageId) {
+        activity.replyToId = replyToMessageId
+      }
+      postedIds.push(await this.postActivity(channelId, activity, replyToMessageId))
     }
 
-    const messageId = await this.postActivity(channelId, activity, replyToMessageId)
-    const documents = (attachments ?? []).slice(0, config.attachmentMaxCount)
     let unsupported = 0
     for (const attachment of documents) {
       const text = decodedAttachmentText(attachment)
@@ -311,28 +548,32 @@ export class TeamsAdapter implements ChannelAdapter {
         unsupported += 1
         continue
       }
-      await this.postActivity(
-        channelId,
-        {
-          type: 'message',
-          text: codeFenceForAttachment(attachment, text),
-          ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
-        },
-        replyToMessageId
+      postedIds.push(
+        await this.postActivity(
+          channelId,
+          {
+            type: 'message',
+            text: codeFenceForAttachment(attachment, text),
+            ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
+          },
+          replyToMessageId
+        )
       )
     }
     if (unsupported > 0) {
-      await this.postActivity(
-        channelId,
-        {
-          type: 'message',
-          text: `${unsupported} generated file(s) could not be delivered to Teams.`,
-          ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
-        },
-        replyToMessageId
+      postedIds.push(
+        await this.postActivity(
+          channelId,
+          {
+            type: 'message',
+            text: `${unsupported} generated file(s) could not be delivered to Teams.`,
+            ...(replyToMessageId ? { replyToId: replyToMessageId } : {}),
+          },
+          replyToMessageId
+        )
       )
     }
-    return messageId
+    return postedIds[0]
   }
 
   async sendFileConsent(
@@ -449,6 +690,299 @@ export class TeamsAdapter implements ChannelAdapter {
     })
     if (!response.ok) {
       throw new Error(`teams_activity_edit_failed_${response.status}`)
+    }
+  }
+
+  /**
+   * Download raw bytes for a Teams attachment descriptor using snapshotted
+   * credentials safe across CRD restarts (R13, R14, R15, R16, R20, R70).
+   */
+  async downloadAttachment(
+    descriptor: ProviderAttachmentDescriptorV1,
+    options?: DownloadAttachmentOptions
+  ): Promise<ChannelAttachmentDownloadResult> {
+    if (descriptor.downloadRef.provider !== 'teams') {
+      return {
+        ok: false,
+        code: 'provider_download_rejected',
+        message: 'Mismatched attachment descriptor provider for Teams adapter.',
+        retryable: false,
+      }
+    }
+
+    // Snapshot credentials & strategy synchronously before any await (R20).
+    const snapshot: TeamsCredentialsSnapshot = {
+      appId: this.appId,
+      appPassword: this.appPassword,
+      tenantId: this.tenantId,
+      token: this.token,
+      fileDownloadAuthStrategy: this.fileDownloadAuthStrategy,
+    }
+    const maxBytes = options?.maxBytes ?? config.channelAttachmentMaxBytes ?? 11_534_336
+
+    if (
+      typeof descriptor.reportedSizeBytes === 'number' &&
+      descriptor.reportedSizeBytes > maxBytes
+    ) {
+      return {
+        ok: false,
+        code: 'file_too_large',
+        message: `Teams file exceeds the ${maxBytes} byte limit.`,
+        retryable: false,
+      }
+    }
+
+    const ref = descriptor.downloadRef
+    if (ref.mode === 'file_download_info') {
+      const prepared = await snapshot.fileDownloadAuthStrategy.prepareDownloadRequest({
+        downloadUrl: ref.downloadUrl,
+        uniqueId: ref.uniqueId,
+        descriptor,
+      })
+      if (!prepared.ok) {
+        return prepared
+      }
+
+      let currentUrl = prepared.url
+      let currentHeaders: Record<string, string> = { ...prepared.headers }
+
+      try {
+        let response: Response | null = null
+        for (let hop = 0; hop <= TEAMS_MAX_REDIRECTS; hop += 1) {
+          response = await fetch(currentUrl.toString(), {
+            method: 'GET',
+            headers: currentHeaders,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(TEAMS_DOWNLOAD_TIMEOUT_MS),
+          })
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers?.get?.('location')
+            if (!location) {
+              return {
+                ok: false,
+                code: 'provider_download_failed',
+                message: 'Teams file download redirected without a Location header.',
+                retryable: false,
+              }
+            }
+            let nextUrl: URL
+            try {
+              nextUrl = new URL(location, currentUrl)
+            } catch {
+              return {
+                ok: false,
+                code: 'provider_download_host_rejected',
+                message: 'Teams file download redirected to an invalid URL.',
+                retryable: false,
+              }
+            }
+            if (!isAllowedTeamsFileUploadUrl(nextUrl.toString())) {
+              return {
+                ok: false,
+                code: 'provider_download_host_rejected',
+                message: 'Teams file download redirected to a disallowed host.',
+                retryable: false,
+              }
+            }
+            if (nextUrl.origin !== currentUrl.origin) {
+              // Strip Authorization on any cross-origin redirect.
+              const stripped: Record<string, string> = {}
+              for (const [k, v] of Object.entries(currentHeaders)) {
+                if (k.toLowerCase() !== 'authorization') stripped[k] = v
+              }
+              currentHeaders = stripped
+            }
+            currentUrl = nextUrl
+            continue
+          }
+          break
+        }
+
+        if (!response || (response.status >= 300 && response.status < 400)) {
+          return {
+            ok: false,
+            code: 'provider_download_failed',
+            message: 'Teams file download exceeded maximum redirect hops.',
+            retryable: false,
+          }
+        }
+        if (response.status === 401 || response.status === 403) {
+          return {
+            ok: false,
+            code: 'provider_download_auth_required',
+            message: `Teams file download requires storage authorization (HTTP ${response.status}).`,
+            retryable: false,
+          }
+        }
+        if (response.status === 410) {
+          return {
+            ok: false,
+            code: 'provider_download_expired',
+            message: 'The temporary Teams file download link has expired. Please resend the file.',
+            retryable: false,
+          }
+        }
+        if (!response.ok) {
+          return {
+            ok: false,
+            code: 'provider_download_failed',
+            message: `Teams file download failed (HTTP ${response.status}).`,
+            retryable: response.status >= 500,
+          }
+        }
+
+        const bounded = await readBoundedResponseBytes(response, maxBytes)
+        if (!bounded.ok) return bounded
+
+        return {
+          ok: true,
+          bytes: bounded.bytes,
+          filename: descriptor.filename,
+          declaredMediaType: descriptor.declaredMediaType,
+        }
+      } catch {
+        return {
+          ok: false,
+          code: 'provider_download_failed',
+          message: 'Network error while downloading Teams file.',
+          retryable: true,
+        }
+      }
+    }
+
+    // Inline content (`image/*`): Bot Framework bearer token ONLY to exact
+    // JWT-verified `serviceUrl` origin or pinned Microsoft hosts, with ZERO
+    // token forwarding on cross-origin redirects (R14, R15, SF4).
+    const rawContentUrl = ref.contentUrl?.trim()
+    if (!rawContentUrl) {
+      return {
+        ok: false,
+        code: 'provider_scope_unsupported',
+        message: 'Teams inline attachment has no downloadable content URL.',
+        retryable: false,
+      }
+    }
+    if (!isAllowedTeamsInlineContentUrl(rawContentUrl, ref.serviceUrl)) {
+      return {
+        ok: false,
+        code: 'provider_download_host_rejected',
+        message: 'Teams inline attachment URL is not on an allowlisted Microsoft host.',
+        retryable: false,
+      }
+    }
+
+    let botToken: string
+    try {
+      botToken = await this.accessTokenWithSnapshot(snapshot)
+    } catch {
+      return {
+        ok: false,
+        code: 'provider_download_auth_required',
+        message: 'Teams bot credentials are unavailable to download inline attachment.',
+        retryable: true,
+      }
+    }
+
+    let currentUrl = new URL(rawContentUrl)
+    let sendAuth = true
+
+    try {
+      let response: Response | null = null
+      for (let hop = 0; hop <= TEAMS_MAX_REDIRECTS; hop += 1) {
+        response = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          headers: sendAuth ? { authorization: `Bearer ${botToken}` } : {},
+          redirect: 'manual',
+          signal: AbortSignal.timeout(TEAMS_DOWNLOAD_TIMEOUT_MS),
+        })
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers?.get?.('location')
+          if (!location) {
+            return {
+              ok: false,
+              code: 'provider_download_failed',
+              message: 'Teams inline attachment redirected without a Location header.',
+              retryable: false,
+            }
+          }
+          let nextUrl: URL
+          try {
+            nextUrl = new URL(location, currentUrl)
+          } catch {
+            return {
+              ok: false,
+              code: 'provider_download_host_rejected',
+              message: 'Teams inline attachment redirected to an invalid URL.',
+              retryable: false,
+            }
+          }
+          if (nextUrl.origin !== currentUrl.origin) {
+            // Never forward Bot Framework bearer token across origins.
+            sendAuth = false
+            if (!isAllowedTeamsInlineContentUrl(nextUrl.toString(), ref.serviceUrl)) {
+              return {
+                ok: false,
+                code: 'provider_download_host_rejected',
+                message: 'Teams inline attachment redirected to a disallowed host.',
+                retryable: false,
+              }
+            }
+          }
+          currentUrl = nextUrl
+          continue
+        }
+        break
+      }
+
+      if (!response || (response.status >= 300 && response.status < 400)) {
+        return {
+          ok: false,
+          code: 'provider_download_failed',
+          message: 'Teams inline attachment exceeded maximum redirect hops.',
+          retryable: false,
+        }
+      }
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          code: 'provider_download_auth_required',
+          message: `Teams denied inline attachment download (HTTP ${response.status}).`,
+          retryable: false,
+        }
+      }
+      if (response.status === 410) {
+        return {
+          ok: false,
+          code: 'provider_download_expired',
+          message: 'The Teams inline attachment link has expired. Please resend the file.',
+          retryable: false,
+        }
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          code: 'provider_download_failed',
+          message: `Teams inline attachment download failed (HTTP ${response.status}).`,
+          retryable: response.status >= 500,
+        }
+      }
+
+      const bounded = await readBoundedResponseBytes(response, maxBytes)
+      if (!bounded.ok) return bounded
+
+      return {
+        ok: true,
+        bytes: bounded.bytes,
+        filename: descriptor.filename,
+        declaredMediaType: descriptor.declaredMediaType,
+      }
+    } catch {
+      return {
+        ok: false,
+        code: 'provider_download_failed',
+        message: 'Network error while downloading Teams inline attachment.',
+        retryable: true,
+      }
     }
   }
 }

@@ -70,3 +70,37 @@ describe('mockClerum chat persistence', () => {
     expect(await persistedIds(clerum)).toEqual(['kept'])
   })
 })
+
+describe('mockClerum chat:create', () => {
+  afterEach(() => {
+    uninstallMockClerum()
+  })
+
+  // The options go through main's own check of `chat:create`, so a renderer
+  // suite cannot pass an option production refuses or would have rewritten.
+  it.each([
+    [{ origin: 'imported' }, 'Invalid chat origin'],
+    [{ updatedAt: 'Nov 29' }, 'Invalid chat updatedAt'],
+    [{ updatedAt: 1_700_000_000_000 }, 'Invalid chat updatedAt'],
+    [{ title: '   ' }, 'Invalid chat title'],
+  ])('refuses the options %j like main, without creating the entry', async (options, message) => {
+    const clerum = installMockClerum()
+
+    await expect(clerum.chat.create(AGENT, CHAT, options)).rejects.toThrow(
+      `Error invoking remote method 'chat:create': Error: ${message}`
+    )
+    expect((await clerum.readIndex(AGENT)).chats.some(chat => chat.id === CHAT)).toBe(false)
+  })
+
+  it('stores the options main normalized', async () => {
+    const clerum = installMockClerum()
+
+    await clerum.chat.create(AGENT, CHAT, {
+      title: '  Plan  ',
+      updatedAt: '2026-11-29T10:15:00.123456+02:00',
+    })
+
+    const [entry] = (await clerum.readIndex(AGENT)).chats
+    expect(entry).toMatchObject({ id: CHAT, title: 'Plan', updatedAt: '2026-11-29T08:15:00.123Z' })
+  })
+})

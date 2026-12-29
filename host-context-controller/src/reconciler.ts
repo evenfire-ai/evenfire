@@ -21,20 +21,32 @@ import {
 import { isWorkflowRecipeDefaultAllowedCapability } from '@clerum/workflow-recipe-capability-policy'
 import { config } from './config'
 import { MANAGED_BY_LABEL, MANAGED_BY_VALUE, MCPSERVER_LABEL } from './constants'
+import { evaluateDeploymentRollout } from './deploymentRollout'
+import type { DeploymentObservation } from './informers/deploymentInformer'
+import { K8S_REQUEST_TIMEOUT_CODE, makeK8sApiClientWithDeadline } from './k8s/k8sRequestDeadline'
 import { hccLogger } from './logger'
 import {
   confirmAuthoritativeMcpServerAbsence,
   sameMcpServerDesiredRevision,
   shouldFailClosedForSecretFailure,
 } from './mcpServerSafety'
-import { createsTotal, mcpserverMissingSecret } from './metrics'
+import {
+  type SecretAccessProbeOutcome,
+  type VerdictCallSite,
+  countMcpServerVerdictCallFailure,
+  countSecretAccessProbe,
+  createsTotal,
+  mcpserverMissingSecret,
+} from './metrics'
 import { McpServerCRD, McpServerStatus } from './types'
 import {
+  type ResourceApplyResult,
   canonicalStringify,
   configMapMatchesDesired,
   deploymentMatchesDesired,
   ensureResource,
   getErrorCode,
+  mapSettledWithConcurrency,
   observeCreate,
   observeExistenceRead,
   preserveDeploymentAnnotations,
@@ -67,6 +79,11 @@ export type SecretValidationResult =
       ok: false
       reason: 'SecretNotFound' | 'SecretMissingKey' | 'SecretAccessDenied' | 'ReadError'
       message: string
+      /**
+       * Set only on ReadError: `isTransientKubernetesFailure` of the read
+       * error, classified where the error still exists (#1338).
+       */
+      transient?: boolean
     }
 
 /**
@@ -112,6 +129,47 @@ export type McpServerFullReconcileOptions = {
 
 export type McpServerMutationOptions = {
   isCurrent?: () => boolean
+}
+
+/** A published verdict only a change outside HCC can move. See verdictsAwaitingExternalChange. */
+export type VerdictAwaitingExternalChange = 'RolloutIncomplete' | 'SecretAccessDenied'
+
+/**
+ * Transport error codes that mean the request got no answer from the
+ * apiserver and that resolve without a change to HCC (#1338):
+ * - ECONNRESET, EPIPE: the connection broke mid-request;
+ * - ECONNREFUSED: the apiserver is restarting;
+ * - ETIMEDOUT: the connect timed out;
+ * - EHOSTUNREACH, ENETUNREACH: the network path is down;
+ * - ERR_STREAM_PREMATURE_CLOSE: node-fetch (the client-node transport) sets
+ *   it on `FetchError.code` when a chunked response body ends early.
+ * DNS codes (HCC's in-cluster apiserver address is an IP, so a DNS failure is
+ * misconfiguration), TLS and certificate codes, and every other Node `ERR_*`
+ * code name a defect in HCC or its configuration and are not listed.
+ */
+const TRANSIENT_TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ERR_STREAM_PREMATURE_CLOSE',
+])
+
+/**
+ * A failure that says nothing about the object that was asked for: the
+ * request hit HCC's deadline, the connection failed with a code in
+ * TRANSIENT_TRANSPORT_ERROR_CODES, or the apiserver answered 429 or 5xx.
+ * Every other status (404, 403, 409, 422, ...) and every other code is an
+ * answer about the object or a defect, and keeps its meaning.
+ */
+function isTransientKubernetesFailure(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code
+  if (code === K8S_REQUEST_TIMEOUT_CODE) return true
+  if (typeof code === 'string') return TRANSIENT_TRANSPORT_ERROR_CODES.has(code)
+  const status = getErrorCode(error)
+  return status === 429 || (typeof status === 'number' && status >= 500 && status <= 599)
 }
 
 // G2: Pre-deploy handshake constants — imported from @clerum/network-policy-core
@@ -180,6 +238,8 @@ const DEFAULT_FULL_RECONCILE_MAX_CONCURRENCY = 10
 // Status is a read/merge/write transaction shared with other controllers.
 // Bound optimistic-conflict retries so a hot object cannot stall reconciliation.
 const STATUS_CONDITION_WRITE_MAX_ATTEMPTS = 3
+
+type StatusWritePrecondition = { op: 'test'; path: string; value: string | number }
 /** Types HCC no longer writes and strips from every status write (#606). A future writer must not reuse `NetworkReady`; remove the entry first. */
 const RETIRED_STATUS_CONDITION_TYPES = ['NetworkReady'] as const
 export const RUNTIME_NOT_DESIRED_DISABLED_MESSAGE =
@@ -260,37 +320,6 @@ function throwCleanupFailures(failures: unknown[], message: string): void {
   }
 }
 
-async function mapSettledWithConcurrency<T, TResult>(
-  items: readonly T[],
-  maxConcurrency: number,
-  work: (item: T, index: number) => Promise<TResult>
-): Promise<Array<PromiseSettledResult<TResult>>> {
-  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
-    throw new RangeError('maxConcurrency must be a positive integer')
-  }
-
-  const results = new Array<PromiseSettledResult<TResult>>(items.length)
-  let nextIndex = 0
-  const worker = async (): Promise<void> => {
-    while (nextIndex < items.length) {
-      const index = nextIndex
-      nextIndex += 1
-      try {
-        results[index] = {
-          status: 'fulfilled',
-          value: await work(items[index], index),
-        }
-      } catch (reason) {
-        results[index] = { status: 'rejected', reason }
-      }
-    }
-  }
-
-  const workerCount = Math.min(maxConcurrency, items.length)
-  await Promise.all(Array.from({ length: workerCount }, () => worker()))
-  return results
-}
-
 /**
  * State of the readiness poll window for one McpServer (issue #223).
  *
@@ -320,28 +349,27 @@ interface ReadinessPollState {
    * exhausted): it defers one interval so the next read, which starts after
    * that Deployment write, observes the new generation and resets the
    * window. Without this, the exhausting tick could publish RolloutIncomplete
-   * with the SUPERSEDED generation's numbers and — since McpServer has no
-   * periodic resync or Deployment watch — nothing would ever re-arm the poll
-   * for the new rollout (issue #223).
+   * with the SUPERSEDED generation's numbers, and the new rollout would keep
+   * that verdict until the Deployment informer or the watcher's 60 s re-read
+   * of awaiting rollouts reports the new generation (before those existed,
+   * nothing re-armed the poll: issue #223).
    */
   recheckRequested: boolean
   /**
    * Deployment generation the current window is watching; null until the
    * first tick reads it. A change means a NEW rollout (e.g. another
    * credential rotation), which resets the window so the new rollout gets
-   * its own full budget.
+   * its own full budget. A Deployment HCC recreates starts at generation 1
+   * again, which can equal the deleted one's generation, so a generation
+   * match does not prove the same Deployment: forgetRolloutVerdict() sets
+   * this back to null (with `attempts` and `exhausted`) when HCC posts the
+   * new Deployment.
    */
   generation: number | null
   /** Ticks consumed by the current window. */
   attempts: number
   /** True once the terminal RolloutIncomplete verdict was written for `generation`. */
   exhausted: boolean
-  /**
-   * Rollout numbers from the exhausting tick. reconcile() re-writes them so
-   * the terminal condition stays sticky instead of being downgraded to
-   * WaitingForReplicas by the very reconcile the terminal write triggers.
-   */
-  detail: string
   /**
    * Mutation fence and CRD object of the LATEST reconcile that owns this
    * window. pollReadiness() REBINDS both on every call that finds the window
@@ -354,8 +382,8 @@ interface ReadinessPollState {
    * sticks forever for a healthy rollout (the #223 rotation-timeout symptom,
    * reintroduced under a routine reconnect).
    *
-   * Two ORTHOGONAL supersession guards protect this window; do not assume one
-   * covers the other (that assumption is exactly how the F1 race was born):
+   * Three ORTHOGONAL supersession guards protect this window; do not assume one
+   * covers another (that assumption is exactly how the F1 race was born):
    *   - Identity retirement: beginStatusTracking()/clearStatus() retire the
    *     window on any CRD uid or CRD-generation change (spec edit, recreate),
    *     so a surviving window always has the caller's status identity — a
@@ -366,8 +394,15 @@ interface ReadinessPollState {
    *     rotation is instead guarded by the tick's live Deployment read (a new
    *     generation resets attempts/exhausted) and by recheckRequested deferring
    *     a mid-flight tick's terminal verdict past the rotation's write.
-   * A rebind never touches the budget fields (generation/attempts/exhausted/
-   * detail) above.
+   *   - Recreate reset: deleting the Deployment and having HCC recreate it
+   *     changes neither CRD uid nor CRD generation, and the new Deployment's
+   *     metadata.generation starts at 1 again, so it can match the deleted
+   *     one's generation and the in-tick reset does not fire. ensureDeployment's create callback
+   *     calls forgetRolloutVerdict(), which clears generation/attempts/exhausted
+   *     of this window, live or idle, before the POST.
+   * A rebind never touches the budget fields (generation/attempts/exhausted)
+   * above. Within a window, they are reset only by the in-tick generation
+   * reset and by forgetRolloutVerdict().
    */
   isCurrent: () => boolean
   server: McpServerCRD
@@ -411,15 +446,21 @@ export class McpServerReconciler {
   /**
    * Readiness poll state per server name (issue #223, E2 status-update-loop).
    *
-   * Entries outlive individual reconciles ON PURPOSE. Every status write this
-   * reconciler makes fires a MODIFIED watch event on the McpServer, which
-   * fires another reconcile, which calls pollReadiness() again. When that
-   * call cancelled and re-armed the poll (the pre-fix behavior), the attempt
-   * budget restarted on every status write, so a rollout that never converges
-   * NEVER exhausted its budget and the terminal RolloutIncomplete verdict was
-   * never written to the CRD. This map lets pollReadiness() detect a live
-   * window and leave it alone, and lets reconcile() keep an exhausted verdict
-   * sticky for the same Deployment generation.
+   * Entries outlive individual reconciles ON PURPOSE. A server can be
+   * reconciled again while its window is live (a Secret event, a desired-state
+   * change, a NetworkPolicy pass, a retry), and each of those reconciles calls
+   * pollReadiness() again. When that call cancelled and re-armed the poll (the
+   * pre-fix behavior), the attempt budget restarted on every reconcile, so a
+   * rollout that never converges could NEVER exhaust its budget and the
+   * terminal RolloutIncomplete verdict was never written to the CRD. This map
+   * lets pollReadiness() detect a live window and leave it alone, and lets
+   * reconcile() keep an exhausted verdict sticky for the same Deployment
+   * generation. A Deployment that HCC recreates starts at generation 1 again,
+   * so HCC clears the window's budget and verdict when it posts the new
+   * Deployment (forgetRolloutVerdict(), live window or idle entry), and the
+   * recreated Deployment is not held to the deleted one's verdict. A
+   * status-only McpServer write does not start a reconcile: the
+   * McpServer watch handler in k8sClient.ts only refreshes discovery for it.
    */
   private readonly readinessPolls: Map<string, ReadinessPollState> = new Map()
   /**
@@ -443,12 +484,141 @@ export class McpServerReconciler {
   // independently of discovery readiness and the per-name promise queue.
   private readonly pendingReconciliations = new Map<string, { namespace: string }>()
 
+  // The Secret revision this process last applied to each server's Deployment,
+  // so a read of another revision proves the runtime differs from the Secret.
+  // Empty after a restart: until a server's first completed Deployment sync,
+  // the revision the Deployment carries (clerum.io/credentials-revision) is
+  // read back instead.
+  private readonly appliedSecretRevisions = new Map<string, string>()
+
+  /**
+   * Published verdicts that HCC cannot finish by retrying. They are not
+   * unfinished work, so they stay out of pendingReconciliations: they do not
+   * hold certification, use the lane's retry, or force a recovery pass. One
+   * reason per name, so each re-observation path reads only its own entries.
+   */
+  private readonly verdictsAwaitingExternalChange = new Map<string, VerdictAwaitingExternalChange>()
+
+  // #1338: only the fleet lane reads pendingReconciliations, and only
+  // at the end of its own pass. Work that runs outside a pass (watch events,
+  // SecretInformer events, readiness-poll ticks) reports an obligation it
+  // leaves through this listener, so the watcher can arm the lane's retry.
+  private incompleteReconciliationListener: ((name: string) => void) | undefined
+
+  // Mutation fences created by fullReconcile. A reconcile or orphan delete
+  // that a fleet pass issued reports through the pass end
+  // (runInitialMcpServerConvergenceCore), never through the listener, so a
+  // mid-pass obligation does not arm a second, trailing run.
+  private readonly fleetPassFences = new WeakSet<() => boolean>()
+
+  /**
+   * #1338: Secret-change evidence is
+   * per-server state, not an argument of one reconcile call, so a superseded
+   * reconcile, a fleet pass or a retry of the McpServer lane still sees it. The value is the
+   * sequence number of the latest record. An entry is discharged by a
+   * completed reconcile that read after the event (seq <= the watermark taken
+   * when that reconcile started), by a completed delete, or by pruning when
+   * the name leaves the inventory (hasSecretChangeEvidence). Only MODIFIED and
+   * DELETED events record it. The mcp-server SecretInformer resumes after a
+   * disconnect, or relists and diffs after a 410, so a change made while its
+   * watch was down still arrives as one of them. A change made while HCC was
+   * down is not recorded: the start list emits ADDED, which is not evidence.
+   */
+  private secretEvidenceSeq = 0
+  private readonly secretChangeEvidence = new Map<string, number>()
+
+  /** Record that this server's envSecret was observed to change (MODIFIED or DELETED). */
+  recordSecretChangeEvidence(serverName: string): void {
+    this.secretEvidenceSeq += 1
+    this.secretChangeEvidence.set(serverName, this.secretEvidenceSeq)
+  }
+
+  /**
+   * True while a server still in the inventory carries undischarged evidence.
+   * Entries for names the inventory no longer holds are pruned here (#1338):
+   *  a server that left the inventory without a delete reaching this
+   * reconciler (a relist that dropped it, a WRC-owned server with no
+   * Deployment to clean up) has nothing left to converge.
+   */
+  hasSecretChangeEvidence(): boolean {
+    let present = false
+    for (const name of [...this.secretChangeEvidence.keys()]) {
+      if (
+        this.resolveCurrentServer !== undefined &&
+        this.resolveCurrentServer(name) === undefined
+      ) {
+        this.secretChangeEvidence.delete(name)
+        continue
+      }
+      present = true
+    }
+    return present
+  }
+
+  private secretChangeObserved(serverName: string): boolean {
+    return this.secretChangeEvidence.has(serverName)
+  }
+
+  private dischargeSecretChangeEvidence(serverName: string, watermark: number): void {
+    const seq = this.secretChangeEvidence.get(serverName)
+    if (seq !== undefined && seq <= watermark) this.secretChangeEvidence.delete(serverName)
+  }
+
   hasIncompleteReconciliation(): boolean {
     return this.pendingReconciliations.size > 0
   }
 
   incompleteReconciliationNames(): string[] {
     return [...this.pendingReconciliations.keys()]
+  }
+
+  /** Names waiting under this reason. Prunes names the inventory no longer holds, for any reason. */
+  namesAwaitingExternalChange(reason: VerdictAwaitingExternalChange): string[] {
+    const names: string[] = []
+    for (const [name, awaiting] of [...this.verdictsAwaitingExternalChange]) {
+      if (
+        this.resolveCurrentServer !== undefined &&
+        this.resolveCurrentServer(name) === undefined
+      ) {
+        this.verdictsAwaitingExternalChange.delete(name)
+        continue
+      }
+      if (awaiting === reason) names.push(name)
+    }
+    return names
+  }
+
+  /**
+   * True when a Deployment observation can move a terminal RolloutIncomplete:
+   * the rollout converged, a new generation started, or the Deployment is gone.
+   * A stuck-to-stuck change returns false, so a flapping pod costs no reads.
+   */
+  rolloutObservationRequiresReconcile(observation: DeploymentObservation): boolean {
+    if (this.verdictsAwaitingExternalChange.get(observation.name) !== 'RolloutIncomplete') {
+      return false
+    }
+    return (
+      observation.deleted ||
+      observation.ready ||
+      observation.generation !== this.readinessPolls.get(observation.name)?.generation
+    )
+  }
+
+  /**
+   * Read one Deployment's rollout as the observation the Deployment informer
+   * would report, for rolloutObservationRequiresReconcile. A 404 is a deleted
+   * Deployment. Any other failed read returns undefined and changes nothing.
+   */
+  async readRolloutObservation(
+    name: string,
+    namespace: string
+  ): Promise<DeploymentObservation | undefined> {
+    const rollout = await this.readDeploymentRollout(name, namespace)
+    if (rollout.generation !== null) {
+      return { name, deleted: false, ready: rollout.ready, generation: rollout.generation }
+    }
+    if (getErrorCode(rollout.readFailure) !== 404) return undefined
+    return { name, deleted: true, ready: false, generation: 0 }
   }
 
   hasPendingReconciliation(): boolean {
@@ -459,6 +629,44 @@ export class McpServerReconciler {
         poll => (poll.timer !== undefined || poll.ticking) && this.readinessPollStillDesired(poll)
       )
     )
+  }
+
+  /**
+   * Test HCC's Secret access with one read for the first name that has an
+   * envSecret. Authorization runs before lookup, so a 404 means access works;
+   * the reconcile that follows publishes SecretNotFound. The response is
+   * discarded, and this writes no status.
+   */
+  async probeSecretAccess(names: string[]): Promise<SecretAccessProbeOutcome> {
+    const outcome = await this.runSecretAccessProbe(names)
+    countSecretAccessProbe(outcome)
+    return outcome
+  }
+
+  private async runSecretAccessProbe(names: string[]): Promise<SecretAccessProbeOutcome> {
+    const target = names
+      .map(name => this.resolveCurrentServer?.(name))
+      .find(server => server?.spec.envSecret !== undefined)
+    const secretName = target?.spec.envSecret?.name
+    if (target === undefined || secretName === undefined) return 'no-target'
+    try {
+      await this.coreApi.readNamespacedSecret({
+        name: secretName,
+        namespace: target.namespace,
+      })
+      return 'allowed'
+    } catch (error: unknown) {
+      const code = getErrorCode(error)
+      if (code === 404) return 'allowed'
+      if (code === 401 || code === 403) return 'denied'
+      hccLogger.warn('Secret access probe failed', {
+        scope: '[Reconciler]',
+        resourceName: secretName,
+        name: target.name,
+        err: error,
+      })
+      return 'failed'
+    }
   }
 
   private readinessPollStillDesired(poll: ReadinessPollState): boolean {
@@ -472,7 +680,22 @@ export class McpServerReconciler {
   private retainRetiredReadinessPoll(poll: ReadinessPollState): void {
     if (this.readinessPollStillDesired(poll)) {
       this.pendingReconciliations.set(poll.server.name, { namespace: poll.server.namespace })
+      this.notifyIncompleteReconciliation(poll.server.name)
     }
+  }
+
+  /**
+   * Wire the owner of obligations left outside a fleet pass (#1338).
+   * Called once per incomplete out-of-pass reconcile, per incomplete
+   * out-of-pass delete, and per readiness-poll tick that records an
+   * obligation.
+   */
+  setIncompleteReconciliationListener(fn: (name: string) => void): void {
+    this.incompleteReconciliationListener = fn
+  }
+
+  private notifyIncompleteReconciliation(name: string): void {
+    this.incompleteReconciliationListener?.(name)
   }
 
   /**
@@ -495,10 +718,37 @@ export class McpServerReconciler {
     this.readinessPolls.delete(name)
   }
 
+  /**
+   * Clear the rollout budget and terminal verdict of a name whose Deployment
+   * HCC is about to create. Called from ensureDeployment's create callback,
+   * which runs only after the existence read returned 404, so the Deployment
+   * these fields describe is gone. The new one starts at generation 1 again,
+   * and a generation match alone cannot tell it from the deleted one. The
+   * reset holds whatever the POST then returns: the object behind a create
+   * the apiserver stored but the client deadline rejected, or behind one
+   * answered 409, is still not the Deployment that spent the budget. The entry, its timer and its owner are kept, so a live window
+   * goes on ticking and counts from 0; its next successful read sets the
+   * generation.
+   */
+  private forgetRolloutVerdict(name: string): void {
+    const poll = this.readinessPolls.get(name)
+    if (poll === undefined) return
+    poll.generation = null
+    poll.exhausted = false
+    poll.attempts = 0
+  }
+
   constructor(kc: k8s.KubeConfig, deps?: McpServerReconcilerDeps) {
-    this.appsApi = deps?.appsApi ?? kc.makeApiClient(k8s.AppsV1Api)
-    this.coreApi = deps?.coreApi ?? kc.makeApiClient(k8s.CoreV1Api)
-    this.customApi = deps?.customApi ?? kc.makeApiClient(k8s.CustomObjectsApi)
+    // McpServer runtime work shares its keyed effect queue with the
+    // authoritative NetworkPolicy pass, so a request that never settles here
+    // would hold that pass forever (#1338).
+    this.appsApi =
+      deps?.appsApi ?? makeK8sApiClientWithDeadline(kc, k8s.AppsV1Api, config.k8sRequestTimeoutMs)
+    this.coreApi =
+      deps?.coreApi ?? makeK8sApiClientWithDeadline(kc, k8s.CoreV1Api, config.k8sRequestTimeoutMs)
+    this.customApi =
+      deps?.customApi ??
+      makeK8sApiClientWithDeadline(kc, k8s.CustomObjectsApi, config.k8sRequestTimeoutMs)
     this.assumeInventoryAuthorityWhenUnconfigured =
       deps?.assumeInventoryAuthorityWhenUnconfigured ?? false
   }
@@ -632,6 +882,8 @@ export class McpServerReconciler {
     this.statusMap.delete(name)
     this.statusIdentities.delete(name)
     this.managedSnapshot.delete(name)
+    this.verdictsAwaitingExternalChange.delete(name)
+    this.appliedSecretRevisions.delete(name)
     const poll = this.readinessPolls.get(name)
     if (poll) {
       if (poll.timer !== undefined) clearTimeout(poll.timer)
@@ -640,65 +892,33 @@ export class McpServerReconciler {
   }
 
   /**
-   * Read a Deployment's rollout state, generation-aware.
+   * Read a Deployment's rollout state; `evaluateDeploymentRollout` holds the
+   * readiness formula. `generation` is null when the Deployment could not be
+   * read.
    *
-   * `readyReplicas > 0` is NOT enough (issue #223): during a rolling update the
-   * OLD pod is still Ready, so a new pod that never starts would be reported as
-   * healthy. A rollout has actually converged only when the controller has
-   * observed the current generation AND every replica is updated, ready, and
-   * available.
-   *
-   * `totalReplicas === updatedReplicas` is the part that catches a FAILED
-   * rollout of a credential rotation (issue #223, E2): with replicas=1 and the
-   * default RollingUpdate (maxSurge=1, maxUnavailable=0), a new pod that
-   * crash-loops on a bad credential never becomes Ready, so Kubernetes keeps
-   * the OLD pod. That old pod holds readyReplicas=1 and availableReplicas=1, so
-   * unavailableReplicas stays 0 and updatedReplicas reaches 1 — every other
-   * signal looks converged. Only `status.replicas` (total managed pods) reveals
-   * the leftover: it stays at 2 while the new pod crash-loops, and drops to 1
-   * only once the rollout truly completes. Without this check the poll would
-   * report a failed rotation as healthy and never write RolloutIncomplete.
-   *
-   * `detail` carries the numbers into status conditions so a stuck rollout says
-   * what is stuck instead of just "not ready".
-   *
-   * `generation` is the Deployment's `metadata.generation`, exposed so the
-   * readiness poll can tell "same rollout, keep counting" apart from "NEW
-   * rollout, fresh window" (issue #223, E2). It plays no part in the
-   * readiness verdict above. null when the Deployment could not be read.
+   * `readFailure` carries the error of a failed read, so a reconcile can tell
+   * "the read failed" apart from "the rollout is not ready" (#1338).
    */
   private async readDeploymentRollout(
     name: string,
     namespace: string
-  ): Promise<{ ready: boolean; detail: string; generation: number | null }> {
+  ): Promise<{
+    ready: boolean
+    detail: string
+    generation: number | null
+    readFailure?: unknown
+  }> {
     try {
       const deployment = await this.appsApi.readNamespacedDeployment({ name, namespace })
-      const desired = deployment.spec?.replicas ?? 1
-      const generation = deployment.metadata?.generation ?? 0
-      const observedGeneration = deployment.status?.observedGeneration ?? 0
-      const updatedReplicas = deployment.status?.updatedReplicas ?? 0
-      const readyReplicas = deployment.status?.readyReplicas ?? 0
-      const totalReplicas = deployment.status?.replicas ?? 0
-      const unavailableReplicas = deployment.status?.unavailableReplicas ?? 0
-
-      const ready =
-        observedGeneration >= generation &&
-        updatedReplicas === desired &&
-        readyReplicas === desired &&
-        totalReplicas === updatedReplicas &&
-        unavailableReplicas === 0
-
-      return {
-        ready,
-        generation,
-        detail:
-          `generation ${observedGeneration}/${generation}, ` +
-          `updated ${updatedReplicas}/${desired}, ready ${readyReplicas}/${desired}, ` +
-          `total ${totalReplicas}, unavailable ${unavailableReplicas}`,
-      }
+      return evaluateDeploymentRollout(deployment)
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error)
-      return { ready: false, generation: null, detail: `Deployment read failed: ${message}` }
+      return {
+        ready: false,
+        generation: null,
+        detail: `Deployment read failed: ${message}`,
+        readFailure: error,
+      }
     }
   }
 
@@ -706,14 +926,21 @@ export class McpServerReconciler {
    * Poll deployment readiness until ready or maxAttempts reached.
    *
    * Re-entrancy is the whole point (issue #223, E2 status-update-loop):
-   * reconcile() runs after every MODIFIED watch event — including the events
-   * caused by our OWN status writes — and calls this on every pass where the
-   * Deployment is not ready yet. A live window is therefore NEVER cancelled
+   * reconcile() can run several times while a window is live (a Secret event,
+   * a desired-state change, a NetworkPolicy pass, a retry) and calls this on
+   * every run where the Deployment is not ready yet. Status-only writes do not
+   * start a reconcile. A live window is therefore NEVER cancelled
    * or re-armed here; it keeps counting toward its budget so a rollout that
    * never converges reaches the terminal RolloutIncomplete verdict after
    * maxAttempts × intervalMs. A NEW rollout (bumped Deployment generation,
    * e.g. another credential rotation) is detected inside the poll tick
    * itself, which resets the window so the new rollout gets its own budget.
+   * The tick cannot be relied on for a Deployment that HCC recreates: its
+   * generation starts at 1 again and can equal the deleted one's, which the
+   * tick reads as the same rollout. ensureDeployment's create callback resets
+   * the budget and verdict instead (forgetRolloutVerdict(), before the POST),
+   * so a live window counts the recreated Deployment from 0 and a fresh
+   * window carries nothing from the deleted one.
    *
    * A call that lands while a tick is EXECUTING (mid-await) is not silently
    * dropped either: it flags `recheckRequested` so the tick defers any
@@ -755,7 +982,9 @@ export class McpServerReconciler {
     // Fresh window. Carry over the generation and terminal verdict of a
     // previous exhausted window: if the Deployment has NOT changed since,
     // the new window must not mistake it for a new rollout, and reconcile()
-    // keeps reporting the sticky RolloutIncomplete meanwhile.
+    // keeps reporting the sticky RolloutIncomplete meanwhile. A Deployment HCC
+    // recreated had both cleared by forgetRolloutVerdict(), so nothing is
+    // carried for it.
     const state: ReadinessPollState = {
       timer: undefined,
       ticking: false,
@@ -763,7 +992,6 @@ export class McpServerReconciler {
       generation: previous?.generation ?? null,
       attempts: 0,
       exhausted: previous?.exhausted ?? false,
-      detail: previous?.detail ?? '',
       isCurrent,
       server,
       retirementEpoch: this.readinessRetirements.get(name) ?? 0,
@@ -779,8 +1007,13 @@ export class McpServerReconciler {
       const retiredNow = (): boolean =>
         (this.readinessRetirements.get(name) ?? 0) !== state.retirementEpoch
       const publishIfCurrent = (): boolean => state.isCurrent() && !retiredNow()
-      const pollWriteDecline = (): StatusWriteDecline =>
-        retiredNow() ? 'silent' : 'record-obligation'
+      const pollWriteDecline = (): StatusWriteDecline => {
+        if (retiredNow()) return 'silent'
+        // The write fence records the obligation right after this returns;
+        // the listener only arms a later retry, so the order is not observable.
+        this.notifyIncompleteReconciliation(name)
+        return 'record-obligation'
+      }
       // Mutation fencing: a superseded reconcile (desired-revision or
       // inventory-authority change) must not keep observing — or writing
       // status — on behalf of a stale desired state. End the window quietly;
@@ -812,7 +1045,6 @@ export class McpServerReconciler {
         state.generation = rollout.generation
         state.attempts = 0
         state.exhausted = false
-        state.detail = ''
       }
       state.attempts++
 
@@ -836,8 +1068,14 @@ export class McpServerReconciler {
 
       if (rollout.ready) {
         state.ticking = false
-        this.setStatus(name, { deployed: true, ready: true, message: 'Running' })
         this.readinessPolls.delete(name)
+        // A Secret change is pending, so this rollout may run the old content.
+        // The reconcile that owns the verdict reads the rollout itself.
+        if (this.secretChangeObserved(name)) {
+          this.retainRetiredReadinessPoll(state)
+          return
+        }
+        this.setStatus(name, { deployed: true, ready: true, message: 'Running' })
         hccLogger.info('McpServer is now ready after poll(s)', {
           scope: '[Reconciler]',
           name,
@@ -880,10 +1118,10 @@ export class McpServerReconciler {
         // the status write below, so a reconcile arriving during that await
         // opens a fresh observation window instead of flagging a re-check
         // this dying tick would never honor) so reconcile() keeps the verdict
-        // sticky and a later pollReadiness() call may re-observe.
+        // sticky until the Deployment informer, the watcher's 60 s re-read of
+        // the Deployment, or a pass re-enqueues the server.
         state.ticking = false
         state.exhausted = true
-        state.detail = rollout.detail
         hccLogger.warn('McpServer not ready after polls — giving up', {
           scope: '[Reconciler]',
           name,
@@ -894,6 +1132,16 @@ export class McpServerReconciler {
         // operator with the numbers that prove it, never left as a stale
         // condition or a silent Unknown.
         if (retiredNow()) return
+        // A failed read proved nothing about the rollout, so it is unfinished
+        // work and the lane re-reads. Otherwise the verdict is published truth:
+        // it waits for the Deployment to move. The name registers before the
+        // write, so an event during the write queues a reconcile.
+        if ('readFailure' in rollout) {
+          this.pendingReconciliations.set(name, { namespace })
+          this.notifyIncompleteReconciliation(name)
+        } else {
+          this.verdictsAwaitingExternalChange.set(name, 'RolloutIncomplete')
+        }
         await this.updateStatusConditions(
           state.server,
           false,
@@ -924,39 +1172,15 @@ export class McpServerReconciler {
 
     const secretName = server.spec.envSecret.name
 
+    // #1338: the try covers the read call only. A failure while
+    // hashing or checking the data is a defect in HCC, not a transient read
+    // error, so it rejects reconcile() instead of becoming `ReadError`.
+    let secret: k8s.V1Secret
     try {
-      const secret = await this.coreApi.readNamespacedSecret({
+      secret = await this.coreApi.readNamespacedSecret({
         name: secretName,
         namespace: server.namespace,
       })
-
-      const data = secret.data || {}
-      const revision = createHash('sha256')
-        .update(canonicalStringify(data as Record<string, unknown>))
-        .digest('hex')
-
-      for (const keyMapping of server.spec.envSecret.keys) {
-        if (!(keyMapping.secretKey in data)) {
-          const message =
-            `Secret "${secretName}" is missing required key "${keyMapping.secretKey}" ` +
-            `(needed for env var ${keyMapping.envVar})`
-          hccLogger.error('Secret is missing required key (needed for env var) in McpServer', {
-            scope: '[Reconciler]',
-            resourceName: secretName,
-            entryName: keyMapping.secretKey,
-            envVar: keyMapping.envVar,
-            name: server.name,
-          })
-          return { ok: false, reason: 'SecretMissingKey', message }
-        }
-      }
-
-      hccLogger.info('Secret validated for McpServer', {
-        scope: '[Reconciler]',
-        resourceName: secretName,
-        name: server.name,
-      })
-      return { ok: true, revision }
     } catch (error: unknown) {
       const code = getErrorCode(error)
       if (code === 404) {
@@ -992,14 +1216,44 @@ export class McpServerReconciler {
       hccLogger.error('Failed to read secret', {
         scope: '[Reconciler]',
         resourceName: secretName,
+        name: server.name,
         err: error,
       })
       return {
         ok: false,
         reason: 'ReadError',
         message: `Failed to read Secret "${secretName}": ${errMsg}`,
+        transient: isTransientKubernetesFailure(error),
       }
     }
+
+    const data = secret.data || {}
+    const revision = createHash('sha256')
+      .update(canonicalStringify(data as Record<string, unknown>))
+      .digest('hex')
+
+    for (const keyMapping of server.spec.envSecret.keys) {
+      if (!(keyMapping.secretKey in data)) {
+        const message =
+          `Secret "${secretName}" is missing required key "${keyMapping.secretKey}" ` +
+          `(needed for env var ${keyMapping.envVar})`
+        hccLogger.error('Secret is missing required key (needed for env var) in McpServer', {
+          scope: '[Reconciler]',
+          resourceName: secretName,
+          entryName: keyMapping.secretKey,
+          envVar: keyMapping.envVar,
+          name: server.name,
+        })
+        return { ok: false, reason: 'SecretMissingKey', message }
+      }
+    }
+
+    hccLogger.info('Secret validated for McpServer', {
+      scope: '[Reconciler]',
+      resourceName: secretName,
+      name: server.name,
+    })
+    return { ok: true, revision }
   }
 
   // ─── Resource Builders ──────────────────────────────────────────────
@@ -1422,7 +1676,8 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
    */
   private async ensureConfigMap(
     server: McpServerCRD,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    onWriteAttempt?: () => void
   ): Promise<void> {
     const cm = this.buildNginxConfigMap(server)
     const name = `${server.name}-nginx-conf`
@@ -1434,6 +1689,7 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
           this.coreApi.readNamespacedConfigMap({ name, namespace })
         ),
       create: async () => {
+        onWriteAttempt?.()
         await observeCreate('ConfigMap', () =>
           this.coreApi.createNamespacedConfigMap({ namespace, body: cm })
         )
@@ -1452,7 +1708,10 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
           isUpToDate: configMapMatchesDesired,
           mutationAllowed: isCurrent,
           read,
-          replace: body => this.coreApi.replaceNamespacedConfigMap({ name, namespace, body }),
+          replace: body => {
+            onWriteAttempt?.()
+            return this.coreApi.replaceNamespacedConfigMap({ name, namespace, body })
+          },
         }),
       onSkipped: () => createsTotal.inc({ kind: 'ConfigMap', outcome: 'skipped' }),
     })
@@ -1976,11 +2235,12 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
   private async ensureDeployment(
     server: McpServerCRD,
     credentialsRevision = '',
-    isCurrent: () => boolean = () => true
-  ): Promise<void> {
+    isCurrent: () => boolean = () => true,
+    onWriteAttempt?: () => void
+  ): Promise<ResourceApplyResult> {
     const deployment = this.buildDeployment(server, credentialsRevision)
 
-    await ensureResource({
+    return ensureResource({
       mutationAllowed: isCurrent,
       read: () =>
         observeExistenceRead('Deployment', () =>
@@ -1990,6 +2250,8 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
           })
         ),
       create: async () => {
+        onWriteAttempt?.()
+        this.forgetRolloutVerdict(server.name)
         await observeCreate('Deployment', () =>
           this.appsApi.createNamespacedDeployment({
             namespace: server.namespace,
@@ -2010,12 +2272,14 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
           mergeExisting: preserveDeploymentAnnotations,
           isUpToDate: deploymentMatchesDesired,
           read,
-          replace: body =>
-            this.appsApi.replaceNamespacedDeployment({
+          replace: body => {
+            onWriteAttempt?.()
+            return this.appsApi.replaceNamespacedDeployment({
               name: server.name,
               namespace: server.namespace,
               body,
-            }),
+            })
+          },
           mutationAllowed: isCurrent,
         }),
       onSkipped: () => createsTotal.inc({ kind: 'Deployment', outcome: 'skipped' }),
@@ -2027,7 +2291,8 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
    */
   private async ensureService(
     server: McpServerCRD,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    onWriteAttempt?: () => void
   ): Promise<void> {
     const service = this.buildService(server)
 
@@ -2040,13 +2305,15 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
             namespace: server.namespace,
           })
         ),
-      create: () =>
-        observeCreate('Service', () =>
+      create: () => {
+        onWriteAttempt?.()
+        return observeCreate('Service', () =>
           this.coreApi.createNamespacedService({
             namespace: server.namespace,
             body: service,
           })
-        ),
+        )
+      },
       converge: read =>
         replaceWithConflictRetry({
           description: `Service "${server.name}"`,
@@ -2055,12 +2322,14 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
           mergeExisting: preserveServiceAssignedFields,
           isUpToDate: serviceMatchesDesired,
           read,
-          replace: body =>
-            this.coreApi.replaceNamespacedService({
+          replace: body => {
+            onWriteAttempt?.()
+            return this.coreApi.replaceNamespacedService({
               name: server.name,
               namespace: server.namespace,
               body,
-            }),
+            })
+          },
           mutationAllowed: isCurrent,
         }),
       onSkipped: () => createsTotal.inc({ kind: 'Service', outcome: 'skipped' }),
@@ -2623,32 +2892,7 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
         merged,
       ]
 
-      const writePreconditions: Array<{
-        op: 'test'
-        path: string
-        value: string | number
-      }> = []
-      if (server.uid !== undefined) {
-        writePreconditions.push({
-          op: 'test',
-          path: '/metadata/uid',
-          value: server.uid,
-        })
-      }
-      if (server.generation !== undefined) {
-        writePreconditions.push({
-          op: 'test',
-          path: '/metadata/generation',
-          value: server.generation,
-        })
-      }
-      if (resourceVersion !== undefined) {
-        writePreconditions.push({
-          op: 'test',
-          path: '/metadata/resourceVersion',
-          value: resourceVersion,
-        })
-      }
+      const writePreconditions = this.statusWritePreconditions(server, resourceVersion)
       const statusPatch = [
         ...writePreconditions,
         ...(hasStatusObject
@@ -2704,11 +2948,149 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
     return decline()
   }
 
+  /**
+   * The `test` operations every McpServer status patch carries: the uid and
+   * generation of the reconciled object and the resourceVersion just read.
+   */
+  private statusWritePreconditions(
+    server: McpServerCRD,
+    resourceVersion: string | undefined
+  ): StatusWritePrecondition[] {
+    const writePreconditions: StatusWritePrecondition[] = []
+    if (server.uid !== undefined) {
+      writePreconditions.push({
+        op: 'test',
+        path: '/metadata/uid',
+        value: server.uid,
+      })
+    }
+    if (server.generation !== undefined) {
+      writePreconditions.push({
+        op: 'test',
+        path: '/metadata/generation',
+        value: server.generation,
+      })
+    }
+    if (resourceVersion !== undefined) {
+      writePreconditions.push({
+        op: 'test',
+        path: '/metadata/resourceVersion',
+        value: resourceVersion,
+      })
+    }
+    return writePreconditions
+  }
+
+  /**
+   * L1a: the Secret content revision the managed Deployment carries in its pod
+   * template (`clerum.io/credentials-revision`), the revision HCC last synced
+   * the runtime with. A restarted process reads it back until its first
+   * completed Deployment sync of the server. Undefined when the Deployment is
+   * absent (404) or carries no annotation; every other error is rethrown.
+   */
+  private async readCarriedCredentialsRevision(server: McpServerCRD): Promise<string | undefined> {
+    let deployment: k8s.V1Deployment
+    try {
+      deployment = await this.appsApi.readNamespacedDeployment({
+        name: server.name,
+        namespace: server.namespace,
+      })
+    } catch (error) {
+      if (getErrorCode(error) === 404) return undefined
+      throw error
+    }
+    return deployment.spec?.template?.metadata?.annotations?.[CREDENTIALS_REVISION_ANNOTATION]
+  }
+
   private recordIncompletePublication(server: McpServerCRD): 'declined' {
     // A declined or failed write replaces the obligation so an enclosing
     // reconcile cannot clear that failure on a later successful sibling write.
     this.pendingReconciliations.set(server.name, { namespace: server.namespace })
     return 'declined'
+  }
+
+  /**
+   * #1338. A failed Secret read observed nothing about the runtime,
+   * which the ReadError branch leaves running. Over an authoritative verdict
+   * (same uid and generation in memory, or a generation-matched persisted
+   * Ready) it may therefore publish nothing: no in-memory change and no
+   * condition write, so consumers keep the verdict they had and
+   * credentialRevision does not move. The rule, with P the published verdict
+   * and E undischarged Secret-change evidence for this server, keeps iff
+   * `P.authoritative && (!P.ready || (transient && !E))`:
+   * - a ready verdict is kept only for a transient read failure and only
+   *   while no Secret change is pending;
+   * - a not-ready verdict, fail-closed included, is kept unconditionally, so a
+   *   ReadError never overwrites SecretNotFound and the policy intent cannot
+   *   flip.
+   * The obligation stays pending; the McpServer lane retries.
+   */
+  private keepVerdictOverSecretReadError(
+    server: McpServerCRD,
+    transient: boolean,
+    detail: string
+  ): boolean {
+    const published = this.getStatus(server)
+    const keep =
+      published.authoritative === true &&
+      (!published.ready || (transient && !this.secretChangeObserved(server.name)))
+    if (!keep) {
+      countMcpServerVerdictCallFailure('secret_read', 'not_ready_published')
+      return false
+    }
+    this.reportVerdictKept(server, 'secret_read', detail)
+    return true
+  }
+
+  /**
+   * #1338. The same rule for the other Kubernetes calls of a managed
+   * reconcile (resource sync, pre-deploy handshake, rollout read): a call that
+   * failed for a transport or server reason observed nothing about the
+   * runtime, so an authoritative ready verdict is kept. The verdict is
+   * published as today whenever the runtime is known to differ from it: this
+   * reconcile attempted a ConfigMap, Service or Deployment write (the live
+   * object differed from desired, or was absent), the Secret revision it read
+   * differs from the one this process last applied (after a restart: from the
+   * one the Deployment carries, until this process's first completed
+   * Deployment sync), or this server has undischarged Secret-change evidence.
+   * Not-ready verdicts, first deploys and new generations are published as
+   * today. A ready verdict has no maximum age while reads keep failing: HCC
+   * only knows of Secret changes it observed or read, and after a restart of
+   * the revision the Deployment carries.
+   * When a resource sync that attempted a write or read another Secret revision
+   * fails, the reconcile also stops a live readiness poll, so the not-ready
+   * verdict stands until the next completed reconcile publishes one.
+   */
+  private keepReadyVerdictOverTransientFailure(
+    server: McpServerCRD,
+    site: Exclude<VerdictCallSite, 'secret_read'>,
+    error: unknown,
+    runtime: { differs: boolean }
+  ): boolean {
+    const published = this.getStatus(server)
+    const keep =
+      isTransientKubernetesFailure(error) &&
+      !runtime.differs &&
+      !this.secretChangeObserved(server.name) &&
+      published.authoritative === true &&
+      published.ready
+    if (!keep) {
+      countMcpServerVerdictCallFailure(site, 'not_ready_published')
+      return false
+    }
+    this.reportVerdictKept(server, site, error instanceof Error ? error.message : String(error))
+    return true
+  }
+
+  private reportVerdictKept(server: McpServerCRD, site: VerdictCallSite, detail: string): void {
+    countMcpServerVerdictCallFailure(site, 'verdict_kept')
+    hccLogger.warn('[Reconciler] Kubernetes call failed; published McpServer verdict kept', {
+      event: 'mcpserver-call-failed',
+      serverName: server.name,
+      site,
+      outcome: 'verdict_kept',
+      detail,
+    })
   }
 
   // ─── Public API ─────────────────────────────────────────────────────
@@ -2724,6 +3106,8 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
   async reconcile(server: McpServerCRD, options: McpServerMutationOptions = {}): Promise<void> {
     const capturedAuthority = this.inventoryAuthority()
     const callerIsCurrent = options.isCurrent ?? (() => true)
+    const fleetPassOwned =
+      options.isCurrent !== undefined && this.fleetPassFences.has(options.isCurrent)
     const isCurrent = () => {
       if (!callerIsCurrent()) return false
       if (!this.inventoryAuthorityConfigured) return this.currentWhenUnconfigured()
@@ -2739,7 +3123,12 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
       .catch(() => undefined)
       .then(async () => {
         if (!isCurrent()) return
+        // #1338: the watermark is taken where the reconcile
+        // starts, before any branch, so every completed return discharges
+        // only evidence recorded before this reconcile could observe it.
+        const watermark = this.secretEvidenceSeq
         const completed = await this.performReconcile(server, isCurrent)
+        if (completed) this.dischargeSecretChangeEvidence(key, watermark)
         if (completed && this.pendingReconciliations.get(key) === obligation) {
           this.pendingReconciliations.delete(key)
         }
@@ -2748,8 +3137,16 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
     try {
       await next
     } finally {
-      if (this.inFlight.get(key) === next) {
+      const latest = this.inFlight.get(key) === next
+      if (latest) {
         this.inFlight.delete(key)
+      }
+      // #1338: fulfilled or rejected, an obligation this call leaves
+      // has no timer unless a fleet pass issued the call. A queued successor
+      // reports for itself, and superseded work belongs to the event that
+      // superseded it.
+      if (!fleetPassOwned && latest && this.pendingReconciliations.has(key) && isCurrent()) {
+        this.notifyIncompleteReconciliation(key)
       }
     }
   }
@@ -2757,6 +3154,12 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
   private async performReconcile(server: McpServerCRD, isCurrent: () => boolean): Promise<boolean> {
     if (!isCurrent()) return false
     this.beginStatusTracking(server)
+    // A later branch re-adds the name when it publishes a verdict only an
+    // external change can move. Until this reconcile completes, the obligation
+    // reconcile() registered stays (a failed reconcile keeps it), so clearing
+    // the name here loses no wake. A poll tick may re-add it during the awaits
+    // below; the name is then in both maps, which costs a redundant reconcile.
+    this.verdictsAwaitingExternalChange.delete(server.name)
 
     // G7: Enforce managed field immutability — once set, cannot change
     if (!isCurrent()) return false
@@ -2821,6 +3224,16 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
     const secretResult = await this.validateSecret(server)
     if (!isCurrent()) return false
     if (!secretResult.ok) {
+      if (
+        secretResult.reason === 'ReadError' &&
+        this.keepVerdictOverSecretReadError(
+          server,
+          secretResult.transient === true,
+          secretResult.message
+        )
+      ) {
+        return false
+      }
       hccLogger.error('Skipping deployment — secret validation failed', {
         scope: '[Reconciler]',
         name: server.name,
@@ -2828,17 +3241,13 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
       const withdrawRuntime = shouldFailClosedForSecretFailure(secretResult.reason)
       let cleanupComplete = true
       let retract: RetractManagedRuntimeResult | undefined
-      if (withdrawRuntime) {
-        retract = await this.retractManagedRuntime(server, 'fail-closed', isCurrent)
-        if (shouldStopAfterIncompleteRetract(retract, isCurrent)) return false
-        cleanupComplete = retract.cleanupComplete
-      } else {
-        hccLogger.warn('Preserving existing runtime after transient Secret read failure', {
-          scope: '[Reconciler]',
-          name: server.name,
-        })
-      }
-      if (!isCurrent()) return false
+      // #1338, #1488: the Secret verdict is known here, whatever the retract
+      // does. Publish it in memory and on the CRD before the retract's first
+      // await: the retract can throw, be denied, or end with a declined write,
+      // and each of those returns below. A persisted Ready=True left behind
+      // would be trusted again after a restart. Retiring the poll first stops
+      // an in-flight tick from republishing ready:true.
+      if (withdrawRuntime) this.retireReadinessWindow(server.name)
       this.setStatus(server.name, {
         deployed: false,
         ready: false,
@@ -2864,11 +3273,64 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
         },
         isCurrent
       )
+      if (withdrawRuntime) {
+        retract = await this.retractManagedRuntime(server, 'fail-closed', isCurrent)
+        if (shouldStopAfterIncompleteRetract(retract, isCurrent)) return false
+        cleanupComplete = retract.cleanupComplete
+      } else {
+        hccLogger.warn('Preserving existing runtime after a Secret read failure', {
+          scope: '[Reconciler]',
+          name: server.name,
+          transient: secretResult.transient === true,
+        })
+      }
+      if (!isCurrent()) return false
       if (retract && !retract.retracted && !retract.foreignRuntime) return false
+      // A 401/403 is an answer about HCC's identity or authorization, not about
+      // the Secret, so no Secret event follows when it recovers. The fail-closed
+      // verdict stands, and the watcher's access probe re-enqueues the server.
+      if (secretResult.reason === 'SecretAccessDenied') {
+        this.verdictsAwaitingExternalChange.set(server.name, 'SecretAccessDenied')
+      }
       return withdrawRuntime && cleanupComplete && isCurrent()
     }
 
-    // Ensure resources exist and are up to date
+    // Ensure resources exist and are up to date. A create or replace attempt, or
+    // a Secret revision other than the one this process last applied, means the
+    // live runtime differed from desired (or was absent), so a later transient
+    // failure in this reconcile must not keep the published verdict (#1338).
+    const knownRevision = this.appliedSecretRevisions.get(server.name)
+    let runtimeDiffers = knownRevision !== undefined && knownRevision !== secretResult.revision
+    const noteRuntimeWrite = (): void => {
+      runtimeDiffers = true
+    }
+    // L1a: after a restart this process has no in-memory revision. Until its
+    // first completed Deployment sync of a server whose persisted verdict is
+    // ready (the only verdict a transient failure can keep), the reconcile
+    // reads the revision the Deployment carries and compares it with the
+    // Secret just read; a difference, or no Deployment, means the runtime
+    // differs. A failed read reaches the catch below with nothing observed,
+    // as any other failed call does. Returns false when the reconcile is no
+    // longer current after the read. Each branch calls it before its first
+    // runtime read, after the image allowlist decision of a local server.
+    const published = this.getStatus(server)
+    const checkCarriedRevision = async (): Promise<boolean> => {
+      if (
+        !(
+          knownRevision === undefined &&
+          secretResult.revision !== '' &&
+          published.authoritative === true &&
+          published.ready
+        )
+      ) {
+        return true
+      }
+      const carried = await this.readCarriedCredentialsRevision(server)
+      if (!isCurrent()) return false
+      if (carried !== secretResult.revision) runtimeDiffers = true
+      return true
+    }
+    let deploymentApply: ResourceApplyResult | undefined
     try {
       // Remote egress proxy: create nginx ConfigMap before Deployment
       if (this.isRemote(server)) {
@@ -2876,7 +3338,8 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
         // workloads use the platform-owned proxy image selected in
         // buildDeployment(); rewriting spec.image here would bump generation
         // and retire this reconcile before it can create the runtime resources.
-        await this.ensureConfigMap(server, isCurrent)
+        if (!(await checkCarriedRevision())) return false
+        await this.ensureConfigMap(server, isCurrent, noteRuntimeWrite)
       } else {
         // Phase 2.3: plugin image-host allowlist. Audit mode (default) logs a
         // would-be denial and still builds; enforce mode blocks the workload.
@@ -2920,13 +3383,43 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
             }
           )
         }
+        if (!(await checkCarriedRevision())) return false
       }
       if (!isCurrent()) return false
-      await this.ensureService(server, isCurrent)
+      await this.ensureService(server, isCurrent, noteRuntimeWrite)
       if (!isCurrent()) return false
-      await this.ensureDeployment(server, secretResult.revision, isCurrent)
+      deploymentApply = await this.ensureDeployment(
+        server,
+        secretResult.revision,
+        isCurrent,
+        noteRuntimeWrite
+      )
+      if (
+        deploymentApply === 'created' ||
+        deploymentApply === 'replaced' ||
+        deploymentApply === 'up_to_date'
+      ) {
+        this.appliedSecretRevisions.set(server.name, secretResult.revision)
+      }
     } catch (err) {
       if (!isCurrent()) return false
+      if (
+        this.keepReadyVerdictOverTransientFailure(server, 'resource_sync', err, {
+          differs: runtimeDiffers,
+        })
+      ) {
+        return false
+      }
+      // R1-H1 V3: this reconcile attempted a write that did not complete, or read
+      // another Secret revision, so a rollout read alone no longer proves the
+      // desired runtime. Stop a live readiness window, as the fail-closed branch
+      // does, so its tick cannot republish ready; the not-ready verdict below is
+      // then the record, and the next completed reconcile publishes. An
+      // exhausted window holds the terminal verdict and is left alone.
+      const poll = this.readinessPolls.get(server.name)
+      if (runtimeDiffers && poll !== undefined && (poll.timer !== undefined || poll.ticking)) {
+        this.retireReadinessWindow(server.name)
+      }
       this.setStatus(server.name, {
         deployed: false,
         ready: false,
@@ -2950,6 +3443,13 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
         await this.setNetworkReadyAnnotation(server, isCurrent)
       } catch (err) {
         if (!isCurrent()) return false
+        if (
+          this.keepReadyVerdictOverTransientFailure(server, 'pre_deploy_handshake', err, {
+            differs: runtimeDiffers,
+          })
+        ) {
+          return false
+        }
         this.setStatus(server.name, {
           deployed: false,
           ready: false,
@@ -2962,6 +3462,32 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
     // Check readiness after reconciliation
     const rollout = await this.readDeploymentRollout(server.name, server.namespace)
     if (!isCurrent()) return false
+    const pollState = this.readinessPolls.get(server.name)
+    const pollLive = (): boolean =>
+      pollState !== undefined &&
+      this.readinessPolls.get(server.name) === pollState &&
+      (pollState.timer !== undefined || pollState.ticking)
+    // A transient read failure says nothing about a rollout that already has a
+    // terminal verdict, so it must not overwrite that verdict. The obligation
+    // stays, and the lane re-reads.
+    if (
+      'readFailure' in rollout &&
+      pollState?.exhausted === true &&
+      !pollLive() &&
+      !runtimeDiffers &&
+      isTransientKubernetesFailure(rollout.readFailure)
+    ) {
+      this.reportVerdictKept(server, 'rollout_read', rollout.detail)
+      return false
+    }
+    if (
+      'readFailure' in rollout &&
+      this.keepReadyVerdictOverTransientFailure(server, 'rollout_read', rollout.readFailure, {
+        differs: runtimeDiffers,
+      })
+    ) {
+      return false
+    }
     const ready = rollout.ready
     this.setStatus(server.name, {
       deployed: true,
@@ -2971,21 +3497,41 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
 
     // G11: Update status conditions on McpServer CRD. If the readiness poll
     // already exhausted its budget for THIS Deployment generation, keep the
-    // terminal RolloutIncomplete verdict sticky: the terminal status write
-    // itself fires a MODIFIED watch event and thus this very code path, and
-    // writing a bare "waiting" condition here would downgrade the verdict
-    // milliseconds after it was published — the operator (and the E2
-    // scenario) would never observe the rollout failure. A NEW rollout
-    // (different generation) drops the stickiness and reports fresh.
-    const pollState = this.readinessPolls.get(server.name)
+    // terminal RolloutIncomplete verdict sticky: a later reconcile of the same
+    // Deployment generation (a Secret event, a desired-state change, a
+    // NetworkPolicy pass, a retry) reaches this code path while the rollout is
+    // still not ready, and writing a bare "waiting" condition here would
+    // downgrade the published rollout failure before the operator (or the E2
+    // scenario) could observe it. A NEW rollout (different generation) or a
+    // Deployment this reconcile created drops the stickiness and reports fresh.
+    // So does a Deployment HCC posted in this or an earlier reconcile, whatever
+    // that POST returned (a 409 here converges to replaced or up_to_date): the
+    // create callback cleared the verdict
+    // (forgetRolloutVerdict()), so `exhausted` stays false until the recreated
+    // Deployment's own window spends its budget.
     const exhaustedDetail =
       !ready &&
-      pollState !== undefined &&
-      pollState.exhausted &&
+      deploymentApply !== 'created' &&
+      pollState?.exhausted === true &&
       rollout.generation !== null &&
       pollState.generation === rollout.generation
-        ? pollState.detail
+        ? rollout.detail
         : undefined
+    // Registered before the status writes, which await API calls, so a
+    // Deployment event during them queues a reconcile. An event that lands
+    // after this reconcile cleared the name at its start and before this line
+    // (the rollout read above included) is dropped; the watcher's 60 s re-read
+    // of awaiting rollouts corrects a verdict that event would have moved.
+    if (exhaustedDetail !== undefined && !pollLive()) {
+      this.verdictsAwaitingExternalChange.set(server.name, 'RolloutIncomplete')
+      hccLogger.warn('McpServer rollout still incomplete', {
+        name: server.name,
+        detail: exhaustedDetail,
+      })
+    }
+    if (ready && pollState?.exhausted === true && !pollLive()) {
+      this.readinessPolls.delete(server.name)
+    }
     await this.updateStatusConditions(server, ready, exhaustedDetail, isCurrent)
 
     // PR-B B1: record SecretResolved=True + Ready=True after a successful
@@ -3020,19 +3566,19 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
     // If not ready yet, poll until it becomes ready. With generation-aware
     // readiness this is the normal path right after any Deployment write —
     // including a credential rotation — so the poll owns the terminal verdict
-    // on the CRD.
-    //
-    // Post-terminal re-observation (intentional, self-terminating): after a
-    // terminal RolloutIncomplete, the status write that recorded it fires a
-    // MODIFIED watch → performReconcile → here again with !ready, arming ONE more
-    // poll window. For a genuinely stuck deployment the terminal condition re-write
-    // is byte-identical (the detail is a pure function of the replica tuple, no
-    // timestamps), so writeStatusCondition's `unchanged` short-circuit skips the
-    // patch → no watch event → no further re-arm. The only thing that re-arms again
-    // is a deployment whose replica tuple perpetually OSCILLATES, and that is
-    // bounded to one reconcile per poll window (~120s) — not a tight loop, and (per
-    // pollReadiness's atomic check-then-set) not a timer leak.
-    if (!ready && isCurrent()) {
+    // on the CRD. An idle terminal verdict opens no window: the Deployment
+    // informer, or the watcher's 60 s re-read, re-enqueues the server when its
+    // rollout moves. pollLive() is
+    // read again because a live tick can end during the writes above; a tick
+    // that ended terminal keeps its entry, and one that ended ready removed it,
+    // so this write may have overwritten its verdict and a window must correct it.
+    if (
+      !ready &&
+      isCurrent() &&
+      (exhaustedDetail === undefined ||
+        pollLive() ||
+        this.readinessPolls.get(server.name) !== pollState)
+    ) {
       this.pollReadiness(server, 5000, 24, isCurrent)
     }
     return isCurrent()
@@ -3051,6 +3597,16 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
     const secretResult = await this.validateSecret(server)
     if (!isCurrent()) return false
     if (!secretResult.ok) {
+      if (
+        secretResult.reason === 'ReadError' &&
+        this.keepVerdictOverSecretReadError(
+          server,
+          secretResult.transient === true,
+          secretResult.message
+        )
+      ) {
+        return false
+      }
       this.setStatus(server.name, {
         deployed: true,
         ready: false,
@@ -3078,6 +3634,10 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
         },
         isCurrent
       )
+      // As in the managed branch, the access probe re-enqueues a denied server.
+      if (secretResult.reason === 'SecretAccessDenied') {
+        this.verdictsAwaitingExternalChange.set(server.name, 'SecretAccessDenied')
+      }
       return shouldFailClosedForSecretFailure(secretResult.reason) && isCurrent()
     }
 
@@ -3116,16 +3676,35 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
    * Reconcile a deleted McpServer.
    */
   async reconcileDelete(name: string, namespace: string): Promise<void> {
+    await this.deleteMcpServerRuntime(name, namespace, { fleetPassOwned: false })
+  }
+
+  private async deleteMcpServerRuntime(
+    name: string,
+    namespace: string,
+    owner: { fleetPassOwned: boolean }
+  ): Promise<void> {
     hccLogger.info('McpServer deleted — cleaning up resources', { scope: '[Reconciler]', name })
     const capturedAuthority = this.inventoryAuthority()
     const obligation = { namespace }
     this.pendingReconciliations.set(name, obligation)
-    const complete = await this.deleteRuntimeResources(name, namespace, () =>
-      this.orphanDeleteAllowed(name, namespace, capturedAuthority)
-    )
-    if (complete && this.pendingReconciliations.get(name) === obligation) {
-      this.pendingReconciliations.delete(name)
-      this.clearStatus(name)
+    try {
+      const complete = await this.deleteRuntimeResources(name, namespace, () =>
+        this.orphanDeleteAllowed(name, namespace, capturedAuthority)
+      )
+      // #1338: a completed delete clears Secret-change evidence on both
+      // delete paths (a watch DELETED and a fleet-pass orphan cleanup).
+      if (complete) this.secretChangeEvidence.delete(name)
+      if (complete && this.pendingReconciliations.get(name) === obligation) {
+        this.pendingReconciliations.delete(name)
+        this.clearStatus(name)
+      }
+    } finally {
+      // #1338: an orphan delete issued by fullReconcile reports
+      // through the pass end; any other delete owns its obligation here.
+      if (!owner.fleetPassOwned && this.pendingReconciliations.has(name)) {
+        this.notifyIncompleteReconciliation(name)
+      }
     }
   }
 
@@ -3212,6 +3791,7 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
             ? sameMcpServerDesiredRevision(current, latest)
             : this.resolveCurrentServer === undefined && this.currentWhenUnconfigured()
         }
+        this.fleetPassFences.add(isCurrent)
         await this.reconcile(current, { isCurrent })
       })
     )
@@ -3245,7 +3825,7 @@ ${authHeaderLines ? '\n        # ── Credential auth headers (envsubst-resolv
             return
           }
           hccLogger.info('Removing orphaned resources', { scope: '[Reconciler]', name })
-          await this.reconcileDelete(name, namespace)
+          await this.deleteMcpServerRuntime(name, namespace, { fleetPassOwned: true })
         })
       }
     }

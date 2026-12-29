@@ -44,6 +44,14 @@ subjects:
 # SecretInformer over channel-reader-<host>-credentials Secrets to drive
 # rolling restarts on credential change. The orphan sweep also requires
 # delete on Secrets when a Host CRD has been removed while HCC was down.
+# HCC also creates and deletes the per-Host reader identity, and updates its
+# Role and RoleBinding: the ServiceAccount, Role and RoleBinding named
+# channel-reader-<host>, which grant that Host's reader pod
+# CommunicationChannel list/watch and `get` on only its CommunicationChannels'
+# own credentials Secrets, cc-<channel-name>-credentials (Role resourceNames).
+# A channel that names another Secret gets no grant for it. They are created on
+# reconcile, the Role is rewritten when the granted names change, and all three
+# are deleted with the Host's runtime and by the orphan sweep.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -60,12 +68,31 @@ rules:
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["get", "list", "create", "update", "delete"]
-  # CommunicationChannel watch (#281): HCC counts CCs per host to drive
-  # per-Host channel-reader Deployment replicas. Read-only — CC CRUD is
-  # owned by control-api's /admin/communication-channels routes elsewhere.
+  # CommunicationChannel watch (#281): HCC reads each Host's
+  # CommunicationChannels for the per-Host reader snapshot (reader RBAC,
+  # credentials revision, replicas and the SecretResolved conditions) and for
+  # the channel-ingress and stateless checks. Read-only — CC CRUD is owned by
+  # control-api's /admin/communication-channels routes elsewhere.
   - apiGroups: ["clerum.io"]
     resources: ["communicationchannels"]
     verbs: ["get", "list", "watch"]
+  # HCC writes one SecretResolved condition per CommunicationChannel to report
+  # whether the Host's channel-reader may read the channel's credentials Secret.
+  - apiGroups: ["clerum.io"]
+    resources: ["communicationchannels/status"]
+    verbs: ["get", "patch"]
+  # Per-Host channel-reader identity (ServiceAccount, Role, RoleBinding named
+  # channel-reader-<host>). `update` on Role rewrites resourceNames when the
+  # granted Secret names change; `update` on RoleBinding repairs its subjects.
+  # The Roles HCC creates grant only CommunicationChannel list/watch and Secret
+  # get, both of which HCC holds in this namespace, so no escalate or bind verb
+  # is needed.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "create", "update", "delete"]
   # Watch and manage HCC-owned per-Host channel-reader Secrets, and delete
   # those HCC-owned Secrets as part of the orphan sweep when their Host has
   # been removed. This also preserves narrow cleanup for legacy
@@ -112,33 +139,3 @@ subjects:
 - kind: ServiceAccount
   name: host-context-controller
   namespace: control-plane
----
-# --- Role: clerum-channel-reader-secrets ---
-# channel-reader resolves CC.spec.credentialsSecretRef.name at startup
-# via the K8s API, so the channel-reader SA needs `get` on Secrets in the
-# channels namespace. Explicitly NO list/watch — channel-reader only ever
-# reads by explicit name (the CC tells it which Secret to read). HCC
-# remains the actor that reacts to Secret changes (annotation-roll).
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: clerum-channel-reader-secrets
-  namespace: channels
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: clerum-channel-reader-secrets
-  namespace: channels
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: clerum-channel-reader-secrets
-subjects:
-- kind: ServiceAccount
-  name: clerum-channel-reader
-  namespace: channels

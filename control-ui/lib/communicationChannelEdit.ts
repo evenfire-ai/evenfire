@@ -1,9 +1,12 @@
+import type { StoredChannelAccess } from './communicationChannelAccess'
 import type { CommunicationChannelProvider } from './communicationChannelProviders'
 import type { CommunicationChannelGroup, CommunicationChannelItem } from './communicationChannels'
 
+/**
+ * Every field of the edit page except the agent and who can talk to it, which
+ * `ChannelAccessState` holds with its own loaded copy.
+ */
 export type CommunicationChannelDraftState = {
-  accessTeamIds: string[]
-  accessUserIds: string[]
   credentialsSecretRef?: { name: string }
   /**
    * Carried through untouched. The edit page has no email controls, but the
@@ -13,7 +16,6 @@ export type CommunicationChannelDraftState = {
    * unrelated change silently stopped the inbox being polled (#386).
    */
   email: CommunicationChannelGroup[]
-  hostRef: string
   slack: CommunicationChannelGroup[]
   slackBotHandle: string
   /**
@@ -23,8 +25,29 @@ export type CommunicationChannelDraftState = {
    * history, and anything the operator types clears the flag.
    */
   slackBotHandleFromAnnotation?: boolean
-  slackReplyOnlyWhenMentioned: boolean
+  /**
+   * True when the loaded spec already carried Slack settings: `slackSettings`
+   * is an object holding `workspaceId`, `botHandle`, `replyOnlyWhenMentioned`
+   * or `replyInThreads`. control-api counts such a channel as a Slack channel
+   * (`hasSlackProviderEnabled`), so the annotation-seeded handle is its Slack
+   * App Name, not a leftover label. Required, so a hand-built draft has to say.
+   */
+  slackSettingsPersisted: boolean
+  /**
+   * The stored `slackSettings.replyOnlyWhenMentioned`, carried raw. The page has
+   * no control for it and no Slack consumer of this release reads it, but the
+   * save is a full-spec PUT, so a value the draft drops is deleted from the CR.
+   * Unset stays unset.
+   */
+  slackReplyOnlyWhenMentioned?: boolean
   slackReplyInThreads: boolean
+  /**
+   * `slackSettings.readableExternalBots` as the operator edits it: one line of
+   * the input per entry, kept raw so typing is never rewritten. A save sends
+   * `slackReadableExternalBotIds` of it. Loaded from the spec, it holds the
+   * stored list, so a save that does not touch it writes the same list back.
+   */
+  slackReadableExternalBots: string[]
   slackWorkspaceId: string
   teams: CommunicationChannelGroup[]
   teamsAppName: string
@@ -37,7 +60,8 @@ export type CommunicationChannelDraftState = {
   teamsAppNameFromAnnotation?: boolean
   teamsAppId: string
   teamsTenantId: string
-  teamsReplyOnlyWhenMentioned: boolean
+  /** The stored `teamsSettings.replyOnlyWhenMentioned`, carried raw like the Slack one. */
+  teamsReplyOnlyWhenMentioned?: boolean
   telegram: CommunicationChannelGroup[]
   telegramBotHandle: string
   telegramReplyOnlyWhenMentioned: boolean
@@ -61,14 +85,41 @@ export function hasTelegramConfig(
   return draft.telegram.length > 0 || Boolean(draft.telegramBotHandle.trim())
 }
 
+/** A Slack bot user id (the member ID of the bot's profile), as the CRD accepts it. */
+const SLACK_BOT_USER_ID_RE = /^[UW][A-Z0-9]{2,31}$/
+const SLACK_READABLE_EXTERNAL_BOTS_MAX = 50
+
+/** The ids a save sends: each input line trimmed, blank lines left out. */
+export function slackReadableExternalBotIds(lines: string[]): string[] {
+  return lines.map(line => line.trim()).filter(Boolean)
+}
+
+/**
+ * Why the readable bot list cannot be saved, or null. The same rules as the
+ * CRD and control-api's validator: at most 50 ids, each a U... or W... bot user
+ * id, none listed twice. A legacy B... bot id is refused: Slack posts carry the
+ * bot's user id, which is the one the reader compares.
+ */
+export function slackReadableExternalBotsError(lines: string[]): string | null {
+  const ids = slackReadableExternalBotIds(lines)
+  if (ids.length > SLACK_READABLE_EXTERNAL_BOTS_MAX) {
+    return `List at most ${SLACK_READABLE_EXTERNAL_BOTS_MAX} bots.`
+  }
+  const invalid = ids.find(id => !SLACK_BOT_USER_ID_RE.test(id))
+  if (invalid !== undefined) {
+    return invalid.startsWith('B')
+      ? `${invalid} is a bot ID. Use the bot's member ID (U... or W...) from its Slack profile.`
+      : `${invalid} is not a Slack member ID (U... or W...).`
+  }
+  const duplicate = ids.find((id, index) => ids.indexOf(id) !== index)
+  if (duplicate !== undefined) return `${duplicate} is listed twice.`
+  return null
+}
+
 export function hasSlackConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    | 'slack'
-    | 'slackBotHandle'
-    | 'slackReplyInThreads'
-    | 'slackReplyOnlyWhenMentioned'
-    | 'slackWorkspaceId'
+    'slack' | 'slackBotHandle' | 'slackReplyInThreads' | 'slackWorkspaceId'
   >
 ): boolean {
   return (
@@ -79,27 +130,27 @@ export function hasSlackConfig(
 }
 
 /**
- * Gate for the Slack Request URL and app manifest, and for nothing else.
+ * Gate for the Slack Request URL and the app manifest, and for nothing else.
  *
  * `hasSlackConfig` counts a `slackBotHandle` seeded from the
  * `clerum.io/slack-bot-label` annotation, which is how a Telegram-only channel
  * carrying a stale label rendered a copyable Request URL and a full manifest for
  * a Slack app that does not exist. An annotation is a leftover label, not a
- * declaration that this channel has a Slack provider.
+ * declaration that this channel has a Slack provider, so this gate ignores it
+ * even when the spec carries Slack settings: the URL and the manifest wait for
+ * Slack conversations, a workspace id, or a handle from the spec or typed into
+ * the open draft.
  *
- * Everything else keeps reading `hasSlackConfig`: the annotation still fills the
- * visible App Name field, still decides which tab the edit page opens on, and
- * still reaches the saved spec. Only the copyable URL and the manifest wait for
- * a real Slack provider, whether persisted or typed into the open draft.
+ * The Slack settings a save writes read `hasSlackSpecConfig` instead. The annotation still fills the visible App Name
+ * field and still decides which tab the edit page opens on.
  */
-export function hasSlackConfigForRequestUrl(
+export function hasSlackProviderConfig(
   draft: Pick<
     CommunicationChannelDraftState,
     | 'slack'
     | 'slackBotHandle'
     | 'slackBotHandleFromAnnotation'
     | 'slackReplyInThreads'
-    | 'slackReplyOnlyWhenMentioned'
     | 'slackWorkspaceId'
   >
 ): boolean {
@@ -109,10 +160,52 @@ export function hasSlackConfigForRequestUrl(
   })
 }
 
+/**
+ * Gate for the Slack provider the saved spec carries: the `slack` and
+ * `slackSettings` a save writes. The page's last-provider guard and its valid credential types derive from the
+ * spec this gate shapes.
+ *
+ * It differs from `hasSlackProviderConfig` in one case: a handle seeded from the
+ * `clerum.io/slack-bot-label` annotation counts when the loaded spec already
+ * carried Slack settings (`slackSettingsPersisted`). control-api counts such a
+ * channel as Slack, so dropping its settings on save would silently remove its
+ * Slack provider, and a flag toggled on it would never be saved. Without
+ * persisted settings the annotation is still a leftover label: a Telegram-only
+ * channel carrying it is saved without Slack settings.
+ */
+export function hasSlackSpecConfig(
+  draft: Pick<
+    CommunicationChannelDraftState,
+    | 'slack'
+    | 'slackBotHandle'
+    | 'slackBotHandleFromAnnotation'
+    | 'slackSettingsPersisted'
+    | 'slackReplyInThreads'
+    | 'slackWorkspaceId'
+  >
+): boolean {
+  return hasSlackConfig({
+    ...draft,
+    slackBotHandle:
+      draft.slackBotHandleFromAnnotation && !draft.slackSettingsPersisted
+        ? ''
+        : draft.slackBotHandle,
+  })
+}
+
+/** The same test as control-api `hasSlackProviderEnabled` applies to settings. */
+function specCarriesSlackSettings(settings: unknown): boolean {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false
+  const record = settings as Record<string, unknown>
+  return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
+    key => record[key] !== undefined
+  )
+}
+
 export function hasTeamsConfig(
   draft: Pick<
     CommunicationChannelDraftState,
-    'teams' | 'teamsAppName' | 'teamsAppId' | 'teamsTenantId' | 'teamsReplyOnlyWhenMentioned'
+    'teams' | 'teamsAppName' | 'teamsAppId' | 'teamsTenantId'
   >
 ): boolean {
   return (
@@ -140,12 +233,7 @@ export function hasTeamsConfig(
 export function hasTeamsConfigForRequestUrl(
   draft: Pick<
     CommunicationChannelDraftState,
-    | 'teams'
-    | 'teamsAppName'
-    | 'teamsAppNameFromAnnotation'
-    | 'teamsAppId'
-    | 'teamsTenantId'
-    | 'teamsReplyOnlyWhenMentioned'
+    'teams' | 'teamsAppName' | 'teamsAppNameFromAnnotation' | 'teamsAppId' | 'teamsTenantId'
   >
 ): boolean {
   return hasTeamsConfig({
@@ -163,25 +251,24 @@ export function createCommunicationChannelDraft(
   const teamsAppNameFromSpec = spec.teamsSettings?.appName || ''
   const teamsAppNameFromAnnotation = annotationValue(item, ['clerum.io/teams-app-name'])
   return {
-    accessTeamIds: spec.access?.teams || [],
-    accessUserIds: spec.access?.users || [],
     ...(spec.credentialsSecretRef?.name
       ? { credentialsSecretRef: { name: spec.credentialsSecretRef.name } }
       : {}),
     email: spec.email || [],
-    hostRef: spec.hostRef || '',
     slack: spec.slack || [],
     slackBotHandle: slackBotHandleFromSpec || slackBotHandleFromLabel,
     slackBotHandleFromAnnotation: !slackBotHandleFromSpec && Boolean(slackBotHandleFromLabel),
-    slackReplyOnlyWhenMentioned: spec.slackSettings?.replyOnlyWhenMentioned === true,
+    slackSettingsPersisted: specCarriesSlackSettings(spec.slackSettings),
+    slackReplyOnlyWhenMentioned: spec.slackSettings?.replyOnlyWhenMentioned,
     slackReplyInThreads: spec.slackSettings?.replyInThreads === true,
+    slackReadableExternalBots: spec.slackSettings?.readableExternalBots || [],
     slackWorkspaceId: spec.slackSettings?.workspaceId || '',
     teams: spec.teams || [],
     teamsAppName: teamsAppNameFromSpec || teamsAppNameFromAnnotation,
     teamsAppNameFromAnnotation: !teamsAppNameFromSpec && Boolean(teamsAppNameFromAnnotation),
     teamsAppId: spec.teamsSettings?.appId || '',
     teamsTenantId: spec.teamsSettings?.tenantId || '',
-    teamsReplyOnlyWhenMentioned: spec.teamsSettings?.replyOnlyWhenMentioned === true,
+    teamsReplyOnlyWhenMentioned: spec.teamsSettings?.replyOnlyWhenMentioned,
     telegram: spec.telegram || [],
     telegramBotHandle:
       spec.telegramSettings?.botHandle ||
@@ -203,7 +290,7 @@ export function communicationChannelInitialTab(
 /**
  * Every top-level `spec` field, and how the edit page treats it.
  *
- * `edited` means the draft models it and the operator can change it.
+ * `edited` means the page models it and the operator can change it.
  * `carried` means the page has no controls for it and passes it through
  * untouched.
  *
@@ -232,12 +319,13 @@ export const COMMUNICATION_CHANNEL_SPEC_FIELD_HANDLING = {
   telegramSettings: 'edited',
 } satisfies Record<CommunicationChannelSpecField, 'edited' | 'carried'>
 
-export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftState) {
+/** The part of the spec a save takes from the draft: everything but agent and access. */
+export function buildCommunicationChannelSettings(draft: CommunicationChannelDraftState) {
   const telegramEnabled = hasTelegramConfig(draft)
-  const slackEnabled = hasSlackConfig(draft)
+  const slackEnabled = hasSlackSpecConfig(draft)
   const teamsEnabled = hasTeamsConfig(draft)
+  const slackReadableBots = slackReadableExternalBotIds(draft.slackReadableExternalBots)
   return {
-    hostRef: draft.hostRef.trim(),
     // Emitted only when populated. `email: []` is not the same as absent:
     // channel-reader guards on `spec.email?.length`, and writing empty provider
     // arrays onto every channel is the defect that made a Teams channel look
@@ -246,10 +334,6 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
     ...(draft.credentialsSecretRef?.name
       ? { credentialsSecretRef: { name: draft.credentialsSecretRef.name } }
       : {}),
-    access: {
-      users: draft.accessUserIds,
-      teams: draft.accessTeamIds,
-    },
     ...(telegramEnabled
       ? {
           telegram: draft.telegram,
@@ -266,8 +350,13 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
           slack: draft.slack,
           slackSettings: {
             ...(draft.slackBotHandle.trim() ? { botHandle: draft.slackBotHandle.trim() } : {}),
-            replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned,
+            ...(draft.slackReplyOnlyWhenMentioned !== undefined
+              ? { replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned }
+              : {}),
             replyInThreads: draft.slackReplyInThreads,
+            // Emitted only when populated: the save is a full-spec PUT, so an
+            // emptied input removes the list from the CR.
+            ...(slackReadableBots.length ? { readableExternalBots: slackReadableBots } : {}),
             ...(draft.slackWorkspaceId.trim()
               ? { workspaceId: draft.slackWorkspaceId.trim() }
               : {}),
@@ -281,9 +370,27 @@ export function buildCommunicationChannelSpec(draft: CommunicationChannelDraftSt
             ...(draft.teamsAppName.trim() ? { appName: draft.teamsAppName.trim() } : {}),
             ...(draft.teamsAppId.trim() ? { appId: draft.teamsAppId.trim() } : {}),
             ...(draft.teamsTenantId.trim() ? { tenantId: draft.teamsTenantId.trim() } : {}),
-            replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned,
+            ...(draft.teamsReplyOnlyWhenMentioned !== undefined
+              ? { replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned }
+              : {}),
           },
         }
       : {}),
+  }
+}
+
+/**
+ * The full spec of a save. The server takes the access from `accessChange` and
+ * ignores `spec.access`; it is still sent whole, so that a server without
+ * `accessChange` stores `access` instead of an empty list.
+ */
+export function buildCommunicationChannelSpec(
+  draft: CommunicationChannelDraftState,
+  access: StoredChannelAccess
+) {
+  return {
+    hostRef: access.hostRef.trim(),
+    access: { mode: access.mode, users: access.users, teams: access.teams },
+    ...buildCommunicationChannelSettings(draft),
   }
 }

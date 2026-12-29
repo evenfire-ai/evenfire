@@ -9,7 +9,14 @@ const {
   SANDBOX_UI_DEEP_LINK_PROTOCOL,
 } = require('@clerum/desktop-app-links')
 
+const { removeExclusivePackages } = require('./scripts/packaging/exclusivePackages.cjs')
+
 const desktopLicense = require('./package.json').license
+// Production dependencies the renderer gets from the Vite bundle (`ui-dist`)
+// and the main process never requires. They stay in `dependencies` so the
+// `npm audit --omit=dev` gate covers them; packaging drops them, and every
+// package only they reach, from the app archive.
+const rendererBundledDependencies = ['mermaid']
 const defaultAppleBundleId = 'ai.evenfire.desktop'
 const assetsDirectory = path.resolve(__dirname, 'assets')
 const adaptiveIconDocument = path.join(assetsDirectory, 'adaptive-icon.icon')
@@ -174,6 +181,18 @@ module.exports = {
     prePackage: async () => {
       if (process.env.EVENFIRE_SKIP_PACKAGE_BUILD === '1') return
       execSync('npm run build', { stdio: 'inherit' })
+    },
+    // After devDependencies are pruned and before the asar is written. The
+    // packager's `ignore` cannot do this: with pruning on, it never consults
+    // `ignore` for a module directory under node_modules.
+    packageAfterPrune: async (_forgeConfig, buildPath) => {
+      const lockfile = JSON.parse(
+        fs.readFileSync(path.join(__dirname, 'package-lock.json'), 'utf8')
+      )
+      const removed = removeExclusivePackages(buildPath, lockfile, rendererBundledDependencies)
+      console.log(
+        `Dropped ${removed.length} renderer-bundled packages (${rendererBundledDependencies.join(', ')} and their own dependencies) from the app archive`
+      )
     },
   },
 

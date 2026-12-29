@@ -112,15 +112,17 @@ describe('cancelTask', () => {
 })
 
 describe('resetChat / clearActiveChat', () => {
-  it('resetChat wipes chat list, active chat, session-state and messages', async () => {
-    const { result } = renderController()
+  it('resetChat with the sign-out wipes chat list, active chat, session-state and messages', async () => {
+    const { result, rerender } = renderController()
     await settleMount()
     await sendLiveTask(result, 'task-reset')
     expect(result.current.chatList.length).toBeGreaterThan(0)
     expect(Object.keys(result.current.sessionStateByChatKey).length).toBeGreaterThan(0)
 
+    // resetChat runs with the sign-out; the list empties with the scope.
     await act(async () => {
       result.current.resetChat()
+      rerender({ isAuthenticated: false })
     })
 
     expect(result.current.chatList).toEqual([])

@@ -22,6 +22,8 @@ export const STATELESS_CRON_FORBIDDEN_MESSAGE = `cron_manage create/enable is di
 
 const STATELESS_FORBIDDEN_ACTIONS = new Set(['create', 'enable'])
 
+type CronJobOutput = Omit<CronJob, 'origin'> & { origin?: Partial<CronJob['origin']> }
+
 /**
  * Native tool for managing cron jobs.
  *
@@ -122,7 +124,10 @@ export class CronManageTool implements Tool {
       switch (action) {
         case 'list':
           return this.success(
-            this.scheduler.getAllJobs().filter(j => this.owns(j)),
+            this.scheduler
+              .getAllJobs()
+              .filter(j => this.owns(j))
+              .map(job => this.jobOutput(job)),
             startTime
           )
 
@@ -159,7 +164,7 @@ export class CronManageTool implements Tool {
     const job = this.scheduler.getJob(jobId)
     if (!job || !this.owns(job)) return this.error(`Job not found: ${jobId}`, startTime)
 
-    return this.success(job, startTime)
+    return this.success(this.jobOutput(job), startTime)
   }
 
   private handleCreate(params: Record<string, unknown>, startTime: number): ToolOutput {
@@ -171,18 +176,42 @@ export class CronManageTool implements Tool {
     if (!schedule) return this.error('Missing required parameter: schedule', startTime)
     if (!task) return this.error('Missing required parameter: task', startTime)
 
+    // The origin carries the creating turn's provider target (alone, never its
+    // `providerIdentity`): a channel turn's `providerIdentity.providerTarget`, or,
+    // for a job created during a cron turn, the cron message's own `providerTarget`.
+    // The job's turns then derive the session channel id of the CommunicationChannel
+    // the job was first created through. When the turn has the Teams address, the
+    // origin carries it for result delivery; the tool outputs strip it.
+    const providerTarget =
+      this.sourceMessage?.providerIdentity?.providerTarget ?? this.sourceMessage?.providerTarget
+    const serviceUrl = this.sourceMessage?.providerIdentity?.serviceUrl
     const origin = this.sourceMessage
       ? {
           channelType: this.sourceMessage.channelType,
           channelId: this.sourceMessage.channelId,
           sender: this.sourceMessage.sender,
+          ...(providerTarget ? { providerTarget } : {}),
+          ...(typeof serviceUrl === 'string' && serviceUrl.trim() ? { serviceUrl } : {}),
         }
       : undefined
 
     const job = this.scheduler.createJob(name, schedule, task, undefined, origin)
     if (!job) return this.error(`Invalid cron schedule: ${schedule}`, startTime)
 
-    return this.success(job, startTime)
+    return this.success(this.jobOutput(job), startTime)
+  }
+
+  /**
+   * The tool output shows the origin without the Teams address and without the
+   * Slack ids of the sender and the channel, which the model would repeat to
+   * people. The stored job keeps them for ownership and delivery.
+   */
+  private jobOutput(job: CronJob): CronJobOutput {
+    if (!job.origin) return job
+    const { serviceUrl: _serviceUrl, ...origin } = job.origin
+    if (origin.channelType !== 'slack') return { ...job, origin }
+    const { sender: _sender, channelId: _channelId, ...slackOrigin } = origin
+    return { ...job, origin: slackOrigin }
   }
 
   private handleDelete(params: Record<string, unknown>, startTime: number): ToolOutput {

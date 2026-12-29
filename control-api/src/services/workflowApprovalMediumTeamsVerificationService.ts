@@ -1,9 +1,17 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { K8sGateway } from '../k8s.js'
 import { decodeTeamsTargetId, encodeTeamsTargetId } from '../utils/teamsTargetId.js'
-import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+import {
+  type CommunicationChannelAccessResult,
+  checkCommunicationChannelAccess,
+  loadCommunicationChannelAccessSubject,
+  readCommunicationChannelAccessResult,
+} from './communicationChannelAccess.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
+import { getUserAgents } from './directory/index.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
-type CommunicationChannelResource = {
+export type CommunicationChannelResource = {
   metadata?: {
     annotations?: Record<string, string>
     name?: string
@@ -32,11 +40,6 @@ type TeamsGroup = {
   replyInThreads?: boolean
 }
 
-type CommunicationChannelAccess = {
-  users: string[]
-  teams: string[]
-}
-
 export type TeamsApprovalTarget = {
   id: string
   medium: 'teams'
@@ -49,11 +52,6 @@ export type TeamsApprovalTarget = {
   providerWorkspaceId: string | null
   replyOnlyWhenMentioned: boolean
   status: 'ready'
-}
-
-type UserTeamsTargetAccess = {
-  agentNames: Set<string>
-  teamIds: Set<string>
 }
 
 export type TeamsIdentity = {
@@ -95,14 +93,6 @@ function normalizeTeamsGroups(value: unknown): TeamsGroup[] {
     .filter((group): group is TeamsGroup => !!group)
 }
 
-function normalizeChannelAccess(value: unknown): CommunicationChannelAccess {
-  const access = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
-  return {
-    users: normalizeStringArray(access.users),
-    teams: normalizeStringArray(access.teams),
-  }
-}
-
 function teamsSettings(channel: CommunicationChannelResource): Record<string, unknown> {
   return channel.spec?.teamsSettings &&
     typeof channel.spec.teamsSettings === 'object' &&
@@ -119,34 +109,6 @@ function hasTeamsProviderEnabled(channel: CommunicationChannelResource): boolean
   )
 }
 
-async function loadTeamsTargetAccess(userId: string): Promise<UserTeamsTargetAccess> {
-  const [directAgents, teams] = await Promise.all([getUserAgents(userId), listTeams(userId, '')])
-  const teamItems = Array.isArray(teams.items) ? teams.items : []
-  const teamIds = new Set(teamItems.map(team => String(team.id)).filter(Boolean))
-  const agentNames = new Set(directAgents.agentNames)
-  await Promise.all(
-    [...teamIds].map(async teamId => {
-      const teamAgents = await getTeamAgents(teamId)
-      for (const agentName of teamAgents.agentNames) {
-        agentNames.add(agentName)
-      }
-    })
-  )
-  return { agentNames, teamIds }
-}
-
-function userCanAccessChannel(
-  channel: CommunicationChannelResource,
-  userId: string,
-  access: UserTeamsTargetAccess
-): boolean {
-  const hostRef = optionalString(channel.spec?.hostRef)
-  if (!hostRef || !access.agentNames.has(hostRef)) return false
-  const channelAccess = normalizeChannelAccess(channel.spec?.access)
-  if (channelAccess.users.includes(userId)) return true
-  return channelAccess.teams.some(teamId => access.teamIds.has(teamId))
-}
-
 function appNameForChannel(channel: CommunicationChannelResource): string | null {
   const raw = optionalString(
     teamsSettings(channel).appName ?? channel.metadata?.annotations?.['clerum.io/teams-app-name']
@@ -154,7 +116,14 @@ function appNameForChannel(channel: CommunicationChannelResource): string | null
   return raw || null
 }
 
-function projectTarget(channel: CommunicationChannelResource): TeamsApprovalTarget | null {
+export type TeamsChannelProjection = {
+  target: TeamsApprovalTarget
+  appId: string
+  tenantId: string
+  secretName: string
+}
+
+function projectChannel(channel: CommunicationChannelResource): TeamsChannelProjection | null {
   const name = optionalString(channel.metadata?.name)
   const namespace = optionalString(channel.metadata?.namespace)
   const hostRef = optionalString(channel.spec?.hostRef)
@@ -177,26 +146,45 @@ function projectTarget(channel: CommunicationChannelResource): TeamsApprovalTarg
   }
   if (!UUID_RE.test(appId) || !UUID_RE.test(tenantId)) return null
   return {
-    id: encodeTeamsTargetId(namespace, name),
-    medium: 'teams',
-    agentName: hostRef,
-    channelName: name,
-    channelNamespace: namespace,
-    botLabel: appName,
-    botUsername: null,
-    botDeepLink: null,
-    providerWorkspaceId: tenantId,
-    replyOnlyWhenMentioned: settings.replyOnlyWhenMentioned === true,
-    status: 'ready',
+    target: {
+      id: encodeTeamsTargetId(namespace, name),
+      medium: 'teams',
+      agentName: hostRef,
+      channelName: name,
+      channelNamespace: namespace,
+      botLabel: appName,
+      botUsername: null,
+      botDeepLink: null,
+      providerWorkspaceId: tenantId,
+      replyOnlyWhenMentioned: settings.replyOnlyWhenMentioned === true,
+      status: 'ready',
+    },
+    appId,
+    tenantId,
+    secretName: credentialName,
   }
+}
+
+function projectTarget(channel: CommunicationChannelResource): TeamsApprovalTarget | null {
+  return projectChannel(channel)?.target ?? null
+}
+
+/**
+ * The Teams projection of a channel, with the app credentials its member
+ * lookup reads. Null when the channel has no ready Teams projection.
+ */
+export function projectTeamsChannel(
+  channel: CommunicationChannelResource
+): TeamsChannelProjection | null {
+  return projectChannel(channel)
 }
 
 export async function listTeamsApprovalTargets(params: {
   gateway: K8sGateway
   userId: string
 }): Promise<{ items: TeamsApprovalTarget[] }> {
-  const access = await loadTeamsTargetAccess(params.userId)
-  if (access.agentNames.size === 0) return { items: [] }
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (subject.agentNames.size === 0) return { items: [] }
   const channels = (await params.gateway.listResource(
     'communicationchannels',
     '*'
@@ -204,7 +192,15 @@ export async function listTeamsApprovalTargets(params: {
   const items = channels
     .flatMap(channel => {
       const target = projectTarget(channel)
-      if (!target || !userCanAccessChannel(channel, params.userId, access)) return []
+      if (
+        !target ||
+        checkCommunicationChannelAccess(channel.spec, subject, {
+          medium: 'teams',
+          providerScopeId: target.providerWorkspaceId,
+        }) !== null
+      ) {
+        return []
+      }
       return [target]
     })
     .sort(
@@ -229,8 +225,13 @@ export async function resolveTeamsProviderEventTarget(params: {
   )) as CommunicationChannelResource
   const target = projectTarget(channel)
   if (!target) throw new Error('teams_target_not_ready')
-  const access = await loadTeamsTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'teams',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('teams_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('teams_target_not_found')
@@ -250,17 +251,59 @@ export async function resolveTeamsCommunicationChannelTarget(params: {
   )) as CommunicationChannelResource
   const target = projectTarget(channel)
   if (!target) throw new Error('teams_target_not_ready')
-  const access = await loadTeamsTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'teams',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('teams_target_not_found')
   }
   return target
 }
 
+/**
+ * Teams access check for the shared external-channel functions, with the
+ * contract of `readSlackCommunicationChannelAccess`: a missing channel
+ * (Kubernetes 404) is refused with a null `accessRefusal`, and so is a channel
+ * without a Teams projection; every other read error propagates; and the person
+ * must pass `checkCommunicationChannelAccess`, whose refusal is kept.
+ * This is not the code-confirm validator: it never throws `teams_target_*`.
+ */
+export async function readTeamsCommunicationChannelAccess(params: {
+  gateway: K8sGateway
+  userId: string
+  hostRef: string
+  channelName: string
+  channelNamespace: string
+  providerScopeId: string | null
+}): Promise<CommunicationChannelAccessResult> {
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return { allowed: false, accessRefusal: null }
+  const target = projectTarget(channel)
+  if (!target || target.agentName !== params.hostRef) {
+    return { allowed: false, accessRefusal: null }
+  }
+  return readCommunicationChannelAccessResult(channel.spec, params.userId, {
+    medium: 'teams',
+    providerScopeId: params.providerScopeId,
+  })
+}
+
+/**
+ * Stores the confirmed conversation on the channel. `confirmedAt` is the date of
+ * the first confirmation: a later one keeps it, and writes nothing when it would
+ * change nothing else, because every write reaches the watchers of the channel.
+ */
 export async function addTeamsTargetAssociation(
   gateway: K8sGateway,
   target: TeamsApprovalTarget,
-  identity: TeamsIdentity & { userId: string; replyInThreads?: boolean }
+  identity: TeamsIdentity & { userId: string }
 ): Promise<void> {
   if (target.providerWorkspaceId && identity.providerWorkspaceId !== target.providerWorkspaceId) {
     throw new Error('teams_tenant_mismatch')
@@ -289,12 +332,9 @@ export async function addTeamsTargetAssociation(
       const existing = existingIndex >= 0 ? nextGroups[existingIndex]! : null
       const userIds = new Set(normalizeStringArray(existing?.userIds))
       userIds.add(identity.providerUserId)
+      // A conversation keeps its stored choice; a new one replies in the thread.
       const replyInThreads =
-        identity.replyInThreads !== undefined
-          ? identity.replyInThreads
-          : typeof existing?.replyInThreads === 'boolean'
-            ? existing.replyInThreads
-            : true
+        typeof existing?.replyInThreads === 'boolean' ? existing.replyInThreads : true
       const nextGroup: TeamsGroup = {
         ...(existing ?? {}),
         channelId: identity.providerChannelId,
@@ -308,8 +348,22 @@ export async function addTeamsTargetAssociation(
         ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
         userIds: [...userIds],
         confirmedByUserId: identity.userId,
-        confirmedAt,
+        confirmedAt: existing?.confirmedAt ?? confirmedAt,
         replyInThreads,
+      }
+      const nextSettings = {
+        ...settings,
+        tenantId: optionalString(settings.tenantId) ?? identity.providerWorkspaceId,
+      }
+      if (
+        existing &&
+        isDeepStrictEqual(
+          { ...nextGroup, confirmedAt: undefined },
+          { ...existing, confirmedAt: undefined }
+        ) &&
+        isDeepStrictEqual(nextSettings, settings)
+      ) {
+        return null
       }
       if (existingIndex >= 0) {
         nextGroups[existingIndex] = nextGroup
@@ -319,10 +373,7 @@ export async function addTeamsTargetAssociation(
       return {
         spec: {
           ...spec,
-          teamsSettings: {
-            ...settings,
-            tenantId: optionalString(settings.tenantId) ?? identity.providerWorkspaceId,
-          },
+          teamsSettings: nextSettings,
           teams: nextGroups,
         },
       }
@@ -378,16 +429,18 @@ export async function removeTeamsAssociations(params: {
   }
 }
 
+/**
+ * The Profile targets of each Teams account: the target of the account's
+ * External channel (`communication_channel_ref`), when the person can still
+ * access it. The list comes from the channel and the person's access, not from
+ * `spec.teams[].userIds`; a deleted or inaccessible channel leaves no target.
+ */
 export async function attachTeamsTargetsToAccounts(
   gateway: K8sGateway,
   userId: string,
   accounts: VerifiedMediumAccount[]
 ): Promise<Array<VerifiedMediumAccount & { targets?: TeamsApprovalTarget[] }>> {
   const targets = await listTeamsApprovalTargets({ gateway, userId })
-  const channels = (await gateway.listResource(
-    'communicationchannels',
-    '*'
-  )) as CommunicationChannelResource[]
   const targetByName = new Map(
     targets.items.map(target => [`${target.channelNamespace}/${target.channelName}`, target])
   )
@@ -400,24 +453,12 @@ export async function attachTeamsTargetsToAccounts(
     ) {
       return account.medium === 'teams' ? { ...account, targets: [] } : account
     }
-    const matched: TeamsApprovalTarget[] = []
-    for (const channel of channels) {
-      const key = `${optionalString(channel.metadata?.namespace)}/${optionalString(channel.metadata?.name)}`
-      const target = targetByName.get(key)
-      if (!target) continue
-      if (account.communicationChannelRef && account.communicationChannelRef !== key) continue
-      const groups = normalizeTeamsGroups(channel.spec?.teams)
-      const group = groups.find(
-        group =>
-          optionalString(group.channelId) === account.providerChannelId &&
-          optionalString(group.tenantId) === account.providerWorkspaceId &&
-          (group.userIds ?? []).includes(account.providerUserId)
-      )
-      if (group) matched.push(target)
-    }
+    const target = account.communicationChannelRef
+      ? targetByName.get(account.communicationChannelRef)
+      : undefined
     return {
       ...account,
-      targets: matched,
+      targets: target ? [target] : [],
     }
   })
 }

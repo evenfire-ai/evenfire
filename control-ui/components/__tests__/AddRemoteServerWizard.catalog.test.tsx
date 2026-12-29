@@ -42,6 +42,7 @@ import {
   SCOPE_AUDIENCE_UNVERIFIED_FAILURE,
   apiErrorFrom,
 } from '../../test/fixtures/remoteMcpWire'
+import { ThemeProvider } from '../ThemeContext'
 import { ToastProvider } from '../Toast'
 
 /**
@@ -108,9 +109,11 @@ function openPage(entry: RegistryEntry, query: string) {
   mockQuery = query
   vi.mocked(getRegistryEntryVersion).mockResolvedValue(entry)
   return render(
-    <ToastProvider>
-      <AddRemoteServerPage />
-    </ToastProvider>
+    <ThemeProvider>
+      <ToastProvider>
+        <AddRemoteServerPage />
+      </ToastProvider>
+    </ThemeProvider>
   )
 }
 

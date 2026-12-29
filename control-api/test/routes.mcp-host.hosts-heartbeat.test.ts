@@ -111,6 +111,17 @@ describe('POST /mcp-host/hosts/heartbeat', () => {
           },
         }),
       ],
+      [
+        'non-boolean catalogSync (session catalog)',
+        heartbeatPayload({
+          conditions: {
+            activeTask: false,
+            awaitingApproval: false,
+            pendingResults: false,
+            catalogSync: 'true',
+          },
+        }),
+      ],
       ['array body', [heartbeatPayload()]],
     ])('rejects %s with 400 and never touches the verifier', async (_name, body) => {
       const res = await beat(body, hostToken())
@@ -205,6 +216,8 @@ describe('POST /mcp-host/hosts/heartbeat', () => {
           pendingResults: false,
           // Cron×stateless (additive): absent on the wire normalizes to false.
           activeCronSchedules: false,
+          // Session catalog sync (additive): absent on the wire normalizes to false.
+          catalogSync: false,
         },
         lastActivityTs: 1_700_000_000_000,
         state: 'active',
@@ -235,6 +248,34 @@ describe('POST /mcp-host/hosts/heartbeat', () => {
             awaitingApproval: false,
             pendingResults: false,
             activeCronSchedules: true,
+            catalogSync: false,
+          },
+        })
+      )
+    })
+
+    it('persists catalogSync:true in the heartbeat conditions (session catalog observability)', async () => {
+      const res = await beat(
+        heartbeatPayload({
+          conditions: {
+            activeTask: false,
+            awaitingApproval: false,
+            pendingResults: false,
+            catalogSync: true,
+          },
+        }),
+        hostToken()
+      )
+
+      expect(res.status).toBe(200)
+      expect(upsertSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          conditions: {
+            activeTask: false,
+            awaitingApproval: false,
+            pendingResults: false,
+            activeCronSchedules: false,
+            catalogSync: true,
           },
         })
       )

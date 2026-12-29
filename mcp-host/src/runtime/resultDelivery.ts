@@ -46,3 +46,22 @@ export function markResultDelivered(entry: DeliverableResultEntry, now: number =
 export function isUndeliveredResult(entry: DeliverableResultEntry): boolean {
   return !entry.deliveredInline && entry.deliveredAt === undefined
 }
+
+/**
+ * GET /cron/results read (main.ts getCronResults): returns a copy of every
+ * given entry, then stamps each stored entry delivered-on-read. The stored
+ * entry is otherwise left as it is, attachments of every kind included, until
+ * the explicit ACK delete or the TTL. A caller that read a result and posted
+ * nothing (channel-reader's silent Slack retry) gets the whole result again,
+ * files included, on its next read.
+ */
+export function readCronResults<T extends DeliverableResultEntry>(
+  entries: Array<[string, T]>,
+  now: number = Date.now()
+): Array<T & { id: string }> {
+  const results = entries.map(([id, entry]) => ({ id, ...entry }))
+  for (const [, entry] of entries) {
+    markResultDelivered(entry, now)
+  }
+  return results
+}

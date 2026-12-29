@@ -16,7 +16,7 @@ const OTHER_NS = 'p3-forbid-other'
 type Fixture = {
   recipe: string
   namespace?: string
-  phase: 'Pending' | 'Running' | 'Succeeded'
+  phase: 'Pending' | 'Running' | 'AuthorizationPaused' | 'Succeeded'
   /** Recipe whose run this row is (defaults to `recipe`). */
   runOf?: string
   /** Run-scoped child CR name; never the identity the lookup matches on. */
@@ -113,6 +113,17 @@ const cases: Array<{ name: string; blocks: boolean; fixture: Fixture }> = [
     },
   },
   {
+    name: 'an authorization-paused run inside max_duration_seconds + grace blocks',
+    blocks: true,
+    fixture: {
+      recipe: 'authorization-paused-within-grace',
+      phase: 'AuthorizationPaused',
+      createdMinutesAgo: 13,
+      startedMinutesAgo: 12,
+      maxDurationSeconds: 600,
+    },
+  },
+  {
     name: 'a Running run past max_duration_seconds + grace does not block',
     blocks: false,
     fixture: {
@@ -124,7 +135,7 @@ const cases: Array<{ name: string; blocks: boolean; fixture: Fixture }> = [
     },
   },
   {
-    name: 'a Running run with NULL max_duration_seconds blocks inside the 24 h cap',
+    name: 'a Running run blocks within 24 h when max_duration_seconds is NULL',
     blocks: true,
     fixture: {
       recipe: 'running-null-within-cap',
@@ -135,7 +146,7 @@ const cases: Array<{ name: string; blocks: boolean; fixture: Fixture }> = [
     },
   },
   {
-    name: 'a Running run with NULL max_duration_seconds does not block past the cap + grace',
+    name: 'a Running run stops blocking after 24 h plus grace when max_duration_seconds is NULL',
     blocks: false,
     fixture: {
       recipe: 'running-null-past-cap',

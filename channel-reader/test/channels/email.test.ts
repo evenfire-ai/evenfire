@@ -7,6 +7,7 @@ import { EmailAdapter } from '../../src/channels/email.js'
 
 const imapState = vi.hoisted(() => ({
   instances: [] as Array<{
+    usable: boolean
     connect: ReturnType<typeof vi.fn>
     logout: ReturnType<typeof vi.fn>
     getMailboxLock: ReturnType<typeof vi.fn>
@@ -64,7 +65,11 @@ vi.mock('imapflow', () => ({
   ImapFlow: vi.fn().mockImplementation(function () {
     // Returns an async iterable from the fetch mock using imapState.fetchMessages
     const instance = {
-      connect: vi.fn().mockResolvedValue(undefined),
+      usable: false,
+      // ImapFlow sets `usable` at the end of a successful connect().
+      connect: vi.fn(async () => {
+        instance.usable = true
+      }),
       logout: vi.fn().mockResolvedValue(undefined),
       getMailboxLock: vi.fn().mockResolvedValue({ release: vi.fn() }),
       search: vi.fn().mockImplementation(() => Promise.resolve(imapState.searchResults)),
@@ -187,6 +192,41 @@ describe('EmailAdapter — connect()', () => {
 })
 
 // ── disconnect() ──────────────────────────────────────────────────────────────
+
+describe('EmailAdapter — canDeliver()', () => {
+  it('is true only while the IMAP connection is usable', async () => {
+    const adapter = new EmailAdapter()
+    expect(adapter.canDeliver()).toBe(false)
+
+    await adapter.connect({ emailUsername: TEST_USERNAME, emailPassword: TEST_PASSWORD })
+    expect(adapter.canDeliver()).toBe(true)
+
+    // ImapFlow clears `usable` when the connection closes; the client object stays.
+    imapState.instances[0]!.usable = false
+    expect(adapter.canDeliver()).toBe(false)
+
+    imapState.instances[0]!.usable = true
+    await adapter.disconnect()
+    expect(adapter.canDeliver()).toBe(false)
+  })
+
+  it('is false when the IMAP connection failed', async () => {
+    const { ImapFlow } = await import('imapflow')
+    const connect = vi.fn().mockRejectedValue(new Error('IMAP down'))
+    vi.mocked(ImapFlow).mockImplementationOnce(function () {
+      return { usable: false, connect } as never
+    })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const adapter = new EmailAdapter()
+      await adapter.connect({ emailUsername: TEST_USERNAME, emailPassword: TEST_PASSWORD })
+      expect(connect).toHaveBeenCalledOnce()
+      expect(adapter.canDeliver()).toBe(false)
+    } finally {
+      error.mockRestore()
+    }
+  })
+})
 
 describe('EmailAdapter — disconnect()', () => {
   it('calls logout() on the IMAP client', async () => {
@@ -377,14 +417,25 @@ describe('EmailAdapter — sendMessage()', () => {
     })
   })
 
-  it('preserves Nodemailer authentication errors for the caller', async () => {
+  it('rejects with a sanitized error that keeps the SMTP code', async () => {
     const adapter = new EmailAdapter()
     await adapter.connect({ emailUsername: TEST_USERNAME, emailPassword: TEST_PASSWORD })
     const messageId = await receiveAllowedMessage(adapter)
     const authError = Object.assign(new Error('Missing credentials'), { code: 'ENOAUTH' })
     transporterState.sendMailFn.mockRejectedValueOnce(authError)
 
-    await expect(adapter.sendMessage('INBOX', 'Reply', messageId)).rejects.toBe(authError)
+    const rejection = await adapter.sendMessage('INBOX', 'Reply', messageId).catch(err => err)
+
+    // Witness: the send reached the transporter.
+    expect(transporterState.sendMailFn).toHaveBeenCalledTimes(1)
+    expect(rejection).toBeInstanceOf(Error)
+    expect(rejection).toMatchObject({
+      name: 'EmailSendError',
+      code: 'ENOAUTH',
+      message: 'SMTP send failed',
+    })
+    expect((rejection as Error).cause).toBeUndefined()
+    expect(rejection).not.toBe(authError)
   })
 })
 

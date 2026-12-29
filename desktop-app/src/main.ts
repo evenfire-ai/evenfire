@@ -1,7 +1,17 @@
-import { BrowserWindow, IpcMainEvent, app, ipcMain, nativeTheme, powerMonitor } from 'electron'
+import {
+  BrowserWindow,
+  IpcMainEvent,
+  app,
+  ipcMain,
+  nativeTheme,
+  powerMonitor,
+  session,
+} from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
+import { GFS_RESOURCE_DEEP_LINK_HOST, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
 import { AppService } from './appService.js'
+import { createDesktopLoginLinkHandler } from './browserSignIn.js'
 import { routeClerumOauthCompleted } from './clerumDeepLink.js'
 import {
   config,
@@ -19,7 +29,7 @@ import {
   verifyDevIsolationRuntime,
 } from './devIsolation.js'
 import { createEvenfireDeepLinkRouter } from './evenfireDeepLinkRouter.js'
-import { GFS_RESOURCE_DEEP_LINK_HOST, parseGfsResourceDeepLink } from './gfsDeepLinks.js'
+import { installFileHostRequestGuard } from './fileHostRequestGuard.js'
 import {
   GfsResourceDeepLinkQueue,
   GfsUserNavigationGeneration,
@@ -28,11 +38,13 @@ import {
 import {
   assertTrustedSender,
   registerDeepLinkAcknowledgmentHandlers,
+  registerEditorIpcHandlers,
   registerGfsDeepLinkListHandler,
   registerIpcHandlers,
 } from './ipc.js'
 import { mainWindowRoundedCorners } from './mainWindowChrome.js'
 import { createMainWindowCoordinator, createRetryableInitializer } from './mainWindowCoordinator.js'
+import { wireMainWindowNavigationGuard } from './mainWindowNavigationGuard.js'
 import { wireMainWindowRendererReadiness } from './mainWindowReadiness.js'
 import { McpOauthCompletionQueue } from './mcpOauthCompletionQueue.js'
 import { initPluginSdkRuntime } from './pluginSdkRuntime.js'
@@ -44,11 +56,15 @@ import {
   SANDBOX_UI_DEEP_LINK_PROTOCOL,
   parseSandboxUiDeepLink,
 } from './sandboxUiDeepLinks.js'
-import { shouldAcceptSandboxUiProtocolLink } from './sandboxUiProtocolWindowPolicy.js'
 import { notifySandboxUiHostResumed } from './sandboxUiSessionRefresh.js'
 import { wireHostDesktopShortcutRouting } from './shortcutRouter.js'
 import { installAdaptiveSystemIcon, resolveSystemIconPath } from './systemIcon.js'
-import { TokenStore } from './tokenStore.js'
+import {
+  TokenStore,
+  closeTokenStoreAdmission,
+  openTokenStoreAdmission,
+  waitForTokenStoreOperations,
+} from './tokenStore.js'
 
 const EVENFIRE_APP_NAME = 'Evenfire'
 const EVENFIRE_APP_ID = 'ai.evenfire.desktop'
@@ -98,6 +114,15 @@ const appService = new AppService({
       mainWindow.webContents.send('auth:sessionCleared')
     }
   },
+  // C-1: the snapshot crosses as the service built it. With no window nothing is sent; the
+  // snapshot stays in the service, where auth:getBrowserSignInState returns it (D13).
+  onBrowserSignInChanged: snapshot => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('auth:browserSignInResult', snapshot)
+    }
+  },
+  // An instance that routes no deep links never receives the `desktop-login` link (D16).
+  browserSignInLinksAvailable: devIsolationPolicy.acceptDeepLinks,
 })
 const gfsResourceDeepLinkQueue = new GfsResourceDeepLinkQueue()
 const gfsUserNavigationGeneration = new GfsUserNavigationGeneration()
@@ -188,6 +213,8 @@ function emitWindowControlsState(win: BrowserWindow): void {
  * app-wide (not per-window); `send` is a no-op when the webContents is gone.
  * The sandbox UI session loop gets the same tick: a cookie that expired during
  * sleep is re-minted now instead of whenever its timer catches up.
+ * The browser sign-in deadline is checked first (D12): a sleep may have kept its
+ * timer from firing, and a throwing listener ahead of it would skip the check.
  */
 function wirePowerMonitor(): void {
   const emit = () => {
@@ -195,6 +222,9 @@ function wirePowerMonitor(): void {
       mainWindow.webContents.send('system:resume')
     }
   }
+  const checkBrowserSignInDeadline = () => appService.checkBrowserSignInDeadline()
+  powerMonitor.on('resume', checkBrowserSignInDeadline)
+  powerMonitor.on('unlock-screen', checkBrowserSignInDeadline)
   powerMonitor.on('resume', emit)
   powerMonitor.on('unlock-screen', emit)
   powerMonitor.on('resume', notifySandboxUiHostResumed)
@@ -341,8 +371,39 @@ const mainWindowCoordinator = createMainWindowCoordinator<BrowserWindow>({
   getWindow: () => mainWindow,
 })
 
+let pendingQuitDrain: object | null = null
+
+function cancelPendingQuitDrain(): void {
+  if (!pendingQuitDrain) return
+  pendingQuitDrain = null
+  openTokenStoreAdmission()
+}
+
+app.on('browser-window-created', () => cancelPendingQuitDrain())
+app.on('will-quit', event => {
+  if (process.platform !== 'darwin') return
+  const operationsPending = closeTokenStoreAdmission()
+  if (!operationsPending) {
+    queueMicrotask(() => {
+      if (event.defaultPrevented) openTokenStoreAdmission()
+    })
+    return
+  }
+
+  event.preventDefault()
+  if (pendingQuitDrain) return
+  const attempt = {}
+  pendingQuitDrain = attempt
+  void waitForTokenStoreOperations().then(() => {
+    if (pendingQuitDrain !== attempt) return
+    pendingQuitDrain = null
+    app.quit()
+  })
+})
+
 function requestMainWindow(): void {
   if (!mainWindowLifecycleReady || !app.isReady()) return
+  cancelPendingQuitDrain()
   void mainWindowCoordinator.ensureWindow().catch(error => {
     console.error('[Desktop] Could not create the main window for a deep link:', error)
   })
@@ -374,19 +435,42 @@ function handleGfsResourceDeepLink(rawUrl: string): boolean {
   return true
 }
 
+// D8: only a link that matches the waiting attempt requests the window, and on macOS that request
+// also cancels a deferred quit (A3-70).
+const handOffDesktopLoginLink = createDesktopLoginLinkHandler({
+  accept: rawUrl => appService.acceptDesktopLoginLink(rawUrl),
+  requestMainWindow,
+})
+
+function handleDesktopLoginLink(rawUrl: string): void {
+  try {
+    handOffDesktopLoginLink(rawUrl)
+  } catch (error) {
+    // Acceptance never throws by contract. If the hand-off throws anyway, the link is dropped
+    // here, so the throw cannot leave the `open-url` or `second-instance` handler and stop the
+    // links after it. Only the error's class is logged: its message may carry the link (D18).
+    console.warn(
+      '[Desktop] A desktop-login link could not be handled:',
+      error instanceof Error ? error.name : typeof error
+    )
+  }
+}
+
 const evenfireDeepLinkRouter = createEvenfireDeepLinkRouter<BrowserWindow>({
   appProtocol: DESKTOP_SETUP_PROTOCOL,
   focusMainWindow,
   getWindow: () => mainWindow,
-  handleSandboxUiDeepLink,
-  handleGfsResourceDeepLink,
-  gfsResourceDeepLinkHost: GFS_RESOURCE_DEEP_LINK_HOST,
+  handleDesktopLoginLink,
   isRendererReady: () => mainWindowRendererReady,
   logout: logoutAndClearGfsResourceDeepLinks,
+  onPendingUrlDropped: host => {
+    console.warn('[Desktop] Dropped a pending deep link (queue full):', host)
+  },
   requestMainWindow,
-  sandboxUiDeepLinkHost: SANDBOX_UI_DEEP_LINK_HOST,
-  shouldAcceptSandboxUiProtocolLink,
-  shouldAcceptGfsResourceProtocolLink: rawUrl => parseGfsResourceDeepLink(rawUrl) !== null,
+  routes: {
+    [SANDBOX_UI_DEEP_LINK_HOST]: handleSandboxUiDeepLink,
+    [GFS_RESOURCE_DEEP_LINK_HOST]: handleGfsResourceDeepLink,
+  },
 })
 
 function registerCustomProtocols(): void {
@@ -569,6 +653,12 @@ async function createWindow(): Promise<void> {
     },
   })
   mainWindow = window
+  window.webContents.on('will-prevent-unload', () => {
+    // Electron has accepted the renderer's synchronous close veto. Keep its
+    // native prompt behavior intact, but restore the current main window so a
+    // resolution left behind the native prompt remains reachable.
+    if (mainWindow === window) focusMainWindow()
+  })
   if (devIsolationPolicy.pinWindowTitle) {
     // Keep the isolated identity in the window title after the renderer updates
     // document.title: window/app automation resolves this instance by it.
@@ -599,13 +689,7 @@ async function createWindow(): Promise<void> {
   wireAppWindowVisibility()
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  window.webContents.on('will-navigate', (event, url) => {
-    const allowFile = url.startsWith('file://')
-    const allowDev = Boolean(devUrl) && url.startsWith(devUrl)
-    if (!allowFile && !allowDev) {
-      event.preventDefault()
-    }
-  })
+  wireMainWindowNavigationGuard(window.webContents, devUrl)
 
   try {
     if (devUrl) {
@@ -637,6 +721,14 @@ if (gotSingleInstanceLock) {
   app
     .whenReady()
     .then(async () => {
+      // Before anything loads into the default session (every app window's
+      // renderer): a `file:` request that names a host is UNC/SMB on Windows,
+      // and CSP 'self' under file:// does not stop it (spec 140 R15). The app
+      // root keeps the app's own bundle loadable when Windows runs it from a
+      // network share (`file://server/share/…`, spec 140 r4 D6).
+      installFileHostRequestGuard(session.defaultSession, app.getAppPath(), () => {
+        console.warn('[Desktop] Blocked a renderer request to a file: URL with a host')
+      })
       // Before any service initializes: an isolated run that cannot prove its
       // own userData, app path, endpoints and config storage is the declared
       // isolated ones aborts instead of reading a shared profile.
@@ -647,7 +739,8 @@ if (gotSingleInstanceLock) {
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks)
+      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks, () => mainWindow)
+      registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()
       app.on('activate', () => {

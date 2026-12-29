@@ -32,7 +32,8 @@ export const CUI_DASHBOARD = {
   // The dashboard has no h1.cu-sidebar__title anymore; the sidebar <aside>
   // (control-ui/components/Sidebar/index.tsx) is the authenticated anchor.
   HEADING: 'aside.cu-sidebar[aria-label="Main navigation"]',
-  LOGOUT_BUTTON: '.cu-sidebar__item--utility:has-text("Log out")',
+  SETTINGS_MENU_BUTTON: '.cu-sidebar__footer button[aria-haspopup="menu"][aria-label="Settings"]',
+  LOGOUT_BUTTON: '.cu-sidebar__footer [role="menuitem"]:text-is("Logout")',
   REFRESH_BUTTON: 'button[aria-label="Reload agents"]',
 
   TAB_AGENTS: '.cu-sidebar__item:has-text("Agents")',

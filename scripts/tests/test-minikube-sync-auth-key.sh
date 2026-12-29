@@ -2,9 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-TMP_DIR="$(mktemp -d)"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-auth.XXXXXX")"
 source "${ROOT}/scripts/tests/lib/minikube-fixture-repo.sh"
 
+# Cover interruptions during fixture setup, before the host check is ready.
+trap 'rm -rf "${TMP_DIR}"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 minikube_test_fixture_repo_init "${ROOT}" "${TMP_DIR}"
 cleanup() {
   local status=$?

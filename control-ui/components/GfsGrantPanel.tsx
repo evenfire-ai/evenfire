@@ -19,6 +19,7 @@ import {
 import { useToast } from '@components/Toast'
 import { Button, CheckboxField } from '@components/ui'
 import { GFS_MAX_BULK_SUBJECTS } from '@constants/gfsGrantSubjects'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
 import {
   type AdminUser,
   type GfsGrantError,
@@ -429,10 +430,17 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
     () => buildGfsBulkSubjectOptions({ users, teams, hosts, recipes }),
     [hosts, recipes, teams, users]
   )
-  const subjectOptions = useMemo<SelectionDropdownOption[]>(
-    () => [...bulkSubjectOptions, OPERATOR_OPTION],
-    [bulkSubjectOptions]
-  )
+  const subjectOptions = useMemo<SelectionDropdownOption[]>(() => {
+    const activeUserIds = new Set(
+      users.filter(user => user.lifecycleState === 'active').map(user => user.id)
+    )
+    return [
+      ...bulkSubjectOptions.filter(
+        option => option.subject.type !== 'user' || activeUserIds.has(option.subject.id)
+      ),
+      OPERATOR_OPTION,
+    ]
+  }, [bulkSubjectOptions, users])
   const operatorSelected = selectedValues.includes(OPERATOR_VALUE)
   const selectedBulkOptions = useMemo(
     () =>
@@ -506,13 +514,15 @@ export function GfsGrantPanel({ resource }: GfsGrantPanelProps): React.JSX.Eleme
       setIncludeDescendants(resource.kind === 'directory')
     } catch (e) {
       const grantError = e as GfsGrantError
-      const verdict = grantError.code
-        ? grantError.serverMessage && grantError.serverMessage !== grantError.code
-          ? `${grantError.code}: ${grantError.serverMessage}`
-          : grantError.code
-        : e instanceof Error
-          ? e.message
-          : String(e)
+      // A timeout carries this client's own code, not a verdict of the server: show its message.
+      const verdict =
+        grantError.code && grantError.code !== REQUEST_TIMED_OUT_CODE
+          ? grantError.serverMessage && grantError.serverMessage !== grantError.code
+            ? `${grantError.code}: ${grantError.serverMessage}`
+            : grantError.code
+          : e instanceof Error
+            ? e.message
+            : String(e)
       const invalidIndexes = grantError.invalidIndexes
       setError(
         invalidIndexes && invalidIndexes.length > 0

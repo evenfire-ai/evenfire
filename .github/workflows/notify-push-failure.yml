@@ -1,0 +1,135 @@
+name: Notify push failure
+
+# Posts one Telegram message to the deploy channel for a push run on dev or
+# main that did not succeed. Build & Publish (build-publish.yml) and the three
+# side workflows (side-*.yml) call it from a last job, notify-failure, that
+# needs every other job of the run. That job runs only for a push to dev or
+# main with a failed or cancelled job: GitHub reports a job that reached its
+# timeout-minutes as cancelled, not failed, so failure() alone would miss it.
+# Once dev's merge queue is on, push runs on dev belong to
+# github-merge-queue[bot], so GitHub's own failure email reaches nobody.
+#
+# Uses the deploy channel secrets notify-pr-merged.yml uses,
+# TELEGRAM_DEPLOY_BOT_TOKEN and TELEGRAM_DEPLOY_CHAT_ID, which the caller
+# passes by name. Without them the step prints the message with a warning and
+# exits 0, as notify-pr-merged.yml does. A message Telegram refuses fails this
+# job, so the run shows it.
+#
+# scripts/tests/test-notify-push-failure.sh, in the required Repo hygiene job,
+# pins this file's trigger, permissions, secrets and its one step, and runs
+# that step against stub gh and curl commands.
+on:
+  workflow_call:
+    secrets:
+      TELEGRAM_DEPLOY_BOT_TOKEN:
+        required: false
+      TELEGRAM_DEPLOY_CHAT_ID:
+        required: false
+
+# Read-only, and only what the step uses: actions: read lists the jobs of the
+# calling run. There is no checkout, so no contents. The calling job grants the
+# same: a called workflow cannot hold more than its caller.
+permissions:
+  actions: read
+
+jobs:
+  notify:
+    name: Telegram message
+    runs-on: ubuntu-latest
+    # Build & Publish runs wait for each other, so a hung message would hold
+    # the next dev build.
+    timeout-minutes: 5
+    # The calling job's if decides whether this runs at all. Without an if,
+    # a job gets an implicit success(), which GitHub may judge against the
+    # caller's needs: those have failed whenever this runs, so the message
+    # would be skipped exactly when it is due. always() rules that out.
+    if: ${{ always() }}
+    steps:
+      - name: Send the failure message
+        # Every value reaches the shell through env, never as ${{ }} text in
+        # the script: the commit message and job names are not trusted.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          BRANCH: ${{ github.ref_name }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          # Minimal HTML escape for Telegram parse_mode=HTML, as in
+          # notify-pr-merged.yml.
+          html_escape() {
+            sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+          }
+          MAX_JOBS=30
+
+          # The latest result of every job in this run, so a re-run attempt
+          # names the jobs that are still red. Build & Publish has more jobs
+          # than one page holds. A job that reached its timeout-minutes
+          # reports cancelled.
+          jobs_json="$(mktemp)"
+          jobs_err="$(mktemp)"
+          listed=true
+          failed=""
+          if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=100" >"$jobs_json" 2>"$jobs_err" ||
+            ! failed="$(jq -r '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.name) (\(.conclusion))"' "$jobs_json" 2>>"$jobs_err")"; then
+            # The alert matters more than the job names: send it without them.
+            echo "::warning::Could not list the jobs of this run, so the message names none: $(head -c 500 "$jobs_err")"
+            listed=false
+            failed=""
+          fi
+
+          total=0
+          job_lines=""
+          while IFS= read -r job; do
+            [ -n "$job" ] || continue
+            total=$((total + 1))
+            if [ "$total" -le "$MAX_JOBS" ]; then
+              job_lines+="• $(printf '%s' "${job:0:120}" | html_escape)"$'\n'
+            fi
+          done <<<"$failed"
+
+          W=$(printf '%s' "$WORKFLOW_NAME" | html_escape)
+          B=$(printf '%s' "$BRANCH" | html_escape)
+          subject="${COMMIT_MESSAGE%%$'\n'*}"
+          S=$(printf '%s' "${subject:0:200}" | html_escape)
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          header="❌ <b>${W}</b> failed on <code>${B}</code>"$'\n'
+          header+="<code>${GITHUB_SHA:0:7}</code> ${S}"$'\n'
+          if [ "$listed" != true ]; then
+            jobs_text="Failed jobs: could not be listed, see the run."$'\n'
+          elif [ "$total" -eq 0 ]; then
+            jobs_text="Failed jobs: none reported, see the run."$'\n'
+          else
+            jobs_text="Failed jobs (${total}):"$'\n'"${job_lines}"
+            if [ "$total" -gt "$MAX_JOBS" ]; then
+              jobs_text+="… and $((total - MAX_JOBS)) more"$'\n'
+            fi
+          fi
+          MSG="${header}${jobs_text}${run_url}"
+          # Telegram's limit is 4096 characters. Escaping can make the job
+          # names that long; the run lists them all.
+          if [ "${#MSG}" -gt 4000 ]; then
+            MSG="${header}Failed jobs (${total}): too long to list, see the run."$'\n'"${run_url}"
+          fi
+
+          # A fork, or a repository that has not set the secrets, has none.
+          # Neither is a failure: print and move on.
+          if [[ -z "${TELEGRAM_BOT_TOKEN}" || -z "${TELEGRAM_CHAT_ID}" ]]; then
+            echo "::warning::Telegram secrets unavailable — message not sent:"
+            printf '%s\n' "$MSG"
+            exit 0
+          fi
+
+          if ! response="$(curl --fail-with-body -sS --max-time 30 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MSG}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "disable_web_page_preview=true" 2>&1)"; then
+            echo "::error::Telegram did not take the failure message: ${response}"
+            printf '%s\n' "$MSG"
+            exit 1
+          fi
+          echo "Sent the failure message to Telegram."

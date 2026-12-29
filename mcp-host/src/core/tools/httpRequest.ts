@@ -1,5 +1,5 @@
 import { URL } from 'url'
-import { Tool } from '../interfaces'
+import { ExecutionContext, Tool } from '../interfaces'
 import { requestPinned, resolvePinnedPublicIp } from '../net/ssrf'
 import { ToolOutput } from '../types'
 
@@ -58,7 +58,7 @@ export class HttpRequestTool implements Tool {
     return true
   } // HIGH RISK
 
-  async execute(params: Record<string, unknown>): Promise<ToolOutput> {
+  async execute(params: Record<string, unknown>, context?: ExecutionContext): Promise<ToolOutput> {
     const startTime = Date.now()
     const urlString = params.url as string
     const method = (params.method as string) || 'GET'
@@ -112,7 +112,9 @@ export class HttpRequestTool implements Tool {
         body,
         pinnedIp,
         timeoutMs: HTTP_REQUEST_TIMEOUT_MS,
-        signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS),
+        signal: context?.signal
+          ? AbortSignal.any([AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS), context.signal])
+          : AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS),
         maxBytes: HTTP_REQUEST_MAX_BYTES,
       })
       const truncated =

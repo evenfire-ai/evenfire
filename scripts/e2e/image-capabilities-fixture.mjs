@@ -67,6 +67,18 @@ export function playwrightLaneConfig(env) {
  * Only `run` drives Playwright, so only `run` resolves the lane. `restore`
  * must reach the owned runtime even when the lane variable is stale or wrong.
  */
+/**
+ * The primary checkout that may load local credentials and mutate a
+ * branch-owned profile. `evenfire` is the historical folder name;
+ * `evenfire-open-source` is the checkout name used on disk.
+ */
+export const canonicalCheckoutNames = new Set(['evenfire', 'evenfire-open-source'])
+
+export function assertCanonicalEvenfireCheckout(checkoutDir) {
+  if (!canonicalCheckoutNames.has(path.basename(checkoutDir)))
+    throw new Error('Canonical Evenfire checkout required')
+}
+
 export function selectFixtureAction(argument, env) {
   const action = argument ?? 'run'
   if (!['run', 'restore'].includes(action)) throw new Error('Expected run or restore')
@@ -314,8 +326,7 @@ async function main() {
     '--git-common-dir',
   ]).trim()
   const canonical = fs.realpathSync(path.dirname(commonDir))
-  if (path.basename(canonical) !== 'evenfire')
-    throw new Error('Canonical Evenfire checkout required')
+  assertCanonicalEvenfireCheckout(canonical)
   const branchMake = path.join(root, 'scripts/minikube-profiles/branch.mk')
   const info = command('make', ['-f', branchMake, 'branch-profile-info'])
   if (!info.includes(`profile: ${profile}\n`) || !info.includes(`repo: ${root}\n`))
@@ -964,7 +975,21 @@ async function main() {
   )
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+function invokedAsMain() {
+  if (!process.argv[1]) return false
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href
+  } catch (error) {
+    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (invokedAsMain()) {
   main().catch(error => {
     process.stderr.write(`Image capability fixture stopped: ${error.message}\n`)
     process.exitCode = 1

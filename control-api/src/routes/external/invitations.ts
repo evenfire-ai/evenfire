@@ -1,7 +1,8 @@
 import { type Request, Router } from 'express'
 import { randomBytes } from 'node:crypto'
 import { config } from '../../config.js'
-import { withTransaction } from '../../db.js'
+import { pool, withTransaction } from '../../db.js'
+import type { K8sGateway } from '../../k8s.js'
 import {
   createExternalClientRateLimiters,
   externalClientIpRateLimitKey,
@@ -25,8 +26,8 @@ import {
   listPendingInvitations,
   setInvitationPasswordForEmail,
   setInvitationPasswordForUser,
-  verifyUserPassword,
 } from '../../services/directory/index.js'
+import { withOpenChannelAgents } from '../../services/directory/newUserChannelGrants.js'
 import {
   storeDesktopAuthorizationToken,
   validateInvitationFlowToken,
@@ -53,7 +54,31 @@ function withoutSessionResponseFields<T extends object>(
   return response
 }
 
-export function createExternalInvitationsRouter(): Router {
+/**
+ * The signed-in session's email, read from its live, active account row and
+ * lowercased, or '' when the session names no user or the row is missing or
+ * not active. The claim is not read: a v1 session keeps the email it was
+ * issued with after an admin changes the account's address.
+ *
+ * A plain read, with no row lock: the email is used after the statement ends,
+ * so a lock would be released before it protected anything, and the latest
+ * committed row is the answer either way.
+ */
+async function liveSessionAccountEmail(req: ExternalAuthedRequest): Promise<string> {
+  const userId = String(req.externalAuth?.userId || '').trim()
+  if (!userId) return ''
+  const result = await pool.query(`SELECT email, lifecycle_state FROM users WHERE id = $1`, [
+    userId,
+  ])
+  const account = result.rows[0] as { email?: unknown; lifecycle_state?: unknown } | undefined
+  return account?.lifecycle_state === 'active'
+    ? String(account.email || '')
+        .trim()
+        .toLowerCase()
+    : ''
+}
+
+export function createExternalInvitationsRouter(gateway: K8sGateway): Router {
   const router = Router()
   const externalInvitationsEdgeRateLimits = createExternalClientRateLimiters(
     'invitations',
@@ -244,21 +269,15 @@ export function createExternalInvitationsRouter(): Router {
     rejectBodyUserTeamMismatch,
     requireAuthenticatedExternalUserRateLimitContext,
 
-    async (req, res, next) => {
+    async (req: ExternalAuthedRequest, res, next) => {
       try {
-        const userId = String(req.body?.userId || '').trim()
-        const email = String(req.body?.email || '')
-          .trim()
-          .toLowerCase()
-        const password = String(req.body?.password || '')
-        if (!userId || !email || !password) {
-          return res.status(400).json({ error: 'invalid payload' })
-        }
-
-        const passwordValid = await verifyUserPassword({ userId, email, password })
-        if (!passwordValid) {
-          return res.status(401).json({ error: 'invalid_password' })
-        }
+        // The signed-in session is the only authority for /desktop-setup: no
+        // body field is read, so a request cannot name another member, and no
+        // password is asked for, so a member without one can authorize too.
+        // The email comes from the session's live, active account row, not
+        // its claim (liveSessionAccountEmail).
+        const email = await liveSessionAccountEmail(req)
+        if (!email) return res.status(401).json({ error: 'Unauthorized' })
 
         const authorizationToken = randomBytes(24).toString('base64url')
         try {
@@ -276,7 +295,6 @@ export function createExternalInvitationsRouter(): Router {
           expiresInSeconds: 120,
         })
       } catch (error) {
-        if (sendPasswordAdmissionError(error, res)) return
         return next(error)
       }
     }
@@ -287,11 +305,11 @@ export function createExternalInvitationsRouter(): Router {
     ...externalInvitationsEdgeRateLimits,
     requireValidExternalSessionToken,
     requireAuthenticatedExternalUserRateLimitContext,
-    async (req, res, next) => {
+    async (req: ExternalAuthedRequest, res, next) => {
       try {
-        const email = String((req as ExternalAuthedRequest).externalAuth?.email || '')
-          .trim()
-          .toLowerCase()
+        // The live account row's email, as /desktop-authorization reads it:
+        // a v1 session's claim can name an address the account no longer has.
+        const email = await liveSessionAccountEmail(req)
         if (!email) return res.status(401).json({ error: 'Unauthorized' })
         return res.status(200).json({ items: await listPendingInvitations(email) })
       } catch (error) {
@@ -332,33 +350,36 @@ export function createExternalInvitationsRouter(): Router {
         if (selection.status !== 'selected') {
           return res.status(426).json({ error: 'upgrade_required' })
         }
-        const accepted = await withTransaction(async db => {
-          const result = await acceptInvitationForEmailInTransaction(
-            db,
-            validation.email,
-            validation.invitationUuid
-          )
-          if ('error' in result && result.error) return { error: result.error }
-          // Only the transaction that consumed a pending invitation proves the
-          // capability. A replay must stay a success without minting a session,
-          // because the token may already be public knowledge.
-          if ('replay' in result.data) return { data: result.data, replay: true as const }
-          // The acceptance locked the user row before its membership writes;
-          // issuance reuses that locked row instead of locking it again.
-          const issued = await issueExternalUserSession(
-            {
-              contract: selection.contract,
-              userId: result.data.userId,
-              email: result.data.email,
-              teamId: result.data.teamId,
-              role: result.data.role,
-              authGeneration: Number(result.data.authGeneration),
-              authenticationMethods: ['invitation'],
-            },
-            { db, policy, lockedUser: result.lockedUser }
-          )
-          return { data: result.data, issued }
-        })
+        const accepted = await withOpenChannelAgents(gateway, openChannelAgents =>
+          withTransaction(async db => {
+            const result = await acceptInvitationForEmailInTransaction(
+              db,
+              openChannelAgents,
+              validation.email,
+              validation.invitationUuid
+            )
+            if ('error' in result && result.error) return { error: result.error }
+            // Only the transaction that consumed a pending invitation proves the
+            // capability. A replay must stay a success without minting a session,
+            // because the token may already be public knowledge.
+            if ('replay' in result.data) return { data: result.data, replay: true as const }
+            // The acceptance locked the user row before its membership writes;
+            // issuance reuses that locked row instead of locking it again.
+            const issued = await issueExternalUserSession(
+              {
+                contract: selection.contract,
+                userId: result.data.userId,
+                email: result.data.email,
+                teamId: result.data.teamId,
+                role: result.data.role,
+                authGeneration: Number(result.data.authGeneration),
+                authenticationMethods: ['invitation'],
+              },
+              { db, policy, lockedUser: result.lockedUser }
+            )
+            return { data: result.data, issued }
+          })
+        )
         if ('error' in accepted && accepted.error) {
           if (accepted.error === 'not_found') {
             return res.status(404).json({ error: 'not_found' })

@@ -19,6 +19,8 @@
  *     measured, so a secret split by `maxBytes`, by the budget fit or by a
  *     model-chosen `offset` is masked on both sides (jozer-rami M2). The
  *     loop's per-page sanitizer still runs on the result.
+ *   - `reader:'pdf'` / `reader:'xlsx'`: a typed binary result pointing to
+ *     `clerum__document_read` (#656); the bytes are never decoded here.
  *   - `reader:'none'`: a typed binary result; the bytes are never decoded.
  *
  * The text-or-binary rule is the one `clerum__gfs_read` applies
@@ -28,6 +30,7 @@
  * neither the name nor the text.
  */
 import type { FileReferenceV1 } from '@clerum/gfs-interaction-policy'
+import type { RetainedAttachmentByteLoader } from '../../internalTools/channelAttachmentHydration'
 import { decodeTextContent } from '../../internalTools/textContent'
 import type { IncomingMessage } from '../../server'
 import { AttachmentReadLedger, attachmentReadBudgets } from '../attachments/attachmentReadBudget'
@@ -38,10 +41,12 @@ import type {
   ToolTraceDescriptor,
 } from '../interfaces'
 import type { RedactionRange } from '../safety/safety'
-import type { ToolOutput, ToolResult } from '../types'
+import type { Attachment, ToolOutput, ToolResult } from '../types'
 
 export type AttachmentReadErrorCode =
   | 'attachment_not_found'
+  | 'attachment_integrity_failed'
+  | 'attachment_unavailable'
   | 'range_invalid'
   | 'measurement_unavailable'
 
@@ -52,6 +57,10 @@ export interface AttachmentReadToolOptions {
   ledger: AttachmentReadLedger
   /** The tool-output redaction rules, applied to the whole decoded text. */
   redactor: AttachmentReadRedactor
+  /** Issue #1640 — retained channel attachments hydrated from SQLite for this session. */
+  retainedAttachments?: readonly Attachment[]
+  /** Issue #1640 — per-read owner/pin/SHA-256-verified byte loader from ChannelAttachmentStore. */
+  loadRetainedBytes?: RetainedAttachmentByteLoader
 }
 
 export interface AttachmentReadRedactor {
@@ -88,6 +97,13 @@ export type AttachmentReadResult =
     }
   | {
       attachmentId: string
+      referenceId: FileReferenceV1['id']
+      kind: 'binary'
+      reader: 'pdf' | 'xlsx'
+      reason: 'read_with_document_read'
+    }
+  | {
+      attachmentId: string
       referenceId?: FileReferenceV1['id']
       kind: 'read_budget_exhausted'
       resumeOffset: number
@@ -95,7 +111,10 @@ export type AttachmentReadResult =
     }
 
 const ERROR_MESSAGES: Record<AttachmentReadErrorCode, string> = {
-  attachment_not_found: 'No file with this attachmentId is attached to the current message.',
+  attachment_not_found: 'No file with this attachmentId is attached to the current conversation.',
+  attachment_integrity_failed:
+    'The retained file failed integrity verification and cannot be read.',
+  attachment_unavailable: 'The retained file is no longer available in storage.',
   range_invalid:
     'offset must be an integer within the file on a character boundary, and maxBytes an integer from 1 to the per-call limit that covers at least one character.',
   measurement_unavailable:
@@ -115,7 +134,7 @@ interface ByteRedaction {
 
 // The replacement `applyRedactionRanges` uses when overlapping ranges carry
 // different replacements.
-const MIXED_REDACTION = '[REDACTED]'
+export const MIXED_REDACTION = '[REDACTED]'
 
 const isHighSurrogate = (code: number): boolean => code >= 0xd800 && code <= 0xdbff
 const isLowSurrogate = (code: number): boolean => code >= 0xdc00 && code <= 0xdfff
@@ -214,11 +233,15 @@ export class AttachmentReadTool implements Tool {
     this.contextWindowTokens = options.contextWindowTokens
     this.ledger = options.ledger
     this.redactor = options.redactor
+    this.retainedAttachments = options.retainedAttachments ?? []
+    this.loadRetainedBytes = options.loadRetainedBytes
   }
 
   private readonly contextWindowTokens: number
   private readonly ledger: AttachmentReadLedger
   private readonly redactor: AttachmentReadRedactor
+  private readonly retainedAttachments: readonly Attachment[]
+  private readonly loadRetainedBytes?: RetainedAttachmentByteLoader
   private pending: PendingEmission | null = null
 
   name(): string {
@@ -232,6 +255,7 @@ export class AttachmentReadTool implements Tool {
       `A page holds at most maxBytes (default ${this.maxBytesPerCall} bytes) and ends earlier when the page or turn budget binds; ` +
       'when truncated is true, limit names the bound that ended the page and nextOffset is where the next page starts. ' +
       'Pass a smaller maxBytes to read less at a time. ' +
+      'Files with reader=pdf or reader=xlsx are read with clerum__document_read instead. ' +
       'Files the native UTF-8 reader cannot interpret return a binary result without content; ' +
       'say this tool cannot read the file instead of guessing its content. ' +
       'Reading is current-turn only: page and turn budgets bound each response, and when they are exhausted ' +
@@ -286,12 +310,21 @@ export class AttachmentReadTool implements Tool {
 
   async execute(params: Record<string, unknown>, context?: ExecutionContext): Promise<ToolOutput> {
     const start = Date.now()
-    const attachment = this.sourceMessage.attachments?.find(
+    const inlineAttachment = this.sourceMessage.attachments?.find(
       candidate =>
         candidate.kind === 'file' &&
         candidate.id === params.attachmentId &&
         candidate.fileReference !== undefined
     )
+    const retainedAttachment = !inlineAttachment
+      ? this.retainedAttachments.find(
+          candidate =>
+            candidate.kind === 'file' &&
+            candidate.id === params.attachmentId &&
+            candidate.fileReference !== undefined
+        )
+      : undefined
+    const attachment = inlineAttachment ?? retainedAttachment
     const reference = attachment?.fileReference
     if (!attachment || !reference) {
       if (!this.ledger.beginRead())
@@ -307,15 +340,38 @@ export class AttachmentReadTool implements Tool {
     if (!this.ledger.beginRead())
       return this.beginReadExhausted(identity.attachmentId, identity.referenceId, params)
 
-    // #666 R4-M2 — a cold restart persists attachment metadata but never the
-    // inline bytes, so the tool answers honestly instead of crashing on
-    // Buffer.from(undefined).
+    let retainedBytes: Buffer | null = null
     if (typeof attachment.dataBase64 !== 'string') {
-      return this.ok(
-        { ...identity, kind: 'binary', reader: 'none', reason: 'bytes_unavailable_after_restart' },
-        start,
-        { identity, offset: 0, fileBytes: 0, unavailableReason: 'bytes_unavailable_after_restart' }
-      )
+      if (this.loadRetainedBytes) {
+        const loaded = await this.loadRetainedBytes(attachment.id)
+        if (!loaded.ok) {
+          return this.error(loaded.code, start, {
+            identity,
+            offset: 0,
+            fileBytes: 0,
+          })
+        }
+        retainedBytes = loaded.bytes
+      } else {
+        // #666 R4-M2 — a cold restart persists attachment metadata but never the
+        // inline bytes, so the tool answers honestly instead of crashing on
+        // Buffer.from(undefined).
+        return this.ok(
+          {
+            ...identity,
+            kind: 'binary',
+            reader: 'none',
+            reason: 'bytes_unavailable_after_restart',
+          },
+          start,
+          {
+            identity,
+            offset: 0,
+            fileBytes: 0,
+            unavailableReason: 'bytes_unavailable_after_restart',
+          }
+        )
+      }
     }
 
     const offset = params.offset ?? 0
@@ -332,10 +388,32 @@ export class AttachmentReadTool implements Tool {
       return this.error('range_invalid', start, {
         identity,
         offset: 0,
-        fileBytes: this.cachedBytes(attachment.id, attachment.dataBase64),
+        fileBytes:
+          retainedBytes !== null
+            ? retainedBytes.length
+            : this.cachedBytes(attachment.id, attachment.dataBase64),
       })
     }
 
+    // #656 — PDF and XLSX have their own reader; their bytes are never
+    // decoded here. The Host built the reference's byteLength from them.
+    if (reference.reader === 'pdf' || reference.reader === 'xlsx') {
+      return this.ok(
+        {
+          ...identity,
+          kind: 'binary',
+          reader: reference.reader,
+          reason: 'read_with_document_read',
+        },
+        start,
+        {
+          identity,
+          offset,
+          fileBytes: reference.byteLength,
+          unavailableReason: 'read_with_document_read',
+        }
+      )
+    }
     if (reference.reader === 'none') {
       return this.ok(
         { ...identity, kind: 'binary', reader: 'none', reason: 'no_reader_for_class' },
@@ -343,13 +421,19 @@ export class AttachmentReadTool implements Tool {
         {
           identity,
           offset,
-          fileBytes: this.cachedBytes(attachment.id, attachment.dataBase64),
+          fileBytes:
+            retainedBytes !== null
+              ? retainedBytes.length
+              : this.cachedBytes(attachment.id, attachment.dataBase64),
           unavailableReason: 'no_reader_for_class',
         }
       )
     }
 
-    const { bytes, isText } = this.decode(attachment.id, attachment.dataBase64)
+    const { bytes, isText } =
+      retainedBytes !== null
+        ? this.decodeBuffer(attachment.id, retainedBytes)
+        : this.decode(attachment.id, attachment.dataBase64)
     if (!isText) {
       return this.ok(
         { ...identity, kind: 'binary', reader: 'none', reason: 'text_decode_rejected' },
@@ -530,6 +614,12 @@ export class AttachmentReadTool implements Tool {
     return entry
   }
 
+  private decodeBuffer(attachmentId: string, bytes: Buffer): { bytes: Buffer; isText: boolean } {
+    const entry = { bytes, isText: decodeTextContent(bytes) !== null }
+    this.decoded.set(attachmentId, entry)
+    return entry
+  }
+
   // Computed once per text attachment, over the whole decoded text.
   private redactions(attachmentId: string): ByteRedaction[] {
     const entry = this.decoded.get(attachmentId)
@@ -595,6 +685,7 @@ export class AttachmentReadTool implements Tool {
         | 'no_reader_for_class'
         | 'text_decode_rejected'
         | 'bytes_unavailable_after_restart'
+        | 'read_with_document_read'
     }
   ): ToolOutput {
     const content = JSON.stringify(result)

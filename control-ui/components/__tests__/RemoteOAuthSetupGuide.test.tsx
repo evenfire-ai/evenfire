@@ -7,6 +7,7 @@ import {
   CURATOR_WORKIQ_ENTRY,
 } from '../../test/fixtures/catalogRemoteOAuthWire'
 import { RemoteOAuthSetupGuide } from '../RemoteOAuthSetupGuide'
+import { ThemeProvider } from '../ThemeContext'
 
 /**
  * The setup guide is Markdown from a registry entry. These tests render the guide
@@ -22,9 +23,11 @@ function oauthOf(entry: { mcp_server_meta: unknown }): RegistryRemoteOAuthBlock 
 
 async function renderGuide(block: RegistryRemoteOAuthBlock) {
   render(
-    <RemoteOAuthSetupGuide guide={block.setupGuide} providerConsoleUrl={block.providerConsoleUrl}>
-      <div>redirect field</div>
-    </RemoteOAuthSetupGuide>
+    <ThemeProvider>
+      <RemoteOAuthSetupGuide guide={block.setupGuide} providerConsoleUrl={block.providerConsoleUrl}>
+        <div>redirect field</div>
+      </RemoteOAuthSetupGuide>
+    </ThemeProvider>
   )
   const article = await screen.findByRole('article', {
     name: 'Setup guide from the Marketplace curator',

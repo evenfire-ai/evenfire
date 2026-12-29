@@ -315,11 +315,13 @@ export async function hasUsableClientNotificationRecipients(
 
   // Opaque targetRef delivery is backed by verified, non-disabled medium
   // identities; arbitrary strings are intentionally not treated as usable.
+  // A projected row (written by resolve) is not a verified target.
   const mediumAccounts = await db.query(
     `SELECT 1
        FROM workflow_approval_medium_accounts
       WHERE provider_user_id = ANY($1::text[])
         AND disabled_at IS NULL
+        AND NOT projected
       LIMIT 1`,
     [targetRefs]
   )
@@ -803,6 +805,31 @@ export async function listGrantsReferencingModel(
       WHERE allowed_models @> to_jsonb($1::text)
       ORDER BY recipe_namespace, recipe_name, capability_family`,
     [model]
+  )
+  return (result.rows as Record<string, unknown>[]).map(mapGrantRow)
+}
+
+/**
+ * Grants with a `prompt_targets[]` entry for exactly `(provider, model)`: the
+ * consumers `listGrantsReferencingModel` does not see. Unlike `allowed_models`,
+ * each target carries its provider and the runtime checks the target against
+ * the allowlist by pair, so matching the pair neither under- nor over-reports.
+ * Same lack of `policy_state` filter as the sibling query, for the same reason.
+ *
+ * `@>` with a one-element array of a partial object is true when some element
+ * of `prompt_targets` holds both keys with these values.
+ */
+export async function listGrantsReferencingPromptTarget(
+  provider: string,
+  model: string,
+  db: DbClient = pool
+): Promise<PluginWorkloadSdkGrant[]> {
+  const result = await db.query(
+    `SELECT * FROM plugin_workload_sdk_grants
+      WHERE prompt_targets @> jsonb_build_array(
+              jsonb_build_object('provider', $1::text, 'model', $2::text))
+      ORDER BY recipe_namespace, recipe_name, capability_family`,
+    [provider, model]
   )
   return (result.rows as Record<string, unknown>[]).map(mapGrantRow)
 }

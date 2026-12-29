@@ -1,4 +1,5 @@
 import type { K8sGateway } from '../k8s.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
 import {
   type ProviderTargetBindingInput,
   normalizeTelegramProviderChannelType,
@@ -87,16 +88,12 @@ export async function verifyTelegramOperationalChannelBinding(params: {
     return { ok: false, error: 'provider_target_required' }
   }
 
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      name,
-      namespace
-    )) as CommunicationChannelResource
-  } catch {
-    return { ok: false, error: 'communication_channel_not_found' }
-  }
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: name,
+    channelNamespace: namespace,
+  })
+  if (!channel) return { ok: false, error: 'communication_channel_not_found' }
 
   if (hostRef && optionalString(channel.spec?.hostRef) !== hostRef) {
     return { ok: false, error: 'communication_channel_binding_mismatch' }

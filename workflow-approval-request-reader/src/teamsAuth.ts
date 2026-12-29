@@ -40,15 +40,35 @@ function numberClaim(payload: Record<string, unknown>, key: string): number | nu
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
+function withoutTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 0x2f) end -= 1
+  return value.slice(0, end)
+}
+
 function normalizedServiceUrl(value: string): string {
   try {
     const url = new URL(value.trim())
     url.hash = ''
     url.search = ''
-    return url.toString().replace(/\/+$/, '')
+    return withoutTrailingSlashes(url.toString())
   } catch {
-    return value.trim().replace(/\/+$/, '')
+    return withoutTrailingSlashes(value.trim())
   }
+}
+
+const TEAMS_SERVICE_HOST = 'smba.trafficmanager.net'
+
+function isTeamsServiceUrl(value: string): boolean {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    // Not a URL, so not a Teams service URL; the caller refuses the request.
+    return false
+  }
+  if (url.protocol !== 'https:' || url.hostname !== TEAMS_SERVICE_HOST) return false
+  return !url.username && !url.password && !url.port
 }
 
 async function getOpenIdConfig(timeoutMs: number): Promise<OpenIdConfig> {
@@ -97,7 +117,7 @@ async function getSigningKey(
 export async function verifyTeamsAuthorization(params: {
   authorizationHeader: string
   appId: string
-  serviceUrl?: string | null
+  serviceUrl: string | null
   timeoutMs: number
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const token = params.authorizationHeader.trim().replace(/^Bearer\s+/i, '')
@@ -145,12 +165,14 @@ export async function verifyTeamsAuthorization(params: {
   if (stringClaim(payload, 'iss') !== config.issuer) {
     return { ok: false, error: 'invalid_provider_issuer' }
   }
-  if (params.serviceUrl) {
-    const serviceUrlClaim = stringClaim(payload, 'serviceurl')
-    if (!serviceUrlClaim) return { ok: false, error: 'teams_service_url_claim_missing' }
-    if (normalizedServiceUrl(serviceUrlClaim) !== normalizedServiceUrl(params.serviceUrl)) {
-      return { ok: false, error: 'teams_service_url_mismatch' }
-    }
+  if (!params.serviceUrl) return { ok: false, error: 'teams_activity_service_url_missing' }
+  const serviceUrlClaim = stringClaim(payload, 'serviceurl')
+  if (!serviceUrlClaim) return { ok: false, error: 'teams_service_url_claim_missing' }
+  if (normalizedServiceUrl(serviceUrlClaim) !== normalizedServiceUrl(params.serviceUrl)) {
+    return { ok: false, error: 'teams_service_url_mismatch' }
+  }
+  if (!isTeamsServiceUrl(serviceUrlClaim)) {
+    return { ok: false, error: 'teams_service_url_not_allowed' }
   }
 
   return { ok: true }

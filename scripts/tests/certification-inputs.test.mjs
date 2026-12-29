@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
@@ -158,6 +159,41 @@ test('missing cross-service dependency is reported before any cluster mutation',
   const result = check(f)
   assert.notEqual(result.status, 0)
   assert.match(result.stderr, /grok-llm-proxy/)
+  assert.equal(existsSync(f.mutation), false)
+})
+
+test('preflights check sibling packages imported by PostgreSQL and pre-gate tests', t => {
+  const f = fixture(t)
+  ready(f)
+  // Use the actual dependency lists with the disposable producers and npm stub.
+  const path = 'tests/contracts/certification-inputs.json'
+  const actual = JSON.parse(readFileSync(join(sourceRoot, path), 'utf8'))
+  const contract = JSON.parse(readFileSync(join(f.root, path), 'utf8'))
+  const reader = 'workflow-approval-request-reader'
+  contract.t1Packages = actual.t1Packages
+  contract.consumerDependencies['control-api'] = actual.consumerDependencies['control-api']
+  contract.consumerDependencies[reader] = actual.consumerDependencies[reader]
+  write(join(f.root, path), JSON.stringify(contract))
+  write(join(f.root, contract.preGateScript), `run_if_changed ${reader} "npm test"\n`)
+  for (const pkg of ['rpc-proxy', 'workflow-recipes', reader, 'channel-reader']) {
+    write(join(f.root, pkg, 'package.json'), JSON.stringify({ name: pkg }))
+  }
+  const checks = [
+    ['workflow-recipes', 't1'],
+    ['workflow-recipes', 'matrix', '--service', 'control-api'],
+    ['channel-reader', 't2', '--base', f.base, '--head', f.head],
+    ['channel-reader', 'matrix', '--service', reader],
+  ]
+  for (const [producer, ...args] of checks) {
+    const installed = f.invoke('check', '--scope', ...args)
+    assert.equal(installed.status, 0, installed.stderr)
+    const marker = join(f.root, producer, '.missing-dependency')
+    write(marker, '')
+    const missing = f.invoke('check', '--scope', ...args)
+    rmSync(marker)
+    assert.notEqual(missing.status, 0, args.join(' '))
+    assert.ok(missing.stderr.includes('incomplete: ' + producer), missing.stderr)
+  }
   assert.equal(existsSync(f.mutation), false)
 })
 
@@ -348,4 +384,31 @@ test('the T2 runbook documents how to prepare every pinned producer input', () =
   for (const name of names) assert.ok(section.includes(name), `runbook subsection must name ${name}`)
   for (const [id] of producers)
     assert.ok(section.includes(`build-producer --producer ${id}`), `runbook subsection must build ${id}`)
+})
+
+test('the CLI rejects invalid input when invoked through a symlinked path', () => {
+  // Node resolves symlinks in import.meta.url but not in argv[1]; an entry-point guard that
+  // compared them verbatim skipped main() and exited 0 without checking anything.
+  const dir = mkdtempSync(join(tmpdir(), 'certification-inputs-symlink-'))
+  try {
+    const alias = join(dir, 'certification-inputs-link.mjs')
+    symlinkSync(cli, alias)
+    const result = spawnSync(process.execPath, [alias, 'not-a-command'], { encoding: 'utf8', timeout: 30000 })
+    assert.equal(result.error, undefined)
+    assert.notEqual(result.status, 0, 'a symlinked CLI must still run its checks')
+    assert.match(result.stderr, /CERTIFICATION_INPUT_ERROR: usage: certification-inputs\.mjs/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('importing the CLI with a non-file argv[1] neither throws nor runs it', () => {
+  // `node -e` and stdin leave argv[1] as a plain word or "-". The entry-point guard must treat an
+  // unresolvable argv[1] as "not the main module" instead of throwing ENOENT from realpathSync.
+  const script = `const m = await import(${JSON.stringify(pathToFileURL(cli).href)}); console.log('imported:' + typeof m.inspectCertificationInputs)`
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, 'not-a-file'], { encoding: 'utf8', timeout: 30000 })
+  assert.equal(result.error, undefined)
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout.trim(), 'imported:function')
+  assert.equal(result.stderr, '')
 })

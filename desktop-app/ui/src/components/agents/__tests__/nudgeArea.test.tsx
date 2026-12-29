@@ -72,7 +72,7 @@ function trackerWith(state: TaskState | undefined): TaskTracker {
 function renderNudge(state: TaskState | undefined) {
   return render(
     <AgentTaskTrackerContext.Provider value={trackerWith(state)}>
-      <NudgeArea agentRef="agent-x" chatId="c1" onStartNewChat={vi.fn()} onRefreshState={vi.fn()} />
+      <NudgeArea agentRef="agent-x" chatId="c1" onRefreshState={vi.fn()} />
     </AgentTaskTrackerContext.Provider>
   )
 }
@@ -88,24 +88,10 @@ describe('NudgeArea (D.5b)', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('renders the T3 nudge with a "Start a new chat" button that fires the handler', () => {
-    const onStartNewChat = vi.fn()
-    render(
-      <AgentTaskTrackerContext.Provider value={trackerWith(task(150_000))}>
-        <NudgeArea
-          agentRef="agent-x"
-          chatId="c1"
-          onStartNewChat={onStartNewChat}
-          onRefreshState={vi.fn()}
-        />
-      </AgentTaskTrackerContext.Provider>
-    )
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
-    const button = screen.getByRole('button', { name: /start a new chat/i })
-    act(() => {
-      button.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    })
-    expect(onStartNewChat).toHaveBeenCalledTimes(1)
+  it('shows neither the extended-wait advisory nor its new-chat action after two minutes', () => {
+    const { container } = renderNudge(task(150_000))
+    expect(container.firstChild).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Start a new chat' })).toBeNull()
   })
 
   it('renders the T4 nudge with a mini-summary and the window-visible copy', () => {
@@ -113,6 +99,28 @@ describe('NudgeArea (D.5b)', () => {
     expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
     expect(screen.getByText(/Last tool: Run shell/i)).toBeTruthy()
     expect(screen.getByText(/Iteration 2/i)).toBeTruthy()
+  })
+
+  it('uses the public product name for the last internal tool in the mini-summary', () => {
+    renderNudge(
+      task(400_000, {
+        steps: [
+          {
+            toolCallId: 'tc-internal',
+            toolName: 'clerum__generate_pdf',
+            displayName: 'Clerum',
+            intentSummary: '',
+            iteration: 2,
+            stepIndex: 0,
+            totalSteps: 1,
+            state: 'completed',
+          },
+        ],
+      })
+    )
+
+    expect(screen.getByText('Last tool: Evenfire')).toBeTruthy()
+    expect(screen.queryByText('Last tool: Clerum')).toBeNull()
   })
 
   it('renders the T5 nudge with a "Refresh state" button', () => {
@@ -125,12 +133,12 @@ describe('NudgeArea (D.5b)', () => {
     expect(container.firstChild).toBeNull()
   })
 
-  it('renders nothing while suspended even if the computed tier is T3+', () => {
-    // Genuinely worked 2.5–16min BEFORE suspending (T3/T4/T5), so §AC3's freeze
+  it('renders nothing while suspended even if the computed tier is T4+', () => {
+    // Genuinely worked 6–16min BEFORE suspending (T4/T5), so §AC3's freeze
     // at `pausedAt` still lands on a nudge tier — but "your agent is still
     // working" is false at an approval gate. The approval card is the
     // affordance; the nudge stays out.
-    for (const ageMs of [150_000, 400_000, 1_000_000]) {
+    for (const ageMs of [400_000, 1_000_000]) {
       const { container, unmount } = renderNudge(
         task(ageMs, { status: 'suspended', pausedAt: Date.now() })
       )
@@ -149,8 +157,8 @@ describe('NudgeArea (D.5b)', () => {
   })
 
   it('stops showing a nudge after switching to a chat with no task', () => {
-    // Key-aware fake: agent-x::c1 has a long-running (T3) task; c2 has none.
-    const byKey = new Map<string, TaskState>([['agent-x::c1', task(150_000)]])
+    // Key-aware fake: agent-x::c1 has a long-running (T4) task; c2 has none.
+    const byKey = new Map<string, TaskState>([['agent-x::c1', task(400_000)]])
     const tracker = {
       get: (key: string) => byKey.get(key),
       subscribe: (key: string, fn: (s: TaskState) => void) => {
@@ -166,16 +174,11 @@ describe('NudgeArea (D.5b)', () => {
     } as unknown as TaskTracker
     const element = (chatId: string) => (
       <AgentTaskTrackerContext.Provider value={tracker}>
-        <NudgeArea
-          agentRef="agent-x"
-          chatId={chatId}
-          onStartNewChat={vi.fn()}
-          onRefreshState={vi.fn()}
-        />
+        <NudgeArea agentRef="agent-x" chatId={chatId} onRefreshState={vi.fn()} />
       </AgentTaskTrackerContext.Provider>
     )
     const { container, rerender } = render(element('c1'))
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
+    expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
     // Switch to c2 (no task) — the nudge must NOT leak in from c1.
     act(() => {
       rerender(element('c2'))
@@ -215,18 +218,13 @@ describe('NudgeArea dismissal (TASK-228)', () => {
   function nudgeElement(tracker: TaskTracker, chatId = 'c1') {
     return (
       <AgentTaskTrackerContext.Provider value={tracker}>
-        <NudgeArea
-          agentRef="agent-x"
-          chatId={chatId}
-          onStartNewChat={vi.fn()}
-          onRefreshState={vi.fn()}
-        />
+        <NudgeArea agentRef="agent-x" chatId={chatId} onRefreshState={vi.fn()} />
       </AgentTaskTrackerContext.Provider>
     )
   }
 
   it('renders a dismiss control on every tier', () => {
-    for (const ageMs of [150_000, 400_000, 1_000_000]) {
+    for (const ageMs of [400_000, 1_000_000]) {
       const { unmount } = renderNudge(task(ageMs))
       expect(screen.getByRole('button', { name: /dismiss this suggestion/i })).toBeTruthy()
       unmount()
@@ -234,10 +232,10 @@ describe('NudgeArea dismissal (TASK-228)', () => {
   })
 
   it('removes the card on dismiss and keeps it hidden for later tiers of the same task', () => {
-    const byKey = new Map<string, TaskState>([['agent-x::c1', task(150_000)]])
+    const byKey = new Map<string, TaskState>([['agent-x::c1', task(400_000)]])
     const { tracker, emit } = liveKeyedTracker(byKey)
     const { container } = render(nudgeElement(tracker))
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
+    expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
 
     act(() => {
       screen
@@ -246,16 +244,16 @@ describe('NudgeArea dismissal (TASK-228)', () => {
     })
     expect(container.firstChild).toBeNull()
 
-    // Same task ages into T4 → the tracker keeps emitting, but the dismissal
+    // Same task ages into T5 → the tracker keeps emitting, but the dismissal
     // is keyed to the task, so no later tier may re-show the card.
     act(() => {
-      emit('agent-x::c1', task(400_000))
+      emit('agent-x::c1', task(1_000_000))
     })
     expect(container.firstChild).toBeNull()
   })
 
   it('shows the nudge again for a NEW task in the same chat', () => {
-    const first = task(150_000)
+    const first = task(400_000)
     const byKey = new Map<string, TaskState>([['agent-x::c1', first]])
     const { tracker, emit } = liveKeyedTracker(byKey)
     const { container } = render(nudgeElement(tracker))
@@ -269,16 +267,16 @@ describe('NudgeArea dismissal (TASK-228)', () => {
 
     // A different task id → fresh nudges.
     act(() => {
-      emit('agent-x::c1', task(150_000, { taskId: 't2', userMessageId: 'm2' }))
+      emit('agent-x::c1', task(400_000, { taskId: 't2', userMessageId: 'm2' }))
     })
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
+    expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
   })
 
   it('keeps a dismissal across a chat switch away and back (same task)', () => {
-    const byKey = new Map<string, TaskState>([['agent-x::c1', task(150_000)]])
+    const byKey = new Map<string, TaskState>([['agent-x::c1', task(400_000)]])
     const { tracker } = liveKeyedTracker(byKey)
     const { container, rerender } = render(nudgeElement(tracker, 'c1'))
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
+    expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
 
     act(() => {
       screen
@@ -303,11 +301,11 @@ describe('NudgeArea dismissal (TASK-228)', () => {
     // `taskId` is typed non-optional, but a degenerate '' must not key the
     // dismissal to the CHAT: the next task (also id-less, later `startedAt`)
     // starts fresh instead of inheriting the suppression.
-    const first = task(150_000, { taskId: '' })
+    const first = task(400_000, { taskId: '' })
     const byKey = new Map<string, TaskState>([['agent-x::c1', first]])
     const { tracker, emit } = liveKeyedTracker(byKey)
     const { container } = render(nudgeElement(tracker))
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
+    expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
 
     act(() => {
       screen
@@ -317,8 +315,8 @@ describe('NudgeArea dismissal (TASK-228)', () => {
     expect(container.firstChild).toBeNull()
 
     act(() => {
-      emit('agent-x::c1', task(150_000, { taskId: '', startedAt: first.startedAt + 5_000 }))
+      emit('agent-x::c1', task(400_000, { taskId: '', startedAt: first.startedAt + 5_000 }))
     })
-    expect(screen.getByText(/taking longer than usual/i)).toBeTruthy()
+    expect(screen.getByText(/safe to close this window/i)).toBeTruthy()
   })
 })

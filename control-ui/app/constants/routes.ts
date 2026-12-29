@@ -56,8 +56,11 @@ export const CONTROL_ROUTES = {
   },
   externalChannels: {
     root: '/external-channels',
+    provider: (provider: string) => `/external-channels/providers/${segment(provider)}`,
     new: (query?: ControlRouteQuery) => withQuery('/external-channels/new', query),
     edit: (name: string) => `/external-channels/${segment(name)}/edit`,
+    refusals: (name: string) => `/external-channels/${segment(name)}/refusals`,
+    people: (name: string) => `/external-channels/${segment(name)}/people`,
   },
   globalFileSystem: '/global-file-system',
   guardrails: {

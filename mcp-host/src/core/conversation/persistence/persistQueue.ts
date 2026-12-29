@@ -32,7 +32,7 @@ import type {
   WorkerOp,
   WorkerReply,
 } from '../../../db/worker/protocol'
-import { HEARTBEAT_ID } from '../../../db/worker/protocol'
+import { HEARTBEAT_ID, isWriteOp } from '../../../db/worker/protocol'
 import { logger } from '../../../logger'
 
 export interface WorkerLike {
@@ -71,6 +71,11 @@ export interface PersistQueueOptions {
    * or the worker exited before ACKing `shutdown`.
    */
   onFailure?: (err: Error) => void
+  /**
+   * Called after the worker ACKs a write, so the change is committed. Used to
+   * bring the session catalog publisher forward; it must not throw.
+   */
+  onWriteAcked?: () => void
 }
 
 interface PendingEntry {
@@ -501,6 +506,15 @@ export class PersistQueue {
       // awaiting `close()` resumes.
       if (entry.op.kind === 'shutdown') this.shutdownAcked = true
       entry.resolve(reply.result)
+      if (this.opts.onWriteAcked && isWriteOp(entry.op)) {
+        try {
+          this.opts.onWriteAcked()
+        } catch (err) {
+          // The write is already committed and acked; a listener bug must not
+          // turn into a worker message handler failure.
+          logger.warn({ err }, '[PersistQueue] onWriteAcked listener threw')
+        }
+      }
     } else {
       const err = new Error(reply.error?.message ?? 'unknown worker error')
       ;(err as Error & { code?: string }).code = reply.error?.code

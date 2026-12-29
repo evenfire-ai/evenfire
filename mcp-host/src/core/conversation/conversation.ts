@@ -1,9 +1,13 @@
+import { randomUUID } from 'node:crypto'
 import type { ModelSelectionWriteOutcome } from '../../db/worker/protocol'
+import { logger } from '../../logger'
 import { parseSessionKey } from '../../session/types'
 import { projectGfsApproval } from '../../visualInput/suspension'
+import { type ApprovalMode, effectiveApprovalMode } from '../approval/approvalMode'
+import { approvalLogId, syncEffectiveMode } from '../approval/grantMemory'
+import { type ShellAction, resolveShellAnswer } from '../approval/shellCard'
 import { ConversationError, ConversationErrorCode } from '../errors'
 import { SESSION_SCOPED_APPROVAL_TOOLS } from '../extensions/approvalController'
-import { isMcpToolName } from '../extensions/mcpApprovalGateController'
 import {
   ChatMessage,
   ContextBreakdown,
@@ -23,6 +27,9 @@ import {
   SessionListQuery,
   SessionMessagesQuery,
 } from './conversationStore'
+import { liftDenial, recordDenial } from './denialPolicy'
+import { copyPendingApprovalDisplayNameOverride } from './pendingApprovalView'
+import { mayStoreGrant } from './pendingApprovalView'
 import { userIdFromRpcPrefix } from './sessionKeyParts'
 
 /**
@@ -54,7 +61,10 @@ export class ConversationManager {
    * chat share one creation; two would insert two rows with the same
    * `session_key`, and the second insert fails on its unique index.
    */
-  private readonly pendingCreates = new Map<string, Promise<Conversation>>()
+  private readonly pendingCreates = new Map<
+    string,
+    Promise<{ conversation: Conversation; created: boolean }>
+  >()
 
   constructor(store: ConversationStore = new InMemoryConversationStore()) {
     this.store = store
@@ -88,10 +98,23 @@ export class ConversationManager {
    * RPC handlers); tests must `await`.
    */
   async getOrCreate(sessionKey: string, opts?: GetOrCreateOptions): Promise<Conversation> {
+    const { conversation } = await this.getOrCreateDetailed(sessionKey, opts)
+    return conversation
+  }
+
+  /**
+   * Same lookup as `getOrCreate`. `created` is true only when the create
+   * branch ran. A cache hit and a cold load are false. `opts.approvalMode`
+   * is written only in that create branch.
+   */
+  async getOrCreateDetailed(
+    sessionKey: string,
+    opts?: GetOrCreateOptions
+  ): Promise<{ conversation: Conversation; created: boolean }> {
     const cached = this.store.get(sessionKey)
     if (cached) {
       this.assertSessionOwner(cached, opts?.userId)
-      return cached
+      return { conversation: cached, created: false }
     }
 
     let pending = this.pendingCreates.get(sessionKey)
@@ -101,24 +124,32 @@ export class ConversationManager {
       })
       this.pendingCreates.set(sessionKey, pending)
     }
-    const conv = await pending
-    this.assertSessionOwner(conv, opts?.userId)
-    return conv
+    const result = await pending
+    this.assertSessionOwner(result.conversation, opts?.userId)
+    return result
   }
 
-  private async loadOrCreate(sessionKey: string, opts?: GetOrCreateOptions): Promise<Conversation> {
+  private async loadOrCreate(
+    sessionKey: string,
+    opts?: GetOrCreateOptions
+  ): Promise<{ conversation: Conversation; created: boolean }> {
     const loaded = await this.store.getOrLoad(sessionKey)
-    if (loaded) return loaded
+    if (loaded) return { conversation: loaded, created: false }
 
     const parsed = parseSessionKey(sessionKey)
 
     const conv: Conversation = {
-      id: `conv-${sessionKey}-${Date.now()}`,
+      id: `conv-${sessionKey}-${Date.now()}-${randomUUID()}`,
       session_key: sessionKey,
       user_id: opts?.userId ?? parsed?.userId ?? sessionKey,
       state: ConversationState.Idle,
       turns: [],
       auto_approved_tools: new Set(),
+      denials: new Map(),
+      approval_mode: opts?.approvalMode ?? 'manual',
+      auto_shell_grants: { wholeTool: false, commands: new Set() },
+      ...(opts?.channelType !== undefined ? { channel_type: opts.channelType } : {}),
+      ...(opts?.linkedUserId != null ? { linked_user_id: opts.linkedUserId } : {}),
       created_at: new Date(),
       updated_at: new Date(),
       // #654 — a freshly inserted row carries the column default, so the RAM
@@ -129,7 +160,7 @@ export class ConversationManager {
     }
     this.store.set(sessionKey, conv)
     await Promise.resolve(this.store.persistSessionCreate(conv, opts ?? {}))
-    return conv
+    return { conversation: conv, created: true }
   }
 
   /**
@@ -261,10 +292,11 @@ export class ConversationManager {
     traceContext: TraceContextV1 | null = null,
     /**
      * Server-authoritative auto-title (spec 15), already redacted + truncated by
-     * the caller (TaskExecutor, which owns the secret list). Only supplied on
-     * turn 1. Applied with `??=` so it never clobbers a title already set (a
-     * future rename); `persistTurnStart` gates the durable COALESCE write on the
-     * durable `turnNumber === 1`, so an out-of-turn value is harmless.
+     * the caller (TaskExecutor, which owns the secret list). Supplied on turn 1,
+     * or on a later external-channel turn while the conversation has no title.
+     * Applied with `??=` so it never clobbers a title already set (a rename);
+     * `persistTurnStart` passes it to the durable write on any turn, where the
+     * dispatcher's COALESCE keeps a title that is already stored.
      */
     autoTitle?: string
   ): Promise<Turn> {
@@ -284,18 +316,25 @@ export class ConversationManager {
     conversation.traceContext = traceContext
     conversation.updated_at = new Date()
 
-    // Clear per-turn wildcard approval — each new message requires fresh approval
-    conversation.auto_approved_tools.delete('*')
-    // A new user message starts a new task: plain session-scoped approvals end here.
+    // A new user message starts a new task: plain session-scoped approvals and
+    // the typed-git redirects end here.
     conversation.task_approved_tools?.clear()
+    conversation.task_git_redirected?.clear()
+    conversation.git_redirect_pending = false
 
-    // Materialize the auto-title (spec 15) in RAM before persisting so the
-    // dual-store projection and the durable COALESCE write agree. `??=` keeps
-    // any title already set.
-    if (autoTitle !== undefined) conversation.title ??= autoTitle
+    // Materialize the auto-title (spec 15 / issue #1640 R32) in RAM before
+    // persisting so the dual-store projection and the durable COALESCE write
+    // agree. Only apply when the conversation has no title yet (never clobber).
+    const appliedAutoTitle = conversation.title == null ? autoTitle : undefined
+    if (appliedAutoTitle !== undefined) conversation.title = appliedAutoTitle
 
+    // Number after the last turn, not by count: stored histories can skip a
+    // number, and a cold-loaded idle session's store counter resumes at the
+    // highest stored number + 1. For stored turns {1, 2, 4} a count gives 4,
+    // which the previous turn already holds, while the store writes the new
+    // turn at 5.
     const turn: Turn = {
-      number: conversation.turns.length + 1,
+      number: (conversation.turns.at(-1)?.number ?? 0) + 1,
       user_input: userInput,
       tool_calls: [],
       started_at: new Date(),
@@ -303,7 +342,7 @@ export class ConversationManager {
 
     conversation.turns.push(turn)
     try {
-      await Promise.resolve(this.store.persistTurnStart(conversation, userInput))
+      await Promise.resolve(this.store.persistTurnStart(conversation, userInput, appliedAutoTitle))
     } catch (err) {
       // Roll back the in-RAM mutation so the cached conversation is not left
       // poisoned in Processing — the next startTurn would otherwise throw
@@ -313,7 +352,7 @@ export class ConversationManager {
       conversation.state = ConversationState.Idle
       conversation.activeTaskId = undefined
       conversation.traceContext = previousTraceContext
-      // Roll back the auto-title too, so a failed turn-1 write leaves no RAM
+      // Roll back the auto-title too, so a failed write of a turn that applied a title leaves no RAM
       // title that SQLite never persisted (would break dual-store parity).
       conversation.title = previousTitle
       conversation.updated_at = new Date()
@@ -472,7 +511,19 @@ export class ConversationManager {
   }
 
   /**
-   * Mark the current turn as cancelled by the user.
+   * Mark the open turn of the cancelled task as cancelled by the user.
+   *
+   * Acts only on an open turn (Processing or AwaitingApproval) whose
+   * `activeTaskId` is `taskId`. Any other cancel is late or early for this
+   * conversation: it is skipped and logged, and changes nothing in RAM or in
+   * the store. Two such cancels happen:
+   *   - the second cancel after approve then Stop: the cancel subscriber
+   *     already cancelled the turn, and the resume started by the approval
+   *     then unwinds into its own cancel. By then the conversation is idle, or
+   *     a follow-up task owns a new turn.
+   *   - a cancel before a linked-channel turn starts: the task is cancelled
+   *     after the session is resolved but before `startTurn`, so the open
+   *     turn, if any, is not this task's.
    *
    * Unlike failTurn, this sets a synthetic assistant response on the turn
    * so that buildMessageHistory emits a clean user↔assistant alternation —
@@ -485,7 +536,17 @@ export class ConversationManager {
    *
    * Transitions: Processing | AwaitingApproval → Idle
    */
-  cancelTurn(conversation: Conversation): void {
+  cancelTurn(conversation: Conversation, taskId: string): void {
+    if (conversation.state === ConversationState.Idle || conversation.activeTaskId !== taskId) {
+      logger.info(
+        { taskId, ownerTaskId: conversation.activeTaskId ?? null, state: conversation.state },
+        'Cancel skipped: no open turn of this task'
+      )
+      return
+    }
+    // Read before the clear below: the cancel write deletes this approval's
+    // stored row in the same transaction as the cancel message.
+    const pendingRequestId = conversation.pending_approval?.request_id
     conversation.state = ConversationState.Idle
     conversation.pending_approval = undefined
     conversation.activeTaskId = undefined // D.1 — turn done, no task in flight
@@ -496,21 +557,30 @@ export class ConversationManager {
       currentTurn.response = '[Task cancelled by user before completion]'
       currentTurn.completed_at = new Date()
     }
-    void this.store.persistTurnCancel(conversation)
+    // Nothing awaits this write, so a failure is logged here with its ids.
+    void Promise.resolve(this.store.persistTurnCancel(conversation, pendingRequestId)).catch(
+      err => {
+        logger.error(
+          { err, taskId, sessionId: conversation.id, requestId: pendingRequestId },
+          'Failed to save a cancelled turn'
+        )
+      }
+    )
   }
 
   /**
    * Session-key variant of cancelTurn, used by the AgentStateMachine cancel
-   * subscriber which only holds sessionKey (not Conversation).
+   * subscriber which only holds sessionKey (not Conversation). Forwards
+   * `taskId`, so it too ends only that task's open turn.
    * No-op for unknown session keys.
    *
    * Stays sync: the cancel subscriber is invoked synchronously by the
    * lifecycle EventEmitter and must not introduce async hops (see I11).
    */
-  cancelTurnBySessionKey(sessionKey: string): void {
+  cancelTurnBySessionKey(sessionKey: string, taskId: string): void {
     const conv = this.store.get(sessionKey)
     if (!conv) return
-    this.cancelTurn(conv)
+    this.cancelTurn(conv, taskId)
   }
 
   /**
@@ -537,7 +607,7 @@ export class ConversationManager {
     const prevApproval = conversation.pending_approval
     const prevApprovalTraceContext = approval.traceContext
     approval.traceContext = conversation.traceContext ?? null
-    const projected = projectGfsApproval(approval)
+    const projected = copyPendingApprovalDisplayNameOverride(approval, projectGfsApproval(approval))
     conversation.state = ConversationState.AwaitingApproval
     conversation.pending_approval = projected
     conversation.updated_at = new Date()
@@ -558,22 +628,94 @@ export class ConversationManager {
   }
 
   /**
+   * Store a mode from the route or the messaging command.
+   *
+   * The route persists the requested mode, including a choice above the ceiling.
+   * The command persists `auto` or `allow_all` only when the channel switch
+   * (`live.channelSwitch`, `readChannelSwitch`) is `allow_all`; otherwise it
+   * persists `manual`. The switch, not the cap, decides what the command
+   * stores, so a sender the approver policy caps at manual can still lower
+   * the stored mode; the command refuses that sender's raises before this
+   * call. The effective mode is min(stored, `live.ceiling`, `live.cap`), and
+   * `live.cap` is `readChannelCap`, which carries the approver policy.
+   * `persistApprovalMode` is the durability barrier and moves the in-memory
+   * mirror only after the write is acknowledged. The effective mode is then
+   * synced, and L1 is logged with hashed session and user ids. `userId` is the
+   * acting user; L1 hashes `conversation.user_id`, not this argument.
+   */
+  async setApprovalMode(
+    conversation: Conversation,
+    requested: ApprovalMode,
+    live: { ceiling: ApprovalMode; cap: ApprovalMode; channelSwitch: ApprovalMode },
+    writer: 'route' | 'command',
+    userId?: string
+  ): Promise<{
+    approvalMode: ApprovalMode
+    modeCeiling: ApprovalMode
+    channelCap: ApprovalMode
+    effectiveApprovalMode: ApprovalMode
+  }> {
+    void userId
+    const stored: ApprovalMode =
+      writer === 'command' && (live.channelSwitch !== 'allow_all' || requested === 'manual')
+        ? 'manual'
+        : requested
+    await this.store.persistApprovalMode(conversation, stored)
+    conversation.approval_mode = stored
+    const effective = effectiveApprovalMode(stored, live.ceiling, live.cap)
+    syncEffectiveMode(conversation, effective)
+    logger.info(
+      {
+        event: 'L1',
+        session: approvalLogId(conversation.id),
+        user: approvalLogId(conversation.user_id ?? ''),
+        requested,
+        ceiling: live.ceiling,
+        channelCap: live.cap,
+        effectiveApprovalMode: effective,
+        writer,
+      },
+      'Stored approval mode'
+    )
+    return {
+      approvalMode: conversation.approval_mode,
+      modeCeiling: live.ceiling,
+      channelCap: live.cap,
+      effectiveApprovalMode: effective,
+    }
+  }
+
+  /**
    * Resume after approval.
    * Transitions: AwaitingApproval → Processing
    *
-   * Proven turn-wide consent keeps the legacy expansion: all tools in this turn,
-   * plus the MCP server prefix for future turns. Exact-call and legacy unknown
-   * scopes authorize only the frozen invocation being resumed.
-   *
-   * SESSION_SCOPED_APPROVAL_TOOLS are the exception: turn-wide consent for one
-   * of them stores only that tool name, never '*' — in `task_approved_tools`
-   * for the current task, or in `auto_approved_tools` with alwaysApprove.
-   *
-   * When alwaysApprove=true, also stores the individual tool name (backwards compat).
+   * Approving one tool does not allowlist other tools, an MCP server, or the
+   * rest of the turn. Only an ordinary card (authorization_scope 'turn_tools')
+   * may store a grant: alwaysApprove stores that tool's exact name for later
+   * turns, and a plain approval of a SESSION_SCOPED_APPROVAL_TOOLS tool lasts
+   * for the current task. Exact-invocation and legacy unknown scopes (forced
+   * gates, denial re-asks, guardrail and live-tool cards) authorize only the
+   * frozen call being resumed. When `shell` is present, a non-cron name grant
+   * also requires effectiveMode manual. cron_manage may still store in every
+   * effective mode. A shell card stores a command or whole-tool grant only
+   * while the effective mode is auto and the descriptor flag for the answering
+   * surface is true; otherwise that frozen call runs once and stores nothing.
+   * Approving this tool lifts its denial only when the approver is the user who
+   * denied it (or the denier is unknown); another user's approval runs this
+   * call once, keeps the denial and grants nothing (denialPolicy).
    *
    * **IronClaw write-through**: awaits durable approval-state mutation.
    */
-  async approve(conversation: Conversation, alwaysApprove: boolean): Promise<void> {
+  async approve(
+    conversation: Conversation,
+    alwaysApprove: boolean,
+    userId?: string,
+    shell?: {
+      shellAction?: ShellAction
+      effectiveMode: ApprovalMode
+      surface: 'desktop' | 'channel'
+    }
+  ): Promise<void> {
     if (conversation.state !== ConversationState.AwaitingApproval) {
       throw new ConversationError(
         `Cannot approve: conversation is ${conversation.state}`,
@@ -584,30 +726,27 @@ export class ConversationManager {
     const requestId = conversation.pending_approval?.request_id
     if (conversation.pending_approval) {
       const toolName = conversation.pending_approval.tool_name
-      const turnWide = conversation.pending_approval.authorization_scope === 'turn_tools'
-
-      if (turnWide && SESSION_SCOPED_APPROVAL_TOOLS.has(toolName)) {
-        // Session-scoped consent covers this tool alone and neither grants nor
-        // revokes '*'. A plain approval lasts for the current task; "always"
-        // lasts for later tasks while the conversation is in memory.
-        if (alwaysApprove) conversation.auto_approved_tools.add(toolName)
-        else (conversation.task_approved_tools ??= new Set()).add(toolName)
+      const approval = conversation.pending_approval
+      const lifted = liftDenial(conversation, toolName, userId)
+      const shellAnswer = shell
+        ? resolveShellAnswer(approval, {
+            shellAction: shell.shellAction,
+            alwaysApprove,
+            effectiveMode: shell.effectiveMode,
+            surface: shell.surface,
+          })
+        : null
+      if (lifted === 'kept_for_denier') {
+        if (alwaysApprove) {
+          logger.info(
+            { event: 'always_approve_ignored', toolName, reason: 'denied_by_another_user' },
+            'Always approve ignored: another user denied this tool'
+          )
+        }
+      } else if (shell && shellAnswer) {
+        storeShellGrant(conversation, approval, shellAnswer)
       } else {
-        // Only proven turn-wide consent expands. Exact-call and legacy unknown
-        // scopes authorize just the frozen invocation being resumed.
-        if (turnWide) conversation.auto_approved_tools.add('*')
-        else conversation.auto_approved_tools.delete('*')
-
-        // MCP tools: also auto-approve the entire server for future turns
-        if (turnWide && isMcpToolName(toolName)) {
-          const serverPrefix = toolName.split('__')[0]
-          conversation.auto_approved_tools.add(serverPrefix)
-        }
-
-        // alwaysApprove also stores the individual tool name (for future turns)
-        if (turnWide && alwaysApprove) {
-          conversation.auto_approved_tools.add(toolName)
-        }
+        storeNameGrant(conversation, approval, alwaysApprove, shell?.effectiveMode, toolName)
       }
     }
 
@@ -622,9 +761,17 @@ export class ConversationManager {
    * Deny approval.
    * Transitions: AwaitingApproval → Idle
    *
+   * Records a denial of pending_approval.tool_name (denialPolicy) before clearing
+   * pending_approval. A user denial is persisted with the session. A shell_exec
+   * denial also resets auto shell grants. An approval timeout passes record:false
+   * and does neither.
+   *
    * **IronClaw write-through**: durable mutation lands before returning.
    */
-  async deny(conversation: Conversation): Promise<void> {
+  async deny(
+    conversation: Conversation,
+    options?: { record?: boolean; userId?: string }
+  ): Promise<void> {
     if (conversation.state !== ConversationState.AwaitingApproval) {
       throw new ConversationError(
         `Cannot deny: conversation is ${conversation.state}`,
@@ -633,6 +780,17 @@ export class ConversationManager {
     }
 
     const requestId = conversation.pending_approval?.request_id
+    const deniedTool = conversation.pending_approval?.tool_name
+    const record = options?.record !== false
+    if (deniedTool && record) {
+      // The deny is the latest explicit decision: recordDenial also revokes an
+      // earlier "Always approve" for this exact tool.
+      recordDenial(conversation, deniedTool, options?.userId)
+      logger.info(
+        { event: 'approval_denial_recorded', toolName: deniedTool },
+        'Recorded a tool denial'
+      )
+    }
     conversation.state = ConversationState.Idle
     conversation.pending_approval = undefined
     conversation.activeTaskId = undefined // D.1 — deny is terminal (→ Idle), no task in flight
@@ -644,7 +802,23 @@ export class ConversationManager {
   }
 
   /**
-   * Clear pending approval on cancel-during-waiting_approval path (spec §4.4, §5.3).
+   * Saves the denial list alone, for a denied helper card. The turn that owns
+   * the helper is still running, so unlike `deny` this keeps the active task
+   * id, the trace context and the pending approval. Rejects when the write
+   * fails.
+   */
+  async persistDenials(conversation: Conversation): Promise<void> {
+    await this.store.persistDeniedTools(conversation)
+  }
+
+  /**
+   * Clear a pending approval and release the turn lock (spec §4.4, §5.3).
+   *
+   * No production path calls this. A cancel during waiting_approval deletes the
+   * approval's stored row through `cancelTurn`, in the same write as the cancel
+   * message. The method remains for the tests that use it as their cancel step;
+   * its removal is tracked.
+   *
    * Distinct from deny() — does NOT append assistant/user messages to history and
    * does NOT require the conversation to be in AwaitingApproval state.
    * The task is being cancelled, not denied; conversation state should reflect a
@@ -721,7 +895,7 @@ export class ConversationManager {
   /**
    * Spec 15 Fase B — overwrite the session title from an explicit user rename
    * and write it through to the durable `sessions.title` column. Unlike the
-   * auto-title (`??=` on turn 1), a rename always wins. Caller
+   * auto-title (`??=`, applied only while no title is set), a rename always wins. Caller
    * (`applySessionTitle`) has already sanitized + validated `title`. Does NOT
    * bump `updated_at`: a rename must not reorder the catalog (mirrors
    * `setModelSelection`).
@@ -755,5 +929,59 @@ export class ConversationManager {
     }
 
     return messages
+  }
+}
+
+function storeShellGrant(
+  conversation: Conversation,
+  approval: PendingApproval,
+  action: ShellAction
+): void {
+  if (action === 'shell') {
+    conversation.auto_shell_grants.wholeTool = true
+    return
+  }
+  if (action !== 'command') return
+  const command = approval.parameters.command
+  if (typeof command !== 'string') return
+  conversation.auto_shell_grants.commands.add(command)
+}
+
+function storeNameGrant(
+  conversation: Conversation,
+  approval: PendingApproval,
+  alwaysApprove: boolean,
+  effectiveMode: ApprovalMode | undefined,
+  toolName: string
+): void {
+  const grantable = mayStoreGrant(approval)
+  // Callers that do not pass an answer-time mode keep dev plus #726.
+  const modeAllows =
+    effectiveMode === undefined || effectiveMode === 'manual' || toolName === 'cron_manage'
+  if (!grantable) {
+    if (alwaysApprove) {
+      logger.info(
+        { event: 'always_approve_ignored', toolName, reason: 'exact_invocation' },
+        'Always approve ignored: this card authorizes only its own call'
+      )
+    }
+    return
+  }
+  if (!modeAllows) {
+    // The call still runs once. Only an Always answer was asked to store.
+    if (alwaysApprove) {
+      logger.info(
+        { event: 'always_approve_ignored', toolName, reason: 'mode_not_manual', effectiveMode },
+        'Always approve ignored: grants are stored only in manual'
+      )
+    }
+    return
+  }
+  if (alwaysApprove) {
+    conversation.auto_approved_tools.add(toolName)
+    return
+  }
+  if (SESSION_SCOPED_APPROVAL_TOOLS.has(toolName)) {
+    ;(conversation.task_approved_tools ??= new Set()).add(toolName)
   }
 }

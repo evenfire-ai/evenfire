@@ -61,9 +61,13 @@ and an admin's Control UI session cannot invoke agents through `rpc-proxy`.
 Channel users — people talking to an agent over Telegram, Slack, or email —
 never touch any of these UIs. Their messages reach the platform through
 `channel-reader`, and when a tool call needs a human decision, the approval
-arrives right in that same conversation: a reply command (`/approve` /
-`/deny`) on any channel, plus inline Approve/Deny buttons on Telegram and
-Slack. See [Configure approvals](../how-to/configure-approvals.md).
+arrives right in that same conversation: a typed command (`/approve` /
+`/deny`) on any channel (on Slack, `@bot /approve` works in every conversation; without the mention a command works only in a 1:1 DM, typed with a backslash: `\approve`, `\deny`) (in a Telegram group or supergroup, a typed approval command decides when its text names the receiving bot, for example `/approve@<bot username>`; a command that names no bot gets a notice and decides nothing, also when it is sent as a reply), plus inline Approve/Deny buttons on Telegram and
+Slack. Telegram, Slack and Teams sessions run at `allow_all` unless the Host
+ceiling or that sender's channel cap is lower. At `allow_all` they have no
+approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a
+stateless Host are refused, and every other tool call runs with no approval
+message. See [Configure approvals](../how-to/configure-approvals.md).
 
 ## Next
 

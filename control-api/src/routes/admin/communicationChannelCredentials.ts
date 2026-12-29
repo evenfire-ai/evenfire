@@ -1,13 +1,20 @@
-import { Router } from 'express'
+import { type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import type { K8sGateway } from '../../k8s.js'
+import { slackEmailPermissionState } from '../../services/externalChannelIdentityService.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
-
-function ccCredentialsSecretName(ccName: string): string {
-  return `cc-${ccName}-credentials`
-}
+import {
+  type SlackAppPerChannelVerdict,
+  checkSlackAppPerChannel,
+  isSlackChannel,
+} from '../../services/slackSharedWorkspaceCheck.js'
+import { sendChannelNotFound } from './communicationChannelRefusals.js'
+import {
+  ccCredentialsSecretName,
+  communicationChannelCredentialsSecretRefError,
+} from './communicationChannelSpecHelpers.js'
 
 const ALLOWED_CREDENTIAL_KEYS = new Set([
   'telegram-bot-token',
@@ -37,12 +44,107 @@ export function validateCommunicationChannelCredentials(
       return { ok: false, error: `credentials["${key}"] must be a string` }
     }
     const trimmed = value.trim()
+    if (key === 'slack-bot-token' && trimmed && !/^[\x21-\x7e]+$/.test(trimmed)) {
+      return {
+        ok: false,
+        error:
+          'credentials["slack-bot-token"] must contain only printable ASCII characters and no spaces',
+      }
+    }
     if (trimmed) cleaned[key] = trimmed
   }
   if (Object.keys(cleaned).length === 0) {
     return { ok: false, error: 'request body must be a non-empty key-value map of credentials' }
   }
   return { ok: true, values: cleaned }
+}
+
+/** The request is valid; the ref stored on the channel blocks it. */
+function sendForeignSecretRefError(res: Response, error: string): void {
+  res.status(409).json({ code: 'communication_channel_credentials_secret_ref_foreign', error })
+}
+
+/** `"a", "b"`: channel refs for an error text, without the request's own namespace. */
+function quotedChannelNames(namespace: string, refs: string[]): string {
+  return refs
+    .map(ref => (ref.startsWith(`${namespace}/`) ? ref.slice(namespace.length + 1) : ref))
+    .map(name => `"${name}"`)
+    .join(', ')
+}
+
+/**
+ * Answers a save that the one-Slack-app-per-channel check refuses, before
+ * anything is written. Returns false when the check lets the save go on.
+ * Used by the create and the credentials PUT that send `slack-bot-token` to a
+ * channel with Slack on, and by a create or a spec PUT that turns Slack on over
+ * a stored credentials Secret.
+ */
+export function sendSlackAppCheckRefusal(
+  res: Response,
+  namespace: string,
+  verdict: SlackAppPerChannelVerdict
+): boolean {
+  if (verdict.kind === 'unique') return false
+  if (verdict.kind === 'shared') {
+    const names = quotedChannelNames(namespace, verdict.conflictingChannels)
+    res.status(409).json({
+      code: 'slack_app_shared',
+      error:
+        `This channel's bot token belongs to the same Slack app as the External channel ${names}. ` +
+        'Each External channel needs its own Slack app. Enter the bot token of another Slack app in ' +
+        "this channel's credentials and save again, or replace the bot token of the channel named here.",
+      conflictingChannels: verdict.conflictingChannels,
+    })
+    return true
+  }
+  if (verdict.kind === 'ownTokenRejected') {
+    res.status(400).json({
+      code: 'slack_bot_token_rejected',
+      error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
+      providerError: verdict.providerError,
+    })
+    return true
+  }
+  const { unansweredChannels } = verdict
+  res.status(503).json({
+    code: 'slack_app_check_unavailable',
+    error:
+      'control-api could not check that no other External channel uses the same Slack app: Slack ' +
+      'gave no usable answer, or control-api could not list the other External channels or read ' +
+      'the credentials Secret of one of them. This request saved nothing. Try again.' +
+      (unansweredChannels.length > 0
+        ? ` External channels without an answer: ${quotedChannelNames(namespace, unansweredChannels)}. ` +
+          'If this error continues, replace or clear the Slack bot token of those channels, or remove ' +
+          "Slack from them; if control-api cannot read a channel's credentials Secret (log event " +
+          'slack_app_check_secret_unreadable), restore its access to that Secret instead.'
+        : ''),
+    ...(unansweredChannels.length > 0 ? { unansweredChannels } : {}),
+  })
+  return true
+}
+
+type CredentialsChannel = {
+  spec?: Record<string, unknown> & { credentialsSecretRef?: { name?: string } }
+}
+
+/** The stored channel of a credentials write, or null after answering that it does not exist. */
+async function readChannelOrRefuse(
+  gateway: K8sGateway,
+  req: Request,
+  res: Response,
+  name: string,
+  namespace: string
+): Promise<CredentialsChannel | null> {
+  try {
+    return (await gateway.getResource(
+      'communicationchannels',
+      name,
+      namespace
+    )) as CredentialsChannel
+  } catch (err) {
+    if (sendChannelNotFound(req, res, err)) return null
+    throw err
+  }
 }
 
 export function registerCommunicationChannelCredentialsRoutes(
@@ -71,15 +173,34 @@ export function registerCommunicationChannelCredentialsRoutes(
       const cc = (await gateway.getResource('communicationchannels', name, ns)) as {
         spec?: { credentialsSecretRef?: { name?: string } }
       }
-      // Same resolution as the PUT: an operator-supplied ref wins, otherwise the
-      // conventional name the PUT would create. Reading the ref matters — a
-      // channel pointing at a custom Secret would otherwise report the keys of a
-      // `cc-<name>-credentials` that does not exist, reintroducing the lie.
+      // The stored ref wins, whatever Secret it names, otherwise the conventional
+      // name the PUT would create. Reading the ref matters — a channel pointing at
+      // another Secret would otherwise report the keys of a `cc-<name>-credentials`
+      // that may not exist, reintroducing the lie. The PUT and the key DELETE act
+      // only on the channel's own Secret and refuse a ref that names another one.
       const secretName = cc.spec?.credentialsSecretRef?.name || ccCredentialsSecretName(name)
 
       const keys = await secretKeyNames(gateway, secretName, ns)
 
       res.status(200).json({ name, secretName, namespace: ns, keys })
+    })
+  )
+
+  /**
+   * Whether the channel's Slack bot token holds `users:read.email`, which the
+   * email link of senders needs. One `auth.test` call per request;
+   * `unknown` when the token is absent or the call fails.
+   */
+  router.get(
+    '/admin/communication-channels/:name/slack-email-permission',
+    enforceNamespace(config.communicationChannelsNamespace),
+    asyncHandler(async (req, res) => {
+      const state = await slackEmailPermissionState(
+        gateway,
+        config.communicationChannelsNamespace,
+        req.params.name
+      )
+      res.status(200).json({ state })
     })
   )
 
@@ -96,13 +217,26 @@ export function registerCommunicationChannelCredentialsRoutes(
       }
       const data = validation.values
 
-      const cc = (await gateway.getResource('communicationchannels', name, ns)) as {
-        metadata?: { name?: string }
-        spec?: Record<string, unknown> & {
-          credentialsSecretRef?: { name?: string }
+      const cc = await readChannelOrRefuse(gateway, req, res, name, ns)
+      if (!cc) return
+      const storedSpec = cc.spec
+      const existingSecretName = storedSpec?.credentialsSecretRef?.name
+      if (existingSecretName) {
+        const secretRefError = communicationChannelCredentialsSecretRefError(name, storedSpec)
+        if (secretRefError) {
+          sendForeignSecretRefError(res, secretRefError)
+          return
         }
       }
-      const existingSecretName = cc.spec?.credentialsSecretRef?.name
+      const botToken = data['slack-bot-token']
+      if (botToken !== undefined && isSlackChannel(storedSpec)) {
+        const slackAppVerdict = await checkSlackAppPerChannel(
+          gateway,
+          { namespace: ns, name },
+          botToken
+        )
+        if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+      }
       if (existingSecretName) {
         await gateway.mergeSecret({
           name: existingSecretName,
@@ -133,13 +267,22 @@ export function registerCommunicationChannelCredentialsRoutes(
         type: 'Opaque',
         stringData: data,
       })
-      const nextSpec: Record<string, unknown> = {
-        ...(cc.spec ?? {}),
-        credentialsSecretRef: { name: secretName },
+      // Only the ref changes, on the channel as it is stored now. The spec read
+      // above can be older than another save, and writing it back would undo that
+      // save: a channel restricted meanwhile would be open again.
+      try {
+        await gateway.mutateResource(
+          'communicationchannels',
+          name,
+          current => ({ spec: { ...current.spec, credentialsSecretRef: { name: secretName } } }),
+          ns
+        )
+      } catch (err) {
+        if (sendChannelNotFound(req, res, err)) return
+        throw err
       }
-      await gateway.updateResource('communicationchannels', name, { spec: nextSpec }, ns)
       // Names-only for consistency with the rotated:true branch and the #223
-      // policy. The updateResource result (the CommunicationChannel CRD) is not
+      // policy. The write result (the CommunicationChannel CRD) is not
       // echoed — respond with only the written key NAMES.
       res.status(200).json({
         name,
@@ -162,12 +305,17 @@ export function registerCommunicationChannelCredentialsRoutes(
         res.status(400).json({ error: 'unsupported_credential_key' })
         return
       }
-      const cc = (await gateway.getResource('communicationchannels', name, ns)) as {
-        spec?: { credentialsSecretRef?: { name?: string } }
-      }
-      const secretName = cc.spec?.credentialsSecretRef?.name
+      const cc = await readChannelOrRefuse(gateway, req, res, name, ns)
+      if (!cc) return
+      const storedSpec = cc.spec
+      const secretName = storedSpec?.credentialsSecretRef?.name
       if (!secretName) {
         res.status(404).json({ error: 'credentials_secret_not_found' })
+        return
+      }
+      const secretRefError = communicationChannelCredentialsSecretRefError(name, storedSpec)
+      if (secretRefError) {
+        sendForeignSecretRefError(res, secretRefError)
         return
       }
       await gateway.removeSecretKey({

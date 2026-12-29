@@ -20,7 +20,8 @@ BRANCH_PROFILE="${BRANCH_PROFILE_LIFECYCLE_SCRIPT:-${ROOT}/scripts/minikube-prof
 
 # Ambient selectors from the caller's shell must not leak into the fixture.
 unset MINIKUBE_PROFILE BRANCH_PROFILE_PROFILE HOST CONFIRM_DELETE CONFIRM_PROFILE \
-  ARGS KUBECONFIG ALLOWED_CONTEXTS CONTEXT DOCKER_CONTEXT PF_STARTUP_DELAY
+  ARGS KUBECONFIG ALLOWED_CONTEXTS CONTEXT DOCKER_CONTEXT PF_STARTUP_DELAY \
+  PF_OWNER_EXEC_ATTEMPTS PF_OWNER_EXEC_DELAY
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/branch-profile-lifecycle.XXXXXX")"
 tmp="$(cd -- "${tmp}" && pwd -P)"
@@ -268,6 +269,8 @@ case "${verb}" in
   port-forward)
     printf '%s\n' "$$" >>"${state}/pf-pids"
     if [[ -e "${state}/pf-ignores-term" ]]; then trap '' TERM; fi
+    # pf-delay-exec models a launcher whose child has not exec'd kubectl yet.
+    if [[ -e "${state}/pf-delay-exec" ]]; then sleep 1; fi
     # Present exactly "<path>/kubectl <original argv>" to ps(1) and block
     # until signalled; the FIFO is opened read-write so cat never sees EOF.
     exec -a "$0 ${original}" cat 0<>"${state}/pf.fifo"
@@ -390,7 +393,8 @@ reset_state() {
     "${state}/use-context-fails" "${state}/minikube-start-fails" "${state}/get-contexts-fails" \
     "${state}/pf-ignores-term" "${state}/minikube-stop-fails" "${state}/minikube-delete-fails" \
     "${state}/node-label" "${state}/minikube-profile-list-fails" "${state}/docker-info-fails" \
-    "${state}/fail-get-nodes" "${state}/minikube-ip-fails" "${state}/minikube-ip-hang-seconds"
+    "${state}/fail-get-nodes" "${state}/minikube-ip-fails" "${state}/minikube-ip-hang-seconds" \
+    "${state}/pf-delay-exec"
   # By default the branch profile's context is this local Minikube, minikube
   # lists the profile, and its node carries the profile label at the address
   # `minikube ip` reports.
@@ -827,6 +831,21 @@ for name in control-ui control-api external-rest-api; do
 done
 bp stop-pf-after-partial stop-pf
 assert_rc 0 'stop-pf after a partial pf'
+
+# === pf waits for a child that execs kubectl after a launcher delay ==========
+# The stub sleeps 1 s before exec -a. The pause after launch ends well before
+# that, so ownership must wait for the image to become kubectl instead of
+# refusing the launcher's interpreter as a foreign argv.
+reset_state
+: >"${state}/pf-delay-exec"
+bp pf-delayed-exec pf
+assert_rc 0 'pf whose kubectl children exec after a 1 s launcher delay'
+for name in control-ui control-api external-rest-api rpc-proxy; do
+  assert_file "${pids_dir}/${name}.pid" "pf records ${name} after a delayed exec"
+done
+assert_log_count 'port-forward --address=127.0.0.1' 4 'pf starts every forward after a delayed exec'
+bp pf-delayed-exec-cleanup stop-pf
+assert_rc 0 'stop-pf after a delayed-exec pf'
 
 # === pf-health clears its own forwards on exit ================================
 reset_state

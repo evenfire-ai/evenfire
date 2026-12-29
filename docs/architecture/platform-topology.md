@@ -178,7 +178,7 @@ Every service in the repo. Ports are the container ports in `deploy/base/`.
 | **Workflow Recipe Controller**       | `/workflow-recipes`                 | control-plane          | 8082 | Standalone `workflow-recipes` Deployment + Service — a separate process from HCC, own image and SA   |
 | **codex-llm-proxy**                  | `/codex-llm-proxy`                  | control-plane          | 8080 | Broker for Codex subscription model calls (admin 8081, metrics 9090). Execution off by default — see [connect an LLM subscription](../how-to/connect-llm-subscription.md) |
 | **grok-llm-proxy**                   | `/grok-llm-proxy`                   | control-plane          | 8080 | Broker for Grok subscription model calls (admin 8081, metrics 9090). Execution off by default        |
-| **Comm Channel Image**               | `/channel-reader`                   | channels               | —    | Polls TG/Email/Slack, forwards to mcp-host                                                           |
+| **Comm Channel Image**               | `/channel-reader`                   | channels               | —    | Polls TG/Email; takes Slack/Teams hand-offs from workflow-approval-request-reader; forwards to mcp-host                                                           |
 | **workflow-approval-request-reader** | `/workflow-approval-request-reader` | channels               | 8098 | Inbound half of channel approvals — receives provider callbacks, submits decisions                   |
 | **mcp-host**                         | `/mcp-host`                         | mcp-host               | 8080 | LLM orchestration, agent state machine, MCP tool calling                                             |
 | **MCP servers**                      | `/mcp-servers`                      | mcp-server             | 3000 | First-party MCP servers; pods reconciled by HCC from McpServer CRDs                                  |
@@ -235,7 +235,7 @@ Nothing moves until HCC creates explicit allow policies.
 | Boundary                   | Trust Level                                                | Enforcement                                                                                                                 |
 | -------------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | External → rpc-proxy       | Zero trust                                                 | Scoped RS256 bearer JWT (iss/aud/typ/exp/scope/hostRefs), control-api profile ACL                                           |
-| External → gateway         | Channel trust                                              | Bot tokens, allowed sender lists                                                                                            |
+| External → gateway         | Channel trust                                              | Bot tokens, senders who may use the channel                                                                                 |
 | gateway → mcp-host         | Internal trust                                             | NetworkPolicy                                                                                                               |
 | mcp-host → mcp-server      | Context-scoped                                             | NetworkPolicy per (context, server) + identity headers                                                                      |
 | sandbox → mcp-server       | Recipe-scoped                                              | NetworkPolicy per recipe binding                                                                                            |
@@ -695,7 +695,7 @@ The proxy routes traffic to the right internal target only after: the user is au
 
 | Concern             | Channel Path                                    | Desktop App Path                                |
 | ------------------- | ----------------------------------------------- | ----------------------------------------------- |
-| **Auth model**      | Bot tokens + allowed sender lists (per channel) | Scoped RS256 JWT + control-api profile ACL      |
+| **Auth model**      | Bot tokens + senders who may access the channel | Scoped RS256 JWT + control-api profile ACL      |
 | **Traffic pattern** | Polling → HTTP POST (simple)                    | Bidirectional RPC (complex)                     |
 | **Infrastructure**  | Already built and proven                        | Requires rpc-proxy namespace                    |
 | **Latency**         | Direct = minimal hops                           | Proxy adds one hop (acceptable for strong auth) |
@@ -951,7 +951,8 @@ flowchart LR
 ```
 
 > Channel traffic goes **directly** from gateway to mcp-host. It does NOT pass through rpc-proxy.
-> The gateway already has its own auth model (bot tokens + allowed sender lists). All mcp-host runtime
+> The gateway already has its own auth model (bot tokens + senders who may use the channel; see
+> [Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)). All mcp-host runtime
 > routes live under `/v1/runtime/*` and require `x-clerum-edge-*` caller headers; an `Authorization`
 > header on those routes is rejected with 401.
 

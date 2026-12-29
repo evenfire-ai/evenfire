@@ -52,7 +52,6 @@ import type { FilesPageProps } from '@pages/FilesPage.types'
 import type { SandboxUiPageProps } from '@pages/SandboxUiPage.types'
 import { App } from '@/App'
 import type { GfsResourceDeepLinkEnvelope, SandboxUiDeepLinkEnvelope } from '@/App.types'
-import { USER_SCOPE_INVALIDATED } from '@/gfs/__fixtures__/entityChangeFixtures'
 import {
   accessibleResource,
   childView,
@@ -61,6 +60,7 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { GfsWatchEventSource, mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
 import type { DesktopCommandId } from '../../../src/desktopCommands'
 import { GfsClient, type GfsTransport } from '../../../src/gfs/uriHandler'
 import {
@@ -71,6 +71,7 @@ import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
+import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './__fixtures__/sandboxUiMainFake'
 
 // The sandbox-ui main fake runs the real main process; these are the
@@ -456,27 +457,6 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     liveTeamId = targetTeamId
     return true
   })
-  const beginGfsResourceNavigation = vi.fn(
-    (
-      id: number,
-      uri: string,
-      principalGeneration: number,
-      userNavigationGenerationAtActivation: number
-    ): GfsResourceNavigationRequest | null => {
-      if (userNavigationGenerationAtActivation !== 0) return null
-      const intentSequence = beginNavigationIntent()
-      const owner = assignGfsResourceNavigationOwner(controller.workspaceTabs, uri)
-      return {
-        id,
-        uri,
-        ownerTabId: owner.createDestination ? nextWorkspaceTabId() : owner.ownerTabId,
-        createDestination: owner.createDestination,
-        intentSequence,
-        principalGeneration,
-        userNavigationGenerationAtActivation,
-      }
-    }
-  )
   const beginConfirmedGfsResourceNavigation = vi.fn(
     (id: number, uri: string, principalGeneration: number): GfsResourceNavigationRequest | null => {
       const intentSequence = beginNavigationIntent()
@@ -624,6 +604,9 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     navigationIntentSequence,
     beginUserNavigationIntent: vi.fn(beginNavigationIntent),
     isNavigationIntentCurrent: vi.fn(sequence => sequence === navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
@@ -649,7 +632,16 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     selectedAgentRoute: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
+    lastActiveChatTabId: null,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
@@ -658,6 +650,10 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
+    sessionUnion: [],
+    sessionsTableFeed: null,
+    heldAgentRefs: [],
+    mountSessionsTableFeed: () => () => undefined,
     notifications: [],
     toasts: [],
     pendingApprovals: [],
@@ -696,7 +692,6 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     setRuntimeConfigSetupRpcProxyBaseUrl: noop,
     setPendingDesktopEnvironmentSetup: noop,
     setDesktopEnvironmentSetupComplete: noop,
-    beginGfsResourceNavigation,
     beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent,
     activateGfsResourceNavigation,
@@ -958,7 +953,7 @@ describe('App deep-link orchestration', () => {
     const controllerBridge = window.clerum
     Object.assign(window.clerum, {
       shortcuts: rendererBridge.shortcuts,
-      entityChanges: rendererBridge.entityChanges,
+      gfsWatch: rendererBridge.gfsWatch,
       app: rendererBridge.app,
       sandboxUi: { ...(controllerBridge.sandboxUi ?? {}), ...rendererBridge.sandboxUi },
       gfs: { ...(controllerBridge.gfs ?? {}), ...rendererBridge.gfs },
@@ -998,15 +993,13 @@ describe('App deep-link orchestration', () => {
     }
     const service = main.service
     const transportBoundaries = service as unknown as {
-      authClient: { googleLogin: ReturnType<typeof vi.fn> }
+      authClient: { passwordLogin: ReturnType<typeof vi.fn> }
       gfsClient: GfsClient
       bindCurrentChatStore: () => Promise<void>
       updateDesktopGfsUploadState: () => Promise<void>
       migrateLegacyDesktopGfsUploadScopes: () => Promise<void>
-      updateEntityChangeSessionToken: () => void
-      restartEntityChangeStreamForSessionReplacement: () => void
     }
-    transportBoundaries.authClient.googleLogin = vi
+    transportBoundaries.authClient.passwordLogin = vi
       .fn()
       .mockResolvedValueOnce({ token: 'synthetic-session-permission-A', me: userA })
       .mockResolvedValueOnce({ token: 'synthetic-session-permission-B', me: userA })
@@ -1014,8 +1007,6 @@ describe('App deep-link orchestration', () => {
     transportBoundaries.bindCurrentChatStore = vi.fn(async () => undefined)
     transportBoundaries.updateDesktopGfsUploadState = vi.fn(async () => undefined)
     transportBoundaries.migrateLegacyDesktopGfsUploadScopes = vi.fn(async () => undefined)
-    transportBoundaries.updateEntityChangeSessionToken = vi.fn()
-    transportBoundaries.restartEntityChangeStreamForSessionReplacement = vi.fn()
     return { userA, service, transportBoundaries }
   }
 
@@ -1165,9 +1156,12 @@ describe('App deep-link orchestration', () => {
       })
     )
 
+    // A shortcut on the agent already selected reveals its blank chat without
+    // waking the host: only a click on the tab is a choice to wake it.
     act(() => emitCommand?.('composer.focus'))
     expect(currentController.handleSelectChatAgent).toHaveBeenLastCalledWith('alpha', {
       selectLatest: false,
+      wake: false,
     })
   })
 
@@ -5695,23 +5689,19 @@ describe('App deep-link orchestration', () => {
       }
       const service = main.service
       const transports = service as unknown as {
-        authClient: { googleLogin: ReturnType<typeof vi.fn> }
+        authClient: { passwordLogin: ReturnType<typeof vi.fn> }
         gfsClient: GfsClient
         bindCurrentChatStore: () => Promise<void>
         updateDesktopGfsUploadState: () => Promise<void>
         migrateLegacyDesktopGfsUploadScopes: () => Promise<void>
-        updateEntityChangeSessionToken: () => void
-        restartEntityChangeStreamForSessionReplacement: () => void
       }
-      transports.authClient.googleLogin = vi
+      transports.authClient.passwordLogin = vi
         .fn()
         .mockResolvedValueOnce({ token: 'synthetic-lag-session-A', me: userA })
         .mockResolvedValueOnce({ token: 'synthetic-lag-session-B', me: userA })
       transports.bindCurrentChatStore = vi.fn(async () => undefined)
       transports.updateDesktopGfsUploadState = vi.fn(async () => undefined)
       transports.migrateLegacyDesktopGfsUploadScopes = vi.fn(async () => undefined)
-      transports.updateEntityChangeSessionToken = vi.fn()
-      transports.restartEntityChangeStreamForSessionReplacement = vi.fn()
       const rootId = 'a'.repeat(32)
       const sourceId = 'b'.repeat(32)
       const destinationId = 'c'.repeat(32)
@@ -5771,7 +5761,7 @@ describe('App deep-link orchestration', () => {
         requestJson: request as GfsTransport['requestJson'],
         fetchBytes: async () => new ArrayBuffer(0),
       })
-      await service.googleLogin('lag-google-A')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
       const publishedGeneration = service.getSessionGeneration()
       const { getController, view, queryClient } = await mountSessionBackedApp(
         userA,
@@ -5819,7 +5809,12 @@ describe('App deep-link orchestration', () => {
       }
       const gesture = async (expectAdmission: boolean) => {
         if (surface === 'sidebar-dialog') {
+          // Shift+F10 opens the row's menu; Move is one of its actions.
           fireEvent.keyDown(sourceButton(), { key: 'F10', shiftKey: true })
+          const menu = await view.findByRole('menu', { name: `Actions for ${sourceName}` })
+          const moveItem = await within(menu).findByRole('menuitem', { name: 'Move to' })
+          await waitFor(() => expect(isMenuItemEnabled(moveItem)).toBe(true))
+          fireEvent.click(moveItem)
           const dialog = await view.findByRole('dialog', { name: `Move file ${sourceName}` })
           fireEvent.click(await within(dialog).findByRole('button', { name: 'Target' }))
           fireEvent.click(within(dialog).getByRole('button', { name: 'Move here (Target)' }))
@@ -5844,7 +5839,7 @@ describe('App deep-link orchestration', () => {
         await settleBridge()
       }
       try {
-        await service.googleLogin('lag-google-B')
+        await service.passwordLogin('user-b@example.test', 'synthetic-password')
         const authoritativeGeneration = service.getSessionGeneration()
         expect(authoritativeGeneration).toBeGreaterThan(publishedGeneration)
         expect(getController().sessionGeneration).toBe(publishedGeneration)
@@ -5879,16 +5874,21 @@ describe('App deep-link orchestration', () => {
 
   it('R6-M4 ignores an outgoing preview refresh 401 after replacement publication', async () => {
     const { userA, service } = installSameIdentityLoginFixture()
-    await service.googleLogin('fixture-google-A')
-    let dispatch: ((event: unknown) => void) | null = null
-    window.clerum.entityChanges = {
-      subscribe: vi.fn(async handler => {
-        dispatch = handler as (event: unknown) => void
-        return vi.fn(async () => undefined)
-      }),
-    }
-    const { getController, queryClient } = await mountSessionBackedApp(userA, desktopQueryClient)
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const uri = 'gfs://main/' + 'c'.repeat(32)
+    const fileKey = mainDriveKey('file', 'c'.repeat(32))
+    // This suite stubs `fetch`; the watch client behind the events talks to its
+    // own loopback server through the real one.
+    const watchEvents = new GfsWatchEventSource()
+    const suiteFetch = globalThis.fetch
+    globalThis.fetch = (input, init) =>
+      watchEvents.baseUrl && String(input).startsWith(watchEvents.baseUrl)
+        ? producerHttpFetch(input, init)
+        : suiteFetch(input, init)
+    await watchEvents.start([fileKey])
+    const watch = watchEvents.connectRenderer()
+    window.clerum.gfsWatch = watch.bridge
+    const { getController, queryClient } = await mountSessionBackedApp(userA, desktopQueryClient)
     let rejectResolve!: (error: Error) => void
     const pending = new Promise<never>((_resolve, reject) => {
       rejectResolve = reject
@@ -5901,7 +5901,6 @@ describe('App deep-link orchestration', () => {
     const resolve = vi
       .fn()
       .mockResolvedValue(resource)
-      .mockResolvedValueOnce(resource)
       .mockResolvedValueOnce(resource)
       .mockImplementationOnce(() => pending)
     window.clerum.gfs.resolve = resolve
@@ -5917,15 +5916,17 @@ describe('App deep-link orchestration', () => {
     )
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(queryClient.isFetching()).toBe(0))
-    await waitFor(() => expect(dispatch).toBeTypeOf('function'))
-    act(() => dispatch?.({ ...USER_SCOPE_INVALIDATED }))
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(watch.opens).toBe(1))
+    await act(async () => {
+      await watchEvents.changed([fileKey])
+    })
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
     expect(queryClient.isFetching()).toBe(0)
-    await service.googleLogin('fixture-google-B')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
     await act(async () => {
       await getController().loadSession({ preserveNav: true })
     })
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(3))
     const generation = service.getSessionGeneration()
     const scope = getController().runtimeConfigState!.envKey + ':user-a:team-a'
     const key = desktopQueryKeys.gfsAffordances(scope, 'c'.repeat(32), 'main', generation)
@@ -5949,6 +5950,8 @@ describe('App deep-link orchestration', () => {
     expect(preview?.preview?.unavailable).not.toBe(true)
     expect(preview?.title).toBe('Captured.png')
     queryClient.clear()
+    await watchEvents.stop()
+    globalThis.fetch = suiteFetch
   })
 
   it.each([false, true])(
@@ -6009,7 +6012,7 @@ describe('App deep-link orchestration', () => {
         requestJson: request as GfsTransport['requestJson'],
         fetchBytes: async () => new ArrayBuffer(0),
       })
-      await service.googleLogin('fixture-google-A')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
       const generationN = service.getSessionGeneration()
       const { getController, queryClient, view } = await mountSessionBackedApp(
         userA,
@@ -6037,7 +6040,7 @@ describe('App deep-link orchestration', () => {
       try {
         await waitFor(() => expect(sourceParentTokens).toEqual(['synthetic-session-permission-A']))
         expect(view.getByTestId('gfs-session-access').textContent).toBe('active')
-        const replacement = await service.googleLogin('fixture-google-B')
+        const replacement = await service.passwordLogin('user-b@example.test', 'synthetic-password')
         expect(replacement.me).toBe(userA)
         const generationNext = service.getSessionGeneration()
         expect(generationNext).toBeGreaterThan(generationN)
@@ -6131,8 +6134,6 @@ describe('App deep-link orchestration', () => {
       tokenStore: { setSessionToken: (token: string, envKey: string) => Promise<void> }
       switchTeam: (teamId: string) => ReturnType<typeof main.service.switchTeam>
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-      updateEntityChangeSessionToken: (token: string | null) => void
-      restartEntityChangeStreamForSessionReplacement: () => void
     }
     sessionAuthority.sessionGeneration = 7
     sessionAuthority.sessionToken = 'session-a'
@@ -6143,8 +6144,6 @@ describe('App deep-link orchestration', () => {
     sessionAuthority.authClient.getMe = vi.fn(async () => userInTeamB)
     sessionAuthority.tokenStore.setSessionToken = vi.fn(async () => undefined)
     sessionAuthority.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => undefined)
-    sessionAuthority.updateEntityChangeSessionToken = vi.fn()
-    sessionAuthority.restartEntityChangeStreamForSessionReplacement = vi.fn()
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
     main.setSessionInvalidationCleanup(() => ({
@@ -6271,8 +6270,6 @@ describe('App deep-link orchestration', () => {
       tokenStore: { setSessionToken: (token: string, envKey: string) => Promise<void> }
       switchTeam: (teamId: string) => ReturnType<typeof main.service.switchTeam>
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-      updateEntityChangeSessionToken: (token: string | null) => void
-      restartEntityChangeStreamForSessionReplacement: () => void
     }
     sessionAuthority.sessionGeneration = 7
     sessionAuthority.sessionToken = 'session-a'
@@ -6283,8 +6280,6 @@ describe('App deep-link orchestration', () => {
     sessionAuthority.authClient.getMe = vi.fn(async () => userInTeamB)
     sessionAuthority.tokenStore.setSessionToken = vi.fn(async () => undefined)
     sessionAuthority.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => undefined)
-    sessionAuthority.updateEntityChangeSessionToken = vi.fn()
-    sessionAuthority.restartEntityChangeStreamForSessionReplacement = vi.fn()
     const appQueue = new SandboxUiDeepLinkQueue()
     main.useDeepLinkQueues(appQueue, gfsQueue, mainNavigationGeneration)
     main.setSessionInvalidationCleanup(() => ({
@@ -8370,7 +8365,7 @@ describe('App deep-link orchestration', () => {
         }
       }) as GfsTransport['requestJson'],
     })
-    await service.googleLogin('fixture-google-A')
+    await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const issuedN = service.getSessionGeneration()
     const { getController, queryClient, view } = await mountSessionBackedApp(
       userA,
@@ -8433,7 +8428,7 @@ describe('App deep-link orchestration', () => {
     expect(capturedSnapshot).toBe(issuedN)
     // A later server edit advances the resource after the old Move committed.
     serverVersion = 30
-    await service.googleLogin('fixture-google-B')
+    await service.passwordLogin('user-b@example.test', 'synthetic-password')
     const issuedNext = service.getSessionGeneration()
     expect(issuedNext).toBeGreaterThan(issuedN)
     await act(async () => {

@@ -6,9 +6,9 @@ import { createAdminRouter as createAuthenticatedAdminRouter } from '../src/rout
 
 const svc = vi.hoisted(() => ({
   adminDeleteTeam: vi.fn(),
-  adminDeleteUser: vi.fn(),
   createInvitation: vi.fn(),
   createInvitationForTeams: vi.fn(),
+  createPasswordSetupInvitationForUser: vi.fn(),
   createTeam: vi.fn(),
   findMembership: vi.fn(),
   getAdminUserContext: vi.fn(),
@@ -22,6 +22,10 @@ const svc = vi.hoisted(() => ({
   listUsersByAgent: vi.fn(),
   listUsersByContext: vi.fn(),
   listUsers: vi.fn(),
+  listAllTeams: vi.fn(),
+  listAllPendingInvitationsAdmin: vi.fn(),
+  listTeamAgentsByTeam: vi.fn(),
+  listTeamContextsByTeam: vi.fn(),
   listMembers: vi.fn(),
   listPendingInvitationsForTeam: vi.fn(),
   listTeams: vi.fn(),
@@ -53,7 +57,15 @@ vi.mock('../src/services/directory/index.js', () => ({
   DesktopUserRetirementError: serviceErrors.DesktopUserRetirementError,
 }))
 
+vi.mock('../src/services/directory/agentAccess.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/directory/agentAccess.js')>()),
+  countActiveUsersWithoutAgent: async () => 0,
+}))
+
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
+// User ids in the path are UUIDs: the admin users router refuses any other value.
+const USER_1 = '66666666-6666-4666-8666-666666666601'
+const USER_MISSING = '66666666-6666-4666-8666-666666666602'
 
 function createAdminRouter(gateway: K8sGateway) {
   const router = express.Router()
@@ -122,11 +134,13 @@ describe('routes/profileAdmin', () => {
     app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
 
     await request(app).get('/admin/users?q=test').expect(200)
+    // R5-3: the lookup list includes retired users, so a stored id still resolves to a name.
+    expect(svc.listUsers).toHaveBeenCalledWith('test', { includeRetired: true })
     await request(app)
-      .put('/admin/users/u1/contexts')
+      .put(`/admin/users/${USER_1}/contexts`)
       .send({ contextIds: ['ctx-a'] })
       .expect(200)
-    await request(app).get('/admin/users/u1/contexts').expect(200)
+    await request(app).get(`/admin/users/${USER_1}/contexts`).expect(200)
     await request(app)
       .put('/admin/teams/t1/contexts')
       .send({ contextIds: ['ctx-a'] })
@@ -173,7 +187,9 @@ describe('routes/profileAdmin', () => {
   })
 
   it('rejects Control UI member invitations when an active member already uses the email', async () => {
-    svc.listUsers.mockResolvedValue([{ id: 'user-1', email: 'existing@example.com' }])
+    svc.listUsers.mockResolvedValue([
+      { id: 'user-1', email: 'existing@example.com', lifecycleState: 'active' },
+    ])
 
     const app = express()
     app.use(express.json())
@@ -191,7 +207,73 @@ describe('routes/profileAdmin', () => {
       memberId: 'user-1',
       email: 'existing@example.com',
     })
+    // A retired row still holds its address, so the guard asks for it too.
+    expect(svc.listUsers).toHaveBeenCalledWith('existing@example.com', { includeRetired: true })
     expect(svc.createInvitationForTeams).not.toHaveBeenCalled()
+  })
+
+  const INVITATION_ROUTES = [
+    { route: '/admin/invitations', create: 'createInvitationForTeams' },
+    { route: '/admin/teams/t1/invitations', create: 'createInvitation' },
+  ] as const
+
+  it.each(INVITATION_ROUTES)(
+    'refuses $route for a removed member with member_email_retired and no member to open',
+    async ({ route, create }) => {
+      svc.listUsers.mockResolvedValue([
+        { id: 'user-9', email: 'removed@example.com', lifecycleState: 'retired' },
+      ])
+
+      const app = express()
+      app.use(express.json())
+      app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
+
+      const res = await request(app)
+        .post(route)
+        .send({ name: 'Removed Member', email: 'Removed@Example.com', role: 'member' })
+        .expect(409)
+
+      expect(res.body).toEqual({
+        error: 'member_email_retired',
+        message: "This email belongs to a removed member and can't be invited again.",
+        email: 'removed@example.com',
+      })
+      expect(svc.listUsers).toHaveBeenCalledWith('removed@example.com', { includeRetired: true })
+      expect(svc[create]).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rejects a team invitation when an active member already uses the email', async () => {
+    svc.listUsers.mockResolvedValue([
+      { id: 'user-1', email: 'existing@example.com', lifecycleState: 'active' },
+    ])
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
+
+    const res = await request(app)
+      .post('/admin/teams/t1/invitations')
+      .send({ name: 'Existing Member', email: 'existing@example.com', role: 'member' })
+      .expect(409)
+
+    expect(res.body).toMatchObject({ error: 'member_email_exists', memberId: 'user-1' })
+    expect(svc.createInvitation).not.toHaveBeenCalled()
+  })
+
+  it('refuses password setup resend for an OIDC-linked account with 409 oidc_linked', async () => {
+    svc.createPasswordSetupInvitationForUser.mockResolvedValue({ error: 'oidc_linked' })
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
+
+    const res = await request(app)
+      .post(`/admin/users/${USER_1}/invitations/password-setup/resend`)
+      .expect(409)
+
+    expect(res.body).toEqual({ error: 'oidc_linked' })
+    expect(svc.createPasswordSetupInvitationForUser).toHaveBeenCalledWith(USER_1)
   })
 
   it('returns deleted context history for admin user and team views', async () => {
@@ -209,7 +291,7 @@ describe('routes/profileAdmin', () => {
     app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
 
     await request(app)
-      .get('/admin/users/u1/contexts')
+      .get(`/admin/users/${USER_1}/contexts`)
       .expect(200)
       .expect({ userId: 'u1', contextIds: ['ctx-live'], deletedContextIds: ['ctx-old'] })
     await request(app)
@@ -233,11 +315,15 @@ describe('routes/profileAdmin', () => {
     app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
 
     await request(app)
-      .put('/admin/users/u1/contexts')
+      .put(`/admin/users/${USER_1}/contexts`)
       .send({ contextIds: ['ctx-live', 'ctx-stale-submit'] })
       .expect(200)
       .expect({ userId: 'u1', contextIds: ['ctx-live'], deletedContextIds: ['ctx-old'] })
-    expect(svc.setUserContexts).toHaveBeenCalledWith('u1', ['ctx-live', 'ctx-old'], TEST_ADMIN_SUB)
+    expect(svc.setUserContexts).toHaveBeenCalledWith(
+      USER_1,
+      ['ctx-live', 'ctx-old'],
+      TEST_ADMIN_SUB
+    )
   })
 
   it('returns a structured 503 when context reconciliation is unavailable', async () => {
@@ -249,7 +335,7 @@ describe('routes/profileAdmin', () => {
     app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
 
     await request(app)
-      .get('/admin/users/u1/contexts')
+      .get(`/admin/users/${USER_1}/contexts`)
       .expect(503)
       .expect({ error: 'context_reconciliation_unavailable' })
   })
@@ -272,7 +358,7 @@ describe('routes/profileAdmin', () => {
       .send({ role: 'bad-role' })
       .expect(400)
     await request(app).put('/admin/teams/t1/name').send({ name: ' ' }).expect(400)
-    await request(app).put('/admin/users/u1/context').send({ email: 'a@b.com' }).expect(404)
+    await request(app).put(`/admin/users/${USER_1}/context`).send({ email: 'a@b.com' }).expect(404)
     await request(app).put('/admin/teams/t1/name').send({ name: 'new' }).expect(404)
   })
 
@@ -326,7 +412,7 @@ describe('routes/profileAdmin', () => {
     app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
 
     await request(app)
-      .put('/admin/users/u1/context')
+      .put(`/admin/users/${USER_1}/context`)
       .send({
         email: 'member@example.com',
         name: 'Member Name',
@@ -342,7 +428,7 @@ describe('routes/profileAdmin', () => {
       .expect(200)
 
     expect(svc.updateAdminUserContext).toHaveBeenCalledWith(
-      'u1',
+      USER_1,
       'member@example.com',
       'Member Name',
       {
@@ -405,7 +491,7 @@ describe('routes/profileAdmin', () => {
     unauthenticated.use(express.json())
     unauthenticated.use(createAuthenticatedAdminRouter(gatewayStub as unknown as K8sGateway))
     await request(unauthenticated)
-      .delete('/admin/users/u1')
+      .delete(`/admin/users/${USER_1}`)
       .set('Idempotency-Key', 'admin-delete-unauthenticated')
       .send({ reason: 'policy retirement' })
       .expect(401, { error: 'Unauthorized' })
@@ -424,24 +510,24 @@ describe('routes/profileAdmin', () => {
 
     svc.retireDesktopUser.mockResolvedValueOnce({ id: 'u1', outcome: 'retired' })
     const ok = await request(app)
-      .delete('/admin/users/u1')
+      .delete(`/admin/users/${USER_1}`)
       .set('Idempotency-Key', 'admin-delete-1')
       .send({ reason: 'policy retirement' })
       .expect(200)
     expect(ok.body).toEqual({ deleted: true, id: 'u1' })
     expect(svc.retireDesktopUser).toHaveBeenCalledWith(
       { kind: 'control_admin', controlAdminId: TEST_ADMIN_SUB },
-      'u1',
+      USER_1,
       'policy retirement',
       'admin-delete-1',
       'request-admin-route'
     )
 
-    const missingReason = await request(app).delete('/admin/users/u1').expect(400)
+    const missingReason = await request(app).delete(`/admin/users/${USER_1}`).expect(400)
     expect(missingReason.body).toEqual({ error: 'reason_required' })
 
     const missingKey = await request(app)
-      .delete('/admin/users/u1')
+      .delete(`/admin/users/${USER_1}`)
       .send({ reason: 'policy retirement' })
       .expect(400)
     expect(missingKey.body).toEqual({ error: 'idempotency_key_required' })
@@ -450,7 +536,7 @@ describe('routes/profileAdmin', () => {
       new serviceErrors.DesktopUserRetirementError('not_found')
     )
     await request(app)
-      .delete('/admin/users/missing')
+      .delete(`/admin/users/${USER_MISSING}`)
       .set('Idempotency-Key', 'admin-delete-not-found')
       .send({ reason: 'policy retirement' })
       .expect(404, { error: 'not_found' })
@@ -459,9 +545,29 @@ describe('routes/profileAdmin', () => {
       new serviceErrors.DesktopUserRetirementError('idempotency_conflict')
     )
     await request(app)
-      .delete('/admin/users/u1')
+      .delete(`/admin/users/${USER_1}`)
       .set('Idempotency-Key', 'admin-delete-conflict')
       .send({ reason: 'policy retirement' })
       .expect(409, { error: 'idempotency_conflict' })
+  })
+
+  it('keeps the Users page roster active-only: the overview lists users with the default filter', async () => {
+    svc.listAllTeams.mockResolvedValue([])
+    svc.listUsers.mockResolvedValue([{ id: 'u1', email: 'u@example.com' }])
+    svc.listAllPendingInvitationsAdmin.mockResolvedValue([])
+    svc.listTeamAgentsByTeam.mockResolvedValue({})
+    svc.listTeamContextsByTeam.mockResolvedValue({})
+    ;(gatewayStub.listResource as any).mockResolvedValue([])
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
+
+    const res = await request(app).get('/admin/profile-admin/overview').expect(200)
+
+    // Positive: the roster reached the response; negative: no includeRetired option.
+    expect(res.body.users).toEqual([{ id: 'u1', email: 'u@example.com' }])
+    expect(svc.listUsers).toHaveBeenCalledTimes(1)
+    expect(svc.listUsers.mock.calls[0]).toEqual([''])
   })
 })

@@ -12,6 +12,7 @@ import { mergeAccessSummaries, sortAccessPrincipals } from './connectorAccess'
 import {
   buildContextUpdatePayload,
   contextMutationError,
+  isContextVersionUnavailable,
   unknownMcpServerNames,
 } from './contextMutation'
 
@@ -256,7 +257,7 @@ export function connectorAccessMutationError(error: unknown, fallback: string): 
   if ((error as { status?: unknown } | null)?.status === 409) {
     return 'This connector’s access changed since it was loaded. Reload the page and try again.'
   }
-  if (error instanceof Error && /required version is unavailable/i.test(error.message)) {
+  if (isContextVersionUnavailable(error)) {
     return 'This connector’s access is missing a server version. Reload the page and try again.'
   }
   return contextMutationError(error, fallback)

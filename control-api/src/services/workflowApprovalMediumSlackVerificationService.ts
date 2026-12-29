@@ -1,8 +1,22 @@
+import { isDeepStrictEqual } from 'node:util'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
+import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
-import { getTeamAgents, getUserAgents, listTeams } from './directory/index.js'
+import {
+  type CommunicationChannelAccessResult,
+  checkCommunicationChannelAccess,
+  loadCommunicationChannelAccessSubject,
+  readCommunicationChannelAccessResult,
+} from './communicationChannelAccess.js'
+import { readCommunicationChannelOrNull } from './communicationChannelReader.js'
+import { getUserAgents } from './directory/index.js'
+import { extractK8sStatus } from './resourceServiceHelpers.js'
 import { secretKeyNames } from './secretKeyNames.js'
+import { slackAuthTest } from './slackAuthTest.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
+
+const log = rootLogger.child({ service: 'workflow_approval_medium_slack' })
 
 type CommunicationChannelResource = {
   metadata?: {
@@ -31,11 +45,6 @@ type SlackGroup = {
   confirmedAt?: string
 }
 
-type CommunicationChannelAccess = {
-  users: string[]
-  teams: string[]
-}
-
 export type SlackApprovalTarget = {
   id: string
   medium: 'slack'
@@ -48,11 +57,6 @@ export type SlackApprovalTarget = {
   providerWorkspaceId: string | null
   replyOnlyWhenMentioned: boolean
   status: 'ready'
-}
-
-type UserSlackTargetAccess = {
-  agentNames: Set<string>
-  teamIds: Set<string>
 }
 
 export type SlackIdentity = {
@@ -101,14 +105,6 @@ function normalizeSlackGroups(value: unknown): SlackGroup[] {
     .filter((group): group is SlackGroup => !!group)
 }
 
-function normalizeChannelAccess(value: unknown): CommunicationChannelAccess {
-  const access = value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
-  return {
-    users: normalizeStringArray(access.users),
-    teams: normalizeStringArray(access.teams),
-  }
-}
-
 function slackSettings(channel: CommunicationChannelResource): Record<string, unknown> {
   return channel.spec?.slackSettings &&
     typeof channel.spec.slackSettings === 'object' &&
@@ -127,40 +123,20 @@ function workspaceIdForChannel(channel: CommunicationChannelResource): string | 
   return null
 }
 
-function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
+/**
+ * Whether a channel serves Slack: a non-empty `spec.slack`, or any Slack
+ * setting present. Wider than the admin route's provider test, which ignores a
+ * channel holding only Slack settings, the deprecated `replyOnlyWhenMentioned`
+ * included. The one-app-per-channel startup report
+ * (`runSlackSharedWorkspaceStartupCheck`) uses this test, so a channel that
+ * verification accepts is always counted.
+ */
+export function hasSlackProviderEnabled(channel: CommunicationChannelResource): boolean {
   if (normalizeSlackGroups(channel.spec?.slack).length > 0) return true
   const settings = slackSettings(channel)
   return ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'].some(
     key => settings[key] !== undefined
   )
-}
-
-async function loadSlackTargetAccess(userId: string): Promise<UserSlackTargetAccess> {
-  const [directAgents, teams] = await Promise.all([getUserAgents(userId), listTeams(userId, '')])
-  const teamItems = Array.isArray(teams.items) ? teams.items : []
-  const teamIds = new Set(teamItems.map(team => String(team.id)).filter(Boolean))
-  const agentNames = new Set(directAgents.agentNames)
-  await Promise.all(
-    [...teamIds].map(async teamId => {
-      const teamAgents = await getTeamAgents(teamId)
-      for (const agentName of teamAgents.agentNames) {
-        agentNames.add(agentName)
-      }
-    })
-  )
-  return { agentNames, teamIds }
-}
-
-function userCanAccessChannel(
-  channel: CommunicationChannelResource,
-  userId: string,
-  access: UserSlackTargetAccess
-): boolean {
-  const hostRef = optionalString(channel.spec?.hostRef)
-  if (!hostRef || !access.agentNames.has(hostRef)) return false
-  const channelAccess = normalizeChannelAccess(channel.spec?.access)
-  if (channelAccess.users.includes(userId)) return true
-  return channelAccess.teams.some(teamId => access.teamIds.has(teamId))
 }
 
 function botHandleForChannel(channel: CommunicationChannelResource): string | null {
@@ -205,8 +181,8 @@ export async function listSlackApprovalTargets(params: {
   gateway: K8sGateway
   userId: string
 }): Promise<{ items: SlackApprovalTarget[] }> {
-  const access = await loadSlackTargetAccess(params.userId)
-  if (access.agentNames.size === 0) return { items: [] }
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (subject.agentNames.size === 0) return { items: [] }
   const channels = (await params.gateway.listResource(
     'communicationchannels',
     '*'
@@ -220,7 +196,15 @@ export async function listSlackApprovalTargets(params: {
   // reads to the caller's own channels.
   const candidates = channels.flatMap(channel => {
     const target = projectTarget(channel)
-    if (!target || !userCanAccessChannel(channel, params.userId, access)) return []
+    if (
+      !target ||
+      checkCommunicationChannelAccess(channel.spec, subject, {
+        medium: 'slack',
+        providerScopeId: target.providerWorkspaceId,
+      }) !== null
+    ) {
+      return []
+    }
     return [{ channel, target }]
   })
 
@@ -239,8 +223,14 @@ export async function listSlackApprovalTargets(params: {
         keysBySecret.set(
           cacheKey,
           secretKeyNames(params.gateway, secretName, target.channelNamespace).catch(error => {
-            console.warn(
-              `[WorkflowApprovalMedium] Slack target hidden: cannot read Secret "${cacheKey}": ${error instanceof Error ? error.message : String(error)}`
+            log.warn(
+              {
+                event: 'slack_target_secret_unreadable',
+                secret: cacheKey,
+                // A K8s ApiException's raw message carries the response headers.
+                err: safeErrorLogMessage(error),
+              },
+              'Slack target hidden: cannot read its Secret'
             )
             return []
           })
@@ -269,11 +259,67 @@ export async function listSlackApprovalTargets(params: {
   return { items }
 }
 
+/**
+ * The workspace of a channel that has none configured: the team Slack's
+ * `auth.test` reports for the channel's bot token. Throws
+ * `slack_workspace_unavailable` when the Secret or its token is missing or
+ * Slack does not answer with a workspace id; any other Secret read error is
+ * thrown as is.
+ */
+async function readSlackChannelWorkspace(
+  gateway: K8sGateway,
+  channel: CommunicationChannelResource,
+  target: SlackApprovalTarget
+): Promise<string> {
+  const ref = `${target.channelNamespace}/${target.channelName}`
+  const unavailable = (reason: string, err?: unknown): Error => {
+    log.warn(
+      {
+        event: 'slack_link_session_workspace_unavailable',
+        communicationChannelRef: ref,
+        reason,
+        ...(err === undefined ? {} : { err: safeErrorLogMessage(err) }),
+      },
+      'Slack link session not created: the channel workspace could not be read'
+    )
+    return new Error('slack_workspace_unavailable')
+  }
+  const secretName = optionalString(channel.spec?.credentialsSecretRef?.name)
+  if (!secretName) throw unavailable('bot_token_missing')
+  let secret: { data?: Record<string, string> }
+  try {
+    secret = (await gateway.getSecret(secretName, target.channelNamespace)) as typeof secret
+  } catch (err) {
+    if (extractK8sStatus(err) === 404) throw unavailable('bot_token_missing')
+    throw err
+  }
+  const encoded = secret.data?.['slack-bot-token']
+  const botToken = encoded ? Buffer.from(encoded, 'base64').toString('utf8').trim() : ''
+  if (!botToken) throw unavailable('bot_token_missing')
+  let auth: Awaited<ReturnType<typeof slackAuthTest>>
+  try {
+    auth = await slackAuthTest(botToken)
+  } catch (err) {
+    throw unavailable('auth_test_network_error', err)
+  }
+  if (!auth.ok) throw unavailable(auth.providerError)
+  if (!auth.teamId || !SLACK_WORKSPACE_ID_RE.test(auth.teamId)) {
+    throw unavailable('invalid_team_id')
+  }
+  return auth.teamId
+}
+
+/**
+ * The Slack target a link session is issued for. A channel without a
+ * configured workspace gets the workspace of its bot token, read with
+ * `auth.test`; when it cannot be read, no session is issued
+ * (`slack_workspace_unavailable`).
+ */
 export async function resolveSlackProviderEventTarget(params: {
   gateway: K8sGateway
   userId: string
   targetId: string
-}): Promise<SlackApprovalTarget> {
+}): Promise<SlackApprovalTarget & { providerWorkspaceId: string }> {
   const decoded = decodeSlackTargetId(params.targetId)
   const channel = (await params.gateway.getResource(
     'communicationchannels',
@@ -282,35 +328,54 @@ export async function resolveSlackProviderEventTarget(params: {
   )) as CommunicationChannelResource
   const target = projectTarget(channel)
   if (!target) throw new Error('slack_target_not_ready')
-  const access = await loadSlackTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'slack',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('slack_target_not_found')
   }
   if (target.id !== params.targetId) throw new Error('slack_target_not_found')
-  return target
+  if (target.providerWorkspaceId) {
+    return { ...target, providerWorkspaceId: target.providerWorkspaceId }
+  }
+  const providerWorkspaceId = await readSlackChannelWorkspace(params.gateway, channel, target)
+  // Only now is the workspace known, so an exclusion from it is checked here.
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'slack',
+      providerScopeId: providerWorkspaceId,
+    }) !== null
+  ) {
+    throw new Error('slack_target_not_found')
+  }
+  return { ...target, providerWorkspaceId }
 }
 
-export async function userCanAccessSlackCommunicationChannel(params: {
+export async function readSlackCommunicationChannelAccess(params: {
   gateway: K8sGateway
   userId: string
   hostRef: string
   channelName: string
   channelNamespace: string
-}): Promise<boolean> {
-  let channel: CommunicationChannelResource
-  try {
-    channel = (await params.gateway.getResource(
-      'communicationchannels',
-      params.channelName,
-      params.channelNamespace
-    )) as CommunicationChannelResource
-  } catch {
-    return false
-  }
+  providerScopeId: string | null
+}): Promise<CommunicationChannelAccessResult> {
+  const channel = await readCommunicationChannelOrNull<CommunicationChannelResource>({
+    gateway: params.gateway,
+    channelName: params.channelName,
+    channelNamespace: params.channelNamespace,
+  })
+  if (!channel) return { allowed: false, accessRefusal: null }
   const target = projectTarget(channel)
-  if (!target || target.agentName !== params.hostRef) return false
-  const access = await loadSlackTargetAccess(params.userId)
-  return userCanAccessChannel(channel, params.userId, access)
+  if (!target || target.agentName !== params.hostRef) {
+    return { allowed: false, accessRefusal: null }
+  }
+  return readCommunicationChannelAccessResult(channel.spec, params.userId, {
+    medium: 'slack',
+    providerScopeId: params.providerScopeId,
+  })
 }
 
 export async function resolveSlackCommunicationChannelTarget(params: {
@@ -326,13 +391,30 @@ export async function resolveSlackCommunicationChannelTarget(params: {
   )) as CommunicationChannelResource
   const target = projectTarget(channel)
   if (!target) throw new Error('slack_target_not_ready')
-  const access = await loadSlackTargetAccess(params.userId)
-  if (!userCanAccessChannel(channel, params.userId, access)) {
+  const subject = await loadCommunicationChannelAccessSubject(params.userId)
+  if (
+    checkCommunicationChannelAccess(channel.spec, subject, {
+      medium: 'slack',
+      providerScopeId: target.providerWorkspaceId,
+    }) !== null
+  ) {
     throw new Error('slack_target_not_found')
   }
   return target
 }
 
+/**
+ * Stores the confirmed conversation on the channel. The item built here keeps the
+ * `confirmedAt` of the stored item when it has one. The function returns no
+ * mutation when the built item equals the stored one apart from `confirmedAt` and
+ * the settings are equal. That skip never applies to an item read from a cluster:
+ * the `spec.slack[]` item schema (charts/clerum-crds/crds/communicationchannel.yaml)
+ * does not declare `confirmedByUserId` or `confirmedAt`, so the API server prunes
+ * both. The stored item never carries `confirmedByUserId`, never equals the item
+ * built here, and a replace is sent on every confirmation. When those two fields
+ * are the only difference from the stored spec, that replace leaves the stored
+ * spec unchanged once pruned.
+ */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
   target: SlackApprovalTarget,
@@ -373,7 +455,21 @@ export async function addSlackTargetAssociation(
         ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
         userIds: [...userIds],
         confirmedByUserId: identity.userId,
-        confirmedAt,
+        confirmedAt: existing?.confirmedAt ?? confirmedAt,
+      }
+      const nextSettings = {
+        ...settings,
+        workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
+      }
+      if (
+        existing &&
+        isDeepStrictEqual(
+          { ...nextGroup, confirmedAt: undefined },
+          { ...existing, confirmedAt: undefined }
+        ) &&
+        isDeepStrictEqual(nextSettings, settings)
+      ) {
+        return null
       }
       if (existingIndex >= 0) {
         nextGroups[existingIndex] = nextGroup
@@ -383,10 +479,7 @@ export async function addSlackTargetAssociation(
       return {
         spec: {
           ...spec,
-          slackSettings: {
-            ...settings,
-            workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
-          },
+          slackSettings: nextSettings,
           slack: nextGroups,
         },
       }
@@ -444,16 +537,19 @@ export async function removeSlackAssociations(params: {
   }
 }
 
+/**
+ * The Profile targets of each Slack account: the target of the account's
+ * External channel (`communication_channel_ref`), when the user can still see
+ * it. A row the email link projected carries no provider user in the
+ * channel's `spec.slack[].userIds`, so the ref, not that list, decides; a
+ * deleted channel leaves no target.
+ */
 export async function attachSlackTargetsToAccounts(
   gateway: K8sGateway,
   userId: string,
   accounts: VerifiedMediumAccount[]
 ): Promise<Array<VerifiedMediumAccount & { targets?: SlackApprovalTarget[] }>> {
   const targets = await listSlackApprovalTargets({ gateway, userId })
-  const channels = (await gateway.listResource(
-    'communicationchannels',
-    '*'
-  )) as CommunicationChannelResource[]
   const targetByName = new Map(
     targets.items.map(target => [`${target.channelNamespace}/${target.channelName}`, target])
   )
@@ -466,24 +562,12 @@ export async function attachSlackTargetsToAccounts(
     ) {
       return account.medium === 'slack' ? { ...account, targets: [] } : account
     }
-    const matched: SlackApprovalTarget[] = []
-    for (const channel of channels) {
-      const key = `${optionalString(channel.metadata?.namespace)}/${optionalString(channel.metadata?.name)}`
-      const target = targetByName.get(key)
-      if (!target) continue
-      if (account.communicationChannelRef && account.communicationChannelRef !== key) continue
-      const groups = normalizeSlackGroups(channel.spec?.slack)
-      const group = groups.find(
-        group =>
-          optionalString(group.channelId) === account.providerChannelId &&
-          optionalString(group.workspaceId) === account.providerWorkspaceId &&
-          (group.userIds ?? []).includes(account.providerUserId)
-      )
-      if (group) matched.push(target)
-    }
+    const target = account.communicationChannelRef
+      ? targetByName.get(account.communicationChannelRef)
+      : undefined
     return {
       ...account,
-      targets: matched,
+      targets: target ? [target] : [],
     }
   })
 }

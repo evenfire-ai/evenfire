@@ -2,7 +2,12 @@
  * TaskLifecycle — single-writer service for task state transitions.
  */
 import { EventEmitter } from 'events'
+import { logger } from '../logger'
 import type { Task } from '../queue/types'
+import {
+  allowlistProviderIdentity,
+  workspaceOrTargetKeyForIdentity,
+} from '../workflow/channelIdentity'
 import {
   CanonicalReason,
   LEGAL_TRANSITIONS,
@@ -55,12 +60,16 @@ export class TaskLifecycle extends EventEmitter {
   register(task: Task): void {
     const existing = this.records.get(task.id)
     if (existing) {
-      console.warn(
-        `[TaskLifecycle] duplicate registration suppressed — id already registered: ${task.id} (status=${existing.status})`
+      logger.warn(
+        { component: 'TaskLifecycle', taskId: task.id, status: existing.status },
+        'duplicate registration suppressed'
       )
       return
     }
     const now = new Date()
+    const providerIdentity = allowlistProviderIdentity(task.sourceMessage?.providerIdentity) ?? null
+    const linkedUserId =
+      task.admittedLinkedUserId ?? task.sourceMessage?.admittedLinkedUserId ?? null
     const record: TaskRecord = {
       id: task.id,
       status: 'pending',
@@ -69,12 +78,22 @@ export class TaskLifecycle extends EventEmitter {
       submittedBy: task.sourceMessage?.sender ?? null,
       submittedChannelType: task.sourceMessage?.channelType ?? null,
       submittedChannelId: task.sourceMessage?.channelId ?? null,
+      ...(linkedUserId !== null ? { linkedUserId } : {}),
+      ...(providerIdentity
+        ? {
+            providerIdentity,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(providerIdentity) ?? null,
+            providerChannelId: providerIdentity.providerChannelId,
+          }
+        : {}),
       // Admission already replaced `attachments` with the validated list.
       acceptedAttachmentIds:
         task.sourceMessage?.attachments?.map(attachment => attachment.id) ?? [],
       // Admission set the resolutions; a caller-supplied value never reaches here.
       acceptedFileReferenceIds:
         task.sourceMessage?.fileReferenceResolutions?.map(r => r.reference.id) ?? [],
+      acceptedLocationReferenceIds:
+        task.sourceMessage?.locationReferenceResolutions?.map(r => r.reference.id) ?? [],
       traceContext: task.traceContext ?? null,
       createdAt: now,
     }
@@ -166,6 +185,40 @@ export class TaskLifecycle extends EventEmitter {
     return drained
   }
 
+  /**
+   * Immediately remove a task record and emit `record:evicted` so subscribers
+   * (`MessageQueue`) purge `deliveryIndex` / `deliveryKeyByTaskId` /
+   * `taskInstanceIndex` (`X11`, `R82`, `R88`).
+   */
+  purgeRecord(taskId: string): boolean {
+    const existed = this.records.delete(taskId)
+    if (existed) {
+      this.emit('record:evicted', { taskId })
+    }
+    return existed
+  }
+
+  /**
+   * Cancel (if non-terminal) and purge all records matching `predicate`.
+   * Emits `transition` before evicting so SSE clients observe terminal cancel.
+   */
+  purgeMatchingRecords(
+    predicate: (record: TaskRecord) => boolean,
+    cancelReason: CanonicalReason
+  ): TaskRecord[] {
+    const matched: TaskRecord[] = []
+    for (const record of Array.from(this.records.values())) {
+      if (!predicate(record)) continue
+      matched.push(record)
+      if (!isTerminal(record.status)) {
+        this.transition(record.id, 'cancelled', cancelReason)
+      }
+      this.records.delete(record.id)
+      this.emit('record:evicted', { taskId: record.id })
+    }
+    return matched
+  }
+
   get(taskId: string): TaskRecord | null {
     this.cleanupStaleRecords()
     return this.records.get(taskId) ?? null
@@ -232,15 +285,17 @@ export class TaskLifecycle extends EventEmitter {
   }
 
   private emitTransition(event: TransitionEvent): void {
-    console.log(
-      JSON.stringify({
+    logger.info(
+      {
+        component: 'TaskLifecycle',
         event: 'transition_emitted',
         taskId: event.taskId,
         from: event.from,
         to: event.to,
         reason: event.reason,
         at: event.at.toISOString(),
-      })
+      },
+      'task transition'
     )
     this.emit('transition', event)
   }

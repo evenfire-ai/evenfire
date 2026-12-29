@@ -17,13 +17,14 @@ import {
   updateUserPassword,
 } from '../src/services/directory/membership.js'
 import { createPasswordResetInvitation } from '../src/services/directory/passwordResetInvitations.js'
-import { adminDeleteUser, retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser } from '../src/services/directory/users.js'
 import { verifyExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import {
   type ExternalRestHttpProcess,
   boundedRequest as request,
   startExternalRestHttpProcess,
 } from './helpers/externalRestHttpProcess.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({
@@ -248,7 +249,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       req.internalService = { name: 'external-rest-api' }
       next()
     })
-    app.use(createExternalInvitationsRouter())
+    app.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
     app.use(createExternalAuthRouter({} as Parameters<typeof createExternalAuthRouter>[0]))
     app.use(
       (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) =>
@@ -1015,7 +1016,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
 
       const legacyDelete = await withRuntime(async () => {
         try {
-          return await adminDeleteUser(targetId)
+          return await holder.pool.query('DELETE FROM users WHERE id = $1 RETURNING id', [targetId])
         } catch (error) {
           return { errorCode: String((error as { code?: unknown }).code ?? 'unknown') }
         }
@@ -1040,7 +1041,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       )
       const staleOperationDelete = await withRuntime(async () => {
         try {
-          await adminDeleteUser(targetId)
+          await holder.pool.query('DELETE FROM users WHERE id = $1 RETURNING id', [targetId])
           return { outcome: 'deleted' }
         } catch (error) {
           return { errorCode: String((error as { code?: unknown }).code ?? 'unknown') }

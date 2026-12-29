@@ -6,10 +6,11 @@ import type { GfsOpenLinkModalProps } from './types'
 
 /**
  * Operator dialog for the breadcrumb folder menu's "Open EvenDrive link"
- * action. It mirrors the Desktop Files flow: paste an EvenDrive (gfs://) link
- * and jump directly to that folder. The dialog is presentational — it hands
- * the trimmed URI back to the owning GfsBrowser, which resolves it through
- * control-api and navigates the breadcrumb.
+ * action. It mirrors the Desktop Files flow: paste an EvenDrive link and jump
+ * directly to that folder. The dialog is presentational and does not check the
+ * link's shape: control-api's resolve route is the one parser for every
+ * accepted form (gfs:// ID, Profile UI web link, evenfire:// link), so the
+ * trimmed text goes back to the owning GfsBrowser unchanged.
  */
 export function GfsOpenLinkModal({
   pending,
@@ -65,7 +66,8 @@ export function GfsOpenLinkModal({
           </h3>
         </div>
         <p id={descriptionId} className="cu-modal-copy">
-          Paste an EvenDrive link to jump directly to a folder.
+          Paste an EvenDrive web link, an evenfire:// link or a gfs:// ID to jump directly to a
+          folder.
         </p>
         <Field label="EvenDrive link" htmlFor={inputId}>
           <TextInput
@@ -75,7 +77,7 @@ export function GfsOpenLinkModal({
             spellCheck={false}
             disabled={pending}
             value={uri}
-            placeholder="gfs://main/…"
+            placeholder="https://…/open/files?uri=… or gfs://main/…"
             onChange={event => setUri(event.target.value)}
             onKeyDown={event => {
               if (event.key === 'Enter' && canSubmit) {

@@ -102,6 +102,14 @@ export enum LlmErrorCode {
    * succeed, the user must choose another model.
    */
   ModelNotAllowed = 'LLM_MODEL_NOT_ALLOWED',
+  /**
+   * The model kept stopping at its output limit in the middle of a tool call,
+   * so the call's arguments were incomplete and the calls of the cut responses
+   * were not executed (calls from earlier, complete responses may have run). Raised by
+   * the tool-use loop once its truncation budget is spent. Terminal: the same
+   * request reproduces the cut, so it is never retryable and never fails over.
+   */
+  OutputTruncated = 'LLM_OUTPUT_TRUNCATED',
 }
 
 /**
@@ -136,6 +144,8 @@ export enum FileReferenceErrorCode {
   /** The file changed since the reference was taken. */
   Stale = 'FILE_REFERENCE_STALE',
   NotAFile = 'FILE_REFERENCE_NOT_A_FILE',
+  /** A location reference names a file, not a folder. */
+  NotAFolder = 'FILE_REFERENCE_NOT_A_FOLDER',
   TooLarge = 'FILE_REFERENCE_TOO_LARGE',
   /** The Host cannot serve this reference (no `gfs.read` scope, or not a GFS source). */
   Unsupported = 'FILE_REFERENCE_UNSUPPORTED',

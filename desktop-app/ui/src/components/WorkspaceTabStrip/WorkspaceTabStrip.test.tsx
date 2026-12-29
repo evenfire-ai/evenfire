@@ -792,6 +792,10 @@ describe('WorkspaceTabStrip', () => {
           chatListLoading: false,
           latestChatSessions: [],
           latestChatSessionsLoading: false,
+          sessionUnion: [],
+          sessionsTableFeed: null,
+          heldAgentRefs: [],
+          mountSessionsTableFeed: () => () => undefined,
           sessionStateByChatId: {},
           sessionStateByChatKey,
         }}
@@ -852,6 +856,10 @@ describe('WorkspaceTabStrip', () => {
           chatListLoading: false,
           latestChatSessions: [],
           latestChatSessionsLoading: false,
+          sessionUnion: [],
+          sessionsTableFeed: null,
+          heldAgentRefs: [],
+          mountSessionsTableFeed: () => () => undefined,
           sessionStateByChatId: {},
           sessionStateByChatKey,
         }}

@@ -13,6 +13,9 @@ export function createDesktopRouter(): Router {
       appName: config.desktopAppName,
       externalRestApiBaseUrl: config.publicBaseUrl,
       rpcProxyBaseUrl: config.desktopRpcProxyBaseUrl,
+      // Always present: null tells the desktop to drop a stored origin, while an
+      // older server that omits the key leaves the desktop's entry untouched.
+      profileUiBaseUrl: config.desktopProfileUiBaseUrl,
     })
   })
 

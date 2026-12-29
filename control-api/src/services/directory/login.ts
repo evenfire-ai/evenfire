@@ -8,7 +8,7 @@ type MembershipRow = {
   team_name: string | null
 }
 
-async function findFirstActiveMembership(
+export async function findFirstActiveMembership(
   db: {
     query: (
       text: string,
@@ -105,80 +105,51 @@ function teamlessMemberMembership(): MembershipRow {
   }
 }
 
+/**
+ * True when the account has signed in with OIDC at least once. Such an account
+ * is never healed from, or offered password setup from, accepted invitations
+ * matched by email, just as OIDC sign-in itself never heals. (The default-team
+ * order in findFirstActiveMembership still reads them, read-only, to rank
+ * memberships the account already has.) OIDC sign-in creates an account for
+ * an address whose earlier holder may have been hard-deleted, and that holder's
+ * accepted invitations outlive them with `accepted_user_id` set to NULL. Healing by
+ * email would hand the new account the removed member's teams and roles, so
+ * login does not heal it, and an admin's password setup resend
+ * (createPasswordSetupInvitationForUser) refuses it rather than copy those
+ * teams and roles into a new invitation. An unlinked account is healed as
+ * before.
+ */
+export async function hasOidcLink(
+  db: Pick<DbTransactionClient, 'query'>,
+  userId: string
+): Promise<boolean> {
+  const result = await db.query(`SELECT 1 FROM user_oidc_links WHERE user_id = $1 LIMIT 1`, [
+    userId,
+  ])
+  return result.rows.length > 0
+}
+
+/** Heals and adopts the address's accepted invitations, unless the account is OIDC-linked. */
+async function healAcceptedInvitationsUnlessOidcLinked(
+  db: Pick<DbTransactionClient, 'query'>,
+  userId: string,
+  email: string
+): Promise<void> {
+  if (await hasOidcLink(db, userId)) return
+  await healAcceptedInvitationMemberships(db, userId, email)
+  await linkAcceptedInvitationsToUser(db, userId, email)
+}
+
 async function currentMemberMembership(
   db: Pick<DbTransactionClient, 'query'>,
   user: { id: string; email: string }
 ): Promise<MembershipRow> {
   let membership = await findFirstActiveMembership(db, user.id)
   if ((membership.rowCount ?? 0) === 0) {
-    await healAcceptedInvitationMemberships(db, user.id, user.email)
-    await linkAcceptedInvitationsToUser(db, user.id, user.email)
+    await healAcceptedInvitationsUnlessOidcLinked(db, user.id, user.email)
     membership = await findFirstActiveMembership(db, user.id)
   }
   return (membership.rows[0] as MembershipRow | undefined) || teamlessMemberMembership()
-}
-
-export async function googleLoginData(input: { email: string; name?: string; picture?: string }) {
-  return withTransaction(async db => {
-    const existing = await db.query(
-      `SELECT id, email, name, picture, lifecycle_state, lifecycle_version
-         FROM users
-        WHERE email = $1`,
-      [input.email]
-    )
-
-    const isNewUser = (existing.rowCount ?? 0) === 0
-    if (
-      !isNewUser &&
-      (existing.rows[0] as { lifecycle_state?: unknown }).lifecycle_state !== 'active'
-    ) {
-      return { error: 'user_retired' as const }
-    }
-    const userResult = isNewUser
-      ? await db.query(
-          `INSERT INTO users(email, name, picture)
-           VALUES($1, $2, $3)
-           RETURNING id, email, name, picture, lifecycle_version`,
-          [input.email, input.name || null, input.picture || null]
-        )
-      : await db.query(
-          `UPDATE users
-              SET name = COALESCE($2, name),
-                  picture = COALESCE($3, picture),
-                  updated_at = NOW()
-            WHERE email = $1
-          RETURNING id, email, name, picture, lifecycle_version`,
-          [input.email, input.name || null, input.picture || null]
-        )
-
-    const user = userResult.rows[0] as {
-      id: string
-      email: string
-      name: string | null
-      picture: string | null
-      lifecycle_version: number | string | null
-    }
-
-    await db.query(
-      `INSERT INTO profiles(user_id, display_name)
-       VALUES($1, $2)
-       ON CONFLICT (user_id) DO NOTHING`,
-      [user.id, input.name || null]
-    )
-
-    await healAcceptedInvitationMemberships(db, user.id, input.email)
-    await linkAcceptedInvitationsToUser(db, user.id, input.email)
-
-    const membership = await findFirstActiveMembership(db, user.id)
-
-    return {
-      isNewUser,
-      authGeneration: Number(user.lifecycle_version || 0),
-      user,
-      membership: ((membership.rows[0] as MembershipRow | undefined) ||
-        teamlessMemberMembership()) as MembershipRow,
-    }
-  })
 }
 
 export async function passwordLoginData(input: { email: string; password: string }) {

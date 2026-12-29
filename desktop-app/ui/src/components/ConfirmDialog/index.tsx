@@ -1,9 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Button } from '@components/Common'
+import { useDialogFocusBoundary } from '@components/DialogFocus/useDialogFocusBoundary'
 import type { ConfirmDialogProps } from './types'
 
 export function ConfirmDialog({
   body,
+  returnFocusTo,
+  fallbackFocusWithin,
   cancelLabel = 'Cancel',
   confirmLabel = 'Confirm',
   onCancel,
@@ -12,6 +15,8 @@ export function ConfirmDialog({
   tone = 'primary',
 }: ConfirmDialogProps) {
   const titleId = useId()
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const focusTargetsRef = useRef({ returnFocusTo, fallbackFocusWithin })
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null)
   const onCancelRef = useRef(onCancel)
   const [pending, setPending] = useState(false)
@@ -25,19 +30,45 @@ export function ConfirmDialog({
 
     pendingRef.current = true
     setPending(true)
+    dialogRef.current?.focus()
     void Promise.resolve(result).finally(() => {
       pendingRef.current = false
       setPending(false)
     })
   }
 
+  useDialogFocusBoundary({
+    open: true,
+    dialogRef,
+    initialFocusRef: cancelButtonRef,
+    restoreFocus: previous => {
+      const { returnFocusTo: opener, fallbackFocusWithin: region } = focusTargetsRef.current
+      return opener?.isConnected
+        ? opener
+        : previous?.isConnected &&
+            previous !== document.body &&
+            previous !== document.documentElement
+          ? previous
+          : region?.isConnected
+            ? region.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex="0"]')
+            : null
+    },
+  })
+
   useEffect(() => {
-    cancelButtonRef.current?.focus()
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !pendingRef.current) onCancelRef.current()
+      const dialog = dialogRef.current
+      if (!dialog) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!pendingRef.current) onCancelRef.current()
+      }
     }
     window.addEventListener('keydown', handleEscape)
-    return () => window.removeEventListener('keydown', handleEscape)
+    return () => {
+      window.removeEventListener('keydown', handleEscape)
+    }
   }, [])
 
   return (
@@ -49,6 +80,8 @@ export function ConfirmDialog({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="confirm-dialog"
         role="dialog"
         aria-modal="true"

@@ -4,7 +4,10 @@ import type {
   ThemeMode,
   Tone,
 } from '@/uiTypes'
-import type { UserNotificationPreferences } from '../../../src/types'
+import type {
+  UpdateNotificationPreferencesInput,
+  UserNotificationPreferences,
+} from '../../../src/types'
 
 export type SettingsPageProps = {
   shortcutsFocusRequestId?: number
@@ -22,8 +25,5 @@ export type SettingsPageProps = {
   channelNotificationPreferences: UserNotificationPreferences
   channelNotificationPreferencesLoading: boolean
   channelNotificationPreferencesSaving: boolean
-  onSaveChannelNotificationPreferences: (next: {
-    preferredMedium: 'telegram' | 'slack' | null
-    channelFallbackEnabled: boolean
-  }) => Promise<void>
+  onSaveChannelNotificationPreferences: (next: UpdateNotificationPreferencesInput) => Promise<void>
 }

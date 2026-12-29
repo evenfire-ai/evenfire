@@ -21,6 +21,13 @@ cp -R "$ROOT/deploy" "$TMP/deploy"
 sed 's#__K8S_API_IP__#10.96.0.1#g' \
   "$TMP/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template" \
   >"$TMP/deploy/overlays/minikube/patches/k8s-api-ip.yaml"
+# The other generated patch, through its real generator, for a shared profile
+# and an empty profile cache: the copy never inherits the checkout's own file.
+rm -f "$TMP/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+CLERUM_PROFILE_CACHE_ROOT="$TMP/profile-cache" env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+  bash "$ROOT/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context clerum-test --overlay-dir "$TMP/deploy/overlays/minikube" >/dev/null \
+  || fail 'could not generate the profile-ui-origin patch for the render copy'
 
 if ! kubectl kustomize "$TMP/deploy/overlays/minikube" \
   >"$TMP/render.yaml" 2>"$TMP/render.err"; then

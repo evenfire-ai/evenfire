@@ -54,6 +54,33 @@ const catalog = vi.hoisted(() => ({
   sync: vi.fn(),
 }))
 
+// State is randomBytes(24) base64url. The PKCE verifier is randomBytes(32)
+// and the code_challenge is its SHA-256, also base64url. Both alphabets can
+// spell "sk-". These two buffers are that spelling, fixed, so the leak guard
+// below cannot pass by chance.
+const forcedOAuthRandom = vi.hoisted(() => ({
+  state: null as Buffer | null,
+  verifier: null as Buffer | null,
+}))
+
+const STATE_WITH_SK = Buffer.from('1sk-q0rKEaaaaaaaaaaaaaaaaaaaaaaa', 'base64url')
+const VERIFIER_WHOSE_CHALLENGE_CONTAINS_SK = Buffer.from(
+  'oepHiohTGTJ0IfyMS9a1jvzOjQKNQFPkfYKC7MqVE-s',
+  'base64url'
+)
+
+vi.mock('node:crypto', async () => {
+  const actual = await vi.importActual<typeof import('node:crypto')>('node:crypto')
+  return {
+    ...actual,
+    randomBytes(size: number) {
+      if (size === 24 && forcedOAuthRandom.state) return Buffer.from(forcedOAuthRandom.state)
+      if (size === 32 && forcedOAuthRandom.verifier) return Buffer.from(forcedOAuthRandom.verifier)
+      return actual.randomBytes(size)
+    },
+  }
+})
+
 vi.mock('../src/services/codexSubscriptionCatalog.js', async () => {
   const actual = await vi.importActual('../src/services/codexSubscriptionCatalog.js')
   return {
@@ -95,8 +122,24 @@ function fingerprint(subject: string): string {
   return createHash('sha256').update(subject, 'utf8').digest('hex')
 }
 
+// State and the PKCE code_challenge are public base64url. That alphabet
+// includes "sk-", so the leak scan has to ignore them. Every other field
+// is still scanned, including a secret that shares an object with them.
+function withoutPublicOAuthRandom(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  const record = { ...(value as Record<string, unknown>) }
+  if (typeof record.state === 'string') delete record.state
+  if (typeof record.authorizeUrl === 'string' && URL.canParse(record.authorizeUrl)) {
+    const url = new URL(record.authorizeUrl)
+    url.searchParams.delete('state')
+    url.searchParams.delete('code_challenge')
+    record.authorizeUrl = url.toString()
+  }
+  return record
+}
+
 function assertNoLeak(value: unknown): void {
-  const serialized = JSON.stringify(value)
+  const serialized = JSON.stringify(withoutPublicOAuthRandom(value))
   expect(serialized).not.toMatch(
     /sk-|Bearer |eyJ[A-Za-z0-9_-]+\.|refresh-secret|access-secret|cookie/i
   )
@@ -118,9 +161,13 @@ describe('codex subscription OAuth broker', () => {
   beforeEach(() => {
     for (const fn of Object.values(repos)) fn.mockReset()
     catalog.sync.mockReset()
+    forcedOAuthRandom.state = null
+    forcedOAuthRandom.verifier = null
   })
 
   it('starts a browser PKCE flow without leaking secrets', async () => {
+    forcedOAuthRandom.state = STATE_WITH_SK
+    forcedOAuthRandom.verifier = VERIFIER_WHOSE_CHALLENGE_CONTAINS_SK
     repos.insertState.mockImplementation(
       async (
         _db: unknown,
@@ -148,6 +195,12 @@ describe('codex subscription OAuth broker', () => {
       intent: 'connect',
     })
     expect(repos.insertState.mock.calls[0]?.[2].pkceVerifier).toEqual(expect.any(String))
+    const challenge = createHash('sha256')
+      .update(VERIFIER_WHOSE_CHALLENGE_CONTAINS_SK.toString('base64url'))
+      .digest('base64url')
+    expect(challenge).toMatch(/sk-/i)
+    expect(result.state).toBe(STATE_WITH_SK.toString('base64url'))
+    expect(result.authorizeUrl).toContain(challenge)
     assertNoLeak(result)
     expect(JSON.stringify(result)).not.toContain(repos.insertState.mock.calls[0]?.[2].pkceVerifier)
   })
@@ -714,6 +767,7 @@ describe('codex subscription OAuth broker', () => {
   })
 
   it('starts device flow without returning the device auth handle', async () => {
+    forcedOAuthRandom.state = STATE_WITH_SK
     const fetchFn = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -745,8 +799,10 @@ describe('codex subscription OAuth broker', () => {
     expect(started.verificationUri).toBe(CODEX_OAUTH_DEVICE_VERIFICATION_URI)
     expect(started.intervalSeconds).toBe(5)
     expect(repos.insertState.mock.calls[0]?.[2].deviceCode).toContain('deviceauth_secret')
+    expect(started.state).toBe('1sk-q0rKEaaaaaaaaaaaaaaaaaaaaaaa')
     assertNoLeak(started)
     expect(JSON.stringify(started)).not.toContain('deviceauth_secret')
+    expect(() => assertNoLeak({ ...started, accessToken: 'access-secret' })).toThrow()
   })
 
   it('exposes only bounded error classes', () => {

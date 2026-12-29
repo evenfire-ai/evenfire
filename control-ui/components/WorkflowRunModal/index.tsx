@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState } from 'react'
 import { triggerWorkflow } from '@lib/api'
+import type { ApiRequestError } from '@lib/api.types'
 import type { InputContractProperty, WorkflowRunModalProps } from './types'
 
 type FieldValue = string | number | boolean
@@ -23,16 +24,16 @@ function generateIdempotencyKey(): string {
   return `wf-run-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
-function operatorRunErrorMessage(err: unknown): string {
-  const message = err instanceof Error ? err.message : 'Failed to trigger run'
-  if (message.includes('on_demand_approval_requires_user_session')) {
-    // Compatibility for clusters still rolling from the pre-operator-run Control API.
-    return 'This cluster is still running an older Control API that blocks operator runs for approval-gated workflows. Redeploy control-api and retry.'
+function operatorRunError(err: unknown): { text: string; detail?: string } {
+  const { code, body } = (err ?? {}) as Partial<ApiRequestError>
+  if (code === 'workflow_runtime_not_ready') {
+    return {
+      text: 'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.',
+      // Names the resource that is not ready yet.
+      detail: typeof body?.message === 'string' ? body.message : undefined,
+    }
   }
-  if (message.includes('workflow_runtime_not_ready')) {
-    return 'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.'
-  }
-  return message
+  return { text: err instanceof Error ? err.message : 'Failed to trigger run' }
 }
 
 export function WorkflowRunModal({
@@ -45,7 +46,7 @@ export function WorkflowRunModal({
 }: WorkflowRunModalProps): JSX.Element {
   const inFlightRef = useRef(false)
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState('')
+  const [error, setError] = useState<ReturnType<typeof operatorRunError> | null>(null)
 
   const propertyEntries = useMemo(() => (inputs ? Object.entries(inputs) : []), [inputs])
 
@@ -66,7 +67,7 @@ export function WorkflowRunModal({
     if (submitting || inFlightRef.current) return
     inFlightRef.current = true
     setSubmitting(true)
-    setError('')
+    setError(null)
 
     try {
       const payloadInputs: Record<string, unknown> = {}
@@ -93,7 +94,7 @@ export function WorkflowRunModal({
       onStarted({ recipeName: name, namespace, runId: result.runId })
       onClose()
     } catch (err) {
-      setError(operatorRunErrorMessage(err))
+      setError(operatorRunError(err))
     } finally {
       inFlightRef.current = false
       setSubmitting(false)
@@ -188,9 +189,12 @@ export function WorkflowRunModal({
             })
           )}
 
-          {error && (
+          {error?.text && (
             <div className="cu-banner cu-banner--error" role="alert">
-              {error}
+              {error.text}
+              {error.detail && (
+                <p className="cu-field__hint cu-field__hint--flush">{error.detail}</p>
+              )}
             </div>
           )}
 

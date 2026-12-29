@@ -90,7 +90,7 @@ export function createDevJwtVerifierContract(options: VerifierContractOptions) {
       CONTROL_API_BASE_URL: 'http://localhost:8090', CONTROL_API_SERVICE_TOKEN: randomUUID(),
       HCC_BASE_URL: 'http://localhost:8081', HOST_NAMESPACE: 'mcp-host',
       DESKTOP_COOKIE_SECRET: randomUUID(), SANDBOX_UI_COOKIE_SECRET: randomUUID(),
-      OAUTH_CALLBACK_BASE_URL: 'http://localhost:8090', GOOGLE_CLIENT_ID: randomUUID(),
+      OAUTH_CALLBACK_BASE_URL: 'http://localhost:8090',
       PUBLIC_BASE_URL: 'http://localhost:8091', DESKTOP_RPC_PROXY_BASE_URL: 'http://localhost:8094',
     }
     for (const [name, value] of Object.entries(values)) process.env[`${prefix}_${name}`] = value
@@ -137,11 +137,21 @@ export function createDevJwtVerifierContract(options: VerifierContractOptions) {
     assert.ok(layout && artifactRoot, 'Prepare the actual consumer artifacts before running a runtime case')
     const moduleDir = join(layout, options.service, runtime)
     const policyDir = join(layout, 'node_modules/@clerum/jwt-key-policy')
+    const contractsDir = join(layout, 'node_modules/@clerum/action-context-contracts')
+    const linksDir = join(layout, 'node_modules/@clerum/desktop-app-links')
     mkdirSync(join(layout, 'control-api'), { recursive: true })
     mkdirSync(moduleDir, { recursive: true })
     mkdirSync(policyDir, { recursive: true })
+    mkdirSync(contractsDir, { recursive: true })
+    mkdirSync(linksDir, { recursive: true })
     for (const name of ['package.json', 'index.cjs', 'index.d.ts', 'dev-store.cjs', 'dev-store.d.ts']) {
       copyFileSync(join(repoRoot, 'packages/jwt-key-policy', name), join(policyDir, name))
+    }
+    for (const name of ['package.json', 'index.cjs', 'index.d.ts']) {
+      copyFileSync(join(repoRoot, 'packages/action-context-contracts', name), join(contractsDir, name))
+    }
+    for (const name of ['package.json', 'index.cjs', 'index.d.ts']) {
+      copyFileSync(join(repoRoot, 'packages/desktop-app-links', name), join(linksDir, name))
     }
     const configPath = join(moduleDir, runtime === 'src' ? 'config.ts' : 'config.js')
     copyFileSync(runtime === 'src' ? options.configSource : join(artifactRoot, 'config.js'), configPath)

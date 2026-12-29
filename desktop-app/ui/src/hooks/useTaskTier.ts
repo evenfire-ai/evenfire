@@ -40,7 +40,7 @@ export function classifyTier(
  * perceive sub-5s tier boundaries — §6.2).
  *
  * Approval waits are excluded from the age in two complementary ways (§AC3),
- * because every T3+ nudge asserts the agent is busy:
+ * because the T4 and T5 nudges assert the agent is busy:
  *  - the OPEN pause segment: while `status === 'suspended'` the clock freezes at
  *    `pausedAt`, so sitting at the gate never escalates the tier;
  *  - CLOSED segments: `pausedMs` (accumulated by the tracker on resume) is

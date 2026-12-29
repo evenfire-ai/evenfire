@@ -4,25 +4,32 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 
 export default defineConfig({
+  // Ordinary runs skip PostgreSQL files and replace their timings with zeros.
+  // Keep the durations used by the T1 progress reporter between runs.
+  cacheDir: process.env.CONTROL_API_REAL_PG_REQUIRED === '1' ? 'node_modules/.vite-t1' : undefined,
   resolve: {
     // The image authorization integration imports the real Host and proxy
     // sources. CI installs this package alone; resolve their shared runtime
     // imports from Control API's declared dependencies, without requiring
-    // unrelated sibling node_modules or replacing the implementation.
+    // unrelated sibling node_modules or replacing the implementation. The
+    // session catalog differential suite runs the Host's control-api models
+    // the same way.
     alias: Object.fromEntries(
       [
         '@clerum/grok-provider-attempt-contract',
         '@clerum/llm-provider-attempt-contract',
         '@clerum/llm-providers',
+        '@clerum/session-catalog-contract',
         'pino',
       ].map(name => [name, require.resolve(name)])
     ),
   },
   test: {
     environment: 'node',
+    globalSetup: ['test/setupRunJwtTestKeys.ts'],
     setupFiles: [
       '../scripts/testing/bind-loopback-in-tests.mjs',
-      'test/jwtKeys.setup.ts',
+      'test/setupUnitJwtTestKeys.ts',
       'test/realPostgres.requirement.ts',
     ],
     // Control API route suites mock shared modules, env-backed config, and

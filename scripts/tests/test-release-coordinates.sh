@@ -82,7 +82,11 @@ EOF
   # claims to test. Pinned to v<desktopVersion> so a fixture that is coherent
   # for the desktop coordinates is coherent for this one too.
   make_ghcr_component "$d" "v$dv"
-  ( cd "$d" && git init -q . && git add -A && git -c user.email=t@t -c user.name=t commit -qm init )
+  # prepare-release bumps the counters of services changed since the last release tag, and needs
+  # the tag of the release it follows, v<desktopVersion>. So every fixture carries that tag, on the
+  # initial commit: a fixture that changes no service bumps nothing.
+  ( cd "$d" && git init -q . && git add -A && git -c user.email=t@t -c user.name=t commit -qm init \
+      && git tag "v$dv" )
 }
 
 manifest_field() {
@@ -301,6 +305,227 @@ assert_prepare_release_writes_every_coordinate() {
     fail "prepare-release.mjs exited non-zero"
   fi
   rm -rf "$d"
+}
+
+# Counters are raised at the release, not on a branch: prepare-release bumps every service whose
+# code changed since the last release tag before it writes the coordinates, and the manifest it then
+# regenerates carries the bumped counters.
+assert_prepare_release_bumps_changed_service_counters() {
+  local d out pv ev rv mev mrv problems=""
+  d="$(mktemp -d)"
+  make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+  cp -R "$REPO_ROOT/scripts" "$d/scripts"
+  # external-rest-api changes after the tag; rpc-proxy does not.
+  echo 'export const changed = true' > "$d/external-rest-api/src/changed.ts"
+  ( cd "$d" && git add external-rest-api/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.6.0 --release-id test-2222222 2>&1 )" || problems+="prepare-release exited non-zero: ${out}; "
+  pv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/desktop-app/package.json")"
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  rv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/rpc-proxy/package.json")"
+  mev="$(manifest_field "$d" externalRestApiVersion)"
+  mrv="$(manifest_field "$d" rpcProxyVersion)"
+  [ "$ev" = "0.1.61" ] || problems+="external-rest-api counter is ${ev}, expected 0.1.61; "
+  [ "$mev" = "$ev" ] || problems+="manifest externalRestApiVersion ${mev} does not follow package.json ${ev}; "
+  [ "$rv" = "0.1.51" ] && [ "$mrv" = "0.1.51" ] || problems+="unchanged rpc-proxy moved: package ${rv}, manifest ${mrv}; "
+  [ "$pv" = "0.6.0" ] || problems+="desktop-app is ${pv}, expected 0.6.0; "
+  grep -q 'bumped external-rest-api 0.1.60 -> 0.1.61' <<< "$out" || problems+="the bump is not reported: ${out}; "
+
+  if [ -z "$problems" ]; then
+    pass "prepare-release bumps changed service counters and the manifest follows"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# A fixture whose external-rest-api changed after the tag, with the scripts copied in, so a cut
+# that bumps counters raises external-rest-api from 0.1.60 to 0.1.61 and one that does not leaves
+# it. Usage: make_changed_fixture <dir>
+make_changed_fixture() {
+  make_fixture "$1" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+  cp -R "$REPO_ROOT/scripts" "$1/scripts"
+  echo 'export const changed = true' > "$1/external-rest-api/src/changed.ts"
+  ( cd "$1" && git add external-rest-api/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+}
+
+# The default base of the counter bump is the highest vX.Y.Z tag in the clone. Release tags sit on
+# main, so a clone that fetched only dev can lack the newest, v<committed desktop version>, and the
+# base would be an older release that hides what the newest raised. Without that tag the cut stops
+# before any write, unless --since names the base. Either way it prints the base and its commit.
+assert_the_previous_release_tag_must_be_in_the_clone() {
+  local d out rc changed ev sha problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  sha="$(git -C "$d" rev-parse 'v0.5.0^{commit}')"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"; rc=$?
+  [ "$rc" -eq 0 ] || problems+="with v0.5.0 present the cut failed: ${out}; "
+  grep -qF -- "service counters: changes since v0.5.0 (${sha})" <<< "$out" \
+    || problems+="the default base is not printed with its commit: ${out}; "
+  rm -rf "$d"
+
+  # The fetch missed v0.5.0; an older release tag is still here.
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  git -C "$d" tag v0.4.0 v0.5.0
+  git -C "$d" tag -d v0.5.0 >/dev/null
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"; rc=$?
+  changed="$(git -C "$d" diff --name-only HEAD)"
+  [ "$rc" -ne 0 ] || problems+="without v0.5.0 the cut went on against an older tag; "
+  grep -qF -- 'tag v0.5.0, the release this one follows, is not in this clone' <<< "$out" \
+    || problems+="the refusal does not name the missing tag: ${out}; "
+  grep -qF -- 'git fetch origin --tags' <<< "$out" || problems+="the refusal does not say how to fetch it: ${out}; "
+  [ -z "$changed" ] || problems+="the refusal wrote ${changed//$'\n'/ }; "
+
+  # --since names the base, so the missing tag does not matter.
+  sha="$(git -C "$d" rev-parse 'v0.4.0^{commit}')"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.6.0 --release-id t --since v0.4.0 2>&1 )"; rc=$?
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  [ "$rc" -eq 0 ] || problems+="with --since the cut failed: ${out}; "
+  [ "$ev" = "0.1.61" ] || problems+="with --since external-rest-api is ${ev}, expected 0.1.61; "
+  grep -qF -- "service counters: changes since v0.4.0 (${sha})" <<< "$out" \
+    || problems+="the --since base is not printed with its commit: ${out}; "
+  rm -rf "$d"
+
+  if [ -z "$problems" ]; then
+    pass "the previous release's tag must be in the clone unless --since names the base, which is printed"
+  else
+    fail "$problems"
+  fi
+}
+
+# The version alone does not say where a patch release is cut (v0.8.1 was prepared on dev, v0.12.1
+# on main), and one cut from main must not bump counters. So a patch release that names no lane
+# stops before any write, and says what each lane passes.
+assert_a_patch_release_must_name_its_lane() {
+  local d out rc changed problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.5.1 --release-id t 2>&1 )"; rc=$?
+  changed="$(git -C "$d" diff --name-only HEAD)"
+  [ "$rc" -ne 0 ] || problems+="a patch release with no lane flag was cut; "
+  grep -q -- 'cut from main (the hotfix lane) passes --no-service-counters' <<< "$out" \
+    || problems+="the refusal does not name the hotfix lane's flag: ${out}; "
+  grep -q -- 'prepared on dev passes --service-counters' <<< "$out" \
+    || problems+="the refusal does not name the dev lane's flag: ${out}; "
+  [ -z "$changed" ] || problems+="the refusal wrote ${changed//$'\n'/ }; "
+  if [ -z "$problems" ]; then
+    pass "a patch release that names no lane stops before any write, naming both flags"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# --no-service-counters cuts the release and bumps no counter: the coordinates move, a changed
+# service keeps its counter and so does the manifest, and the skip is said. A patch release cut
+# from main passes it; an X.Y.0 release may too.
+assert_no_service_counters_writes_the_coordinates_and_no_counter() {
+  local version d out rc pv pin mdv ev mev problems=""
+  for version in 0.5.1 0.6.0; do
+    d="$(mktemp -d)"
+    make_changed_fixture "$d"
+    out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+          --version "$version" --release-id t --no-service-counters 2>&1 )"; rc=$?
+    pv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/desktop-app/package.json")"
+    pin="$(component_tags "$d")"
+    mdv="$(manifest_field "$d" desktopVersion)"
+    ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+    mev="$(manifest_field "$d" externalRestApiVersion)"
+    [ "$rc" -eq 0 ] || problems+="${version}: the cut failed: ${out}; "
+    [ "$pv" = "$version" ] && [ "$pin" = "v${version} " ] && [ "$mdv" = "$version" ] \
+      || problems+="${version}: coordinates not written: package ${pv}, pin '${pin}', manifest ${mdv}; "
+    [ "$ev" = "0.1.60" ] && [ "$mev" = "0.1.60" ] \
+      || problems+="${version}: a counter moved: package ${ev}, manifest ${mev}; "
+    grep -q -- 'service counters not bumped: --no-service-counters was given' <<< "$out" \
+      || problems+="${version}: the skip is not said: ${out}; "
+    rm -rf "$d"
+  done
+  if [ -z "$problems" ]; then
+    pass "--no-service-counters writes the coordinates, leaves every counter, and says so"
+  else
+    fail "$problems"
+  fi
+}
+
+# A patch release prepared on dev passes --service-counters and bumps like an X.Y.0 release.
+assert_service_counters_bumps_a_patch_release() {
+  local d out rc pv ev mev problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.5.1 --release-id t --service-counters 2>&1 )"; rc=$?
+  pv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/desktop-app/package.json")"
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  mev="$(manifest_field "$d" externalRestApiVersion)"
+  [ "$rc" -eq 0 ] || problems+="the cut failed: ${out}; "
+  [ "$pv" = "0.5.1" ] || problems+="desktop-app is ${pv}, expected 0.5.1; "
+  [ "$ev" = "0.1.61" ] && [ "$mev" = "0.1.61" ] \
+    || problems+="external-rest-api not bumped: package ${ev}, manifest ${mev}; "
+  grep -q 'bumped external-rest-api 0.1.60 -> 0.1.61' <<< "$out" || problems+="the bump is not reported: ${out}; "
+  if [ -z "$problems" ]; then
+    pass "--service-counters bumps a patch release's changed counters"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# The lane flags are exclusive, and --since names the base of a bump that --no-service-counters
+# skips. Either mistake stops before any write.
+assert_the_counter_lane_flags_are_checked() {
+  local d out rc changed problems="" args
+  for args in '--service-counters --no-service-counters' '--no-service-counters --since HEAD'; do
+    d="$(mktemp -d)"
+    make_changed_fixture "$d"
+    # shellcheck disable=SC2086 # One word per flag.
+    out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+          --version 0.6.0 --release-id t $args 2>&1 )"; rc=$?
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ "$rc" -ne 0 ] || problems+="'${args}' was accepted; "
+    grep -q -- 'usage: node scripts/release/prepare-release.mjs' <<< "$out" \
+      || problems+="'${args}' gives no usage line: ${out}; "
+    [ -z "$changed" ] || problems+="'${args}' wrote ${changed//$'\n'/ }; "
+    rm -rf "$d"
+  done
+  if [ -z "$problems" ]; then
+    pass "both lane flags, or --since with --no-service-counters, stop before any write"
+  else
+    fail "$problems"
+  fi
+}
+
+# An optional flag given last has no value. Read as "not given", --since would fall back to the
+# default release tag and --minimum-desktop-version to the manifest's floor, and the cut would go
+# on with a base or a floor the operator did not ask for. It stops instead, before any write.
+assert_a_flag_without_a_value_stops_the_cut() {
+  local flag d out rc changed problems=""
+  for flag in --since --minimum-desktop-version; do
+    d="$(mktemp -d)"
+    make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+    cp -R "$REPO_ROOT/scripts" "$d/scripts"
+    # A service change, so a cut that went on would write a counter as well as the coordinates.
+    echo 'export const changed = true' > "$d/external-rest-api/src/changed.ts"
+    ( cd "$d" && git add external-rest-api/src/changed.ts \
+        && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+    out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+          --version 0.6.0 --release-id t "$flag" 2>&1 )"; rc=$?
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ "$rc" -ne 0 ] || problems+="${flag} with no value: the cut succeeded; "
+    grep -q -- "${flag} needs a value" <<< "$out" || problems+="${flag} with no value: no usage error: ${out}; "
+    grep -q -- 'usage: node scripts/release/prepare-release.mjs' <<< "$out" || problems+="${flag} with no value: no usage line: ${out}; "
+    [ -z "$changed" ] || problems+="${flag} with no value: the cut wrote ${changed//$'\n'/ }; "
+    rm -rf "$d"
+  done
+  if [ -z "$problems" ]; then
+    pass "--since or --minimum-desktop-version given with no value stops the cut before any write"
+  else
+    fail "$problems"
+  fi
 }
 
 assert_prepare_release_leaves_a_same_string_dependency_alone() {
@@ -741,6 +966,37 @@ assert_prepare_release_fails_loudly_when_no_row_can_be_written() {
   rm -rf "$d"
 }
 
+# A coordinate write that fails part-way through the cut leaves the counter files and the earlier
+# coordinates written. The refusal names every one of them, in a discard command that, followed
+# verbatim, leaves the tree as committed, rather than a raw stack trace.
+assert_a_failed_coordinate_write_names_what_was_written() {
+  local d out rc checkout_cmd changed problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  # The ghcr pin, the last coordinate written, cannot be written; committed, so the tree is clean.
+  gut_ghcr_component "$d"
+  ( cd "$d" && git add deploy && git -c user.email=t@t -c user.name=t commit -qm "gut the ghcr pin" )
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"; rc=$?
+  [ "$rc" -ne 0 ] || problems+="the cut succeeded over a component with no pin row; "
+  grep -q 'ghcr-images/kustomization.yaml' <<< "$out" || problems+="the refusal does not name the ghcr file: ${out}; "
+  checkout_cmd="$(grep -o 'git checkout -- [^`]*' <<< "$out")"
+  for f in external-rest-api/package.json desktop-app/package.json desktop-app/package-lock.json; do
+    grep -q -- "$f" <<< "$checkout_cmd" || problems+="the discard command omits ${f}: ${out}; "
+  done
+  if [ -n "$checkout_cmd" ]; then
+    # shellcheck disable=SC2086 # One word per path.
+    ( cd "$d" && $checkout_cmd )
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ -z "$changed" ] || problems+="following the discard command left ${changed//$'\n'/ }; "
+  fi
+  if [ -z "$problems" ]; then
+    pass "a failed coordinate write names every file written so far, in a discard command that undoes them"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
 # A guard that scanned zero rows is a broken guard, not a passing one. A
 # component whose images list was gutted must fail, not read as agreement.
 assert_a_component_with_no_rows_is_rejected() {
@@ -849,12 +1105,13 @@ assert_a_half_cut_release_can_be_completed_by_rerunning() {
 # reverted the version and left the pin bumped -- a tree still half-cut,
 # produced by the command offered to un-cut it.
 
-# Mutation coverage: hardcode the old two-file list back (the ghcr path
-# disappears from both the prose and the checkout command), or invert the
-# filter to `c => !c.write` (the checkout command names releaseManifest fields
-# that are not files at all). Both are caught -- the assertion pins the EXACT
-# path set the writer touches, in the checkout command specifically, not merely
-# "the string appears somewhere".
+# Mutation coverage: hardcode the old two-file list back, or leave a written
+# coordinate's path out of the list (the ghcr path disappears from both the
+# prose and the checkout command), or invert writtenCoordinatePaths()'s filter
+# to `c => !c.write` (it then throws on the releaseManifest rows, which name no
+# file, and the cut stops with no recovery command). All are caught -- the
+# assertion pins the EXACT path set the writer touches, in the checkout command
+# specifically, not merely "the string appears somewhere".
 assert_a_half_cut_release_names_every_file_the_writer_touched() {
   local d out checkout_cmd problems=""
   d="$(mktemp -d)"
@@ -890,6 +1147,68 @@ assert_a_half_cut_release_names_every_file_the_writer_touched() {
     pass "a half-cut release's discard command names every file the writer touched, including the ghcr pin"
   else
     fail "$problems out=$out"
+  fi
+  rm -rf "$d"
+}
+
+# The same recovery command when the cut also bumped counters: the counter files are written before
+# the coordinates, so the command names them too, and following it leaves the tree as committed.
+assert_a_half_cut_release_names_the_bumped_counter_files() {
+  local d out checkout_cmd changed problems=""
+  d="$(mktemp -d)"
+  make_changed_fixture "$d"
+  chmod -w "$d/external-rest-api/src/releaseManifest.ts"
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs --version 0.6.0 --release-id t 2>&1 )"
+  chmod +w "$d/external-rest-api/src/releaseManifest.ts"
+  grep -q 'bumped external-rest-api 0.1.60 -> 0.1.61' <<< "$out" \
+    || problems+="the counter was not bumped before the failure, so this case proves nothing: ${out}; "
+  checkout_cmd="$(grep -o 'git checkout -- [^`]*' <<< "$out")"
+  grep -q -- 'external-rest-api/package.json' <<< "$checkout_cmd" \
+    || problems+="the discard command omits the bumped external-rest-api/package.json: ${out}; "
+  if [ -n "$checkout_cmd" ]; then
+    # shellcheck disable=SC2086 # One word per path.
+    ( cd "$d" && $checkout_cmd )
+    changed="$(git -C "$d" diff --name-only HEAD)"
+    [ -z "$changed" ] || problems+="following the discard command left ${changed//$'\n'/ }; "
+  else
+    problems+="no 'git checkout --' recovery command in the output: ${out}; "
+  fi
+  if [ -z "$problems" ]; then
+    pass "a half-cut release's discard command names the bumped counter files and undoes the cut"
+  else
+    fail "$problems"
+  fi
+  rm -rf "$d"
+}
+
+# --since reaches the bump: a base newer than the release tag leaves out a service that changed
+# only before it, which a bump from the tag would raise.
+assert_since_reaches_the_counter_bump() {
+  local d out rc base ev rv problems=""
+  d="$(mktemp -d)"
+  make_fixture "$d" 0.5.0 0.1.60 0.1.51 0.5.0 0.1.252 0.1.60 0.1.51
+  cp -R "$REPO_ROOT/scripts" "$d/scripts"
+  mkdir -p "$d/rpc-proxy/src"
+  echo 'export const changed = true' > "$d/rpc-proxy/src/changed.ts"
+  ( cd "$d" && git add rpc-proxy/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change rpc-proxy" )
+  base="$(git -C "$d" rev-parse HEAD)"
+  echo 'export const changed = true' > "$d/external-rest-api/src/changed.ts"
+  ( cd "$d" && git add external-rest-api/src/changed.ts \
+      && git -c user.email=t@t -c user.name=t commit -qm "change external-rest-api" )
+  out="$( cd "$d" && node scripts/release/prepare-release.mjs \
+        --version 0.6.0 --release-id t --since "$base" 2>&1 )"; rc=$?
+  ev="$(node -e 'console.log(require(process.argv[1]).version)' "$d/external-rest-api/package.json")"
+  rv="$(node -e 'console.log(require(process.argv[1]).version)' "$d/rpc-proxy/package.json")"
+  [ "$rc" -eq 0 ] || problems+="the cut failed: ${out}; "
+  [ "$ev" = "0.1.61" ] || problems+="external-rest-api, changed since the base, is ${ev}, expected 0.1.61; "
+  [ "$rv" = "0.1.51" ] || problems+="rpc-proxy, changed only before the base, is ${rv}, expected 0.1.51; "
+  grep -qF -- "service counters: changes since ${base} (${base})" <<< "$out" \
+    || problems+="the printed base is not --since: ${out}; "
+  if [ -z "$problems" ]; then
+    pass "--since is the base of the counter bump"
+  else
+    fail "$problems"
   fi
   rm -rf "$d"
 }
@@ -940,6 +1259,13 @@ assert_unreadable_manifest_does_not_synthesize_a_floor
 assert_previous_ref_does_not_revert_a_raised_floor
 assert_ordering_check_fails_against_unpatched_script
 assert_prepare_release_writes_every_coordinate
+assert_prepare_release_bumps_changed_service_counters
+assert_a_flag_without_a_value_stops_the_cut
+assert_a_patch_release_must_name_its_lane
+assert_no_service_counters_writes_the_coordinates_and_no_counter
+assert_service_counters_bumps_a_patch_release
+assert_the_counter_lane_flags_are_checked
+assert_the_previous_release_tag_must_be_in_the_clone
 assert_prepare_release_leaves_a_same_string_dependency_alone
 assert_prepare_release_rejects_a_non_greater_version
 assert_prepare_release_rejects_a_bad_version_shape
@@ -962,8 +1288,11 @@ assert_validate_release_tag_catches_a_stale_pin
 assert_the_pointer_check_does_not_require_the_artifact_to_exist
 assert_a_mixed_tag_component_is_rejected
 assert_prepare_release_fails_loudly_when_no_row_can_be_written
+assert_a_failed_coordinate_write_names_what_was_written
 assert_a_component_with_no_rows_is_rejected
 assert_a_half_cut_release_names_every_file_the_writer_touched
+assert_a_half_cut_release_names_the_bumped_counter_files
+assert_since_reaches_the_counter_bump
 assert_a_write_coordinate_without_a_path_stops_the_cut_before_any_write
 assert_every_coordinate_has_a_case
 assert_every_defined_case_is_invoked

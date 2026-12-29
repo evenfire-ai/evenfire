@@ -5,13 +5,18 @@ export type ContextUpdatePayload = {
   spec: ContextSpec
 }
 
+const CONTEXT_VERSION_UNAVAILABLE = 'context_version_unavailable'
+
 export function buildContextUpdatePayload(
   resourceVersion: string | undefined,
   spec: ContextSpec
 ): ContextUpdatePayload {
   const version = resourceVersion?.trim()
   if (!version) {
-    throw new Error('A required version is unavailable. Reload before changing access.')
+    throw Object.assign(
+      new Error('A required version is unavailable. Reload before changing access.'),
+      { code: CONTEXT_VERSION_UNAVAILABLE }
+    )
   }
   return { metadata: { resourceVersion: version }, spec }
 }
@@ -57,6 +62,11 @@ export function contextMcpServerRejection(error: unknown): string | null {
       : 'Too many connectors were added at once; add fewer and try again.'
   }
   return null
+}
+
+/** True when the update was never sent because the loaded Context had no version. */
+export function isContextVersionUnavailable(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === CONTEXT_VERSION_UNAVAILABLE
 }
 
 export function contextMutationError(error: unknown, fallback: string): string {

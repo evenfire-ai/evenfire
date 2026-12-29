@@ -149,6 +149,11 @@ async function fixture(readInitially = true) {
       mcpManager: new McpManager(),
       workspaceService: undefined,
       approvalConfig: undefined,
+      approvalConfigProvider: () => ({
+        effective: undefined,
+        hostSpec: undefined,
+        hostLoaded: false,
+      }),
       coreEvents: new SimpleEventEmitter(),
       cronScheduler: null,
       taskLifecycle: lifecycle,

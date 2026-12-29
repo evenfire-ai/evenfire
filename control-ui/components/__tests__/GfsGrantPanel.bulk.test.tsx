@@ -16,6 +16,7 @@ import {
 } from '@lib/api'
 import { GfsGrantPanel } from '../GfsGrantPanel'
 import { ToastProvider } from '../Toast'
+import activeUserFixture from './fixtures/evendrive-active-users.json'
 
 vi.mock('@lib/api', () => ({
   apiGet: vi.fn(),
@@ -109,6 +110,7 @@ describe('GfsGrantPanel bulk access', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
       ],
     })
@@ -434,6 +436,7 @@ describe('GfsGrantPanel bulk access', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
         {
           id: '11111111-1111-1111-1111-111111111110',
@@ -442,6 +445,7 @@ describe('GfsGrantPanel bulk access', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
       ],
     })
@@ -720,6 +724,25 @@ describe('GfsGrantPanel bulk access', () => {
     expect(screen.queryByRole('button', { name: 'Access role for selected recipients' })).toBeNull()
   })
 
+  it('shows the message of a client timeout, not its code', async () => {
+    const actual = await vi.importActual<typeof import('@lib/api')>('@lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    )
+    mockPutGfsGrant.mockImplementation(actual.putGfsGrant)
+    try {
+      renderPanel()
+      await chooseSubjects('Ada Lovelace')
+      selectPermission('Read')
+      await submit('Share')
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(actual.REQUEST_TIMED_OUT_MESSAGE)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('does not duplicate the machine code when the server message matches it', async () => {
     mockPutGfsGrant.mockRejectedValue(
       Object.assign(new Error('400 subjects_invalid'), {
@@ -761,6 +784,7 @@ describe('GfsGrantPanel bulk access', () => {
         displayName: `Bulk User ${String(index + 1).padStart(3, '0')}`,
         picture: null,
         activeTeamCount: 0,
+        lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
       })),
     })
     renderPanel()

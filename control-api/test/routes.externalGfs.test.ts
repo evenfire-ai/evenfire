@@ -12,6 +12,7 @@ import { config } from '../src/config.js'
 // a counter read here observes exactly what the edge backstops emit.
 import { rootLogger } from '../src/observability/logger.js'
 import { externalGfsRateLimitRequestsTotal } from '../src/observability/metrics.js'
+import type { ExternalSessionAuthentication } from '../src/services/auth/externalSessionAuthentication.js'
 
 /**
  * Unit tests for the end-user gfs surface on the /external (Session-JWT) plane.
@@ -29,6 +30,7 @@ const mockAppendPermissionEvents = vi.hoisted(() => vi.fn())
 const mockWithTransaction = vi.hoisted(() => vi.fn())
 const mockResolveActiveLink = vi.hoisted(() => vi.fn())
 const mockIsDesktopUserActive = vi.hoisted(() => vi.fn())
+const mockRequireWorkflowActionAuthority = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/services/auth/externalSessionAuthentication.js', () => ({
   authenticateExternalUserSession: (...a: unknown[]) => mockVerifyExternalSessionToken(...a),
@@ -116,6 +118,17 @@ vi.mock('../src/services/tracing/controlApiPermissionEvents.js', () => ({
 vi.mock('../src/middleware/controlUIAuth.js', () => ({
   requireAuthForControlUI: (_req: unknown, _res: unknown, next: () => void) => next(),
 }))
+vi.mock('../src/services/workflows/workflowAuthorityBindingService.js', async importOriginal => {
+  const actual =
+    await importOriginal<
+      typeof import('../src/services/workflows/workflowAuthorityBindingService.js')
+    >()
+  return {
+    ...actual,
+    requireWorkflowActionAuthority: (...args: unknown[]) =>
+      mockRequireWorkflowActionAuthority(...args),
+  }
+})
 
 // user/team subject ids are real UUIDs (validated by parseSubject); the caller
 // session + delegation target use valid UUIDs so the fixtures match production.
@@ -149,13 +162,13 @@ const ACTIVE_LINK = {
   createdAt: new Date('2026-08-10T00:00:00.000Z'),
 }
 
-async function buildApp() {
+async function buildApp(gateway?: { getResourceExact: (...args: unknown[]) => Promise<unknown> }) {
   const { createExternalGfsRouter } = await import('../src/routes/external/gfs.js')
   const { correlationIdMiddleware } = await import('../src/middleware/correlationId.js')
   const app = express()
   app.use(express.json())
   app.use(correlationIdMiddleware)
-  app.use(createExternalGfsRouter())
+  app.use(createExternalGfsRouter(gateway as never))
   return app
 }
 
@@ -216,7 +229,12 @@ async function buildAdminGrantsApp(sub: string) {
   return app
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  // The ingress backstop is one process-wide instance; each case starts with
+  // an empty window, as it did when every router built its own.
+  const { __resetExternalGfsIngressRateLimitForTests } =
+    await import('../src/routes/external/gfs.js')
+  __resetExternalGfsIngressRateLimitForTests()
   mockVerifyExternalSessionToken.mockReset()
   mockSignGfsToken.mockReset()
   mockSignCurrentExternalGfsUserToken.mockReset()
@@ -225,6 +243,7 @@ beforeEach(() => {
   mockWithTransaction.mockReset()
   mockResolveActiveLink.mockReset()
   mockIsDesktopUserActive.mockReset()
+  mockRequireWorkflowActionAuthority.mockReset()
   mockResolveActiveLink.mockResolvedValue(null)
   mockIsDesktopUserActive.mockResolvedValue(true)
   mockQuery.mockImplementation(async (text: string) => {
@@ -239,6 +258,7 @@ beforeEach(() => {
   )
   mockAppendPermissionEvents.mockResolvedValue(null)
   mockSignGfsToken.mockReturnValue({ token: 'gfs-user-token', expiresInSeconds: 300 })
+  mockRequireWorkflowActionAuthority.mockResolvedValue(null)
   mockSignCurrentExternalGfsUserToken.mockImplementation(
     async (
       authentication: { claims?: typeof SESSION } | undefined,
@@ -258,11 +278,55 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-const auth = () =>
+// Every field the real V1 authentication carries: the authority middleware
+// reads authorityContext, not the claims. `satisfies` pins the shape to the
+// producer's type whenever this file is typechecked.
+const AUTHENTICATED_V1_SESSION = {
+  status: 'authenticated',
+  contract: 'v1',
+  claims: SESSION,
+  tokenClaims: SESSION,
+  authorityContext: {
+    contract: 'v1',
+    userId: SESSION.userId,
+    tokenHash: 'route-test-token-hash',
+    issuedAt: SESSION.exp - 7200,
+    authGeneration: SESSION.authGeneration,
+  },
+  policy: {
+    policyVersion: '1',
+    policyRevision: 'route-test',
+    acceptV1: true,
+    issueV1: true,
+    acceptV2: true,
+    issueV2: false,
+    renewV2: false,
+    switchCompatibility: false,
+    minimumClientVersion: null,
+    enforceMinimumClient: false,
+  },
+} satisfies ExternalSessionAuthentication
+
+const auth = () => mockVerifyExternalSessionToken.mockResolvedValue(AUTHENTICATED_V1_SESSION)
+
+const v2Auth = () =>
   mockVerifyExternalSessionToken.mockResolvedValue({
     status: 'authenticated',
-    contract: 'v1',
-    claims: SESSION,
+    contract: 'v2',
+    claims: {
+      userId: SESSION.userId,
+      email: SESSION.email,
+      teamId: SESSION.teamId,
+      role: SESSION.role,
+      exp: SESSION.exp,
+    },
+    authorityContext: {
+      contract: 'v2',
+      userId: U1,
+      sid: '99999999-9999-4999-8999-999999999999',
+      jti: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      sessionVersion: 1,
+    },
   })
 
 function activeSessionLifecycleResult(
@@ -434,6 +498,31 @@ describe('POST /external/gfs/token (user mint — existing signer, sub=users.id)
     } finally {
       ;(config as { externalGfsIngressRlPerMin: number }).externalGfsIngressRlPerMin =
         previousIngressLimit
+    }
+  })
+
+  it('shares one ingress budget per source IP across every router that mounts it', async () => {
+    const previousIngressLimit = config.externalGfsIngressRlPerMin
+    config.externalGfsIngressRlPerMin = 2
+    try {
+      auth()
+      const first = await buildApp()
+      const second = await buildApp()
+      for (const app of [first, second]) {
+        await request(app)
+          .get('/external/gfs/not-classified')
+          .set('x-user-session-token', 'sess')
+          .set('x-forwarded-for', '203.0.113.21')
+          .expect(404)
+      }
+      const exhausted = await request(second)
+        .get('/external/gfs/not-classified')
+        .set('x-user-session-token', 'sess')
+        .set('x-forwarded-for', '203.0.113.21')
+      expect(exhausted.status).toBe(429)
+      expect(mockVerifyExternalSessionToken).toHaveBeenCalledTimes(2)
+    } finally {
+      config.externalGfsIngressRlPerMin = previousIngressLimit
     }
   })
 
@@ -1031,6 +1120,94 @@ describe('POST /external/gfs/token (user mint — existing signer, sub=users.id)
       authGeneration: 1,
       principalType: 'user',
     })
+  })
+
+  it('embeds the verified exact v2 action binding without turning it into service identity', async () => {
+    v2Auth()
+    const binding = {
+      version: 2 as const,
+      userId: U1,
+      sid: '99999999-9999-4999-8999-999999999999',
+      sessionVersion: 1,
+      delegationJti: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      operationId: 'gfs.read' as const,
+      resource: {
+        environmentId: 'development:local-cluster',
+        type: 'gfs_resource' as const,
+        canonicalId: `gfs_resource:${R}`,
+        logicalId: R,
+        displayName: R,
+      },
+      target: { drive: 'main', resourceId: R },
+      targetHash: 'ath2_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      accessPathId: 'ap1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      authorizationRevision: 'ar1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      pathKind: 'direct' as const,
+      effectiveTeamId: null,
+      behaviorBindingHash: 'bh2_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    }
+    mockRequireWorkflowActionAuthority.mockResolvedValue({
+      binding,
+      sourceIssuedAt: 100,
+      sourceExpiresAt: 200,
+      bindingHash: 'binding-hash',
+    })
+    const gateway = { getResourceExact: vi.fn() }
+
+    const res = await request(await buildApp(gateway))
+      .post('/external/gfs/token')
+      .set('x-user-session-token', 'v2-session')
+      .set('x-evenfire-action-delegation', 'signed-v2-action')
+      .send({
+        scopes: ['gfs.read'],
+        operationId: 'gfs.read',
+        resourceId: R,
+        target: binding.target,
+      })
+
+    expect(res.status).toBe(200)
+    expect(mockRequireWorkflowActionAuthority).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operationId: 'gfs.read',
+        resourceType: 'gfs_resource',
+        resourceLogicalId: R,
+        target: binding.target,
+        gateway,
+      })
+    )
+    expect(mockSignCurrentExternalGfsUserToken.mock.calls[0]?.[1]).toEqual({
+      subject: U1,
+      drive: 'main',
+      scopes: ['gfs.read'],
+      pathBindings: [],
+      actionAuthority: { binding, sourceIssuedAt: 100, sourceExpiresAt: 200 },
+    })
+    expect(mockSignGfsToken).toHaveBeenCalledWith({
+      subject: U1,
+      drive: 'main',
+      scopes: ['gfs.read'],
+      pathBindings: [],
+      principalType: 'user',
+      actionAuthority: { binding, sourceIssuedAt: 100, sourceExpiresAt: 200 },
+    })
+  })
+
+  it('fails closed when a v2 action delegation cannot be checked', async () => {
+    v2Auth()
+    const res = await request(await buildApp())
+      .post('/external/gfs/token')
+      .set('x-user-session-token', 'v2-session')
+      .set('x-evenfire-action-delegation', 'signed-v2-action')
+      .send({
+        scopes: ['gfs.read'],
+        operationId: 'gfs.read',
+        resourceId: R,
+        target: { drive: 'main', resourceId: R },
+      })
+
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'authority_unavailable' })
+    expect(mockSignGfsToken).not.toHaveBeenCalled()
   })
 
   it('denies token minting for a retired Desktop user before signing a user-plane token', async () => {
@@ -2349,6 +2526,43 @@ describe('GET /external/gfs/resources/:id/affordances', () => {
 })
 
 describe('user resource mutations via gfsc proxy', () => {
+  it.each([
+    ['resource read without delegation', 'get', `/external/gfs/proxy/${R}`, undefined],
+    ['resource read with forged delegation', 'get', `/external/gfs/proxy/${R}`, 'forged-token'],
+    ['resource write', 'post', `/external/gfs/resources/${R}/children`, undefined],
+    ['resource delete', 'delete', `/external/gfs/resources/${R}`, undefined],
+    ['upload', 'post', '/external/gfs/uploads', undefined],
+    // This metadata relay currently mints an unbound GFS write token too, so
+    // V2 capability discovery stays disabled until it has an action-bound path.
+    ['upload capabilities', 'get', '/external/gfs/capabilities', undefined],
+    ['grant mutation', 'put', '/external/gfs/grants', undefined],
+    ['share mutation', 'post', '/external/gfs/shares', undefined],
+  ] as const)(
+    'rejects V2 %s mediation without minting a legacy child token or producing effects',
+    async (_label, method, path, delegation) => {
+      v2Auth()
+      const fetchMock = vi.fn(
+        async () => new Response('legacy child reached GFSC', { status: 200 })
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const app = await buildApp()
+      const call = request(app)[method](path).set('x-user-session-token', 'v2-session')
+      if (delegation) call.set('x-evenfire-action-delegation', delegation)
+      call.send({ name: 'child', kind: 'directory', permissions: ['read'] })
+
+      const response = await call
+
+      expect(response.status).toBe(403)
+      expect(response.body).toEqual({ error: 'action_delegation_required' })
+      expect(mockSignCurrentExternalGfsUserToken).not.toHaveBeenCalled()
+      expect(mockSignGfsToken).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(
+        mockQuery.mock.calls.some(call => /INSERT INTO gfs_(?:grants|shares)/.test(String(call[0])))
+      ).toBe(false)
+    }
+  )
+
   it('rejects non-session tokens on external mutation routes before minting a GFS token', async () => {
     mockVerifyExternalSessionToken.mockResolvedValue({
       status: 'invalid',
@@ -2851,6 +3065,503 @@ describe('user read proxy via gfsc (GET /external/gfs/proxy/:rid)', () => {
       `http://gfsc.gfs.svc:8087/v1/resources/${R}/content`,
       expect.objectContaining({ method: 'GET', signal: expect.any(AbortSignal) })
     )
+  })
+
+  it('preserves producer version and binary content on download', async () => {
+    auth()
+    // GfsServingHandler's content response; gfs-controller src/api/serve.test.ts pins the fixture to it.
+    const producer = JSON.parse(
+      readFileSync(new URL('./fixtures/gfs/content-response.json', import.meta.url), 'utf8')
+    ) as {
+      status: number
+      headers: Record<string, string>
+      bodyBase64: string
+    }
+    const bytes = Buffer.from(producer.bodyBase64, 'base64')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(bytes, {
+            status: producer.status,
+            headers: producer.headers,
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(producer.status)
+    expect(res.headers['content-type']).toBe(producer.headers['Content-Type'])
+    expect(res.headers['content-length']).toBe(producer.headers['Content-Length'])
+    expect(res.body).toEqual(bytes)
+    expect(res.headers['x-gfs-version']).toBe(producer.headers['X-Gfs-Version'])
+    // External REST's download tests replay this response from their fixture. It must equal what
+    // this route serves for the GFS producer response, in every content header External REST
+    // relays to Desktop.
+    const relayFixture = JSON.parse(
+      readFileSync(
+        new URL(
+          '../../external-rest-api/test/fixtures/gfs/control-api-content-response.json',
+          import.meta.url
+        ),
+        'utf8'
+      )
+    ) as unknown
+    const relayedContentHeaders = [
+      'content-type',
+      'content-length',
+      'content-disposition',
+      'cache-control',
+      'location',
+      'x-gfs-version',
+    ]
+    expect({
+      status: res.status,
+      headers: Object.fromEntries(
+        relayedContentHeaders.flatMap(name =>
+          res.headers[name] === undefined ? [] : [[name, res.headers[name]]]
+        )
+      ),
+      bodyBase64: Buffer.from(res.body as Buffer).toString('base64'),
+    }).toEqual(relayFixture)
+  })
+
+  it('relays producer bytes and version through both live HTTP handlers to the editor transport', async () => {
+    auth()
+    const producer = JSON.parse(
+      readFileSync(new URL('./fixtures/gfs/content-response.json', import.meta.url), 'utf8')
+    ) as {
+      status: number
+      headers: Record<string, string>
+      bodyBase64: string
+    }
+    const server = (await buildApp()).listen(0, '127.0.0.1')
+    let gfsServer: import('node:http').Server | undefined
+    let edgeServer: import('node:http').Server | undefined
+    let blobDirectory: string | undefined
+    let releaseHeldRead: (() => void) | undefined
+    let releaseHeldStream: (() => void) | undefined
+    try {
+      await once(server, 'listening')
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('missing server address')
+      const { createServer } = await import('node:http')
+      const { Readable } = await import('node:stream')
+      const { mkdtemp } = await import('node:fs/promises')
+      const { tmpdir } = await import('node:os')
+      const { join } = await import('node:path')
+      const { GfsServingHandler } = await import('../../gfs-controller/src/api/serve.js')
+      const { RateLimiter } = await import('../../gfs-controller/src/quota/rateLimit.js')
+      const { BlobStore } = await import('../../gfs-controller/src/storage/blobStore.js')
+      blobDirectory = await mkdtemp(join(tmpdir(), 'gfs-editor-chain-'))
+      const writer = new BlobStore(blobDirectory, 'writer')
+      const reader = new BlobStore(blobDirectory, 'reader')
+      const oldBytes = Buffer.from(producer.bodyBase64, 'base64')
+      const oldBlob = await writer.writeImmutable(
+        R,
+        '11111111-1111-4111-8111-111111111111',
+        oldBytes
+      )
+      // The GFS serving fixture's permissions and bytes, bound to this route's resource ID.
+      let resource = {
+        resourceId: R,
+        drive: 'main',
+        parentResourceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+        name: 'report.pdf',
+        kind: 'file' as const,
+        pathCache: '/docs/report.pdf',
+        version: 2,
+        bytes: 11,
+        blobKey: oldBlob.blobKey,
+        contentSha256: oldBlob.contentSha256,
+        deletedAt: null,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }
+      let holdNextRead = false
+      let selectedOldRead: (() => void) | undefined
+      const oldReadSelected = new Promise<void>(resolve => {
+        selectedOldRead = resolve
+      })
+      const readGate = new Promise<void>(resolve => {
+        releaseHeldRead = resolve
+      })
+      let holdNextStream = false
+      const streamGate = new Promise<void>(resolve => {
+        releaseHeldStream = resolve
+      })
+      const handler = new GfsServingHandler({
+        verifyToken: () => ({
+          sub: 'user-1',
+          drive: 'main',
+          scopes: ['gfs.read'],
+          pathBindings: [],
+          iat: 0,
+          exp: 0,
+        }),
+        resolveContext: async () => ({
+          drive: 'main',
+          subjects: ['user:user-1'],
+          isOperator: false,
+          primarySubject: 'user-1',
+        }),
+        authorize: async () => ({ allowed: true }),
+        audit: { record: async () => undefined },
+        store: { getResource: async () => resource, listChildren: async () => [resource] },
+        blobs: {
+          read: async (resourceId, blobKey) => {
+            const stream = await reader.read(resourceId, blobKey)
+            if (holdNextRead) {
+              holdNextRead = false
+              selectedOldRead?.()
+              await readGate
+            }
+            if (holdNextStream) {
+              holdNextStream = false
+              return Readable.from(
+                (async function* () {
+                  let first = true
+                  for await (const chunk of stream) {
+                    const bytes = Buffer.from(chunk)
+                    if (first) {
+                      first = false
+                      yield bytes.subarray(0, 5)
+                      await streamGate
+                      yield bytes.subarray(5)
+                    } else {
+                      yield bytes
+                    }
+                  }
+                })()
+              )
+            }
+            return stream
+          },
+        },
+        rateLimit: {
+          reads: new RateLimiter({ limit: 1000000, windowMs: 60000 }),
+          writes: new RateLimiter({ limit: 1000000, windowMs: 60000 }),
+        },
+      })
+      gfsServer = createServer((req, res) => {
+        void handler.tryHandle(req, res)
+      })
+      gfsServer.listen(0, '127.0.0.1')
+      await once(gfsServer, 'listening')
+      const gfsAddress = gfsServer.address()
+      if (!gfsAddress || typeof gfsAddress === 'string')
+        throw new Error('missing GFS server address')
+      const originalFetch = globalThis.fetch
+      const producerFetch = vi.fn((url: string, init?: RequestInit) =>
+        originalFetch(
+          `http://${gfsAddress.address}:${gfsAddress.port}${new URL(url).pathname}${new URL(url).search}`,
+          init
+        )
+      )
+      vi.stubGlobal('fetch', (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).startsWith(config.gfscBaseUrl)) return producerFetch(String(url), init)
+        return originalFetch(url, init)
+      })
+      vi.doMock('../../external-rest-api/src/config.js', () => ({
+        config: {
+          controlApiBaseUrl: `http://${address.address}:${address.port}`,
+          controlApiServiceToken: 'synthetic-test-token',
+          controlApiServiceName: 'external-rest-api',
+          gfsUploadRequestPerMinute: 120,
+          externalGfsEdgeAggregateRlPerMin: 120,
+          externalGfsEdgeAuthenticatedIpRlPerMin: 120,
+          externalGfsEdgeTokenIpRlPerMin: 120,
+        },
+      }))
+      vi.doMock('../../external-rest-api/src/middleware/auth.js', () => ({
+        requireAuth: (_req: unknown, _res: unknown, next: () => void) => next(),
+        extractAuthToken: () => 'sess',
+      }))
+      const { createGfsRouter } = await import('../../external-rest-api/src/routes/gfs.js')
+      const edge = express()
+      const acceptedEncodings: Array<string | undefined> = []
+      edge.use((req, _res, next) => {
+        acceptedEncodings.push(req.headers['accept-encoding'])
+        next()
+      })
+      edge.use(createGfsRouter({ edgeRequestLimit: 120 }))
+      const res = await request(edge).get(`/me/gfs/proxy/${R}?drive=main`)
+      expect(res.status).toBe(200)
+      expect(res.headers['content-length']).toBe(producer.headers['Content-Length'])
+      expect(res.headers['x-gfs-version']).toBe(producer.headers['X-Gfs-Version'])
+      expect(res.body).toEqual(Buffer.from(producer.bodyBase64, 'base64'))
+      expect(producerFetch).toHaveBeenCalledTimes(1)
+      expect(mockVerifyExternalSessionToken).toHaveBeenCalled()
+
+      edgeServer = edge.listen(0, '127.0.0.1')
+      await once(edgeServer, 'listening')
+      const edgeAddress = edgeServer.address()
+      if (!edgeAddress || typeof edgeAddress === 'string') throw new Error('missing edge address')
+      vi.doMock('../../desktop-app/src/config.js', () => ({ config: {} }))
+      const { fetchEditorContent } = await import('../../desktop-app/src/gfs/editorTransport.js')
+      const content = await fetchEditorContent(
+        `http://${edgeAddress.address}:${edgeAddress.port}/me/gfs/proxy/${R}?drive=main`,
+        'fixture-token',
+        new AbortController().signal
+      )
+      expect(content.version).toBe(Number(producer.headers['X-Gfs-Version']))
+      expect(Buffer.from(content.bytes)).toEqual(Buffer.from(producer.bodyBase64, 'base64'))
+      expect(acceptedEncodings).toHaveLength(2)
+      expect(acceptedEncodings[1]).toBe('identity')
+      expect(producerFetch).toHaveBeenCalledTimes(2)
+
+      holdNextRead = true
+      const heldOld = fetchEditorContent(
+        `http://${edgeAddress.address}:${edgeAddress.port}/me/gfs/proxy/${R}?drive=main`,
+        'fixture-token',
+        new AbortController().signal
+      )
+      // Observe late rejection if setup fails and cleanup closes the servers.
+      void heldOld.catch(() => undefined)
+      let selectionTimer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([
+          oldReadSelected,
+          new Promise<never>((_resolve, reject) => {
+            selectionTimer = setTimeout(
+              () => reject(new Error('old blob selection timed out')),
+              5000
+            )
+          }),
+        ])
+      } finally {
+        if (selectionTimer) clearTimeout(selectionTimer)
+      }
+      const newBytes = Buffer.from('new content')
+      const newBlob = await writer.writeImmutable(
+        resource.resourceId,
+        '22222222-2222-4222-8222-222222222222',
+        newBytes
+      )
+      resource = {
+        ...resource,
+        version: 3,
+        bytes: newBytes.length,
+        blobKey: newBlob.blobKey,
+        contentSha256: newBlob.contentSha256,
+      }
+      releaseHeldRead?.()
+      const oldSnapshot = await heldOld
+      expect(oldSnapshot.version).toBe(2)
+      expect(Buffer.from(oldSnapshot.bytes)).toEqual(oldBytes)
+      const newSnapshot = await fetchEditorContent(
+        `http://${edgeAddress.address}:${edgeAddress.port}/me/gfs/proxy/${R}?drive=main`,
+        'fixture-token',
+        new AbortController().signal
+      )
+      expect(newSnapshot.version).toBe(3)
+      expect(Buffer.from(newSnapshot.bytes)).toEqual(newBytes)
+
+      holdNextStream = true
+      let firstChunkReceived: (() => void) | undefined
+      const firstChunk = new Promise<void>(resolve => {
+        firstChunkReceived = resolve
+      })
+      const observingFetch: typeof fetch = async (url, init) => {
+        const response = await globalThis.fetch(url, init)
+        if (!response.body) throw new Error('missing streamed content')
+        const reader = response.body.getReader()
+        const body = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const part = await reader.read()
+            if (part.done) return controller.close()
+            firstChunkReceived?.()
+            firstChunkReceived = undefined
+            controller.enqueue(part.value)
+          },
+          cancel: reason => reader.cancel(reason),
+        })
+        return new Response(body, { status: response.status, headers: response.headers })
+      }
+      const heldStream = fetchEditorContent(
+        `http://${edgeAddress.address}:${edgeAddress.port}/me/gfs/proxy/${R}?drive=main`,
+        'fixture-token',
+        new AbortController().signal,
+        observingFetch
+      )
+      void heldStream.catch(() => undefined)
+      let streamTimer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([
+          firstChunk,
+          new Promise<never>((_resolve, reject) => {
+            streamTimer = setTimeout(() => reject(new Error('first stream chunk timed out')), 5000)
+          }),
+        ])
+      } finally {
+        if (streamTimer) clearTimeout(streamTimer)
+      }
+      const newestBytes = Buffer.from('final bytes')
+      const newestBlob = await writer.writeImmutable(
+        resource.resourceId,
+        '33333333-3333-4333-8333-333333333333',
+        newestBytes
+      )
+      resource = {
+        ...resource,
+        version: 4,
+        bytes: newestBytes.length,
+        blobKey: newestBlob.blobKey,
+        contentSha256: newestBlob.contentSha256,
+      }
+      releaseHeldStream?.()
+      const streamedSnapshot = await heldStream
+      expect(streamedSnapshot.version).toBe(3)
+      expect(Buffer.from(streamedSnapshot.bytes)).toEqual(newBytes)
+      const newestSnapshot = await fetchEditorContent(
+        `http://${edgeAddress.address}:${edgeAddress.port}/me/gfs/proxy/${R}?drive=main`,
+        'fixture-token',
+        new AbortController().signal
+      )
+      expect(newestSnapshot.version).toBe(4)
+      expect(Buffer.from(newestSnapshot.bytes)).toEqual(newestBytes)
+      expect(acceptedEncodings.slice(1)).toEqual([
+        'identity',
+        'identity',
+        'identity',
+        'identity',
+        'identity',
+      ])
+      expect(producerFetch).toHaveBeenCalledTimes(6)
+    } finally {
+      releaseHeldRead?.()
+      releaseHeldStream?.()
+      server.closeAllConnections()
+      gfsServer?.closeAllConnections()
+      edgeServer?.closeAllConnections()
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close(err => (err ? reject(err) : resolve()))
+        )
+      if (gfsServer?.listening)
+        await new Promise<void>((resolve, reject) =>
+          gfsServer!.close(err => (err ? reject(err) : resolve()))
+        )
+      if (edgeServer?.listening)
+        await new Promise<void>((resolve, reject) =>
+          edgeServer!.close(err => (err ? reject(err) : resolve()))
+        )
+      if (blobDirectory) {
+        const { rm } = await import('node:fs/promises')
+        await rm(blobDirectory, { recursive: true, force: true })
+      }
+      vi.doUnmock('../../external-rest-api/src/config.js')
+      vi.doUnmock('../../external-rest-api/src/middleware/auth.js')
+      vi.doUnmock('../../desktop-app/src/config.js')
+    }
+  })
+
+  it('does not invent a download version when upstream omits it', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('old', { headers: { 'content-type': 'text/plain' } }))
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(200)
+    expect(res.text).toBe('old')
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('removes version evidence when the upstream stream fails before sending bytes', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            new ReadableStream({
+              pull(controller) {
+                controller.error(new Error('stream failed'))
+              },
+            }),
+            { headers: { 'x-gfs-version': '2' } }
+          )
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(502)
+    expect(res.body).toEqual({ error: 'gfsc upstream error' })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('does not forward version evidence on redirects', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(null, {
+            status: 302,
+            headers: { 'x-gfs-version': '2' },
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(302)
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('does not relay version evidence on upstream errors', async () => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"error":"missing"}', {
+            status: 404,
+            headers: { 'content-type': 'application/json', 'x-gfs-version': '2' },
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(readPath)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(404)
+    expect(res.body).toEqual({ error: 'missing' })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it.each([
+    '/external/gfs/resolve?uri=gfs%3A%2F%2Fmain%2Ffoo',
+    `/external/gfs/resources/${R}/children`,
+  ])('does not relay version evidence on unrelated read %s', async path => {
+    auth()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response('{"ok":true}', {
+            headers: { 'content-type': 'application/json', 'x-gfs-version': '2' },
+          })
+      )
+    )
+    const res = await request(await buildApp())
+      .get(path)
+      .set('x-user-session-token', 'sess')
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true })
+    expect(res.headers['x-gfs-version']).toBeUndefined()
+  })
+
+  it('rejects unauthenticated downloads before contacting upstream', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const res = await request(await buildApp()).get(readPath)
+    expect(res.status).toBe(401)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(res.headers['x-gfs-version']).toBeUndefined()
   })
 
   it('returns 504 gfsc_timeout on a REAL header-deadline abort (AbortError, signal.aborted)', async () => {

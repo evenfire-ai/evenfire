@@ -3,7 +3,12 @@ import {
   GFS_RESOURCE_NAME_MAX_LENGTH,
   normalizeGfsResourceName,
 } from '@clerum/gfs-interaction-policy'
-import { getGfsChildResourceSummary, uniqueGfsFixtureName } from '../../../tests/e2e/gfsUiFixtures'
+import { buildGfsResourceLinks } from '../../../packages/desktop-app-links'
+import {
+  getGfsChildResourceSummary,
+  kubectlOut,
+  uniqueGfsFixtureName,
+} from '../../../tests/e2e/gfsUiFixtures'
 
 type GfsCrudFixture = {
   childName: string
@@ -17,6 +22,25 @@ type GfsResourceCrudJourneyInput = {
   fixture: GfsCrudFixture
   folderRow: (name: string) => Locator
   page: Page
+}
+
+/**
+ * The Profile UI base the running control-api mints share links from. Read
+ * from the live container rather than the overlay so the expectation follows
+ * whatever the cluster under test was actually deployed with.
+ */
+function controlApiProfileUiBase(): string {
+  return kubectlOut([
+    '-n',
+    'control-plane',
+    'exec',
+    'deploy/control-api',
+    '-c',
+    'control-api',
+    '--',
+    'printenv',
+    'CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL',
+  ]).trim()
 }
 
 export async function exerciseGfsResourceCrudJourney({
@@ -36,9 +60,11 @@ export async function exerciseGfsResourceCrudJourney({
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {
       origin: new URL(baseUi).origin,
     })
-    await expect(copyButton).toHaveAttribute('title', fixture.uri)
+    await expect(copyButton).toHaveAttribute('title', 'Copies a shareable EvenDrive link')
+    const { webLink } = buildGfsResourceLinks(controlApiProfileUiBase(), fixture.uri)
     await copyButton.click()
-    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(fixture.uri)
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(webLink)
+    await expect(page.getByText('EvenDrive link copied.').last()).toBeVisible()
     await actionsButton.click()
     await page.getByRole('menuitem', { name: 'Share' }).hover()
     await page
@@ -114,7 +140,11 @@ export async function exerciseGfsResourceCrudJourney({
       .toMatchObject({ name: uploadName, kind: 'file', bytes: 18, deleted: false })
 
     const renamedName = uploadName.replace('.txt', '-renamed.txt')
-    const uploadRow = currentResources.getByRole('listitem').filter({ hasText: uploadName }).first()
+    // .txt files are previewable, so their rows render as role="button"
+    // labelled "Open <name>" instead of exposing the listitem role.
+    const openableRow = (name: string) =>
+      currentResources.getByRole('button', { name: `Open ${name}`, exact: true })
+    const uploadRow = openableRow(uploadName)
     await expect(uploadRow).toBeVisible({ timeout: 15_000 })
     await uploadRow.getByRole('button', { name: `Actions for ${uploadName}` }).click()
     await page.getByRole('menuitem', { name: 'Rename' }).click()
@@ -133,10 +163,7 @@ export async function exerciseGfsResourceCrudJourney({
       )
       .toMatchObject({ name: renamedName, kind: 'file', deleted: false })
 
-    const renamedRow = currentResources
-      .getByRole('listitem')
-      .filter({ hasText: renamedName })
-      .first()
+    const renamedRow = openableRow(renamedName)
     await renamedRow.getByRole('button', { name: `Actions for ${renamedName}` }).click()
     await page.getByLabel(`Replace ${renamedName}`).setInputFiles({
       name: renamedName,
@@ -155,10 +182,7 @@ export async function exerciseGfsResourceCrudJourney({
       )
       .toMatchObject({ bytes: 27, deleted: false })
 
-    const deleteRow = currentResources
-      .getByRole('listitem')
-      .filter({ hasText: renamedName })
-      .first()
+    const deleteRow = openableRow(renamedName)
     await deleteRow.getByRole('button', { name: `Actions for ${renamedName}` }).click()
     await page.getByRole('menuitem', { name: 'Delete' }).click()
     await page
@@ -179,9 +203,7 @@ export async function exerciseGfsResourceCrudJourney({
         { timeout: 15_000, intervals: [250, 500, 1_000] }
       )
       .toMatchObject({ deleted: true })
-    await expect(
-      currentResources.getByRole('listitem').filter({ hasText: renamedName })
-    ).toHaveCount(0)
+    await expect(openableRow(renamedName)).toHaveCount(0)
 
     await page
       .getByRole('navigation', { name: 'Breadcrumb' })

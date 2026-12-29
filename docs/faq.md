@@ -16,6 +16,13 @@ on it; changes to MPL-licensed files must stay under MPL when distributed,
 while larger works that combine with this code may carry their own licenses.
 See [LICENSE](../LICENSE).
 
+### Will contributions be relicensed?
+
+No. Files in this repository, including contributions, stay under MPL-2.0.
+Keyper Labs does not relicense those files under proprietary terms. A larger
+work in separate files may carry its own license, and the hosted service
+includes components that are not in this repository. See [CLA.md](../CLA.md).
+
 ### Is multi-tenancy or hosting included?
 
 No. This repo is the full **single-tenant** platform — one organization per
@@ -87,9 +94,12 @@ allowlist it in the Context: [Add an MCP server](how-to/add-mcp-server.md).
 
 ### Telegram bot ignores me
 
-The sender must be allowed on the channel: the access list of a channel
-created in the Control UI's External Channels page, or the numeric Telegram
-user ids in CRD `userIds` (usernames alone are not enough). On minikube,
+Link your Telegram account with a code first
+([Confirm your Telegram identity](how-to/connect-telegram.md#confirm-your-telegram-identity)).
+You also need the agent and, when the channel uses a member list, a place in it
+([Agent access through external channels](how-to/manage-users-and-teams.md#agent-access-through-external-channels)).
+If the CRD entry has `userIds`, they must include your numeric Telegram user id
+(usernames alone are not enough). On minikube,
 `.env` Telegram variables do not configure the channel; create it in the
 Control UI. See [Connect Telegram](how-to/connect-telegram.md).
 

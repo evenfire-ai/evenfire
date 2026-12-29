@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AuthContext, type AuthContextValue } from '@contexts/AuthContext'
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query'
@@ -28,6 +28,7 @@ import {
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
 import { delegationAffordances } from '../../../../src/gfs/delegation.js'
+import { isMenuItemEnabled } from '../../test/gfsMenuItemState'
 import { FilesPage } from '../FilesPage'
 
 // This suite mounts the REAL FilesPage on the REAL useGfsBrowserController (T1:
@@ -75,6 +76,9 @@ function authValue(): AuthContextValue {
     showRuntimeConfigSelector: false,
     dependencyHealth: null,
     hasDependencyOutage: false,
+    loginScreen: { kind: 'loading' },
+    browserSignIn: { attemptId: null, phase: 'idle' },
+    refreshLoginMethods: vi.fn(),
     setBooting: vi.fn(),
     setEmail: vi.fn(),
     setPassword: vi.fn(),
@@ -98,6 +102,8 @@ function authValue(): AuthContextValue {
     handleConfirmDesktopEnvironmentSetup: vi.fn(),
     handleOpenDesktopRelease: vi.fn(),
     handleLogout: vi.fn(),
+    handleStartBrowserSignIn: vi.fn(),
+    handleCancelBrowserSignIn: vi.fn(),
   }
 }
 
@@ -107,7 +113,7 @@ const INACTIVE_URI = 'gfs://main/inactive-files-tab'
 
 /** App's files render seam, reduced to the tab-persistence contract under test. */
 function FilesTabHarness({
-  remoteGfsChangeEpoch = 0,
+  currentFolderChange = 0,
   pendingGfsDeepLink,
   pendingGfsUri,
   isPendingGfsDeepLinkCurrent,
@@ -117,7 +123,8 @@ function FilesTabHarness({
   onOpenPendingGfsPreview,
   includeInactiveTab = false,
 }: {
-  remoteGfsChangeEpoch?: number
+  /** Bumped when the watch reports a change of the open folder. */
+  currentFolderChange?: number
   pendingGfsDeepLink?: { id: number; uri: string } | null
   pendingGfsUri?: string | null
   isPendingGfsDeepLinkCurrent?: () => boolean
@@ -156,13 +163,23 @@ function FilesTabHarness({
   // Seed captured once per active tab id (App uses a ref; here the id is stable).
   const seedPath = activeFilesTab?.files?.path ?? null
 
+  // App's reaction to a watched change of the open folder: re-read its
+  // listings and re-resolve the location through the page's registered refresh.
+  const locationRefreshRef = useRef<(() => Promise<unknown>) | null>(null)
+  const registerLocationRefresh = useCallback((refresh: () => Promise<unknown>) => {
+    locationRefreshRef.current = refresh
+    return () => {
+      if (locationRefreshRef.current === refresh) locationRefreshRef.current = null
+    }
+  }, [])
   useEffect(() => {
-    if (remoteGfsChangeEpoch === 0) return
+    if (currentFolderChange === 0) return
     void queryClient.invalidateQueries({
       queryKey: desktopQueryKeys.gfsRoot,
       refetchType: 'active',
     })
-  }, [queryClient, remoteGfsChangeEpoch])
+    void locationRefreshRef.current?.()
+  }, [queryClient, currentFolderChange])
 
   const handleLocationChange = (gfsUri: string | null, name: string | null) => {
     const id = activeIdRef.current
@@ -190,7 +207,7 @@ function FilesTabHarness({
           onOpenPreview={onOpenPreview}
           onOpenPendingGfsPreview={onOpenPendingGfsPreview}
           onLocationChange={handleLocationChange}
-          {...({ remoteGfsChangeEpoch } as Record<string, number>)}
+          registerLocationRefresh={registerLocationRefresh}
         />
       )}
     </>
@@ -389,10 +406,11 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
 
     renderHarness()
     await waitFor(() => expect(sourceCalls).toBe(1))
+    const options = await screen.findByRole('button', { name: 'Options for notes.txt' })
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Options for notes.txt' }))
+      fireEvent.click(options)
     })
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Move to' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Move to' }))
     const dialog = await screen.findByRole('dialog', { name: 'Move file notes.txt' })
     await act(async () => {
       fireEvent.click(await within(dialog).findByRole('button', { name: 'Archive' }))
@@ -552,7 +570,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     const queryKey = desktopQueryKeys.gfsAffordances(':user-1:team-1', parentResourceId, 'main', 0)
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(parentResourceId, 'main'))
     await waitFor(() => expect(client.getQueryData(queryKey)).toBe(sourcePermissions))
-    expect(screen.getByRole('menuitem', { name: 'Move to' })).toBeTruthy()
+    expect(isMenuItemEnabled(screen.getByRole('menuitem', { name: 'Move to' }))).toBe(true)
     client.clear()
   })
 
@@ -663,8 +681,11 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     await waitFor(() => expect(reportCalls).toBe(2))
     await waitFor(() => expect(childFolderCalls).toBe(2))
     await waitFor(() => {
-      expect(screen.getByText('Checking permissions for report.txt…')).toBeTruthy()
-      expect(screen.getByText('Checking permissions for Child folder…')).toBeTruthy()
+      expect(client.getQueryState(reportKey)?.fetchStatus).toBe('fetching')
+      expect(client.getQueryState(folderKey)?.fetchStatus).toBe('fetching')
+      expect(screen.queryByText('Checking permissions for report.txt…')).toBeNull()
+      expect(screen.queryByText('Checking permissions for Child folder…')).toBeNull()
+      expect(document.querySelector('.da-gfs-drive__grid .da-permission-status-slot')).toBeNull()
     })
     expectFolderRowMutationMenu('Child folder', true)
 
@@ -884,16 +905,20 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       fireEvent.click(screen.getByRole('button', { name: 'Options for Reports' }))
     })
     const folderActions = within(screen.getByRole('menu', { name: 'Actions for Reports' }))
-    expect(screen.getByRole('menuitem', { name: 'Rename' })).toBeTruthy()
-    expect(screen.getByRole('menuitem', { name: 'New folder' })).toBeTruthy()
-    expect(screen.getByRole('menuitem', { name: 'Upload file' })).toBeTruthy()
-    expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeTruthy()
+    expect(isMenuItemEnabled(screen.getByRole('menuitem', { name: 'Rename' }))).toBe(true)
+    expect(isMenuItemEnabled(screen.getByRole('menuitem', { name: 'New folder' }))).toBe(true)
+    expect(isMenuItemEnabled(screen.getByRole('menuitem', { name: 'Upload file' }))).toBe(true)
+    expect(isMenuItemEnabled(screen.getByRole('menuitem', { name: 'Delete' }))).toBe(true)
     fireEvent.click(folderActions.getByRole('menuitem', { name: 'Share' }))
     const folderShareOptions = within(
       screen.getByRole('menu', { name: 'Share options for Reports' })
     )
-    expect(folderShareOptions.getByRole('menuitem', { name: 'Share' })).toBeTruthy()
-    expect(screen.getByText('Checking permissions for Reports…')).toBeTruthy()
+    expect(isMenuItemEnabled(folderShareOptions.getByRole('menuitem', { name: 'Share' }))).toBe(
+      true
+    )
+    const status = screen.getByRole('status', { name: 'Checking permissions for Reports' })
+    expect(status.closest('.da-permission-status-slot')).toBeTruthy()
+    expect(screen.queryByText('Checking permissions for Reports…')).toBeNull()
 
     await act(async () => {
       rejectRefresh(new Error(rateLimitMessage))
@@ -902,11 +927,17 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     expect(
       await screen.findByText('Too many file requests. Wait before retrying permissions.')
     ).toBeTruthy()
-    expect(folderActions.getByRole('menuitem', { name: 'Rename' })).toBeTruthy()
-    expect(folderActions.getByRole('menuitem', { name: 'New folder' })).toBeTruthy()
-    expect(folderActions.getByRole('menuitem', { name: 'Upload file' })).toBeTruthy()
-    expect(folderActions.getByRole('menuitem', { name: 'Delete' })).toBeTruthy()
-    expect(folderShareOptions.getByRole('menuitem', { name: 'Share' })).toBeTruthy()
+    expect(isMenuItemEnabled(folderActions.getByRole('menuitem', { name: 'Rename' }))).toBe(true)
+    expect(isMenuItemEnabled(folderActions.getByRole('menuitem', { name: 'New folder' }))).toBe(
+      true
+    )
+    expect(isMenuItemEnabled(folderActions.getByRole('menuitem', { name: 'Upload file' }))).toBe(
+      true
+    )
+    expect(isMenuItemEnabled(folderActions.getByRole('menuitem', { name: 'Delete' }))).toBe(true)
+    expect(isMenuItemEnabled(folderShareOptions.getByRole('menuitem', { name: 'Share' }))).toBe(
+      true
+    )
     client.clear()
   })
 
@@ -989,9 +1020,11 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       fireEvent.click(screen.getByRole('button', { name: 'Options for notes.bin' }))
     })
     const fileActions = within(screen.getByRole('menu', { name: 'Actions for notes.bin' }))
-    expect(fileActions.getByRole('menuitem', { name: 'Replace file' })).toBeTruthy()
-    expect(fileActions.getByRole('menuitem', { name: 'Rename' })).toBeTruthy()
-    expect(fileActions.getByRole('menuitem', { name: 'Delete' })).toBeTruthy()
+    expect(isMenuItemEnabled(fileActions.getByRole('menuitem', { name: 'Replace file' }))).toBe(
+      true
+    )
+    expect(isMenuItemEnabled(fileActions.getByRole('menuitem', { name: 'Rename' }))).toBe(true)
+    expect(isMenuItemEnabled(fileActions.getByRole('menuitem', { name: 'Delete' }))).toBe(true)
     fireEvent.click(fileActions.getByRole('menuitem', { name: 'Rename' }))
     expect(screen.queryByRole('form', { name: 'Rename resource' })).toBeNull()
     if (!screen.queryByRole('menu', { name: 'Actions for notes.bin' })) {
@@ -1005,8 +1038,10 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     const fileShareOptions = within(
       screen.getByRole('menu', { name: 'Share options for notes.bin' })
     )
-    expect(fileShareOptions.getByRole('menuitem', { name: 'Share' })).toBeTruthy()
-    expect(screen.getByText('Checking permissions for notes.bin…')).toBeTruthy()
+    expect(isMenuItemEnabled(fileShareOptions.getByRole('menuitem', { name: 'Share' }))).toBe(true)
+    const status = screen.getByRole('status', { name: 'Checking permissions for notes.bin' })
+    expect(status.closest('.da-permission-status-slot')).toBeTruthy()
+    expect(screen.queryByText('Checking permissions for notes.bin…')).toBeNull()
 
     await act(async () => {
       rejectRefresh(new Error(rateLimitMessage))
@@ -1527,7 +1562,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       rerender(
         <AuthContext.Provider value={authValue()}>
           <QueryClientProvider client={client}>
-            <FilesTabHarness remoteGfsChangeEpoch={1} />
+            <FilesTabHarness currentFolderChange={1} />
           </QueryClientProvider>
         </AuthContext.Provider>
       )
@@ -1601,7 +1636,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
       rerender(
         <AuthContext.Provider value={authValue()}>
           <QueryClientProvider client={client}>
-            <FilesTabHarness remoteGfsChangeEpoch={1} />
+            <FilesTabHarness currentFolderChange={1} />
           </QueryClientProvider>
         </AuthContext.Provider>
       )

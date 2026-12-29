@@ -3,11 +3,13 @@ import { config } from '../../config.js'
 import {
   type DbClient,
   advisoryLockModelNames,
+  assertCarrierTransactionAlive,
   boundCarrierTransactionIdleTimeout,
   pool,
   withTransaction,
 } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { validateCommunicationChannelSpec } from '../../http/validateCommunicationChannelSpec.js'
 import {
@@ -15,11 +17,33 @@ import {
   validateMcpServerSpecPreflight,
 } from '../../http/validateMcpServerSpec.js'
 import { K8sGateway } from '../../k8s.js'
+import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { deriveOAuthEncryptionKey } from '../../oauth/encryption.js'
 import { uninstallMcpServer } from '../../oauth/mcpServerUninstall.js'
 import { deleteSharedGrantsForContextExcept } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
 import { contextAllowlist } from '../../services/access/mcpInvocable.js'
+import { readCommunicationChannelAccessMode } from '../../services/communicationChannelAccess.js'
+import {
+  type CommunicationChannelAccessResolution,
+  type CommunicationChannelGrant,
+  resolveCommunicationChannelCreate,
+  resolveCommunicationChannelUpdate,
+} from '../../services/communicationChannelAccessSave.js'
+import {
+  CommunicationChannelFieldDroppedError,
+  type PreparedCommunicationChannelGrant,
+  prepareCommunicationChannelGrant,
+  writeCommunicationChannel,
+} from '../../services/communicationChannelGrantCarrier.js'
+import { disableCommunicationChannelAccounts } from '../../services/externalChannelIdentityService.js'
+import { deleteRefusedMessagesOfChannel } from '../../services/externalChannelRefusedMessages.js'
+import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
+import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
+import {
+  HostSchemaFieldsRejectedError,
+  hostSchemaFieldsRejectedBody,
+} from '../../services/hostFieldValidation.js'
 import { stripHookRefFromHosts } from '../../services/hostGuardrailRefs.js'
 import { readLiveMcpServerUid } from '../../services/liveMcpServer.js'
 import {
@@ -29,6 +53,15 @@ import {
 } from '../../services/resourceService.js'
 import { captureSecretForCleanup } from '../../services/secretCleanup.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
+import {
+  type SlackEmailPermissionVerdict,
+  checkSlackEmailPermissionForOpening,
+} from '../../services/slackEmailPermissionForOpening.js'
+import {
+  checkAttachedSlackApp,
+  checkSlackAppPerChannel,
+  isSlackChannel,
+} from '../../services/slackSharedWorkspaceCheck.js'
 import {
   ClerumResourceType,
   type ResourcePreconditions,
@@ -43,29 +76,52 @@ import {
 } from './catalogRemoteOAuth.js'
 import {
   registerCommunicationChannelCredentialsRoutes,
+  sendSlackAppCheckRefusal,
   validateCommunicationChannelCredentials,
 } from './communicationChannelCredentials.js'
 import {
+  sendChannelNameTaken,
+  sendChannelNotFound,
+  sendCredentialRequired,
+} from './communicationChannelRefusals.js'
+import { registerCommunicationChannelRefusedMessagesRoute } from './communicationChannelRefusedMessages.js'
+import {
   ccCredentialsSecretName,
+  communicationChannelCredentialsSecretRefError,
   extractK8sStatusCode,
   preserveCommunicationChannelCredentialsSecretRef,
 } from './communicationChannelSpecHelpers.js'
 import { enumerateHostModelReferences } from './hostModelReferences.js'
 import { validateHostSecretRef } from './hostSecrets.js'
-import { createHostValidationDeps, validateHostSpec } from './hostSpecValidation.js'
+import {
+  HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS,
+  type HostWriteWarning,
+  createHostValidationDeps,
+  hasActiveFixedModeChannel,
+  hostApprovalCappingNeedsLookup,
+  hostApprovalCappingWarnings,
+  validateHostSpec,
+} from './hostSpecValidation.js'
 import {
   type HostSpecIncoherenceToleratedEvent,
   emitHostSpecIncoherenceTolerated,
 } from './hostWriteGateAudit.js'
 import { collectResourceSpecFieldIssues, validateResourceName } from './resourceFieldValidation.js'
-import type { StaleModelWarning } from './staleModelWarning.js'
 
 export const adminResourcesLogger = rootLogger.child({ module: 'admin-resources' })
 const log = adminResourcesLogger
 
-const PROVIDER_SETTINGS_FIELDS: Readonly<Record<string, readonly string[]>> = {
+/** Fields of a channel that an older CRD drops from a write without an error. */
+const CHANNEL_FIELDS_A_CRD_MAY_DROP: Readonly<Record<string, readonly string[]>> = {
+  access: ['mode'],
   telegramSettings: ['botHandle', 'replyOnlyWhenMentioned'],
-  slackSettings: ['workspaceId', 'botHandle', 'replyOnlyWhenMentioned', 'replyInThreads'],
+  slackSettings: [
+    'workspaceId',
+    'botHandle',
+    'replyOnlyWhenMentioned',
+    'replyInThreads',
+    'readableExternalBots',
+  ],
   teamsSettings: ['appName', 'appId', 'tenantId', 'replyOnlyWhenMentioned'],
 }
 
@@ -79,6 +135,24 @@ function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+const SPEC_REQUIRED_ISSUES = [{ field: 'spec', message: 'spec is required' }]
+
+/**
+ * A Host or CommunicationChannel write must carry a `spec` object (`spec: {}`
+ * is one). Every Host guard below is gated on `body.spec`, so a body without a
+ * spec object would otherwise skip all of them (field validation, model
+ * allowlist, secretRef, approval rules). The CommunicationChannel spec guards
+ * are gated on it too, and a channel PUT with no `spec` would replace the
+ * stored spec, `credentialsSecretRef` included, by nothing: the channel's
+ * credentials Secret would stay behind with no channel that references it,
+ * outside the one-Slack-app check. Contexts and McpServers are not covered.
+ */
+function bodyLacksRequiredSpec(plural: string, body: { spec?: unknown } | undefined): boolean {
+  return (
+    (plural === 'hosts' || plural === 'communicationchannels') && recordValue(body?.spec) === null
+  )
 }
 
 function resourcePreconditionsFromResource(resource: unknown): ResourcePreconditions | undefined {
@@ -103,19 +177,28 @@ function credentialPreconditionsFromObject(object: unknown): SecretPreconditions
   return { uid, resourceVersion }
 }
 
-function missingPersistedProviderSetting(
+function droppedCommunicationChannelField(
   requestedSpec: Record<string, unknown>,
   persisted: unknown
 ): string | null {
   const persistedSpec = recordValue((persisted as { spec?: unknown } | null)?.spec) || {}
 
-  for (const [settingsKey, fields] of Object.entries(PROVIDER_SETTINGS_FIELDS)) {
+  for (const [settingsKey, fields] of Object.entries(CHANNEL_FIELDS_A_CRD_MAY_DROP)) {
     const requestedSettings = recordValue(requestedSpec[settingsKey])
     if (!requestedSettings) continue
     const persistedSettings = recordValue(persistedSpec[settingsKey])
 
     for (const field of fields) {
       if (requestedSettings[field] === undefined) continue
+      // A missing mode means `members`, so a dropped `members` loses nothing.
+      if (
+        settingsKey === 'access' &&
+        field === 'mode' &&
+        readCommunicationChannelAccessMode(requestedSpec) ===
+          readCommunicationChannelAccessMode(persistedSpec)
+      ) {
+        continue
+      }
       if (persistedSettings?.[field] === undefined) return `spec.${settingsKey}.${field}`
     }
   }
@@ -124,7 +207,7 @@ function missingPersistedProviderSetting(
 }
 
 function sendPrunedProviderSettingError(res: Response, field: string): void {
-  log.warn({ field }, 'CommunicationChannel provider setting was pruned')
+  log.warn({ field }, 'CommunicationChannel field was pruned')
   res.status(409).json({
     code: 'communication_channel_crd_outdated',
     error:
@@ -133,38 +216,20 @@ function sendPrunedProviderSettingError(res: Response, field: string): void {
   })
 }
 
-async function rollbackPrunedCommunicationChannelCreate(
+async function rollbackCommunicationChannelCreate(
   gateway: K8sGateway,
   name: string,
   namespace: string,
-  credentialsSecretName?: string,
-  resourcePreconditions?: ResourcePreconditions,
-  credentialPreconditions?: SecretPreconditions
+  resourcePreconditions?: ResourcePreconditions
 ): Promise<void> {
   if (resourcePreconditions) {
     try {
       await gateway.deleteResource('communicationchannels', name, namespace, resourcePreconditions)
     } catch (err) {
-      log.warn({ name, err }, 'CommunicationChannel pruned-setting rollback failed')
+      log.warn({ name, err }, 'CommunicationChannel create rollback failed')
     }
   } else {
-    log.warn({ name }, 'CommunicationChannel pruned-setting rollback skipped: identity unavailable')
-  }
-  if (!credentialsSecretName) return
-  if (credentialPreconditions) {
-    try {
-      await gateway.deleteSecret(credentialsSecretName, namespace, credentialPreconditions)
-    } catch (err) {
-      log.warn(
-        { secretName: credentialsSecretName, err },
-        'CommunicationChannel credentials rollback failed'
-      )
-    }
-  } else {
-    log.warn(
-      { secretName: credentialsSecretName },
-      'CommunicationChannel credentials rollback skipped: identity unavailable'
-    )
+    log.warn({ name }, 'CommunicationChannel create rollback skipped: identity unavailable')
   }
 }
 
@@ -187,7 +252,7 @@ async function loadCommunicationChannelSpecSnapshot(
   }
 }
 
-async function rollbackPrunedCommunicationChannelUpdate(
+async function restoreCommunicationChannel(
   gateway: K8sGateway,
   name: string,
   namespace: string,
@@ -209,12 +274,84 @@ async function rollbackPrunedCommunicationChannelUpdate(
       },
       namespace
     )
-    const missingField = missingPersistedProviderSetting(snapshot.spec, restored)
+    const missingField = droppedCommunicationChannelField(snapshot.spec, restored)
     if (missingField) {
       log.warn({ name, field: missingField }, 'CommunicationChannel rollback did not restore field')
     }
   } catch (err) {
-    log.warn({ name, err }, 'CommunicationChannel pruned-setting rollback failed')
+    log.warn({ name, err }, 'CommunicationChannel rollback failed')
+  }
+}
+
+/**
+ * Answers a save whose access change was refused, before anything is written.
+ * Returns the resolution of a save that goes on, or null.
+ */
+function acceptedAccess(
+  res: Response,
+  resolution: CommunicationChannelAccessResolution
+): { spec: Record<string, unknown>; grant: CommunicationChannelGrant | null } | null {
+  switch (resolution.kind) {
+    case 'resolved':
+      return resolution
+    case 'invalid':
+      res.status(422).json({ errors: resolution.errors })
+      return null
+    case 'base_changed':
+      res.status(409).json({ error: 'conflict', reason: 'access_base_changed' })
+      return null
+    case 'access_change_required':
+      res.status(409).json({
+        error: 'conflict',
+        reason: 'access_change_required',
+        message:
+          'This save would give the agent to every active member. Reload the page and save again.',
+      })
+      return null
+  }
+}
+
+/**
+ * Checks the agent and the people of the grants that go with a save, and answers
+ * the save when one of them is refused. Nothing is written yet at this point.
+ */
+async function prepareGrantOrRefuse(
+  gateway: K8sGateway,
+  req: UiAuthedRequest,
+  res: Response,
+  grant: CommunicationChannelGrant | null
+): Promise<{ grant: PreparedCommunicationChannelGrant | null } | null> {
+  if (!grant) return { grant: null }
+  const operatorSub = req.adminAuth?.sub
+  if (!operatorSub) {
+    res.status(401).json({ error: 'Unauthorized' })
+    return null
+  }
+  const prepared = await prepareCommunicationChannelGrant({ gateway, grant, operatorSub })
+  if (prepared.kind === 'ready') return { grant: prepared.grant }
+  if (prepared.kind === 'host_missing') {
+    res.status(422).json({ errors: prepared.errors })
+  } else {
+    const { userIds, teamIds } = prepared
+    res.status(422).json({ error: 'access_subject_not_found', userIds, teamIds })
+  }
+  return null
+}
+
+/** The stored channel, with what the save did besides writing it. */
+function communicationChannelSaveBody(
+  saved: { channel: unknown; usersGranted: number },
+  grant: CommunicationChannelGrant | null,
+  accessChange: unknown
+): unknown {
+  const grantedEveryone = grant?.subjects.kind === 'every_active_user'
+  if (accessChange === undefined && !grantedEveryone) return saved.channel
+  return {
+    ...(saved.channel as Record<string, unknown>),
+    ...(accessChange === undefined ? {} : { accessChangeApplied: true }),
+    ...(grantedEveryone
+      ? { grantedEveryone: { agent: grant.agentName, users: saved.usersGranted } }
+      : {}),
   }
 }
 
@@ -268,7 +405,7 @@ function sendPrunedDisplayNameError(res: Response): void {
  * `spec.displayName`. Unlike the update path, a POST is NOT idempotent: leaving
  * the pruned context in place would make the operator's retry (after applying
  * the CRD) collide with a 409 AlreadyExists. Deleting it restores a clean retry
- * path. Mirrors rollbackPrunedCommunicationChannelCreate.
+ * path. Mirrors rollbackCommunicationChannelCreate.
  */
 async function rollbackPrunedContextCreate(
   gateway: K8sGateway,
@@ -325,6 +462,69 @@ function ccSpecHasSlackProvider(spec: Record<string, unknown>): boolean {
   )
 }
 
+/**
+ * Whether a save opens a Slack channel to everyone: the channel it leaves runs
+ * Slack and is open, and the stored one (null on a create) did not run Slack,
+ * was not open, or belonged to another agent. Reply flags alone do not run
+ * Slack: channel-reader starts no Slack adapter for them.
+ */
+function opensSlackChannelToEveryone(
+  spec: Record<string, unknown>,
+  storedSpec: Record<string, unknown> | null
+): boolean {
+  const isOpenSlack = (of: Record<string, unknown>): boolean =>
+    ccSpecHasSlackProvider(of) && readCommunicationChannelAccessMode(of) === 'workspace'
+  if (!isOpenSlack(spec)) return false
+  return storedSpec === null || !isOpenSlack(storedSpec) || storedSpec.hostRef !== spec.hostRef
+}
+
+/**
+ * Answers a save that the email permission check refuses, before anything is
+ * written. Returns false when the check lets the save go on.
+ */
+function sendSlackEmailPermissionRefusal(
+  res: Response,
+  verdict: SlackEmailPermissionVerdict
+): boolean {
+  switch (verdict.kind) {
+    case 'granted':
+      return false
+    case 'missing':
+      res.status(409).json({
+        code: 'slack_email_permission_required',
+        error:
+          'The channel was not saved: its Slack app does not have the users:read.email permission, ' +
+          'so it cannot be set to "Everyone in Evenfire". Add the permission, reinstall the app and ' +
+          'save the bot token again. In a workspace your company does not administer, choose "Only ' +
+          'selected members and teams".',
+      })
+      return true
+    case 'noToken':
+      sendCredentialRequired(
+        res,
+        'slack-bot-token',
+        'credentials["slack-bot-token"] is required for this CommunicationChannel provider'
+      )
+      return true
+    case 'tokenRejected':
+      res.status(400).json({
+        code: 'slack_bot_token_rejected',
+        error: `Slack rejected this channel's bot token: ${verdict.providerError}.`,
+        providerError: verdict.providerError,
+      })
+      return true
+    case 'unavailable':
+      res.status(503).json({
+        code: 'slack_email_permission_check_unavailable',
+        error:
+          'control-api could not check that the Slack app of this channel has the users:read.email ' +
+          'permission: Slack gave no usable answer, or control-api could not read the credentials ' +
+          'Secret of this channel. This request saved nothing. Try again.',
+      })
+      return true
+  }
+}
+
 function ccSpecHasTeamsProvider(spec: Record<string, unknown>): boolean {
   const teamsSettings = recordValue(spec.teamsSettings)
   return (
@@ -370,8 +570,16 @@ function providersEnabled(spec: Record<string, unknown> | null): Set<string> {
   return enabled
 }
 
+/** `missingKey` is set only when the cause is a credential that is not there. */
+type ProviderTransitionIssue = { error: string; missingKey?: string }
+
+function sendProviderTransitionIssue(res: Response, issue: ProviderTransitionIssue): void {
+  if (issue.missingKey) sendCredentialRequired(res, issue.missingKey, issue.error)
+  else res.status(400).json({ error: issue.error })
+}
+
 /**
- * Validate providers that go absent -> present. Returns an error message, or null.
+ * Validate providers that go absent -> present. Returns what is wrong, or null.
  *
  * Deliberately scoped to the transition: a channel already missing keys in a
  * cluster stays editable, and enabling a NEW provider without its credentials is
@@ -384,13 +592,13 @@ function providersEnabled(spec: Record<string, unknown> | null): Set<string> {
  * read failure is safe; assuming the keys are there is how a channel ends up
  * advertising a provider it cannot serve.
  */
-async function providerTransitionError(
+async function providerTransitionIssue(
   gateway: K8sGateway,
   nextSpec: Record<string, unknown>,
   previousSpec: Record<string, unknown> | null,
   credentials: Record<string, string> | undefined,
   namespace: string
-): Promise<string | null> {
+): Promise<ProviderTransitionIssue | null> {
   const previouslyEnabled = providersEnabled(previousSpec)
   const added = [...providersEnabled(nextSpec)].filter(p => !previouslyEnabled.has(p))
   if (added.length === 0) return null
@@ -401,7 +609,9 @@ async function providerTransitionError(
     try {
       existingKeys = await secretKeyNames(gateway, secretName, namespace)
     } catch {
-      return `Cannot read the credentials Secret "${secretName}" to validate the new provider. Fix access to that Secret, or supply the credentials with this request.`
+      return {
+        error: `Cannot read the credentials Secret "${secretName}" to validate the new provider. Fix access to that Secret, or supply the credentials with this request.`,
+      }
     }
   }
 
@@ -417,7 +627,10 @@ async function providerTransitionError(
       const rawValue = credentials?.[key]
       const isMissing = rawValue === undefined || (typeof rawValue === 'string' && !rawValue.trim())
       if (isMissing && !existingKeys.includes(key)) {
-        return `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`
+        return {
+          error: `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`,
+          missingKey: key,
+        }
       }
     }
   }
@@ -682,6 +895,255 @@ export function createAdminResourcesRouter(
   const oauthEncryptionKey = deriveOAuthEncryptionKey(config.oauthEncryptionKey)
   const oauthDb: DbClient = deps.oauthDb ?? { query: (text, values) => pool.query(text, values) }
 
+  // The channel list decides capping warnings and must finish before the model
+  // lock. A list inside the lock can outlive idle_in_transaction_session_timeout:
+  // Postgres drops the lock, a concurrent disable can commit, and the Host write
+  // would still go out. A failed or timed-out list is the same unchecked warning
+  // as before. SELECT 1 runs immediately before the apiserver call. A create or
+  // replace that is already in flight can still finish after that session ends.
+  function approvalCappingWarningsForHost(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string
+  ) {
+    return hostApprovalCappingWarnings({
+      incoming: hostSpec,
+      stored,
+      hostName,
+      hasActiveFixedModeChannel: name =>
+        hasActiveFixedModeChannel(
+          gateway,
+          config.communicationChannelsNamespace,
+          name,
+          AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
+        ),
+    })
+  }
+
+  // The channel list stays before the model lock. `unchecked` means that list
+  // failed. `not-needed` means the pre-lock spec had no capping change, so no
+  // list was started. Boolean `false` means the list ran and found no active
+  // channel. The update compares again under the lock and must not start
+  // another list there.
+  type HostChannelLookup = 'not-needed' | 'unchecked' | boolean
+
+  async function readHostChannelLookup(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string
+  ): Promise<HostChannelLookup> {
+    if (!hostApprovalCappingNeedsLookup(hostSpec, stored)) return 'not-needed'
+    try {
+      return await hasActiveFixedModeChannel(
+        gateway,
+        config.communicationChannelsNamespace,
+        hostName,
+        AbortSignal.timeout(HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS)
+      )
+    } catch (err) {
+      // The warning helper later sees only the stand-in error thrown under the
+      // lock. Keep the list's own failure here so a timeout and an apiserver
+      // error stay distinguishable.
+      log.warn(
+        {
+          err: safeErrorLogMessage(err),
+          host: hostName,
+          event: 'host_approval_channel_lookup_failed',
+        },
+        'CommunicationChannel list failed before the model lock'
+      )
+      return 'unchecked'
+    }
+  }
+
+  function cappingWarningsForStoredSpec(
+    hostSpec: Record<string, unknown>,
+    stored: Record<string, unknown> | undefined,
+    hostName: string,
+    lookup: HostChannelLookup
+  ) {
+    return hostApprovalCappingWarnings({
+      incoming: hostSpec,
+      stored,
+      hostName,
+      hasActiveFixedModeChannel: async () => {
+        if (lookup === 'unchecked' || lookup === 'not-needed') {
+          // A list under the lock is what RP-01 removed. `not-needed` means the
+          // pre-lock spec had no capping change, so no list was started; a
+          // fresh spec that now has one is reported as unchecked.
+          throw new Error(
+            lookup === 'unchecked'
+              ? 'channel lookup failed before the model lock'
+              : 'channel lookup was not run before the model lock'
+          )
+        }
+        return lookup
+      },
+    })
+  }
+
+  /**
+   * Saves a channel. The stored channel is read once: it decides what the save
+   * does to the access, it is what the write must still find, and it is what a
+   * failed save puts back.
+   */
+  async function updateCommunicationChannel(
+    req: UiAuthedRequest,
+    res: Response,
+    name: string,
+    ns: string,
+    body: {
+      metadata?: {
+        labels?: Record<string, string>
+        annotations?: Record<string, string>
+        resourceVersion?: string
+      }
+      spec: Record<string, unknown>
+      accessChange?: unknown
+    }
+  ): Promise<void> {
+    const { accessChange, ...channelBody } = body
+    // Before any read: a falsy ref would otherwise pass for an absent one below.
+    const requestedRefError = communicationChannelCredentialsSecretRefError(name, body.spec)
+    if (requestedRefError) {
+      res.status(400).json({ error: requestedRefError })
+      return
+    }
+
+    // A channel that does not exist is answered here. The loader gives null only
+    // for a 404 that is not a `K8sNotFoundError`; then there is no access to
+    // resolve, and the write below answers.
+    let snapshot: CommunicationChannelSpecSnapshot | null
+    try {
+      snapshot = await loadCommunicationChannelSpecSnapshot(gateway, name, ns)
+    } catch (err) {
+      if (sendChannelNotFound(req, res, err)) return
+      throw err
+    }
+    const access = snapshot
+      ? acceptedAccess(
+          res,
+          resolveCommunicationChannelUpdate({
+            stored: snapshot.spec,
+            requested: body.spec,
+            accessChange,
+          })
+        )
+      : { spec: body.spec, grant: null }
+    if (!access) return
+
+    // On the resolved spec: the stored mode can make a body invalid, and a
+    // `spec.access` that is not used must not refuse the save.
+    const errors = validateCommunicationChannelSpec(access.spec)
+    if (errors.length > 0) {
+      res.status(422).json({ errors })
+      return
+    }
+
+    const nextSpec = await preserveCommunicationChannelCredentialsSecretRef(
+      gateway,
+      name,
+      ns,
+      access.spec,
+      snapshot?.spec ?? null
+    )
+    // Checked again on the spec to be written: the stored ref carried into it may
+    // name another Secret.
+    const carriedRefError = communicationChannelCredentialsSecretRefError(name, nextSpec)
+    if (carriedRefError) {
+      res.status(400).json({ error: carriedRefError })
+      return
+    }
+
+    // Without a snapshot every provider reads as newly added, so this check would
+    // answer a PUT to a missing channel with `credentials[...] is required`
+    // instead of the 404 updateResource is about to produce.
+    if (snapshot) {
+      // nextSpec, not body.spec: the ref the write will actually carry is the
+      // preserved one, and that is the Secret whose keys decide whether a newly
+      // enabled provider can work.
+      const transitionIssue = await providerTransitionIssue(
+        gateway,
+        nextSpec,
+        snapshot.spec,
+        undefined,
+        ns
+      )
+      if (transitionIssue) {
+        sendProviderTransitionIssue(res, transitionIssue)
+        return
+      }
+      // This check calls Slack only for a PUT whose result has Slack on with a
+      // Secret reference the stored channel did not have with Slack on.
+      const attachedVerdict = await checkAttachedSlackApp(
+        gateway,
+        { namespace: ns, name },
+        nextSpec,
+        snapshot.spec ?? null
+      )
+      if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
+      if (opensSlackChannelToEveryone(nextSpec, snapshot.spec)) {
+        const verdict = await checkSlackEmailPermissionForOpening(
+          gateway,
+          { namespace: ns, name },
+          nextSpec
+        )
+        if (sendSlackEmailPermissionRefusal(res, verdict)) return
+      }
+    }
+
+    const prepared = await prepareGrantOrRefuse(gateway, req, res, access.grant)
+    if (!prepared) return
+
+    const updateBody = {
+      ...channelBody,
+      metadata: {
+        ...body.metadata,
+        ...(snapshot?.uid ? { uid: snapshot.uid } : {}),
+        ...(body.metadata?.resourceVersion || !snapshot?.resourceVersion
+          ? {}
+          : { resourceVersion: snapshot.resourceVersion }),
+      },
+      spec: nextSpec,
+    }
+    try {
+      const saved = await writeCommunicationChannel({
+        grant: prepared.grant,
+        write: options =>
+          options
+            ? gateway.updateResource('communicationchannels', name, updateBody, ns, options)
+            : gateway.updateResource('communicationchannels', name, updateBody, ns),
+        findDroppedField: updated => droppedCommunicationChannelField(nextSpec, updated),
+        undoWrite: updated =>
+          restoreCommunicationChannel(
+            gateway,
+            name,
+            ns,
+            snapshot,
+            resourcePreconditionsFromResource(updated)
+          ),
+        // An open channel without its grants must not stay. A list entry without
+        // its grant admits only a person who already has the agent, and the page
+        // can grant it again.
+        undoOnFailedCommit: prepared.grant?.subjects.kind === 'every_active_user',
+      })
+      res.status(200).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
+    } catch (err) {
+      if (err instanceof CommunicationChannelFieldDroppedError) {
+        sendPrunedProviderSettingError(res, err.field)
+        return
+      }
+      // AP-6: the resource changed after it was read. Machine-readable so the UI
+      // can tell the operator to reload, and never retried here with the stale body.
+      if (err instanceof K8sConflictError) {
+        res.status(409).json({ error: 'conflict', reason: 'resource_changed' })
+        return
+      }
+      if (sendChannelNotFound(req, res, err)) return
+      throw err
+    }
+  }
+
   // Middleware: enforce namespace per resource type and audit any injection attempt.
   // Uses enforceNamespace() consistently with all other admin routers.
   router.use(RESOURCE_PATTERN, (req: Request, _res: Response, next: NextFunction) => {
@@ -719,11 +1181,14 @@ export function createAdminResourcesRouter(
           envSecret?: { name?: unknown }
         }
         credentials?: Record<string, string>
+        accessChange?: unknown
       }
-      // Fase 6 soft-quarantine warnings granted during Host validation, returned
+      // Fase 6 soft-quarantine warnings granted during Host validation, and the
+      // capping check's approval_ceiling_lowered, approval_policy_restricted,
+      // approval_channel_capped or approval_channels_unchecked warnings, returned
       // in the 201 body only after the CR persists (below). Empty for every
       // non-host create.
-      const hostWarnings: StaleModelWarning[] = []
+      const hostWarnings: HostWriteWarning[] = []
 
       // FIX-A1: validate metadata.name (RFC1123) for ALL plurals BEFORE any spec
       // validation or side effect (e.g. CC credentials Secret creation). An
@@ -731,6 +1196,11 @@ export function createAdminResourcesRouter(
       const nameIssue = validateResourceName(body.metadata?.name)
       if (nameIssue) {
         res.status(422).json(nameIssue)
+        return
+      }
+
+      if (bodyLacksRequiredSpec(plural, body)) {
+        res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })
         return
       }
 
@@ -760,10 +1230,31 @@ export function createAdminResourcesRouter(
         return
       }
 
+      let channelGrant: CommunicationChannelGrant | null = null
       if (plural === 'communicationchannels' && body.spec) {
         const errors = validateCommunicationChannelSpec(body.spec)
         if (errors.length > 0) {
           res.status(422).json({ errors })
+          return
+        }
+        const access = acceptedAccess(
+          res,
+          resolveCommunicationChannelCreate({
+            requested: body.spec,
+            accessChange: body.accessChange,
+          })
+        )
+        if (!access) return
+        channelGrant = access.grant
+
+        // Checked on the ref the request carries, before the transition check below
+        // reads the Secret that ref names.
+        const secretRefError = communicationChannelCredentialsSecretRefError(
+          body.metadata.name,
+          body.spec
+        )
+        if (secretRefError) {
+          res.status(400).json({ error: secretRefError })
           return
         }
 
@@ -774,8 +1265,9 @@ export function createAdminResourcesRouter(
           res.status(400).json({
             error:
               'A CommunicationChannel with a provider (telegram, slack, teams, or email) requires ' +
-              'credentials. Supply a "credentials" envelope on the request, or set ' +
-              '"spec.credentialsSecretRef" to an existing Secret.',
+              'credentials. Supply a "credentials" envelope on the request; it is stored in the ' +
+              `Secret "${ccCredentialsSecretName(body.metadata.name)}". A ` +
+              '"spec.credentialsSecretRef" satisfies this only when it names that Secret.',
           })
           return
         }
@@ -783,16 +1275,36 @@ export function createAdminResourcesRouter(
         // Every declared provider is new on create, so the whole spec is the
         // transition. A credentialsSecretRef satisfies the guard above without
         // proving the Secret behind it holds this provider's keys.
-        const transitionError = await providerTransitionError(
+        const transitionIssue = await providerTransitionIssue(
           gateway,
           body.spec,
           null,
           body.credentials,
           ns
         )
-        if (transitionError) {
-          res.status(400).json({ error: transitionError })
+        if (transitionIssue) {
+          sendProviderTransitionIssue(res, transitionIssue)
           return
+        }
+        // A create without credentials can turn Slack on over a Secret left
+        // from an earlier channel: its bot token is checked like a sent one.
+        const createdName = body.metadata?.name
+        if (createdName && !body.credentials) {
+          const attachedVerdict = await checkAttachedSlackApp(
+            gateway,
+            { namespace: ns, name: createdName },
+            body.spec,
+            null
+          )
+          if (sendSlackAppCheckRefusal(res, ns, attachedVerdict)) return
+          if (opensSlackChannelToEveryone(body.spec, null)) {
+            const verdict = await checkSlackEmailPermissionForOpening(
+              gateway,
+              { namespace: ns, name: createdName },
+              body.spec
+            )
+            if (sendSlackEmailPermissionRefusal(res, verdict)) return
+          }
         }
       }
 
@@ -804,9 +1316,11 @@ export function createAdminResourcesRouter(
         }
         const missingKey = missingCreateCredentialKey(body.spec, credentialValidation.values)
         if (missingKey) {
-          res.status(400).json({
-            error: `credentials["${missingKey}"] is required for this CommunicationChannel provider`,
-          })
+          sendCredentialRequired(
+            res,
+            missingKey,
+            `credentials["${missingKey}"] is required for this CommunicationChannel provider`
+          )
           return
         }
         const ccName = body.metadata?.name
@@ -814,19 +1328,48 @@ export function createAdminResourcesRouter(
           res.status(400).json({ error: 'metadata.name is required' })
           return
         }
+        // One Slack app per External channel, checked when the created spec has
+        // Slack on, before anything is written: a refused create leaves no
+        // Secret behind.
+        const botToken = credentialValidation.values['slack-bot-token']
+        if (botToken !== undefined && isSlackChannel(body.spec)) {
+          const slackAppVerdict = await checkSlackAppPerChannel(
+            gateway,
+            { namespace: ns, name: ccName },
+            botToken
+          )
+          if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
+        }
+        if (opensSlackChannelToEveryone(body.spec, null)) {
+          const verdict = await checkSlackEmailPermissionForOpening(
+            gateway,
+            { namespace: ns, name: ccName },
+            body.spec,
+            credentialValidation.values
+          )
+          if (sendSlackEmailPermissionRefusal(res, verdict)) return
+        }
+        const prepared = await prepareGrantOrRefuse(gateway, req, res, channelGrant)
+        if (!prepared) return
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
-        const createdCredential = await gateway.createSecret({
-          name: secretName,
-          namespace: ns,
-          type: 'Opaque',
-          stringData: credentialValidation.values,
-        })
+        let createdCredential: unknown
+        try {
+          createdCredential = await gateway.createSecret({
+            name: secretName,
+            namespace: ns,
+            type: 'Opaque',
+            stringData: credentialValidation.values,
+          })
+        } catch (err) {
+          if (sendChannelNameTaken(req, res, err)) return
+          throw err
+        }
         createdCredentialPreconditions = credentialPreconditionsFromObject(createdCredential)
-        // Inject credentialsSecretRef into the CC spec; strip the
-        // non-CRD `credentials` envelope so it does not leak into the
-        // CustomObjects API call.
-        const { credentials: _credentials, ...rest } = body
+        // Inject credentialsSecretRef into the CC spec; strip the non-CRD
+        // `credentials` envelope and `accessChange` so they do not leak into
+        // the CustomObjects API call.
+        const { credentials: _credentials, accessChange, ...rest } = body
         const ccBody = {
           ...rest,
           spec: {
@@ -835,21 +1378,24 @@ export function createAdminResourcesRouter(
           },
         }
         try {
-          const created = await gateway.createResource(plural, ccBody, ns)
-          const missingField = missingPersistedProviderSetting(ccBody.spec, created)
-          if (missingField) {
-            await rollbackPrunedCommunicationChannelCreate(
-              gateway,
-              ccName,
-              ns,
-              secretName,
-              resourcePreconditionsFromResource(created),
-              createdCredentialPreconditions
-            )
-            sendPrunedProviderSettingError(res, missingField)
-            return
-          }
-          res.status(201).json(created)
+          const saved = await writeCommunicationChannel({
+            grant: prepared.grant,
+            write: options =>
+              options
+                ? gateway.createResource(plural, ccBody, ns, options)
+                : gateway.createResource(plural, ccBody, ns),
+            findDroppedField: created => droppedCommunicationChannelField(ccBody.spec, created),
+            // The channel only: the catch below removes the Secret.
+            undoWrite: created =>
+              rollbackCommunicationChannelCreate(
+                gateway,
+                ccName,
+                ns,
+                resourcePreconditionsFromResource(created)
+              ),
+            undoOnFailedCommit: true,
+          })
+          res.status(201).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
         } catch (err) {
           // Best-effort rollback. 404 from a stale Secret read or a
           // missing-secret race is tolerable — log and bubble the
@@ -869,6 +1415,45 @@ export function createAdminResourcesRouter(
               'CommunicationChannel credentials rollback skipped: identity unavailable'
             )
           }
+          if (err instanceof CommunicationChannelFieldDroppedError) {
+            sendPrunedProviderSettingError(res, err.field)
+            return
+          }
+          if (sendChannelNameTaken(req, res, err)) return
+          throw err
+        }
+        return
+      }
+
+      if (plural === 'communicationchannels' && body.spec) {
+        const prepared = await prepareGrantOrRefuse(gateway, req, res, channelGrant)
+        if (!prepared) return
+        const { accessChange, ...channelBody } = body
+        try {
+          const saved = await writeCommunicationChannel({
+            grant: prepared.grant,
+            write: options =>
+              options
+                ? gateway.createResource(plural, channelBody, ns, options)
+                : gateway.createResource(plural, channelBody, ns),
+            findDroppedField: created =>
+              droppedCommunicationChannelField(channelBody.spec, created),
+            undoWrite: created =>
+              rollbackCommunicationChannelCreate(
+                gateway,
+                channelBody.metadata.name,
+                ns,
+                resourcePreconditionsFromResource(created)
+              ),
+            undoOnFailedCommit: true,
+          })
+          res.status(201).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
+        } catch (err) {
+          if (err instanceof CommunicationChannelFieldDroppedError) {
+            sendPrunedProviderSettingError(res, err.field)
+            return
+          }
+          if (sendChannelNameTaken(req, res, err)) return
           throw err
         }
         return
@@ -883,6 +1468,13 @@ export function createAdminResourcesRouter(
       if (plural === 'hosts' && body.spec) {
         const hostSpec = body.spec
         let created: unknown
+        // Before the lock. Create compares with the unset spec. A failed or
+        // timed-out list gives each capping change approval_channels_unchecked.
+        const cappingWarnings = await approvalCappingWarningsForHost(
+          hostSpec,
+          undefined,
+          body.metadata.name
+        )
         try {
           created = await withTransaction(async db => {
             // Bound idle-in-transaction tenancy first (the lock is held across the
@@ -905,13 +1497,28 @@ export function createAdminResourcesRouter(
             // (spec issue → secretRef issue) is byte-identical to before.
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
+            hostWarnings.push(...cappingWarnings)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
-            // happens only after the CR is durable.
-            return gateway.createResource(plural, body, ns)
+            // happens only after the CR is durable. The alive check runs inside
+            // the write, after the host-intent append.
+            return gateway.createResource(plural, body, ns, {
+              approvalChangeSummary: buildApprovalChangeSummary({
+                before: undefined,
+                after: hostSpec.approval,
+                host: body.metadata?.name,
+              }),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
+            })
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
             res.status(422).json(err.issue)
+            return
+          }
+          // The create set spec.approval and was sent with strict field
+          // validation: the cluster's Host CRD lacks a field it carries.
+          if (err instanceof HostSchemaFieldsRejectedError) {
+            res.status(422).json(hostSchemaFieldsRejectedBody(err.paths))
             return
           }
           throw err
@@ -964,20 +1571,6 @@ export function createAdminResourcesRouter(
           'context_create'
         )
       }
-      if (plural === 'communicationchannels' && body.spec) {
-        const missingField = missingPersistedProviderSetting(body.spec, created)
-        if (missingField) {
-          await rollbackPrunedCommunicationChannelCreate(
-            gateway,
-            body.metadata.name,
-            ns,
-            undefined,
-            resourcePreconditionsFromResource(created)
-          )
-          sendPrunedProviderSettingError(res, missingField)
-          return
-        }
-      }
       if (
         plural === 'contexts' &&
         body.spec &&
@@ -1025,13 +1618,26 @@ export function createAdminResourcesRouter(
           resourceVersion?: string
         }
         spec: Record<string, unknown>
+        accessChange?: unknown
       }
+      if (bodyLacksRequiredSpec(plural, body)) {
+        res.status(422).json({ errors: SPEC_REQUIRED_ISSUES })
+        return
+      }
+      if (plural === 'communicationchannels' && body.spec) {
+        await updateCommunicationChannel(req, res, req.params.name, ns, body)
+        return
+      }
+
       // Pieza D tolerations granted during Host validation, emitted only after
       // the CR persists (below). Empty for every non-host / non-tolerated write.
       const hostTolerations: HostSpecIncoherenceToleratedEvent[] = []
-      // Fase 6 soft-quarantine warnings, returned in the 200 body only after the
-      // CR persists (below). Empty for every non-host / non-stale write.
-      const hostWarnings: StaleModelWarning[] = []
+      // Fase 6 soft-quarantine warnings and the capping check's
+      // approval_ceiling_lowered, approval_policy_restricted,
+      // approval_channel_capped or approval_channels_unchecked warnings, returned
+      // in the 200 body only after the CR persists (below).
+      // Empty for every non-host write and every write with nothing to warn of.
+      const hostWarnings: HostWriteWarning[] = []
 
       // N1 — the CR read by the ratchet below is the single pre-write read for
       // hosts + contexts. For CONTEXTS it is handed to updateResource
@@ -1087,14 +1693,6 @@ export function createAdminResourcesRouter(
         ))
       ) {
         return
-      }
-
-      if (plural === 'communicationchannels' && body.spec) {
-        const errors = validateCommunicationChannelSpec(body.spec)
-        if (errors.length > 0) {
-          res.status(422).json({ errors })
-          return
-        }
       }
 
       // The McpServer read by the catalog-identity guard below; handed to
@@ -1173,25 +1771,47 @@ export function createAdminResourcesRouter(
         const hostSpec = body.spec
         // The stored CR lets the write gate tolerate a pre-existing
         // model_not_allowed incoherence this write does not worsen (Pieza D — the
-        // editability trap). Reuse the snapshot the ratchet already read above
-        // (ratchetCurrent) instead of a second getResource: for hosts the ratchet
-        // block always ran (its guard is a superset of this one), so ratchetCurrent
-        // is set, or undefined on the 404 path. If it is absent, tolerance is
-        // skipped (fail-closed: the gate behaves exactly as before this feature).
-        // This snapshot feeds tolerance, not the availability race — the write gate
-        // re-reads fresh under the lock — and the K8s resourceVersion precondition
-        // guards CR-level concurrency.
+        // editability trap). The channel list uses the ratchet snapshot, which
+        // is taken before the lock. Tolerance does not: it uses the spec read
+        // under the lock, so a version-less PUT cannot put back a model another
+        // writer already removed. A missing fresh read skips tolerance.
         const storedHostSpec: Record<string, unknown> | undefined =
           recordValue(ratchetCurrent?.spec) ?? undefined
         let updated: unknown
+        // The list is before the lock. The warning comparison is not: a
+        // version-less PUT can still succeed when its approval equals a newer
+        // stored block, and a warning built from the pre-lock snapshot would
+        // name a change this caller did not make.
+        const channelLookup = await readHostChannelLookup(hostSpec, storedHostSpec, req.params.name)
         try {
           updated = await withTransaction(async db => {
             await boundCarrierTransactionIdleTimeout(db)
             // Lock the models the INCOMING spec references — a newly added
             // reference is the only one this write can strand.
             await advisoryLockModelNames(db, hostModelLockNames(hostSpec))
+            let fresh: (MutableResourceSnapshot & { spec?: Record<string, unknown> }) | undefined
+            try {
+              fresh = (await gateway.getResource(
+                'hosts',
+                req.params.name,
+                ns
+              )) as MutableResourceSnapshot & { spec?: Record<string, unknown> }
+            } catch (err) {
+              // A missing Host still has to reach the secretRef check, which
+              // answers 422 before updateResource's 404. Same as the ratchet read.
+              if (!(err instanceof K8sNotFoundError) && extractK8sStatusCode(err) !== 404) {
+                throw err
+              }
+            }
+            const freshSpec = recordValue(fresh?.spec) ?? undefined
+            const cappingWarnings = await cappingWarningsForStoredSpec(
+              hostSpec,
+              freshSpec,
+              req.params.name,
+              channelLookup
+            )
             const issue = await validateHostSpec(hostSpec, hostValidationDeps(db), {
-              stored: storedHostSpec,
+              stored: freshSpec,
               hostRef: { namespace: ns, name: req.params.name },
               // Sink for tolerations granted by validation; emitted below ONLY
               // after the CR persists (mini-spec 01), so a secretRef 422 or a K8s
@@ -1205,7 +1825,24 @@ export function createAdminResourcesRouter(
             if (issue) throw new HostSpecInvalidError(issue)
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            return gateway.updateResource(plural, req.params.name, body, ns)
+            hostWarnings.push(...cappingWarnings)
+            // `fresh` was read under this lock. Reuse it so the version rule
+            // sees the same spec the warnings were built from. The alive check
+            // runs inside the write, after the host-intent append.
+            return gateway.updateResource(plural, req.params.name, body, ns, {
+              ...(fresh ? { preReadCurrent: fresh } : {}),
+              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
+              // The summary uses the spec read under the lock, the same one the
+              // warnings used. Only a versioned PUT can change spec.approval.
+              // A version-less PUT records no summary.
+              approvalChangeSummary: body.metadata?.resourceVersion
+                ? buildApprovalChangeSummary({
+                    before: freshSpec?.approval,
+                    after: hostSpec.approval,
+                    host: req.params.name,
+                  })
+                : undefined,
+            })
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
@@ -1217,6 +1854,18 @@ export function createAdminResourcesRouter(
           // to reload — never retried server-side with the stale body.
           if (err instanceof K8sConflictError) {
             res.status(409).json({ error: 'conflict', reason: 'resource_changed' })
+            return
+          }
+          // Version rule: a version-less PUT whose spec.approval differs
+          // from the stored block, compared literally, is refused.
+          if (err instanceof ApprovalRequiresVersionError) {
+            res.status(409).json({ error: 'conflict', reason: 'approval_requires_version' })
+            return
+          }
+          // The PUT changed spec.approval and was sent with strict field
+          // validation: the cluster's Host CRD lacks a field it carries.
+          if (err instanceof HostSchemaFieldsRejectedError) {
+            res.status(422).json(hostSchemaFieldsRejectedBody(err.paths))
             return
           }
           throw err
@@ -1234,68 +1883,20 @@ export function createAdminResourcesRouter(
         return
       }
 
-      const isCommunicationChannelUpdate = plural === 'communicationchannels' && body.spec
-      const previousCommunicationChannelSpec = isCommunicationChannelUpdate
-        ? await loadCommunicationChannelSpecSnapshot(gateway, req.params.name, ns)
-        : null
-      const updateBody = isCommunicationChannelUpdate
+      // The replace must land on the object the checks above read, never on one
+      // recreated under the same name in between; a uid the caller sent is kept,
+      // so its own precondition still applies.
+      const updateBody = mcpServerCurrent?.metadata?.uid
         ? {
             ...body,
             metadata: {
               ...body.metadata,
-              ...(previousCommunicationChannelSpec?.uid
-                ? { uid: previousCommunicationChannelSpec.uid }
-                : {}),
-              ...(body.metadata?.resourceVersion ||
-              !previousCommunicationChannelSpec?.resourceVersion
-                ? {}
-                : { resourceVersion: previousCommunicationChannelSpec.resourceVersion }),
+              uid: body.metadata?.uid || mcpServerCurrent.metadata.uid,
             },
-            spec: await preserveCommunicationChannelCredentialsSecretRef(
-              gateway,
-              req.params.name,
-              ns,
-              body.spec,
-              previousCommunicationChannelSpec?.spec ?? null
-            ),
           }
-        : mcpServerCurrent?.metadata?.uid
-          ? {
-              ...body,
-              // The replace must land on the object the checks above read, never
-              // on one recreated under the same name in between; a uid the caller
-              // sent is kept, so its own precondition still applies.
-              metadata: {
-                ...body.metadata,
-                uid: body.metadata?.uid || mcpServerCurrent.metadata.uid,
-              },
-            }
-          : body
-      // A null snapshot means the channel does not exist (loadCommunicationChannelSpecSnapshot
-      // returns null only on 404). Skipping the guard here is what makes the response
-      // honest: with no previous spec every provider reads as newly added, so the guard
-      // would answer a PUT to a missing channel with `credentials[...] is required`
-      // instead of the 404 updateResource is about to produce.
-      if (isCommunicationChannelUpdate && previousCommunicationChannelSpec) {
-        // updateBody.spec, not body.spec: the ref the write will actually carry
-        // is the preserved one, and that is the Secret whose keys decide whether
-        // a newly enabled provider can work. Reuses the snapshot already loaded
-        // above — no second fetch.
-        const transitionError = await providerTransitionError(
-          gateway,
-          updateBody.spec,
-          previousCommunicationChannelSpec?.spec ?? null,
-          undefined,
-          ns
-        )
-        if (transitionError) {
-          res.status(400).json({ error: transitionError })
-          return
-        }
-      }
+        : body
       try {
-        // The contexts ratchet and the McpServer guard each hand off their read;
-        // the CC path calls with the original 4-arg arity untouched.
+        // The contexts ratchet and the McpServer guard each hand off their read.
         const preReadCurrent = ratchetCurrent ?? mcpServerCurrent
         const updated = preReadCurrent
           ? await gateway.updateResource(plural, req.params.name, updateBody, ns, {
@@ -1316,26 +1917,12 @@ export function createAdminResourcesRouter(
         // Host CR persisted: NOW emit any Pieza D tolerations (never before the
         // write lands, so a K8s conflict/error leaves no audit record).
         for (const event of hostTolerations) emitHostSpecIncoherenceTolerated(event)
-        if (plural === 'communicationchannels' && body.spec) {
-          const missingField = missingPersistedProviderSetting(updateBody.spec, updated)
-          if (missingField) {
-            await rollbackPrunedCommunicationChannelUpdate(
-              gateway,
-              req.params.name,
-              ns,
-              previousCommunicationChannelSpec,
-              resourcePreconditionsFromResource(updated)
-            )
-            sendPrunedProviderSettingError(res, missingField)
-            return
-          }
-        }
         if (
           plural === 'contexts' &&
           body.spec &&
           contextDisplayNameNotPersisted(body.spec, updated)
         ) {
-          // Deliberately NO spec restore (unlike the CC update rollback): the
+          // Deliberately NO spec restore (unlike a channel update): the
           // context's other spec fields persisted legitimately, and a PUT is
           // idempotent — once the operator applies the CRD and replays the same
           // request, spec.displayName round-trips and the whole spec converges.
@@ -1413,15 +2000,30 @@ export function createAdminResourcesRouter(
       // so reconcileChannelReaderRevision short-circuits cleanly with zero
       // CCs — no transient "patch with sha256 of empty data" annotation
       // roll. Tradeoff: if Secret delete fails after CC delete, an orphan
-      // Secret survives. That's harmless (Secrets without referencing CCs
-      // do nothing) and easier to clean up than an orphan CC.
+      // Secret survives. It does nothing while no CC references it, but once
+      // a channel of the same name exists again, a spec PUT, or the create
+      // when it names the Secret in `spec.credentialsSecretRef`, attaches it;
+      // the one-Slack-app check runs when that save has Slack on
+      // (`checkAttachedSlackApp`).
+      // It is still easier to clean up than an orphan CC.
+      // A ref that names another Secret is not cleaned up: that Secret is not
+      // this channel's, so it is neither read nor deleted.
       let ccSecretRefName: string | undefined
+      let foreignSecretRefName: string | undefined
+      let ccUid: string | undefined
       if (plural === 'communicationchannels') {
         try {
-          const cc = (await gateway.getResource(plural, name, ns)) as {
+          const { metadata, spec } = (await gateway.getResource(plural, name, ns)) as {
+            metadata?: { uid?: string }
             spec?: { credentialsSecretRef?: { name?: string } }
           }
-          ccSecretRefName = cc.spec?.credentialsSecretRef?.name
+          ccUid = metadata?.uid
+          const storedRefName = spec?.credentialsSecretRef?.name
+          if (storedRefName && communicationChannelCredentialsSecretRefError(name, spec)) {
+            foreignSecretRefName = storedRefName
+          } else {
+            ccSecretRefName = storedRefName
+          }
         } catch (err) {
           if (extractK8sStatusCode(err) !== 404) {
             throw err
@@ -1440,6 +2042,18 @@ export function createAdminResourcesRouter(
       const deleted = await gateway.deleteResource(plural, name, ns)
       if (plural === 'contexts') {
         await purgeContextSharedGrants(oauthDb, req.log ?? log, name, [], 'context_delete')
+      }
+
+      if (foreignSecretRefName) {
+        log.warn(
+          {
+            channel: name,
+            secretName: foreignSecretRefName,
+            namespace: ns,
+            reason: 'foreign-credentials-secret-ref',
+          },
+          'Skipped CommunicationChannel credentials Secret cleanup'
+        )
       }
 
       if (plural === 'communicationchannels' && ccSecretRefName && ccSecretCleanup) {
@@ -1473,11 +2087,38 @@ export function createAdminResourcesRouter(
         }
       }
 
+      if (plural === 'communicationchannels') {
+        // The channel's account rows can no longer authorize; disable them,
+        // clear preferences that point at them and drop its unmatched senders and
+        // lookup pauses. Identities stay. A failure here is the route's error: the CR is gone
+        // and the operator must see that the rows were not disabled.
+        const disabledAccounts = await disableCommunicationChannelAccounts(`${ns}/${name}`)
+        log.info(
+          { communicationChannelRef: `${ns}/${name}`, disabledAccounts },
+          'Disabled the deleted CommunicationChannel account rows'
+        )
+        // By the uid read before the delete: a channel created again with this
+        // name has another uid and keeps its own refused messages. No page shows
+        // the rows of a deleted channel and the retention deletes them, so a
+        // failure here is logged, and the route answers for the delete.
+        if (ccUid) {
+          try {
+            await deleteRefusedMessagesOfChannel(ccUid)
+          } catch (err) {
+            log.error(
+              { communicationChannelRef: `${ns}/${name}`, err },
+              'CommunicationChannel delete succeeded but the cleanup of its refused messages failed'
+            )
+          }
+        }
+      }
+
       res.status(200).json(deleted)
     })
   )
 
   registerCommunicationChannelCredentialsRoutes(router, gateway)
+  registerCommunicationChannelRefusedMessagesRoute(router, gateway)
 
   // ── LlmHook guardrail CRs: read + delete only (see LLMHOOK_PATTERN) ──────────
   router.use(LLMHOOK_PATTERN, (req: Request, _res: Response, next: NextFunction) => {

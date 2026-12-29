@@ -26,6 +26,12 @@ const mocks = vi.hoisted(() => ({
   selectRuntimeConfigForHandoff: vi.fn(),
   setStatus: vi.fn(),
   loadSession: vi.fn(),
+  getLoginMethods: vi.fn(),
+  getBrowserSignInState: vi.fn(),
+  onBrowserSignInChanged: vi.fn(),
+  startBrowserSignIn: vi.fn(),
+  cancelBrowserSignIn: vi.fn(),
+  acknowledgeBrowserSignInResult: vi.fn(),
 }))
 
 vi.mock('@lib/queryClient', () => ({
@@ -209,6 +215,12 @@ beforeEach(async () => {
   })
   mocks.onExternalLogout.mockReturnValue(() => undefined)
   mocks.onSessionCleared.mockReturnValue(() => undefined)
+  mocks.getLoginMethods.mockResolvedValue({
+    model: { kind: 'methods', provider: null, password: true },
+    generation: 0,
+  })
+  mocks.getBrowserSignInState.mockResolvedValue({ attemptId: null, phase: 'idle' })
+  mocks.onBrowserSignInChanged.mockReturnValue(() => undefined)
   mocks.onDesktopEnvironmentSetup.mockImplementation(
     (listener: (payload: DesktopEnvironmentSetupPayload) => void | Promise<void>) => {
       desktopEnvironmentSetupListener = listener
@@ -229,6 +241,12 @@ beforeEach(async () => {
       completeDesktopSetup: mocks.completeDesktopSetup,
       onExternalLogout: mocks.onExternalLogout,
       onSessionCleared: mocks.onSessionCleared,
+      getLoginMethods: mocks.getLoginMethods,
+      getBrowserSignInState: mocks.getBrowserSignInState,
+      onBrowserSignInChanged: mocks.onBrowserSignInChanged,
+      startBrowserSignIn: mocks.startBrowserSignIn,
+      cancelBrowserSignIn: mocks.cancelBrowserSignIn,
+      acknowledgeBrowserSignInResult: mocks.acknowledgeBrowserSignInResult,
     },
   }
 })
@@ -298,7 +316,7 @@ describe('Desktop environment handoff', () => {
       )!
     await runtimeConfigModule!.selectDesktopRuntimeConfigOption(other.id)
     const { AuthClient } = await import('../../../../../src/authClient')
-    vi.spyOn(AuthClient.prototype, 'googleLogin').mockResolvedValue({
+    vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue({
       token: 'synthetic-new-session',
       me: {
         id: 'new-user',
@@ -315,7 +333,7 @@ describe('Desktop environment handoff', () => {
       new TokenStore({ isolatedUserDataPath: runtimeConfigDirectory })
     mocks.selectRuntimeConfigForHandoff.mockImplementationOnce(async (id, generation) => {
       const selection = await nativeAppService!.selectRuntimeConfigForHandoff(id, generation)
-      await nativeAppService!.googleLogin('synthetic-google')
+      await nativeAppService!.passwordLogin('user-a@example.test', 'synthetic-password')
       return selection
     })
     mocks.loadSession.mockClear()
@@ -565,11 +583,11 @@ describe('Desktop environment handoff', () => {
       finishLogin = resolve
     })
     const native = nativeAppService as unknown as {
-      authClient: { googleLogin: ReturnType<typeof vi.fn> }
+      authClient: { passwordLogin: ReturnType<typeof vi.fn> }
       tokenStore: { setSessionToken: ReturnType<typeof vi.fn> }
     }
     native.authClient = {
-      googleLogin: vi.fn(() => {
+      passwordLogin: vi.fn(() => {
         reportLoginStarted()
         return loginResult
       }),
@@ -577,7 +595,7 @@ describe('Desktop environment handoff', () => {
     native.tokenStore.setSessionToken = vi.fn().mockResolvedValue(undefined)
     let login!: Promise<unknown>
     await act(async () => {
-      login = nativeAppService!.googleLogin('synthetic-google-login-during-refresh')
+      login = nativeAppService!.passwordLogin('user-a@example.test', 'synthetic-password')
       await loginStarted
     })
     finishRefresh?.(await runtimeConfigModule!.getDesktopRuntimeConfigState())
@@ -1456,11 +1474,11 @@ describe('Desktop environment handoff', () => {
     await runtimeConfigModule!.selectDesktopRuntimeConfigOption(otherOption.id)
 
     const app = nativeAppService as unknown as {
-      authClient: { googleLogin: ReturnType<typeof vi.fn> }
+      authClient: { passwordLogin: ReturnType<typeof vi.fn> }
       tokenStore: { setSessionToken: ReturnType<typeof vi.fn> }
     }
     app.authClient = {
-      googleLogin: vi.fn().mockResolvedValue({
+      passwordLogin: vi.fn().mockResolvedValue({
         token: 'synthetic-session-user-a',
         me: {
           id: 'user-a',
@@ -1474,7 +1492,7 @@ describe('Desktop environment handoff', () => {
       }),
     }
     app.tokenStore.setSessionToken = vi.fn().mockResolvedValue(undefined)
-    await nativeAppService!.googleLogin('synthetic-google-login')
+    await nativeAppService!.passwordLogin('user-a@example.test', 'synthetic-password')
     mocks.setStatus.mockClear()
 
     await act(async () => confirmDesktopEnvironmentSetupForTest?.())

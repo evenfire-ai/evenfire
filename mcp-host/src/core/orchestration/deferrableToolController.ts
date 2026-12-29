@@ -21,7 +21,7 @@
  */
 import { logger } from '../../logger'
 import { LoopController } from '../interfaces'
-import { ChatMessage, PendingApproval, ToolDefinition } from '../types'
+import { ChatMessage, ToolDefinition } from '../types'
 import type { CodexToolPresentation } from './toolPresentationPolicy'
 
 /**
@@ -74,9 +74,10 @@ export class DeferrableToolController implements LoopController {
 
   beforeTool(
     toolName: string,
-    params: Record<string, unknown>
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval } {
-    return this.delegate.beforeTool(toolName, params)
+    params: Record<string, unknown>,
+    toolCallId?: string
+  ): ReturnType<LoopController['beforeTool']> {
+    return this.delegate.beforeTool(toolName, params, toolCallId)
   }
 
   onExhaustion(iteration: number): string {

@@ -5,6 +5,7 @@ import { config } from '../src/config.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
 import { PasswordAdmissionError } from '../src/services/auth/passwordCredentialVerification.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const directorySvc = vi.hoisted(() => ({
   provisionAdminDesktopWorkspace: vi.fn(),
@@ -114,7 +115,7 @@ describe('routes/adminAuth', () => {
     const app = express()
     app.set('trust proxy', 1)
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/login')
@@ -123,6 +124,8 @@ describe('routes/adminAuth', () => {
       .expect(200)
 
     expect(res.body.token).toBeUndefined()
+    expect(adminToken.signAdminToken).toHaveBeenCalled()
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
     expect(String(res.headers['set-cookie'])).toContain('control_ui_admin_session=admin-jwt')
     expect(String(res.headers['set-cookie'])).toContain('HttpOnly')
     expect(String(res.headers['set-cookie'])).toContain('Secure')
@@ -144,13 +147,15 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/setup')
       .send({ email: 'Admin@Example.com', username: 'admin', password: 'changeme123!' })
       .expect(200)
 
+    expect(adminToken.signAdminToken).toHaveBeenCalled()
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
     expect(res.body.me).toMatchObject({
       id: 'admin-id',
       username: 'admin',
@@ -180,7 +185,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     await request(app)
       .post('/admin/auth/login')
@@ -204,7 +209,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/setup')
@@ -238,7 +243,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     await request(app)
       .post('/admin/auth/setup')
@@ -269,7 +274,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app).post('/admin/auth/setup').send({
       email: 'new@example.com',
@@ -298,7 +303,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     // absent → true
     await request(app)
@@ -344,7 +349,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/setup')
@@ -371,7 +376,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const meRes = await request(app)
       .get('/admin/auth/me')
@@ -411,7 +416,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/control-admin-email-confirmations/validate')
@@ -448,7 +453,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/control-admin-email-confirmations/complete')
@@ -473,7 +478,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/password-reset/request')
@@ -504,7 +509,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app)
       .post('/admin/auth/password-reset/complete')
@@ -548,7 +553,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app).post('/admin/auth/control-admin-invitations/complete').send({
       token: 'example.jwt.value',
@@ -586,7 +591,7 @@ describe('routes/adminAuth', () => {
 
     const app = express()
     app.use(express.json())
-    app.use(createAdminAuthRouter())
+    app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
 
     const res = await request(app).post('/admin/auth/control-admin-invitations/complete').send({
       token: 'example.jwt.value',

@@ -1,13 +1,20 @@
 import { config } from './config'
-import type { ChannelReaderRuntimeSource } from './rpcClient'
+import type { ChannelReaderRuntimeSource, ShellCardDescriptor } from './rpcClient'
 import type { ProgressStep } from './types'
 
+/**
+ * The `suspended` event as mcp-host sends it (mcp-host/src/progress/types.ts
+ * SuspendedEvent, built in sseProgressReporter.ts emitSuspended). It names the
+ * tool only by the server-derived `displayName`; there is no raw tool name.
+ */
 export interface SuspendedEventData {
   taskId: string
   requestId: string
-  toolName: string
   displayName: string
   reason?: string
+  /** false when the card must not offer "Always approve"; omitted when allowed. */
+  alwaysApproveAllowed?: false
+  shellCard?: ShellCardDescriptor
 }
 
 export interface TerminalEventData {
@@ -29,6 +36,8 @@ export interface ProgressStreamOptions {
   onSuspended: (data: SuspendedEventData) => void
   onTerminal: (data: TerminalEventData) => void
   onError: (error: string) => void
+  /** Liveness signal. Must not append a step or edit the chat. */
+  onActivity?: () => void
   source?: ChannelReaderRuntimeSource
   debounceMs?: number
 }
@@ -44,6 +53,7 @@ export function createProgressStream(options: ProgressStreamOptions): {
     onSuspended,
     onTerminal,
     onError,
+    onActivity,
     source,
     debounceMs = 300,
   } = options
@@ -150,6 +160,9 @@ export function createProgressStream(options: ProgressStreamOptions): {
               target.errorSummary = typeof d.errorSummary === 'string' ? d.errorSummary : undefined
             }
             scheduleFlush()
+          } else if (parsed.event === 'tool_progress' || parsed.event === 'llm_in_progress') {
+            // Heartbeats prove the run is alive. They are not chat progress.
+            if (!closed) onActivity?.()
           } else if (parsed.event === 'suspended') {
             // Approval needed — flush any pending progress, surface the event to
             // the caller, then KEEP THE STREAM OPEN. The same stream will deliver

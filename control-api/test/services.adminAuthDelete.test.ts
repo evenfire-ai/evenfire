@@ -22,7 +22,13 @@ vi.mock('../src/config.js', () => ({
   config: { adminJwtIssuer: 'test-issuer', adminJwtAudience: 'test-audience' },
 }))
 vi.mock('../src/db.js', () => db)
-vi.mock('../src/observability/logger.js', () => ({ rootLogger: { warn: vi.fn() } }))
+// The retire path imports modules that build child loggers when they load.
+vi.mock('../src/observability/logger.js', () => ({
+  rootLogger: {
+    warn: vi.fn(),
+    child: vi.fn(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() })),
+  },
+}))
 vi.mock('../src/services/gfsDesktopOperatorLinkService.js', () => ({
   gfsDesktopOperatorLinkService: linkService,
 }))

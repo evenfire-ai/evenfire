@@ -1,20 +1,35 @@
-# Contributor License Agreement (CLA)
+# Contributions
 
-> DRAFT — PENDING LEGAL REVIEW. Not legal advice; Keyper Labs must obtain attorney review before publishing to `main` and before any contributor signs. Complete `[Keyper Labs legal entity name]`, `[jurisdiction]`, `[contact email]`. Terse scaffold — expand each section to full Apache-ICLA/CCLA language under counsel.
+evenfire does not use a Contributor License Agreement. This page is not an
+agreement. No CLA bot runs on pull requests, and there is no signature record.
+Do not sign this page.
 
-## evenfire — Combined Individual and Entity CLA (maintainer: Keyper Labs)
+## License of a contribution
 
-By contributing to evenfire (the "Project") and accepting via the CLA-assistant bot on a PR (recorded in `signatures/cla.json`) or signing below, You agree for Your past, present, and future Contributions. Individuals accept for themselves; an entity's authorized rep accepts for the entity + its designated contributors.
+This repository is open source under the [Mozilla Public License 2.0](LICENSE)
+(MPL-2.0). A contribution submitted to this repository is licensed under
+MPL-2.0, the same license as the rest of the repository. You keep the copyright
+in what you wrote.
 
-1. Definitions: "You"=accepting individual/entity (incl. common control); "Contribution"=original work intentionally submitted to Keyper Labs for the Project (excl. anything marked "Not a Contribution"); "Work"=Project materials.
-2. Copyright License: perpetual, worldwide, non-exclusive, royalty-free, transferable, sublicensable, irrevocable; You allow relicensing under ANY terms incl. proprietary/commercial and inclusion in commercial/hosted/managed/enterprise editions, no accounting/attribution/compensation owed; You retain ownership (license, not assignment).
-3. Patent License: Apache-style necessarily-infringed grant with defensive termination.
-4. Right to Grant: individual (employer waiver where needed) + entity (authorized signer, accurate contributor schedule) representations.
-5. Original Work: Your original creation; disclose third-party restrictions; submit non-original work separately and marked.
-6. AS IS: no conflicting obligations; no support; no warranties (TITLE/NON-INFRINGEMENT/MERCHANTABILITY/FITNESS).
-7. DCO: You certify the Developer Certificate of Origin 1.1 (https://developercertificate.org/); a `Signed-off-by` line counts.
-8. Scope & Term: covers Contributions submitted before and after acceptance; grants irrevocable and survive withdrawal.
-9. Miscellaneous: assignment to successors; entire agreement on IP licensing; severability; `[jurisdiction]` law; no waiver.
-10. How to Accept: via the CLA-assistant bot, or manually via the Individual/Entity signature block (the Entity block includes a designated-contributors schedule) to Keyper Labs at `[contact email]`.
+## Relicensing
 
-evenfire is a trademark of Keyper Labs; no trademark rights are granted beyond customary use describing the origin of the Work.
+Keyper Labs distributes the files in this repository under MPL-2.0 and does not
+relicense those files under proprietary or other terms. A change to an
+MPL-licensed file stays under MPL-2.0 when it is distributed. You can build a
+commercial product on this code. MPL-2.0 already allows a larger work, in
+separate files, to carry its own license.
+
+The hosted service runs this same MPL-2.0 code. Components that are not in this
+repository, including multi-tenant provisioning, stay outside it. They are a
+separate work, not a proprietary relicensing of these files. See
+[Open core: self-host vs hosted](docs/concepts/open-core-and-hosted.md).
+
+If the project ever adopts a contributor agreement, that text will replace this
+page only after counsel has reviewed it, and only once the page says how to
+accept it. That agreement will not ask for the right to relicense files in this
+repository under proprietary terms.
+
+## Trademarks
+
+The MPL-2.0 grant covers the code. It does not cover the evenfire or Clerum
+names or logos. See [TRADEMARK.md](TRADEMARK.md).

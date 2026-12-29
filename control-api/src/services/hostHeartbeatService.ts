@@ -19,6 +19,9 @@ export type HostHeartbeatConditions = {
   /** Cron×stateless (additive): absent on rows persisted before the field
    *  existed — HCC's parser treats absent as false. */
   activeCronSchedules?: boolean
+  /** Session catalog sync in flight (additive, observability only): absent
+   *  on rows persisted before the field existed. */
+  catalogSync?: boolean
 }
 
 export type HostHeartbeatState = 'active' | 'draining' | 'drained'

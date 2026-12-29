@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { type ReactElement, type ReactNode, useLayoutEffect, useReducer } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
 import {
   QueryClient,
@@ -12,10 +13,14 @@ import {
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { desktopQueryKeys } from '@hooks/domain/queryKeys'
+import { useNavigationController } from '@hooks/domain/useNavigationController'
+import { useToastController } from '@hooks/domain/useToastController'
 import { useAppController } from '@hooks/useAppController'
+import { CHAT_GFS_LINK_UNAVAILABLE_MESSAGE } from '@lib/chatLinkActivation'
 import { getComposerDraft, resetComposerDraftStore } from '@lib/composerDraftStore'
 import type { EmbedOwnershipMachine } from '@lib/embedOwnershipMachine.types'
 import type { GfsPreviewResource } from '@lib/gfsPreview'
+import { presentationLifetimeFor } from '@lib/presentationLifetime'
 import { desktopQueryClient, desktopQueryDefaults } from '@lib/queryClient'
 import {
   activeWorkspaceTab,
@@ -30,7 +35,6 @@ import {
 } from '@lib/workspaceTabs'
 import { mapKindToRoute, settingsSectionForRoute } from '@lib/workspaceTabsRoute'
 import { App } from '@/App'
-import { USER_SCOPE_INVALIDATED } from '@/gfs/__fixtures__/entityChangeFixtures'
 import {
   openGfsResourcePayload,
   resolveDeniedMessage,
@@ -38,7 +42,9 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { GfsWatchEventSource, mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
 import type { AppNotification } from '@/uiTypes'
+import { deriveSessionUnion } from './__fixtures__/vmSessionUnion'
 
 // The universal tab store now lives inside the controller (single writer;
 // `navItem` derives from the active tab). These tests mock the controller, so
@@ -98,6 +104,31 @@ const sandboxUiPageHarness = vi.hoisted(() => ({
     onEmbedSlotRightChange?: (rightPx: number) => void
   },
 }))
+const chatLinkHarness = vi.hoisted(() => ({ href: '' }))
+const semanticViewHarness = vi.hoisted(() => ({
+  enabled: false,
+  searchEnabled: false,
+  canShow: null as null | ((id: string, source: string) => boolean),
+}))
+const semanticFailureAttempts = vi.hoisted(() => vi.fn())
+vi.mock('unified', async importOriginal => {
+  const actual = await importOriginal<typeof import('unified')>()
+  return {
+    ...actual,
+    unified: () => {
+      const processor = actual.unified()
+      const parse = processor.parse.bind(processor)
+      processor.parse = ((input: Parameters<typeof processor.parse>[0]) => {
+        if (typeof input === 'string' && input.includes('fixture-semantic-failure')) {
+          semanticFailureAttempts()
+          throw new Error('fixture semantic failure')
+        }
+        return parse(input)
+      }) as typeof processor.parse
+      return processor
+    },
+  }
+})
 const appHeaderHarness = vi.hoisted(() => ({
   props: null as null | {
     notificationTrayMode?: 'drawer' | 'overlay'
@@ -129,7 +160,13 @@ vi.mock('@components/AppHeader', () => ({
     return null
   },
 }))
-vi.mock('@components/ChatLocalSearch', () => ({ ChatLocalSearch: () => null }))
+vi.mock('@components/ChatLocalSearch', async importOriginal => {
+  const actual = await importOriginal<typeof import('@components/ChatLocalSearch')>()
+  return {
+    ChatLocalSearch: (props: Parameters<typeof actual.ChatLocalSearch>[0]) =>
+      semanticViewHarness.searchEnabled ? <actual.ChatLocalSearch {...props} /> : null,
+  }
+})
 vi.mock('@components/CommandPalette', () => ({ CommandPalette: () => null }))
 vi.mock('@components/BootSplash', () => ({ BootSplash: () => null }))
 vi.mock('@components/ConfirmDialog', () => ({ ConfirmDialog: () => null }))
@@ -152,15 +189,21 @@ vi.mock('@pages/ChatPage', async () => {
   const { useChatComposerStateContext } = await import('@contexts/ChatComposerStateContext')
   const { useNavigationContext } = await import('@contexts/NavigationContext')
   const { useComposerDraft } = await import('@hooks/useComposerDraft')
+  const { useChatLinkActivation } = await import('@contexts/ChatLinkActivationContext')
+  const { useChatThreadStateContext } = await import('@contexts/ChatThreadStateContext')
+  const { ChatThread } = await import('@components/agents/ChatThread')
   return {
     ChatPage: () => {
-      const { activeChatId, composerFocusRequestId, workspaceChatTabId } =
+      const activateChatLink = useChatLinkActivation()
+      const { activeChatId, composerFocusRequestId, workspaceChatTabId, composerDraftOwnerId } =
         useChatComposerStateContext()
       const { selectedAgent } = useNavigationContext()
+      const semantic = useChatThreadStateContext()
+      semanticViewHarness.canShow = semantic.canShowSemanticFailure ?? null
       const [draft, setDraft, ownerConflictTabId] = useComposerDraft(
         activeChatId,
         selectedAgent ?? undefined,
-        workspaceChatTabId
+        composerDraftOwnerId ?? workspaceChatTabId
       )
       return (
         <div
@@ -169,7 +212,12 @@ vi.mock('@pages/ChatPage', async () => {
           data-composer-focus-request-id={composerFocusRequestId}
           data-workspace-chat-tab-id={workspaceChatTabId ?? ''}
           data-composer-draft={draft}
+          data-semantic-successes={Array.from(semantic.semanticModelsByMessageId.keys()).join(',')}
+          data-semantic-failures={Array.from(
+            semantic.semanticFailuresByMessageId?.keys() ?? []
+          ).join(',')}
         >
+          {semanticViewHarness.enabled && <ChatThread />}
           <textarea
             aria-label="App drawer composer"
             disabled={Boolean(ownerConflictTabId)}
@@ -181,6 +229,9 @@ vi.mock('@pages/ChatPage', async () => {
           ) : null}
           <button type="button" onClick={() => setDraft('failed-send recovery')}>
             Write tabless recovery draft
+          </button>
+          <button type="button" onClick={() => void activateChatLink(chatLinkHarness.href)}>
+            Activate chat link
           </button>
         </div>
       )
@@ -363,19 +414,35 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     selectedTeam: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
     clearAppsPicker,
     activateWorkspaceChatTab: noop,
+    navigationIntentSequence: 0,
+    isNavigationIntentCurrent: vi.fn(sequence => sequence === controller.navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     beginUserNavigationIntent: vi.fn(),
     openFilesSection,
     openPreviewSection,
     lastActiveChatTabId: null,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
+    sessionsTableFeed: null,
+    heldAgentRefs: [],
+    mountSessionsTableFeed: () => () => undefined,
     notifications: [],
     toasts: [],
     pendingApprovals: [],
@@ -400,6 +467,15 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     handleEnsureTeamContext: vi.fn(async () => false),
     getCurrentTeamId: vi.fn(() => 'team-a'),
     isHostAccessBlocked: vi.fn(() => false),
+    artifactPresentationScope: 'fixture-scope',
+    artifactPresentationRevision: 1,
+    getHostAuthorityEpoch: vi.fn(() => 0),
+    isArtifactPresentationScopeCurrent: vi.fn(() => true),
+    chatPresentationRevision: 0,
+    isChatPresentationCurrent: (chatId: string | null, agent: string | null, revision: number) =>
+      controller.activeChatId === chatId &&
+      controller.selectedAgent === agent &&
+      controller.chatPresentationRevision === revision,
     handleSelectChatAgent,
     handleOpenNotification,
     handleNavSelect,
@@ -428,6 +504,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
       }
     }
   }
+  deriveSessionUnion(controller as never)
   return controller
 }
 
@@ -459,7 +536,9 @@ function renderApp(ui: ReactElement) {
   const queryClient = new QueryClient({ defaultOptions: desktopQueryDefaults })
   return render(ui, {
     wrapper: ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
+      </QueryClientProvider>
     ),
   })
 }
@@ -501,6 +580,150 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     cleanup()
     delete (window as { clerum?: unknown }).clerum
     resetComposerDraftStore()
+    semanticViewHarness.enabled = false
+    semanticViewHarness.searchEnabled = false
+    semanticViewHarness.canShow = null
+  })
+
+  it('contains a single failed semantic build at the real App model seam', () => {
+    const lifetime = presentationLifetimeFor(document)
+    lifetime.reset()
+    lifetime.publish(
+      { account: 'fixture-account', epoch: 9000, generation: 9000 },
+      lifetime.capture()
+    )
+    currentController.selectedAgent = 'agent-x'
+    currentController.activeChatId = 'chat-1'
+    currentController.activeMessages = [
+      { id: 'broken', role: 'assistant', content: 'fixture-semantic-failure', timestamp: 1 },
+      { id: 'neighbor', role: 'assistant', content: 'neighbor remains', timestamp: 2 },
+    ]
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    semanticViewHarness.enabled = true
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const view = renderApp(<App />)
+    const page = screen.getByTestId('chat-page-surface')
+    expect(page.getAttribute('data-semantic-successes')).toBe('neighbor')
+    expect(page.getAttribute('data-semantic-failures')).toBe('broken')
+    expect(screen.getByRole('status').textContent).toBe('Could not display Markdown.')
+    expect(document.getElementById('chat-message-broken')).not.toBeNull()
+    expect(screen.getByText('neighbor remains')).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: 'Copy text' })).toHaveLength(2)
+    expect(screen.queryByText('fixture semantic failure')).toBeNull()
+    expect(semanticFailureAttempts).toHaveBeenCalled()
+    const before = semanticFailureAttempts.mock.calls.length
+    const loaded = currentController.activeMessages
+    currentController.chatMessagesLoading = true
+    currentController.activeMessages = []
+    view.rerender(<App />)
+    currentController.chatMessagesLoading = false
+    currentController.activeMessages = loaded
+    view.rerender(<App />)
+    expect(semanticFailureAttempts.mock.calls.length).toBe(before)
+    currentController.activeMessages = [
+      ...currentController.activeMessages,
+      { id: 'other', role: 'assistant', content: 'another message', timestamp: 3 },
+    ]
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    view.rerender(<App />)
+    expect(semanticFailureAttempts.mock.calls.length).toBe(before)
+    expect(screen.getByTestId('chat-page-surface').getAttribute('data-semantic-failures')).toBe(
+      'broken'
+    )
+    currentController.activeMessages = currentController.activeMessages.map(message =>
+      message.id === 'broken' ? { ...message, content: 'recovered message' } : message
+    )
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    view.rerender(<App />)
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.getByText('recovered message')).toBeTruthy()
+    act(() => lifetime.reset())
+  })
+
+  it('keeps failed Markdown out of real local search while adjacent and recovered messages remain searchable', async () => {
+    const lifetime = presentationLifetimeFor(document)
+    lifetime.reset()
+    lifetime.publish(
+      { account: 'fixture-account', epoch: 9000, generation: 9000 },
+      lifetime.capture()
+    )
+    currentController.selectedAgent = 'agent-x'
+    currentController.activeChatId = 'chat-1'
+    currentController.activeMessages = [
+      {
+        id: 'broken',
+        role: 'assistant',
+        content: 'fixture-semantic-failure uniqueneedle',
+        timestamp: 1,
+      },
+      { id: 'neighbor', role: 'assistant', content: 'neighbor remains', timestamp: 2 },
+    ]
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    semanticViewHarness.enabled = true
+    semanticViewHarness.searchEnabled = true
+    let openSearch: (() => void) | undefined
+    window.clerum.shortcuts.onCommand = vi.fn(callback => {
+      openSearch = () => callback('search.current', 'host')
+      return () => {}
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const view = renderApp(<App />)
+    expect(semanticFailureAttempts).toHaveBeenCalled()
+    expect(screen.getByTestId('chat-page-surface').getAttribute('data-semantic-failures')).toBe(
+      'broken'
+    )
+    expect(openSearch).toBeDefined()
+    act(() => openSearch!())
+    const search = await screen.findByRole('textbox', { name: 'Find in current chat' })
+    const searchBox = screen.getByRole('search', { name: 'Search loaded chat messages' })
+    fireEvent.change(search, { target: { value: 'neighbor' } })
+    await waitFor(() => expect(searchBox.textContent).toContain('1/1'))
+    fireEvent.change(search, { target: { value: 'uniqueneedle' } })
+    await waitFor(() => expect(searchBox.textContent).toContain('0/0'))
+    currentController.activeMessages = currentController.activeMessages.map(message =>
+      message.id === 'broken' ? { ...message, content: 'recovered uniqueneedle' } : message
+    )
+    currentController.groupedMessages = [
+      { role: 'assistant', items: currentController.activeMessages },
+    ]
+    view.rerender(<App />)
+    await waitFor(() => expect(searchBox.textContent).toContain('1/1'))
+    act(() => lifetime.reset())
+  })
+
+  it('rejects an old semantic status after a same-host chat switch and return', () => {
+    const lifetime = presentationLifetimeFor(document)
+    lifetime.reset()
+    lifetime.publish(
+      { account: 'fixture-account', epoch: 9000, generation: 9000 },
+      lifetime.capture()
+    )
+    currentController.selectedAgent = 'agent-x'
+    currentController.activeChatId = 'chat-1'
+    currentController.activeMessages = [
+      { id: 'broken', role: 'assistant', content: 'fixture-semantic-failure', timestamp: 1 },
+    ]
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const view = renderApp(<App />)
+    const old = semanticViewHarness.canShow!
+    expect(old('broken', 'fixture-semantic-failure')).toBe(true)
+    currentController.activeChatId = 'chat-2'
+    currentController.chatPresentationRevision += 1
+    view.rerender(<App />)
+    expect(old('broken', 'fixture-semantic-failure')).toBe(false)
+    currentController.activeChatId = 'chat-1'
+    currentController.chatPresentationRevision += 1
+    view.rerender(<App />)
+    expect(old('broken', 'fixture-semantic-failure')).toBe(false)
+    act(() => lifetime.reset())
   })
 
   it('reopening the drawer keeps the switched-to chat instead of re-seeding the origin', () => {
@@ -554,6 +777,133 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     expect(screen.getByRole('button', { name: 'Open chats' }).textContent).toContain('Second chat')
   })
 
+  describe('chat link activation wiring', () => {
+    const FOLDER_A = '0123456789abcdef0123456789abcdef'
+    const FOLDER_B = 'fedcba9876543210fedcba9876543210'
+    let userNavigationGeneration = 0
+
+    // The fence and the toast come from their real producers: a fence stub that
+    // is always current cannot show a stale resolve being dropped, and a toast
+    // spy cannot show the message reaching the screen.
+    function useControllerWithRealLinkProducers(controller: AppController): AppController {
+      const navigation = useNavigationController()
+      const toasts = useToastController()
+      Object.assign(controller, {
+        beginUserNavigationIntent: navigation.beginUserNavigationIntent,
+        navigationIntentSequence: navigation.navigationIntentSequence,
+        isNavigationIntentCurrent: navigation.isNavigationIntentCurrent,
+        pushToast: toasts.pushToast,
+        dismissToast: toasts.dismissToast,
+        toasts: toasts.toasts,
+      })
+      return useReactiveController(controller)
+    }
+
+    function renderChatDrawer(
+      resolveForNavigation: Window['clerum']['gfs']['resolveForNavigation']
+    ) {
+      userNavigationGeneration = 0
+      const openUrl = vi.fn().mockResolvedValue(undefined)
+      Object.assign(window.clerum, {
+        gfs: {
+          advanceUserNavigationGeneration: () => ++userNavigationGeneration,
+          getUserNavigationGeneration: () => userNavigationGeneration,
+          resolveForNavigation,
+        },
+      })
+      Object.assign(window.clerum.app, { openUrl })
+      currentController = makeController({
+        selectedAgent: 'alpha',
+        activeChatId: 'chat-1',
+        navItem: DESKTOP_ROUTES.chat,
+        chatList: CHAT_LIST,
+      } as Partial<AppController>)
+      vi.mocked(useAppController).mockImplementation(() =>
+        useControllerWithRealLinkProducers(currentController)
+      )
+      renderApp(<App />)
+      act(() => {
+        sidebarHarness.props?.onOpenSandboxUiApp?.({
+          appRef: 'ns/app',
+          label: 'App',
+          defaultPath: '/',
+        })
+      })
+      expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true)
+      return { openUrl }
+    }
+
+    async function clickChatLink(href: string) {
+      chatLinkHarness.href = href
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Activate chat link' }))
+      })
+    }
+
+    it('routes a chat link activated in the drawer through the fenced resolve to a Files tab', async () => {
+      const folder = await resolveResource(resolvedDirectory(FOLDER_A, 'Shared folder'))
+      const resolveForNavigation = vi
+        .fn()
+        .mockResolvedValue({ status: 'resolved', resource: folder })
+      renderChatDrawer(resolveForNavigation)
+
+      await clickChatLink(`gfs://main/${FOLDER_A}`)
+
+      expect(resolveForNavigation.mock.calls).toEqual([[`gfs://main/${FOLDER_A}`]])
+      const active = activeWorkspaceTab(currentController.workspaceTabs)
+      expect(active?.kind).toBe('files')
+      expect(active?.files?.path).toBe(folder.gfsUri)
+    })
+
+    it('drops a resolve that a newer chat link click superseded', async () => {
+      const folders: Record<string, Awaited<ReturnType<typeof resolveResource>>> = {
+        [`gfs://main/${FOLDER_A}`]: await resolveResource(resolvedDirectory(FOLDER_A, 'Older')),
+        [`gfs://main/${FOLDER_B}`]: await resolveResource(resolvedDirectory(FOLDER_B, 'Newer')),
+      }
+      const pending = new Map<string, () => void>()
+      const resolveForNavigation = vi.fn(
+        (uri: string) =>
+          new Promise(resolve => {
+            pending.set(uri, () => resolve({ status: 'resolved', resource: folders[uri] }))
+          })
+      )
+      renderChatDrawer(resolveForNavigation as Window['clerum']['gfs']['resolveForNavigation'])
+
+      await clickChatLink(`gfs://main/${FOLDER_A}`)
+      await clickChatLink(`gfs://main/${FOLDER_B}`)
+      await act(async () => pending.get(`gfs://main/${FOLDER_B}`)?.())
+      await act(async () => pending.get(`gfs://main/${FOLDER_A}`)?.())
+
+      const fileTabs = currentController.workspaceTabs.tabs
+        .filter(tab => tab.kind === 'files')
+        .map(tab => tab.files?.path)
+      expect(fileTabs).toEqual([folders[`gfs://main/${FOLDER_B}`]!.gfsUri])
+      expect(activeWorkspaceTab(currentController.workspaceTabs)?.files?.path).toBe(
+        folders[`gfs://main/${FOLDER_B}`]!.gfsUri
+      )
+    })
+
+    it('shows the unavailable toast and leaves the tabs alone when the resolve fails', async () => {
+      renderChatDrawer(vi.fn().mockResolvedValue({ status: 'unavailable' }))
+      const tabsBefore = currentController.workspaceTabs
+
+      await clickChatLink(`gfs://main/${FOLDER_A}`)
+
+      expect(screen.getByRole('alert').textContent).toContain(CHAT_GFS_LINK_UNAVAILABLE_MESSAGE)
+      expect(currentController.workspaceTabs).toBe(tabsBefore)
+    })
+
+    it('hands a web link to the system browser without resolving it', async () => {
+      const resolveForNavigation = vi.fn()
+      const { openUrl } = renderChatDrawer(resolveForNavigation)
+
+      await clickChatLink('https://example.com/docs')
+
+      expect(openUrl.mock.calls).toEqual([['https://example.com/docs']])
+      expect(resolveForNavigation).not.toHaveBeenCalled()
+    })
+  })
+
   it('binds a Files New Chat prefill to the exact chat tab created by the App', async () => {
     const folder = await resolveResource(
       resolvedDirectory('0123456789abcdef0123456789abcdef', 'Shared folder')
@@ -580,7 +930,11 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     const destinationTabId = composer.getAttribute('data-workspace-chat-tab-id')
     expect(destinationTabId).toBeTruthy()
     await waitFor(() => expect(composer.getAttribute('data-composer-draft')).toBe(folder.gfsUri))
-    expect(getComposerDraft(null, 'agent-a', destinationTabId!)).toBe(folder.gfsUri)
+    const destination = currentController.workspaceTabs.tabs.find(
+      tab => tab.id === destinationTabId
+    )
+    expect(destination?.draftOwnerId).toBeTruthy()
+    expect(getComposerDraft(null, 'agent-a', destination!.draftOwnerId)).toBe(folder.gfsUri)
     expect(getComposerDraft(null, 'agent-a')).toBe('')
   })
 
@@ -832,6 +1186,75 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
       expect.objectContaining({ keepNavItem: true })
     )
     expect(currentController.navItem).toBe(DESKTOP_ROUTES.apps)
+  })
+
+  // A keyboard shortcut on the agent already selected is not a choice to wake
+  // its host: with no chat in the drawer, the selection it makes must carry
+  // `wake: false` (the controller then asks no wake; sending handles a cold
+  // host). The positive witness is the same command with a chat, which opens
+  // that chat through the chat switch instead.
+  it('composer.focus in the drawer without a chat selects the agent without waking it', () => {
+    currentController = makeController({
+      selectedAgent: 'alpha',
+      activeChatId: 'chat-1',
+      navItem: DESKTOP_ROUTES.chat,
+      chatList: CHAT_LIST,
+    } as Partial<AppController>)
+    let commandCb: ((commandId: string, source: string) => void) | null = null
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: {
+        shortcuts: {
+          onCommand: vi.fn((cb: (commandId: string, source: string) => void) => {
+            commandCb = cb
+            return vi.fn()
+          }),
+        },
+        app: { rendererReady: vi.fn().mockResolvedValue(undefined) },
+        sandboxUi: {
+          listApps: vi.fn().mockResolvedValue({ apps: [] }),
+          listPendingDeepLinks: vi.fn().mockResolvedValue({ links: [] }),
+          clearPendingDeepLinks: vi.fn().mockResolvedValue(undefined),
+          onDeepLink: vi.fn(() => vi.fn()),
+          onSessionInvalidated: vi.fn(() => vi.fn()),
+          setVisible: vi.fn().mockResolvedValue(undefined),
+          setBounds: vi.fn().mockResolvedValue(undefined),
+          focusActive: vi.fn().mockResolvedValue(true),
+          close: vi.fn().mockResolvedValue(undefined),
+        },
+      } as unknown as Window['clerum'],
+    })
+
+    renderApp(<App />)
+
+    // Launch from chat-1: drawer opens over the live embed with chat-1 active.
+    act(() => {
+      sidebarHarness.props?.onOpenSandboxUiApp?.({
+        appRef: 'ns/app',
+        label: 'App',
+        defaultPath: '/',
+      })
+    })
+    expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true)
+    expect(currentController.navItem).toBe(DESKTOP_ROUTES.apps)
+
+    // The drawer's chat is closed (e.g. deleted): only the agent stays selected.
+    act(() => {
+      currentController.activeChatId = null
+      forceControllerRender()
+    })
+
+    // Ignore any selection the launch itself performed; assert only on the command.
+    vi.mocked(currentController.handleSelectChatAgent).mockClear()
+
+    act(() => commandCb?.('composer.focus', 'shortcut-host'))
+
+    // Observable: the command was eligible in the drawer and reached in-drawer
+    // chat selection (keepNavItem — it must not eject to the full-screen route).
+    const [agent, options] = vi.mocked(currentController.handleSelectChatAgent).mock.calls.at(-1)!
+    expect(agent).toBe('alpha')
+    expect(options).toMatchObject({ keepNavItem: true, wake: false })
+    expect(options?.chatId).toBeUndefined()
   })
 
   it('reverts the notification tray to overlay form while the chat drawer is visible', () => {
@@ -1328,17 +1751,31 @@ describe('App plugin previewable handoff — routes through resolveGfsPreview (R
   })
 })
 
-describe('App live GFS preview revalidation', () => {
+describe('App live GFS reaction to the watch', () => {
+  const README_RID = 'e0'.repeat(16)
+  const README_URI = `gfs://main/${README_RID}`
+  const DIAGRAM_URI = `gfs://main/${'d0'.repeat(16)}`
+  const FOLDER_ID = '0a9b8c7d-6e5f-4a3b-9c2d-1e0f2a3b4c5d'
+  const FOLDER_RID = FOLDER_ID.replace(/-/g, '')
+  const README_KEY = mainDriveKey('file', README_RID)
+  const FOLDER_KEY = mainDriveKey('dir', FOLDER_RID)
+  const SCOPE = ':user-a:team-a'
   let currentController: AppController
-  let dispatchEntityChange: ((event: unknown) => void) | null
+  let source: GfsWatchEventSource
+  let watch: ReturnType<GfsWatchEventSource['connectRenderer']>
 
-  beforeEach(() => {
+  const readme = (version: number) =>
+    resolvedFile(README_RID, 'README.md', { gfsUri: README_URI, bytes: 14, version })
+  const readmeTab = () => currentController.workspaceTabs.tabs.find(tab => tab.id === 'preview-md')
+
+  beforeEach(async () => {
     vi.clearAllMocks()
-    dispatchEntityChange = null
+    source = await new GfsWatchEventSource().start([README_KEY, FOLDER_KEY])
+    watch = source.connectRenderer()
     const workspaceTabs = openPreviewTab(createWorkspaceTabsState('chat-tab-1'), {
       id: 'preview-md',
       title: 'README.md',
-      gfsUri: 'gfs://main/readme',
+      gfsUri: README_URI,
       fileKind: 'markdown',
       byteLength: 14,
       resourceVersion: 3,
@@ -1350,12 +1787,7 @@ describe('App live GFS preview revalidation', () => {
       value: {
         shortcuts: { onCommand: vi.fn(() => vi.fn()) },
         app: { rendererReady: vi.fn().mockResolvedValue(undefined) },
-        entityChanges: {
-          subscribe: vi.fn((handler: (event: unknown) => void) => {
-            dispatchEntityChange = handler
-            return Promise.resolve(vi.fn())
-          }),
-        },
+        gfsWatch: watch.bridge,
         gfs: { resolve: vi.fn() },
         sandboxUi: {
           listApps: vi.fn().mockResolvedValue({ apps: [] }),
@@ -1372,20 +1804,29 @@ describe('App live GFS preview revalidation', () => {
     })
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup()
     desktopQueryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
+    vi.useRealTimers()
     vi.restoreAllMocks()
     delete (window as { clerum?: unknown }).clerum
+    await source.stop()
   })
 
-  it('keeps the 30-row, two-page, one-preview refresh under the 32-read budget', async () => {
+  async function emit(produce: () => Promise<unknown>) {
+    await waitFor(() => expect(watch.opens).toBe(1))
+    await act(async () => {
+      await produce()
+    })
+  }
+
+  it('re-reads only the changed folder and the changed preview, well under the read budget', async () => {
     const rows = Array.from({ length: 30 }, (_, index) => ({
       resourceId: `resource-${index}`,
       rid: `rid-${index}`,
       gfsUri: `gfs://main/resource-${index}`,
       drive: 'main',
-      parentResourceId: 'folder',
+      parentResourceId: FOLDER_ID,
       name: `row-${index}.md`,
       kind: 'file' as const,
       path: null,
@@ -1399,17 +1840,11 @@ describe('App live GFS preview revalidation', () => {
     )
     const listAccessible = vi.fn(async () => ({ items: [], nextCursor: null }))
     const affordances = vi.fn(async () => ({ held: [] }))
-    const resolve = vi.mocked(window.clerum.gfs.resolve).mockResolvedValue(
-      resolvedFile('readme', 'README.md', {
-        gfsUri: 'gfs://main/readme',
-        bytes: 14,
-        version: 3,
-      }) as never
-    )
+    const resolve = vi.mocked(window.clerum.gfs.resolve).mockResolvedValue(readme(3) as never)
     Object.assign(window.clerum.gfs, { listChildren, listAccessible, affordances })
 
-    const childrenKey = desktopQueryKeys.gfsChildren(':user-a:team-a', 'folder', 'main', 1)
-    const accessibleKey = desktopQueryKeys.gfsAccessible(':user-a:team-a', 'main', 1)
+    const childrenKey = desktopQueryKeys.gfsChildren(SCOPE, FOLDER_ID, 'main', 1)
+    const accessibleKey = desktopQueryKeys.gfsAccessible(SCOPE, 'main', 1)
     desktopQueryClient.setQueryData(childrenKey, {
       pages: [firstPage, secondPage],
       pageParams: [undefined, 'page-2'],
@@ -1417,7 +1852,7 @@ describe('App live GFS preview revalidation', () => {
     desktopQueryClient.setQueryData(accessibleKey, { items: [], nextCursor: null })
     rows.forEach(row => {
       desktopQueryClient.setQueryData(
-        desktopQueryKeys.gfsAffordances(':user-a:team-a', row.resourceId, 'main', 1),
+        desktopQueryKeys.gfsAffordances(SCOPE, row.resourceId, 'main', 1),
         { held: [] }
       )
     })
@@ -1426,13 +1861,13 @@ describe('App live GFS preview revalidation', () => {
       useQuery({ queryKey: accessibleKey, queryFn: () => window.clerum.gfs.listAccessible('main') })
       useInfiniteQuery({
         queryKey: childrenKey,
-        queryFn: ({ pageParam }) => window.clerum.gfs.listChildren('folder', 'main', pageParam),
+        queryFn: ({ pageParam }) => window.clerum.gfs.listChildren(FOLDER_ID, 'main', pageParam),
         initialPageParam: undefined as string | undefined,
         getNextPageParam: page => page.nextCursor ?? undefined,
       })
       useQueries({
         queries: rows.map(row => ({
-          queryKey: desktopQueryKeys.gfsAffordances(':user-a:team-a', row.resourceId, 'main', 1),
+          queryKey: desktopQueryKeys.gfsAffordances(SCOPE, row.resourceId, 'main', 1),
           queryFn: () => window.clerum.gfs.affordances(row.resourceId, 'main'),
         })),
       })
@@ -1445,24 +1880,23 @@ describe('App live GFS preview revalidation', () => {
         <App />
       </QueryClientProvider>
     )
-    await waitFor(() => expect(dispatchEntityChange).toBeTypeOf('function'))
+    await waitFor(() => expect(watch.opens).toBe(1))
     listChildren.mockClear()
     listAccessible.mockClear()
     affordances.mockClear()
 
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    await emit(() => source.changed([FOLDER_KEY, README_KEY]))
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(listChildren).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect(listAccessible).toHaveBeenCalledTimes(1))
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 20))
 
-    const measuredReads =
-      resolve.mock.calls.length + listChildren.mock.calls.length + listAccessible.mock.calls.length
+    expect(listAccessible).not.toHaveBeenCalled()
     expect(affordances).not.toHaveBeenCalled()
-    expect(measuredReads).toBe(4)
-    expect(measuredReads).toBeLessThanOrEqual(32)
+    expect(resolve).toHaveBeenCalledWith(README_URI)
+    expect(resolve.mock.calls.length + listChildren.mock.calls.length).toBe(3)
   })
 
-  it('queues a second invalidation instead of canceling a multi-page refresh', async () => {
+  it('queues a second change instead of canceling a multi-page refresh of the folder', async () => {
     let finishFirstPage!: (page: {
       items: Array<{ name: string }>
       nextCursor: string | null
@@ -1481,7 +1915,7 @@ describe('App live GFS preview revalidation', () => {
       })
     })
     Object.assign(window.clerum.gfs, { listChildren })
-    const queryKey = desktopQueryKeys.gfsChildren(':user-a:team-a', 'folder', 'main', 1)
+    const queryKey = desktopQueryKeys.gfsChildren(SCOPE, FOLDER_ID, 'main', 1)
     desktopQueryClient.setQueryData(queryKey, {
       pages: [
         { items: [{ name: 'first-old' }], nextCursor: 'page-2' },
@@ -1493,7 +1927,7 @@ describe('App live GFS preview revalidation', () => {
     function FolderRows() {
       const query = useInfiniteQuery({
         queryKey,
-        queryFn: ({ pageParam }) => window.clerum.gfs.listChildren('folder', 'main', pageParam),
+        queryFn: ({ pageParam }) => window.clerum.gfs.listChildren(FOLDER_ID, 'main', pageParam),
         initialPageParam: undefined as string | undefined,
         getNextPageParam: page => page.nextCursor ?? undefined,
       })
@@ -1513,13 +1947,11 @@ describe('App live GFS preview revalidation', () => {
         <App />
       </QueryClientProvider>
     )
-    await waitFor(() => expect(dispatchEntityChange).toBeTypeOf('function'))
-
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    await emit(() => source.changed([FOLDER_KEY]))
     await waitFor(() => expect(listChildren).toHaveBeenCalledTimes(1))
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    await emit(() => source.changed([FOLDER_KEY]))
 
-    // The event may mark this read stale, but it cannot cancel/restart the user's
+    // The change may mark this read stale, but it cannot cancel/restart the
     // active page-chain read while the authoritative response is still pending.
     expect(listChildren).toHaveBeenCalledTimes(1)
     expect(screen.getByTestId('folder-rows').textContent).toBe('first-old,second-old')
@@ -1534,23 +1966,17 @@ describe('App live GFS preview revalidation', () => {
     expect(listChildren).toHaveBeenCalledTimes(4)
   })
 
-  it('hard-resyncs active permission affordances as well as open previews', async () => {
-    const affordanceKey = desktopQueryKeys.gfsAffordances(':user-a:team-a', 'folder', 'main', 1)
+  it('re-reads permission affordances and re-resolves the watched preview after a reauthorization', async () => {
+    const affordanceKey = desktopQueryKeys.gfsAffordances(SCOPE, FOLDER_ID, 'main', 1)
     const affordances = vi.fn(async () => ({ held: ['read'] }))
     Object.assign(window.clerum.gfs, { affordances })
     desktopQueryClient.setQueryData(affordanceKey, { held: [] })
-    const resolve = vi.mocked(window.clerum.gfs.resolve).mockResolvedValue(
-      resolvedFile('readme', 'README.md', {
-        gfsUri: 'gfs://main/readme',
-        bytes: 14,
-        version: 4,
-      }) as never
-    )
+    const resolve = vi.mocked(window.clerum.gfs.resolve).mockResolvedValue(readme(4) as never)
 
     function CurrentFolderAffordances() {
       useQuery({
         queryKey: affordanceKey,
-        queryFn: () => window.clerum.gfs.affordances('folder', 'main'),
+        queryFn: () => window.clerum.gfs.affordances(FOLDER_ID, 'main'),
       })
       return null
     }
@@ -1561,29 +1987,54 @@ describe('App live GFS preview revalidation', () => {
         <App />
       </QueryClientProvider>
     )
-    await waitFor(() => expect(dispatchEntityChange).toBeTypeOf('function'))
-    act(() =>
-      dispatchEntityChange?.({
-        schemaVersion: 1,
-        type: 'resync_required',
-        cursor: '00000000-0000-0000-0000-000000000000',
-        scopes: ['gfs', 'authorization'],
-      })
-    )
+    await emit(() => source.reauthorize([README_KEY, FOLDER_KEY]))
 
-    await waitFor(() => expect(affordances).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
-    expect(desktopQueryClient.getQueryData(affordanceKey)).toEqual({ held: ['read'] })
-    expect(
-      currentController.workspaceTabs.tabs.find(tab => tab.id === 'preview-md')?.preview
-    ).toMatchObject({ resourceVersion: 4 })
+    await waitFor(() => expect(affordances).toHaveBeenCalled())
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith(README_URI))
+    await waitFor(() =>
+      expect(desktopQueryClient.getQueryData(affordanceKey)).toEqual({ held: ['read'] })
+    )
+    await waitFor(() => expect(readmeTab()?.preview).toMatchObject({ resourceVersion: 4 }))
   })
 
-  it('preserves an unchanged preview during soft scope revalidation and purges only on 403', async () => {
+  it('re-reads only the roots when the accessible roots change', async () => {
+    const listAccessible = vi.fn(async () => ({ items: [], nextCursor: null }))
+    const listChildren = vi.fn(async () => ({ items: [], nextCursor: null }))
+    const resolve = vi.mocked(window.clerum.gfs.resolve).mockResolvedValue(readme(3) as never)
+    Object.assign(window.clerum.gfs, { listAccessible, listChildren })
+    const accessibleKey = desktopQueryKeys.gfsAccessible(SCOPE, 'main', 1)
+    const childrenKey = desktopQueryKeys.gfsChildren(SCOPE, FOLDER_ID, 'main', 1)
+    desktopQueryClient.setQueryData(accessibleKey, { items: [], nextCursor: null })
+    desktopQueryClient.setQueryData(childrenKey, { pages: [], pageParams: [] })
+
+    function Observers() {
+      useQuery({ queryKey: accessibleKey, queryFn: () => window.clerum.gfs.listAccessible('main') })
+      useInfiniteQuery({
+        queryKey: childrenKey,
+        queryFn: () => window.clerum.gfs.listChildren(FOLDER_ID, 'main'),
+        initialPageParam: undefined as string | undefined,
+        getNextPageParam: () => undefined,
+      })
+      return null
+    }
+
+    render(
+      <QueryClientProvider client={desktopQueryClient}>
+        <Observers />
+        <App />
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(watch.opens).toBe(1))
+    resolve.mockClear()
+
+    await emit(() => source.rootsChanged())
+    await waitFor(() => expect(listAccessible).toHaveBeenCalledTimes(1))
+    expect(listChildren).not.toHaveBeenCalled()
+    expect(resolve).not.toHaveBeenCalled()
+  })
+
+  it('keeps an unchanged preview, survives a transient failure and goes unavailable on a denial', async () => {
     const resolve = vi.mocked(window.clerum.gfs.resolve)
-    const invalidateQueries = vi
-      .spyOn(desktopQueryClient, 'invalidateQueries')
-      .mockResolvedValue(undefined)
     let finishResolve!: (value: ReturnType<typeof resolvedFile>) => void
     resolve.mockImplementationOnce(
       () =>
@@ -1592,104 +2043,96 @@ describe('App live GFS preview revalidation', () => {
         }) as never
     )
     renderApp(<App />)
-    await waitFor(() => expect(dispatchEntityChange).toBeTypeOf('function'))
-
-    const initial = () => currentController.workspaceTabs.tabs.find(tab => tab.id === 'preview-md')
-    const before = initial()
+    const before = readmeTab()
     expect(before?.kind).toBe('preview')
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    await emit(() => source.changed([README_KEY]))
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1))
-    const queryFilter = invalidateQueries.mock.calls.at(-1)?.[0]
-    expect(queryFilter?.queryKey).toEqual(desktopQueryKeys.gfsRoot)
-    expect(
-      queryFilter?.predicate?.({
-        queryKey: desktopQueryKeys.gfsAffordances(':user-a:team-a', 'resource-id', 'main', 1),
-      } as never)
-    ).toBe(false)
-    expect(
-      queryFilter?.predicate?.({
-        queryKey: desktopQueryKeys.gfsChildren(':user-a:team-a', 'resource-id', 'main', 1),
-      } as never)
-    ).toBe(true)
-    expect(initial()).toEqual(before)
+    expect(readmeTab()).toEqual(before)
 
     await act(async () => {
-      finishResolve(
-        resolvedFile('readme', 'README.md', {
-          gfsUri: 'gfs://main/readme',
-          bytes: 14,
-          version: 3,
-        })
-      )
+      finishResolve(readme(3))
     })
-    expect(initial()).toEqual(before)
+    expect(readmeTab()).toEqual(before)
 
     resolve.mockRejectedValueOnce(
       new Error(
         await resolveDeniedMessage(
-          'gfs://main/readme',
+          README_URI,
           { code: 'upstream', message: 'dependency reported 404 while fetching' },
           500
         )
       )
     )
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    await emit(() => source.changed([README_KEY]))
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
-    expect(initial()).toEqual(before)
+    expect(readmeTab()).toEqual(before)
 
-    resolve.mockRejectedValueOnce(new Error(await resolveDeniedMessage('gfs://main/readme')))
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    resolve.mockRejectedValueOnce(new Error(await resolveDeniedMessage(README_URI)))
+    await emit(() => source.changed([README_KEY]))
     await waitFor(() =>
-      expect(initial()?.kind === 'preview' && initial()?.preview?.unavailable).toBe(true)
+      expect(readmeTab()?.kind === 'preview' && readmeTab()?.preview?.unavailable).toBe(true)
     )
   })
 
-  it('purges every open GFS preview when the authenticated session expires', async () => {
+  it('purges every open GFS preview and the GFS cache when the session expires, without a resolve', async () => {
     currentController.workspaceTabs = openPreviewTab(currentController.workspaceTabs, {
       id: 'preview-image',
       title: 'diagram.png',
-      gfsUri: 'gfs://main/diagram',
+      gfsUri: DIAGRAM_URI,
       fileKind: 'image',
       byteLength: 128,
       mimeType: 'image/png',
       resourceVersion: 7,
     })
     const resolve = vi.mocked(window.clerum.gfs.resolve)
-    const expiredSessionMessage = await resolveDeniedMessage(
-      'gfs://main/readme',
-      { code: 'session_expired', message: 'session expired' },
-      401
-    )
-    resolve.mockImplementation(uri => {
-      if (uri === 'gfs://main/readme') {
-        return Promise.reject(new Error(expiredSessionMessage)) as never
-      }
-      return new Promise(() => {}) as never
+    resolve.mockImplementation(() => new Promise(() => {}) as never)
+    desktopQueryClient.setQueryData(desktopQueryKeys.gfsAccessible(SCOPE, 'main', 1), {
+      items: [],
+      nextCursor: null,
     })
     renderApp(<App />)
-    await waitFor(() => expect(dispatchEntityChange).toBeTypeOf('function'))
+    await waitFor(() => expect(watch.opens).toBe(1))
+    resolve.mockClear()
 
-    act(() =>
-      dispatchEntityChange?.({
-        schemaVersion: 1,
-        type: 'stream.closing',
-        cursor: '00000000-0000-0000-0000-000000000000',
-        reason: 'session_expired',
-      })
-    )
+    await emit(() => source.sessionExpired())
 
     await waitFor(() => {
       const previews = currentController.workspaceTabs.tabs.filter(tab => tab.kind === 'preview')
       expect(previews).toHaveLength(2)
       expect(previews.every(tab => tab.preview?.unavailable)).toBe(true)
     })
+    expect(resolve).not.toHaveBeenCalled()
+    expect(
+      desktopQueryClient.getQueryCache().findAll({ queryKey: desktopQueryKeys.gfsRoot })
+    ).toHaveLength(0)
+    expect(desktopQueryClient.getQueryData(desktopQueryKeys.gfsAccessState(SCOPE, 1))).toBe(
+      'revoked'
+    )
+  })
+
+  it('purges the GFS cache on session expiry even with no preview open', async () => {
+    currentController.workspaceTabs = createWorkspaceTabsState('chat-tab-1')
+    desktopQueryClient.setQueryData(desktopQueryKeys.gfsChildren(SCOPE, FOLDER_ID, 'main', 1), {
+      pages: [],
+      pageParams: [],
+    })
+    renderApp(<App />)
+
+    await emit(() => source.sessionExpired())
+
+    expect(
+      desktopQueryClient.getQueryCache().findAll({ queryKey: desktopQueryKeys.gfsRoot })
+    ).toHaveLength(0)
+    expect(desktopQueryClient.getQueryData(desktopQueryKeys.gfsAccessState(SCOPE, 1))).toBe(
+      'revoked'
+    )
   })
 
   it('purges every open GFS preview for a status-free session authority failure', async () => {
     currentController.workspaceTabs = openPreviewTab(currentController.workspaceTabs, {
       id: 'preview-image',
       title: 'diagram.png',
-      gfsUri: 'gfs://main/diagram',
+      gfsUri: DIAGRAM_URI,
       fileKind: 'image',
       byteLength: 128,
       mimeType: 'image/png',
@@ -1697,14 +2140,12 @@ describe('App live GFS preview revalidation', () => {
     })
     const resolve = vi.mocked(window.clerum.gfs.resolve)
     resolve.mockImplementation(uri => {
-      if (uri === 'gfs://main/readme')
-        return Promise.reject(new Error('Not authenticated')) as never
+      if (uri === README_URI) return Promise.reject(new Error('Not authenticated')) as never
       return new Promise(() => {}) as never
     })
     renderApp(<App />)
-    await waitFor(() => expect(dispatchEntityChange).toBeTypeOf('function'))
 
-    act(() => dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED }))
+    await emit(() => source.changed([README_KEY]))
 
     await waitFor(() => {
       const previews = currentController.workspaceTabs.tabs.filter(tab => tab.kind === 'preview')
@@ -1715,10 +2156,11 @@ describe('App live GFS preview revalidation', () => {
 
   it('does not retry a preview after its last tab owner closes', async () => {
     const unavailableMessage = await resolveDeniedMessage(
-      'gfs://main/readme',
+      README_URI,
       { code: 'upstream', message: 'upstream unavailable' },
       503
     )
+    const changed = await source.changed([README_KEY])
     vi.useFakeTimers()
     const resolve = vi.mocked(window.clerum.gfs.resolve)
     resolve.mockRejectedValue(new Error(unavailableMessage))
@@ -1727,10 +2169,10 @@ describe('App live GFS preview revalidation', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(dispatchEntityChange).toBeTypeOf('function')
+    expect(watch.opens).toBe(1)
 
     await act(async () => {
-      dispatchEntityChange?.({ ...USER_SCOPE_INVALIDATED })
+      watch.deliver(changed)
       await Promise.resolve()
       await Promise.resolve()
     })
@@ -1742,7 +2184,6 @@ describe('App live GFS preview revalidation', () => {
     })
 
     expect(resolve).toHaveBeenCalledTimes(1)
-    vi.useRealTimers()
   })
 })
 
@@ -2001,6 +2442,67 @@ describe('App chat drawer — universal availability (mini-spec 04a)', () => {
   })
 
   // R2: available on app/files/settings, never on chat.
+  it('does not select a same-ID successor from a stale drawer option', () => {
+    currentController.workspaceTabs = openFilesTab(
+      createWorkspaceTabsState('chat-tab-1', 'alpha'),
+      {
+        id: 'files-root',
+        path: null,
+      }
+    )
+    currentController.activeChatId = null
+    renderApp(<App />)
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    fireEvent.click(screen.getByRole('button', { name: 'Open chats' }))
+    const oldOption = screen.getByRole('option', { name: 'New chat' })
+    const original = currentController.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')!
+    const successor = createWorkspaceTabsState('chat-tab-1', 'beta').tabs[0]!
+    expect(successor.draftOwnerId).not.toBe(original.draftOwnerId)
+    vi.mocked(currentController.handleSelectChatAgent).mockClear()
+    act(() => {
+      currentController.setWorkspaceTabs(state => ({
+        ...state,
+        tabs: state.tabs.map(tab => (tab.id === original.id ? successor : tab)),
+      }))
+      fireEvent.click(oldOption)
+    })
+    expect(currentController.workspaceTabs.activeTabId).toBe('files-root')
+    expect(currentController.handleSelectChatAgent).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Open chats' }))
+    fireEvent.click(screen.getByRole('option', { name: 'New chat' }))
+    expect(currentController.handleSelectChatAgent).toHaveBeenCalledOnce()
+  })
+
+  // Opening the drawer is an explicit gesture: restoring the last blank chat tab
+  // selects its agent WITH a wake (the controller half lives in
+  // useAppController.hostWake.test.tsx), unlike a blank tab revealed without a
+  // click on it.
+  it.each([null, 'beta'])(
+    'restores the last blank chat tab with its agent waking when the drawer opens (selected agent %s)',
+    selectedAgent => {
+      currentController.workspaceTabs = openFilesTab(
+        createWorkspaceTabsState('chat-tab-1', 'alpha'),
+        { id: 'files-root', path: null }
+      )
+      currentController.selectedAgent = selectedAgent
+      currentController.activeChatId = null
+      currentController.lastActiveChatTabId = 'chat-tab-1'
+      renderApp(<App />)
+      vi.mocked(currentController.handleSelectChatAgent).mockClear()
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      expect(currentController.handleSelectChatAgent).toHaveBeenCalledOnce()
+      const [agent, options] = vi.mocked(currentController.handleSelectChatAgent).mock.calls[0]!
+      expect(agent).toBe('alpha')
+      expect(options).toMatchObject({
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: 'chat-tab-1',
+      })
+      expect(options?.chatId).toBeUndefined()
+      expect(options?.wake).not.toBe(false)
+    }
+  )
+
   it('makes the drawer available on non-chat tabs and hides it on chat tabs (R2)', () => {
     renderApp(<App />)
     expect(appHeaderHarness.props?.drawerAvailable).toBe(false) // chat tab

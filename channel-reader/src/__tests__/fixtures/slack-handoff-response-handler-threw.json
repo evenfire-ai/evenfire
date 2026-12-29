@@ -1,0 +1,4 @@
+{
+  "status": 500,
+  "body": { "error": "internal_error" }
+}

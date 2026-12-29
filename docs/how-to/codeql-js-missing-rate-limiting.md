@@ -163,7 +163,7 @@ contract; `external-rest-api/test/middleware.rateLimit.test.ts` verifies trusted
 
 Alert #1769 points to error-response handling in
 `control-api/test/passwordResetPayload.externalRest.realPostgres.integration.test.ts`. The test
-mounts `requireInternalToken` and the real `createExternalInvitationsRouter()` on a task-owned
+mounts `requireInternalToken` and the real `createExternalInvitationsRouter` on a task-owned
 Control API Express app, then binds that app to an ephemeral `127.0.0.1` port. The middleware
 validates the bearer token against the service named by `x-service-token` and attaches that service
 identity for downstream authorization. The test also starts its task-local Member Registration
@@ -203,19 +203,20 @@ were not changed.
 Tracked for `fix/codeql-control-api-rate-limit-backstops`. No auth bypass; missing
 SAST-visible backstop (and in some cases PG limiter — see Notes).
 
-| Alert                                                                      | Location                 | Planned tier        | Notes                          |
-| -------------------------------------------------------------------------- | ------------------------ | ------------------- | ------------------------------ |
-| [#61](https://github.com/evenfire-ai/evenfire/security/code-scanning/61)   | `auth.ts:607`            | 60/min session read | `/admin/auth/me` SPA hydration |
-| [#62](https://github.com/evenfire-ai/evenfire/security/code-scanning/62)   | `controlAdmins.ts:327`   | 10/min write        | Admin invitation POST          |
-| [#70](https://github.com/evenfire-ai/evenfire/security/code-scanning/70)   | `registryConnect.ts:520` | 10/min write        | Claim redemption               |
-| [#71](https://github.com/evenfire-ai/evenfire/security/code-scanning/71)   | `registryConnect.ts:715` | 10/min write        | Key rotation                   |
-| [#133](https://github.com/evenfire-ai/evenfire/security/code-scanning/133) | `gfs/proxy.ts:31`        | 120 read            | Control UI GFS                 |
-| [#138](https://github.com/evenfire-ai/evenfire/security/code-scanning/138) | `gfs/resolve.ts:80`      | 120 read            | Control UI GFS                 |
-| [#140](https://github.com/evenfire-ai/evenfire/security/code-scanning/140) | `gfs/resolve.ts:89`      | 120 read            | Control UI GFS                 |
-| [#144](https://github.com/evenfire-ai/evenfire/security/code-scanning/144) | `gfs/token.ts:44`        | 30 mutation         | GFS token mint                 |
-| [#145](https://github.com/evenfire-ai/evenfire/security/code-scanning/145) | `gfs/resources.ts:350`   | 30 mutation         | PATCH resource                 |
-| [#149](https://github.com/evenfire-ai/evenfire/security/code-scanning/149) | `gfs/tree.ts:24`         | 120 read            | Tree browse                    |
-| [#150](https://github.com/evenfire-ai/evenfire/security/code-scanning/150) | `gfs/tree.ts:51`         | 120 read            | Children paging                |
+| Alert                                                                        | Location                 | Planned tier        | Notes                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------- | ------------------------ | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [#61](https://github.com/evenfire-ai/evenfire/security/code-scanning/61)     | `auth.ts:607`            | 60/min session read | `/admin/auth/me` SPA hydration                                                                                                                                                                 |
+| [#62](https://github.com/evenfire-ai/evenfire/security/code-scanning/62)     | `controlAdmins.ts:327`   | 10/min write        | Admin invitation POST                                                                                                                                                                          |
+| [#70](https://github.com/evenfire-ai/evenfire/security/code-scanning/70)     | `registryConnect.ts:520` | 10/min write        | Claim redemption                                                                                                                                                                               |
+| [#71](https://github.com/evenfire-ai/evenfire/security/code-scanning/71)     | `registryConnect.ts:715` | 10/min write        | Key rotation                                                                                                                                                                                   |
+| [#133](https://github.com/evenfire-ai/evenfire/security/code-scanning/133)   | `gfs/proxy.ts:31`        | 120 read            | Control UI GFS                                                                                                                                                                                 |
+| [#138](https://github.com/evenfire-ai/evenfire/security/code-scanning/138)   | `gfs/resolve.ts:80`      | 120 read            | Control UI GFS                                                                                                                                                                                 |
+| [#140](https://github.com/evenfire-ai/evenfire/security/code-scanning/140)   | `gfs/resolve.ts:89`      | 120 read            | Control UI GFS                                                                                                                                                                                 |
+| [#2222](https://github.com/evenfire-ai/evenfire/security/code-scanning/2222) | `gfs/links.ts:51`        | 120 read            | Control UI GFS share links (`GET /gfs/links`). Behind `requireAuthForControlUI`; builds the links from config with no database or upstream call. No caller until its Control UI consumer lands |
+| [#144](https://github.com/evenfire-ai/evenfire/security/code-scanning/144)   | `gfs/token.ts:44`        | 30 mutation         | GFS token mint                                                                                                                                                                                 |
+| [#145](https://github.com/evenfire-ai/evenfire/security/code-scanning/145)   | `gfs/resources.ts:350`   | 30 mutation         | PATCH resource                                                                                                                                                                                 |
+| [#149](https://github.com/evenfire-ai/evenfire/security/code-scanning/149)   | `gfs/tree.ts:24`         | 120 read            | Tree browse                                                                                                                                                                                    |
+| [#150](https://github.com/evenfire-ai/evenfire/security/code-scanning/150)   | `gfs/tree.ts:51`         | 120 read            | Children paging                                                                                                                                                                                |
 
 ## Dismissal template (Security tab / API)
 

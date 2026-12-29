@@ -1,4 +1,5 @@
 import client, { Counter, Gauge, Histogram, Registry } from 'prom-client'
+import { rootLogger } from './logger.js'
 
 /**
  * Prometheus metrics for workflow approvals feature.
@@ -173,6 +174,67 @@ export const entityChangeStreamResyncRequiredTotal = getOrCreateCounter({
   name: 'entity_change_stream_resync_required_total',
   help: 'Entity-change streams that required a full authoritative resync.',
   labelNames: ['principal_kind'] as const as Array<'principal_kind'>,
+})
+
+// ─── GFS watch stream metrics ───────────────────────────────────────────
+export const gfsWatchConnectionsActive = getOrCreateGauge({
+  name: 'gfs_watch_connections_active',
+  help: 'Admitted GFS watch stream connections.',
+  labelNames: ['principal_kind'] as const as Array<'principal_kind'>,
+})
+
+export const gfsWatchDisconnectsTotal = getOrCreateCounter({
+  name: 'gfs_watch_disconnects_total',
+  help: 'GFS watch stream closures by bounded reason.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+export const gfsWatchFramesSentTotal = getOrCreateCounter({
+  name: 'gfs_watch_frames_sent_total',
+  help: 'GFS watch frames handed to HTTP responses.',
+  labelNames: ['frame_type'] as const as Array<'frame_type'>,
+})
+
+export const gfsWatchNotifyInvalidTotal = getOrCreateCounter({
+  name: 'gfs_watch_notify_invalid_total',
+  help: 'GFS watch NOTIFY payloads rejected by their channel schema.',
+  labelNames: ['channel'] as const as Array<'channel'>,
+})
+
+export const gfsWatchDispatchFailedTotal = getOrCreateCounter({
+  name: 'gfs_watch_dispatch_failed_total',
+  help: 'GFS watch NOTIFY handlers that threw after the payload validated.',
+  labelNames: ['channel'] as const as Array<'channel'>,
+})
+
+export const gfsWatchTickFailedTotal = getOrCreateCounter({
+  name: 'gfs_watch_tick_failed_total',
+  help: 'GFS watch process-level entry points (timers, library events) that threw or rejected.',
+  labelNames: ['name'] as const as Array<'name'>,
+})
+
+export const gfsWatchCmdDroppedTotal = getOrCreateCounter({
+  name: 'gfs_watch_cmd_dropped_total',
+  help: 'Valid GFS watch commands the owning replica refused (binding mismatch, seq jump).',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+export const gfsWatchExpansionFailclosedTotal = getOrCreateCounter({
+  name: 'gfs_watch_expansion_failclosed_total',
+  help: 'GFS watch fail-closed holds of every connected user: an authorization expansion failed twice, or a revocation hint was unreadable.',
+  labelNames: [],
+})
+
+export const gfsWatchKeyDeferredTotal = getOrCreateCounter({
+  name: 'gfs_watch_key_deferred_total',
+  help: 'GFS watch keys an op left deferred, by bounded cause.',
+  labelNames: ['cause'] as const as Array<'cause'>,
+})
+
+export const gfsWatchTotalFailedTotal = getOrCreateCounter({
+  name: 'gfs_watch_total_failed_total',
+  help: 'GFS watch awaited steps that failed, classified as transient infrastructure or defect.',
+  labelNames: ['label', 'kind'] as const as Array<'label' | 'kind'>,
 })
 
 // ─── Auth token counters ──────────────────────────────────────────────────
@@ -697,6 +759,33 @@ export const llmAllowlistConfigMapWriteFailuresTotal = getOrCreateCounter({
   labelNames: ['phase'] as const as Array<'phase'>, // mutation | boot | sync | sync_retry
 })
 
+// ─── LLM catalog prune (stale catalog models nobody uses) ─────────────────
+// One increment per prune phase of a catalog sync run. `aborted` means a LIST
+// or a query failed and the run stopped with what it had already pruned; a
+// steady rate of it leaves stale models enabled. `skipped` is a run that could
+// not decide (vendored or implausible catalog).
+export const llmCatalogPruneRunsTotal = getOrCreateCounter({
+  name: 'clerum_llm_catalog_prune_runs_total',
+  help: 'Count of catalog prune runs, labelled by outcome.',
+  labelNames: ['outcome'] as const as Array<'outcome'>, // completed | aborted | skipped
+})
+
+// Runs whose row in llm_catalog_prune_runs could not be written. The run itself
+// is still counted in clerum_llm_catalog_prune_runs_total; a non-zero rate means
+// the prune log under-reports what the prune did.
+export const llmCatalogPruneRunRecordFailuresTotal = getOrCreateCounter({
+  name: 'clerum_llm_catalog_prune_run_record_failures_total',
+  help: 'Count of catalog prune runs that could not be recorded in llm_catalog_prune_runs.',
+  labelNames: [] as string[],
+})
+
+// Models the prune disabled (each one also has an `auto_disable` audit row).
+export const llmCatalogPrunedModelsTotal = getOrCreateCounter({
+  name: 'clerum_llm_catalog_pruned_models_total',
+  help: 'Count of stale catalog models disabled by the catalog prune.',
+  labelNames: [] as string[],
+})
+
 export type PasswordAdmissionDenialReason =
   | 'source_rate'
   | 'identifier_attempts'
@@ -712,3 +801,135 @@ export const passwordAdmissionDenialsTotal = getOrCreateCounter({
   help: 'Password admission denials by bounded internal reason; never labelled by identity.',
   labelNames: ['reason'] as const as Array<'reason'>,
 })
+
+// ─── Session catalog (mcp-host ingest and rebuild) ─────────────────────────
+export type SessionCatalogIngestEventResult =
+  | 'applied'
+  | 'ignored_version'
+  | 'ignored_processed'
+  | 'dropped'
+
+export const sessionCatalogIngestEventsTotal = getOrCreateCounter({
+  name: 'session_catalog_ingest_events_total',
+  help: 'Session catalog ingest events by outcome; every event of an accepted batch is counted once.',
+  labelNames: ['result'] as const as Array<'result'>,
+})
+
+export const sessionCatalogIngestDroppedTotal = getOrCreateCounter({
+  name: 'session_catalog_ingest_dropped_total',
+  help: 'Session catalog events or snapshot rows processed without a write, by reason and path.',
+  labelNames: ['reason', 'path'] as const as Array<'reason' | 'path'>,
+})
+
+export const sessionCatalogIngestRejectedTotal = getOrCreateCounter({
+  name: 'session_catalog_ingest_rejected_total',
+  help: 'Session catalog ingest batches rejected as a whole, by bounded reason code.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+export const sessionCatalogEpochAdoptedTotal = getOrCreateCounter({
+  name: 'session_catalog_epoch_adopted_total',
+  help: 'Session catalog Host epochs adopted (new state.db or a higher sequence).',
+  labelNames: [] as string[],
+})
+
+export const sessionCatalogRebuildTotal = getOrCreateCounter({
+  name: 'session_catalog_rebuild_total',
+  help: 'Session catalog rebuild status transitions, by the status entered.',
+  labelNames: ['status'] as const as Array<'status'>,
+})
+
+export const sessionCatalogResultAnnotationFailedTotal = getOrCreateCounter({
+  name: 'session_catalog_result_annotation_failed_total',
+  help: 'Session catalog rebuild result annotations that could not be written to the Host.',
+  labelNames: [] as string[],
+})
+
+export const sessionCatalogTitleUnavailableTotal = getOrCreateCounter({
+  name: 'session_catalog_title_unavailable_total',
+  help: 'Session catalog titles stored as absent because the title encryption key is unavailable.',
+  labelNames: [] as string[],
+})
+
+// Counted once per read page and reason, not per row, so the series stays
+// bounded; no session, user or Host label.
+export const sessionCatalogTitleUnreadableTotal = getOrCreateCounter({
+  name: 'session_catalog_title_unreadable_total',
+  help: 'Session catalog read pages with stored titles unreadable under the current title key, by reason.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
+// No data labels: the server name and request id never leave the row.
+export const sessionCatalogPendingConnectDroppedTotal = getOrCreateCounter({
+  name: 'session_catalog_pending_connect_dropped_total',
+  help: 'Session catalog pendingConnect values stored as absent because they failed validation, by path.',
+  labelNames: ['path'] as const as Array<'path'>,
+})
+
+// The count lives in the database, not in this process: every replica reports
+// the same value, so dashboards aggregate it with max, never sum. /metrics is
+// unauthenticated, so a scrape reuses the last read for SOURCE_TTL_MS instead
+// of querying on every request, and concurrent scrapes share one read. NaN
+// means "never read" (no source yet, or every read failed), which a 0 would
+// hide as "no Host needs a rebuild". A failed read also waits out the window
+// before the next attempt, so a database outage costs one query and one warn
+// per window instead of one per scrape.
+const SESSION_CATALOG_NEEDS_REBUILD_TTL_MS = 30_000
+
+let needsRebuildSource: (() => Promise<number>) | null = null
+let needsRebuildTtlMs = SESSION_CATALOG_NEEDS_REBUILD_TTL_MS
+let needsRebuildLast: { value: number; readAt: number } | null = null
+let needsRebuildFailedAt: number | null = null
+let needsRebuildInFlight: Promise<number> | null = null
+
+export function setSessionCatalogNeedsRebuildSource(
+  source: () => Promise<number>,
+  options: { ttlMs?: number } = {}
+): void {
+  needsRebuildSource = source
+  needsRebuildTtlMs = options.ttlMs ?? SESSION_CATALOG_NEEDS_REBUILD_TTL_MS
+  needsRebuildLast = null
+  needsRebuildFailedAt = null
+  needsRebuildInFlight = null
+}
+
+async function readSessionCatalogNeedsRebuild(): Promise<number> {
+  const source = needsRebuildSource
+  if (!source) return Number.NaN
+  const now = Date.now()
+  if (needsRebuildLast && now - needsRebuildLast.readAt < needsRebuildTtlMs) {
+    return needsRebuildLast.value
+  }
+  if (needsRebuildFailedAt !== null && now - needsRebuildFailedAt < needsRebuildTtlMs) {
+    return needsRebuildLast?.value ?? Number.NaN
+  }
+  needsRebuildInFlight ??= source()
+    .then(value => {
+      needsRebuildLast = { value, readAt: Date.now() }
+      needsRebuildFailedAt = null
+      return value
+    })
+    .catch(err => {
+      needsRebuildFailedAt = Date.now()
+      // A failed read must not fail the whole scrape: the series keeps its
+      // last value (NaN if there is none) and the failure is logged.
+      rootLogger.warn({ module: 'metrics', err }, 'session catalog needs_rebuild gauge read failed')
+      return needsRebuildLast?.value ?? Number.NaN
+    })
+    .finally(() => {
+      needsRebuildInFlight = null
+    })
+  return needsRebuildInFlight
+}
+
+export const sessionCatalogHostsNeedingRebuild =
+  (registry.getSingleMetric('session_catalog_hosts_needing_rebuild') as Gauge<never> | undefined) ??
+  new Gauge<never>({
+    name: 'session_catalog_hosts_needing_rebuild',
+    help: 'Session catalog Hosts that adopted an epoch and have not completed a rebuild swap since.',
+    labelNames: [],
+    registers: [registry],
+    async collect() {
+      this.set(await readSessionCatalogNeedsRebuild())
+    },
+  })

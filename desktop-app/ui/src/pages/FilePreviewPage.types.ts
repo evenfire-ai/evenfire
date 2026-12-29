@@ -1,6 +1,10 @@
-import type { Tone } from '@/uiTypes'
+import type { ThemeMode, Tone } from '@/uiTypes'
+import type { ResolvedGfsResource } from '../../../src/gfs/uriHandler'
 
 export interface FilePreviewPageProps {
+  appearance?: ThemeMode
+  /** Requests editor admission; the owner rechecks identity and authority at I/O. */
+  onEdit?: (resource: ResolvedGfsResource) => void
   /** The previewed file's gfsUri — the byte source and the tab's identity. */
   gfsUri: string
   /** The file name (the tab title), used for the preview heading and alt text. */
@@ -9,7 +13,7 @@ export interface FilePreviewPageProps {
   mimeType?: string
   /** File size in bytes, for the per-kind size-guard (not the bytes). */
   byteLength: number
-  /** Changes on remote invalidation so all current preview bodies remount generically. */
+  /** Bumped when a newer server version is resolved; the body reloads it in place. */
   reloadVersion?: number
   /** Set when an authoritative re-resolve denies access or the file is no longer previewable. */
   unavailable?: boolean

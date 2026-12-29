@@ -14,7 +14,11 @@ import {
   makeStubKc,
 } from '../test/__fixtures__/testMocks'
 import { asApiserverService } from './__tests__/asApiserverService'
-import { HostReconciler } from './hostReconciler'
+import {
+  HostReconciler,
+  RPC_PROXY_EDGE_PROTOCOL_LABEL,
+  RPC_PROXY_EDGE_PROTOCOL_V1,
+} from './hostReconciler'
 import { CREATE_KINDS, createsTotal, writeSkipsTotal } from './metrics'
 import type { HostCRD } from './types'
 
@@ -35,7 +39,10 @@ function fixture() {
     rbacApi: asRbacApi(createMockRbacApi()),
     customApi: asCustomApi(createMockCustomApi()),
   })
-  vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockResolvedValue('revision')
+  vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockResolvedValue({
+    revision: 'revision',
+    notFoundSecretNames: new Set<string>(),
+  })
   return { core, apps, reconciler }
 }
 
@@ -54,10 +61,21 @@ const cases = [
   ['channel-reader Deployment', 'Deployment', 'reconcileChannelReaderDeployment'],
 ] as const
 
+const NO_CHANNELS = { ccCount: 0, secretNames: [], channels: [] }
+
 function invoke(reconciler: HostReconciler, method: string, revalidate?: () => void) {
-  return method === 'ensureDeployment'
-    ? (reconciler as any)[method](host, [], 'runtime-revision', undefined, undefined, revalidate)
-    : (reconciler as any)[method](host, revalidate)
+  if (method === 'ensureDeployment')
+    return (reconciler as any)[method](
+      host,
+      [],
+      'runtime-revision',
+      undefined,
+      undefined,
+      revalidate
+    )
+  if (method === 'reconcileChannelReaderDeployment')
+    return (reconciler as any)[method](host, NO_CHANNELS, revalidate)
+  return (reconciler as any)[method](host, revalidate)
 }
 
 describe('Host read-first Service and Deployment contracts', () => {
@@ -148,8 +166,27 @@ describe('Host read-first Service and Deployment contracts', () => {
   })
 
   it('uses state resolved after GET404 in the first Deployment POST', async () => {
-    const { apps, reconciler } = fixture()
+    const { core, apps, reconciler } = fixture()
     apps.readNamespacedDeployment.mockRejectedValueOnce({ code: 404 })
+    apps.readNamespacedDeployment.mockResolvedValueOnce({
+      metadata: { generation: 1 },
+      spec: {
+        replicas: 1,
+        selector: { matchLabels: { app: 'rpc-proxy' } },
+        template: {
+          metadata: { labels: { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: RPC_PROXY_EDGE_PROTOCOL_V1 } },
+        },
+      },
+      status: { observedGeneration: 1, updatedReplicas: 1, readyReplicas: 1, availableReplicas: 1 },
+    } as unknown as k8s.V1Deployment)
+    core.listNamespacedPod.mockResolvedValueOnce({
+      items: [
+        {
+          metadata: { labels: { [RPC_PROXY_EDGE_PROTOCOL_LABEL]: RPC_PROXY_EDGE_PROTOCOL_V1 } },
+          status: { phase: 'Running', conditions: [{ type: 'Ready', status: 'True' }] },
+        },
+      ],
+    })
     const resolveState = vi.fn(async () => {
       expect(apps.readNamespacedDeployment).toHaveBeenCalledOnce()
       return {
@@ -249,7 +286,8 @@ describe('Host read-first Service and Deployment contracts', () => {
     const { apps, reconciler } = fixture()
     const stale = (reconciler as any).buildChannelReaderDeployment(
       host,
-      'revision'
+      'revision',
+      0
     ) as k8s.V1Deployment
     stale.metadata = { ...stale.metadata, resourceVersion: '1' }
     stale.spec!.template.spec!.containers[0].image = 'channel-reader:stale'
@@ -257,9 +295,9 @@ describe('Host read-first Service and Deployment contracts', () => {
       .mockResolvedValueOnce(stale)
       .mockResolvedValueOnce({ metadata: { resourceVersion: '2' } })
     apps.replaceNamespacedDeployment.mockRejectedValueOnce({ code: 409 })
-    await expect((reconciler as any).reconcileChannelReaderDeployment(host)).rejects.toThrow(
-      'metadata.name'
-    )
+    await expect(
+      (reconciler as any).reconcileChannelReaderDeployment(host, NO_CHANNELS)
+    ).rejects.toThrow('metadata.name')
     expect(apps.readNamespacedDeployment).toHaveBeenCalledTimes(2)
     expect(apps.replaceNamespacedDeployment).toHaveBeenCalledOnce()
     expect(apps.createNamespacedDeployment).not.toHaveBeenCalled()

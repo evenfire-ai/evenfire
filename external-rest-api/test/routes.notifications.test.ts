@@ -134,6 +134,7 @@ describe('routes/notifications', () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
       preferredMedium: 'telegram',
+      preferredAccountId: '7b0c6c1e-2a51-4c0d-9b0e-5f3f0d2a9c11',
       channelFallbackEnabled: true,
       verifiedMedia: ['telegram'],
     })
@@ -145,6 +146,7 @@ describe('routes/notifications', () => {
 
     expect(response.body).toEqual({
       preferredMedium: 'telegram',
+      preferredAccountId: '7b0c6c1e-2a51-4c0d-9b0e-5f3f0d2a9c11',
       channelFallbackEnabled: true,
       verifiedMedia: ['telegram'],
     })
@@ -157,7 +159,7 @@ describe('routes/notifications', () => {
     )
   })
 
-  it('forwards partial preference PUT validation errors from control-api', async () => {
+  it('forwards preference PUT validation errors from control-api', async () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockRejectedValueOnce(
       new controlApiClientMock.ControlApiError('invalid_channel_fallback_enabled', 400, {
@@ -169,7 +171,7 @@ describe('routes/notifications', () => {
       .put('/me/notification-preferences')
       .set('authorization', 'Bearer user-session-token')
       .set('x-correlation-id', 'notifications_ID-42')
-      .send({ preferredMedium: 'telegram' })
+      .send({ preferredMedium: 'telegram', channelFallbackEnabled: 'yes' })
       .expect(400)
 
     expect(response.body).toEqual({ error: 'invalid_channel_fallback_enabled' })
@@ -178,7 +180,7 @@ describe('routes/notifications', () => {
       '/external/me/notification-preferences',
       expect.objectContaining({
         userSessionToken: 'user-session-token',
-        body: { preferredMedium: 'telegram' },
+        body: { preferredMedium: 'telegram', channelFallbackEnabled: 'yes' },
       })
     )
   })
@@ -187,6 +189,7 @@ describe('routes/notifications', () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
       preferredMedium: 'slack',
+      preferredAccountId: 'c3a1f0de-8e0b-4b57-a3f4-0b6f1f7f5d22',
       channelFallbackEnabled: false,
       verifiedMedia: ['slack'],
     })
@@ -199,6 +202,7 @@ describe('routes/notifications', () => {
 
     expect(response.body).toEqual({
       preferredMedium: 'slack',
+      preferredAccountId: 'c3a1f0de-8e0b-4b57-a3f4-0b6f1f7f5d22',
       channelFallbackEnabled: false,
       verifiedMedia: ['slack'],
     })
@@ -210,5 +214,51 @@ describe('routes/notifications', () => {
         body: { preferredMedium: 'slack', channelFallbackEnabled: false },
       })
     )
+  })
+
+  it('forwards the opt-in marker and relays the 409 from control-api', async () => {
+    const optInBody = {
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    }
+
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
+      preferredMedium: null,
+      preferredAccountId: null,
+      channelFallbackEnabled: true,
+      verifiedMedia: ['telegram'],
+    })
+    await request(makeApp())
+      .put('/me/notification-preferences')
+      .set('authorization', 'Bearer user-session-token')
+      .send(optInBody)
+      .expect(200)
+
+    expect(controlApiClientMock.controlApiRequest).toHaveBeenCalledTimes(1)
+    const [method, path, options] = controlApiClientMock.controlApiRequest.mock.calls[0]!
+    expect(method).toBe('PUT')
+    expect(path).toBe('/external/me/notification-preferences')
+    expect(options.body).toStrictEqual(optInBody)
+
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    controlApiClientMock.controlApiRequest.mockRejectedValueOnce(
+      new controlApiClientMock.ControlApiError('channel_fallback_opt_in_required', 409, {
+        error: 'channel_fallback_opt_in_required',
+      })
+    )
+    const rejected = await request(makeApp())
+      .put('/me/notification-preferences')
+      .set('authorization', 'Bearer user-session-token')
+      .send({ preferredMedium: null, channelFallbackEnabled: true })
+      .expect(409)
+
+    expect(rejected.body).toEqual({ error: 'channel_fallback_opt_in_required' })
+    expect(controlApiClientMock.controlApiRequest).toHaveBeenCalledTimes(2)
+    expect(controlApiClientMock.controlApiRequest.mock.calls[1]![2].body).toStrictEqual({
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+    })
   })
 })

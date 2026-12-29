@@ -1,7 +1,14 @@
 # Dependency scanning in CI
 
-CI runs three dependency checks on every pull request. They are defined in
-`.github/workflows/ci-public.yml` and the scripts under `scripts/ci/`.
+CI runs three dependency checks, using the scripts under `scripts/ci/`.
+
+- `dependency-audit` is defined in `.github/workflows/ci-public.yml` and runs on
+  every pull request.
+- The two `next-app-supply-chain` checks are defined in
+  `.github/workflows/side-next-app-supply-chain.yml`. They run on a pull request
+  only when it changes one of that workflow's `paths:` inputs (`control-ui/`,
+  `profile-ui/`, the packages their images copy, `scripts/ci/` and the others
+  listed there), and in full on every push to `dev` and `main`.
 
 | Job                                        | What it scans                                                          | Fails on                                                                                      | Accepted findings                            |
 | ------------------------------------------ | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------- |
@@ -77,10 +84,17 @@ finding.
 
 Fix the finding, or add an entry to `scripts/ci/next-app-image.trivyignore.yaml`
 scoped to the exact package `paths` in the image, with `expired_at` and a
-`statement`. The current entries cover:
+`statement`. The current entries cover devDependencies (`vite`, `picomatch`,
+`undici` via `jsdom`) that the runtime stage copies with the full `npm ci`
+tree. Pruning devDependencies from the runtime stage would clear them.
 
-- the npm CLI bundled in the `node` base image;
-- devDependencies (`vite`, `undici` via `jsdom`) that the runtime stage copies
-  with the full `npm ci` tree.
+The runtime stage removes the npm CLI that the `node` base image bundles, and
+the apps start with `node`, so findings in npm's own dependencies (such as
+`tar` or `undici`) don't reach the image. A finding in an Alpine package with a
+published fix goes in the runtime stage's `apk add` upgrade, with the minimum
+fixed version.
 
-Pruning devDependencies from the runtime stage would clear the second group.
+Because the job runs on a pull request only when its inputs change, a newly
+published finding or an expired ignore entry usually fails the next push run on
+`dev` first, not a pull request. Fix it as above in a pull request of its own;
+that pull request changes an input, so the scan runs on it.

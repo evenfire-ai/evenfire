@@ -207,7 +207,8 @@ describe('FilePreviewPage focus revalidation', () => {
       )?.status
     ).toBe('error')
     expect(screen.getByText(/Too many file requests/)).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Retry permission check' })).toBeTruthy()
+    const retryButton = screen.getByRole('button', { name: 'Retry permission check' })
+    expect(retryButton.closest('.da-gfs-preview-content')).toBeTruthy()
     expect(moveResource).not.toHaveBeenCalled()
 
     await act(async () => {

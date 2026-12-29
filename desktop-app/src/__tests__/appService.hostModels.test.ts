@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppService } from '../appService.js'
 
 vi.mock('../chatStoreBinding.js', () => ({
@@ -94,6 +94,8 @@ describe('AppService.getHostModels', () => {
     // R2 new-chat composer: the model LIST is host-level, so a brand-new chat with
     // no id still resolves the list. The empty chatId flows through; the client
     // omits the `?chatId=` query so the server returns `sessionModel: null`.
+    // The composer reads it on mount and on every window focus, which are not
+    // gestures that may wake the host: the token carries no wake scope.
     const { service, issueRpcTokenForHostRefs, rpcClient } = modelService()
     rpcClient.getHostModels.mockResolvedValue({
       provider: 'claude',
@@ -106,10 +108,7 @@ describe('AppService.getHostModels', () => {
     const result = await service.getHostModels('chatllm', '')
 
     expect(result?.sessionModel).toBeNull()
-    expect(issueRpcTokenForHostRefs).toHaveBeenCalledWith(
-      ['host:session:read', 'host:wake:write'],
-      ['chatllm']
-    )
+    expect(issueRpcTokenForHostRefs).toHaveBeenCalledWith(['host:session:read'], ['chatllm'])
     expect(rpcClient.getHostModels).toHaveBeenCalledWith('rpc-token', 'chatllm', '')
   })
 })
@@ -173,5 +172,55 @@ describe('AppService.setHostModel', () => {
       'hostRef, chatId, and model are required'
     )
     expect(issueRpcTokenForHostRefs).not.toHaveBeenCalled()
+  })
+})
+
+describe('AppService.getHostModels without a chat · the token that reaches /models', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('never carries host:wake:write, even right after a wake-capable session read of the same host', async () => {
+    // The real RpcTokenManager and AuthClient; only the team plumbing and the
+    // token route (which grants exactly the requested scopes) are stubbed.
+    const scopesByToken = new Map<string, string[]>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          scopes: string[]
+          hostRefs?: string[]
+        }
+        const token = `synthetic-rpc-token-${scopesByToken.size + 1}`
+        scopesByToken.set(token, body.scopes)
+        return new Response(
+          JSON.stringify({
+            token,
+            accessScope: 'team',
+            teamId: null,
+            scopes: body.scopes,
+            hostRefs: body.hostRefs ?? [],
+            expiresInSeconds: 300,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      })
+    )
+    const service = new AppService() as any
+    service.resolveTeamForHostRefs = vi.fn().mockResolvedValue(null)
+    service.runWithTeamContext = (_teamId: unknown, operation: (token: string) => unknown) =>
+      operation('synthetic-session-token')
+    service.rpcClient = {
+      listSessions: vi.fn().mockResolvedValue({ sessions: [], hasMore: false }),
+      getHostModels: vi.fn().mockResolvedValue(null),
+    }
+
+    await service.listSessions('chatllm')
+    await service.getHostModels('chatllm', '')
+
+    const [[listToken]] = service.rpcClient.listSessions.mock.calls
+    const [[modelsToken]] = service.rpcClient.getHostModels.mock.calls
+    expect(scopesByToken.get(listToken)).toContain('host:wake:write')
+    expect(scopesByToken.get(modelsToken)).toEqual(['host:session:read'])
   })
 })
