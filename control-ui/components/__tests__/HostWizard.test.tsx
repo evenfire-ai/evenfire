@@ -1281,6 +1281,8 @@ describe('HostWizard — create-only seam + compensation (R5-C1/R5-B1, V-1, V-7)
 
     await renderWizard()
     await walkToAccessStepNewSecret({ agentName: 'grantrefused' })
+    // Access opens on Teams; select Alice from the Members tab.
+    fireEvent.click(screen.getByRole('tab', { name: /Members/i }))
     fireEvent.click(screen.getByLabelText(/alice/i))
     continueToConnectorsStep()
     submitFromConnectorsStep()
