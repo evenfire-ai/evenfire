@@ -442,10 +442,23 @@ describe('RecipeStatusContent — failure analysis', () => {
     expect(screen.getAllByRole('button', { name: 'Copy' }).length).toBeGreaterThan(0)
   })
 
+  it.each(['error', 'output'])(
+    'shows the advice when only the %s of a step says why',
+    async field => {
+      mockGetStatus.mockResolvedValue({
+        phase: 'failed',
+        workflowExecution: { phase: 'failed' },
+        steps: [{ id: 's1', phase: 'failed', [field]: 'boom' }],
+      })
+      render(<RecipeStatusContent {...DEFAULT_PROPS} />)
+      expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
+    }
+  )
+
   it('does NOT show failure analysis when workflow succeeded', async () => {
     mockGetStatus.mockResolvedValue({
       phase: 'active',
-      workflowExecution: { phase: 'completed' },
+      workflowExecution: { phase: 'completed', message: 'All steps completed' },
       steps: [{ id: 's1', phase: 'completed' }],
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
@@ -677,6 +690,35 @@ describe('RecipeStatusContent — runId child resolution', () => {
       expect(screen.getByText(/This run isn.t in the cluster/i)).toBeInTheDocument()
     )
     expect(screen.queryByText('Reworded')).not.toBeInTheDocument()
+  })
+
+  it('shows the error, not a missing run, when the recipe itself answers 404', async () => {
+    const { getRecipeStatus: realGetRecipeStatus } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'workflowrecipes/test-recipe not found in namespace sandbox-recipes',
+            }),
+            {
+              status: 404,
+              statusText: 'Not Found',
+            }
+          )
+      )
+    )
+    mockGetStatus.mockImplementation(realGetRecipeStatus)
+    try {
+      render(<RecipeStatusContent {...DEFAULT_PROPS} />)
+      expect(await screen.findByText('404 Not Found')).toBeInTheDocument()
+      expect(screen.queryByText(/This run isn.t in the cluster/i)).not.toBeInTheDocument()
+    } finally {
+      mockGetStatus.mockReset()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('downloads artifacts through the run-scoped admin URL when runId is provided', async () => {

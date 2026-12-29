@@ -905,6 +905,66 @@ describe('GfsUploadJob', () => {
     })
   })
 
+  it.each([
+    ['resume', 'POST', (job: GfsUploadJob) => job.resume()],
+    ['cancel', 'DELETE', (job: GfsUploadJob) => job.cancel()],
+  ])(
+    'stops a %s whose answer was lost when the session can no longer reach that state',
+    async (action, method, run) => {
+      const uploadId = '25252525-2525-4252-8252-252525252525'
+      const file = new File([new Uint8Array([8])], `lost-${action}.bin`)
+      let state = 'paused'
+      let mutations = 0
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url.endsWith('/capabilities'))
+            return new Response(JSON.stringify({ upload: { resumableV2: { enabled: true } } }))
+          if (init?.method === 'HEAD') return new Response(null, { status: 204 })
+          if (url.includes('/status'))
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                data: {
+                  session: {
+                    uploadId,
+                    drive: 'main',
+                    expectedBytes: 1,
+                    partBytes: 1,
+                    partCount: 1,
+                    state,
+                    contiguousBytes: 0,
+                    committedBytes: 0,
+                    committedPartCount: 0,
+                    activePartCount: 0,
+                  },
+                  parts: [],
+                  nextCursor: null,
+                },
+              })
+            )
+          if (init?.method === method) {
+            mutations += 1
+            state = 'failed'
+            return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
+          }
+          throw new Error(`unexpected ${init?.method} ${url}`)
+        })
+      )
+      const job = new GfsUploadJob({
+        file,
+        name: file.name,
+        target: { operation: 'create', parentRid: 'parent-lost-mutation' },
+        resumeUploadId: uploadId,
+      })
+      await expect(job.start()).resolves.toMatchObject({ state: 'paused' })
+
+      await expect(run(job)).rejects.toThrow(`cannot reconcile ${action} upload in failed`)
+      expect(mutations).toBe(1)
+    }
+  )
+
   it('retries an XHR part 429 using the server Retry-After header', async () => {
     const file = new File([new Uint8Array([22])], 'part-retry-after.bin')
     const session = {
