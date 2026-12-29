@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The release-floor check that runs before a minikube profile's full overlay
-# apply, so that an older release is refused before it reaches the cluster.
-# Used by full-setup.sh and by make minikube-deploy-all.
+# The release-floor check that runs before a minikube profile is changed: before
+# a full overlay apply, so that an older release never reaches the cluster, and
+# before a database reset, so that a refused release leaves the data intact.
+# Used by full-setup.sh, make minikube-deploy-all and make minikube-db-reset.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -38,15 +39,15 @@ reason="$(CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
   bash "$ROOT/deploy/scripts/run-control-api-db-migration.sh" \
   --check-release-floor --overlay "$OVERLAY")" || status=$?
 
-# An unready database must not block this apply: it is what repairs one (the
+# An unready database must not block these steps: they are what repairs one (the
 # self-healing T2 contract, CLAUDE.md and docs/testing/minikube-t2-runbook.md).
 # The next control-api migration run checks again and still refuses there.
 if [ "$status" = 3 ] && [ "$reason" = target_unreadable ]; then
-  printf '[release-floor] WARNING: target_unreadable: the release floor was NOT checked; applying the overlay to repair the profile. The next control-api migration checks it again.\n' >&2
+  printf '[release-floor] WARNING: target_unreadable: the release floor was NOT checked; continuing so the profile can be repaired. The next control-api migration checks it again.\n' >&2
   exit 0
 fi
 if [ "$status" != 0 ]; then
-  printf '[release-floor] ERROR: refusing to apply %s: %s\n' "$OVERLAY" "${reason:-the check failed}" >&2
+  printf '[release-floor] ERROR: refusing to continue with %s: %s\n' "$OVERLAY" "${reason:-the check failed}" >&2
   exit "$status"
 fi
 printf '[release-floor] %s\n' "$reason" >&2

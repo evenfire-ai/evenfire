@@ -437,7 +437,8 @@ migrate() {
     "$BASH" "$1/run-control-api-db-migration.sh" --overlay "$TMP/overlay" \
     >"$TMP/stderr" 2>&1 || RC=$?
 }
-line_of() { grep -n "$1" "$STATE/calls.log" | head -1 | cut -d: -f1; }
+# Prints nothing when no line matches, so that the assertion using it reports.
+line_of() { { grep -n "$1" "$STATE/calls.log" || true; } | head -1 | cut -d: -f1; }
 
 reset_state; database absent; : >"$STATE/schema-on-job"
 render example/control-api:new
@@ -672,5 +673,92 @@ applies_nothing "a migration run over an unreadable database"
 check_only "$CAPABLE_TOOLING"
 expect target_unreadable 3 "check-only keeps the refusal"
 pass "only_the_pre_apply_check_continues_over_target_unreadable"
+
+# ---- the check before a database reset ----
+
+# The reset itself only records that it was reached.
+printf 'printf "storage-reset %%s\\n" "$*" >>"$FLOOR_STATE/calls.log"\n' \
+  >"$REPO/deploy/scripts/reset-control-db-storage.sh"
+: >"$REPO/deploy/scripts/converge-control-db-after-reset.sh"
+printf 'echo detect-api-ip >>"$FLOOR_STATE/calls.log"\n' \
+  >"$REPO/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+
+# The --reset-db block of full-setup.sh up to the storage reset, run as written.
+FULL_SETUP_RESET="$TMP/full-setup-reset.sh"
+{
+  echo 'set -euo pipefail'
+  echo 'log() { :; }; ok() { :; }; err() { printf "%s\n" "$*" >&2; }'
+  sed -n '/^# 6a\. Optional DB reset/,/reset-control-db-storage\.sh/p' \
+    "$ROOT/scripts/minikube/full-setup.sh"
+  echo 'fi'
+} >"$FULL_SETUP_RESET"
+
+# reset_path <full-setup|make> <resume true|false> [local|ghcr]; sets RC.
+reset_path() {
+  RC=0
+  : >"$STATE/calls.log"
+  if [ "$1" = full-setup ]; then
+    FLOOR_STATE="$STATE" PATH="$BIN:$PATH" PROFILE=test-context PROJECT_DIR="$REPO" \
+      SCRIPT_DIR="$REPO/scripts/minikube" IMAGE_SOURCE="${3:-local}" RESET_DB=true \
+      CONTROL_DB_RESET_PVC_UID=claim-uid CONTROL_DB_RESET_RESUME="$2" \
+      KC='kubectl --context=test-context' ACTIVE_MINIKUBE_RENDER_DIR="$TMP/overlay" \
+      ACTIVE_MINIKUBE_KUSTOMIZE_DIR="$TMP/overlay" \
+      "$BASH" "$FULL_SETUP_RESET" >"$TMP/stderr" 2>&1 || RC=$?
+  else
+    FLOOR_STATE="$STATE" PATH="$BIN:$PATH" \
+      make -C "$REPO" MAKE=: MINIKUBE_PROFILE=test-context CONTROL_DB_RESET_PVC_UID=claim-uid \
+      CONTROL_DB_RESET_RESUME="$2" minikube-db-reset-body >"$TMP/stderr" 2>&1 || RC=$?
+  fi
+}
+storage_reset() { grep -q '^storage-reset ' "$STATE/calls.log"; }
+
+for path in full-setup make; do
+  name="$path database reset"
+  reset_state; database present; write_floor control-api:identity-foundation
+  publish daemon example/control-api:old
+  render example/control-api:old
+  reset_path "$path" false
+  [ "$RC" != 0 ] || fail "$name accepted an older release"
+  grep -q 'release_below_floor' "$TMP/stderr" || fail "$name does not name the refusal"
+  ! storage_reset || fail "$name wiped the database before refusing"
+  applies_nothing "a refused $name"
+  grep -q '^docker\[minikube-daemon\] image inspect' "$STATE/calls.log" \
+    || fail "$name did not read docker labels"
+
+  # A resumed reset is refused for an older release too, and leaves the data.
+  reset_path "$path" true
+  [ "$RC" != 0 ] && ! storage_reset || fail "resumed $name accepted an older release"
+
+  reset_state; database absent; render example/control-api:old
+  reset_path "$path" false
+  storage_reset || fail "$name did not reset for a release that passes"
+  check_line="$(line_of '^kubectl get configmap control-api-release-floor')"
+  reset_line="$(line_of '^storage-reset ')"
+  [ -n "$check_line" ] && [ "$check_line" -lt "$reset_line" ] || fail "$name checks after the reset"
+  if [ "$path" = full-setup ]; then
+    detect_line="$(line_of '^detect-api-ip')"
+    [ -n "$detect_line" ] && [ "$detect_line" -lt "$check_line" ] \
+      || fail "$name renders the overlay before its generated API server patch exists"
+  fi
+
+  for resume in false true; do
+    reset_state; database present; : >"$STATE/rollout-error"
+    write_floor control-api:identity-foundation
+    render example/control-api:old
+    reset_path "$path" "$resume"
+    storage_reset || fail "$name (resume=$resume) is blocked by an unreadable target"
+    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" \
+      || fail "$name (resume=$resume) continues without a warning"
+    if [ "$resume" = true ]; then
+      grep -q '^storage-reset .*--resume' "$STATE/calls.log" || fail "$name lost --resume"
+    fi
+  done
+done
+reset_state; database present; write_floor control-api:identity-foundation
+render example/control-api:old
+reset_path full-setup false ghcr
+[ "$RC" != 0 ] && ! storage_reset && grep -q '^crane config' "$STATE/calls.log" \
+  || fail "full-setup reset in ghcr mode did not refuse from registry labels"
+pass "a_database_reset_is_refused_before_the_data_is_wiped"
 
 printf 'PASS: control-api release floor guard\n'

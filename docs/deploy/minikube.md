@@ -765,6 +765,27 @@ CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> make minikube-db-reset
 
 Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.
 
+### Going back to an older branch
+
+**Development profiles only.** The database wipe does not delete the release
+floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
+branch with a newer database schema, an older branch is refused with
+`release_below_floor` (or `pin_missing`) before anything is applied or wiped, by
+`make minikube-db-reset`, `make minikube-setup` and `make minikube-deploy-all`.
+
+To move such a profile back, stop the database, delete the floor, then wipe:
+
+```bash
+# The check reads the schema of a running database, so stop it first. It then
+# warns (target_unreadable) and lets the wipe continue.
+kubectl --context clerum-test -n control-plane scale deployment/control-postgres --replicas=0
+kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor
+CONTROL_DB_RESET_PVC_UID=<uid> make minikube-db-reset
+```
+
+Do not do this on a cluster with data you need: going back below a recorded
+floor is not supported there.
+
 ---
 
 ## WorkflowRecipe / WRC — Configuration

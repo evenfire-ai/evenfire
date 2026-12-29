@@ -443,7 +443,7 @@ minikube-deploy-all-body:
 	@# further down resolves again.
 	@render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
 	image_source="$$(bash scripts/minikube/image-mode.sh --image-source)" && \
-	bash scripts/minikube/check-release-floor-before-apply.sh \
+	bash scripts/minikube/preflight-release-floor.sh \
 		--context $(MINIKUBE_PROFILE) --overlay "$$render_dir" --image-source "$$image_source"
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
 	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
@@ -1256,6 +1256,11 @@ minikube-db-reset-body:
 	@# stops here, with its PVC intact, instead of after the reset.
 	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
 		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
+	@# Likewise for a release the profile's release floor refuses. The overlay
+	@# and the local image source are the ones the steps below use.
+	@$(MAKE) --no-print-directory minikube-detect-k8s-api-ip
+	@bash scripts/minikube/preflight-release-floor.sh \
+		--context $(MINIKUBE_PROFILE) --overlay deploy/overlays/minikube --image-source local
 	@reset_args="--expected-pvc-uid $(CONTROL_DB_RESET_PVC_UID)"; \
 	 if [ "$(CONTROL_DB_RESET_PVC_UID)" = "none" ]; then reset_args="--expect-no-pvc"; fi; \
 	 if [ "$(CONTROL_DB_RESET_RESUME)" = "true" ]; then reset_args="$$reset_args --resume"; fi; \
