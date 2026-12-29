@@ -146,7 +146,7 @@ wait_for_source "$SRC" fixture_admin profiles
 wait_for_source "$TENANT_SRC" postgres tenant_profiles
 "$REAL_DOCKER" exec -i "$TENANT_SRC" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d tenant_profiles -f - <<'SQL'
 CREATE TABLE schema_migrations (version text PRIMARY KEY);
-INSERT INTO schema_migrations VALUES ('0001_first');
+INSERT INTO schema_migrations VALUES ('0001_control_api_baseline');
 CREATE TABLE users (id serial PRIMARY KEY);
 INSERT INTO users DEFAULT VALUES;
 CREATE TABLE control_admin_users (id serial PRIMARY KEY);
@@ -156,7 +156,7 @@ ROLE_SECRET="fixture-role-$RANDOM$RANDOM"
 HASH_VALUE="fixture-hash-$RANDOM$RANDOM"
 "$REAL_DOCKER" exec -i "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -f - <<SQL >/dev/null
 CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
-INSERT INTO schema_migrations (version) VALUES ('0002_second'), ('0001_first');
+INSERT INTO schema_migrations (version) VALUES ('0002_workflow_runs_audit_recipe_triggered_at_index'), ('0001_control_api_baseline');
 CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL, password_hash text NOT NULL);
 INSERT INTO users (email, password_hash)
   SELECT 'member' || n || '@example.com', '${HASH_VALUE}' FROM generate_series(1, 3) n;
@@ -237,7 +237,7 @@ done
 pass 'files are created with mode 600'
 
 for line in users_rows=3 control_admin_users_rows=2 schema_migrations_rows=2 \
-  newest_migration=0002_second database=profiles superuser=fixture_admin \
+  newest_migration=0002_workflow_runs_audit_recipe_triggered_at_index database=profiles superuser=fixture_admin \
   databases_not_backed_up=fixture_extra; do
   grep -qx "$line" "$GOOD/manifest.txt" || fail "manifest lacks $line"
 done
