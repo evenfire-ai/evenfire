@@ -77,7 +77,7 @@ export function SessionReplayDetail({ hostRef, sessionId }: SessionReplayDetailP
               <IconRefresh className={loading ? 'cu-spin' : undefined} height={18} width={18} />
             </button>
           }
-          subtitle={`MCP host ${hostRef} · session ${sessionId}`}
+          subtitle={`Agent ${hostRef} · session ${sessionId}`}
           title="Session replay"
         />
         {error ? (

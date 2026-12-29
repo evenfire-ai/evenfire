@@ -33,7 +33,7 @@ describe('WorkflowApprovalHistory', () => {
     render(<WorkflowApprovalHistory namespace="sandbox-recipes" name="demo" runId="run-1" />)
 
     await waitFor(() => expect(mockGetWorkflowRun).toHaveBeenCalledTimes(1))
-    expect(screen.queryByText('Workflow approval history')).not.toBeInTheDocument()
+    expect(screen.queryByText('Plugin approval history')).not.toBeInTheDocument()
   })
 
   it('uses the canonical request id and reads prompt evidence only after explicit action', async () => {
@@ -57,7 +57,7 @@ describe('WorkflowApprovalHistory', () => {
 
     render(<WorkflowApprovalHistory namespace="sandbox-recipes" name="demo" runId="run-1" />)
 
-    await waitFor(() => expect(screen.getByText('Workflow approval history')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('Plugin approval history')).toBeInTheDocument())
     expect(screen.getByText('approval-1')).toBeInTheDocument()
     expect(screen.getByText('user-1')).toBeInTheDocument()
     expect(mockGetPromptHistory).not.toHaveBeenCalled()

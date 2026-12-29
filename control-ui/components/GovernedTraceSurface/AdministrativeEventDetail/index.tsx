@@ -8,7 +8,12 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import { getGovernedAdministrativeEventDetail } from '@lib/governedTrace'
 import type { GovernedAdministrativeEventDetail } from '@lib/governedTrace'
 import { ReleasedTraceFacts } from '../ReleasedTraceFacts'
-import { displayTraceValue as display, formatTraceLabel, formatTraceTimestamp } from '../formatters'
+import {
+  displayTraceValue as display,
+  formatTraceLabel,
+  formatTracePrincipalKind,
+  formatTraceTimestamp,
+} from '../formatters'
 import type { AdministrativeEventDetailProps } from './types'
 
 function HumanIdentity({
@@ -373,7 +378,7 @@ export function AdministrativeEventDetail({ eventId }: AdministrativeEventDetail
                     </>
                   ) : targetPrincipalRef ? (
                     <>
-                      Target {formatTraceLabel(targetPrincipalKind || 'service')}:{' '}
+                      Target {formatTracePrincipalKind(targetPrincipalKind, targetPrincipalRef)}:{' '}
                       <span className="cu-trace-monospace">{targetPrincipalRef}</span>
                     </>
                   ) : targetClass === 'platform_user' && targetCount && targetCount > 1 ? (

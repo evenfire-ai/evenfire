@@ -1,7 +1,13 @@
 import Link from 'next/link'
 import { CONTROL_ROUTES } from '@constants/routes'
 import type { GovernedTraceEvent } from '@lib/governedTrace'
-import { displayTraceValue as display, formatTraceLabel, formatTraceTimestamp } from '../formatters'
+import {
+  displayTraceValue as display,
+  formatTraceLabel,
+  formatTracePrincipalKind,
+  formatTraceTimestamp,
+  formatTraceWorkloadKind,
+} from '../formatters'
 
 function AdministrativeRow({ event }: { event: GovernedTraceEvent }) {
   const operator = event.operatorDisplayName || event.initiatingHumanSub || event.actorSub
@@ -90,7 +96,7 @@ function AdministrativeRow({ event }: { event: GovernedTraceEvent }) {
           </Link>
         ) : targetPrincipalRef ? (
           <div className="cu-table__cell-muted">
-            Target {formatTraceLabel(targetPrincipalKind || 'service')} ·{' '}
+            Target {formatTracePrincipalKind(targetPrincipalKind, targetPrincipalRef)} ·{' '}
             {display(targetPrincipalRef)}
           </div>
         ) : (
@@ -119,7 +125,7 @@ function InfrastructureRow({ event }: { event: GovernedTraceEvent }) {
           {workloadLabel}
         </Link>
         <div className="cu-table__cell-muted">
-          {display(event.workloadKind || event.targetType)} · {event.eventId}
+          {formatTraceWorkloadKind(event.workloadKind || event.targetType)} · {event.eventId}
         </div>
       </td>
       <td data-label="Telemetry">

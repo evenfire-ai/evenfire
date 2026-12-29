@@ -14,7 +14,7 @@ import { DataTable, TableViewport } from '@clerum/frontend-components'
 import { TableHeaderRow } from '@components/TableHeaderRow'
 import type { TableHeaderColumn } from '@components/TableHeaderRow/types'
 import type { GovernedTraceEvent } from '@lib/governedTrace'
-import { displayTraceValue, formatTraceTimestamp } from '../formatters'
+import { displayTraceValue, formatTraceTimestamp, formatTraceWorkloadKind } from '../formatters'
 import type { InfrastructureOperationalSnapshotProps } from './types'
 
 const COLUMNS: TableHeaderColumn[] = [
@@ -279,7 +279,7 @@ export function InfrastructureOperationalSnapshot({
                       <div className="cu-table__cell-muted">
                         {displayTraceValue(payloadString(payload, 'cluster_name'))} ·{' '}
                         {displayTraceValue(payloadString(payload, 'namespace'))} ·{' '}
-                        {displayTraceValue(payloadString(payload, 'workload_kind'))}
+                        {formatTraceWorkloadKind(payloadString(payload, 'workload_kind'))}
                       </div>
                     </td>
                     <td data-label="Status">

@@ -7,6 +7,12 @@ export type GfsGrantSubjectType =
   | 'firstPartyAgent'
   | 'workflowPlugin'
 
+/**
+ * Picks the icon and avatar style of a subject. Never shown: the text people read is the
+ * option's badge, so renaming that text cannot change how the subject looks.
+ */
+export type GfsAccessSubjectKind = 'agent' | 'context' | 'operator' | 'team' | 'user' | 'workflow'
+
 export type GfsGrantMode = 'subjects' | 'operator'
 
 export type GfsBulkSubjectInput = GfsBulkGrantSubjectInput
@@ -17,6 +23,7 @@ export type GfsGrantSubjectOption = {
   label: string
   description?: string
   badge: string
+  kind: GfsAccessSubjectKind
   subject: GfsBulkSubjectInput
 }
 

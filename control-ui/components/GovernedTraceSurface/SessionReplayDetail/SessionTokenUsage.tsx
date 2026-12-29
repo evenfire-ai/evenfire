@@ -71,7 +71,7 @@ export function SessionTokenUsage({ usage }: { usage: GovernedTraceTokenUsage })
       <div className="cu-trace-detail-section__head">
         <div>
           <h2 id="trace-session-token-usage">Token usage</h2>
-          <p>Persisted central usage by LLM call for this MCP host session.</p>
+          <p>Persisted central usage by LLM call for this agent session.</p>
         </div>
         <span>{usage.meteredCalls} metered calls</span>
       </div>

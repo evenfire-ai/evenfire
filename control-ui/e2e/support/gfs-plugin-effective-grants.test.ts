@@ -4,7 +4,7 @@ import { getGfsGrantSummary, kubectlOut } from '../../../tests/e2e/gfsUiFixtures
 const RECIPE_NAMESPACE = 'sandbox-recipes'
 const RECIPE_NAME = 'gfs-grant-e2e-plugin'
 const RECIPE_SUBJECT_ID = `3rd:${RECIPE_NAMESPACE}/${RECIPE_NAME}`
-const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or workflows'
+const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or plugins'
 
 type GfsToolName = 'clerum__gfs_read' | 'clerum__gfs_stat' | 'clerum__gfs_write'
 type GfsToolOutput = { content: string; is_error: boolean }

@@ -15033,6 +15033,11 @@ button.cu-gfs-tree__button:focus-visible,
   white-space: nowrap;
 }
 
+.cu-gfs-existing-access__note {
+  color: var(--cu-text-muted);
+  font-size: var(--cu-font-size-xs);
+}
+
 .cu-gfs-existing-access__meta {
   display: flex;
   align-items: center;

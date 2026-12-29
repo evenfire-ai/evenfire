@@ -10,7 +10,7 @@ const STATEFUL_HOST_NAME = 'chatllm'
 const STATEFUL_HOST_LABEL = 'chatllm (Stateful)'
 const STATELESS_HOST_NAME = 'chatllm-stateless'
 const STATELESS_HOST_LABEL = 'chatllm-stateless (Stateless)'
-const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or workflows'
+const SUBJECT_PICKER_LABEL = 'Add people, teams, agents, or plugins'
 const FIRST_PARTY_HOSTS = {
   stateful: {
     hostName: STATEFUL_HOST_NAME,

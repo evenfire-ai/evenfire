@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import type { WorkflowRecipeResource } from '@lib/api'
-import { buildGfsGrantSubjectOptions, toGfsSubjectInput } from '../gfsGrantSubjectOptions'
+import {
+  buildGfsBulkSubjectOptions,
+  buildGfsGrantSubjectOptions,
+  gfsSubjectKind,
+  toGfsSubjectInput,
+} from '../gfsGrantSubjectOptions'
 
 describe('gfsGrantSubjectOptions', () => {
   const users = [
@@ -40,9 +45,27 @@ describe('gfsGrantSubjectOptions', () => {
       expect.objectContaining({
         value: 'host:3rd:sandbox-recipes/daily-report',
         id: '3rd:sandbox-recipes/daily-report',
-        badge: 'Workflow',
+        badge: 'Plugin',
+        kind: 'workflow',
       }),
     ])
+  })
+
+  it('gives every option the kind that an access row derives from the same subject', () => {
+    const options = buildGfsBulkSubjectOptions({ users, teams, hosts, recipes })
+
+    expect(options.map(option => option.kind)).toEqual([
+      'user',
+      'team',
+      'agent',
+      'agent',
+      'workflow',
+    ])
+    expect(options.map(option => gfsSubjectKind(option.subject))).toEqual(
+      options.map(option => option.kind)
+    )
+    expect(gfsSubjectKind({ type: 'operator' })).toBe('operator')
+    expect(gfsSubjectKind({ type: 'context', id: 'run-context' })).toBe('context')
   })
 
   it('maps each first-party agent and workflow plugin to an independent canonical host subject', () => {

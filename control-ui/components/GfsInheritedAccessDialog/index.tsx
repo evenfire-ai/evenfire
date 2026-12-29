@@ -69,7 +69,12 @@ export function GfsInheritedAccessDialog({
     : touchesParentFolder
       ? 'Update role on parent folder?'
       : 'Update role?'
-  const lead = isRemove
+  const inactiveLead = isRemove
+    ? `Removing ${request.memberLabel} from this item will also remove it from a parent folder.`
+    : touchesParentFolder
+      ? `Changing the role of ${request.memberLabel} on this item will also change it on a parent folder.`
+      : `Changing the role of ${request.memberLabel} on this item changes this item's own entry only.`
+  const memberLead = isRemove
     ? `Removing ${request.memberLabel} from this item will also remove them from a parent folder.`
     : touchesParentFolder
       ? `Changing ${request.memberLabel}'s permissions on this item will also change permissions on a parent folder.`
@@ -107,14 +112,20 @@ export function GfsInheritedAccessDialog({
         ) : (
           <>
             <p id={bodyId} className="cu-modal-copy">
-              {lead} Alternatively, create a folder with limited access.{' '}
-              <button
-                type="button"
-                className="cu-gfs-parent-update__learn-more"
-                onClick={() => setShowHelp(true)}
-              >
-                Learn more
-              </button>
+              {request.inactiveEntry ? (
+                `${inactiveLead} It gives no access to any agent.`
+              ) : (
+                <>
+                  {memberLead} Alternatively, create a folder with limited access.{' '}
+                  <button
+                    type="button"
+                    className="cu-gfs-parent-update__learn-more"
+                    onClick={() => setShowHelp(true)}
+                  >
+                    Learn more
+                  </button>
+                </>
+              )}
             </p>
             <div id={foldersId} className="cu-gfs-parent-update__folders">
               {request.folders.map(folder => (
@@ -146,8 +157,9 @@ export function GfsInheritedAccessDialog({
             </div>
             {request.residualEditorFolderNames && request.residualEditorFolderNames.length > 0 ? (
               <p className="cu-gfs-parent-update__residual">
-                Sharing entries on {request.residualEditorFolderNames.join(', ')} still grant Editor
-                access. This change does not remove them.
+                Sharing entries on {request.residualEditorFolderNames.join(', ')}{' '}
+                {request.inactiveEntry ? 'still have the Editor role' : 'still grant Editor access'}
+                . This change does not remove them.
               </p>
             ) : null}
           </>

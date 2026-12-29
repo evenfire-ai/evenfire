@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   agentNamesForContextAccess,
   applyAgentAccessCompatibilityUpdate,
+  contextAgentsLabel,
   effectiveAgentNamesForAccess,
   planAgentAccessUpdate,
 } from '../agentAccessCompatibility'
@@ -11,6 +12,32 @@ const hosts: HostResource[] = [
   { metadata: { name: 'agent-alpha' }, spec: { contextRef: 'ctx-alpha' } },
   { metadata: { name: 'agent-beta' }, spec: { contextRef: 'ctx-beta' } },
 ]
+
+describe('contextAgentsLabel', () => {
+  const sharing: HostResource[] = [
+    { metadata: { name: 'zeta' }, spec: { contextRef: 'ctx-shared' } },
+    { metadata: { name: 'alpha' }, spec: { contextRef: 'ctx-shared' } },
+    { metadata: { name: 'padded' }, spec: { contextRef: ' ctx-shared ' } },
+    { metadata: { name: 'other' }, spec: { contextRef: 'ctx-shared-2' } },
+    { metadata: { name: 'none' }, spec: {} },
+  ]
+
+  it('names the agents that use the Context, in order and by exact match', () => {
+    expect(contextAgentsLabel(['ctx-shared'], sharing)).toBe('alpha, zeta')
+    expect(contextAgentsLabel(['ctx-shared-2', 'ctx-shared'], sharing)).toBe('alpha, other, zeta')
+  })
+
+  it('never falls back to the Context name', () => {
+    expect(contextAgentsLabel(['ctx-unused'], sharing)).toBe('No agents')
+    expect(contextAgentsLabel(['ctx-shared'], null)).toBe('Agents unavailable')
+    expect(contextAgentsLabel(['ctx-shared'], undefined)).toBe('Loading agents…')
+  })
+
+  it('needs no agent list to know that nothing is mounted', () => {
+    expect(contextAgentsLabel([], null)).toBe('No agents')
+  })
+})
+
 describe('planAgentAccessUpdate', () => {
   it('derives the effective Agent grant set from direct and Context-only access', () => {
     expect(

@@ -1,3 +1,4 @@
+import { formatTraceWorkloadKind } from '../formatters'
 import type { TraceColumnFilterDefinition } from './types'
 
 const OUTCOME_OPTIONS = [
@@ -32,7 +33,7 @@ export const SESSION_FILTERS: readonly TraceColumnFilterDefinition[] = [
     label: 'Session',
     fields: [
       { key: 'sessionId', label: 'Session ID', placeholder: 'Exact session ID', type: 'text' },
-      { key: 'hostRef', label: 'MCP host', placeholder: 'Host reference', type: 'text' },
+      { key: 'hostRef', label: 'Agent', placeholder: 'Agent reference', type: 'text' },
       {
         key: 'origin',
         label: 'Origin',
@@ -41,7 +42,7 @@ export const SESSION_FILTERS: readonly TraceColumnFilterDefinition[] = [
           { label: 'Direct chat', value: 'direct_chat' },
           { label: 'Channel event', value: 'channel_event' },
           { label: 'API', value: 'api' },
-          { label: 'Workflow runtime', value: 'workflow_runtime' },
+          { label: 'Plugin runtime', value: 'workflow_runtime' },
         ],
       },
     ],
@@ -109,8 +110,8 @@ export const ADMINISTRATIVE_FILTERS: readonly TraceColumnFilterDefinition[] = [
         label: 'Action',
         type: 'enum',
         options: [
-          { label: 'Agent mutation', value: 'agent_mutation' },
-          { label: 'Host mutation', value: 'host_mutation' },
+          { label: 'Agent subject mutation', value: 'agent_mutation' },
+          { label: 'Agent mutation', value: 'host_mutation' },
           { label: 'Permission grant', value: 'permission_grant' },
           { label: 'Permission revoke', value: 'permission_revoke' },
           { label: 'Delegated resource mutation', value: 'delegated_resource_mutation' },
@@ -156,8 +157,8 @@ export const ADMINISTRATIVE_FILTERS: readonly TraceColumnFilterDefinition[] = [
         label: 'Target type',
         type: 'enum',
         options: [
-          { label: 'Agent', value: 'agent' },
-          { label: 'Host', value: 'host' },
+          { label: 'Agent subject', value: 'agent' },
+          { label: 'Agent', value: 'host' },
           { label: 'Permission', value: 'permission' },
           { label: 'Delegated resource', value: 'delegated_resource' },
           { label: 'Folder', value: 'folder' },
@@ -207,13 +208,13 @@ export const INFRASTRUCTURE_FILTERS: readonly TraceColumnFilterDefinition[] = [
         label: 'Workload kind',
         type: 'enum',
         options: [
-          { label: 'Host', value: 'Host' },
-          { label: 'MCP server', value: 'McpServer' },
-          { label: 'Workflow recipe', value: 'WorkflowRecipe' },
-          { label: 'Deployment', value: 'Deployment' },
-          { label: 'Service', value: 'Service' },
-          { label: 'Network policy', value: 'NetworkPolicy' },
-        ],
+          'Host',
+          'McpServer',
+          'WorkflowRecipe',
+          'Deployment',
+          'Service',
+          'NetworkPolicy',
+        ].map(value => ({ label: formatTraceWorkloadKind(value), value })),
       },
       {
         key: 'workloadRef',
@@ -260,8 +261,8 @@ export const INFRASTRUCTURE_FILTERS: readonly TraceColumnFilterDefinition[] = [
         label: 'Controller',
         type: 'enum',
         options: [
-          { label: 'Host context controller', value: 'host-context-controller' },
-          { label: 'Workflow recipes', value: 'workflow-recipes' },
+          { label: 'Agent controller (host-context-controller)', value: 'host-context-controller' },
+          { label: 'Plugin controller (workflow-recipes)', value: 'workflow-recipes' },
           { label: 'Control API', value: 'control-api' },
         ],
       },

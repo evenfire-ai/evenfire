@@ -51,7 +51,7 @@ export const CREATE_FLOW_LOADING = {
   },
   createSharedFileSystem: {
     iconKey: 'shared-files',
-    title: 'Create SharedFileSystem',
+    title: 'Create Agent Files',
     subtitle: 'Provision workspace storage that agents can mount read-only into their pods.',
     backLabel: 'Back to Agent Files',
     steps: ['Storage', 'Access', 'Folders'],
