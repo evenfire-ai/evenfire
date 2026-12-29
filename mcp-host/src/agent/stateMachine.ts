@@ -2375,7 +2375,9 @@ export class AgentStateMachine extends EventEmitter {
             executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
           this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
           // cancelTurnBySessionKey deletes the approval's stored row in the
-          // same write as the cancel message.
+          // same write as the cancel message, when this task owns the open
+          // turn. Otherwise cancelTurn skips, and the boot prune removes a
+          // stale row.
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // defensive; no-op while suspended
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
