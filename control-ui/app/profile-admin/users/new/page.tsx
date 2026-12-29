@@ -36,11 +36,10 @@ const STEP_DETAILS = [
 function formatCreateMemberError(error: unknown): string {
   const retiredMessage = describeRetiredMemberInvitationError(error)
   if (retiredMessage) return retiredMessage
-  const message = error instanceof Error ? error.message : 'Failed to create member'
-  if (message.includes('A member with this email')) {
+  if ((error as { code?: unknown } | null)?.code === 'member_email_exists') {
     return 'A member with this email already exists. Open the existing member and add them to more teams instead.'
   }
-  return message
+  return error instanceof Error ? error.message : 'Failed to create member'
 }
 
 export default function CreateMemberPage() {

@@ -25,7 +25,7 @@ Electron desktop client with a React renderer. The app authenticates through `ex
 
 ## Implemented Flows
 
-- Google login with direct `idToken` submit (`POST /api/v1/auth/google`)
+- Password sign-in, and browser sign-in through the OIDC providers the server offers
 - Invitation-token inspection and password setup after confirmation in `profile-ui`
 - Session restore from OS keychain (or local fallback file if keychain is unavailable)
 - Team listing and team switching
@@ -337,7 +337,7 @@ npm run test:e2e:all          # Phase 1 + Phase 2
 
 ## Notes
 
-- The Google path currently expects an already-issued `idToken` pasted in the app. Integrating full OAuth browser/redirect is a separate step.
+- The app no longer signs in with a pasted Google ID token. A Google account signs in through the browser when the server offers Google as an OIDC provider.
 - Renderer runs with:
   - `contextIsolation: true`
   - `nodeIntegration: false`

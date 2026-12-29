@@ -7,6 +7,7 @@ import { createExternalRouter } from '../src/routes/external/index.js'
 import { createRpcAccessRouter } from '../src/routes/rpc-access/index.js'
 import { signExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const svc = vi.hoisted(() => ({
   acceptInvitation: vi.fn(),
@@ -23,7 +24,6 @@ const svc = vi.hoisted(() => ({
   getTeamContexts: vi.fn(),
   getUserAgents: vi.fn(),
   getUserContexts: vi.fn(),
-  googleLoginData: vi.fn(),
   listMembers: vi.fn(),
   listPendingInvitations: vi.fn(),
   listTeams: vi.fn(),
@@ -37,11 +37,6 @@ const svc = vi.hoisted(() => ({
 
 const rpcMock = vi.hoisted(() => ({
   issueRpcAccessToken: vi.fn(),
-}))
-
-const googleAuthMock = vi.hoisted(() => ({
-  verifyGoogleIdToken: vi.fn(),
-  GoogleIdentityRejectedError: class GoogleIdentityRejectedError extends Error {},
 }))
 
 const sandboxUiScopeMock = vi.hoisted(() => ({
@@ -87,7 +82,6 @@ vi.mock('../src/utils/auth/rpcAuthToken.js', async importOriginal => {
     issueRpcAccessToken: rpcMock.issueRpcAccessToken,
   }
 })
-vi.mock('../src/utils/auth/googleAuth.js', () => googleAuthMock)
 vi.mock('../src/utils/auth/sandboxUiScope.js', () => sandboxUiScopeMock)
 vi.mock('../src/services/access/liveTeamAuthorization.js', () => liveTeamAuthorizationMock)
 vi.mock('../src/services/auth/passwordSessionAuthentication.js', () => passwordAuthMock)
@@ -157,7 +151,6 @@ describe('routes/profile', () => {
   beforeEach(() => {
     Object.values(svc).forEach(fn => fn.mockReset())
     Object.values(rpcMock).forEach(fn => fn.mockReset())
-    googleAuthMock.verifyGoogleIdToken.mockReset()
     Object.values(sandboxUiScopeMock).forEach(fn => fn.mockReset())
     Object.values(invitationFlowRegistrationMock).forEach(fn => fn.mockReset())
     Object.values(passwordAuthMock).forEach(fn => fn.mockReset())
@@ -1280,73 +1273,43 @@ describe('routes/profile', () => {
     expect(rpcMock.issueRpcAccessToken).not.toHaveBeenCalled()
   })
 
-  it('verifies Google idToken inside control-api', async () => {
-    googleAuthMock.verifyGoogleIdToken.mockResolvedValue({
-      email: 'user@example.com',
-      name: 'User',
-      picture: 'https://example.com/avatar.png',
-    })
-    svc.googleLoginData.mockResolvedValue({
-      isNewUser: false,
-      user: {
-        id: 'u1',
-        email: 'user@example.com',
-        name: 'User',
-        picture: 'https://example.com/avatar.png',
-        authGeneration: 1,
-      },
-      membership: { team_id: 't1', team_name: 'team', role: 'member' },
-      authGeneration: 1,
-    })
-
+  it('answers the removed Google sign-in like any unknown route while password sign-in still works', async () => {
+    passwordAuthMock.authenticatePasswordAndIssueSession.mockResolvedValue(null)
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, { listResource: vi.fn() })
+    const post = (path: string, body: object) =>
+      withInternalServiceAuthAndUserSession(request(app).post(path)).send(body)
 
-    await withInternalServiceAuth(request(app).post('/external/auth/google-login'))
-      .send({})
-      .expect(400)
+    const removed = await post('/external/auth/google-login', { idToken: 'synthetic-id-token' })
+    const unknown = await post('/external/auth/never-existed', { idToken: 'synthetic-id-token' })
 
-    await withInternalServiceAuth(request(app).post('/external/auth/google-login'))
-      .send({ idToken: 'google-id-token' })
-      .expect(200)
+    expect(unknown.status).toBe(404)
+    expect(removed.status).toBe(404)
+    expect(removed.text).toBe(unknown.text.replace('never-existed', 'google-login'))
 
-    expect(googleAuthMock.verifyGoogleIdToken).toHaveBeenCalledWith('google-id-token')
-    expect(svc.googleLoginData).toHaveBeenCalledWith({
-      email: 'user@example.com',
-      name: 'User',
-      picture: 'https://example.com/avatar.png',
-    })
+    // Witness: a sibling route of the same router still reaches its handler.
+    await post('/external/auth/password-login', {
+      email: 'active@example.com',
+      password: 'synthetic-wrong-password',
+    }).expect(401, { error: 'invalid_credentials' })
+    expect(passwordAuthMock.authenticatePasswordAndIssueSession).toHaveBeenCalledTimes(1)
   })
 
-  it('returns one generic public denial for retired credential-provider logins', async () => {
-    googleAuthMock.verifyGoogleIdToken.mockResolvedValue({
-      email: 'retired@example.com',
-      name: 'Retired User',
-      picture: null,
-    })
-    svc.googleLoginData.mockResolvedValue({ error: 'user_retired' })
+  it('returns a generic public denial for a retired password login', async () => {
     passwordAuthMock.authenticatePasswordAndIssueSession.mockResolvedValue({
       error: 'user_retired',
     })
 
     const app = express()
     app.use(express.json())
-    mountInternalRoutes(app, { listResource: vi.fn() })
-
-    await withInternalServiceAuth(request(app).post('/external/auth/google-login'))
-      .send({ idToken: 'retired-google-token' })
-      .expect(401, { error: 'Unauthorized' })
+    const gateway = fakeChannelGateway({ channels: [] })
+    mountInternalRoutes(app, gateway)
 
     await withInternalServiceAuth(request(app).post('/external/auth/password-login'))
       .send({ email: 'retired@example.com', password: 'synthetic-correct-password' })
       .expect(403, { error: 'membership_not_found' })
 
-    expect(svc.googleLoginData).toHaveBeenCalledWith({
-      email: 'retired@example.com',
-      name: 'Retired User',
-      picture: null,
-    })
     expect(passwordAuthMock.authenticatePasswordAndIssueSession).toHaveBeenCalledWith(
       expect.objectContaining({
         email: 'retired@example.com',
@@ -1381,22 +1344,6 @@ describe('routes/profile', () => {
     rateLimitMock.checkAndIncrement.mock.calls
       .map(call => String(call[0]))
       .filter(key => key.startsWith('external_'))
-
-  it('reaches Google verification without a PR-only attempt limiter (dev parity)', async () => {
-    rateLimitMock.checkAndIncrement.mockResolvedValue(denyingRateLimit())
-    googleAuthMock.verifyGoogleIdToken.mockResolvedValue(null)
-    const app = express()
-    app.use(express.json())
-    mountInternalRoutes(app, { listResource: vi.fn() })
-
-    const response = await withInternalServiceAuth(
-      request(app).post('/external/auth/google-login')
-    ).send({ idToken: 'google-id-token' })
-
-    expect(response.status).not.toBe(429)
-    expect(googleAuthMock.verifyGoogleIdToken).toHaveBeenCalledWith('google-id-token')
-    expect(prOnlyLimiterKeys()).toEqual([])
-  })
 
   it('verifies a session without a PR-only verification limiter (dev parity)', async () => {
     rateLimitMock.checkAndIncrement.mockResolvedValue(denyingRateLimit())

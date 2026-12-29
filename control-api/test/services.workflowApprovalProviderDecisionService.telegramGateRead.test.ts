@@ -84,6 +84,7 @@ async function gatewayWithTelegramChannel(): Promise<MockGateway> {
 
 function decide(gateway: MockGateway) {
   return recordProviderApprovalDecision({
+    serviceUrl: null,
     approvalRequestId: APPROVAL_ID,
     mediumIdentity: {
       medium: 'telegram',

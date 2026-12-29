@@ -51,7 +51,22 @@ const LIMITS = [2, 51, 1000] as const
 // `AB` and `U0BOTA000012` extend an own id: a longer id that begins with the
 // bot's id is another user (CR-2).
 const IDS = ['A', 'AB', 'B', 'U0BOTA00001', 'U0BOTA000012', 'U0BOTB00002', 'U0PERSON001']
-const TOKENS = ['<@', '|', '>', '<', '<!here>', ' ', 'hi', 'x', 'verify', ...IDS]
+// The whole-mention tokens `<@A>` and `<@U0BOTA00001>` make generated texts
+// reach an own mention in every run, so the own-mention witness is met.
+const TOKENS = [
+  '<@',
+  '|',
+  '>',
+  '<',
+  '<!here>',
+  ' ',
+  'hi',
+  'x',
+  'verify',
+  ...IDS,
+  '<@A>',
+  '<@U0BOTA00001>',
+]
 
 /** The label of the first mention is closed by the second mention's `>`: two ids. */
 const DIVERGENCE_TEXT = '<@U0BOTA00001|x <@U0BOTB00002>'

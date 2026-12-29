@@ -41,6 +41,9 @@ type AdmissionGate =
   | 'skip'
   | { type: 'suspend'; approval: PendingApproval; cause?: GateCause; guardrail?: GuardrailAsk }
 
+/** A loop controller's refusal: an error result with its text, no card. */
+type GateRefusal = { type: 'refuse'; content: string }
+
 export type ToolCallAdmission =
   /** `report`: emit tool start and complete progress for this result (the git redirect). */
   | { kind: 'result'; toolResult: ToolResult; stopBatch?: boolean; report?: true }
@@ -81,6 +84,7 @@ function guardrailSuspension(
       tool_call_id: call.id,
       context_snapshot: [],
       ...(denied ? { reask: 'denied' as const } : {}),
+      gate_cause: 'guardrail_ask',
     },
   }
 }
@@ -123,7 +127,7 @@ export async function admitToolCall(
   }
 
   let toolIdentity: ToolIdentity | undefined
-  let gate: AdmissionGate
+  let gate: AdmissionGate | GateRefusal
   if (config.guardrails) {
     toolIdentity = resolveToolIdentityFromRegistry(call.name, config.toolRegistry, call.arguments)
     const key = `${toolIdentity.provenance}:${toolIdentity.server ?? ''}:${toolIdentity.name}:${JSON.stringify(call.arguments)}`
@@ -233,6 +237,10 @@ export async function admitToolCall(
   } else {
     gate = config.loopController.beforeTool(call.name, call.arguments, call.id)
   }
+  // With or without approval modes, a refusal is never a card and never runs.
+  if (typeof gate === 'object' && gate.type === 'refuse') {
+    return refusedAdmission(call, gate.content)
+  }
 
   if (!config.approvalMode) {
     if (gate === 'skip') return skipped(call)
@@ -250,7 +258,10 @@ export async function admitToolCall(
       }
       return {
         kind: 'suspend',
-        approval: gate.approval,
+        approval: {
+          ...gate.approval,
+          ...(gate.cause !== undefined ? { gate_cause: gate.cause } : {}),
+        },
         ...(gate.cause !== undefined ? { cause: gate.cause } : {}),
       }
     }
@@ -300,6 +311,14 @@ function skipped(call: ToolCall): ToolCallAdmission {
       content: 'Tool execution skipped',
       is_error: false,
     },
+  }
+}
+
+/** A loop controller's refusal, as the call's error result. */
+function refusedAdmission(call: ToolCall, content: string): ToolCallAdmission {
+  return {
+    kind: 'result',
+    toolResult: { tool_call_id: call.id, name: call.name, content, is_error: true },
   }
 }
 
@@ -393,6 +412,26 @@ function readDecision(
   })
 }
 
+/** L4: a call that runs only because the chat is in allow_all (cell X1). */
+function logAllowAllRun(
+  config: LoopConfig,
+  call: ToolCall,
+  cause: GateCause | undefined,
+  decision: ModeDecision
+): void {
+  if (decision.kind !== 'run' || decision.cell !== 'X1') return
+  logger.info(
+    {
+      event: 'L4',
+      session: approvalLogId(config.conversation.id),
+      tool: call.name,
+      cause,
+      mode: 'allow_all',
+    },
+    'Allow-all tool execution'
+  )
+}
+
 function materialize(
   decision: ModeDecision,
   call: ToolCall,
@@ -405,18 +444,7 @@ function materialize(
   if (decision.kind === 'stop' || decision.kind === 'classify') return stopAdmission(call)
   if (decision.kind === 'deny') return deniedAdmission(decision.cell, call, guardrail)
   if (decision.kind === 'run') {
-    if (decision.cell === 'X1') {
-      logger.info(
-        {
-          event: 'L4',
-          session: approvalLogId(config.conversation.id),
-          tool: call.name,
-          cause,
-          mode: 'allow_all',
-        },
-        'Allow-all tool execution'
-      )
-    }
+    logAllowAllRun(config, call, cause, decision)
     return { kind: 'execute', call, toolIdentity, ...(cause !== undefined ? { cause } : {}) }
   }
   if (decision.cell === 'U1') {
@@ -437,6 +465,7 @@ function materialize(
     }),
   }
   if (decision.scope === 'exact_invocation') card.authorization_scope = 'exact_invocation'
+  if (cause !== undefined) card.gate_cause = cause
   if (decision.shellCard) {
     card.shellCard = shellCardDescriptor(
       card.parameters,
@@ -507,6 +536,8 @@ async function applyApprovalMode(
     if (fresh === 'proceed') {
       cause = 'none'
       approval = undefined
+    } else if (fresh.type === 'refuse') {
+      return refusedAdmission(call, fresh.content)
     } else {
       cause = fresh.cause
       approval = fresh.approval
@@ -514,6 +545,48 @@ async function applyApprovalMode(
     decision = readDecision(config, call, cause, verdict)
   }
   return materialize(decision, call, config, cause, approval, toolIdentity, guardrail)
+}
+
+/**
+ * The decision for a queued helper card when it reaches the front of the
+ * queue: the mode, grants and denials may have changed while it waited.
+ *
+ * A guardrail ask keeps its cause. Any other cause is derived again from the
+ * loop controller, which reads new denials; the approval it would mint is
+ * discarded. The decision then comes from the same table the gate reads.
+ *
+ * It calls no classifier and no guardrail hook, and it leaves the guardrail's
+ * repeated-call counter alone: that is what makes it a re-check rather than a
+ * new admission. A decision that needs the classifier shows the card: the
+ * call was carded, so it never had an approving verdict. A run in allow_all
+ * (X1) writes the same L4 line admission writes for it.
+ */
+export function recheckQueuedApproval(
+  config: LoopConfig,
+  approval: PendingApproval
+): 'run' | 'deny' | 'card' {
+  if (!config.approvalMode) return 'card'
+  const call: ToolCall = {
+    id: approval.tool_call_id,
+    name: approval.tool_name,
+    arguments: approval.parameters,
+  }
+  let cause: GateCause | undefined
+  if (approval.gate_cause === 'guardrail_ask') {
+    cause = 'guardrail_ask'
+  } else {
+    const gate = config.loopController.beforeTool(call.name, call.arguments, call.id)
+    if (gate === 'skip' || (typeof gate === 'object' && gate.type === 'refuse')) return 'deny'
+    cause = gate === 'proceed' ? 'none' : gate.cause
+  }
+  const decision = readDecision(config, call, cause)
+  if (decision.kind === 'run') {
+    logAllowAllRun(config, call, cause, decision)
+    return 'run'
+  }
+  if (decision.kind === 'deny') return 'deny'
+  // `card` or `classify`. `stop` needs a CANCELLED verdict, and none is passed.
+  return 'card'
 }
 
 /**

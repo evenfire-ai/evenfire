@@ -11,6 +11,7 @@ import type { LlmProviderId } from '@clerum/llm-providers'
 import type { IncomingMessage as HostIncomingMessage } from '../server/types'
 import type { GfsImageSource } from '../visualInput/policy'
 import type { ApprovalMode } from './approval/approvalMode'
+import type { GateCause } from './approval/gateCause'
 import type { ShellCardDescriptor } from './approval/shellCard'
 import type { AttachmentReadLedgerSnapshot } from './attachments/attachmentReadBudget'
 import type { SystemPromptParts } from './reasoning/systemPrompt'
@@ -210,9 +211,12 @@ export type ResumeFileAttachment = Omit<Attachment, 'dataBase64'> & { kind: 'fil
 export type ResumeSourceMessage = Pick<
   HostIncomingMessage,
   | 'content'
+  | 'readableContent'
+  | 'mentions'
   | 'channelType'
   | 'channelId'
   | 'sender'
+  | 'senderName'
   | 'timestamp'
   | 'messageId'
   | 'hostRef'
@@ -395,7 +399,8 @@ export interface ToolResult {
   /**
    * IronClaw invariant #2 (P.3, Opción D): when T1.5 lands, this carries a
    * `spillover://<task_id>/<tool_call_id>` URI that the resolver swaps in at
-   * resume time. Undefined for inline results.
+   * resume time. Undefined for inline results, and for a result that went
+   * through a post_tool_use hook, which saw only the summary.
    */
   spillover_ref?: string
   /**
@@ -555,11 +560,12 @@ export interface Conversation {
   created_at: Date
   updated_at: Date
   /**
-   * Server-authoritative session title (spec 15). Materialized on turn 1 from
-   * the first user input (redacted + truncated) and projected to the desktop
+   * Server-authoritative session title (spec 15). Materialized from the user
+   * input (redacted + truncated) of turn 1, or of a later external-channel turn
+   * while the conversation has no title, and projected to the desktop
    * catalog. RAM mirror of the durable `sessions.title` column, rehydrated on
    * cold-load (`reconstruct.ts`). Kept in RAM for dual-store projection parity.
-   * `undefined` until the first turn materializes it (or a future rename sets it).
+   * `undefined` until a turn materializes it (or a rename sets it).
    */
   title?: string
   /**
@@ -837,6 +843,12 @@ export interface PendingApproval {
    * persisted.
    */
   reask?: 'denied' | 'denials_active'
+  /**
+   * The gate cause this card was suspended with, set by `admitToolCall`. A
+   * queued helper card's re-check keeps `guardrail_ask` from it. Internal:
+   * in memory only, never a wire field or a database column.
+   */
+  gate_cause?: GateCause
   /**
    * Shell card projection. Absent after a restart; that card is answered as once.
    * Not a database column.
