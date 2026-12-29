@@ -40,7 +40,8 @@ type App = {
   listPendingWorkflowApprovals(limit?: number): Promise<PendingWorkflowApproval[]>
   decideWorkflowApproval(
     approvalId: string,
-    decision: 'approve' | 'deny'
+    decision: 'approve' | 'deny',
+    note?: string
   ): Promise<WorkflowApprovalDecisionResult>
   startWorkflowNotificationStream(
     streamId: string,
@@ -162,6 +163,13 @@ describe('listing approvals of a user of several teams', () => {
         .filter(request => request.path !== '/api/v1/desktop/environment')
         .map(request => `${request.method} ${request.path}`)
     ).toEqual(['GET /api/v1/workflow-approvals'])
+  })
+
+  it('returns no more than the requested number of approvals, the newest first', async () => {
+    const { app, signIn } = await signedIn()
+    await signIn()
+
+    expect(await listed(app.listPendingWorkflowApprovals(1))).toEqual({ items: [OWN_APPROVAL] })
   })
 
   it('does not wait for an open team hop, whose borrowed token gets the same answer', async () => {
@@ -379,6 +387,22 @@ describe('deciding an approval of another team', () => {
     expect(rest.log.filter(isTeamSwitch)).toEqual([])
     expect(rest.log.filter(isApprovalDecision)).toEqual([
       expect.objectContaining({ userId: USER_ID, teamId: HOME.id }),
+    ])
+  })
+})
+
+describe('what a decision tells the backend', () => {
+  it('a denial is sent as a denial, with its note', async () => {
+    const { app, rest, signIn } = await signedIn()
+    await signIn()
+
+    await app.decideWorkflowApproval(OWN_APPROVAL, 'deny', 'not this release')
+
+    expect(rest.log.filter(isApprovalDecision)).toEqual([
+      expect.objectContaining({
+        path: `/api/v1/workflow-approvals/${OWN_APPROVAL}/decide`,
+        body: { decision: 'deny', note: 'not this release' },
+      }),
     ])
   })
 })
