@@ -76,8 +76,9 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # An array and not a function: the background session below must be kubectl
-# itself, so that cleanup can stop it.
-IN_POD=(kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-postgres -c postgres --)
+# itself, so that cleanup can stop it. No container is named: the pod has one,
+# and its name differs between deployments.
+IN_POD=(kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-postgres --)
 
 # Runs in the pod. It sends the output of a command to stdout and the SHA-256 of
 # what it sent to stderr, without writing the output to the pod's disk.

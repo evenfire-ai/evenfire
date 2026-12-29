@@ -16,12 +16,13 @@ IMAGE=postgres:16-alpine
 TMP="$(mktemp -d)"
 TMP="$(cd -P -- "$TMP" && pwd -P)"
 SRC="control-db-backup-test-$$-$RANDOM"
+TENANT_SRC="$SRC-tenant"
 BIN="$TMP/bin"
 mkdir -p "$BIN"
 
 cleanup() {
   local log name
-  "$REAL_DOCKER" rm -f -v "$SRC" >/dev/null 2>&1 || true
+  "$REAL_DOCKER" rm -f -v "$SRC" "$TENANT_SRC" >/dev/null 2>&1 || true
   # A failing script under test may leave its container: remove those too.
   for log in "$TMP"/*.docker; do
     [ -f "$log" ] || continue
@@ -42,12 +43,21 @@ pass() { printf 'PASS: %s\n' "$*"; }
 cat >"$BIN/kubectl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-expected="--context=fixture-context -n fixture-namespace exec -i deployment/control-postgres -c postgres --"
-if [ "$1 $2 $3 $4 $5 $6 $7 $8 $9" != "$expected" ]; then
+expected="--context=fixture-context -n $POD_NAMESPACE exec -i deployment/control-postgres"
+if [ "$1 $2 $3 $4 $5 $6" != "$expected" ]; then
   echo "unexpected kubectl call: $*" >&2
   exit 64
 fi
-shift 9
+shift 6
+if [ "$1" = -c ]; then
+  if [ "$2" != "$POD_CONTAINER" ]; then
+    echo "error: container $2 is not valid for pod control-postgres" >&2
+    exit 1
+  fi
+  shift 2
+fi
+[ "$1" = -- ] || { echo "unexpected kubectl call: $*" >&2; exit 64; }
+shift
 in_pod() { "$REAL_DOCKER" exec -i "$SRC" "$@"; }
 case "${KUBECTL_HOOK:-}:$*" in
   write-during-backup:*'pg_dump '*)
@@ -93,16 +103,33 @@ esac
 exec "$REAL_DOCKER" "$@"
 STUB
 chmod 755 "$BIN/kubectl" "$BIN/docker"
-export SRC PATH="$BIN:$PATH"
+# The pod of deploy/base; the tenant case below overrides all three.
+export SRC POD_NAMESPACE=fixture-namespace POD_CONTAINER=postgres PATH="$BIN:$PATH"
 
 # ── source database ────────────────────────────────────────────────────────
 "$REAL_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$REAL_DOCKER" pull -q "$IMAGE" >/dev/null
-"$REAL_DOCKER" run -d --name "$SRC" --network none -e POSTGRES_USER=fixture_admin \
-  -e POSTGRES_DB=profiles -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null
-for _ in $(seq 1 240); do
-  "$REAL_DOCKER" exec "$SRC" pg_isready -q -h localhost -U fixture_admin -d profiles && break
-  sleep 0.25
-done
+start_source() { # <name> <superuser> <database>
+  "$REAL_DOCKER" run -d --name "$1" --network none -e POSTGRES_USER="$2" \
+    -e POSTGRES_DB="$3" -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null
+}
+wait_for_source() { # <name> <superuser> <database>
+  for _ in $(seq 1 240); do
+    "$REAL_DOCKER" exec "$1" pg_isready -q -h localhost -U "$2" -d "$3" && return 0
+    sleep 0.25
+  done
+  fail "$1 did not become ready"
+}
+start_source "$SRC" fixture_admin profiles
+start_source "$TENANT_SRC" postgres tenant_profiles
+wait_for_source "$SRC" fixture_admin profiles
+wait_for_source "$TENANT_SRC" postgres tenant_profiles
+"$REAL_DOCKER" exec -i "$TENANT_SRC" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d tenant_profiles -f - <<'SQL'
+CREATE TABLE schema_migrations (version text PRIMARY KEY);
+INSERT INTO schema_migrations VALUES ('0001_first');
+CREATE TABLE users (id serial PRIMARY KEY);
+INSERT INTO users DEFAULT VALUES;
+CREATE TABLE control_admin_users (id serial PRIMARY KEY);
+SQL
 
 ROLE_SECRET="fixture-role-$RANDOM$RANDOM"
 HASH_VALUE="fixture-hash-$RANDOM$RANDOM"
@@ -195,6 +222,13 @@ pass 'the manifest describes the backup and no password is written or printed'
 grep -qx users_rows=3 "$GOOD/manifest.txt" || fail 'the existing backup changed'
 pass 'an existing backup is not overwritten'
 
+# A tenant: its own namespace, container name, superuser and database.
+SRC="$TENANT_SRC" POD_NAMESPACE=control-plane-fixture POD_CONTAINER=control-postgres DOCKER_LOG="$TMP/backup-docker.log" \
+  "$BASH" "$BACKUP" --context fixture-context --namespace control-plane-fixture \
+  --output-dir "$TMP/tenant" >"$TMP/out" 2>&1 || fail 'backup of a tenant failed'
+grep -qx database=tenant_profiles "$TMP/tenant/manifest.txt" || fail 'the tenant manifest names another database'
+grep -qx superuser=postgres "$TMP/tenant/manifest.txt" || fail 'the tenant manifest names another superuser'
+
 # ── verification ───────────────────────────────────────────────────────────
 case_dir() { # <name>: a private copy of the good backup
   cp -Rp "$GOOD" "$TMP/$1"
@@ -254,7 +288,7 @@ set_manifest "$TMP/bad-roles" roles_sha256 "$(digest "$TMP/bad-roles/roles.sql")
 set_manifest "$TMP/version" server_version 15.8
 
 # Containers start in parallel.
-names='success count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted'
+names='success tenant count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted'
 for name in $names; do
   (
     status=0
@@ -270,8 +304,8 @@ wait
 for name in $names; do
   cp "$TMP/$name.out" "$TMP/out"
   assert_no_secrets "$TMP/out"
-  if [ "$name" = success ]; then
-    [ "$(cat "$TMP/$name.status")" = 0 ] || fail 'verification of a good backup failed'
+  if [ "$name" = success ] || [ "$name" = tenant ]; then
+    [ "$(cat "$TMP/$name.status")" = 0 ] || fail "$name: verification of a good backup failed"
   else
     [ "$(cat "$TMP/$name.status")" != 0 ] || fail "$name: verification reported success"
   fi
@@ -309,7 +343,9 @@ pass 'a backup without the roles file fails verification'
 for name in truncated no-roles; do
   ! grep -q '^run ' "$TMP/$name.docker" 2>/dev/null || fail "$name: a container was started"
 done
-for name in success count truncated-resealed empty-roles bad-roles version interrupted; do
+says tenant 'Verified'
+pass 'a tenant deployment is backed up and verified'
+for name in success tenant count truncated-resealed empty-roles bad-roles version interrupted; do
   assert_removed "$name"
 done
 [ "$(cat "$TMP/interrupted.status")" = 143 ] || fail 'the interrupted run did not report the signal'

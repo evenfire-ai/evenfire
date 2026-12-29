@@ -111,7 +111,7 @@ allows.
 
    ```bash
    pg() {
-     kubectl --context "$KCTX" -n "$NS" exec -i deployment/control-postgres -c postgres -- sh -c "$1"
+     kubectl --context "$KCTX" -n "$NS" exec -i deployment/control-postgres -- sh -c "$1"
    }
 
    # Must print 0. Anything else is not an empty volume: stop.
