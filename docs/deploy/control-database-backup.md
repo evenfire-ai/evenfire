@@ -76,6 +76,26 @@ Use one directory per tenant and per run.
 - **Kubernetes Secrets**, including the database credentials, the connection
   strings and the signing keys. Protect them separately: without them a restored
   database is not enough to run the platform.
+- **The release floor**, the ConfigMap `control-api-release-floor`. It names what
+  every later release must have, and a restore into the same cluster leaves it
+  alone. A new cluster has none. If the backup already holds the newer schema,
+  the [release floor check](production.md#install-order) still refuses an older
+  release there, and the next migration run records the floor again. If the
+  backup is older than that schema, nothing refuses an older release. Keep the
+  recorded value next to the backup (it prints nothing when none is recorded):
+
+  ```bash
+  kubectl --context <kube-context> -n control-plane get configmap control-api-release-floor \
+    --ignore-not-found -o jsonpath='{.data.requiredCapabilities}'
+  ```
+
+  In the new cluster, create it before the first deploy:
+
+  ```bash
+  kubectl --context <new-context> -n control-plane create configmap control-api-release-floor \
+    --from-literal=requiredCapabilities=<recorded value>
+  ```
+
 - **File system volumes**: agent workspaces, Global File System content and
   workflow output.
 - **Other databases on the same server.** The manifest
