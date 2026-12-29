@@ -1146,8 +1146,8 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
               border: '1px solid var(--cu-border)',
             }}
           >
-            No status reported yet — the plugin controller has not yet reconciled this plugin.
-            Redeploy or wait for the next reconciliation cycle.
+            No status reported yet — the plugin controller (workflow-recipes) has not yet reconciled
+            this plugin. Redeploy or wait for the next reconciliation cycle.
           </p>
         )}
 

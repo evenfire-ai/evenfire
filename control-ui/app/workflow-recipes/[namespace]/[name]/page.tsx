@@ -1047,7 +1047,7 @@ function ConditionsTab({ status }: { status: Record<string, unknown> | null }) {
     <div className="cu-card">
       <TablePanelHeader
         title={<>Conditions ({conditions.length})</>}
-        subtitle="Plugin-level signals reported by the plugin controller."
+        subtitle="Plugin-level signals reported by the plugin controller (workflow-recipes)."
       />
       {conditions.length === 0 ? (
         <div className="cu-empty">
