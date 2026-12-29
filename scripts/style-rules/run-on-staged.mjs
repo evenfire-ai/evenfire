@@ -4,7 +4,7 @@
  * Mirrors scripts/prettier/run-on-staged.mjs in shape and behavior.
  */
 import process from 'node:process'
-import { checkFiles, reportAndExitCode, reportFailure, rulesWithoutTypescript } from './check.mjs'
+import { checkFiles, reportAndExitCode, reportFailure, rulesToSkip } from './check.mjs'
 import { compareWithHead, gitPaths } from './comparison.mjs'
 import { noTextDecision } from './no-text-decision.mjs'
 
@@ -14,7 +14,7 @@ function run() {
 
   // Loading typescript takes longer than every other rule together.
   const skippedRuleIds = stagedFiles.some(noTextDecision.applies)
-    ? rulesWithoutTypescript({ required: false })
+    ? rulesToSkip({ required: false })
     : new Set()
   return reportAndExitCode(
     checkFiles(stagedFiles, compareWithHead({ staged: true }), skippedRuleIds)

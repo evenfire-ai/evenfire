@@ -65,9 +65,18 @@ failing test, when that wording is corrected or translated.
 
 It goes by names (`message`, `msg`, `errorText`, `statusText`, names ending in
 `Message`, `ErrorText` or `StatusText`, and `String(err)`) and follows one local
-variable. It does not see text that arrives through a parameter with another
-name or through several variables. Tests, e2e, fixtures, scripts and docs are
-out of scope.
+variable. Tests, e2e, fixtures, scripts and docs are out of scope.
+
+It does not see:
+
+- text that arrives through a parameter with another name, through several
+  variables, or through a variable assigned after its declaration;
+- a renamed destructuring, such as `const { message: text } = err`;
+- a lookup of the text in a list, set or map, such as
+  `['expired', 'gone'].includes(err.message)`;
+- `err['message']`, `err.toString()` or `` `${err}` ``;
+- text passed through a method other than `toLowerCase`, `toUpperCase`, `trim`,
+  `toString`, `slice` or `replace`, such as `split` or `substring`.
 
 To fix it, decide by `status` or `code`. If the error comes from a third party
 that returns no code, add an [exception](#exceptions).
@@ -83,9 +92,12 @@ each `case` counts on its own. There is no baseline file:
   commit or without `typescript`, the step fails. It runs on every pull request
   except those into `main`, where everything `dev` has accumulated would count
   as new, and in the merge queue.
-- The pre-commit hook compares with `HEAD` and, during a merge, also with the
-  incoming branch. Without `typescript` it prints a warning and runs the other
-  rules; run `npm ci` in the repository root to install it.
+- The pre-commit hook compares with `HEAD`. During a merge it skips this rule,
+  because what the incoming branch brings would look new, and leaves it to CI.
+  Without `typescript` it skips it too; run `npm ci` in the repository root to
+  install it. In both cases it says so and runs the other rules.
+  `git merge --squash` and a cherry-pick with conflicts do not count as a merge:
+  there the hook can report cases that come from the other branch.
 
 ## Exceptions
 
@@ -94,9 +106,11 @@ each `case` counts on its own. There is no baseline file:
 if (/too big/i.test(msg)) {
 ```
 
-An exception covers one rule on the next line and works for every rule. It can be
-a `//`, `/* */` or `{/* */}` comment, and in CSS only `/* */`. Exceptions for
-several rules can be stacked. There are no per-file exceptions.
+An exception covers one rule on the next line. It can be a `//`, `/* */` or
+`{/* */}` comment, and in CSS only `/* */`. Exceptions for several rules can be
+stacked. There are no per-file exceptions, so `da-no-new-component-css`, which
+rejects the whole file, does not accept one: add the file to
+`ALLOWED_DESKTOP_CSS` in `rules.mjs` instead.
 
 - The comment starts and ends on a line of its own. With code on that line, it is
   an error and covers nothing.
@@ -104,6 +118,8 @@ several rules can be stacked. There are no per-file exceptions.
   or for a rule that does not exist, is an error.
 - In a `switch`, the exception goes above each `case`, not above the `switch`.
 - An exception that prevents nothing is a warning.
+- An exception on a case that already existed leaves room for one identical copy
+  in the same change, which is not reported.
 
 ## Commands
 
