@@ -333,7 +333,6 @@ const MCP_SERVERS_LIST_SCOPES: RpcScope[] = ['mcp:servers:list']
 // scope is minted). The token is host-bound to the suspended conversation's
 // hostRef, which the user demonstrably has access to.
 const MCP_SERVER_INVOKE_SCOPES: RpcScope[] = ['mcp:server:invoke']
-const DESKTOP_VIEW_SCOPES: RpcScope[] = ['desktop:view']
 const SANDBOX_UI_VIEW_SCOPES: RpcScope[] = ['sandbox:ui:view']
 // hostRefs is required by control-api's RPC token issuance (see
 // `issueRpcAccessToken` — it returns null for empty hostRefs). The
@@ -6819,7 +6818,7 @@ export class AppService {
    * {@link HOST_SESSION_TITLE_SCOPES}). The raw title is never logged. Errors
    * (404 missing/foreign/channel, 400 invalid, 403 access) throw so the renderer
    * can drive the pending-rename queue (§2.5); a bounded refresh-retry mirrors
-   * {@link getDesktopStatus} for the 401/403-missing-scope token-lapse case.
+   * {@link getHostStatus} for the 401/403-missing-scope token-lapse case.
    */
   async renameSession(
     hostRef: string,
@@ -6925,47 +6924,6 @@ export class AppService {
       rpcScopes: meta.scopes,
       rpcHostRefs: meta.hostRefs,
     }
-  }
-
-  async getDesktopStatus(
-    hostRef: string
-  ): Promise<{ hostRef: string; status: string; message?: string }> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) throw new Error('hostRef is required')
-    const rpc = await this.issueRpcTokenForHostRefs(DESKTOP_VIEW_SCOPES, [targetHostRef])
-    try {
-      return await this.rpcClient.getDesktopStatus(rpc.token, targetHostRef)
-    } catch (error) {
-      if (AppService.shouldRefreshRpcToken(error)) {
-        this.rpcTokenManager.clear()
-        const retried = await this.issueRpcTokenForHostRefs(DESKTOP_VIEW_SCOPES, [targetHostRef])
-        return this.rpcClient.getDesktopStatus(retried.token, targetHostRef)
-      }
-      throw error
-    }
-  }
-
-  async openDesktop(
-    hostRef: string,
-    onWindowClosed?: (closedHostRef: string) => void
-  ): Promise<void> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) throw new Error('hostRef is required')
-    const rpc = await this.issueRpcTokenForHostRefs(DESKTOP_VIEW_SCOPES, [targetHostRef])
-    const { openDesktopWindow } = await import('./desktopWindow.js')
-    await openDesktopWindow({
-      hostRef: targetHostRef,
-      jwt: rpc.token,
-      rpcProxyUrl: this.getEffectiveRpcProxyBaseUrl(),
-      onClose: onWindowClosed,
-    })
-  }
-
-  async closeDesktop(hostRef: string): Promise<void> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) throw new Error('hostRef is required')
-    const { closeDesktopWindow } = await import('./desktopWindow.js')
-    closeDesktopWindow(targetHostRef)
   }
 
   // ─── Sandbox UI ───────────────────────────────────────────────────

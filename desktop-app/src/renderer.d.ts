@@ -818,14 +818,6 @@ declare global {
         /** GAP-D1 (§4.5-4): OS resume / screen unlock tick — reconcile in-flight chats. */
         onResume: (callback: () => void) => () => void
       }
-      desktop: {
-        openWindow: (args: { hostRef: string }) => Promise<void>
-        closeWindow: (args: { hostRef: string }) => Promise<void>
-        getStatus: (args: {
-          hostRef: string
-        }) => Promise<{ hostRef: string; status: string; message?: string }>
-        onWindowClosed: (callback: (args: { hostRef: string }) => void) => () => void
-      }
       workflows: {
         list: () => Promise<WorkflowRecipeListResult>
         read: (ns: string, name: string) => Promise<unknown>
