@@ -4,6 +4,7 @@ import * as k8s from '@kubernetes/client-node'
 import { readFileSync } from 'node:fs'
 import { type Server, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { pino } from 'pino'
 import request from 'supertest'
 import { config } from '../src/config.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
@@ -47,6 +48,9 @@ const CHANNEL = `/apis/clerum.io/v1alpha1/namespaces/${NS}/communicationchannels
 const CHANNELS = CHANNEL.slice(0, -'/sales'.length)
 const SECRET = `/api/v1/namespaces/${NS}/secrets/cc-sales-credentials`
 const SECRETS = SECRET.slice(0, -'/cc-sales-credentials'.length)
+
+/** A header of every apiserver answer, which must not reach a log. */
+const AUDIT_ID = 'fixture-audit-id'
 
 /** The metav1.Status of the apiserver for a refused call. */
 function status(code: number, reason: string, message: string): Answer {
@@ -107,6 +111,8 @@ const TELEGRAM_KEY = { 'telegram-bot-token': 'fixture-token' }
 /** The answers of the apiserver by `METHOD path`; a list is used up in order. */
 let answers: Record<string, Answer | Answer[]>
 let calls: string[]
+/** The lines that the requests logged, as written. */
+let logged: string[]
 let server: Server
 let gateway: K8sGateway
 
@@ -121,7 +127,7 @@ beforeAll(async () => {
       res.writeHead(500).end(`unexpected ${call}`)
       return
     }
-    res.writeHead(answer.status, { 'content-type': 'application/json' })
+    res.writeHead(answer.status, { 'content-type': 'application/json', 'audit-id': AUDIT_ID })
     res.end(JSON.stringify(answer.body))
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -160,12 +166,17 @@ afterAll(async () => {
 beforeEach(() => {
   answers = {}
   calls = []
+  logged = []
   pendingDesktopInvitation.mockReset().mockResolvedValue(null)
 })
 
 function app(): express.Express {
   const instance = express()
   instance.use(correlationIdMiddleware)
+  instance.use((req, _res, next) => {
+    req.log = pino({ base: null, timestamp: false }, { write: line => void logged.push(line) })
+    next()
+  })
   instance.use(express.json())
   instance.use((req: UiAuthedRequest, _res, next) => {
     req.adminAuth = { sub: 'admin-id' } as UiAuthedRequest['adminAuth']
@@ -333,6 +344,29 @@ describe('the channel refusals that carry a code', () => {
     const res = await send()
     expect({ status: res.status, body: res.body }).toEqual(contract.communicationChannel[name])
     expect(calls.filter(call => !call.startsWith('GET '))).toEqual([])
+  })
+
+  it('logs what the global handler logs for the same error, plus the code', async () => {
+    const correlationId = '11111111-1111-4111-8111-111111111111'
+    const send = async (save: () => request.Test) => {
+      logged = []
+      const res = await save().set('x-correlation-id', correlationId)
+      expect(res.status).toBe(409)
+      expect(logged).toHaveLength(1)
+      return logged[0]!
+    }
+    answers = { [`GET ${CHANNEL}`]: channel(TELEGRAM), [`POST ${SECRETS}`]: secretExists }
+    // The same refused create of a Secret: this route leaves it to the global handler.
+    const global = await send(saveCredentials)
+    const coded = await send(() => create({ spec: TELEGRAM, credentials: TELEGRAM_KEY }))
+
+    expect(JSON.parse(global)).toMatchObject({ event: 'forwarded_client_error', correlationId })
+    expect(JSON.parse(coded)).toEqual({
+      ...JSON.parse(global),
+      code: 'communication_channel_name_taken',
+    })
+    expect(coded).not.toContain(AUDIT_ID)
+    expect(coded).not.toContain('metadata')
   })
 
   it('has a save for every refusal of the contract', () => {
