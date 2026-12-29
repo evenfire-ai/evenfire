@@ -17,7 +17,6 @@ import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
 import { initDb } from '../src/db.js'
-import { createUserSession } from '../src/services/auth/userSessionService.js'
 import { setTeamAgents } from '../src/services/directory/agentAccess.js'
 import { softDeleteMember } from '../src/services/directory/membership.js'
 import { listSessionCatalogPage } from '../src/services/sessionCatalog/readService.js'
@@ -27,7 +26,9 @@ import {
   REACHED_UNION_HOSTS,
   type TeamUnionUser,
   UNION_HOSTS,
+  UNION_SESSIONS,
   issueV1Session,
+  issueV2Session,
   seedTeamUnionUser,
 } from './fixtures/teamUnionUser.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
@@ -61,18 +62,6 @@ vi.mock('../src/db.js', async () => {
     rateLimitPool: pool,
     withTransaction: (work: Parameters<typeof actual.withTransaction>[0]) =>
       actual.withTransaction(work, current()),
-  }
-})
-
-// V2 sessions are not accepted by default yet; the rest is the real resolved policy.
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => {
-  const actual =
-    await importOriginal<typeof import('../src/services/access/userAccessRuntimePolicy.js')>()
-  return {
-    ...actual,
-    resolveEffectiveUserAccessPolicy: async (
-      ...args: Parameters<typeof actual.resolveEffectiveUserAccessPolicy>
-    ) => ({ ...(await actual.resolveEffectiveUserAccessPolicy(...args)), acceptV2: true }),
   }
 })
 
@@ -148,23 +137,6 @@ describeRealPostgres('session catalog of every Host the user enters (real Postgr
     return user
   }
 
-  const issueV2Session = async (user: TeamUnionUser) =>
-    (
-      await createUserSession({
-        userId: user.userId,
-        email: user.email,
-        authenticationMethods: ['pwd'],
-      })
-    ).token
-
-  const SESSIONS: Record<string, (user: TeamUnionUser) => Promise<string>> = {
-    'a V1 session of team A': user => issueV1Session(user, user.teamA),
-    'a V1 session of team B': user => issueV1Session(user, user.teamB),
-    'a V1 session of the team they left': user => issueV1Session(user, user.teamC),
-    'a V1 session without a team': user => issueV1Session(user, null),
-    'a V2 session': issueV2Session,
-  }
-
   function list(user: TeamUnionUser, sessionToken: string, query: Record<string, string> = {}) {
     return request(app)
       .get(`/api/v1/external/users/${user.userId}/sessions`)
@@ -185,11 +157,11 @@ describeRealPostgres('session catalog of every Host the user enters (real Postgr
     return { hosts: parsed.items.map(item => item.agent), nextCursor: parsed.nextCursor }
   }
 
-  it.each(Object.keys(SESSIONS))(
+  it.each(Object.keys(UNION_SESSIONS))(
     '%s lists the direct Host and those of every active team, without Kubernetes',
     async name => {
       const user = await seedCatalogUser()
-      const sessionToken = await SESSIONS[name]!(user)
+      const sessionToken = await UNION_SESSIONS[name]!(user)
       const kubernetesReads = kube.requests.length
 
       expect(pageOf(await list(user, sessionToken)).hosts).toEqual(REACHED_UNION_HOSTS)
@@ -220,7 +192,7 @@ describeRealPostgres('session catalog of every Host the user enters (real Postgr
       'a V1 session without a team',
     ]) {
       const page = pageOf(
-        await list(user, await SESSIONS[name]!(user), {
+        await list(user, await UNION_SESSIONS[name]!(user), {
           limit: '1',
           ...(cursor === undefined ? {} : { cursor }),
         })

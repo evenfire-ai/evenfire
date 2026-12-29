@@ -793,11 +793,11 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       return value
     }
 
-    function token(forUser = userId, teamId: string | null = null) {
+    function token(forUser = userId) {
       return signExternalSessionToken({
         userId: forUser,
         email: `${forUser}@fixture.test`,
-        teamId,
+        teamId: null,
         role: 'member',
         authGeneration: 1,
       })

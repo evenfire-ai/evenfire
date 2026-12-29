@@ -1,5 +1,12 @@
 import type { DbClient } from '../../db.js'
 import { isCanonicalUuid, isValidK8sName } from './brokerHostBinding.js'
+import {
+  ACTIVE_USER,
+  type GrantTables,
+  directGrants,
+  reachedByUserSql,
+  teamGrants,
+} from './membershipGrants.js'
 
 /** The ways a user enters a Host: assigned directly, and through each of their teams. */
 export interface HostAccess {
@@ -8,14 +15,11 @@ export interface HostAccess {
   teams: Array<{ teamId: string }>
 }
 
-// The whole rule, shared by the two queries below so that they cannot differ:
-// who counts as a user, and which grants of theirs count.
-const ACTIVE_USER = `users u WHERE u.id = $1::uuid AND u.lifecycle_state = 'active'`
-const DIRECT_GRANTS = 'user_agents ua WHERE ua.user_id = u.id'
-const TEAM_GRANTS = `team_members tm
-             JOIN team_agents ta ON ta.team_id = tm.team_id
-            WHERE tm.user_id = u.id
-              AND tm.status = 'active'`
+const HOST_GRANTS: GrantTables = {
+  user: 'user_agents',
+  team: 'team_agents',
+  resource: 'agent_name',
+}
 
 // A returned row only means the user is active, not that they have access: never
 // decide by row count, `isHostAccessAllowed` is the decision.
@@ -26,12 +30,12 @@ const TEAM_GRANTS = `team_members tm
 // `created_at`. It is resolved here because a JS Date drops the microseconds.
 export const HOST_ACCESS_SQL = `
   SELECT EXISTS (
-           SELECT 1 FROM ${DIRECT_GRANTS} AND ua.agent_name = $2
+           SELECT 1 FROM ${directGrants(HOST_GRANTS)} AND direct.agent_name = $2
          ) AS direct,
          ARRAY(
            SELECT tm.team_id::text
-             FROM ${TEAM_GRANTS}
-              AND ta.agent_name = $2
+             FROM ${teamGrants(HOST_GRANTS)}
+              AND via_team.agent_name = $2
             ORDER BY tm.created_at, tm.team_id
          ) AS team_ids
     FROM ${ACTIVE_USER}`
@@ -43,14 +47,7 @@ export const HOST_ACCESS_SQL = `
  * itself. It does not authenticate either, and Hosts that no longer exist in
  * Kubernetes are listed too.
  */
-export const HOSTS_OF_USER_SQL = `
-  SELECT granted.agent_name
-    FROM (SELECT u.id FROM ${ACTIVE_USER}) u
-   CROSS JOIN LATERAL (
-           SELECT ua.agent_name FROM ${DIRECT_GRANTS}
-           UNION
-           SELECT ta.agent_name FROM ${TEAM_GRANTS}
-         ) granted`
+export const HOSTS_OF_USER_SQL = reachedByUserSql(HOST_GRANTS)
 
 /**
  * How `userId` enters the Host named `hostRef`. This does not authenticate:

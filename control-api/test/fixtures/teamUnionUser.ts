@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import type { DbClient } from '../../src/db.js'
 import { resolveEffectiveUserAccessPolicy } from '../../src/services/access/userAccessRuntimePolicy.js'
 import { issueExternalUserSession } from '../../src/services/auth/externalSessionIssuance.js'
+import { createUserSession } from '../../src/services/auth/userSessionService.js'
 import { setTeamAgents } from '../../src/services/directory/agentAccess.js'
+import { setTeamContexts } from '../../src/services/directory/contextAccess.js'
 import { addMemberToTeam, softDeleteMember } from '../../src/services/directory/membership.js'
 import { createTeamForUser } from '../../src/services/directory/teams.js'
 import { seedActiveMember } from './contextAllowlist.js'
@@ -24,6 +26,17 @@ export const REACHED_UNION_HOSTS: readonly string[] = [
   UNION_HOSTS.bothTeams,
 ]
 
+/** The same for Contexts, plus one granted directly that no longer exists in Kubernetes. */
+export const UNION_CONTEXTS = {
+  direct: 'ctx-direct',
+  teamA: 'ctx-team-a',
+  teamB: 'ctx-team-b',
+  bothTeams: 'ctx-both-teams',
+  formerTeam: 'ctx-former-team',
+  none: 'ctx-none',
+  directButDeleted: 'ctx-deleted',
+} as const
+
 export interface TeamUnionUser {
   userId: string
   email: string
@@ -34,24 +47,34 @@ export interface TeamUnionUser {
 
 /**
  * Real-Postgres seed: a user active in teams A and B and removed from team C,
- * with one direct grant, written by the production writers. Requires the
+ * with direct grants, on Hosts and on Contexts, written by the production writers. Requires the
  * suite's db mock to route `pool` and `withTransaction` to the test database.
  */
 export async function seedTeamUnionUser(
   db: Pick<DbClient, 'query'>,
   operator: string
 ): Promise<TeamUnionUser> {
-  const userId = await seedActiveMember(db, { agents: [UNION_HOSTS.direct] })
+  const userId = await seedActiveMember(db, {
+    agents: [UNION_HOSTS.direct],
+    contexts: [UNION_CONTEXTS.direct, UNION_CONTEXTS.directButDeleted],
+  })
   const owner = await seedActiveMember(db, {})
-  const team = async (hosts: string[]) => {
+  const team = async (hosts: string[], contexts: string[]) => {
     const { id } = await createTeamForUser(owner, `team-${randomUUID()}`)
     await addMemberToTeam(id, userId, operator)
     await setTeamAgents(id, hosts, operator)
+    await setTeamContexts(id, contexts, operator)
     return id
   }
-  const teamA = await team([UNION_HOSTS.teamA, UNION_HOSTS.bothTeams])
-  const teamB = await team([UNION_HOSTS.teamB, UNION_HOSTS.bothTeams])
-  const teamC = await team([UNION_HOSTS.formerTeam])
+  const teamA = await team(
+    [UNION_HOSTS.teamA, UNION_HOSTS.bothTeams],
+    [UNION_CONTEXTS.teamA, UNION_CONTEXTS.bothTeams]
+  )
+  const teamB = await team(
+    [UNION_HOSTS.teamB, UNION_HOSTS.bothTeams],
+    [UNION_CONTEXTS.teamB, UNION_CONTEXTS.bothTeams]
+  )
+  const teamC = await team([UNION_HOSTS.formerTeam], [UNION_CONTEXTS.formerTeam])
   await softDeleteMember(teamC, userId, operator)
   const { rows } = await db.query('SELECT email FROM users WHERE id = $1', [userId])
   return { userId, email: (rows[0] as { email: string }).email, teamA, teamB, teamC }
@@ -74,4 +97,24 @@ export async function issueV1Session(
     { policy: await resolveEffectiveUserAccessPolicy() }
   )
   return token
+}
+
+export async function issueV2Session(
+  user: Pick<TeamUnionUser, 'userId' | 'email'>
+): Promise<string> {
+  const { token } = await createUserSession({
+    userId: user.userId,
+    email: user.email,
+    authenticationMethods: ['pwd'],
+  })
+  return token
+}
+
+/** Every kind of session the user can hold, from the production issuers. */
+export const UNION_SESSIONS: Record<string, (user: TeamUnionUser) => Promise<string>> = {
+  'a V1 session of team A': user => issueV1Session(user, user.teamA),
+  'a V1 session of team B': user => issueV1Session(user, user.teamB),
+  'a V1 session of the team they left': user => issueV1Session(user, user.teamC),
+  'a V1 session without a team': user => issueV1Session(user, null),
+  'a V2 session': issueV2Session,
 }

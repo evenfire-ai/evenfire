@@ -55,23 +55,37 @@ const isK8sName = (name: string) =>
 
 const NO_ACCESS: HostAccess = { direct: false, teams: [] }
 
+/**
+ * The part of the rule that does not depend on what is granted: how `userId`
+ * reaches something granted to the users and the teams of `grantedTo`.
+ */
+export function referenceAccess(
+  state: Pick<HostAccessState, 'users' | 'memberships'>,
+  userId: string,
+  grantedTo: { users: string[]; teams: string[] }
+): HostAccess {
+  if (!UUID_RE.test(userId)) return NO_ACCESS
+  const id = userId.toLowerCase()
+  if (!state.users.some(user => user.id === id && user.lifecycle === 'active')) return NO_ACCESS
+  return {
+    direct: grantedTo.users.includes(id),
+    teams: state.memberships
+      .filter(m => m.userId === id && m.status === 'active' && grantedTo.teams.includes(m.teamId))
+      .sort((a, b) => a.joinedAtUs - b.joinedAtUs || (a.teamId < b.teamId ? -1 : 1))
+      .map(m => ({ teamId: m.teamId })),
+  }
+}
+
 export function referenceHostAccess(
   state: HostAccessState,
   userId: string,
   hostRef: string
 ): HostAccess {
-  if (!UUID_RE.test(userId) || !isK8sName(hostRef)) return NO_ACCESS
-  const id = userId.toLowerCase()
-  if (!state.users.some(user => user.id === id && user.lifecycle === 'active')) return NO_ACCESS
-  const teamHasHost = (teamId: string) =>
-    state.teamAgents.some(grant => grant.teamId === teamId && grant.agentName === hostRef)
-  return {
-    direct: state.userAgents.some(grant => grant.userId === id && grant.agentName === hostRef),
-    teams: state.memberships
-      .filter(m => m.userId === id && m.status === 'active' && teamHasHost(m.teamId))
-      .sort((a, b) => a.joinedAtUs - b.joinedAtUs || (a.teamId < b.teamId ? -1 : 1))
-      .map(m => ({ teamId: m.teamId })),
-  }
+  if (!isK8sName(hostRef)) return NO_ACCESS
+  return referenceAccess(state, userId, {
+    users: state.userAgents.filter(g => g.agentName === hostRef).map(g => g.userId),
+    teams: state.teamAgents.filter(g => g.agentName === hostRef).map(g => g.teamId),
+  })
 }
 
 /** Every Host of `state` that `userId` enters. */
@@ -103,7 +117,7 @@ export function hostAccessQueryResult(
 }
 
 export const HOST = 'agent-host'
-const SIBLING_HOST = 'agent-host-2'
+export const SIBLING_HOST = 'agent-host-2'
 export const HOSTS = [HOST, SIBLING_HOST] as const
 
 // Ties, differences below a millisecond and differences above it.
@@ -154,7 +168,7 @@ export const hostAccessStateArb: fc.Arbitrary<HostAccessState> = fc
 
 const USER = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
 const OTHER_USER = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e02'
-const UNKNOWN_USER = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1eff'
+export const UNKNOWN_USER = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1eff'
 const TEAM_A = 'a1111111-1111-4111-8111-111111111111'
 const TEAM_B = 'b2222222-2222-4222-8222-222222222222'
 const TEAM_C = 'c3333333-3333-4333-8333-333333333333'
