@@ -488,8 +488,8 @@ volume](#go-back-to-the-old-volume).
 7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
    replica counts, then the host-context-controller. Check that you can sign in,
    repeat the removals, password changes and revocations made after the backup,
-   and only then open access and turn automatic deploys on again. Delete the old
-   volume when the restore is confirmed.
+   and only then open access and turn automatic deploys on again. When the restore
+   is confirmed, [delete the old volume](#delete-a-kept-volume).
 
 ### Go back to the old volume
 
@@ -607,3 +607,35 @@ restore is only there.
 6. Start the platform with [steps 5 to 7 of the restore](#restore-for-real). In step 7
    there is nothing to repeat, because the old database still has every change. The
    volume that is left over is now the new one.
+
+### Delete a kept volume
+
+Each run of step 2 keeps a volume, and so does going back. It holds account data and
+password hashes. With `Retain`, `kubectl delete pv` alone would leave the disk behind,
+so let the cluster delete both. **This cannot be undone.** Do it for each volume that
+the list in [Go back to the old volume](#go-back-to-the-old-volume) shows as
+`Released`, and only when you are sure that you do not need it any more.
+
+Run the last block of step 2 again first, in the same terminal: without its `OK` the
+block below does nothing. Then set the name:
+
+```bash
+DELETE_PV='<name of the volume to delete>'
+```
+
+```bash
+{
+  : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${DELETE_PV:?set it first}"
+  FOUND=$(kubectl --context "$KCTX" get pv "$DELETE_PV" \
+    -o jsonpath='{.status.phase} {.spec.claimRef.namespace}/{.spec.claimRef.name}')
+  if [ "$OWN_PLACE" = "yes $KCTX/$NS" ] && [ "$FOUND" = "Released $NS/control-postgres-data" ]; then
+    kubectl --context "$KCTX" patch pv "$DELETE_PV" \
+      -p '{"spec": {"persistentVolumeReclaimPolicy": "Delete"}}'
+  else
+    echo "STOP: nothing was changed. Volume: '$FOUND', own place: $OWN_PLACE"
+  fi
+}
+```
+
+It worked when the list no longer shows the volume. If it stays there as `Failed`,
+delete the disk at your storage provider, then the volume with `kubectl delete pv`.
