@@ -409,13 +409,16 @@ function buildSemanticModel(
   id: string,
   displayed: string,
   representation: 'markdown' | 'plain',
-  reader: MarkdownReader
+  reader: MarkdownReader,
+  fallbackOnFailure: boolean
 ): ChatMessageSemanticModel {
   if (representation === 'plain') return buildModelOf(id, displayed, 'plain', plainTree(displayed))
   try {
     return buildModelOf(id, displayed, 'markdown', parseMarkdown(reader, displayed))
-  } catch {
-    // Nesting deep enough to exhaust the stack must not break the whole chat.
+  } catch (error) {
+    // Chat replies rethrow so ChatSemanticFailureOwner can isolate one failed
+    // message. File previews keep a plain fallback when the worker cannot draw.
+    if (!fallbackOnFailure) throw error
     return buildModelOf(id, displayed, 'plain', unreadMarkdownTree(displayed))
   }
 }
@@ -457,11 +460,11 @@ export function buildChatMessageSemanticModel(message: AgentChatMessage): ChatMe
     representation === 'plain' && message.role === 'user'
       ? parseChatMessageDisplay(message.content).content
       : message.content
-  return buildSemanticModel(message.id, displayed, representation, chatReplyReader)
+  return buildSemanticModel(message.id, displayed, representation, chatReplyReader, false)
 }
 
 export function buildMarkdownDocumentModel(id: string, markdown: string): ChatMessageSemanticModel {
-  return buildSemanticModel(id, markdown, 'markdown', markdownDocumentReader)
+  return buildSemanticModel(id, markdown, 'markdown', markdownDocumentReader, true)
 }
 
 let loadedModels = new Map<string, ChatMessageSemanticModel>()
