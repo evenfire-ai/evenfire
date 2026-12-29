@@ -370,14 +370,20 @@ describe('canonical keys', () => {
 })
 
 describe('gfs_watch_cmd schema', () => {
-  const cmdArb: fc.Arbitrary<WatchCmd> = fc.record({
-    c: hexString(32),
-    s: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
-    u: hexString(32).map(h => uuidOf(h as Rid32)),
-    g: fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
-    r: hexString(32).map(h => uuidOf(h as Rid32)),
-    keys: keySetArb.map(keys => parseKeys(keys)!),
-  })
+  const uuidArb = hexString(32).map(h => uuidOf(h as Rid32))
+  const versionArb = fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER })
+  const cmdArb: fc.Arbitrary<WatchCmd> = fc
+    .tuple(
+      fc.record({
+        c: hexString(32),
+        s: versionArb,
+        u: uuidArb,
+        r: uuidArb,
+        keys: keySetArb.map(keys => parseKeys(keys)!),
+      }),
+      fc.oneof(fc.record({ g: versionArb }), fc.record({ sid: uuidArb, sv: versionArb }))
+    )
+    .map(([command, session]) => ({ ...command, ...session }))
 
   it('parses back exactly what its producer serialized', () => {
     fc.assert(
@@ -400,7 +406,8 @@ describe('gfs_watch_cmd schema', () => {
       c: 'f'.repeat(32),
       s: Number.MAX_SAFE_INTEGER,
       u: uuidFromHex('a'.repeat(32)) as WatchCmd['u'],
-      g: Number.MAX_SAFE_INTEGER,
+      sid: uuidFromHex('c'.repeat(32)) as WatchCmd['u'],
+      sv: Number.MAX_SAFE_INTEGER,
       r: uuidFromHex('b'.repeat(32)) as WatchCmd['r'],
       keys,
     })
@@ -431,6 +438,34 @@ describe('gfs_watch_cmd schema', () => {
       keys: new Set(),
     })
     expect(parsed).not.toHaveProperty('t')
+  })
+
+  it('takes the identity of exactly one session contract', () => {
+    const v1 = { g: 2 }
+    const v2 = { sid: uuidFromHex('e'.repeat(32)), sv: 3 }
+    const command = {
+      c: 'a'.repeat(32),
+      s: 1,
+      u: uuidFromHex('a'.repeat(32)),
+      r: uuidFromHex('b'.repeat(32)),
+      k: {},
+    }
+    const parse = (session: object) => parseWatchCmd(JSON.stringify({ ...command, ...session }))
+    expect(parse(v1)).toMatchObject(v1)
+    expect(parse(v2)).toMatchObject(v2)
+    for (const session of [
+      {},
+      { ...v1, ...v2 },
+      { ...v1, sid: v2.sid },
+      { ...v1, sv: v2.sv },
+      { ...v2, g: null },
+      { sid: v2.sid },
+      { sv: v2.sv },
+      { ...v2, sv: 0 },
+      { ...v2, sid: 'not-a-uuid' },
+    ]) {
+      expect(parse(session), JSON.stringify(session)).toBeNull()
+    }
   })
 
   it('rejects every malformed field and never throws', () => {

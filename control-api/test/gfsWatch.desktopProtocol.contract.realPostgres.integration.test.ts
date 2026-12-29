@@ -341,20 +341,20 @@ describeRealPostgres('GFS watch wire contract: real producer, desktop parser', (
       },
       { policy: v2Policy }
     )
-    for (const method of ['GET', 'PUT'] as const) {
-      expectDesktopDecodesError(
-        await fail(
-          request(
-            url,
-            method,
-            { 'x-user-session-token': v2.token },
-            method === 'PUT' ? putBody : undefined
-          )
-        ),
-        409,
-        'session_contract_unsupported'
-      )
-    }
+    // A V2 session opens and commands like a V1 one: no code of its own reaches the desktop.
+    const v2Stream = await open(url, { token: v2.token } as TestUser, [])
+    const v2Ready = JSON.parse(await v2Stream.waitLine('ready')) as { connId: string }
+    const v2Put = await request(
+      url,
+      'PUT',
+      { 'x-user-session-token': v2.token },
+      { ...putBody, connId: v2Ready.connId }
+    )
+    expect('status' in v2Put && v2Put.status).toBe(202)
+    for (const line of v2Stream.lines) expectDesktopParsesEveryField(line)
+    // With no stream left, the users created below arm no authorization window.
+    v2Stream.close()
+    await b!.settle(() => b!.registry.state.byConnId.size === 0)
 
     const minPolicy = await policyWith({
       enforceMinimumClient: true,

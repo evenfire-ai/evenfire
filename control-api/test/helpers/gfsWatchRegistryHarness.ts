@@ -2,7 +2,7 @@ import { createPublicKey, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { Pool } from 'pg'
+import { Client, type ClientConfig, Pool } from 'pg'
 import { ok, toResponse } from '../../../gfs-controller/src/api/envelope.js'
 import { GfsError } from '../../../gfs-controller/src/api/errors.js'
 import { statResource } from '../../../gfs-controller/src/api/read.js'
@@ -10,7 +10,10 @@ import { loadVerificationKey } from '../../../gfs-controller/src/auth/keys.js'
 import { verifyGfsToken } from '../../../gfs-controller/src/auth/verify.js'
 import { PgResourceStore } from '../../../gfs-controller/src/db/resourceStore.js'
 import type { GfsKey, Rid32, Uuid } from '../../src/services/gfsWatch/keys.js'
-import { LISTENER_CLIENT_OPTIONS } from '../../src/services/gfsWatch/listener.js'
+import {
+  LISTENER_CLIENT_OPTIONS,
+  type ListenerClient,
+} from '../../src/services/gfsWatch/listener.js'
 import type {
   GfsWatchRegistry,
   GfsWatchRegistryDeps,
@@ -29,7 +32,7 @@ import { endPoolAndWaitForClients } from './realPostgresTeardown.js'
 // Shared real stack for the GFS watch registry tests:
 // - a fresh database migrated by the real initDb, so gfs_resources carries the
 //   real gfs_resource_changed trigger and every NOTIFY comes from it;
-// - V1 sessions issued and authenticated by the production producers;
+// - V1 and V2 sessions issued, renewed and authenticated by the production producers;
 // - read tokens minted by the real mint, revalidated against the database;
 // - the real readGfsc against a stand-in gfsc that verifies the token with
 //   gfsc's own verifier and answers with gfsc's own envelope (`ok`,
@@ -239,7 +242,26 @@ export type TestUser = {
   authenticate(): Promise<AuthenticatedSession>
 }
 
+/** A V2 session of a user, holding the token its last renewal returned. */
+export type TestV2Session = TestUser & { sid: Uuid }
+
+/** Thrown by `authenticate` when the session is refused, as the route's 401 would be. */
+class SessionRefused extends Error {}
+
+/**
+ * The LISTEN connection, whose notifications a test can keep back. They stay in commit order: once
+ * one is kept, every later one waits behind it, the listener's own ping included.
+ */
+export type NotificationTap = {
+  hold(): void
+  /** Hands over the oldest `n` kept notifications; with none left, later ones pass again. */
+  deliver(n?: number): void
+  kept(): number
+  holding(): boolean
+}
+
 export type BuiltRegistry = {
+  notifications: NotificationTap
   registry: GfsWatchRegistry
   clock: VirtualWatchClock
   gates: {
@@ -307,6 +329,7 @@ export async function createRegistryHarness(adminUrl: string) {
   const authnModule = await import('../../src/services/auth/externalSessionAuthentication.js')
   const issuance = await import('../../src/services/auth/externalSessionIssuance.js')
   const userSessions = await import('../../src/services/auth/userSessionService.js')
+  const tokenModule = await import('../../src/utils/auth/userSessionV2Token.js')
   const schemas = await import('../../src/services/gfsWatch/notifySchemas.js')
   const metrics = await import('../../src/observability/metrics.js')
 
@@ -573,8 +596,8 @@ export async function createRegistryHarness(adminUrl: string) {
     `${retirementActor}@example.test`,
   ])
   const lifecycle = {
-    /** Retired with operator-link history, physically deleted without it. */
-    async retire(userId: string) {
+    /** Retired with operator-link history or `keepRow`, physically deleted without them. */
+    async retire(userId: string, keepRow = false) {
       return dbModule.withTransaction(db =>
         usersModule.retireDesktopUser(
           { kind: 'platform_user', desktopUserId: retirementActor },
@@ -582,7 +605,7 @@ export async function createRegistryHarness(adminUrl: string) {
           'gfs watch test',
           `gfs-watch-${randomUUID()}`,
           `gfs-watch-${randomUUID()}`,
-          { db }
+          { db, retainWithoutLinkHistory: keepRow }
         )
       )
     },
@@ -648,6 +671,13 @@ export async function createRegistryHarness(adminUrl: string) {
     return issueSession(userId, teamId)
   }
 
+  async function authenticateToken(token: string): Promise<AuthenticatedSession> {
+    const a = await authnModule.authenticateExternalUserSession(token, { purpose: 'protected' })
+    if (a.status !== 'authenticated')
+      throw new SessionRefused(`session did not authenticate: ${a.status}`)
+    return a as AuthenticatedSession
+  }
+
   /** A V1 session for the user's current authorization generation. */
   async function issueSession(userId: Uuid, teamId: string): Promise<TestUser> {
     const token = (
@@ -667,17 +697,77 @@ export async function createRegistryHarness(adminUrl: string) {
       userId,
       teamId,
       token,
-      async authenticate() {
-        const a = await authnModule.authenticateExternalUserSession(token, { purpose: 'protected' })
-        if (a.status !== 'authenticated')
-          throw new Error(`session did not authenticate: ${a.status}`)
-        return a as AuthenticatedSession
-      },
+      authenticate: () => authenticateToken(token),
     }
+  }
+
+  const v2 = {
+    async issue(user: Pick<TestUser, 'userId' | 'teamId'>): Promise<TestV2Session> {
+      const out = await userSessions.createUserSession({
+        userId: user.userId,
+        email: `${user.userId}@example.test`,
+        authenticationMethods: ['pwd'],
+      })
+      const session: TestV2Session = {
+        userId: user.userId,
+        teamId: user.teamId,
+        sid: out.identity.sid as Uuid,
+        token: out.token,
+        authenticate: () => authenticateToken(session.token),
+      }
+      return session
+    },
+    /** Renews the session; `overlapOver` also ends the overlap of the token it replaces. */
+    async rotate(session: TestV2Session, overlapOver: boolean): Promise<void> {
+      const out = await userSessions.renewUserSession(
+        tokenModule.verifyUserSessionV2Token(session.token)!
+      )
+      if (!('token' in out)) throw new Error(`renewal refused: ${JSON.stringify(out)}`)
+      session.token = out.token
+      if (overlapOver) {
+        await writer.query(
+          `UPDATE external_user_sessions
+              SET prior_jti_expires_at = prior_jti_expires_at - interval '20 seconds'
+            WHERE sid = $1`,
+          [session.sid]
+        )
+      }
+    },
+    /** Ends this one session, which emits no session hint. */
+    async end(session: TestV2Session, reason: 'logout' | 'revoked'): Promise<void> {
+      await userSessions.revokeUserSession(session.userId, session.sid, reason)
+    },
+    /** The same session holding its token with only `seconds` left, signed by the real signer. */
+    expiringIn(session: TestV2Session, seconds: number): TestUser & { exp: number } {
+      const c = tokenModule.verifyUserSessionV2Token(session.token)!
+      const iat = Math.floor(Date.now() / 1000) - tokenModule.USER_SESSION_V2_TTL_SECONDS + seconds
+      const token = tokenModule.signUserSessionV2Token(
+        {
+          sub: c.sub,
+          sid: c.sid,
+          jti: c.jti,
+          sv: c.sv,
+          email: c.email,
+          auth_time: iat,
+          amr: c.amr,
+        },
+        iat
+      )
+      return {
+        userId: session.userId,
+        teamId: session.teamId,
+        token,
+        exp: iat + tokenModule.USER_SESSION_V2_TTL_SECONDS,
+        authenticate: () => authenticateToken(token),
+      }
+    },
   }
 
   /** The same user, signed in again after a lifecycle write moved its generation. */
   const reissue = (user: TestUser) => issueSession(user.userId, user.teamId)
+
+  /** The registries built and not stopped. */
+  const running = new Set<BuiltRegistry>()
 
   async function invalidCount(channel: string): Promise<number> {
     const { values } = await metrics.gfsWatchNotifyInvalidTotal.get()
@@ -685,14 +775,16 @@ export async function createRegistryHarness(adminUrl: string) {
   }
 
   /**
-   * NOTIFYs reach a listener in commit order, so once an invalid ping sent
-   * after a write has been counted, every NOTIFY of that write was dispatched.
+   * NOTIFYs reach a listener in commit order, so once every connected registry
+   * has counted an invalid ping sent after a write, every NOTIFY of that write
+   * was dispatched.
    */
   async function barrier(): Promise<void> {
     const before = await invalidCount('gfs_watch_ping')
+    const listeners = Math.max(1, [...running].filter(b => b.registry.listenerReady()).length)
     await writer.query(`SELECT pg_notify('gfs_watch_ping', 'barrier')`)
     for (let i = 0; i < 500; i += 1) {
-      if ((await invalidCount('gfs_watch_ping')) > before) return
+      if ((await invalidCount('gfs_watch_ping')) >= before + listeners) return
       await sleep(2)
     }
     throw new Error('NOTIFY barrier not delivered')
@@ -723,12 +815,99 @@ export async function createRegistryHarness(adminUrl: string) {
     await barrier()
   }
 
+  /** A command no route can send: NOTIFY needs no privilege, so its payload may be anything. */
+  async function notifyForgedCmd(payload: Record<string, unknown>): Promise<void> {
+    await writer.query('SELECT pg_notify($1, $2)', [
+      schemas.GFS_WATCH_CMD_CHANNEL,
+      JSON.stringify(payload),
+    ])
+    await barrier()
+  }
+
   const built: BuiltRegistry[] = []
 
-  async function build(
-    overrides: Partial<GfsWatchRegistryDeps> & { permits?: number } = {}
-  ): Promise<BuiltRegistry> {
-    const clock = createVirtualWatchClock({ random: () => 0.5 })
+  /**
+   * The real PUT route on its own app: whichever replica receives a command authenticates the
+   * session it carries and routes it by NOTIFY. `beforeNotify` runs between the two.
+   */
+  async function mountPut() {
+    const routes = await import('../../src/routes/external/gfsWatch.routes.js')
+    const express = (await import('express')).default
+    let beforeNotify: (() => Promise<void>) | null = null
+    // The suite sends more commands per minute than one address may.
+    configModule.config.externalGfsIngressRlPerMin = 1e9
+    const app = express()
+    app.use(express.json())
+    app.use(
+      routes.createExternalGfsWatchRouter({
+        putLimiter: async () => ({ outcome: 'allowed' }) as never,
+        notify: async payload => {
+          await beforeNotify?.()
+          await writer.query('SELECT pg_notify($1, $2)', [schemas.GFS_WATCH_CMD_CHANNEL, payload])
+        },
+      })
+    )
+    const putServer = app.listen(0, '127.0.0.1')
+    await once(putServer, 'listening')
+    const url = `http://127.0.0.1:${(putServer.address() as AddressInfo).port}/external/gfs/watch`
+    return {
+      /** The status of the PUT, once every registry has seen the command it sent. */
+      async put(
+        token: string,
+        requestId: string,
+        body: { connId: string; seq: number; keys: GfsKey[] },
+        before: (() => Promise<void>) | null = null
+      ): Promise<number> {
+        beforeNotify = before
+        try {
+          const res = await fetch(url, {
+            method: 'PUT',
+            headers: {
+              'content-type': 'application/json',
+              'x-user-session-token': token,
+              'x-request-id': requestId,
+            },
+            body: JSON.stringify(body),
+          })
+          await res.arrayBuffer()
+          await barrier()
+          return res.status
+        } finally {
+          beforeNotify = null
+        }
+      },
+      async close() {
+        putServer.closeAllConnections()
+        await new Promise<void>(resolve => putServer.close(() => resolve()))
+      },
+    }
+  }
+
+  async function build({
+    wall0,
+    ...overrides
+  }: Partial<GfsWatchRegistryDeps> & {
+    permits?: number
+    /** Where the virtual wall clock starts; `Date.now()` lets a real token expire on it. */
+    wall0?: number
+  } = {}): Promise<BuiltRegistry> {
+    const clock = createVirtualWatchClock({
+      random: () => 0.5,
+      ...(wall0 === undefined ? {} : { wall0 }),
+    })
+    const kept: (() => void)[] = []
+    let holding = false
+    const notifications: NotificationTap = {
+      hold() {
+        holding = true
+      },
+      deliver(n = Number.POSITIVE_INFINITY) {
+        for (let i = 0; i < n && kept.length > 0; i += 1) kept.shift()!()
+        if (kept.length === 0) holding = false
+      },
+      kept: () => kept.length,
+      holding: () => holding,
+    }
     const gates = {
       cte: new Gate(),
       read: new Gate(),
@@ -805,12 +984,22 @@ export async function createRegistryHarness(adminUrl: string) {
         await gates.read.pass(`read:${rid32}`, signal)
         return readModule.readGfsc(rid32, token, opId, signal, timeout)
       },
+      createListenClient: (config: ClientConfig) => {
+        const client = new Client(config)
+        const on = client.on.bind(client) as (e: string, l: (...a: unknown[]) => void) => unknown
+        ;(client as unknown as { on: unknown }).on = (e: string, l: (...a: unknown[]) => void) =>
+          e === 'notification'
+            ? on(e, (...a) => (holding ? void kept.push(() => l(...a)) : l(...a)))
+            : on(e, l)
+        return client as unknown as ListenerClient
+      },
       ...overrides,
     })
     const sockets: FakeSocket[] = []
     const opening = new Set<Promise<unknown>>()
     registry.start()
     const b: BuiltRegistry = {
+      notifications,
       registry,
       clock,
       gates,
@@ -819,7 +1008,14 @@ export async function createRegistryHarness(adminUrl: string) {
         sockets.push(socket)
         let done = false
         const outcome = (async () => {
-          const authentication = await user.authenticate()
+          let authentication: AuthenticatedSession
+          try {
+            authentication = await user.authenticate()
+          } catch (error) {
+            // The route answers before the registry sees the open.
+            if (!(error instanceof SessionRefused)) throw error
+            return { kind: 'reply', status: 401, code: 'session_invalid' } as WatchOpenOutcome
+          }
           const before = new Set(registry.state.byConnId.values())
           const p = registry.open({
             authentication,
@@ -912,6 +1108,8 @@ export async function createRegistryHarness(adminUrl: string) {
         }
       },
       async stop() {
+        running.delete(b)
+        notifications.deliver()
         registry.stop()
         for (const g of Object.values(gates)) {
           g.mode = 'pass'
@@ -923,6 +1121,7 @@ export async function createRegistryHarness(adminUrl: string) {
       },
     }
     built.push(b)
+    running.add(b)
     if (!(await waitForListenerReady(() => registry.listenerReady()))) {
       throw new Error('listener did not become ready')
     }
@@ -955,6 +1154,17 @@ export async function createRegistryHarness(adminUrl: string) {
     barrier,
     terminateListener,
     notifyCmd,
+    notifyForgedCmd,
+    /** What the serializer sends for a command, to forge from. */
+    commandPayload: (cmd: Parameters<typeof schemas.serializeWatchCmd>[0]) =>
+      JSON.parse(schemas.serializeWatchCmd(cmd)) as Record<string, unknown>,
+    claimsOf: (token: string) =>
+      JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as Record<
+        string,
+        unknown
+      >,
+    mountPut,
+    v2,
     invalidCount,
     decisions,
     reads,

@@ -177,18 +177,26 @@ export function parsePing(payload: unknown): WatchPing | null {
 export const WATCH_CMD_PAYLOAD_LIMIT_BYTES = 7900
 
 /**
+ * The session that sent a command: `g`, the authorization generation of a V1
+ * session, or `sid` and `sv`, the id and version of a V2 one. Never both, never
+ * neither.
+ */
+export type WatchCmdSession =
+  | { g: number; sid?: undefined; sv?: undefined }
+  | { g?: undefined; sid: Uuid; sv: number }
+
+/**
  * A subscription-set command routed to the replica that owns the connection.
- * `c` connection id, `s` sequence, `u` user id, `g` authorization generation,
- * `r` request id of the PUT that issued it.
+ * `c` connection id, `s` sequence, `u` user id, `r` request id of the PUT that
+ * issued it, plus the session that sent it.
  */
 export type WatchCmd = {
   c: string
   s: number
   u: Uuid
-  g: number
   r: Uuid
   keys: ReadonlySet<GfsKey>
-}
+} & WatchCmdSession
 
 const CONN_ID_RE = /^[0-9a-f]{32}$/
 
@@ -198,7 +206,7 @@ export function serializeWatchCmd(cmd: WatchCmd): string {
     c: cmd.c,
     s: cmd.s,
     u: cmd.u,
-    g: cmd.g,
+    ...(cmd.sid === undefined ? { g: cmd.g } : { sid: cmd.sid, sv: cmd.sv }),
     r: cmd.r,
     k: encodeKeys(cmd.keys),
   })
@@ -221,12 +229,25 @@ export function parseWatchCmd(payload: unknown): WatchCmd | null {
   if (typeof v.c !== 'string' || !CONN_ID_RE.test(v.c)) return null
   if (typeof v.s !== 'number' || !Number.isSafeInteger(v.s) || v.s <= 0) return null
   const u = normUid(v.u)
-  const g = positiveGeneration(v.g)
   const r = normUid(v.r)
-  if (u === null || g === null || r === null) return null
+  const session = parseCmdSession(v)
+  if (u === null || r === null || session === null) return null
   const keys = decodeKeys(v.k)
   if (keys === null || keys.size > MAX_KEYS_PER_SET || drivesOf(keys).size > MAX_DRIVES_PER_SET) {
     return null
   }
-  return { c: v.c, s: v.s, u, g, r, keys }
+  return { c: v.c, s: v.s, u, ...session, r, keys }
+}
+
+function parseCmdSession(v: Record<string, unknown>): WatchCmdSession | null {
+  const v1 = v.g !== undefined
+  const v2 = v.sid !== undefined || v.sv !== undefined
+  if (v1 === v2) return null
+  if (v1) {
+    const g = positiveGeneration(v.g)
+    return g === null ? null : { g }
+  }
+  const sid = normUid(v.sid)
+  const sv = positiveGeneration(v.sv)
+  return sid === null || sv === null ? null : { sid, sv }
 }
