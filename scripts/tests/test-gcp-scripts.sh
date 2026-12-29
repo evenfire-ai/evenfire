@@ -341,8 +341,10 @@ if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
   if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
-    # Release floor: none of the identity migration schema exists.
-    echo "f|f|f"
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
   elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
@@ -515,8 +517,10 @@ if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
   if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
-    # Release floor: none of the identity migration schema exists.
-    echo "f|f|f"
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
   elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
@@ -836,8 +840,10 @@ if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
   if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
-    # Release floor: none of the identity migration schema exists.
-    echo "f|f|f"
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
   elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
@@ -1034,8 +1040,10 @@ if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
   if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
-    # Release floor: none of the identity migration schema exists.
-    echo "f|f|f"
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
   elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
@@ -1196,8 +1204,10 @@ if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
   if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
-    # Release floor: none of the identity migration schema exists.
-    echo "f|f|f"
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
   elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then

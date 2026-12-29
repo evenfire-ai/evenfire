@@ -56,6 +56,9 @@ case "$args" in
       tables="$(cat "$S/tables")"
       if [[ "$sql" == *to_regclass* ]]; then
         printf '%s\n' "$tables"
+      elif [[ "$tables" == *'|f' ]]; then
+        echo 'ERROR: relation "public.schema_migrations" does not exist' >&2
+        exit 1
       else
         cat "$S/row"
       fi
@@ -164,14 +167,16 @@ reset_state() {
   publish registry example/control-api:new identity-foundation
 }
 
-# database <not_deployed|absent|present|partial|unreadable>
+# database <not_deployed|empty|absent|present|partial|unreadable>
+# absent is every current deployment: schema_migrations without the new schema.
 database() {
   rm -f "$STATE/deployed" "$STATE/query-error"
   : >"$STATE/deployed"
-  echo 'f|f|f' >"$STATE/tables"
+  echo 'f|f|t' >"$STATE/tables"
   echo f >"$STATE/row"
   case "$1" in
     not_deployed) rm -f "$STATE/deployed" ;;
+    empty) echo 'f|f|f' >"$STATE/tables" ;;
     absent) ;;
     present) echo 't|t|t' >"$STATE/tables"; echo t >"$STATE/row" ;;
     partial) echo 't|f|t' >"$STATE/tables"; echo f >"$STATE/row" ;;
@@ -237,18 +242,18 @@ cell() {
   done
 }
 
-for db in not_deployed absent; do
+for db in not_deployed empty absent; do
   cell none "$db" floor_not_crossed 0 floor_not_crossed 0
   no_label_read "floor=none database=$db"
 done
 cell none present floor_missing 0 release_below_floor 3
 cell none partial floor_missing 0 release_below_floor 3
 cell none unreadable target_unreadable 3 target_unreadable 3
-for db in not_deployed absent present partial; do
+for db in not_deployed empty absent present partial; do
   cell recorded "$db" eligible 0 release_below_floor 3
 done
 cell recorded unreadable target_unreadable 3 target_unreadable 3
-for db in not_deployed absent present partial unreadable; do
+for db in not_deployed empty absent present partial unreadable; do
   cell unreadable "$db" target_unreadable 3 target_unreadable 3
 done
 pass "every floor, database and pin combination gives its reason and exit code"
