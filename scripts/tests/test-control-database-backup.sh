@@ -251,6 +251,7 @@ KCTX=other-context
 $DELETE_BLOCK
 KCTX=fixture-context
 $DELETE_BLOCK
+$DELETE_BLOCK
 $RESUME_BLOCK
 $STOP_BLOCK
 $DELETE_BLOCK"
@@ -268,7 +269,7 @@ $DELETE_BLOCK"
   fi
   ! grep -q -- '--context other-context' "$dir/cluster/calls" ||
     fail "$name: the claim of another cluster was deleted"
-  # The last two blocks ran again over the new claim.
+  # The delete block ran twice in a row, and the last two blocks again at the end.
   [ "$(grep -c 'delete pvc' "$dir/cluster/calls")" -le 1 ] || fail "$name: the new claim was deleted"
   [ -s "$dir/work/control-postgres-claim.json" ] || fail "$name: the saved claim is empty"
   [ -e "$dir/cluster/pod" ] && [ "$(cat "$dir/cluster/claim")" = 'volume=pv-new deleting=' ] ||
