@@ -54,6 +54,10 @@ export async function startExternalEdge(controlApiBaseUrl: string, serviceToken:
 
   return {
     send,
+    /** The service credential the edge presents from now on. */
+    presentServiceToken(token: string): void {
+      config.controlApiServiceToken = token
+    },
     async close(): Promise<void> {
       server.closeAllConnections()
       await new Promise<void>(resolve => server.close(() => resolve()))

@@ -1,8 +1,4 @@
-import {
-  ControlApiError,
-  controlApiRequest,
-  isControlApiServiceCredentialRejection,
-} from '../controlApiClient.js'
+import { ControlApiError, controlApiRequest } from '../controlApiClient.js'
 
 type AuthContext = {
   userId: string
@@ -126,13 +122,8 @@ export async function createDesktopAuthorization(auth: AuthContext): Promise<{
       return { error: 'not_found' }
     }
     // control-api's 401 for an ended session, or for a session whose account row is missing
-    // or not active: signing in again is the remedy. A refusal of this edge's own service
-    // credential is an outage instead, which signing in cannot fix.
-    if (
-      error instanceof ControlApiError &&
-      error.status === 401 &&
-      !isControlApiServiceCredentialRejection(error)
-    ) {
+    // or not active: signing in again is the remedy.
+    if (error instanceof ControlApiError && error.status === 401) {
       return { error: 'unauthorized' }
     }
     throw passwordAuthorityUnavailable()

@@ -19,7 +19,7 @@ import {
 } from './helpers/userSessionV2World.js'
 import './realPostgres.requirement.ts'
 
-// What a client of the edge receives when it signs in, through both real services on real Postgres.
+// What a client of the edge receives for its session, through both real services on real Postgres.
 
 const network = vi.hoisted(() => ({ lookup: vi.fn(), transport: vi.fn() }))
 
@@ -44,7 +44,7 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 const PASSWORD = 'synthetic-edge-session-password'
 const ASK_V2 = { 'x-evenfire-session-contract': 'v2' }
 
-describeRealPostgres('signing in through the edge', () => {
+describeRealPostgres('a user session through the edge', () => {
   let w: UserSessionV2World
   let edge: ExternalEdge
   let adminPool: Pool | undefined
@@ -76,6 +76,7 @@ describeRealPostgres('signing in through the edge', () => {
   })
   afterEach(() => {
     v2Issuance.on = true
+    edge.presentServiceToken(w.serviceToken)
     vi.unstubAllEnvs()
   })
 
@@ -247,6 +248,64 @@ describeRealPostgres('signing in through the edge', () => {
       const me = await edge.send('GET', '/me', { token: done.body.token })
       expect(teamOf(done.body.me)).toEqual(teamOf(me.body))
       expect(teamOf(done.body.me)).toEqual({ teamId: team.id, teamName: team.name, role: 'admin' })
+    })
+  })
+
+  describe("when control-api refuses the edge's own credential", () => {
+    const REFUSED = 'a-service-credential-control-api-does-not-know'
+
+    it('answers 503 and leaves the session as it was, so the same token renews later', async () => {
+      const user = await w.newUser()
+      const token = await w.login(user)
+      const stored = async () =>
+        (
+          await w.side.query('SELECT * FROM external_user_sessions WHERE user_id = $1', [
+            user.userId,
+          ])
+        ).rows
+      const before = await stored()
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+
+      edge.presentServiceToken(REFUSED)
+      for (const [method, path] of [
+        ['GET', '/me'],
+        ['POST', '/auth/session/renew'],
+        ['POST', '/auth/logout'],
+      ] as const) {
+        const refused = await edge.send(method, path, { token })
+        expect([path, refused.status, refused.body.error]).toEqual([
+          path,
+          503,
+          'authority_unavailable',
+        ])
+      }
+
+      expect(await stored()).toEqual(before)
+      edge.presentServiceToken(w.serviceToken)
+      expect((await edge.send('POST', '/auth/session/renew', { token })).status).toBe(200)
+    })
+  })
+
+  describe("a 401 about the user's own session or password", () => {
+    it('stays a 401 for a session that ended', async () => {
+      const token = await w.login(await w.newUser())
+      expect((await edge.send('POST', '/auth/logout', { token })).status).toBe(200)
+
+      const me = await edge.send('GET', '/me', { token })
+      expect([me.status, me.body.error?.code]).toEqual([401, 'invalid_session'])
+      // This route answers an ended session with the bare body of a refused credential.
+      const teams = await edge.send('GET', '/me/teams', { token })
+      expect([teams.status, teams.body]).toEqual([401, { error: 'Unauthorized' }])
+      expect((await edge.send('POST', '/auth/session/renew', { token })).status).toBe(401)
+    })
+
+    it('stays a 401 for a wrong password', async () => {
+      const user = await w.newUser()
+      await setPassword(user)
+
+      const refused = await passwordLogin(user, {}, 'another-synthetic-password')
+
+      expect([refused.status, refused.body]).toEqual([401, { error: 'invalid_credentials' }])
     })
   })
 })

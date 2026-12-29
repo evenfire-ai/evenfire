@@ -134,7 +134,7 @@ export function createAuthRouter(): Router {
       res.status(200).json({ ok: true, sessionPresented: Boolean(token) })
     } catch (error) {
       // Only control-api's `invalid_session` envelope proves the session is already
-      // gone; a bare 401 is a rejection of this edge's own service credential.
+      // gone; after any other failure it may still be live.
       if (isControlApiInvalidSession(error)) {
         clearProfileSessionCookie(req, res)
         res.status(200).json({ ok: true, sessionPresented: true })
