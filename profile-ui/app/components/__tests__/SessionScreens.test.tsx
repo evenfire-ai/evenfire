@@ -388,6 +388,17 @@ describe('a refused current password', () => {
     expect(within(passwordDialog()).getByText(PASSWORD_INCORRECT)).toBeInTheDocument()
   })
 
+  it('compares with the signed-in user when Settings could not load its own', async () => {
+    await openSettings({
+      'GET /me': [edge('me'), edge('meBackendUnavailable'), edge('me')],
+      ...refused,
+    })
+    expect(screen.getByText('503 Service Unavailable')).toBeInTheDocument()
+
+    await submitPassword()
+    expect(within(passwordDialog()).getByText(PASSWORD_INCORRECT)).toBeInTheDocument()
+  })
+
   it('says how long to wait after too many attempts', async () => {
     await openSettings({ ...meThen(), [PUT]: [edge('passwordRateLimited')] })
     await submitPassword()
