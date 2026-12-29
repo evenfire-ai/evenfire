@@ -11,7 +11,7 @@ import type { LoadAllPendingApprovalsRow } from '../../../../db/worker/protocol'
 import { logger } from '../../../../logger'
 import { ApprovalController } from '../../../extensions/approvalController'
 import { DefaultLoopController } from '../../../orchestration/loopConfig'
-import { type Conversation, ConversationState } from '../../../types'
+import { ConversationState } from '../../../types'
 import { ConversationManager } from '../../conversation'
 import { SqliteColdStartLoader } from '../sqliteColdStartLoader'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
@@ -226,16 +226,6 @@ describe('approval decisions across a restart', () => {
         BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END`)
     }
 
-    // The state ConversationManager.cancelTurn leaves in memory before it
-    // calls the store. The store is called directly here because cancelTurn
-    // voids the promise.
-    function cancelInMemory(conv: Conversation) {
-      conv.state = ConversationState.Idle
-      conv.pending_approval = undefined
-      conv.activeTaskId = undefined
-      conv.traceContext = null
-    }
-
     function sessionRow(handle: StoreHandle) {
       return handle.worker.db.prepare('SELECT state, active_task_id FROM sessions').get()
     }
@@ -272,11 +262,13 @@ describe('approval decisions across a restart', () => {
       expect(pendingRows(podA)).toBe(1)
       expect(sessionRow(podA)).toEqual({ state: 'awaiting_approval', active_task_id: 'task-req-1' })
       failCancelBoundary(podA)
-      cancelInMemory(conv)
+      // cancelTurn does not await the store write: take its promise from the store.
+      const save = vi.spyOn(podA.store, 'persistTurnCancel')
 
-      await expect(podA.store.persistTurnCancel(conv, 'req-1')).rejects.toThrow(
-        'injected cancel failure'
-      )
+      manager.cancelTurn(conv, 'task-req-1')
+
+      expect(save).toHaveBeenCalledWith(conv, 'req-1')
+      await expect(save.mock.results[0].value).rejects.toThrow('injected cancel failure')
       // Witness: the boundary aborted, so the cancel message was not stored.
       expect(cancelMessages(podA)).toBe(0)
       expect(pendingRows(podA)).toBe(0)
@@ -292,9 +284,12 @@ describe('approval decisions across a restart', () => {
       const conv = await suspendOn(manager, 'req-1', 'shell_exec')
       expect(pendingRows(podA)).toBe(1)
       failCancelBoundary(podA)
-      cancelInMemory(conv)
+      const save = vi.spyOn(podA.store, 'persistTurnCancel')
 
-      const cancelOutcome = podA.store.persistTurnCancel(conv, 'req-1').then(
+      manager.cancelTurn(conv, 'task-req-1')
+
+      expect(save).toHaveBeenCalledWith(conv, 'req-1')
+      const cancelOutcome = Promise.resolve(save.mock.results[0].value).then(
         () => 'saved',
         (err: Error) => err.message
       )
@@ -330,9 +325,12 @@ describe('approval decisions across a restart', () => {
       podA.worker.db.exec(`CREATE TRIGGER fail_next_start BEFORE INSERT ON messages
         WHEN NEW.content = 'next'
         BEGIN SELECT RAISE(ABORT, 'injected start failure'); END`)
-      cancelInMemory(conv)
+      const save = vi.spyOn(podA.store, 'persistTurnCancel')
 
-      const cancelOutcome = podA.store.persistTurnCancel(conv, 'req-1').then(
+      manager.cancelTurn(conv, 'task-req-1')
+
+      expect(save).toHaveBeenCalledWith(conv, 'req-1')
+      const cancelOutcome = Promise.resolve(save.mock.results[0].value).then(
         () => 'saved',
         (err: Error) => err.message
       )
