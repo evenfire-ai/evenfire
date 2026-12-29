@@ -30,7 +30,8 @@ export const GRANT_SCOPE_OPTIONS: readonly GrantScopeOption[] = [
   {
     value: 'context',
     label: 'Shared account',
-    description: 'Everyone who uses an agent shares one account for this connector.',
+    description:
+      'One account per agent, shared by everyone who uses it. Agents that share one connector set also share the account.',
   },
 ]
 

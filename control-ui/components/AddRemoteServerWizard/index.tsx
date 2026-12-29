@@ -582,7 +582,7 @@ export function AddRemoteServerWizard({
               ) : null}
 
               <Field
-                description="Whether each user authorizes their own account or an agent's users share one. One user authorizes a shared account, and the others act with it."
+                description="Whether each user authorizes their own account or shares one. A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it."
                 label="Grant scope"
                 htmlFor="remote-grant-scope"
               >

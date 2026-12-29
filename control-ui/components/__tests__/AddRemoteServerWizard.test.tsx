@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render as rtlRender,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import * as api from '../../lib/api'
 import * as clipboard from '../../lib/clipboard'
 import * as remoteMcp from '../../lib/remoteMcp'
@@ -172,6 +179,22 @@ describe('AddRemoteServerWizard', () => {
     expect(screen.getByLabelText(/Client secret/)).toBeInTheDocument()
     // The secret field is a password input.
     expect(screen.getByLabelText(/Client secret/)).toHaveAttribute('type', 'password')
+  })
+
+  it('says a shared account covers every agent that shares one connector set', async () => {
+    discoverMock.mockResolvedValue(discovered(NOTION_DISCOVER))
+    renderWizard()
+    await fillIdentity()
+    clickDetect()
+
+    const grantScope = await screen.findByLabelText('Grant scope')
+    const shared = within(grantScope).getByRole('option', { name: /^Shared account/ })
+    expect(shared).toHaveTextContent(/agents that share one connector set also share the account/i)
+    expect(
+      screen.getByText(
+        /authorized once per agent, or once for all agents that share one connector set/i
+      )
+    ).toBeInTheDocument()
   })
 
   it('does not show credential fields for cimd or dcr modes', async () => {
