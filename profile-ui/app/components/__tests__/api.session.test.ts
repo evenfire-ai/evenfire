@@ -10,6 +10,7 @@ import {
   setGlobalAuthErrorHandler,
   setupAcceptedInvitationPasswordWithToken,
   setupInvitationPasswordWithToken,
+  updatePassword,
 } from '@lib/api'
 import { RequestDroppedError, RequestNotCompletedError } from '@lib/sessionErrors'
 import { edge, meOfOther, toResponse } from './__fixtures__/profileSessionRig'
@@ -131,6 +132,13 @@ describe('the session of a page', () => {
     answers['GET /me'] = () => toResponse(meOfOther)
     await expect(invite()).rejects.toBeInstanceOf(RequestDroppedError)
     expect(sent).toEqual(['POST /members/invite', 'GET /me'])
+
+    resetSession()
+    sent.length = 0
+    await expect(updatePassword('fixture', 'fixture-next')).rejects.toBeInstanceOf(
+      RequestDroppedError
+    )
+    expect(sent).toEqual(['GET /me'])
   })
 
   it.each([

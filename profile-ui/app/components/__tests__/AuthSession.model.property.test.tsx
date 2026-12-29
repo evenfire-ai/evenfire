@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
@@ -6,7 +6,7 @@ import fc from 'fast-check'
 import { AuthProvider, useAuth } from '@components/AuthContext'
 import { AuthGate } from '@components/AuthGate'
 import { ToastProvider } from '@components/Toast'
-import { ProfileApiError, getManagedMembers, updatePassword, updateProfile } from '@lib/api'
+import { getManagedMembers, updatePassword, updateProfile } from '@lib/api'
 import {
   type Answer,
   NO_SIGN_IN_PROVIDER,
@@ -29,7 +29,8 @@ import {
  *
  *   1. a 401 asks `/me`; only if that is refused, and then the renew, and then `/me` again, is the
  *      session over. If it is alive, the request is sent again once;
- *   2. the 401 of a refused password asks nothing by itself: its page checks the session;
+ *   2. a change of password goes through the same questions before it leaves, and again if it is
+ *      refused. It is never sent twice;
  *   3. any other failure changes nothing that is already known;
  *   4. what was sent before a logout, a login or the end of the session is ignored;
  *   5. of two checks, only the newest counts.
@@ -99,13 +100,6 @@ let mounts = 0
 function Page() {
   const { authState, checkAuth, logout } = useAuth()
   const [mount] = useState(() => ++mounts)
-  const mounted = useRef(false)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
 
   async function save() {
     try {
@@ -115,14 +109,8 @@ function Page() {
       // The page shows it.
     }
   }
-  async function password() {
-    try {
-      await updatePassword('mistyped-password', 'fixture-next-password')
-    } catch (error) {
-      if (!(error instanceof ProfileApiError) || error.status !== 401) return
-      if (mounted.current) await checkAuth()
-    }
-  }
+  const password = () =>
+    updatePassword('mistyped-password', 'fixture-next-password').catch(() => undefined)
 
   return (
     <div>
@@ -183,8 +171,10 @@ type ModelRequest = {
   user: string | null
   replay?: boolean
   /** For `/me`: who asked, and its place among checks, logins and logouts. */
-  asks?: 'check' | 'password' | 'login' | 'renewal'
+  asks?: 'check' | 'login' | 'renewal'
   order?: number
+  /** For a change of password that waits for a renewal: whether it has already been refused. */
+  refused?: boolean
 }
 
 type Renewal = {
@@ -227,27 +217,25 @@ class Model {
   }
 
   constructor() {
-    this.check('check')
+    this.check()
+  }
+
+  private request(kind: Kind): ModelRequest {
+    const { mount, session, epoch, user } = this
+    return { kind, mount, session, epoch, user }
   }
 
   private send(kind: Kind, extra: Partial<ModelRequest> = {}) {
     this.sent[kind] += 1
-    this.pending.set(`${kind}#${this.sent[kind]}`, {
-      kind,
-      mount: this.mount,
-      session: this.session,
-      epoch: this.epoch,
-      user: this.user,
-      ...extra,
-    })
+    this.pending.set(`${kind}#${this.sent[kind]}`, { ...this.request(kind), ...extra })
   }
 
-  private check(asks: 'check' | 'password') {
+  private check() {
     if (this.signingIn()) return
     this.order += 1
     // An unconfirmed logout answers for the server: nothing is sent.
     if (this.fenced) this.endSession()
-    else this.send('me', { asks, order: this.order })
+    else this.send('me', { asks: 'check', order: this.order })
   }
 
   private enter(email: string) {
@@ -327,9 +315,9 @@ class Model {
       this.notice = null
       this.epoch += 1
       this.user = null
-      this.check('check')
+      this.check()
     } else if (action === 'retry') {
-      this.check('check')
+      this.check()
     } else if (action === 'logout') {
       this.order += 1
       this.endSession()
@@ -339,6 +327,8 @@ class Model {
       this.order += 1
       if (this.waits('logout')) this.loginWaits = true
       else this.send('login')
+    } else if (action === 'password') {
+      this.renew(this.request('password'))
     } else {
       this.send(action as Kind)
     }
@@ -375,10 +365,9 @@ class Model {
     } else if (kind === 'me') {
       if (request.epoch === this.epoch) this.checked(request, EMAIL[outcome])
     } else if (kind === 'save' && outcome === 'ok') {
-      this.check('check')
+      this.check()
     } else if (kind === 'password' && outcome === 'refused') {
-      const samePage = typeof this.verdict === 'object' && request.mount === this.mount
-      if (samePage && request.epoch === this.epoch) this.check('password')
+      if (request.epoch === this.epoch) this.renew({ ...request, refused: true })
     }
   }
 
@@ -441,7 +430,11 @@ class Model {
       if (email && this.user && email !== this.user) return this.reloadForAnother()
       for (const request of renewal.waiting) {
         if (request.kind === 'me') this.checked(request, email)
-        else if (email && request.user === email) {
+        else if (request.refused) this.reached.add('refusal explained')
+        else if (request.kind === 'password' && email) {
+          this.reached.add('password sent')
+          this.send('password', { mount: request.mount })
+        } else if (email && request.user === email) {
           this.reached.add('sent again')
           this.send(request.kind, { mount: request.mount, replay: true })
         }
@@ -590,12 +583,14 @@ describe('the session follows its reference model', () => {
             if (choice === undefined) return undefined
             const steps = current.enabled()
             // Uniform orders would hardly ever expire a token and follow its renewal to the end.
-            const n = Math.floor(choice / 4)
+            const n = Math.floor(choice / 5)
             const preferred = {
               0: current.renewing(),
-              1: steps.filter(step => /^(list|save)$| (ended|ok)$/.test(step)),
+              1: steps.filter(step => /^(list|save|password)$| (ended|ok|refused)$/.test(step)),
               2: steps.filter(step => step !== 'reload'),
-            }[choice % 4]
+              // Its refusal is only explained after three answers in a row.
+              3: steps.filter(step => /^password$|^password.* refused$|^me.* ok$/.test(step)),
+            }[choice % 5]
             const from = preferred?.length ? preferred : steps
             return from[n % from.length]
           })
@@ -618,6 +613,8 @@ describe('the session follows its reference model', () => {
       'loading',
       'login after its logout',
       'out',
+      'password sent',
+      'refusal explained',
       'said why',
       'sent again',
       'session over',
@@ -661,14 +658,14 @@ describe('the session follows its reference model', () => {
     ],
     [
       'the older of two checks cannot end the session',
-      ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ok', 'me#2 ended']
+      ['me#1 ok', 'save', 'save#1 ok', 'save', 'save#2 ok', 'me#3 ok', 'me#2 ended']
         // Its refusal is asked again, and the session is alive.
         .concat('me#4 ok'),
       `page of ${PAGE_USER.email}, mount 1`,
     ],
     [
       'the older of two checks cannot bring the session back',
-      ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ended']
+      ['me#1 ok', 'save', 'save#1 ok', 'save', 'save#2 ok', 'me#3 ended']
         .concat(over(4, 1))
         .concat('me#2 ok'),
       'out',
@@ -699,8 +696,8 @@ describe('the session follows its reference model', () => {
     ],
     [
       'a password refused in an earlier session asks nothing',
-      ['me#1 ok', 'password', 'list', 'list#1 ended', ...over(2, 1)]
-        .concat('login', 'login#1 ok', 'me#4 ok')
+      ['me#1 ok', 'password', 'me#2 ok', 'list', 'list#1 ended', ...over(3, 1)]
+        .concat('login', 'login#1 ok', 'me#5 ok')
         .concat('password#1 refused'),
       `page of ${PAGE_USER.email}, mount 2`,
     ],

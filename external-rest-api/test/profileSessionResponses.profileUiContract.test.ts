@@ -14,8 +14,11 @@ type ControlApiAnswer =
 
 type ContractEntry = {
   request: { method: 'GET' | 'PUT' | 'POST'; path: string; body?: object }
-  /** Whose session the browser holds: the account the page shows, another one, or none. */
-  session: 'page' | 'other' | 'none'
+  /**
+   * Whose session the browser holds: the account the page shows, the same with its token expired,
+   * another one, or none.
+   */
+  session: 'page' | 'expired' | 'other' | 'none'
   /** Each answer must lead to the same response. Empty: the edge must not call control-api. */
   controlApi: ControlApiAnswer[]
   status: number
@@ -44,20 +47,19 @@ beforeAll(async () => {
     jwtIssuer: controlApiConfig.jwtIssuer,
     jwtAudience: controlApiConfig.jwtAudience,
   })
-  for (const [who, userId] of [
-    ['page', PAGE_USER_ID],
-    ['other', randomUUID()],
+  const HOUR = 60 * 60
+  for (const [who, userId, age] of [
+    ['page', PAGE_USER_ID, 0],
+    ['expired', PAGE_USER_ID, 2 * HOUR],
+    ['other', randomUUID(), 0],
   ] as const) {
     const email = `${who}@example.test`
-    const now = Math.floor(Date.now() / 1000)
+    const now = Math.floor(Date.now() / 1000) - age
     sessions[who] = {
-      v1: signExternalSessionToken({
-        userId,
-        email,
-        teamId: randomUUID(),
-        role: 'admin',
-        authGeneration: 1,
-      }),
+      v1: signExternalSessionToken(
+        { userId, email, teamId: randomUUID(), role: 'admin', authGeneration: 1 },
+        HOUR - age
+      ),
       v2: signUserSessionV2Token(
         {
           sub: userId,

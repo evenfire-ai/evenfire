@@ -206,18 +206,6 @@ export function createSessionCoordinator(deps: SessionDeps) {
     })
   }
 
-  /**
-   * For what must reach the server once at most. A 401 is part of the answer, and any answer is
-   * discarded when the page has changed session since: it would act on the one that came next.
-   */
-  async function sendOnce(method: Method, path: string, body?: unknown): Promise<RequestOutcome> {
-    const refusal = blocked()
-    if (refusal) return refusal
-    const sentEpoch = epoch
-    const answer = await send(path, requestInit(method, body))
-    return reloading || epoch !== sentEpoch ? DROPPED : responded(answer)
-  }
-
   /** `/me` when a page opens, on retry and after saving the profile. */
   async function checkSession(): Promise<RequestOutcome> {
     const refusal = blocked()
@@ -378,7 +366,8 @@ export function createSessionCoordinator(deps: SessionDeps) {
 
   /**
    * `/me` goes first, so a 401 of the change itself means a wrong password and an attempt is never
-   * spent on an expired token.
+   * spent on an expired token. The change reaches the server once at most, and any answer to it is
+   * discarded when the page has changed session since: it would act on the one that came next.
    */
   async function changePassword(
     currentPassword: string,
@@ -402,9 +391,11 @@ export function createSessionCoordinator(deps: SessionDeps) {
           if (before.kind !== 'live') return done(withoutReplay(before))
           if (sent.userId !== before.me.id) return done(DROPPED)
           if (tooOld(sent.at)) return done({ kind: 'stale' })
-          const body = { currentPassword, newPassword }
-          void sendOnce('PUT', '/api/v1/me/password', body).then(outcome => {
-            if (outcome.kind !== 'response' || outcome.status !== 401) return done(outcome)
+          const sentEpoch = epoch
+          const change = requestInit('PUT', { currentPassword, newPassword })
+          void send('/api/v1/me/password', change).then(answer => {
+            if (reloading || epoch !== sentEpoch) return done(DROPPED)
+            if (answer.status !== 401) return done(responded(answer))
             join({ silent: false, settle: after => done(explain(after)) })
           })
         },
@@ -440,7 +431,6 @@ export function createSessionCoordinator(deps: SessionDeps) {
 
   return {
     request,
-    sendOnce,
     checkSession,
     login,
     acceptInvitation,

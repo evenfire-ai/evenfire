@@ -237,6 +237,68 @@
       "error": "Unauthorized"
     }
   },
+  "passwordExpiredSession": {
+    "request": {
+      "method": "PUT",
+      "path": "/me/password",
+      "body": {
+        "currentPassword": "fixture-current-password",
+        "newPassword": "fixture-next-password"
+      }
+    },
+    "session": "expired",
+    "controlApi": [],
+    "status": 401,
+    "body": {
+      "error": "Unauthorized"
+    }
+  },
+  "passwordChanged": {
+    "request": {
+      "method": "PUT",
+      "path": "/me/password",
+      "body": {
+        "currentPassword": "fixture-current-password",
+        "newPassword": "fixture-next-password"
+      }
+    },
+    "session": "page",
+    "controlApi": [
+      {
+        "status": 200,
+        "body": {
+          "updated": true
+        }
+      }
+    ],
+    "status": 200,
+    "body": {
+      "updated": true
+    }
+  },
+  "passwordChangedMeanwhile": {
+    "request": {
+      "method": "PUT",
+      "path": "/me/password",
+      "body": {
+        "currentPassword": "fixture-current-password",
+        "newPassword": "fixture-next-password"
+      }
+    },
+    "session": "page",
+    "controlApi": [
+      {
+        "status": 409,
+        "body": {
+          "error": "credential_changed"
+        }
+      }
+    ],
+    "status": 409,
+    "body": {
+      "error": "Your password changed during this request. Sign in again with your new password."
+    }
+  },
   "passwordRateLimited": {
     "request": {
       "method": "PUT",

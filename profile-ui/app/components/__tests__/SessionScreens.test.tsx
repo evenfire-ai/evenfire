@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { reloadPage } from '@lib/reloadPage'
 import DesktopSetupPage from '../../desktop-setup/page'
 import InviteMemberPage from '../../members/invite/page'
 import MembersPage from '../../members/page'
@@ -45,6 +46,8 @@ const NO_TEAMS = 'No teams are available for your current permissions.'
 const PASSWORD_INCORRECT = 'Current password is incorrect.'
 const PASSWORD_NOT_CHANGED =
   'Your password was not changed. Check your current password and try again.'
+const UNCONFIRMED =
+  "We couldn't confirm your session. Your request was not completed. Try again in a moment."
 const OTHER_ACCOUNT =
   'Your profile was not saved. Another account is signed in on this browser. Reload the page and try again.'
 
@@ -327,54 +330,118 @@ async function submitPassword(current = 'mistyped-password') {
   await settle()
 }
 
-describe('a refused current password', () => {
+describe('changing the password', () => {
   const PUT = 'PUT /me/password'
+  const RENEW = 'POST /auth/session/renew'
   const refused = { [PUT]: [edge('passwordRefused')] }
+  const changed = { [PUT]: [edge('passwordChanged')] }
+  const renewed = { [RENEW]: [edge('renewed')] }
+  const ended = edge('meSessionEnded')
   /** `/me` as the gate and the page read it on opening, and then as the test says. */
   const meThen = (...steps: Step[]) => ({ 'GET /me': [edge('me'), edge('me'), ...steps] })
+  const attempts = () => sentTo('PUT', '/me/password').length
+  const inForm = (text: string) => within(passwordDialog()).getByText(text)
 
-  it('is explained in the form, which accepts another attempt', async () => {
-    await openSettings({
-      ...meThen(edge('me')),
-      [PUT]: [edge('passwordRefused'), { status: 200, body: { updated: true } }],
-    })
+  it('says that the current one is wrong in the form, which accepts another attempt', async () => {
+    await openSettings({ ...meThen(), [PUT]: [edge('passwordRefused'), edge('passwordChanged')] })
     await submitPassword()
 
+    expect(inForm(PASSWORD_INCORRECT)).toBeInTheDocument()
     const dialog = within(passwordDialog())
-    expect(dialog.getByText(PASSWORD_INCORRECT)).toBeInTheDocument()
     expect(dialog.getByLabelText('Current password')).toHaveValue('mistyped-password')
     expect(dialog.getByLabelText('New password')).toHaveValue('fixture-next-password')
-    expect(sentTo('PUT', '/me/password')).toHaveLength(1)
-    expect(meCalls()).toBe(3)
+    expect(attempts()).toBe(1)
+    // One before the attempt and one after its refusal.
+    expect(meCalls()).toBe(4)
 
     await submitPassword('fixture-current-password')
     expect(screen.getByText('Password updated. Sign in again.')).toBeInTheDocument()
     expectLogin()
-    expect(sentTo('PUT', '/me/password')).toHaveLength(2)
+    expect(attempts()).toBe(2)
+    expect(sentTo('POST', '/auth/logout')).toHaveLength(1)
   })
 
-  it.each(['passwordRefused', 'passwordWithoutSession'])(
-    'asks to sign in when the session had ended (%s)',
-    async answer => {
-      await openSettings({ ...meThen(edge('meSessionEnded')), [PUT]: [edge(answer)] })
-      await submitPassword()
-      expectLogin()
-      expect(sentTo('PUT', '/me/password')).toHaveLength(1)
-    }
-  )
+  it('works with an expired token, which is renewed before the only attempt', async () => {
+    await openSettings({ ...meThen(ended, edge('me')), ...renewed, ...changed })
+    await submitPassword('fixture-current-password')
+    expect(screen.getByText('Password updated. Sign in again.')).toBeInTheDocument()
+    expect(sentTo('POST', '/auth/session/renew')).toHaveLength(1)
+    expect(attempts()).toBe(1)
+  })
+
+  it('says that it is wrong too when the token was renewed before the attempt', async () => {
+    await openSettings({ ...meThen(ended, edge('me')), ...renewed, ...refused })
+    await submitPassword()
+    expect(inForm(PASSWORD_INCORRECT)).toBeInTheDocument()
+    expect(attempts()).toBe(1)
+  })
+
+  it.each<[string, Step[], number]>([
+    ['before the attempt', [ended], 0],
+    ['during the attempt', [edge('me'), ended], 1],
+  ])('asks to sign in when the session ended %s', async (_name, me, sent) => {
+    await openSettings({ ...meThen(...me), ...refused })
+    await submitPassword()
+    expectLogin()
+    expect(attempts()).toBe(sent)
+  })
+
+  it.each(ME_FAILURES)('is not sent without a confirmed session, after %s', async (_name, me) => {
+    await openSettings({ ...meThen(me), ...changed })
+    await submitPassword()
+    expect(inForm(UNCONFIRMED)).toBeInTheDocument()
+    expect(attempts()).toBe(0)
+    expect(sentTo('POST', '/auth/session/renew')).toHaveLength(0)
+    expectSettingsOf(PAGE_USER.email)
+  })
 
   it.each(ME_FAILURES)('is not blamed on the password after %s', async (_name, me) => {
-    await openSettings({ ...meThen(me), ...refused })
+    await openSettings({ ...meThen(edge('me'), me), ...refused })
     await submitPassword()
-    expect(within(passwordDialog()).getByText(PASSWORD_NOT_CHANGED)).toBeInTheDocument()
+    expect(inForm(PASSWORD_NOT_CHANGED)).toBeInTheDocument()
     expectSettingsOf(PAGE_USER.email)
-    expect(sentTo('PUT', '/me/password')).toHaveLength(1)
-    expect(meCalls()).toBe(3)
+    expect(attempts()).toBe(1)
+    expect(meCalls()).toBe(4)
   })
 
-  it('does not blame the password, nor change user, when the session is of another account', async () => {
-    await openSettings({ ...meThen(meOfOther), ...refused, [LIST]: [lists.oneTeam, lists.empty] })
+  it.each<[string, Step]>([
+    ['the session is alive', edge('me')],
+    ['its new token is refused', ended],
+  ])('is not blamed when the token expired on the way and, renewed, %s', async (_name, me) => {
+    await openSettings({ ...meThen(edge('me'), ended, me), ...renewed, ...refused })
     await submitPassword()
+    expect(inForm(PASSWORD_NOT_CHANGED)).toBeInTheDocument()
+    expectSettingsOf(PAGE_USER.email)
+    expect(attempts()).toBe(1)
+  })
+
+  it('is not blamed either when the computer slept while the session was checked', async () => {
+    const check = held()
+    const me = [edge('me'), check.step, ended, edge('me')]
+    await openSettings({ ...meThen(...me), ...renewed, ...refused })
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    await submitPassword()
+    clock.mockReturnValue(now + 6_000)
+    await check.release(ended)
+    clock.mockRestore()
+    expect(meCalls()).toBe(6)
+    expect(inForm(PASSWORD_NOT_CHANGED)).toBeInTheDocument()
+  })
+
+  it.each<[string, Step[], number]>([
+    ['before the attempt', [meOfOther], 0],
+    ['after its refusal', [edge('me'), meOfOther], 1],
+  ])('loads the page again when another account is found %s', async (_name, me, sent) => {
+    vi.mocked(reloadPage).mockClear()
+    await openSettings({
+      ...meThen(...me),
+      ...refused,
+      [LIST]: [lists.oneTeam, lists.empty],
+    })
+    await submitPassword()
+    expect(reloadPage).toHaveBeenCalledTimes(1)
+    expect(attempts()).toBe(sent)
     expect(within(passwordDialog()).queryByRole('alert')).toBeNull()
     expectSettingsOf(PAGE_USER.email)
     // The other account manages no team: its menu would have no such entry.
@@ -389,28 +456,54 @@ describe('a refused current password', () => {
     expect(screen.getByText('503 Service Unavailable')).toBeInTheDocument()
 
     await submitPassword()
-    expect(within(passwordDialog()).getByText(PASSWORD_INCORRECT)).toBeInTheDocument()
+    expect(inForm(PASSWORD_INCORRECT)).toBeInTheDocument()
   })
 
-  it('says how long to wait after too many attempts', async () => {
-    await openSettings({ ...meThen(), [PUT]: [edge('passwordRateLimited')] })
+  it.each<[string, Step, string]>([
+    [
+      'too many attempts',
+      edge('passwordRateLimited'),
+      'Too many attempts. Wait a minute and try again.',
+    ],
+    [
+      'an outage of the route',
+      edge('passwordUnavailable'),
+      '503 Service Unavailable - authority_unavailable',
+    ],
+    [
+      'a password changed somewhere else meanwhile',
+      edge('passwordChangedMeanwhile'),
+      '409 Conflict - Your password changed during this request. Sign in again with your new password.',
+    ],
+    // It may have been changed.
+    ['no answer', 'network error', 'Failed to fetch'],
+  ])('explains %s in the form, without asking anything else', async (_name, answer, message) => {
+    await openSettings({ ...meThen(), [PUT]: [answer] })
     await submitPassword()
-    expect(
-      within(passwordDialog()).getByText('Too many attempts. Wait a minute and try again.')
-    ).toBeInTheDocument()
-    expect(meCalls()).toBe(2)
+    expect(inForm(message)).toBeInTheDocument()
+    expect(meCalls()).toBe(3)
+    expect(attempts()).toBe(1)
+    expect(sentTo('POST', '/auth/logout')).toHaveLength(0)
+    expectSettingsOf(PAGE_USER.email)
   })
 
-  it('keeps an outage of the password route in the form', async () => {
-    await openSettings({ ...meThen(), [PUT]: [edge('passwordUnavailable')] })
+  it('is not sent more than a minute after the click', async () => {
+    const check = held()
+    await openSettings({ ...meThen(check.step), ...changed })
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
     await submitPassword()
-    expect(
-      within(passwordDialog()).getByText('503 Service Unavailable - authority_unavailable')
-    ).toBeInTheDocument()
-    expect(meCalls()).toBe(2)
+    clock.mockReturnValue(now + 60_001)
+    await check.release(edge('me'))
+    clock.mockRestore()
+    expect(inForm('Your request waited too long and was not sent. Try again.')).toBeInTheDocument()
+    expect(attempts()).toBe(0)
   })
 
-  describe('while the session is being checked', () => {
+  describe.each<[string, Step[], number]>([
+    ['before the attempt', [], 0],
+    ['after its refusal', [edge('me')], 1],
+  ])('while the session is being checked %s', (_when, first, sent) => {
     const expectNoVerdict = () => {
       expect(screen.queryByText(PASSWORD_INCORRECT)).toBeNull()
       expect(screen.queryByText(PASSWORD_NOT_CHANGED)).toBeNull()
@@ -418,63 +511,39 @@ describe('a refused current password', () => {
 
     it.each<[string, Step]>([
       ['200', edge('me')],
-      ['401', edge('meSessionEnded')],
+      ['401', ended],
       ['404', edge('meOutage')],
     ])('a logout wins over the %s that comes later', async (_name, me) => {
       const check = held()
-      await openSettings({ ...meThen(check.step), ...refused })
+      await openSettings({ ...meThen(...first, check.step), ...refused })
       await submitPassword()
       expect(passwordDialog()).toBeInTheDocument()
       logOut()
       await check.release(me)
       expectLogin()
       expectNoVerdict()
+      expect(attempts()).toBe(sent)
     })
 
-    it.each<[string, Step, boolean]>([
-      ['a 200 says nothing', edge('me'), false],
-      ['the end of the session is still noticed', edge('meSessionEnded'), true],
-    ])('leaving Settings: %s', async (_name, me, signedOut) => {
+    it('the end of the session is noticed although the user has left Settings', async () => {
       const check = held()
-      const app = await openSettings({
-        ...meThen(check.step, edge('meSessionEnded')),
-        ...refused,
-      })
+      const app = await openSettings({ ...meThen(...first, check.step, ended), ...refused })
       await submitPassword()
       app.goTo(<p>another page</p>)
-      await check.release(me)
+      await check.release(ended)
       expectNoVerdict()
-      expect(Boolean(screen.queryByText(LOGIN))).toBe(signedOut)
-      expect(Boolean(screen.queryByText('another page'))).toBe(!signedOut)
+      expectLogin()
     })
   })
 
-  it('has no effect on a user who signed in again before it arrived', async () => {
-    const attempt = held()
-    const list = held()
-    await openSettings({
-      ...meThen(
-        edge('meSessionEnded'),
-        edge('meSessionEnded'),
-        edge('me'),
-        edge('me'),
-        edge('meSessionEnded')
-      ),
-      [PUT]: [attempt.step],
-      [LIST]: [list.step, lists.oneTeam],
-      'POST /auth/password-login': [loginAnswer(PAGE_USER)],
-    })
+  it('a refusal says nothing on another page', async () => {
+    const check = held()
+    const app = await openSettings({ ...meThen(edge('me'), check.step), ...refused })
     await submitPassword()
-    await list.release(lists.ended)
-    expectLogin()
-    await logIn()
-    expectSettingsOf(PAGE_USER.email)
-    const before = meCalls()
-
-    await attempt.release(edge('passwordRefused'))
-    expectSettingsOf(PAGE_USER.email)
-    expect(meCalls()).toBe(before)
-    expect(screen.queryByRole('dialog')).toBeNull()
+    app.goTo(<p>another page</p>)
+    await check.release(edge('me'))
+    expect(screen.queryByText(PASSWORD_INCORRECT)).toBeNull()
+    expect(screen.getByText('another page')).toBeInTheDocument()
   })
 })
 

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type React from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useAuth } from '@components/AuthContext'
@@ -56,9 +56,6 @@ import type {
 type LoadState = 'loading' | 'ready' | 'error'
 type EditScope = 'profile' | null
 
-const PASSWORD_NOT_CHANGED =
-  'Your password was not changed. Check your current password and try again.'
-
 export function SettingsContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -87,18 +84,10 @@ export function SettingsContent() {
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const mountedRef = useRef(false)
   const formDisabled = busy || state === 'loading'
   const configuredExternalRestApiBaseUrl = useMemo(() => getConfiguredExternalRestApiBaseUrl(), [])
   const desktopSetupExternalRestApiBaseUrl =
     desktopEnvironment?.externalRestApiBaseUrl || configuredExternalRestApiBaseUrl
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   useEffect(() => {
     if (searchParams.get('action') === 'password') {
@@ -211,18 +200,6 @@ export function SettingsContent() {
     }
   }
 
-  // The server answers 401 both for a wrong current password and for an ended session, so only
-  // `/me` can tell them apart. The attempt itself is never sent again.
-  async function explainRefusedPassword() {
-    // The user who sent the form is gone: whoever is signed in now did not type this password.
-    if (!mountedRef.current) return
-    const { status } = await checkAuth()
-    if (status === 'unauthenticated' || status === 'reloading') return
-    setPasswordError(
-      status === 'authenticated' ? 'Current password is incorrect.' : PASSWORD_NOT_CHANGED
-    )
-  }
-
   async function submitPasswordUpdate() {
     setPasswordError('')
     if (newPassword.length < 8) {
@@ -242,10 +219,7 @@ export function SettingsContent() {
       logout()
       router.replace(PROFILE_ROUTES.login({ email: nextEmail }))
     } catch (err) {
-      const status = err instanceof ProfileApiError ? err.status : undefined
-      if (status === 401) {
-        await explainRefusedPassword()
-      } else if (status === 429) {
+      if (err instanceof ProfileApiError && err.status === 429) {
         setPasswordError('Too many attempts. Wait a minute and try again.')
       } else {
         setPasswordError(err instanceof Error ? err.message : 'Failed to update password')

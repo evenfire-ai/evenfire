@@ -40,6 +40,9 @@ let handleAccountSwitch: ((me: SessionUser) => void) | null = null
 const SESSION_UNCONFIRMED =
   "We couldn't confirm your session. Your request was not completed. Try again in a moment."
 const WAITED_TOO_LONG = 'Your request waited too long and was not sent. Try again.'
+const WRONG_PASSWORD = 'Current password is incorrect.'
+const PASSWORD_NOT_CHANGED =
+  'Your password was not changed. Check your current password and try again.'
 
 let coordinator: SessionCoordinator | null = null
 
@@ -439,18 +442,16 @@ export async function updateProfile(
   }) as Promise<ProfileUpdateResponse>
 }
 
-/**
- * Its 401 also refuses a wrong current password, so it is thrown as a `ProfileApiError` and does not
- * end the session. The caller must ask `/me` before concluding anything.
- */
+/** Blames the current password only when nothing else explains the refusal. */
 export async function updatePassword(
   currentPassword: string,
   newPassword: string
 ): Promise<{ updated: true }> {
-  const outcome = await session().sendOnce('PUT', '/api/v1/me/password', {
-    currentPassword,
-    newPassword,
-  })
+  const outcome = await session().changePassword(currentPassword, newPassword)
+  if (outcome.kind === 'wrong-password') throw new RequestNotCompletedError(WRONG_PASSWORD)
+  if (outcome.kind === 'password-not-changed') {
+    throw new RequestNotCompletedError(PASSWORD_NOT_CHANGED)
+  }
   return bodyOf(answerOf(outcome)) as { updated: true }
 }
 

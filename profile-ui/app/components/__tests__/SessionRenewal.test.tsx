@@ -197,7 +197,12 @@ describe('a session that is over', () => {
       },
     ],
     ['a save', { ...meThen(...over), [SAVE]: [expired] }, saveProfile],
-    ['the password', { ...meThen(...over), [CHANGE]: [edge('passwordRefused')] }, changePassword],
+    ['the password, before it is sent', meThen(...over), changePassword],
+    [
+      'the password, refused',
+      { ...meThen(edge('me'), ...over), [CHANGE]: [edge('passwordRefused')] },
+      changePassword,
+    ],
   ])('shows the login after %s', async (_name, routes, act) => {
     await openSettings(routes)
     expect(inside()).toBe(true)
@@ -240,22 +245,25 @@ describe('a session that is over', () => {
 })
 
 describe('an answer that arrives after the same user has signed in again', () => {
-  const updated: Answer = { status: 200, body: { updated: true } }
+  /** The change of password asks `/me` before it leaves. */
+  const asked = [edge('me')]
 
-  it.each<[string, string, Step, () => Promise<void>]>([
-    ['a refused save', SAVE, expired, saveProfile],
-    ['a refused password', CHANGE, edge('passwordRefused'), changePassword],
-    ['a password that was changed', CHANGE, updated, changePassword],
-  ])('%s does nothing to the new session', async (_name, route, answer, act) => {
+  it.each<[string, string, Step, () => Promise<void>, Step[]]>([
+    ['a refused save', SAVE, expired, saveProfile, []],
+    ['a refused password', CHANGE, edge('passwordRefused'), changePassword, asked],
+    ['a password that was changed', CHANGE, edge('passwordChanged'), changePassword, asked],
+  ])('%s does nothing to the new session', async (_name, route, answer, act, first) => {
     const late = held()
     const list = held()
     await openSettings({
-      ...meThen(...over, edge('me'), edge('me'), edge('meSessionEnded')),
+      ...meThen(...first, ...over, edge('me'), edge('me'), edge('meSessionEnded')),
       [route]: [late.step],
       [LIST]: [list.step, lists.oneTeam],
       'POST /auth/password-login': [loginAnswer(PAGE_USER)],
     })
     await act()
+    const [method, path] = route.split(' ') as [string, string]
+    expect(sentTo(method, path)).toHaveLength(1)
     await list.release(expired)
     expect(inside()).toBe(false)
     await logIn()
