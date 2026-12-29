@@ -83,6 +83,7 @@ describe('AuthProvider verified recovery session', () => {
     await waitFor(() =>
       expect(screen.getByTestId('auth-check-result')).toHaveTextContent('unavailable')
     )
+    expect(screen.getByTestId('auth-state')).toHaveTextContent('signed-in:member@example.test')
 
     fireEvent.click(screen.getByRole('button', { name: 'Check recovered session' }))
     await waitFor(() =>

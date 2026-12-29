@@ -81,8 +81,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setAuthState({ isLoggedIn: false, isLoading: false, me: null })
         return { status: 'unauthenticated' }
       }
-      clearToken()
-      setAuthState({ isLoggedIn: false, isLoading: false, me: null })
+      // Only a 401 ends the session. The edge reports most control-api outages as a 404, so no
+      // other status is evidence either: it leaves whatever was already known in place.
+      setAuthState(current =>
+        current.isLoading
+          ? { isLoggedIn: false, isLoading: false, isUnavailable: true, me: null }
+          : current
+      )
       return { status: 'unavailable' }
     }
   }, [])
