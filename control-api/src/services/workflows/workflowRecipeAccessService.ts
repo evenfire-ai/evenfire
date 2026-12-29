@@ -402,7 +402,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'mcpserver_missing',
-        message: `Plugin "${recipeName}" is still preparing connector "${mcpServerName}" for workload "${workloadId}". Retry when the plugin is ready.`,
+        message: `Plugin "${recipeName}" is still preparing connector "${mcpServerName}" for workload "${workloadId}". Retry in a few moments.`,
       }
     }
     throw err
@@ -415,7 +415,7 @@ async function getMcpServerRuntimeReadiness(
       ready: false,
       error: 'workflow_runtime_not_ready',
       reason: 'mcpserver_not_ready',
-      message: `Connector "${mcpServerName}" of plugin "${recipeName}" is not ready yet. Retry when the plugin is ready.`,
+      message: `Connector "${mcpServerName}" of plugin "${recipeName}" is not ready yet. Retry in a few moments.`,
     }
   }
 
@@ -425,7 +425,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'mcpserver_egress_not_ready',
-        message: `The egress policy for connector "${mcpServerName}" of plugin "${recipeName}" is not ready yet. Retry when the plugin is ready.`,
+        message: `The egress policy for connector "${mcpServerName}" of plugin "${recipeName}" is not ready yet. Retry in a few moments.`,
       }
     }
   }
@@ -444,7 +444,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'context_allowlist_missing',
-        message: `Plugin "${recipeName}" does not have access to connector "${mcpServerName}" yet. Retry when the plugin is ready.`,
+        message: `Plugin "${recipeName}" does not have access to connector "${mcpServerName}" yet. Retry in a few moments.`,
       }
     }
   } catch (err) {
@@ -453,7 +453,7 @@ async function getMcpServerRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'context_missing',
-        message: `Connector access for plugin "${recipeName}" is not ready yet. Retry when the plugin is ready.`,
+        message: `Connector access for plugin "${recipeName}" is not ready yet. Retry in a few moments.`,
       }
     }
     throw err
@@ -468,7 +468,7 @@ async function getMcpServerRuntimeReadiness(
       ready: false,
       error: 'workflow_runtime_not_ready',
       reason: 'service_endpoints_missing',
-      message: `The service endpoints for connector "${mcpServerName}" of plugin "${recipeName}" are not ready yet. Retry when the plugin is ready.`,
+      message: `The service endpoints for connector "${mcpServerName}" of plugin "${recipeName}" are not ready yet. Retry in a few moments.`,
     }
   }
   if (readyAddressCount < 1) {
@@ -476,7 +476,7 @@ async function getMcpServerRuntimeReadiness(
       ready: false,
       error: 'workflow_runtime_not_ready',
       reason: 'service_endpoints_not_ready',
-      message: `Connector "${mcpServerName}" of plugin "${recipeName}" has no ready endpoint yet. Retry when the plugin is ready.`,
+      message: `Connector "${mcpServerName}" of plugin "${recipeName}" has no ready endpoint yet. Retry in a few moments.`,
     }
   }
 
@@ -513,7 +513,7 @@ export async function getWorkflowRuntimeReadiness(
         ready: false,
         error: 'workflow_runtime_not_ready',
         reason: 'workload_instance_missing',
-        message: `Plugin "${name}" has not registered a connector for workload "${workloadId}" yet. Retry when the plugin is ready.`,
+        message: `Plugin "${name}" has not registered a connector for workload "${workloadId}" yet. Retry in a few moments.`,
       }
     }
 
