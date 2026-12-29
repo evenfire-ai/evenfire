@@ -89,7 +89,7 @@ describe('OwnedEntries for remote-OAuth entries', () => {
     )
   })
 
-  it('installs the listed remote-OAuth version when this version is not in the catalog', async () => {
+  it('opens the install page for its own version when the catalog does not list that version', async () => {
     vi.mocked(api.getOwnedRegistryEntries).mockResolvedValue({
       data: [
         {
@@ -110,13 +110,9 @@ describe('OwnedEntries for remote-OAuth entries', () => {
     fireEvent.click(
       await screen.findByRole('button', { name: 'Actions for @acme/notion-remote v0.9.0' })
     )
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Install (per user)' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Install' }))
     expect(navigation.push).toHaveBeenCalledWith(
-      CONTROL_ROUTES.connectors.remoteNew({
-        entry: '@acme/notion-remote',
-        version: '1.0.0',
-        scope: 'user',
-      })
+      CONTROL_ROUTES.marketplace.install({ entry: '@acme/notion-remote', version: '0.9.0' })
     )
   })
 

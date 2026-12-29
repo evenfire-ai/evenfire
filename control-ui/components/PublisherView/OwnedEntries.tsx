@@ -175,13 +175,12 @@ export function OwnedEntries({
   )
 
   function catalogEntryFor(e: OwnedRegistryEntry): RegistryEntry | undefined {
-    return (
-      catalogEntries.find(entry => entry.name === e.name && entry.version === e.version) ??
-      catalogEntries.find(entry => entry.name === e.name)
-    )
+    return catalogEntries.find(entry => entry.name === e.name && entry.version === e.version)
   }
 
-  // Install items of a remote-OAuth entry, one per free slot; null for any other entry.
+  // Install items of a remote-OAuth entry, one per free slot; null for any other entry,
+  // and for a version the catalog page does not list: the generic Install then opens the
+  // install page, which reads that exact version and offers its slots.
   function remoteOAuthInstallActions(e: OwnedRegistryEntry): RowActionMenuItem[] | null {
     const catalogEntry = catalogEntryFor(e)
     const view = getRemoteOAuthCatalogBlock(catalogEntry)
@@ -194,8 +193,6 @@ export function OwnedEntries({
             label: `Install (${row.label.toLowerCase()})`,
             onClick: () =>
               router.push(
-                // The catalog row may be another version than this one when this
-                // version is not listed; the wizard must load the remote-OAuth one.
                 CONTROL_ROUTES.connectors.remoteNew({
                   entry: catalogEntry.name,
                   version: catalogEntry.version,
