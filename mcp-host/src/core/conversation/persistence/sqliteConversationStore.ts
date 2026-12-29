@@ -896,8 +896,9 @@ export class SqliteConversationStore implements ConversationStore {
     } catch (err) {
       // Read before any await. A turn started since the cancel has its start
       // write queued behind this one, so the fallback would run after it and
-      // clear that turn's task id. That start write already moved the stored
-      // session on, so the boot prune deletes the stale row: skip the fallback.
+      // clear that turn's task id: skip the fallback. Once that start write
+      // commits it moves the stored session on, and the boot prune deletes the
+      // stale row. If it fails too, the row can come back on restart, as today.
       const noTurnSinceCancel =
         conv.activeTaskId === undefined && conv.state === ConversationState.Idle
       if (pendingRequestId !== undefined && noTurnSinceCancel) {
