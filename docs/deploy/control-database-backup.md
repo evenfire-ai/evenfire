@@ -131,20 +131,40 @@ volume**. Verify the backup first. A restored backup does not lower the
 [release floor](production.md#install-order): run a release that the floor still
 allows.
 
-1. Close your ingress or tunnel, so that users cannot reach the platform. Then
-   stop everything that uses the database, the host-context-controller first
-   because it can start the GFS controllers again. Write down the replica counts
-   before you do: later steps need them.
+1. Close your ingress or tunnel, so that users cannot reach the platform.
+
+   Set the target and define `pg`, which runs a command in the Postgres pod. Do
+   both again in every new terminal:
 
    ```bash
-   export KCTX=<kube-context> NS=control-plane BACKUP=<backup directory>
-   kubectl --context "$KCTX" -n "$NS" get deployment host-context-controller \
-     control-api workflow-recipes trace-maintenance-worker
-   kubectl --context "$KCTX" -n gfs get deployment gfsc-writer gfsc-reader
-   kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/host-context-controller
-   kubectl --context "$KCTX" -n "$NS" scale --replicas=0 \
+   export KCTX='<kube-context>' NS=control-plane BACKUP='<backup directory>'
+   ```
+
+   ```bash
+   pg() {
+     kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
+       exec -i deployment/control-postgres -- sh -c "$1"
+   }
+   ```
+
+   Write down the replica counts that these two commands show: later steps need
+   them.
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
+     get deployment host-context-controller control-api workflow-recipes trace-maintenance-worker
+   kubectl --context "${KCTX:?set it as in step 1}" -n gfs get deployment gfsc-writer gfsc-reader
+   ```
+
+   Then stop everything that uses the database, the host-context-controller first
+   because it can start the GFS controllers again:
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
+     scale --replicas=0 deployment/host-context-controller
+   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" scale --replicas=0 \
      deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker
-   kubectl --context "$KCTX" -n gfs scale --replicas=0 \
+   kubectl --context "${KCTX:?set it as in step 1}" -n gfs scale --replicas=0 \
      deployment/gfsc-writer deployment/gfsc-reader
    ```
 
@@ -156,6 +176,7 @@ allows.
 
    ```bash
    {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
      OLD_DISK_KEPT=no
      CLAIM_FREE=no
      POLICY=unknown
@@ -166,7 +187,7 @@ allows.
        POLICY=$(kubectl --context "$KCTX" get pv "$VOLUME" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
      if [ "$POLICY" = Retain ]; then
        OLD_PV=$VOLUME
-       OLD_DISK_KEPT=yes
+       OLD_DISK_KEPT="yes $KCTX/$NS"
        echo "OK: volume $OLD_PV will be kept. Write its name down."
      else
        echo "STOP: Postgres must keep running. Volume: '$VOLUME', reclaim policy: '$POLICY'"
@@ -181,12 +202,13 @@ allows.
    The next block saves a claim with the same settings and no volume in
    `control-postgres-claim.json`, and then stops Postgres, because a claim that a pod
    still uses is not deleted. It does nothing in a shell where the first block did not
-   end with `OK`, or when the claim is no longer the old one:
+   end with `OK`, when `KCTX` or `NS` has changed since then, or when the claim is no
+   longer the old one:
 
    ```bash
    {
      CLAIM_FREE=no
-     [ "$OLD_DISK_KEPT" = yes ] &&
+     [ "$OLD_DISK_KEPT" = "yes $KCTX/$NS" ] &&
        kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json | ruby -rjson -e '
          c = JSON.parse(STDIN.read)
          abort("not the old claim") unless c["spec"]["volumeName"] == ARGV[0]
@@ -198,9 +220,9 @@ allows.
        kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres && {
        kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
        PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres -o name) &&
-         [ -z "$PODS" ] && CLAIM_FREE="yes $KCTX"
+         [ -z "$PODS" ] && CLAIM_FREE="yes $KCTX/$NS"
      }
-     [ "$CLAIM_FREE" = "yes $KCTX" ] && echo "OK: Postgres is stopped." || echo "STOP: see the errors above."
+     [ "$CLAIM_FREE" = no ] && echo "STOP: see the errors above." || echo "OK: Postgres is stopped."
    }
    ```
 
@@ -211,11 +233,11 @@ allows.
 
    The next block deletes the old claim and creates the new one. If the old claim was
    already being deleted, it only creates the new one. It does nothing in a shell
-   where the block before did not end with `OK`, when `KCTX` has changed since then, or
-   when it is run a second time, which would delete the new claim:
+   where the block before did not end with `OK`, when `KCTX` or `NS` has changed since
+   then, or when it is run a second time, which would delete the new claim:
 
    ```bash
-   [ "$CLAIM_FREE" = "yes $KCTX" ] && CLAIM_FREE=no &&
+   [ "$CLAIM_FREE" = "yes $KCTX/$NS" ] && CLAIM_FREE=no &&
      kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data --ignore-not-found &&
      kubectl --context "$KCTX" create -f control-postgres-claim.json &&
      kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
@@ -232,7 +254,7 @@ allows.
    ```bash
    {
      NEW_CLAIM=no
-     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
+     CLAIM=$(kubectl --context "${KCTX:?}" -n "${NS:?}" get pvc control-postgres-data --ignore-not-found \
        -o jsonpath='volume={.spec.volumeName} deleting={.metadata.deletionTimestamp}') || CLAIM="not readable"
      [ -n "$OLD_PV" ] || CLAIM="not known, because OLD_PV is not set"
      case "$CLAIM" in
@@ -268,8 +290,9 @@ allows.
    step 3.
 
    ```bash
-   kubectl --context "$KCTX" apply -k <your-overlay> -l app=control-postgres &&
-     kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   kubectl --context "${KCTX:?set it as in step 1}" apply -k '<your-overlay>' -l app=control-postgres &&
+     kubectl --context "$KCTX" -n "${NS:?set it as in step 1}" \
+       rollout status deployment/control-postgres --timeout=300s
    ```
 
    Postgres starts with the superuser from its Secret and an empty database.
@@ -278,10 +301,6 @@ allows.
    not an empty volume: stop.
 
    ```bash
-   pg() {
-     kubectl --context "$KCTX" -n "$NS" exec -i deployment/control-postgres -- sh -c "$1"
-   }
-
    pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = '\''public'\''"' </dev/null
    ```
 
@@ -299,7 +318,7 @@ allows.
      ROLE_ERRORS=$(printf '%s\n' "$ROLE_OUTPUT" | sed 's/^psql:<stdin>:[0-9]*: //' |
        grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$SUPERUSER\" already exists")
      if [ "$ROLES_RAN" = yes ] && [ -n "$SUPERUSER" ] && [ -z "$ROLE_ERRORS" ]; then
-       ROLES_RESTORED=yes
+       ROLES_RESTORED="yes $KCTX/$NS"
        echo "OK: the roles are restored."
      else
        echo "STOP: the roles are not restored, and the database is NOT restored. Errors, here or above:"
@@ -314,10 +333,11 @@ allows.
    repeat this step. The volume of the failed try is kept too.
 
    The dump creates the database with its grants and settings. This block does
-   nothing in a shell where the roles were not restored:
+   nothing in a shell where the roles were not restored, or when `KCTX` or `NS` has
+   changed since then:
 
    ```bash
-   if [ "$ROLES_RESTORED" = yes ] &&
+   if [ "$ROLES_RESTORED" = "yes $KCTX/$NS" ] &&
      pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
      pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"; then
      echo "OK: the database is restored."
@@ -335,8 +355,8 @@ allows.
    between.
 
    ```bash
-   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
-     deploy/scripts/run-control-api-db-migration.sh --overlay <your-overlay>
+   CONTEXT="${KCTX:?set it as in step 1}" ALLOWED_CONTEXTS="$KCTX" \
+     deploy/scripts/run-control-api-db-migration.sh --overlay '<your-overlay>'
    ```
 
    It needs what an upgrade needs: the overlay that is deployed, `ruby`, `crane`
@@ -349,10 +369,11 @@ allows.
    then start control-api and wait until it is ready.
 
    ```bash
-   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
-     deploy/scripts/provision-control-api-runtime-roles.sh
-   kubectl --context "$KCTX" -n "$NS" scale --replicas=<count> deployment/control-api
-   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-api --timeout=180s
+   CONTEXT="${KCTX:?set it as in step 1}" ALLOWED_CONTEXTS="$KCTX" \
+     deploy/scripts/provision-control-api-runtime-roles.sh &&
+     kubectl --context "$KCTX" -n "${NS:?set it as in step 1}" \
+       scale --replicas='<count>' deployment/control-api &&
+     kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-api --timeout=180s
    ```
 
 6. If you use the Global File System, mark its two roles `NOLOGIN`, **scale
@@ -369,15 +390,15 @@ allows.
    ready first: they cannot until their login is restored.
 
    ```bash
-   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null
-   kubectl --context "$KCTX" -n gfs scale --replicas=<count> deployment/gfsc-writer
-   kubectl --context "$KCTX" -n gfs scale --replicas=<count> deployment/gfsc-reader
-   GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-writer
-   GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
+   pg 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null &&
+     kubectl --context "$KCTX" -n gfs scale --replicas='<count>' deployment/gfsc-writer &&
+     kubectl --context "$KCTX" -n gfs scale --replicas='<count>' deployment/gfsc-reader &&
+     GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-writer &&
+     GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
    ```
 
 7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
    replica counts, then the host-context-controller. Check that you can sign in,
    repeat the removals, password changes and revocations made after the backup,
-   and only then open access again. Delete the old volume when the restore is
-   confirmed.
+   and only then open access again. Delete the old
+   volume when the restore is confirmed.
