@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# T1 must keep the Vitest JSON reporter parseable after redaction and must print
-# the file-level message of a suite that failed before any test ran. Only the
-# T1 function definitions are sourced; nothing here touches a cluster or Docker.
+# Check live progress, JSON redaction, early failures and the cleanup verdict.
+# Only T1 definitions are sourced. Nothing touches a cluster or Docker.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -282,11 +281,16 @@ PY
   #    stand-in npm that writes a failing reporter, exactly as Vitest would, and
   #    the FAILED FILE line, the pre-test message and the counters must reach
   #    stderr, sanitized. run_suite runs under set -e, as in production.
-  run_project="$TEST_DIR/run-project"
+  # Neither a redacted substring in the checkout path nor a checkout reached
+  # through a symlink (the macOS temporary directory is one) may alter file
+  # identity.
+  run_password='RunPlain9Secret'
+  mkdir "$TEST_DIR/checkout"
+  ln -s checkout "$TEST_DIR/checkout-link"
+  run_project="$TEST_DIR/checkout-link/run-project-$run_password"
   run_file="$run_project/control-api/early.realPostgres.test.ts"
   mkdir -p "$run_project/control-api"
   printf 'fixture\n' >"$run_file"
-  run_password='RunPlain9Secret'
   run_bearer='FixtureRunBearer8'
   npm_marker="$TEST_DIR/npm-ran"
   PROJECT_DIR="$run_project"
@@ -295,16 +299,90 @@ PY
   RUN_FILE="$run_file" RUN_DSN_SCHEME="$dsn_scheme" RUN_BEARER="$run_bearer" NPM_MARKER="$npm_marker"
   RUN_PASSWORD="$run_password"
   export RUN_FILE RUN_DSN_SCHEME RUN_BEARER NPM_MARKER RUN_PASSWORD
+  export RUN_OUT="$TEST_DIR/run-suite.out"
   npm() {
-    local output_file=''
+    local output_file='' progress_reporter='' deadline
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --outputFile=*) output_file="${1#--outputFile=}" ;;
+        --reporter=*/t1-progress-reporter.mjs) progress_reporter="${1#--reporter=}" ;;
       esac
       shift
     done
     printf 'npm stand-in ran\n' >"$NPM_MARKER"
     printf 'vitest log: connect refused for %s\n' "$RUN_PASSWORD"
+    printf 'T1-PROGRESS start 1 0 unselected.realPostgres.test.ts\n'
+    printf 'T1-PROGRESS start 1 0 early.realPostgres.test.ts %s\n' "$RUN_PASSWORD"
+    printf 'T1-PROGRESS running 1 30 early.realPostgres.test.ts cached=10 %s\n' "$RUN_PASSWORD"
+    # Exercise the actual Vitest hooks without a database or a 30-second wait.
+    # The npm stub runs in a checked pipeline. Require clean hook completion
+    # before creating the intentional failure report below.
+    if ! node --input-type=module - "$progress_reporter" <<'JS'
+import assert from 'node:assert/strict'
+import { mock } from 'node:test'
+import { pathToFileURL } from 'node:url'
+const { default: Reporter } = await import(pathToFileURL(process.argv[2]))
+const reporter = new Reporter()
+const file = { relativeModuleId: 'early.realPostgres.test.ts', state: () => 'failed' }
+mock.timers.enable({ apis: ['setInterval'] })
+mock.method(performance, 'now', () => 0)
+reporter.onTestModuleQueued(file)
+performance.now.mock.mockImplementation(() => 30_000)
+mock.timers.tick(30_000)
+reporter.onTestModuleEnd(file)
+mock.timers.tick(30_000)
+reporter.onTestRunEnd()
+
+// A worker can exit between queue and end. Only its successor may report.
+const interrupted = new Reporter()
+const output = mock.method(process.stdout, 'write', () => true)
+interrupted.onTestModuleQueued({ relativeModuleId: 'interrupted.test.ts' })
+interrupted.onTestModuleQueued(file)
+mock.timers.tick(30_000)
+interrupted.onTestModuleEnd(file)
+interrupted.onTestRunEnd()
+mock.timers.tick(30_000)
+const heartbeats = output.mock.calls.map(call => call.arguments[0]).filter(line => line.includes(' running '))
+assert.equal(heartbeats.length, 1)
+assert.match(heartbeats[0], / running 2 \d+ early\.realPostgres\.test\.ts/)
+
+// Cached totals follow the actual order, including a long first file. A
+// skipped file in an ordinary unit run makes that history incomplete.
+const files = ['slow.test.ts', 'fast.test.ts']
+const specs = files.map(moduleId => ({ project: { name: '' }, moduleId }))
+const cached = new Reporter()
+const times = new Map([[':slow.test.ts', 120000], [':fast.test.ts', 4000]])
+cached.onInit({
+  config: { root: process.cwd() },
+  cache: { getFileTestResults: key => ({ duration: times.get(key), failed: false }) },
+})
+const slow = { relativeModuleId: files[0], state: () => 'passed', diagnostic: () => ({ duration: 28_000 }) }
+const latest = () => output.mock.calls.at(-1).arguments[0].trim()
+cached.onTestRunStart(specs)
+cached.onTestModuleQueued(slow)
+assert.match(latest(), /start 1 0 slow\.test\.ts cached=124$/)
+performance.now.mock.mockImplementation(() => 60_000)
+mock.timers.tick(30_000)
+assert.match(latest(), /running 1 30 slow\.test\.ts cached=94$/)
+cached.onTestModuleEnd(slow)
+// The remaining 4s of test time need the observed 2s of setup as well.
+assert.match(latest(), /passed 1 30 slow\.test\.ts cached=6$/)
+cached.onTestRunEnd()
+times.set(':fast.test.ts', 0)
+cached.onTestRunStart(specs)
+cached.onTestModuleQueued(slow)
+assert.equal(latest(), 'T1-PROGRESS start 1 0 slow.test.ts')
+cached.onTestRunEnd()
+JS
+    then
+      return 1
+    fi
+    # Do not let the child write its JSON until progress is visible to the caller.
+    deadline=$((SECONDS + 5))
+    until grep -Fq 'file=1/1 running early.realPostgres.test.ts elapsed=30s' "$RUN_OUT"; do
+      [ "$SECONDS" -lt "$deadline" ] || return 1
+      sleep 0.05
+    done
     python3 - "$output_file" <<'PY'
 import json
 import os
@@ -347,16 +425,32 @@ PY
     trap - EXIT INT TERM
     PROJECT_DIR="$RUN_PROJECT"
     T1_TMP_DIR="$RUN_TMP"
+    T1_PROGRESS_FD=3
     T1_REDACT_PASSWORD="$RUN_PASSWORD"
     # Production T1 always calls t2_evidence_init before any suite runs.
     T2_EVIDENCE_DIR="$RUN_EVIDENCE"
     # This fixture tests reporter failures; inventory validation has its own
     # real-selector contract in password-recovery-suite-contract.test.mjs.
-    list_real_pg_files() { printf "%s\n" "$RUN_FILE"; }
+    list_real_pg_files() {
+      if [ "$1" = gfs-controller ]; then
+        printf "%s\n" "$PROJECT_DIR/gfs-controller/gfs.realPostgres.test.ts"
+      else
+        printf "%s\n" "$RUN_FILE"
+      fi
+    }
+    select_gfs_suites
     run_suite control-api isolated "$1"
-  ' bash "$dsn_scheme://isolated" >"$TEST_DIR/run-suite.out" 2>"$run_err"
+  ' bash "$dsn_scheme://isolated" 3>"$RUN_OUT" >"$TEST_DIR/result.out" 2>"$run_err"
   run_status=$?
   [ -s "$npm_marker" ] || fail 'the npm stand-in never ran (liveness witness missing)'
+  grep -Fq 'file=1/1 start early.realPostgres.test.ts elapsed=0s' "$RUN_OUT" || fail 'missing file start'
+  [ "$(grep -Fc 'file=1/1 running ' "$RUN_OUT")" -eq 1 ] || fail 'missing or stale progress heartbeat'
+  grep -Fq 'file=1/1 failed early.realPostgres.test.ts elapsed=30s' "$RUN_OUT" || fail 'missing file result'
+  grep -Fq 'done=0/2 (0%) left=2 t1_elapsed=' "$RUN_OUT" || fail 'started file counted as complete'
+  grep -Fq 'done=1/2 (50%) left=1 t1_elapsed=' "$RUN_OUT" || fail 'missing completed-file total'
+  grep -Fq "$run_password" "$RUN_OUT" && fail 'raw test output reached live progress'
+  grep -Fq 'unselected.realPostgres.test.ts' "$RUN_OUT" && fail 'an unselected file reached live progress'
+  grep -Fq 'file=1/1' "$TEST_DIR/result.out" && fail 'file progress was replayed with the final verdict'
   # The failing lane keeps its durable projection, and the projection carries
   # no secret from the reporter's free-text message.
   projection="$RUN_EVIDENCE/logs/t1-control-api-isolated.results.json"
@@ -377,7 +471,7 @@ PY
   grep -Fq "$run_bearer" "$projection" && fail 'the bearer token reached the T1 evidence projection'
   grep -Fq 'REAL_PG_SUITE_FAILED' "$run_err" || fail 'run_suite did not fail on the failing reporter'
   [ "$run_status" -ne 0 ] || fail 'run_suite returned success on a failing reporter'
-  grep -Fq "FAILED FILE: $run_file" "$run_err" \
+  grep -Fq "FAILED FILE: early.realPostgres.test.ts" "$run_err" \
     || fail 'run_suite did not print the FAILED FILE line of the failing suite'
   grep -Fq 'beforeAll failed: connect ECONNREFUSED' "$run_err" \
     || fail 'run_suite did not print the pre-test failure message'
@@ -388,7 +482,66 @@ PY
   grep -Fq "$run_password" "$run_err" && fail 'the password reached the run_suite failure output'
   grep -Fq "$run_bearer" "$run_err" && fail 'the bearer token reached the run_suite failure output'
   unset -f npm
+
+  # Reject a missing or empty second package before running the first one.
+  (
+    list_real_pg_files() { return 0; }
+    select_gfs_suites && exit 1
+    [ "$T2_ERROR_CODE" = ZERO_TESTS_EXECUTED ] || exit 1
+    list_real_pg_files() { return 1; }
+    select_gfs_suites && exit 1
+    [ "$T2_ERROR_CODE" = REAL_PG_REPORT_INCOMPLETE ]
+  ) 2>"$TEST_DIR/gfs-selection.err" || fail 'GFS discovery accepted an invalid inventory'
+
+  # No complete Vitest cache. Repeated events must not advance the count or
+  # provide enough samples for a premature estimate.
+  (
+    T1_PLANNED_FILES=21
+    files=()
+    for ((i = 1; i <= 21; i++)); do files+=("$i.test.ts"); done
+    {
+      for ((i = 1; i <= 19; i++)); do printf 'T1-PROGRESS passed %s 0 %s.test.ts\n' "$i" "$i"; done
+      printf '%s\n' 'T1-PROGRESS passed 19 0 19.test.ts' 'T1-PROGRESS passed 20 0 20.test.ts'
+    } | stream_t1_progress "$TEST_DIR/cold.log" control-api isolated "${files[@]}"
+  ) >"$TEST_DIR/cold.out" || fail 'cold progress filter failed'
+  [ "$(grep -Ec 'done=19/21 .*package_eta=estimating$' "$TEST_DIR/cold.out")" -eq 2 ] || fail 'duplicate counted as a sample'
+  grep -Eq 'done=20/21 .*left=1 .*package_eta=~[0-9]+m[0-9]{2}s\(recent\)' "$TEST_DIR/cold.out" || fail 'missing recent estimate'
+
+  # GFS starts a new package but retains the validated Control API count.
+  (
+    T1_REPORTED_FILES=2
+    T1_PLANNED_FILES=4
+    printf '%s\n' 'T1-PROGRESS start 1 0 a.test.ts cached=124' \
+      'T1-PROGRESS running 1 30 a.test.ts cached=94' \
+      'T1-PROGRESS passed 1 120 a.test.ts cached=4' \
+      'T1-PROGRESS start 2 0 b.test.ts cached=4' \
+      'T1-PROGRESS passed 2 4 b.test.ts cached=0' |
+      stream_t1_progress "$TEST_DIR/gfs.log" gfs-controller shared a.test.ts b.test.ts
+  ) >"$TEST_DIR/gfs.out" || fail 'GFS progress filter failed'
+  grep -Eq 'running a.test.ts .*done=2/4 .*left=2 .*package_eta=~1m34s\(cache\)' "$TEST_DIR/gfs.out" || fail 'heartbeat changed the total or lost the estimate'
+  grep -Fq 'done=3/4 (75%) left=1' "$TEST_DIR/gfs.out" || fail 'GFS did not advance the global count'
+  grep -Eq 'done=4/4 \(100%\) left=0 .*package_eta=0s$' "$TEST_DIR/gfs.out" || fail 'last GFS file missing'
+
+  # T1 only announces success after cleanup, including lock release.
+  finish_t1() (
+    local restore_status="$1" release_status="$2"
+    T1_STATUS=PASS
+    T1_TMP_DIR=''
+    stop_control_postgres_forward() { return 0; }
+    stop_isolated_postgres() { return 0; }
+    cleanup_t1_docker_env() { return 0; }
+    restore_gfs_runtime_credentials() { return "$restore_status"; }
+    t2_evidence_write() { :; }
+    t2_lock_release() { return "$release_status"; }
+    cleanup_t1 0
+  )
+  finish_t1 0 0 >"$TEST_DIR/cleanup.out" || fail 'clean T1 did not succeed'
+  grep -Fxq 'T1_STATUS=PASS' "$TEST_DIR/cleanup.out" || fail 'clean T1 did not print success'
+  for restore in 0 1; do
+    finish_t1 "$restore" "$((1 - restore))" >"$TEST_DIR/cleanup.out" && fail 'T1 accepted a failed cleanup'
+    grep -Fq 'T1_STATUS=PASS' "$TEST_DIR/cleanup.out" && fail 'T1 printed success before cleanup'
+  done
   exit 0
 ) || fail 'T1 reporter sanitization or failure dump contract broken'
 
-printf 'PASS: T1 reporter stays valid JSON after redaction and prints pre-test failure reasons\n'
+printf 'PASS: T1 streams file progress, redacts diagnostics and waits for cleanup before success\n'

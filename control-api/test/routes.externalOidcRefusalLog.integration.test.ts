@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 import type { PinnedFetchOptions } from '../src/http/pinnedFetch.js'
 import { createExternalOidcProfileFlowRouter } from '../src/routes/external/oidcProfileFlow.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { OIDC_R5_PUBLIC_IP, createOidcR5ProtocolFixture } from './helpers/oidcR5ProtocolFixture.js'
 
 const flowLog = vi.hoisted(() => ({
@@ -75,7 +76,7 @@ describe('refusal log through the real protocol engine', () => {
     const app = express()
     app.use(express.json())
     app.use(
-      createExternalOidcProfileFlowRouter({
+      createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
         getProvider: () => fixture.provider,
         createEngine: () => fixture.engine,
       })
@@ -102,7 +103,7 @@ describe('refusal log through the real protocol engine', () => {
     const app = express()
     app.use(express.json())
     app.use(
-      createExternalOidcProfileFlowRouter({
+      createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] }), {
         getProvider: () => fixture.provider,
         createEngine: () => fixture.engine,
       })

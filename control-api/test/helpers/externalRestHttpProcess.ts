@@ -67,7 +67,6 @@ export async function startExternalRestHttpProcess(
       NODE_ENV: 'test',
       LOG_LEVEL: 'silent',
       EXTERNAL_REST_API_CORS_ORIGIN: 'http://127.0.0.1',
-      EXTERNAL_REST_API_GOOGLE_CLIENT_ID: 'synthetic-recovery-client',
       EXTERNAL_REST_API_CONTROL_API_BASE_URL: config.controlApiBaseUrl,
       EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN: config.controlApiServiceToken,
       EXTERNAL_REST_API_CONTROL_API_SERVICE_NAME: 'external-rest-api',

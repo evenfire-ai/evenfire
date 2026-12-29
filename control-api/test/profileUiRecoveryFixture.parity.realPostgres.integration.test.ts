@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import type { Server } from 'node:http'
 import { Pool } from 'pg'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -227,7 +228,7 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
     app.use(requireInternalToken)
     const controlApi = express.Router()
     controlApi.use('/external', requireInternalService('external-rest-api'))
-    controlApi.use(createExternalInvitationsRouter())
+    controlApi.use(createExternalInvitationsRouter(fakeChannelGateway({ channels: [] })))
     controlApi.use(createExternalAuthRouter({} as Parameters<typeof createExternalAuthRouter>[0]))
     controlApi.use(createExternalUsersRouter({} as Parameters<typeof createExternalUsersRouter>[0]))
     app.use('/api/v1', controlApi)

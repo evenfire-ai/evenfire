@@ -124,8 +124,13 @@ run_t0() {
   if [ -n "$T2_T0_COMMAND" ]; then
     t2_run_outside_lease bash -c "$T2_T0_COMMAND"
   fi
-  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh"
-  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
+  # Fixtures exercise real launchers with stubbed commands. Label their output
+  # so a simulated T1 or sync cannot be mistaken for a second live run.
+  local label_contract='{ print "[minikube-t0] contract | " $0; fflush() }'
+  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh" 2>&1 |
+    awk "$label_contract" || return $?
+  t2_run_outside_lease bash "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh" 2>&1 |
+    awk "$label_contract" || return $?
   T2_T0_STATUS=PASS
   t2_evidence_write T0 PASS "syntax, ShellCheck when available, affected package test/build/typecheck, contract, and diff checks passed; duration=$((SECONDS - phase_started_seconds))s"
 }
@@ -264,9 +269,9 @@ run_targeted_sync() {
 }
 
 run_pre_gate() {
-  local phase_started_seconds="$SECONDS"
+  local phase_started_seconds="$SECONDS" duration sync_status=0
   if [ "$T2_PLAN_STATE" = already-synced ]; then
-    printf '[minikube-t2] skipping pre-gate-sync; marker already matches HEAD\n'
+    printf '[minikube-t2] skipping pre-gate-sync; marker already matches HEAD duration=0s\n'
     t2_evidence_write pre-gate-sync SKIPPED 'marker already matches HEAD; duration=0s'
     return 0
   fi
@@ -285,19 +290,29 @@ run_pre_gate() {
     T2_SETUP_HANDOFF_ROOT="$T2_SETUP_HANDOFF_ROOT" \
     T2_SETUP_HANDOFF_TTL_SECONDS="$T2_SETUP_HANDOFF_TTL_SECONDS" \
     MINIKUBE_PROFILE="$T2_PROFILE" CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" \
-    make minikube-pre-gate-sync GATE=minikube-t2 ARGS='--skip-port-forwards'
-  # pre-gate-sync may roll any deployment (a full image build runs
-  # minikube-restart-all). A host `kubectl port-forward svc/...` stays bound to
-  # the pod it resolved at start, so the host hold is stale from here on.
-  T2_PRE_GATE_SYNC_RAN=true
-  # pre-gate-sync has just run against a live profile, so bootstrap is no
-  # longer pending. Re-read the marker it stamped: the lanes attestation and
-  # the final preflight carry its fingerprint, and a marker that does not
-  # describe the current source fails here instead of at NP-08.
-  T2_BOOTSTRAP_REQUIRED=false
-  t2_marker_check || return 1
+    make minikube-pre-gate-sync GATE=minikube-t2 ARGS='--skip-port-forwards' || sync_status=$?
+  if [ "$sync_status" -eq 0 ]; then
+    # A sync can replace the pods that host port-forwards still reference.
+    T2_PRE_GATE_SYNC_RAN=true
+    # The planner accepts a missing marker to allow bootstrap. After sync
+    # the marker must exist and identify this worktree, HEAD and source.
+    T2_BOOTSTRAP_REQUIRED=false
+    if ! t2_marker_check; then
+      sync_status=1
+    elif [ "$T2_BOOTSTRAP_REQUIRED" = true ] || [ "$T2_MARKER_MATCHES_HEAD" != true ]; then
+      T2_NEXT_COMMAND="MINIKUBE_PROFILE=$T2_PROFILE make minikube-t2"
+      t2_fail HEAD_MARKER_MISMATCH 'pre-gate-sync did not stamp the current HEAD' || sync_status=$?
+    fi
+  fi
+  duration=$((SECONDS - phase_started_seconds))
+  if [ "$sync_status" -ne 0 ]; then
+    t2_evidence_write pre-gate-sync FAIL "duration=${duration}s exitCode=$sync_status"
+    printf '[minikube-t2] pre-gate-sync FAIL duration=%ss\n' "$duration" >&2
+    return "$sync_status"
+  fi
   t2_evidence_write pre-gate-sync PASS \
-    "duration=$((SECONDS - phase_started_seconds))s setupHandoffExpected=$setup_handoff_expected"
+    "duration=${duration}s setupHandoffExpected=$setup_handoff_expected" || return 1
+  printf '[minikube-t2] pre-gate-sync PASS duration=%ss\n' "$duration"
 }
 
 run_t1() {
@@ -308,8 +323,11 @@ run_t1() {
     return 0
   fi
   printf '[minikube-t2] T1: Real PostgreSQL suites\n'
+  # Only phase and file progress go directly to the caller. Keep the verdict and
+  # cleanup diagnostics on a regular file so an interrupt cannot kill a
+  # downstream reader and leave the restoring child writing to a closed pipe.
   if T2_SKIP_LOCK=true T2_LOCK_TOKEN="$T2_LOCK_TOKEN" CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" MINIKUBE_PROFILE="$T2_PROFILE" \
-    bash "$T2_PROJECT_DIR/scripts/e2e/minikube-real-postgres.sh" >"$T2_T1_OUTPUT" 2>&1; then
+    bash "$T2_PROJECT_DIR/scripts/e2e/minikube-real-postgres.sh" --progress-fd3 3>&1 >"$T2_T1_OUTPUT" 2>&1; then
     cat "$T2_T1_OUTPUT"
     local t1_status t1_tests t1_passed t1_pending t1_expected_files t1_reported_files t1_duration t1_evidence
     t1_status="$(awk -F= '$1 == "T1_STATUS" { value=$2 } END { print value }' "$T2_T1_OUTPUT")"
@@ -334,7 +352,9 @@ run_t1() {
     fi
     T2_T1_STATUS=PASS
     T2_T1_COUNTS="$(awk -F= '/^T1_TESTS=|^T1_PASSED_TESTS=|^T1_PENDING_TESTS=|^T1_EXPECTED_FILES=|^T1_REPORTED_FILES=/{printf "%s%s", (n++ ? "," : ""), $0}' "$T2_T1_OUTPUT")"
-    t2_evidence_write T1 PASS "Real PostgreSQL suites executed with exact file identity and no skips; $T2_T1_COUNTS; duration=${t1_duration}s; orchestratorDuration=$((SECONDS - phase_started_seconds))s; t1Evidence=${t1_evidence}"
+    local orchestrator_duration=$((SECONDS - phase_started_seconds))
+    t2_evidence_write T1 PASS "Real PostgreSQL suites executed with exact file identity and no skips; $T2_T1_COUNTS; duration=${t1_duration}s; orchestratorDuration=${orchestrator_duration}s; t1Evidence=${t1_evidence}" || return 1
+    printf '[minikube-t2] T1 PASS duration=%ss orchestratorDuration=%ss\n' "$t1_duration" "$orchestrator_duration"
   else
     cat "$T2_T1_OUTPUT" >&2 || true
     T2_T1_STATUS=FAIL

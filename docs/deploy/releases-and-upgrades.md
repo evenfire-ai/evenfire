@@ -476,30 +476,38 @@ sign-in screen offers **Continue with** only then. See
 
 ### Feature-specific notes
 
-| Note                                                                                     | Read it when                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                            | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                    |
-| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md)       | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                          |
-| [GFS permission-store credential lifecycle](gfs-permission-store.md)                     | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                             |
-| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                                    | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                   |
-| [Snippet runner Node permissions](#snippet-runner-node-permissions)                      | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                     |
-| [rpc-proxy default changes](#rpc-proxy-default-changes)                                  | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                              |
-| [User access foundation upgrade](user-access-foundation-upgrade.md)                      | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                |
-| [v0.13.0](#v0130)                                                                        | You upgrade from v0.12.1. Apply the CRDs and the two Role updates before the new images.                                                                                                                                                                                                                                      |
-| [Changed code defaults](#changed-code-defaults-v0130-and-one-later-change)               | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                      |
-| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)                    | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                      |
-| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                          | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change. |
-| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)                | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                               |
-| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                                  | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                  |
-| [Per-Host channel-reader RBAC](#per-host-channel-reader-rbac)                            | Every cluster. Apply the CRDs and the HCC channels Role, and roll the channel-reader image, before you roll the new host-context-controller image. Managed tenants update MCC's HCC channels Role.                                                                                                                            |
-| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                          | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
-| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)                    | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
-| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                      | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
-| [Channel attachments rollout order](#channel-attachments-rollout-order)                  | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                           |
-| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
-| [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
-| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
-| [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
+| Note                                                                                     | Read it when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                            | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md)       | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                        |
+| [GFS permission-store credential lifecycle](gfs-permission-store.md)                     | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                                                                                                                                                                                                           |
+| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                                    | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                 |
+| [Snippet runner Node permissions](#snippet-runner-node-permissions)                      | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                                                                                                                                                                                                   |
+| [rpc-proxy default changes](#rpc-proxy-default-changes)                                  | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                                                                                                                                                                                                            |
+| [User access foundation upgrade](user-access-foundation-upgrade.md)                      | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                                                                                                                                                                                              |
+| [v0.13.0](#v0130)                                                                        | You upgrade from v0.12.1. Apply the CRDs and the two Role updates before the new images.                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| [Changed code defaults](#changed-code-defaults-v0130-and-one-later-change)               | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                                                    |
+| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)                    | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                                                                                                                                                                                                    |
+| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                          | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                                                               |
+| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)                | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                                                             |
+| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                                  | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                                                                                                                                                                                                |
+| [Per-Host channel-reader RBAC](#per-host-channel-reader-rbac)                            | Every cluster. Apply the CRDs and the HCC channels Role, and roll the channel-reader image, before you roll the new host-context-controller image. Managed tenants update MCC's HCC channels Role.                                                                                                                                                                                                                                                                                                          |
+| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                          | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                                                |
+| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)                    | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                                                    |
+| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                      | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                       |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)                  | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                         |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                  |
+| [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                                                                                                                                                                                                    |
+| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.                                                                                                                                                     |
+| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then mcp-host and channel-reader close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled.                                 |
+| [Teams thread follow-ups](#teams-thread-follow-ups-rollout-order)                        | You use Microsoft Teams channels and upgrade to the release that lets the bot answer thread replies without a mention. The order of the images differs from a Slack release, and the app permissions come last. Where a team or chat already accepted them, channel-reader goes before the reader.                                                                                                                                                                                                          |
+| [Email link recheck](#email-link-recheck)                                                | You upgrade to the release that checks email links of Slack and Teams accounts again (migration `0171_external_channel_link_revalidation`). Roll control-api before control-ui, and roll both back together. A person whose email in Slack or Teams no longer matches their Evenfire email loses the link at their next message or approval decision.                                                                                                                                                       |
+| [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                                                       |
+| [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                                                  |
+| [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
+| [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
+| [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
+| [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
 #### Snippet runner Node permissions
 
@@ -1070,12 +1078,14 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 
 ### Slack email linking rollout order
 
-This release links a Slack sender to the Evenfire user with the same email,
+v0.14.0 links a Slack sender to the Evenfire user with the same email,
 except guests, bots and deactivated accounts, adds migrations
 `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
-`0165_external_channel_remembered_senders` and
-`0166_workflow_approval_link_code_unique`, and gives each communication channel
-in a conversation its own agent session. Follow this order.
+`0165_external_channel_remembered_senders`,
+`0166_workflow_approval_link_code_unique` and
+`0167_communication_channel_thread_participation`, and gives each
+communication channel in a conversation its own agent session. Follow this
+order.
 
 Before you upgrade:
 
@@ -1125,8 +1135,10 @@ Roll the images in this order:
 
 1. control-api. A migration Job applies migrations
    `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
-   `0165_external_channel_remembered_senders` and
-   `0166_workflow_approval_link_code_unique` before the new image rolls out.
+   `0165_external_channel_remembered_senders`,
+   `0166_workflow_approval_link_code_unique` and
+   `0167_communication_channel_thread_participation` before the new image
+   rolls out.
    control-api runs one replica with the `Recreate` strategy, so the old and the
    new pod never serve at the same time. The old image can still serve the
    migrated schema: from the end of the migration Job until the rollout replaces
@@ -1138,18 +1150,18 @@ Roll the images in this order:
 
    Migration `0166_workflow_approval_link_code_unique` lets one unfinished
    Slack or Teams verification in Profile hold a six-digit code of its medium at
-   a time. Telegram verifications work in another way and are not covered. The
-   migration ends the unfinished verifications that share a code with another
-   one; those users start verification again in Profile. While the old image
-   serves the migrated schema, starting a verification can fail with a server
-   error when the drawn code is still held by an unfinished one, including an
-   expired one; no account is linked to the wrong user, and the user starts
-   again. A Slack code that the old image confirms on the migrated schema links
-   only that conversation: after the upgrade, unless email linking links them,
-   the person's other conversations are not linked, and approval requests for
-   workflow runs asked for in a Slack conversation do not reach them in Slack.
-   An approval request that is not tied to a conversation can still be sent to
-   the confirmed conversation. They fix both by linking again with a code.
+   a time. The migration ends the unfinished verifications that share a code
+   with another one; those users start verification again in Profile. While the
+   old image serves the migrated schema, starting a verification can fail with
+   a server error when the drawn code is still held by an unfinished one,
+   including an expired one; no account is linked to the wrong user, and the
+   user starts again. A Slack code that the old image confirms on the migrated
+   schema links only that conversation: after the upgrade, unless email linking
+   links them, the person's other conversations are not linked, and approval
+   requests for workflow runs asked for in a Slack conversation do not reach
+   them in Slack. An approval request that is not tied to a conversation can
+   still be sent to the confirmed conversation. They fix both by linking again
+   with a code.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
@@ -1158,7 +1170,8 @@ Roll the images in this order:
    until every Host pod runs it.
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
    the Slack permission and shows that it cannot verify it, and the user page
-   tab **Approval DMs** shows an error instead of the approval list.
+   tab **Approval DMs** (named **Linked accounts** from the release that checks
+   email links again) shows an error instead of the approval list.
 5. External REST API, then Profile UI. Before control-api and the External REST
    API have rolled, the Profile UI page **Social channels** shows an error
    instead of the approval list.
@@ -1188,6 +1201,14 @@ channel-reader with the old mcp-host, can keep the first channel's approval
 prompt after that approval has ended, when the second channel asks: for up to
 10 minutes after it was posted, a click on it reaches mcp-host, which refuses
 it because no approval is pending.
+
+An upgrade that skips this release and goes straight to one with the
+[Slack conversation read](../how-to/connect-slack.md#upgrade-order) rolls
+mcp-host before channel-reader instead. With a new channel-reader and an old
+mcp-host, a Slack mention or a thread reply without one gets a `host_upgrading`
+reply whenever the read finds an earlier message to classify. The dropped
+approval described above can then happen until channel-reader has rolled, so
+keep the time between the two short.
 
 The order above still has a window. From the control-api rollout until mcp-host
 has rolled, every Slack notification that channel-reader claims stops: workflow
@@ -1266,6 +1287,399 @@ After the deploy:
   the new session's turns. To move a job to the new session, delete it and
   create it again from the conversation after the deploy.
 
+### Teams directory ids
+
+This section covers the upgrade from v0.14.0 to the release that links Teams
+senders by their Microsoft Entra object id. Against v0.14.0 that change adds two
+migrations, `0169_workflow_approval_link_code_limits` and
+`0170_workflow_approval_medium_directory_user_id`; the migrations from
+`0163_external_channel_identities` to `0168_session_catalog` shipped in
+v0.14.0. After this upgrade every Teams user links again.
+
+Roll the images in this order:
+
+1. workflow-approval-request-reader. It reads the object id from each Teams
+   activity and passes it on. The v0.14.0 control-api, mcp-host and
+   channel-reader do not check for it, so Teams works as before until step 2,
+   with two exceptions: the reader drops an activity whose object id is not a
+   GUID, and it refuses with HTTP 401 a request whose service URL it does not
+   accept, as described below. If a team or chat already accepted the app
+   permissions of
+   [Teams thread follow-ups](#teams-thread-follow-ups-rollout-order), read that
+   section first.
+2. control-api. A migration Job applies
+   `0169_workflow_approval_link_code_limits` and
+   `0170_workflow_approval_medium_directory_user_id` before the new image rolls
+   out.
+
+   Migration `0170_workflow_approval_medium_directory_user_id` adds the
+   nullable column `provider_directory_user_id` to
+   `workflow_approval_medium_accounts`. No row has a value before the
+   migration, so it disables every active Teams row, clears
+   `preferred_account_id` in each notification preference that points to one
+   of those rows, and logs both counts. The preferred medium of those
+   preferences is kept. It then rebuilds the two unique indexes of active rows:
+   Teams moves to the index that includes the CommunicationChannel ref, which
+   Slack already used, and the other index now covers only the remaining
+   media. Slack, Telegram and other rows are not changed, and a second run
+   changes nothing. Its first statement adds a column, so reads and writes of
+   `workflow_approval_medium_accounts` wait from that statement until the
+   migration commits. The same transaction reinstalls the
+   `workflow_runs_notify` trigger, so queries on `workflow_runs` can wait too.
+   Each lock wait is limited to 10 seconds and each statement to 15 seconds.
+   When a lock wait runs out, the Job pod runs the migration again, at most
+   twice more. If those runs fail too, the Job starts a new pod, at most twice,
+   so the migration runs at most nine times within the Job deadline of 300
+   seconds, and then the deploy fails. A rollback does not reverse the
+   migration: there is no down migration, and the rows it disabled stay
+   disabled.
+
+   Migration `0169_workflow_approval_link_code_limits` records the Host that
+   issued each Telegram verification and lets one unfinished Telegram
+   verification in Profile hold a six-digit code at a time. It ends every
+   unfinished Telegram verification; no row is deleted, and those users start
+   verification again in Profile. Its first statement adds a column, so reads
+   and writes of that table wait from that statement until the migration
+   commits. While the old control-api image serves the migrated schema, from
+   the end of the migration Job until the rollout and after a rollback, it can
+   still start and finish Telegram verifications with the codes it issues. A
+   user whose code the other image refuses starts again in Profile. After the
+   upgrade, a Telegram code is confirmed only through a Host that owned the
+   channel of the verification when the code was issued: control-api finds
+   only the verifications issued by the caller's Hosts, then checks with one
+   read of that channel that the caller still owns it. A code issued before
+   its channel moved to another Host is not found through the new Host; the
+   user starts again in Profile. A confirmed code then records the Telegram
+   target on the same channel, and that update reads the channel again.
+
+3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), then
+   channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
+   host-context-controller), with as little time between them as you can.
+   Before channel-reader, restart `nginx-workflow-approval-gateway` as in
+   [Upgrade order](../how-to/connect-slack.md#upgrade-order).
+   Wait until every Host pod and every `channel-reader-<host>` Deployment runs
+   this release; the commands in
+   [Slack email linking rollout order](#slack-email-linking-rollout-order)
+   check both.
+
+control-api goes before channel-reader and mcp-host because the v0.14.0
+control-api refuses their Teams notification claims with
+`provider_channel_id_required`. workflow-approval-request-reader goes first
+because the v0.14.0 images accept what it sends, which keeps it out of the
+window below. For Teams, channel-reader and mcp-host stop the same flows in
+either order; mcp-host goes first because the same release adds the Slack
+conversation read, which needs it (see
+[Upgrade order](../how-to/connect-slack.md#upgrade-order)).
+
+Each Teams flow needs a different set of images of this release. Until step 2,
+Teams works as in v0.14.0, except for the two step 1 refusals above. From the
+control-api rollout:
+
+- **Typed messages.** control-api answers every Teams sender, linked before or
+  not, with 404 `medium_account_not_found`, and channel-reader replies that the
+  account is not linked and points to Profile. A message can link a person
+  again only once workflow-approval-request-reader, channel-reader and mcp-host
+  all run this release, because each of them carries the object id to
+  control-api.
+- **Connect Teams codes.** control-api refuses every code with HTTP 409
+  `teams_directory_id_missing` until the same three run this release. The
+  channel-reader of this release tells the person that Teams sent no directory
+  ID; the v0.14.0 channel-reader replies that the verification failed.
+- **Approval buttons.** A click is refused with HTTP 403
+  (`account_not_verified` or `medium_identity_not_verified`) until the person
+  has linked again. The click itself needs only workflow-approval-request-reader
+  and control-api of this release, but nobody can link again before
+  channel-reader and mcp-host have rolled too.
+- **Notifications**: approval requests and updates, run results and plugin
+  notifications. Every Teams claim fails until both channel-reader and mcp-host
+  run this release. control-api refuses the v0.14.0 mcp-host's Teams claims
+  with `communication_channel_ref_required`, the v0.14.0 mcp-host answers this
+  release's channel-reader with `400 providerChannelIds are required`, and this
+  release's mcp-host answers the v0.14.0 channel-reader with
+  `400 communicationChannelRef is required`. workflow-approval-request-reader
+  takes no part in claims. Once both have rolled, a delivery queued during the
+  window is sent only to a person who has linked again, only if it has not
+  expired, and, for an approval request, only while the request is pending.
+
+So no Teams flow works from the control-api rollout until step 3 ends, and
+after step 3 each person gets Teams back once they link again.
+
+A person links again in one of two ways:
+
+- **By email, on their first message.** control-api links the Teams account
+  at once, with no code, when all of these hold:
+  - the message comes from the Teams tenant set on the channel, and Teams
+    reports the member in that tenant;
+  - the member is not a guest;
+  - Teams reports an email for the member, and exactly one active Evenfire
+    user has that email, ignoring letter case;
+  - that user can use the channel: its Host is one of their agents, and, unless
+    the channel is open to everyone, its `spec.access` names them or one of
+    their teams.
+
+  Evenfire trusts the email that the channel's tenant reports for its members.
+  An administrator of that tenant who gives a member the email of an Evenfire
+  user who can use the channel links that member to that user.
+
+- **With a Connect Teams code** from Profile, sent in the conversation.
+
+For runs asked for in a Teams conversation of the channel, a person linked
+only by email gets approval requests, approval updates and run results in
+Teams, but no plugin notifications. A plugin notification goes only
+to a conversation the person confirmed with a **Connect Teams** code in that
+channel, and only when channel fallback is on in their notification
+preferences. To get plugin notifications in Teams, they also use a code.
+
+A Teams approval request whose binding has no CommunicationChannel ref matches
+no claim of this release: it is never sent, and its deliveries stay queued or
+retrying. The v0.14.0 mcp-host writes the ref when the message that asked for
+the run names its CommunicationChannel; a request created through an older
+mcp-host has none.
+
+While the v0.14.0 control-api serves the migrated schema, from the end of the
+migration Job until the rollout replaces its pod and after a rollback, a
+**Connect Teams** code it confirms writes a Teams row without an object id.
+This release does not match such a row. The row is disabled, with its
+preferences cleared, when that person's next Teams message in that
+conversation and channel carries an object id and is linked; a
+**Connect Teams** code in that conversation and channel updates it in place
+instead.
+
+Removing a Teams account now ends the person's Teams link, as removing a Slack
+account does. **Delete connection** in the Profile UI, **Revoke** in the Control
+UI and retiring the user disable every active Teams row with the same tenant
+and object id, not only the row of that conversation. **Revoke** on a row
+without an object id disables only that row. A later release makes **Revoke**
+end every link of the person in the tenant: see
+[Exclusions from external channels](#exclusions-from-external-channels).
+
+Rolling back one image:
+
+- **control-api.** The v0.14.0 control-api refuses the Teams claims of this
+  release's mcp-host with `provider_channel_id_required`, so Teams
+  notifications stop. It matches Teams rows by the Teams user id of the
+  conversation, so a person who linked again after the upgrade is still
+  recognised in the conversations they linked in; a person who had not linked
+  again stays unlinked. Codes it confirms write rows without an object id, as
+  described above.
+- **mcp-host or channel-reader.** Teams notifications stop with
+  `400 providerChannelIds are required` (mcp-host rolled back) or
+  `400 communicationChannelRef is required` (channel-reader rolled back). Every
+  Teams message, from a linked person or not, gets the reply for an unlinked
+  account, and every code is refused with `teams_directory_id_missing`.
+- **workflow-approval-request-reader.** Teams buttons are refused with HTTP
+  403, every Teams message gets the reply for an unlinked account, and every
+  code is refused with `teams_directory_id_missing`. Notifications keep
+  working.
+
+No test starts the v0.14.0 images on the migrated schema. The tests run only
+the previous image's account statements against it, so the rollback effects
+above are read from the code, not tested.
+
+channel-reader accepts a Teams service URL only on `https://smba.trafficmanager.net`,
+without credentials or a port. Earlier releases also accepted any
+`botframework.com` or `trafficmanager.net` host. Before you upgrade, check that
+each `serviceUrl` in the `spec.teams` list of your Teams CommunicationChannels
+uses that host. channel-reader takes a conversation's address from its
+`serviceUrl` in the channel's `spec.teams`, from a message received since it
+started, or from the approval request. It does not keep an address on another
+host from a message or a request. Approval requests created through this
+release's mcp-host carry the address of their conversation; those created
+through the v0.14.0 mcp-host carry none, and plugin notifications never carry
+one. A reply or a notification to a conversation without an address fails with
+`teams_service_url_missing` in the channel-reader log, and one whose address
+is on another host fails with `teams_service_url_unsupported`.
+
+workflow-approval-request-reader accepts a Teams request only when the
+activity names a service URL, the token's signed service URL is the same URL,
+and that URL is on `https://smba.trafficmanager.net`, over HTTPS, without
+credentials or a port. Earlier releases checked the signed service URL only
+when the activity named one, and accepted any host. A Teams request whose
+activity has no `serviceUrl`, or whose body does not parse, now gets HTTP 401
+`teams_activity_service_url_missing`. A signed service URL on another host,
+including the service hosts of other Microsoft clouds, or with `http`,
+credentials or a port, gets HTTP 401 `teams_service_url_not_allowed`. The
+reader logs neither refusal. This applies from step 1 of the order above.
+
+### Teams thread follow-ups rollout order
+
+This section covers the release that lets a Teams bot answer replies in a thread
+it follows without a mention. What people see is in
+[Who is answered](../how-to/connect-teams.md#who-is-answered).
+
+The order depends on whether any team or chat has already accepted the app
+permissions `ChannelMessage.Read.Group` or `ChatMessage.Read.Chat`, for example
+an app that was installed with them before this release. With them Teams
+delivers every message, also a typed `/approve` that names no bot.
+
+**No team or chat has accepted the permissions.** Roll the images in this
+order, and wait for each step to finish before the next:
+
+1. control-api. It adds the internal route that tells the reader whether the bot
+   follows a thread. The previous reader does not call it.
+2. workflow-approval-request-reader. With an older control-api that route does
+   not exist: a channel message that mentions only this bot is still processed,
+   with an error in the reader's log, but one that also names another bot gets
+   HTTP 502 `teams_thread_participation_failed` and is not processed.
+3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`) and mcp-host
+   (`CONTEXT_MAPPER_HOST_IMAGE`), both on host-context-controller. Wait until
+   every Host pod and every `channel-reader-<host>` Deployment runs this
+   release; the commands in
+   [Slack email linking rollout order](#slack-email-linking-rollout-order)
+   check both. The new channel-reader decides a typed approval command in a
+   Teams channel or group chat only when the reader says that the message names
+   the bot. The previous reader does not say it, so if channel-reader goes
+   first, every typed approval command there is refused, also
+   `@YourBot /approve`, until the reader is updated. The approval buttons and
+   the commands in 1:1 chats keep working.
+4. Last, and only when the check of step 3 passes for every Host: the app
+   permissions `ChannelMessage.Read.Group` and `ChatMessage.Read.Chat`. Someone
+   in each team and chat accepts them; see
+   [Let the bot receive messages that do not mention it](../how-to/connect-teams.md#let-the-bot-receive-messages-that-do-not-mention-it).
+   Check the limits of `webhook-proxy` before this step
+   ([Microsoft Teams volume](../../webhook-proxy/README.md#microsoft-teams-volume)).
+   From this step on control-api also calls `graph.microsoft.com`. The
+   NetworkPolicies in `deploy/base` allow it; if you run a perimeter firewall,
+   allow it there too.
+
+**A team or chat has already accepted the permissions.** Roll channel-reader
+before the reader:
+
+1. control-api.
+2. channel-reader and mcp-host. Wait until every Host pod and every
+   `channel-reader-<host>` Deployment runs this release, with the same check.
+3. workflow-approval-request-reader. Before this step, check the limits of
+   `webhook-proxy` and, if you run a perimeter firewall, allow
+   `graph.microsoft.com` for control-api: it calls it from this step on.
+
+The new reader hands a typed approval command that names no bot to
+channel-reader, and the new channel-reader refuses it with a notice. The
+previous channel-reader decides it. The previous reader ignores such a message,
+so a new reader with a previous channel-reader on any Host is the only mix in
+which a bare `/approve` in a channel or a group chat decides an approval.
+Between steps 2 and 3 every typed approval command in a Teams channel or group
+chat is refused with a notice, also `@YourBot /approve`, and a typed answer
+to a tool approval reaches the agent as ordinary text. The approval buttons and
+1:1 chats keep working.
+
+With the permissions accepted, a reader of this release that runs against an
+older control-api answers HTTP 502 `teams_thread_participation_failed` to every
+reply inside a channel thread that does not mention the bot, not only to a
+message that names another bot. A typed approval command that does not name the
+bot does not use the route. Neither order above reaches that state.
+
+**The first order is not the order of a Slack release.** The
+[upgrade order in Connect Slack](../how-to/connect-slack.md#upgrade-order) puts
+channel-reader before the reader, because the reader answers Slack only after
+channel-reader has answered it. That order stays as it is for a release that
+changes the Slack path.
+
+If your upgrade also crosses [Teams directory ids](#teams-directory-ids) and no
+team or chat has accepted the permissions, follow the order of that section,
+which puts the reader first, and add the permissions after its last step.
+Between its first two steps the reader runs with an older control-api, with the
+effect that step 2 of the first order above describes.
+
+If it crosses that section and a team or chat has already accepted the
+permissions, follow the order of that section too, and keep the time between its
+steps 1 and 2 as short as you can. From the reader rollout until the control-api
+rollout has finished, a bare `/approve` from a linked person with access decides
+an approval in a channel or a group chat, and a reply in a channel thread that
+does not mention the bot gets HTTP 502.
+
+**Rolling back.** While no team or chat has accepted the permissions, roll back
+in the reverse order: channel-reader and mcp-host, then the reader, then
+control-api. Once one has accepted them, fix a defect forward: the previous
+version receives every message and would execute commands meant for another bot.
+That holds for each service on its own: with the reader of this release, a
+previous channel-reader decides a bare `/approve`. Until the reader has been
+updated, you can still return channel-reader and mcp-host to the previous
+version: that is the state you started from.
+See [Rolling back](../how-to/connect-teams.md#rolling-back) in Connect Teams.
+
+### Email link recheck
+
+This section covers the upgrade to the release that checks an email link again
+after it was made. An email link is a Slack or Teams account that control-api
+linked to an Evenfire user because both have the same email. Until this release
+such a link stayed when the email changed later.
+
+Roll the images in this order:
+
+1. control-api. A migration Job applies
+   `0171_external_channel_link_revalidation` before the new image rolls out.
+
+   The migration adds the nullable column `email_checked_at` and the end reason
+   `email_revalidation` to `external_channel_identities`, one action and one
+   target type to `administrative_events`, the table
+   `external_channel_lookup_pauses`, and a default of 1 to `attempt_count` in
+   `external_channel_unmatched_senders`. It then marks an active email link as
+   a code link when the account row that proves that the person confirmed the
+   account with a code still exists, and logs how many links it marked
+   (`codeLinks`). An active row always counts; a disabled one counts only when it
+   was confirmed after the link was made. Without such a row the link stays an
+   email link and is checked. A second run changes nothing.
+
+   It replaces CHECK constraints and a column default, so reads and writes of
+   `external_channel_identities`, `administrative_events` and
+   `external_channel_unmatched_senders` wait from the statement that changes
+   each table until these changes commit. Each lock wait is limited to 10
+   seconds and each statement to 15 seconds. These changes run again after a
+   lock wait that runs out, with the same limits as
+   `0170_workflow_approval_medium_directory_user_id` in
+   [Teams directory ids](#teams-directory-ids).
+
+   The migration then checks the existing rows of `administrative_events`
+   against its two new constraints, each in its own transaction of at most 120
+   seconds. Reads and writes of the table continue meanwhile. If one of these
+   checks fails, the Job fails, and its next run repeats the migration. A
+   rollback does not reverse the migration: there is no down migration.
+
+2. control-ui. The user page tab **Linked accounts**, named **Approval DMs**
+   before this release, needs a list that only the new control-api returns, and
+   shows an error with an older one. Roll control-ui after control-api, and roll
+   both back together.
+
+For this check workflow-approval-request-reader can roll before or after them; if
+your upgrade also crosses
+[Teams thread follow-ups](#teams-thread-follow-ups-rollout-order), that section
+puts it after control-api. Until it runs this release, an approval button in Teams does not check the link, because the
+decision carries no service URL. The link is kept, and the person's next Teams
+message checks it.
+
+From the control-api rollout:
+
+- control-api checks an email link at the person's next message or approval
+  decision, and again when a day has passed since the link was made or last
+  checked. No link has a check time after the migration, so the first use of
+  each one is checked. An answer that does not give the person's email counts as
+  a check and keeps the link: one without an email, from another workspace or
+  tenant, with incomplete account data, or saying that the person is not found.
+- The link ends when Slack or Teams reports an email that is not the person's
+  Evenfire email, or reports the account as a guest. For Slack it also ends for
+  a bot or a deactivated account. That message or decision is refused as one
+  from an unlinked account. The account is not linked by email again; the
+  person links it with a code from Profile.
+- The link is also kept when the check cannot be completed: a failed request,
+  a missing `users:read.email` scope, or a Teams request without a usable service
+  URL. The person's next message or decision then asks again, unless lookups
+  through that communication channel are paused.
+- After a failed request or without the scope, control-api sends no email lookup
+  through that communication channel for 60 seconds. When Slack names a wait time
+  in `Retry-After`, that time is used instead, up to 10 minutes. A Slack user the
+  bot cannot see does not pause the channel.
+- A code link is never checked.
+- An account whose link ended because its user was retired is no longer linked
+  by email to another user. It can be linked with a code.
+
+While the previous control-api image serves the migrated schema, from the end of
+the migration Job until the rollout replaces its pod and after a rollback, it
+checks no link, and it can link by email an account whose link ended through a
+check or a retirement. Links that ended stay ended. A link it creates has no
+check time, and an email link that the person confirms with a code through it
+stays an email link, so this release checks both at their next use. The tests
+run that image's statements on the migrated schema; none starts the image.
+
 ### Approval mode in Telegram, Slack and Teams
 
 After the mcp-host upgrade, Telegram, Slack and Microsoft Teams sessions run at
@@ -1324,3 +1738,354 @@ through control-api:
   readable field gets that answer too, with one entry naming `spec`; any
   other 400 is passed through as before. A Host write that does not change
   `spec.approval` is sent as before.
+
+### Session catalog rollout
+
+The Desktop App's All sessions view reads one catalog per user that
+control-api keeps from what every Host reports. A Host reports a session only
+when it changes, so sessions that existed before the upgrade are missing
+until you rebuild the catalog once. Do these steps in order:
+
+1. **Add the title key** to Secret `control-api-secrets` (namespace
+   `control-plane`) if it is not there. On a new install `gen-jwt-keys.sh`
+   creates it, and `scripts/minikube/generate-keys.sh` also adds it to an
+   existing Secret. On an existing cluster do not run `gen-jwt-keys.sh` again
+   (it regenerates every key); add this one by hand:
+
+   ```bash
+   KCTX=<your-context>
+   unset KEY
+   if ! STATE=$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
+         -o jsonpath='{.metadata.resourceVersion} {.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}') \
+       || [ -z "${STATE%% *}" ]; then
+     echo "could not read control-api-secrets: nothing written" >&2
+   elif [ -n "${STATE#* }" ]; then
+     echo "the key is already set: nothing written"
+   elif ! KEY=$(openssl rand -hex 32) || [ "${#KEY}" -ne 64 ]; then
+     echo "could not generate the key: nothing written" >&2
+   else
+     printf '{"metadata":{"resourceVersion":"%s"},"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' \
+         "${STATE%% *}" "$KEY" \
+       | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
+           --type merge --patch-file /dev/stdin \
+       || unset KEY
+   fi
+   ```
+
+   `printf` is a shell builtin, so the key goes to `kubectl` through stdin
+   and never appears on a command line. The patch carries the
+   `resourceVersion` it read, so the API server refuses it with a conflict
+   if the Secret changed since. The block has no comments because a zsh
+   without `interactivecomments`, the macOS default, would not read them as
+   comments. The guard leaves an existing key alone: overwriting it is an
+   unplanned rotation that makes every stored title unreadable. It writes nothing when
+   it cannot read the Secret or generate the key. If the patch fails with a
+   conflict, the Secret changed between the read and the write: run the block
+   again, and it leaves a key that is now set alone. `$KEY` is set only
+   when the patch succeeded, and the block clears it each time it runs: store
+   it where you keep your other cluster secrets before you run anything else,
+   this block included, then `unset KEY`. Do not read it back with
+   `kubectl get secret`. The key is not
+   needed for disaster recovery: if it is lost, set a new key and change
+   `SESSION_CATALOG_TITLE_KEY_VERSION`, then restart control-api and rebuild
+   as described after these steps.
+
+   Without the key control-api still starts, but it logs
+   `session_catalog_titles_unavailable` and stores every session without a
+   title. See the [control-api README](../../control-api/README.md#key-environment-variables)
+   for the key and `SESSION_CATALOG_TITLE_KEY_VERSION`.
+
+2. **Roll out control-api, mcp-host and host-context-controller** from the
+   same release, as in [General order](#general-order). The control-api
+   migration Job must apply `0168_session_catalog` and finish before the new
+   control-api starts. No CRD changes.
+3. **Restart `nginx-workflow-approval-gateway`** and check its routes. mcp-host
+   sends catalog events and rebuilds through this gateway, and only this
+   release's ConfigMap `nginx-workflow-approval-gateway` has the two catalog
+   routes. Applying the release restarts the gateway only if its Deployment
+   changed since the release you run, and the routes do not change it. Its pods
+   mount `nginx.conf` with `subPath` and never see a ConfigMap change: a pod
+   started before the new ConfigMap answers 403 on both routes while its health
+   checks pass, and every rebuild in step 4 fails. Apply the ConfigMap, then:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/nginx-workflow-approval-gateway
+   kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/nginx-workflow-approval-gateway
+   for pod in $(kubectl --context "${KCTX:?}" -n control-plane get pods \
+       -l app=nginx-workflow-approval-gateway -o name); do
+     printf '%s %s\n' "$pod" "$(kubectl --context "${KCTX:?}" -n control-plane exec "$pod" -- \
+       grep -c 'location = /api/v1/mcp-host/session-catalog/' /etc/nginx/nginx.conf)"
+   done
+   ```
+
+   Set `KCTX` as in step 1: with `${KCTX:?}` each command refuses to run
+   when it is unset instead of falling back to your current context. Every
+   pod must print `2`, one per route. A pod that prints `0` still runs
+   the old configuration: wait until old pods finish terminating and run the
+   loop again. A `/health` check does not tell the two configurations apart.
+
+4. **Rebuild every Host's catalog** once:
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/rebuild-session-catalog.sh --all
+   ```
+
+   The script writes the `clerum.io/session-catalog-rebuild` annotation on
+   each Host. host-context-controller registers the request with control-api,
+   control-api wakes the Host (suspended ones too), and the Host sends a full
+   snapshot of its sessions. The script waits for each Host's
+   `clerum.io/session-catalog-rebuild-result` annotation and prints one row
+   per Host (status, rows, error). It needs `jq` and `openssl`. Exit codes:
+   `0` every Host completed, `1` a Host failed or the run was superseded, `2`
+   a usage error, a request it could not write, or Host reads that keep
+   failing, `3` timeout (27 min by default). A `1` can come with `pending`
+   rows, as a `3` always does: those Hosts are still rebuilding. A `2` can
+   come after some or all of the requests were written. In those cases do
+   not start another run right away: a new run supersedes the one in
+   progress. Keep the nonce the script logs (`nonce=…`, next to the Host
+   namespace as `namespace=…`) and read each Host's result:
+
+   ```bash
+   kubectl --context "$KCTX" -n <host-namespace> get hosts.clerum.io/<host> \
+     -o jsonpath='{.metadata.annotations.clerum\.io/session-catalog-rebuild-result}'
+   ```
+
+   The result reads `<nonce>:<status>:<rows>:<error>` and counts only when it
+   starts with this run's nonce. When every Host that got the request has
+   one, rebuild with `--host <ref>` the Hosts that ended `failed` (a
+   `superseded` Host is already in a newer run) and the Hosts whose `clerum.io/session-catalog-rebuild` annotation does
+   not carry the nonce (a `2` while writing the requests leaves the Hosts
+   after the failed one without it). `--help` lists every option.
+
+5. **Ship the Desktop App** that shows All sessions only after the rebuild
+   completed.
+
+Run the rebuild again for every Host after you rotate the title key or change
+`SESSION_CATALOG_TITLE_KEY_VERSION` (stored titles are unreadable under the
+new key until the Host writes them again), and for a Host after a Host
+restore. After a key or version change, restart control-api first and wait
+until its rollout has finished: control-api reads both values only when it
+starts, and a rebuild served by the old process completes with every title
+written under the old key.
+
+```bash
+kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/control-api
+kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/control-api
+```
+
+control-api runs one replica with the `Recreate` strategy, so once
+`rollout status` returns no old process is serving. After a rotation because
+the key leaked, the rebuild is also what replaces the titles
+encrypted under the old key in the database.
+
+### Channels open to everyone
+
+The release that adds the setting "Who can talk to this agent" to Slack, Teams
+and Telegram channels changes who gets an agent:
+
+- **New channels are open.** A Slack, Teams or Telegram channel created in the
+  Control UI is set to "Everyone in Evenfire" unless you choose "Only selected
+  members and teams". Creating it gives its agent to every active member, and
+  members who join later get it too, except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+- **Existing channels do not change.** They keep their list, and the upgrade
+  gives an agent to nobody. A channel that an API client creates without
+  `spec.access.mode` also uses a list.
+- **Opening a Slack channel needs `users:read.email`.** control-api refuses a
+  create or a save that opens a Slack channel to everyone when its Slack app does
+  not have that permission. This also applies to API clients: see the
+  [cases and answers](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone).
+  A channel that is already open stays open. When control-api cannot check the
+  permission, it answers `503 slack_email_permission_check_unavailable` and that
+  request saves nothing. An earlier Control UI does not know this answer, so its
+  message leaves open whether the channel was saved.
+- **Adding to a list gives the agent.** Adding a person or team to a channel's
+  list in the Control UI also gives them the agent. Giving someone an agent on
+  the agent's, member's or team's page also adds them to the agent's channels that
+  use a list.
+- **Giving an agent to few people again takes two separate steps:** restrict the
+  channel, and revoke the agent on the agent's page. Restricting or deleting a
+  channel takes the agent from nobody.
+- **Opening a channel again gives the agent back to everyone,** also to people
+  you removed earlier. Saving a channel that is already open gives it to nobody.
+- **Invited people** who have not accepted have no account and cannot talk to
+  the agent. They get the agents of the open channels when they accept.
+- **People who join after a channel was restricted** get neither the agent nor a
+  place in the list from that channel. An operator adds them.
+- **No user can be created while Kubernetes does not answer,** except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+  Accepting an invitation, a first sign-in or an API call that creates a user then
+  fails. Try again when the cluster answers.
+- **Check who can create an account before you open a channel.** An account
+  created after the first-run setup receives the agents of the open channels,
+  except the
+  [new accounts that do not get the agent](../how-to/manage-users-and-teams.md#new-accounts-that-do-not-get-the-agent).
+  Every account later receives the agent of every channel that you open. Not only
+  operators can bring in an account:
+  - A member who is Leader or Inviter of a team can invite any email address, and
+    no operator approves it. Any signed-in member can create a team through the
+    API and is its Leader.
+  - Your OIDC provider creates accounts on a first sign-in when its settings let
+    it. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
+    [control-api README](../../control-api/README.md). Entra ID creates them
+    without that setting.
+
+  If you do not want this for an agent, set all its channels to "Only selected
+  members and teams". A person who is invited to a team that has the agent still
+  gets it through the team.
+
+[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels)
+describes the setting. People link their Slack, Teams or Telegram account as
+before.
+
+Roll out in this order:
+
+1. The CRDs (see [General order](#general-order)). With the earlier
+   CommunicationChannel CRD, the new control-api refuses a save that sets
+   `spec.access.mode` to `workspace` with
+   `409 communication_channel_crd_outdated`, undoes it and gives the agent to
+   nobody. A save that uses a list works.
+2. control-api.
+3. Control UI. Until it is rolled out, the earlier Control UI keeps creating
+   channels with a list. If you give an agent to several people at once there,
+   it can fail for some of them: give it to those again.
+
+Roll control-api back together with Control UI. While an earlier control-api
+runs, an open channel behaves as a channel with a list: only the people and
+teams in its stored list can talk to the agent there, and nobody can when that
+list is empty. Nobody loses the agent, but users created meanwhile do not get
+it. After you roll forward, restrict each open channel and save, then open it
+again and save. This also gives the agent back to people you removed. For a Slack
+channel, check first that its page shows no notice about `users:read.email`:
+without that permission the second save is
+[refused](../how-to/connect-slack.md#the-email-permission-of-a-channel-open-to-everyone)
+and the channel stays restricted. Saving a
+channel that is already open does not repair it. An open channel that you save in
+the earlier Control UI while the earlier control-api runs becomes a channel with
+a list, and stays one after you roll forward: open it again.
+
+Rolling back only one of the two has more effects:
+
+- **Only control-api.** The new Control UI cannot create a channel for everyone
+  or open one to everyone, because it cannot load how many members would get the
+  agent. It saves a
+  channel's list but reports that the server did not process the access change,
+  and people added there may not have the agent. Giving access on the agent's
+  **Access** tab fails.
+- **Only Control UI.** The earlier channel page does not know the setting. Saving
+  a list there on an open channel leaves the channel open: everyone who has the
+  agent can still talk to it, whatever the list says. To restrict the channel, set
+  `spec.access.mode` to `members` with `kubectl`. The earlier page cannot change
+  the agent of an open channel: control-api refuses the save with
+  [`409 access_change_required`](../crds/communicationchannel.md#change-the-access-through-control-api)
+  and changes nothing.
+
+### Exclusions from external channels
+
+From this release, removing a member's Slack, Teams or Telegram account in the
+Control UI, with **Revoke** or **Remove**, also excludes the member from that
+Slack workspace, that Teams tenant or Telegram. Before, it only ended the link,
+and the person could link again with a code. Now neither the email nor a code
+links them until an administrator reverts the exclusion. An administrator can
+also exclude a member through the API:
+[Agent access through external channels](../how-to/manage-users-and-teams.md#agent-access-through-external-channels).
+
+**What the upgrade records.** The migration `0172_external_channel_exclusions`
+creates the table. It also writes one exclusion, with no author, for each member
+whose removal from a Slack workspace or Teams tenant the database records as an
+administrator's, and who is not linked there again. Those people can no longer
+link with a code. The migration logs how many it wrote. Revert the exclusions of
+the people you want back. The upgrade records nothing for:
+
+- **Older removals.** v0.14.0 and earlier do not record that an administrator
+  removed a Teams account, and v0.13.0 and earlier do not record it for Slack.
+  A person you removed then can link again. Exclude them through the API.
+- **An account that another member has linked since.** The person it was removed
+  from is not excluded for it. Exclude them through the API.
+- **Telegram removals.** The stored rows do not say who ended them, so a person
+  you removed from Telegram can still link with a code. Exclude them through the
+  API.
+- **A person who is linked again** in the same workspace or tenant, with the same
+  account or another one. They keep that access. An account that an administrator
+  removed from them, and that nobody has linked since, is refused for everyone.
+  To free it, exclude the person and revert the exclusion. This also ends their
+  other links there.
+
+**Rolling out.** Only control-api changes, so the other components need no order.
+While the previous control-api serves the migrated schema, from the end of the
+migration Job until the rollout replaces its pod, a removal ends the link and
+records no exclusion. The removed Slack account is refused afterwards, but the
+person can link another one, and any Teams or Telegram account, the removed one
+included. In the same period, a person whom the migration excluded can still
+link with a code. Exclude both through the API once the rollout is complete.
+
+**Rolling back.** The previous control-api ignores the exclusions, and there is
+no down migration. Excluded people can link with a code and are answered again.
+An excluded person who never linked an account in a Slack workspace can be
+linked there by email with their next message; a Slack account that an administrator
+removed is still not linked by email. The records stay and apply when you upgrade
+again. The upgrade does not run the migration a second time, so it excludes
+nobody whom you removed while the previous release was running: exclude those
+people through the API. It does not end a link
+that an excluded person made in between: their messages are refused, but
+notifications can still reach the conversation, and some approval buttons still
+work. Exclude the person again through the API, which keeps the record and ends
+those links.
+
+### Refused messages of external channels
+
+The release that adds the
+[Refusals page](../surfaces/control-ui.md#refused-messages) stores the messages
+that a Slack, Teams or Telegram channel refuses because of their sender. It
+includes the control-api migration `0173_external_channel_refused_messages`,
+which creates one table and changes no existing one.
+
+The text of those messages, up to 300 characters of each, is kept for 30 days,
+and every Control UI administrator can read it. Read
+[What is stored, and who can read it](../surfaces/control-ui.md#what-is-stored-and-who-can-read-it)
+before you upgrade.
+
+Deploy in this order:
+
+1. control-api, with the migration. It stores the refused messages and answers
+   the page.
+2. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE`). It passes the text of a message from
+   channel-reader to control-api.
+3. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`). It sends the text to
+   mcp-host.
+4. control-ui. It adds the page.
+
+Another order is safe too: a service of the earlier release ignores the new
+field, and people get the same answers in the channels with every mix of
+versions. What is missing until each one is deployed:
+
+- Until control-api, the Host's mcp-host and its channel-reader all run this
+  release, the refused messages of that Host's channels are not stored. The page
+  never lists them later.
+- A new control-ui with an earlier control-api shows an error on the Refusals
+  page. The other pages do not change.
+
+If you roll control-api back after the migration, the stored messages stay in
+the database, and the expired ones are deleted only when this release runs
+again.
+
+### Google ID token sign-in removed
+
+`POST /api/v1/auth/google` of external-rest-api no longer exists. Evenfire no
+longer validates a Google ID token that a client sends to it. No client of the
+product used this sign-in by default.
+
+- To sign in with Google, set up Google as the OIDC provider: see "OIDC member
+  sign-in" in the [control-api README](../../control-api/README.md).
+- If your own client calls `POST /api/v1/auth/google`, change it before you
+  upgrade.
+- Accounts that signed in this way stay. Their owners can set a password with
+  **Forgot password**, or sign in through OIDC with the same verified email
+  address. Google as the OIDC provider accepts only Google Workspace accounts.
+- control-api no longer reads `CONTROL_API_GOOGLE_CLIENT_ID`, and external-rest-api
+  no longer reads `EXTERNAL_REST_API_GOOGLE_CLIENT_ID`. Delete them only after both
+  services run the new images: the earlier images do not start without them, so a
+  rollback needs them too.
+- You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
+  profile-ui at any time. It does not read them.

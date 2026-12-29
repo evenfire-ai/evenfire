@@ -527,9 +527,11 @@ spec:
                       type: boolean
                       default: false
                       description: >-
-                        Reserved. Accepted and ignored in this release: a helper
-                        call that needs the person's approval is always handed
-                        back to the parent.
+                        When true, a helper call that needs the person's approval
+                        on a Desktop turn shows an approval card in the parent
+                        chat, one at a time, and the card expires after 10
+                        minutes. On every other surface, and when false, the call
+                        is handed back to the parent.
                 workflowControl:
                   type: object
                   description: >-

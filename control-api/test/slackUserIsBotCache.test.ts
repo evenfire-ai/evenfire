@@ -196,3 +196,176 @@ describe('createSlackUserIsBotCache (X6, I7 bounds)', () => {
     expect(counter.calls.at(-1)).toBe(ids[0])
   })
 })
+
+type Deferred<T> = {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (reason?: unknown) => void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+describe('createSlackUserIsBotCache single-flight (X11)', () => {
+  it('two overlapping resolves of one key make one call', async () => {
+    const gate = deferred<SlackUserIsBotResult>()
+    const calls: string[] = []
+    const cache = createSlackUserIsBotCache({
+      ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+      maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+      userIsBot: async (_botToken, userId) => {
+        calls.push(userId)
+        return gate.promise
+      },
+    })
+    const botToken = token()
+    const first = cache.resolve(botToken, USER)
+    const second = cache.resolve(botToken, USER)
+    expect(calls).toEqual([USER])
+    gate.resolve({ ok: true, isBot: true })
+    expect(await first).toEqual({ ok: true, isBot: true })
+    expect(await second).toEqual({ ok: true, isBot: true })
+    expect(calls).toEqual([USER])
+  })
+
+  it('a failed call is shared by the requests that overlap it, is not kept, and the next request calls again', async () => {
+    const gate = deferred<SlackUserIsBotResult>()
+    let calls = 0
+    const cache = createSlackUserIsBotCache({
+      ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+      maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+      userIsBot: async () => {
+        calls += 1
+        if (calls === 1) return gate.promise
+        return { ok: true, isBot: true }
+      },
+    })
+    const botToken = token()
+    const first = cache.resolve(botToken, USER)
+    const second = cache.resolve(botToken, USER)
+    expect(calls).toBe(1)
+    gate.resolve({ ok: false, providerError: 'ratelimited' })
+    expect(await first).toEqual({ ok: false, providerError: 'ratelimited' })
+    expect(await second).toEqual({ ok: false, providerError: 'ratelimited' })
+    expect(calls).toBe(1)
+    expect(await cache.resolve(botToken, USER)).toEqual({ ok: true, isBot: true })
+    expect(calls).toBe(2)
+  })
+
+  it('a rejected call rejects every overlapping request, leaves nothing in flight, and creates no unhandled rejection', async () => {
+    let unhandled = 0
+    const onUnhandled = () => {
+      unhandled += 1
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const gate = deferred<SlackUserIsBotResult>()
+      let calls = 0
+      const cache = createSlackUserIsBotCache({
+        ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+        maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+        userIsBot: async () => {
+          calls += 1
+          if (calls === 1) return gate.promise
+          return { ok: true, isBot: false }
+        },
+      })
+      const botToken = token()
+      const first = cache.resolve(botToken, USER)
+      const second = cache.resolve(botToken, USER)
+      expect(calls).toBe(1)
+      gate.reject(new Error('network down'))
+      await expect(first).rejects.toThrow('network down')
+      await expect(second).rejects.toThrow('network down')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(unhandled).toBe(0)
+      expect(await cache.resolve(botToken, USER)).toEqual({ ok: true, isBot: false })
+      expect(calls).toBe(2)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  it("a timeout (providerError: 'timeout') is a failure like any other", async () => {
+    const gate = deferred<SlackUserIsBotResult>()
+    let calls = 0
+    const cache = createSlackUserIsBotCache({
+      ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+      maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+      userIsBot: async () => {
+        calls += 1
+        if (calls === 1) return gate.promise
+        return { ok: true, isBot: true }
+      },
+    })
+    const botToken = token()
+    const first = cache.resolve(botToken, USER)
+    const second = cache.resolve(botToken, USER)
+    expect(calls).toBe(1)
+    gate.resolve({ ok: false, providerError: 'timeout' })
+    expect(await first).toEqual({ ok: false, providerError: 'timeout' })
+    expect(await second).toEqual({ ok: false, providerError: 'timeout' })
+    expect(calls).toBe(1)
+    expect(await cache.resolve(botToken, USER)).toEqual({ ok: true, isBot: true })
+    expect(calls).toBe(2)
+  })
+
+  it('a synchronous throw from userIsBot rejects and leaves nothing in flight', async () => {
+    let calls = 0
+    const cache = createSlackUserIsBotCache({
+      ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+      maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+      userIsBot: (_botToken: string, _userId: string): Promise<SlackUserIsBotResult> => {
+        calls += 1
+        if (calls === 1) throw new Error('synchronous failure')
+        return Promise.resolve({ ok: true, isBot: true })
+      },
+    })
+    const botToken = token()
+    await expect(cache.resolve(botToken, USER)).rejects.toThrow('synchronous failure')
+    expect(calls).toBe(1)
+    expect(await cache.resolve(botToken, USER)).toEqual({ ok: true, isBot: true })
+    expect(calls).toBe(2)
+  })
+
+  it('different users or different tokens do not share a call', async () => {
+    const gates = new Map<string, Deferred<SlackUserIsBotResult>>()
+    const calls: string[] = []
+    const cache = createSlackUserIsBotCache({
+      ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+      maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+      userIsBot: async (botToken, userId) => {
+        const callKey = `${botToken}:${userId}`
+        calls.push(callKey)
+        let gate = gates.get(callKey)
+        if (!gate) {
+          gate = deferred<SlackUserIsBotResult>()
+          gates.set(callKey, gate)
+        }
+        return gate.promise
+      },
+    })
+    const tokenA = token()
+    const tokenB = token()
+    const otherUser = 'U0PERSON001'
+    const first = cache.resolve(tokenA, USER)
+    const otherUserCall = cache.resolve(tokenA, otherUser)
+    const otherTokenCall = cache.resolve(tokenB, USER)
+    const joined = cache.resolve(tokenA, USER)
+    expect(calls).toEqual([`${tokenA}:${USER}`, `${tokenA}:${otherUser}`, `${tokenB}:${USER}`])
+    gates.get(`${tokenA}:${USER}`)!.resolve({ ok: true, isBot: true })
+    gates.get(`${tokenA}:${otherUser}`)!.resolve({ ok: true, isBot: false })
+    gates.get(`${tokenB}:${USER}`)!.resolve({ ok: false, providerError: 'ratelimited' })
+    expect(await first).toEqual({ ok: true, isBot: true })
+    expect(await joined).toEqual({ ok: true, isBot: true })
+    expect(await otherUserCall).toEqual({ ok: true, isBot: false })
+    expect(await otherTokenCall).toEqual({ ok: false, providerError: 'ratelimited' })
+  })
+})

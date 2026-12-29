@@ -151,6 +151,34 @@ describe('SseProgressReporter', () => {
     })
   })
 
+  it('emitSuspended returns the data it published, and undefined once the task has completed', () => {
+    const lc = new TaskLifecycle()
+    const reporter = new SseProgressReporter('task-1', lc, NoopSafety)
+    const received: ProgressEvent[] = []
+    reporter.subscribe(e => received.push(e))
+
+    const published = reporter.emitSuspended('Shell', 'req-42', {
+      alwaysApproveAllowed: false,
+      toolName: 'shell_exec',
+      parameters: { command: 'ls' },
+    })
+    expect(published).toEqual({
+      taskId: 'task-1',
+      requestId: 'req-42',
+      displayName: 'Shell',
+      reason: 'approval_required',
+      alwaysApproveAllowed: false,
+      inputPreview: { text: 'ls', truncated: false },
+    })
+    expect(received.map(e => e.data)).toEqual([published])
+
+    lc.register({ id: 'task-1' } as any)
+    lc.transition('task-1', 'processing', 'dispatched')
+    lc.transition('task-1', 'completed', 'natural')
+    expect(reporter.emitSuspended('Shell', 'req-43')).toBeUndefined()
+    expect(received.map(e => e.type)).toEqual(['suspended', 'terminal'])
+  })
+
   it('U5: emitSuspended with connect_required carries reason + mcpServerName', () => {
     const reporter = new SseProgressReporter('task-1', undefined, NoopSafety)
     const received: ProgressEvent[] = []

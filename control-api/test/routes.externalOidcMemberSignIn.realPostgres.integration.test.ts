@@ -19,6 +19,7 @@ import type { InviteRole } from '../src/services/directory/types.js'
 import { MemberRegistrationUnavailableError } from '../src/services/memberRegistrationErrors.js'
 import { boundedBucketKey } from '../src/services/rateLimitBucketKey.js'
 import { currentWindowStartMs } from '../src/services/rateLimiterService.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import {
   type FakeIdTokenClaims,
   OIDC_MEMBER_SIGN_IN_FAKE_PUBLIC_IP,
@@ -217,7 +218,7 @@ describeRealPostgres(
       stubOidcEnvironment(fake.env)
       const app = express()
       app.use(express.json())
-      app.use(createExternalOidcProfileFlowRouter())
+      app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
       const browserBinding = randomBytes(32).toString('base64url')
 
       const begun = await request(app)
@@ -755,7 +756,7 @@ describeRealPostgres(
         stubOidcEnvironment(fake.env)
         const app = express()
         app.use(express.json())
-        app.use(createExternalOidcProfileFlowRouter())
+        app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
 
         const begun = await request(app)
           .post(ATTEMPTS_PATH)
@@ -818,7 +819,7 @@ describeRealPostgres(
         // One route set for every request, as in the running service.
         const app = express()
         app.use(express.json())
-        app.use(createExternalOidcProfileFlowRouter())
+        app.use(createExternalOidcProfileFlowRouter(fakeChannelGateway({ channels: [] })))
         const begin = async (clientIp: string) => {
           const response = await request(app)
             .post(ATTEMPTS_PATH)

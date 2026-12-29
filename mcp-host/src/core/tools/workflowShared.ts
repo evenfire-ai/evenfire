@@ -17,6 +17,12 @@ export type WorkflowCallerContext = {
   providerWorkspaceId?: string | null
   providerChannelId?: string
   /**
+   * Teams Bot Connector address of the message (`serviceUrl`), when the
+   * provider identity carries one. Written into the trigger's `providerBinding`
+   * so the claim and completion notices can be posted without another event.
+   */
+  serviceUrl?: string
+  /**
    * `<namespace>/<name>` of the CommunicationChannel the message arrived
    * through, from its `providerTarget`. Absent when the message carries no
    * target with both parts. `workflow_trigger` writes it into

@@ -71,3 +71,33 @@ describe('config: production voucher key guard', () => {
     )
   })
 })
+
+describe('config: the removed Google client id', () => {
+  const origEnv = { ...process.env }
+
+  beforeEach(() => {
+    vi.resetModules()
+    process.env = { ...origEnv }
+    applyProdEnv(process.env)
+  })
+
+  afterEach(() => {
+    process.env = { ...origEnv }
+    vi.resetModules()
+  })
+
+  it.each([
+    ['unset', undefined],
+    ['still set by a deployment', 'unused.apps.googleusercontent.com'],
+  ])('production starts with CONTROL_API_GOOGLE_CLIENT_ID %s', async (_label, value) => {
+    delete process.env.CONTROL_API_GOOGLE_CLIENT_ID
+    if (value !== undefined) process.env.CONTROL_API_GOOGLE_CLIENT_ID = value
+
+    const { config } = await import('../src/config.js')
+
+    // Witness: the production values of this environment were read.
+    expect(config.rpcJwtAudience).toBe('rpc-proxy')
+    expect(config).not.toHaveProperty('googleClientId')
+    expect(JSON.stringify(config)).not.toContain('googleusercontent.com')
+  })
+})

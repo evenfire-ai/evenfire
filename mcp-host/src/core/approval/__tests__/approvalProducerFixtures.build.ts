@@ -828,6 +828,9 @@ function answerAsks(
   }
 ): boolean {
   if (answer === 'skip') throw new Error(`${call.toolName}: the controller skipped the call`)
+  if (typeof answer === 'object' && answer.type === 'refuse') {
+    throw new Error(`${call.toolName}: the controller refused the call`)
+  }
   if (task.cronFired) return answer !== 'proceed'
   const command = typeof call.args.command === 'string' ? call.args.command : undefined
   // The action as the stateless cron gate reads it (toolCallPolicy.ts readDecision).

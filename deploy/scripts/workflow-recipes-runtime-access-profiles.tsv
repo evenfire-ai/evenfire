@@ -17,7 +17,10 @@ control_admin_invitations	none
 control_admin_password_reset_requests	none
 control_admin_revoked_tokens	none
 control_admin_users	none
+external_channel_exclusions	none
 external_channel_identities	none
+external_channel_lookup_pauses	none
+external_channel_refused_messages	none
 external_channel_unmatched_senders	none
 communication_channel_thread_participation	none
 external_user_session_security_epochs	none

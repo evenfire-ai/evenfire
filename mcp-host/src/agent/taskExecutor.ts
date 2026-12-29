@@ -45,6 +45,7 @@ import {
 import { compactConversation } from '../core/conversation/compaction'
 import { ConversationManager } from '../core/conversation/conversation'
 import type { SessionTokenUsage } from '../core/conversation/conversationStore'
+import { recordDenial } from '../core/conversation/denialPolicy'
 import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
 import { pendingApprovalDisplayNameOverride } from '../core/conversation/pendingApprovalView'
 import { deriveAutoTitle } from '../core/conversation/sessionTitle'
@@ -69,8 +70,14 @@ import type {
   ContextManager,
   LlmPort,
   LoopController,
+  Safety,
   ToolRegistry,
 } from '../core/interfaces'
+import {
+  approvedCallMessages,
+  executeApprovedTool,
+  resolveApprovedBatch,
+} from '../core/orchestration/approvedCall'
 import { DeferrableToolController } from '../core/orchestration/deferrableToolController'
 import type { SimpleEventEmitter } from '../core/orchestration/eventEmitter'
 import { buildLoopConfig } from '../core/orchestration/loopConfig'
@@ -79,25 +86,19 @@ import { DefaultLoopController } from '../core/orchestration/loopConfig'
 import { NativeToolPresentationController } from '../core/orchestration/nativeToolPresentationController'
 import type { SpilloverResolver } from '../core/orchestration/spilloverResolver'
 import { StubSpilloverResolver } from '../core/orchestration/spilloverResolver'
-import { approvedToolResultTransform } from '../core/orchestration/toolCallPolicy'
 import {
   resolveToolPresentation,
   selectDeferredNatives,
 } from '../core/orchestration/toolPresentationPolicy'
 import {
   buildOutputPreview,
-  executeSingleTool,
   extractInputPreview,
   runToolUseLoop,
-  validateToolLinkages,
 } from '../core/orchestration/toolUseLoop'
 import {
   SPAWN_AGENT_TOOL_NAME,
-  appendToolResults,
   collectToolAttachments,
   mergeCollectedAttachments,
-  requestImageUsage,
-  unansweredBatchResults,
 } from '../core/orchestration/toolUseLoopMessages'
 import { turnStopResult } from '../core/orchestration/toolUseLoopRuntime'
 import {
@@ -200,9 +201,10 @@ import {
 import { sessionChannelIdFor } from '../session/types'
 import type { HelperCapacity } from '../subAgents/capacity'
 import type { SubAgentsConfig } from '../subAgents/config'
+import { deniedEntry } from '../subAgents/helperOutcome'
 import type { HelperModelGate } from '../subAgents/modelGate'
-import { helperSurface, runHelper } from '../subAgents/runHelper'
-import { SpawnAgentTool } from '../subAgents/spawnAgentTool'
+import { type HelperCardPort, helperSurface, runHelper } from '../subAgents/runHelper'
+import { type HelperSpawnCards, SpawnAgentTool } from '../subAgents/spawnAgentTool'
 import { HelperFileWriteGuard, HelperGeneratorNaming } from '../subAgents/toolPolicy'
 import { GovernedRunReporter, UsageReporter } from '../usage/usageReporter.js'
 import { buildChannelImageDemotionNotice } from '../visualInput/channelImageProjection'
@@ -217,6 +219,7 @@ import {
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import type { Workspace } from '../workspace/service'
 import { attachmentContextWindow } from './attachmentContextWindow'
+import { namesText, renderChannelContextBlock } from './channelContext'
 import type { CronScheduler } from './cronScheduler'
 import {
   referencedFilesForTurnContext,
@@ -228,6 +231,7 @@ import {
   gfsWorkspaceExecutionEnabled,
 } from './gfsExecutionCapability'
 import { hasLargeAvailableGfsReferences, prepareGfsFiles } from './gfsFilePreparation'
+import type { HelperCardOutcome, HelperCardRequest } from './helperApprovalBroker'
 import { buildHelperLoop } from './helperLoopBuilder'
 import type {
   HelperLoopContext,
@@ -246,6 +250,7 @@ import { sourceMessageForResume } from './sourceMessageForResume'
 import { TaskExecutionBudget, TaskLimitError } from './taskExecutionBudget'
 import { TurnTimingRecorder } from './turnTiming'
 import type { AgentConfig, ExecutorFailoverSupport } from './types'
+import { workflowIntentText } from './workflowIntentText'
 
 // The tools that take a referenced folder as `parentResourceId`.
 // clerum__gfs_copy needs gfs.write too, which always registers create_file.
@@ -391,6 +396,11 @@ export interface TaskExecutorDeps {
   helperCapacity?: HelperCapacity
   /** Host-wide helper model-call gate, shared by every executor of this process. */
   helperModelGate?: HelperModelGate
+  /**
+   * The state machine's helper-approval broker. Without it a spawn keeps the
+   * stage 1 behaviour, whatever `helperApprovalCards` says.
+   */
+  helperCards?: { request(req: HelperCardRequest): Promise<HelperCardOutcome> }
   guardrailsConfig?: GuardrailsConfig
   coreEvents: SimpleEventEmitter
   cronScheduler: CronScheduler | null
@@ -592,6 +602,16 @@ export class TaskExecutor {
     return this.conversation?.pending_approval
   }
 
+  /**
+   * The task that owns the open turn of this executor's conversation, which
+   * every task on the session key shares. The conversation's pending approval
+   * belongs to that task, since only the task that started the turn can
+   * suspend it.
+   */
+  get turnOwnerTaskId(): string | undefined {
+    return this.conversation?.activeTaskId
+  }
+
   private approvedToolCorrelation: { toolCallId: string; approvalRequestId: string } | undefined
 
   /**
@@ -741,6 +761,11 @@ export class TaskExecutor {
       const hasChannelAttachmentIds = (msg?.channelAttachmentIds?.length ?? 0) > 0
       const hasAttachmentIngestErrors = (msg?.attachmentIngestErrors?.length ?? 0) > 0
       const rawUserInput = msg?.content || this.task.conversationHistory[0]?.content || ''
+      // What people and the model read: the stored turn and the session title.
+      // Decisions about the text read `rawUserInput`, the text before
+      // channel-reader put names in it. It can still hold a name Slack sent,
+      // such as the author of a forwarded message.
+      const shownUserInput = msg?.readableContent ?? rawUserInput
 
       if (isExternalChannelMsg && (msg.providerIdentity || hasChannelAttachmentIds)) {
         const preSessionOutcome = await withAbort(
@@ -816,7 +841,7 @@ export class TaskExecutor {
       const currentReceived = this.hydratedChannelAttachments.filter(item => item.isCurrentTurn)
       const persistedUserInput = isChannelAttachmentOnly
         ? attachmentOnlyUserInputMarker(currentReceived.length)
-        : rawUserInput
+        : shownUserInput
 
       // Auto-title (spec 15): derive the title from the first turn's non-empty
       // text. #1640 R32 / X114: on external channels only, where attachment-only
@@ -824,12 +849,12 @@ export class TaskExecutor {
       // `conversation.title == null`. Attachment-only turns never derive a title.
       const shouldDeriveTitle =
         !isChannelAttachmentOnly &&
-        rawUserInput.trim().length > 0 &&
+        shownUserInput.trim().length > 0 &&
         (this.conversation.turns.length === 0 ||
           (isExternalChannelMsg && this.conversation.title == null))
       const derivedTitle = shouldDeriveTitle
         ? deriveAutoTitle(
-            this.responseSafety.sanitizeFreeformContent(rawUserInput, {
+            this.responseSafety.sanitizeFreeformContent(shownUserInput, {
               secretWarning: 'Potential secret detected in session title',
             }).content
           )
@@ -969,6 +994,28 @@ export class TaskExecutor {
   }
 
   /**
+   * The executor's spillover resolver for one approved call.
+   * FsSpilloverResolver attaches a context to any ApprovalExpiredError it
+   * throws: `ctx`, or, while helper calls resolve concurrently, possibly
+   * another call's (see `FsSpilloverResolver.withContext`). Other resolver
+   * implementations (e.g. test mocks) are expected to throw their own
+   * ApprovalExpiredError directly.
+   */
+  private spilloverResolverFor(ctx: {
+    taskId: string
+    requestId: string
+    toolName: string
+  }): (m: Pick<ToolResult, 'content' | 'spillover_ref'>) => Promise<string> {
+    return async m => {
+      const resolver = this.spilloverResolver
+      if (resolver instanceof FsSpilloverResolver) {
+        return resolver.withContext(ctx, () => resolver.resolve(m))
+      }
+      return resolver.resolve(m)
+    }
+  }
+
+  /**
    * Resume execution after approval was granted.
    */
   async resumeAfterApproval(
@@ -1089,33 +1136,20 @@ export class TaskExecutor {
       // expired or GC'd) we abort early — the audit invariant is that what
       // executes equals what the user approved. Re-running prior tools to
       // regenerate the blob could yield different output (web page changed,
-      // file modified) → audit broken.
+      // file modified) → audit broken. The approved-call sequence
+      // (`resolveApprovedBatch`, `executeApprovedTool`, `approvedCallMessages`)
+      // takes everything as arguments, so another runner can share it; the
+      // bookkeeping around it stays here.
       const resolveCtx = {
         taskId: this.taskId,
         requestId: approval.request_id,
         toolName: approval.tool_name,
       }
-      const resolveOnce = async (
-        m: Pick<ToolResult, 'content' | 'spillover_ref'>
-      ): Promise<string> => {
-        // FsSpilloverResolver attaches `resolveCtx` to any ApprovalExpiredError
-        // it throws. Other resolver implementations (e.g. test mocks) are
-        // expected to throw their own ApprovalExpiredError directly.
-        const resolver = this.spilloverResolver
-        if (resolver instanceof FsSpilloverResolver) {
-          return resolver.withContext(resolveCtx, () => resolver.resolve(m))
-        }
-        return resolver.resolve(m)
-      }
-      const resolvedCompletedResults: ToolResult[] = []
+      const resolveOnce = this.spilloverResolverFor(resolveCtx)
+      // The batch results the frozen messages do not hold yet, resolved.
+      let batchResults: ToolResult[]
       try {
-        for (const tr of approval.completed_results ?? []) {
-          const resolvedContent = await resolveOnce({
-            content: tr.content,
-            spillover_ref: tr.spillover_ref,
-          })
-          resolvedCompletedResults.push({ ...tr, content: resolvedContent })
-        }
+        batchResults = (await resolveApprovedBatch(approval, resolveOnce)).batch
       } catch (error) {
         if (error instanceof ApprovalExpiredError) {
           logger.warn({ taskId: this.taskId }, 'Approval expired before tool execution')
@@ -1139,6 +1173,11 @@ export class TaskExecutor {
         () => this.buildLoopConfig({ skipContextManager: true }),
         this.abortController.signal
       )
+      // Warm resume: the task still holds the message it received, so the
+      // resumed loop projects a freshly rendered block. A cold resume (task
+      // rebuilt from the durable row) has no channelContext and gets only the
+      // text about names and the mentions of the member's own message.
+      this.assignModelOnlyChannelContext(loopConfig)
       const suspendedCall = {
         id: approval.tool_call_id,
         name: approval.tool_name,
@@ -1175,20 +1214,9 @@ export class TaskExecutor {
       // it through either approval gate. The local frozen approval still owns
       // message reconstruction and any connect_required re-suspension below.
       this.conversation.pending_approval = undefined
-      // The batch results the frozen messages do not hold yet.
-      const batchResults = unansweredBatchResults(
-        approval.context_snapshot,
-        resolvedCompletedResults
-      )
       // The frozen request: its messages plus the batch results before this call.
       // The result gets the same post_tool_use redaction as a call the loop admits.
-      const toolResult = await executeSingleTool(
-        suspendedCall,
-        loopConfig,
-        undefined,
-        approvedToolResultTransform(suspendedCall, loopConfig),
-        requestImageUsage(approval.context_snapshot, batchResults)
-      )
+      const toolResult = await executeApprovedTool(approval, loopConfig, batchResults)
       collectToolAttachments([toolResult], this.completedAttachments)
       this.executionBudget.assertTime()
 
@@ -1244,34 +1272,22 @@ export class TaskExecutor {
       // same name, with arguments the user did not see, has to ask again.
       this.conversation.pending_approval = undefined
 
-      // Reconstruct messages using the resolved completed_results.
-      // `resolvedCompletedResults` is `approval.completed_results` with any
-      // spillover ref's blob body swapped in for its content (invariant #2);
-      // the map below drops the ref, so the rebuilt tool messages carry none.
-      // Only the results the snapshot does not answer yet are appended (P1,
-      // A-1). The batch is appended the way the
-      // loop appends it, image parts included: a visual read's pages reach
-      // the model and match the image count forwarded above (review M1). The
-      // scratch collection starts from the turn's attachments before this
-      // batch, the state the loop's own append would have seen; the response
-      // attachments below keep their separate collection.
-      const messages: ChatMessage[] = [...approval.context_snapshot]
-      appendToolResults(
-        messages,
-        [...batchResults, toolResult].map(result => ({
-          ...result,
-          spillover_ref: undefined,
-        })),
-        [...(approval.attachments ?? [])],
+      // Reconstruct messages from the resolved batch results (invariant #2),
+      // without their spillover refs; only the results the snapshot does not
+      // answer yet are appended (P1, A-1). The response attachments below
+      // keep their separate collection.
+      const messages = approvedCallMessages(
+        approval,
+        batchResults,
+        toolResult,
         loopConfig.imageSourceIdentity === true
       )
-
-      validateToolLinkages(messages)
 
       const previousAttachments = [
         ...(approval.attachments || []),
         ...this.collectAttachments([...(approval.completed_results || []), toolResult]),
       ]
+      loopConfig.workflowIntentText = workflowIntentText(messages, this.task.sourceMessage)
       // A15 U1 — the approved tool ended the turn: no further model call.
       const result: LoopResult = toolResult.stopTurn
         ? turnStopResult(loopConfig, 0, toolResult.stopTurn.message, [])
@@ -1680,6 +1696,7 @@ export class TaskExecutor {
       (this.task.sourceMessage?.locationReferenceResolutions?.length ?? 0) > 0
     const promptAssemblyStart = Date.now()
     const loopConfig = await withAbort(() => this.buildLoopConfig(), this.abortController.signal)
+    this.assignModelOnlyChannelContext(loopConfig)
     const promptAssemblyMs = Date.now() - promptAssemblyStart
     // The save instruction follows the registry that was actually built, so it
     // appears exactly when the model can call the tool.
@@ -1721,7 +1738,48 @@ export class TaskExecutor {
       }
       this.turnTiming.setInputCharsApprox(inputChars)
     }
+    loopConfig.workflowIntentText = workflowIntentText(messages, this.task.sourceMessage)
     return runToolUseLoop(loopConfig, messages)
+  }
+
+  /**
+   * Sets `loopConfig.modelOnlyContext` on a Slack turn: the channel context the
+   * task holds in memory, budgeted against the smallest window the task can be
+   * served with, or only the text about names and the mentions of the member's
+   * own message when it carries no channel context (a direct message, a
+   * scheduled turn, a cold resume). Other channels get nothing.
+   */
+  private assignModelOnlyChannelContext(loopConfig: LoopConfig): void {
+    const source = this.task.sourceMessage
+    if (source?.channelType !== 'slack') return
+    const ownMentions = source.mentions ?? []
+    if (!source.channelContext) {
+      loopConfig.modelOnlyContext = namesText(ownMentions, [], false)
+      return
+    }
+    loopConfig.modelOnlyContext = renderChannelContextBlock(
+      source.channelContext,
+      attachmentContextWindow(
+        this.contextMaxTokens(),
+        this.deps.llmProvider.getProviderType(),
+        this.deps.failover?.policy.fallbacks ?? [],
+        this.deps.failover?.contextWindowForPair,
+        appConfig.contextMaxTokens
+      ),
+      ownMentions
+    )
+  }
+
+  /**
+   * The sender as the model reads it. A name is chosen by the person, so it is
+   * shown as one quoted literal. A scheduled turn created from Slack has no
+   * `providerIdentity`: nobody sent it, and its `sender` is only a Slack id.
+   */
+  private modelSender(): string | null {
+    const source = this.task.sourceMessage
+    if (source?.senderName !== undefined) return quotePromptValue(source.senderName)
+    if (source?.channelType === 'slack' && !source.providerIdentity) return null
+    return source?.sender ?? null
   }
 
   /**
@@ -1749,7 +1807,7 @@ export class TaskExecutor {
         date: new Date(),
         channel: {
           type: this.task.sourceMessage?.channelType ?? 'internal',
-          sender: this.task.sourceMessage?.sender ?? null,
+          sender: this.modelSender(),
         },
         cron: this.task.cronJobId
           ? {
@@ -1964,9 +2022,10 @@ export class TaskExecutor {
         }
         // Release the conversation turn lock AND scrub the cancelled user_input from
         // LLM history so it does not leak into the next turn (BUG-9).
-        // cancelTurn sets a synthetic assistant response on the current turn so that
-        // buildMessageHistory emits a clean user↔assistant alternation.
-        this.deps.conversationManager.cancelTurn(this.conversation!)
+        // cancelTurn sets a synthetic assistant response on this task's open turn so that
+        // buildMessageHistory emits a clean user↔assistant alternation. It skips the
+        // cancel when this task has no open turn (already cancelled, or never started).
+        this.deps.conversationManager.cancelTurn(this.conversation!, this.taskId)
         // NOTE: We do NOT write task.status or task.completedAt here — TaskLifecycle is the
         // single writer (Invariant I1). The cancel subscriber in AgentStateMachine already
         // transitioned the task to cancelled before the loop checkpoint fired executor.abort().
@@ -2510,12 +2569,13 @@ export class TaskExecutor {
       governed: {
         // The emitter's payload already holds only allowlisted keys; `model`
         // is added on `llm_call`, as on the parent's own `llm_call`.
-        record: (kind, key, payload, at) =>
+        record: (kind, key, payload, at, approvalRequestId) =>
           this.enqueueGovernedRunEvent(
             kind,
             key,
             kind === 'llm_call' ? { ...payload, model: this.deps.modelName } : payload,
-            at
+            at,
+            approvalRequestId
           ),
       },
       modelGate,
@@ -2640,7 +2700,8 @@ export class TaskExecutor {
         metadata.channelType = 'desktop'
       } else {
         metadata.channelType = this.task.sourceMessage.channelType
-        metadata.sender = this.task.sourceMessage.sender
+        const sender = this.modelSender()
+        if (sender !== null) metadata.sender = sender
       }
     }
     return metadata
@@ -3256,7 +3317,8 @@ export class TaskExecutor {
   /**
    * The helper spawn tool, on interactive channel turns with the Host switch
    * on. The tool reads the switch again on every call, so a Host edit that
-   * turns it off stops new spawns without a new registry.
+   * turns it off stops new spawns without a new registry. Each spawn reads
+   * once whether approval cards apply, and keeps that answer to its end.
    */
   private registerSpawnAgentTool(registry: ToolRegistry): void {
     const subAgents = this.deps.subAgentsProvider
@@ -3279,7 +3341,13 @@ export class TaskExecutor {
         capacity,
         safety,
         parentIterationsLeft: () => this.executionBudget.remainingIterations,
-        startHelper: async (task, helperKey, signals) => {
+        cardsApply: () => this.helperCardsApply(subAgents()),
+        // Only the clock: the image-read budget stays open while helpers wait.
+        parentClock: {
+          pause: () => this.executionBudget.pauseClock(),
+          resume: () => this.executionBudget.resumeClock(this.abortController),
+        },
+        startHelper: async (task, helperKey, signals, cards) => {
           const context = this.helperLoopContext()
           const loop = await buildHelperLoop(context, {
             helperKey,
@@ -3287,6 +3355,16 @@ export class TaskExecutor {
             task: task.task,
             context: task.context,
             signal: signals.signal,
+            ...(cards
+              ? {
+                  spawnDenials: cards.spawnDenials,
+                  // A call refused on arrival is listed with the reason the
+                  // spawn's set holds for it.
+                  onSpawnDenied: (tool: string, params: Record<string, unknown>, reason) => {
+                    cards.denied.push(deniedEntry(tool, params, reason))
+                  },
+                }
+              : {}),
           })
           return runHelper(
             {
@@ -3300,12 +3378,73 @@ export class TaskExecutor {
                 mode: () => this.helperMetricsMode(),
                 surface: helperSurface(this.task.sourceMessage?.channelType),
               },
+              ...(cards
+                ? { cards: this.helperCardPort(cards, context.parentConversation, safety) }
+                : {}),
             },
             loop
           )
         },
       })
     )
+  }
+
+  /**
+   * Approval cards apply to a spawn: the Host's `helperApprovalCards` is on
+   * and this is a Desktop (`rpc`) turn. Cards also need the broker; without
+   * it the spawn keeps the stage 1 behaviour.
+   */
+  private helperCardsApply(config: SubAgentsConfig): boolean {
+    if (config.helperApprovalCards !== true) return false
+    if (this.task.sourceMessage?.channelType !== 'rpc') return false
+    if (this.deps.helperCards) return true
+    logger.warn(
+      { taskId: this.taskId },
+      'Helper approval cards are on but the broker is not wired; the spawn keeps the stage 1 behaviour'
+    )
+    return false
+  }
+
+  /**
+   * One helper's card port: the spawn's part, plus the parent's side. A card
+   * goes to the broker under this task, with the helper's label redacted as
+   * the spawn's progress lines and result redact it: the model chose the
+   * label, and the card's display name carries it to the Desktop. A deny is
+   * recorded on the parent conversation and its denial list is saved while
+   * the turn still runs. An approved call's spillover refs resolve as on the
+   * parent's resume.
+   */
+  private helperCardPort(
+    cards: HelperSpawnCards,
+    parentConversation: Conversation,
+    safety: Safety
+  ): HelperCardPort {
+    const broker = this.deps.helperCards
+    if (!broker) throw new Error('helperCardPort() needs the helper-approval broker')
+    // A helper has one card at a time, so the call it runs is the one it last
+    // asked about. The request is copied; its approval object is passed on
+    // as the loop produced it, because its display override is not an
+    // enumerable property.
+    let asked: PendingApproval | undefined
+    return {
+      ...cards,
+      request: req => {
+        asked = req.approval
+        return broker.request({
+          ...req,
+          label: safety.sanitizeOutput(SPAWN_AGENT_TOOL_NAME, req.label).content,
+          parentTaskId: this.taskId,
+        })
+      },
+      recordDenial: (toolName, userId) => recordDenial(parentConversation, toolName, userId),
+      persistDenials: () => this.deps.conversationManager.persistDenials(parentConversation),
+      resolveSpillover: m =>
+        this.spilloverResolverFor({
+          taskId: this.taskId,
+          requestId: asked?.request_id ?? '',
+          toolName: asked?.tool_name ?? '',
+        })(m),
+    }
   }
 
   /** The parent's effective approval mode now, as the tool policy computes it. */
