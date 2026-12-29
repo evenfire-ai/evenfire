@@ -175,8 +175,8 @@ allows.
    ```
 
    Go on only when the last line starts with `OK`. After `STOP`, repair what the
-   errors above it name and run the block again. If the claim is not found although an
-   earlier run said `OK`, go on with the last block of this step.
+   errors above it name and run the block again. If the error is that the claim was not
+   found, go on with **If the claim is gone** at the end of this step.
 
    The next block saves a claim with the same settings and no volume in
    `control-postgres-claim.json`, and then stops Postgres, because a claim that a pod
@@ -206,7 +206,8 @@ allows.
 
    Go on only after `OK`. After `STOP`, repair what the errors name and run this block
    again. If the error is that the claim was not found, it was already being deleted
-   and is gone now. Its volume is kept: go on with the last block of this step.
+   and is gone now. Its volume is kept: go on with **If the claim is gone** at the end
+   of this step.
 
    The next block deletes the old claim and creates the new one. If the old claim was
    already being deleted, it only creates the new one. It does nothing in a shell
@@ -258,6 +259,18 @@ allows.
    - The claim is there but the rollout does not finish: read the events at the end
      of `kubectl --context "$KCTX" -n "$NS" describe pod -l app=control-postgres`,
      repair what they name, then run the block again.
+
+   **If the claim is gone**, create it from the overlay that is deployed. Do this only
+   after step 1: control-api must not run against the empty database. The label selects
+   only the claim, the Deployment and the Service of `control-postgres`, so everything
+   that step 1 stopped stays stopped. An old volume that still exists stays untouched,
+   because the new claim gets its own. After `successfully rolled out`, go on with
+   step 3.
+
+   ```bash
+   kubectl --context "$KCTX" apply -k <your-overlay> -l app=control-postgres &&
+     kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   ```
 
    Postgres starts with the superuser from its Secret and an empty database.
 
