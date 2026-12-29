@@ -167,7 +167,7 @@ DashboardLayout(isDetailPage)
 └── connected content card or detail content stack
 ```
 
-The following routes currently use this family or its equivalent: host detail, user detail, team detail, workflow recipe detail, context detail, connector edit, shared filesystem detail, registry entry detail/edit, communication channel edit, and most create/install flows.
+The following routes currently use this family or its equivalent: host detail, user detail, team detail, workflow recipe detail, context detail, connector edit, shared filesystem detail, registry entry detail/edit, external channel edit, and most create/install flows.
 
 ### H3 — Create/install wizard header and step rail
 
@@ -258,7 +258,7 @@ All rows below are parent-level unless marked as a nested parent/tab surface. Th
 | Team detail `/profile-admin/teams/[teamId]` | `DetailPageShell`; team title/actions | Detail tabs; nested existing/invite tab control | Multiple plain child tables with local inline action columns (`4rem`, `6rem`, `8rem`, `10rem`, `12rem`) | C1 shell + nested C2 |
 | Workflow recipe detail `/workflow-recipes/[namespace]/[name]` | Detail-flow/create header; recipe title, subtitle, actions | Detail tabs/recipe navigation as applicable | Nested Workloads, Conditions, Integrations, Secrets, and access panels; many tables are plain `.cu-table` inside nested cards | C1 shell + many C2 variants |
 | Marketplace entry detail `/marketplace/entries/[name]/[version]` | Detail-flow `CreatePageHeader`; entry title and version/author/type subtitle | Usually no detail tab row | Connected content card; overview uses subtle-border, `8px` radius, `rgba(edge,.06)` nested surface | C1 shell + C2 nested overview |
-| Communication channel edit `/communication-channels/[name]/edit` | Detail-flow `CreatePageHeader`; edit title and subtitle | No standard detail tab row | Create/edit form sections and local channel configuration sections | C1 + C3 |
+| External channel edit `/communication-channels/[name]/edit` | Detail-flow `CreatePageHeader`; edit title and subtitle | No standard detail tab row | Create/edit form sections and local channel configuration sections | C1 + C3 |
 
 Evidence for the shared shell: `control-ui/components/DetailPageShell/index.tsx:35-74` and `control-ui/app/globals.css:4895-4982`. Representative route evidence: host `app/hosts/[name]/page.tsx:814-845`, context `app/contexts/[name]/page.tsx:844-877`, connector `app/mcp-servers/[name]/edit/page.tsx:300-327`, shared filesystem `app/shared-filesystems/[name]/page.tsx:319-411`, and registry entry `app/registry/entries/[name]/[version]/page.tsx:255-304`.
 
@@ -276,7 +276,7 @@ Evidence for the shared shell: `control-ui/components/DetailPageShell/index.tsx:
 
 Most create and edit routes use H3 and should remain a distinct family from parent collection headers. Current examples include:
 
-- Agents, Contexts, connectors, shared filesystems, users, teams, control admins, LLM models, cost prices, token budgets, secrets, communication channels, registry install/publish/edit, and Marketplace entry edit.
+- Agents, Contexts, connectors, shared filesystems, users, teams, control admins, LLM models, cost prices, token budgets, secrets, external channels, registry install/publish/edit, and Marketplace entry edit.
 - Form-heavy child sections generally use `FormSection`, which is the most consistent nested form container in the codebase.
 - Some create/edit surfaces use the full step rail; others use a single form body inside the same outer panel. The outer width/radius family is shared, but vertical density varies with the route.
 
@@ -529,7 +529,7 @@ These groups are intentionally smaller than the route list. They describe where 
 
 ### Group F — Child forms and wizards
 
-**Members:** Connector edit, communication channel edit, create flows, cost forms, LLM model forms, secrets, registry flows, team/user creation.
+**Members:** Connector edit, external channel edit, create flows, cost forms, LLM model forms, secrets, registry flows, team/user creation.
 
 **Target basis already present:** H3 outer panel + `FormSection` nested sections.
 
