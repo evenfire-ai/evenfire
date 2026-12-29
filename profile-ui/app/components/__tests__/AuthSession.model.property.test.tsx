@@ -611,11 +611,6 @@ describe('the session follows its reference model', () => {
       'out',
     ],
     [
-      'an answer from before a login does not enter while it is pending',
-      ['me#1 ok', 'password', 'list', 'password#1 refused', 'list#1 ended', 'login', 'me#2 ok'],
-      'out',
-    ],
-    [
       'the older of two checks cannot end the session',
       ['me#1 ok', 'save', 'password', 'save#1 ok', 'password#1 refused', 'me#3 ok', 'me#2 ended']
         // Its refusal is asked again, and the session is alive.
@@ -663,6 +658,16 @@ describe('the session follows its reference model', () => {
   ])('%s', async (_name, steps, expected) => {
     await play(...steps)
     expect(visible()).toBe(expected)
+  })
+
+  // A check sent before the session ended is discarded for that alone. The one after a late save
+  // belongs to the form that is on screen, and only the login that follows can discard it.
+  it('an answer from before a login does not enter while it is pending', async () => {
+    await play('me#1 ok', 'save', 'list', 'list#1 ended', ...over(2, 1), 'save#1 ok')
+    await perform('login')
+    await perform('me#4 ok')
+    expect(visible()).toBe('out')
+    expect(counts).toMatchObject({ me: 4, login: 1 })
   })
 
   it('does not let the check after a save of an earlier session end the new one', async () => {
