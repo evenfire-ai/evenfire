@@ -36,7 +36,7 @@ function validateKey(name: string): string | null {
     return 'Use uppercase shell-style names: [A-Z][A-Z0-9_]* (e.g. GITHUB_TOKEN).'
   }
   if (RESERVED_PROVIDER_KEYS.has(name)) {
-    return `${name} is reserved — manage provider keys via the LLM Secrets tab.`
+    return `${name} is reserved — manage provider keys in Secrets → LLM API Keys.`
   }
   if (name.startsWith('CLERUM_')) {
     return 'CLERUM_* is reserved for infrastructure variables. Pick another prefix.'
@@ -230,8 +230,8 @@ export function HostEnvTable({
       <div>
         <div>
           <p className="cu-muted" style={{ margin: 0, fontSize: '0.85rem' }}>
-            Operator-managed env vars for this Host. Applied within ~1 second; no pod restart.
-            Provider keys live in the LLM Secrets tab.
+            Operator-managed env vars for this agent. Applied within ~1 second; no pod restart.
+            Provider keys live in Secrets → LLM API Keys.
           </p>
         </div>
         {!onActionsChange ? <div className="cu-table-panel__actions">{actions}</div> : null}
@@ -297,7 +297,7 @@ export function HostEnvTable({
           ) : sortedItems.length === 0 ? (
             <tr>
               <td colSpan={4} className="cu-empty">
-                No env vars set for this Host yet.
+                No env vars set for this agent yet.
               </td>
             </tr>
           ) : (

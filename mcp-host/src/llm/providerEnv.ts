@@ -2,8 +2,8 @@
  * Non-secret provider env source (AWS_REGION, VERTEX_PROJECT_ID/VERTEX_LOCATION,
  * AZURE_OPENAI_ENDPOINT/AZURE_OPENAI_API_VERSION, …).
  *
- * Operators set these under Control UI Host → Environment, which writes the
- * per-Host `host-<ref>-env` ConfigMap / `host-<ref>-env-secret` Secret. HCC does
+ * Operators set these under Control UI Agent → Advanced → Env vars, which writes
+ * the per-Host `host-<ref>-env` ConfigMap / `host-<ref>-env-secret` Secret. HCC does
  * NOT `envFrom` those into the pod; mcp-host reads them through its watched
  * ConfigStore. The drivers therefore take a lookup function instead of reading
  * `process.env` directly.
@@ -40,7 +40,8 @@ export function providerEnvLookup(
 
 /**
  * Stable fingerprint of the declared non-secret env values for `provider`, used
- * to detect a Host → Environment edit that should rebuild the live provider.
+ * to detect an edit under Agent → Advanced → Env vars that should rebuild the
+ * live provider.
  */
 export function providerEnvFingerprint(provider: LlmProvider, source: ProviderEnvLookup): string {
   return JSON.stringify(
@@ -49,7 +50,8 @@ export function providerEnvFingerprint(provider: LlmProvider, source: ProviderEn
 }
 
 /**
- * Change detector for the live-provider rebuild on a Host → Environment edit.
+ * Change detector for the live-provider rebuild on an edit under Agent →
+ * Advanced → Env vars.
  * Captures the declared non-secret values of `provider` now; each call returns
  * true only when they differ from the previous observation, so unrelated
  * per-Host env edits (e.g. a GITHUB_TOKEN rotation) do not rebuild the provider.

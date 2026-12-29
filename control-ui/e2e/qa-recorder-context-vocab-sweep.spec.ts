@@ -96,9 +96,9 @@ test.describe('optional QA recorder: Control UI context vocabulary sweep', () =>
     // /agents — the sidebar href is rewritten to the /hosts page (the browser
     // URL is not stable across rewrites), so readiness is the page subtitle.
     await mainNav.getByRole('link', { name: 'Agents', exact: true }).click()
-    await expect(
-      page.getByText('Manage available agents and their host mappings.', { exact: true })
-    ).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByText('Manage available agents.', { exact: true })).toBeVisible({
+      timeout: 20_000,
+    })
     await recordAndSweep(SWEPT_ROUTES.agents)
 
     // /connectors — rows show data-derived connector names/descriptions, so

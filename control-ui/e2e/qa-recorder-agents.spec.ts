@@ -33,9 +33,9 @@ test.describe('optional QA recorder: Control UI agents', () => {
 
     // List shell: HostTable's TablePanelHeader subtitle is a stable marker that
     // renders regardless of row count (initial load, populated, or empty).
-    await expect(
-      page.getByText('Manage available agents and their host mappings.', { exact: true })
-    ).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByText('Manage available agents.', { exact: true })).toBeVisible({
+      timeout: 20_000,
+    })
 
     // Wait for either a clickable host row or the empty state. HostTable renders
     // exactly one of these branches (never both), so .or() is safe here. During

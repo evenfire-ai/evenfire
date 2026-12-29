@@ -146,73 +146,73 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
   {
     name: 'clerum__gfs_accessible',
     codeDefault: 'skip',
-    description: 'Check which GFS paths the agent can access.',
+    description: 'Check which EvenDrive paths the agent can access.',
   },
   {
     name: 'clerum__gfs_copy',
     codeDefault: 'skip',
-    description: 'Copy a file or folder in GFS.',
+    description: 'Copy a file or folder in EvenDrive.',
   },
   {
     name: 'clerum__gfs_create_file',
     codeDefault: 'skip',
-    description: 'Create a file in GFS.',
+    description: 'Create a file in EvenDrive.',
   },
   {
     name: 'clerum__gfs_create_file_from_workspace',
     codeDefault: 'skip',
-    description: 'Create a GFS file from a file in the agent workspace.',
+    description: 'Create an EvenDrive file from a file in the agent workspace.',
     follows: ['clerum__gfs_create_file', 'file_read'],
   },
   {
     name: 'clerum__gfs_create_folder',
     codeDefault: 'skip',
-    description: 'Create a folder in GFS.',
+    description: 'Create a folder in EvenDrive.',
   },
   {
     name: 'clerum__gfs_download',
     codeDefault: 'skip',
-    description: 'Download a GFS file into the agent workspace.',
+    description: 'Download an EvenDrive file into the agent workspace.',
   },
   {
     name: 'clerum__gfs_list',
     codeDefault: 'skip',
-    description: 'List files and folders in GFS.',
+    description: 'List files and folders in EvenDrive.',
   },
   {
     name: 'clerum__gfs_read',
     codeDefault: 'skip',
-    description: 'Read a file from GFS.',
+    description: 'Read a file from EvenDrive.',
   },
   {
     name: 'clerum__gfs_rename',
     codeDefault: 'skip',
-    description: 'Rename a file or folder in GFS.',
+    description: 'Rename a file or folder in EvenDrive.',
   },
   {
     name: 'clerum__gfs_resolve',
     codeDefault: 'skip',
-    description: 'Resolve a GFS path or link to its target.',
+    description: 'Resolve an EvenDrive path or link to its target.',
   },
   {
     name: 'clerum__gfs_save_attachment',
     codeDefault: 'skip',
-    description: 'Save a chat attachment into GFS.',
+    description: 'Save a chat attachment into EvenDrive.',
   },
   {
     name: 'clerum__gfs_stat',
     codeDefault: 'skip',
-    description: 'Read GFS file or folder metadata.',
+    description: 'Read EvenDrive file or folder metadata.',
   },
   {
     name: 'clerum__gfs_write',
     codeDefault: 'skip',
-    description: 'Write a file in GFS.',
+    description: 'Write a file in EvenDrive.',
   },
   {
     name: 'clerum__gfs_write_from_workspace',
     codeDefault: 'skip',
-    description: 'Replace a GFS file with a file from the agent workspace.',
+    description: 'Replace an EvenDrive file with a file from the agent workspace.',
     follows: ['clerum__gfs_write', 'file_read'],
   },
   {
@@ -342,27 +342,27 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
   {
     name: 'workflow_health',
     codeDefault: 'skip',
-    description: 'Check the health of the workflow service.',
+    description: 'Read the health of a plugin and its active runs.',
   },
   {
     name: 'workflow_list',
     codeDefault: 'skip',
-    description: 'List available workflows.',
+    description: 'List available plugins.',
   },
   {
     name: 'workflow_result',
     codeDefault: 'skip',
-    description: 'Read the result of a workflow run.',
+    description: 'Read the result of a plugin run.',
   },
   {
     name: 'workflow_status',
     codeDefault: 'skip',
-    description: 'Read the status of a workflow run.',
+    description: 'Read the status of a plugin run.',
   },
   {
     name: 'workflow_trigger',
     codeDefault: 'required',
-    description: 'Start a workflow run.',
+    description: 'Start a plugin run.',
     conditional: { conditions: WORKFLOW_TRIGGER_CONDITIONS },
   },
 ]
@@ -415,7 +415,7 @@ export const FIRST_SAVE_DIALOG_DESCRIPTION =
  */
 export const FIRST_SAVE_NOTES: readonly string[] = [
   'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
-  'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and workflow cards through the configured approval channel.',
+  'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and plugin cards through the configured approval channel.',
 ]
 /**
  * The policy's question, as the Approvals tab's section asks it: mcp-host
@@ -458,7 +458,7 @@ const UNKNOWN_DEFAULT_TEXT =
  * overrides, and the section cannot tell whether the name is one.
  */
 const MCP_NAME_UNKNOWN_DEFAULT_TEXT =
-  'A row has no effect on an MCP server tool (names with __). If this names another tool, its default is not known here, as for every custom row: calls may run without an approval card.'
+  'A row has no effect on a connector tool (names with __). If this names another tool, its default is not known here, as for every custom row: calls may run without an approval card.'
 
 /** In Auto, what a tool's default does that its explicit Required did not. */
 const DEFAULT_IN_AUTO_TEXT: Readonly<Record<string, string>> = {
@@ -529,4 +529,4 @@ export function looseningItemText(item: LooseningItem, draft: ApprovalToolsDraft
  * (`mcpApprovalGateController.ts`), so a row for one never takes effect.
  */
 export const CUSTOM_TOOL_HINT =
-  'For a tool with no row above. A row here has no effect on MCP server tools (names with __).'
+  'For a tool with no row above. A row here has no effect on connector tools (names with __).'

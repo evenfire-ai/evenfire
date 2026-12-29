@@ -189,7 +189,7 @@ create_airtable() {
 # retired in favor of per-Host channel-reader pods, channel credentials
 # are written by control-api's `/admin/channel-secrets` endpoint from
 # the Control UI (Channel credentials panel), and CommunicationChannels
-# are created via the Control UI's "New communication channel" page.
+# are created via the Control UI's "Create external channel" page.
 #
 # The functions are kept as one-line redirects so operators with old
 # scripts see a clear migration message rather than a silent no-op.

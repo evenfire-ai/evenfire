@@ -318,7 +318,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     const removeMessage = '409 Conflict - identity_has_account'
     mocks.apiGet
       .mockResolvedValueOnce({ items: [], identities: [slackIdentity], endedIdentities: [] })
-      .mockRejectedValueOnce(new Error('Linked accounts reload failed'))
+      .mockRejectedValueOnce(new Error('Social channels reload failed'))
     mocks.apiSend.mockRejectedValue(Object.assign(new Error(removeMessage), { status: 409 }))
     mocks.confirm.mockResolvedValue(true)
 
@@ -330,7 +330,7 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: actionsLabel(slackIdentity) })).toBeEnabled()
     )
-    expect(screen.getByText('Linked accounts reload failed')).toBeInTheDocument()
+    expect(screen.getByText('Social channels reload failed')).toBeInTheDocument()
     expect(screen.queryByText(removeMessage)).not.toBeInTheDocument()
     expect(mocks.apiSend).toHaveBeenCalledTimes(1)
   })
@@ -524,7 +524,7 @@ describe('UserApprovalMediumsPanel list answer', () => {
 
     renderPanel()
 
-    const banner = await screen.findByText('Linked accounts answer is incomplete')
+    const banner = await screen.findByText('Social channels answer is incomplete')
     expect(mocks.apiGet).toHaveBeenCalledTimes(1)
     expect(mocks.apiGet).toHaveBeenCalledWith(LIST_PATH)
     expect(screen.getByText(SECTION_TITLE)).toBeInTheDocument()
@@ -586,8 +586,8 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
   it.each([
     {
       action: 'make preferred',
-      successMessage: 'Preferred linked account updated.',
-      appliedMessage: 'The preferred linked account was updated.',
+      successMessage: 'Preferred social channel updated.',
+      appliedMessage: 'The preferred social channel was updated.',
       choose: async () => {
         fireEvent.click(await screen.findByRole('button', { name: accountActions }))
         fireEvent.click(await screen.findByRole('menuitem', { name: 'Make preferred' }))
@@ -595,8 +595,8 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     },
     {
       action: 'revoke',
-      successMessage: 'Linked account revoked.',
-      appliedMessage: 'The linked account was revoked.',
+      successMessage: 'Slack account revoked.',
+      appliedMessage: 'The Slack account was revoked.',
       choose: async () => {
         fireEvent.click(await screen.findByRole('button', { name: accountActions }))
         fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
@@ -650,12 +650,65 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
 
       await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
       expect(mocks.confirm).toHaveBeenCalledWith({
-        title: 'Revoke Linked Account',
-        message: `Revoke the slack linked account of ${shown} (UFIXTURE01)?`,
+        title: 'Revoke Slack Account',
+        message: `Revoke the Slack account of ${shown} (UFIXTURE01)? This ends every link this member has in Slack workspace TFIXTURE01 and excludes them from it until an administrator reverts the exclusion.`,
         confirmLabel: 'Revoke',
         tone: 'danger',
       })
       expect(mocks.apiSend).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    {
+      medium: 'teams',
+      workspace: 'tenant-fixture-1',
+      provider: 'Microsoft Teams',
+      effect:
+        'This ends every link this member has in Microsoft Teams tenant tenant-fixture-1 and excludes them from it until an administrator reverts the exclusion.',
+    },
+    {
+      medium: 'telegram',
+      workspace: null,
+      provider: 'Telegram',
+      effect:
+        'This ends every link this member has in Telegram and excludes them from it until an administrator reverts the exclusion.',
+    },
+    {
+      medium: 'slack',
+      workspace: null,
+      provider: 'Slack',
+      effect: 'This ends only this link.',
+    },
+  ])(
+    'says what revoking a $medium account of workspace $workspace ends',
+    async ({ medium, workspace, provider, effect }) => {
+      mocks.apiGet.mockReset()
+      mocks.apiGet.mockResolvedValue({
+        items: [{ ...account, medium, providerWorkspaceId: workspace }],
+        identities: [],
+        endedIdentities: [],
+      })
+
+      renderPanel()
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: `Actions for ${MEMBER_NAME}, ${medium} account UFIXTURE01`,
+        })
+      )
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Revoke' }))
+
+      await waitFor(() =>
+        expect(mocks.showToast).toHaveBeenCalledWith(`${provider} account revoked.`, {
+          tone: 'success',
+        })
+      )
+      expect(mocks.confirm).toHaveBeenCalledWith({
+        title: `Revoke ${provider} Account`,
+        message: `Revoke the ${provider} account of ${MEMBER_NAME} (UFIXTURE01)? ${effect}`,
+        confirmLabel: 'Revoke',
+        tone: 'danger',
+      })
     }
   )
 
@@ -675,7 +728,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
     const banner = await waitFor(() => {
       const element = container.querySelector('.cu-banner--error')
       expect(element).toHaveTextContent(
-        'The linked account was revoked. The list below is out of date:'
+        'The Slack account was revoked. The list below is out of date:'
       )
       return element
     })
@@ -693,6 +746,6 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       screen.queryByText('Could not load identities without a conversation.')
     ).not.toBeInTheDocument()
     expect(screen.queryByText('No data')).not.toBeInTheDocument()
-    expect(mocks.showToast).not.toHaveBeenCalledWith('Linked account revoked.', { tone: 'success' })
+    expect(mocks.showToast).not.toHaveBeenCalledWith('Slack account revoked.', { tone: 'success' })
   })
 })

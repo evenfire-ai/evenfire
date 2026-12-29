@@ -30,7 +30,7 @@ export function CommunicationChannelIdentity({
         />
       </Field>
       <Field
-        description="This communication channel belongs to this agent."
+        description="This external channel belongs to this agent."
         htmlFor="ch-host"
         label="Agent"
         required

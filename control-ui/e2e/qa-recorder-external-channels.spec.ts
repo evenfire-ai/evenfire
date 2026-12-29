@@ -34,11 +34,11 @@ test.describe('optional QA recorder: Control UI external channels journey', () =
     await expect(page).toHaveURL(/\/external-channels$/, { timeout: 20_000 })
 
     // Page shell: the TablePanelHeader title (rendered in '.cu-panel-title')
-    // reads 'Communication channels' while loading/empty and
-    // 'Communication channels (N)' once the list resolves. The subtitle is
+    // reads 'External channels' while loading/empty and
+    // 'External channels (N)' once the list resolves. The subtitle is
     // stable regardless of data volume.
     const panelTitle = page.locator('.cu-panel-title')
-    await expect(panelTitle).toContainText('Communication channels', { timeout: 20_000 })
+    await expect(panelTitle).toContainText('External channels', { timeout: 20_000 })
     await expect(page.getByText('Route channel messages to the selected agent.')).toBeVisible()
 
     await screenshotAndLog(page, testInfo, 'control-ui-external-channels')

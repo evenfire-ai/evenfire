@@ -33,7 +33,7 @@ export interface ApprovalToolCatalogEntry {
 // session at Allow all has no approval step: decideApproval refuses that
 // create or enable there (X4) instead of asking.
 export const CRON_MANAGE_CONDITIONS =
-  'By default it runs without a card on a stateless Host that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless Host that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too, except in a Telegram, Slack or Teams session at Allow all, which refuses it.'
+  'By default it runs without a card on a stateless agent that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless agent that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too, except in a Telegram, Slack or Teams session at Allow all, which refuses it.'
 
 export const WORKFLOW_TRIGGER_CONDITIONS =
   'By default it runs without a card from Telegram, Slack and Teams tasks, and in tasks fired by a schedule. It asks in an interactive Desktop chat.'
@@ -46,7 +46,7 @@ export const WORKFLOW_TRIGGER_CONDITIONS =
  * absent is the safe direction for a "still running without a card" list.
  */
 export const GFS_DOWNLOAD_REGISTERED_WHEN =
-  "By default it never asks, and it is registered only where the Host's GFS download store is available and the agent holds gfs.read."
+  "By default it never asks, and it is registered only where the agent's EvenDrive download store is available and the agent holds gfs.read."
 
 /**
  * Derived from `gfsDownloadStore` and `gfsScopes` only: a store plus
@@ -55,7 +55,7 @@ export const GFS_DOWNLOAD_REGISTERED_WHEN =
  * both are pinned in the producer test, not recorded as contexts.
  */
 export const GFS_UPLOAD_REGISTERED_WHEN =
-  'By default it never asks, and it is registered only where the Host has a GFS download store and the agent holds gfs.write.'
+  'By default it never asks, and it is registered only where the agent has an EvenDrive download store and holds gfs.write.'
 
 export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'browser_click', asks: 'never' },

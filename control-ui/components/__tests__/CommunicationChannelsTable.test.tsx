@@ -301,7 +301,7 @@ describe('CommunicationChannelsTable — row actions kebab', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Actions for channel teams-channel' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
 
-    expect(screen.getByRole('alertdialog')).toHaveTextContent(/Delete communication channel/)
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(/Delete external channel/)
     expect(screen.getByRole('alertdialog')).toHaveTextContent(
       "Deleting it does not remove anyone's access to the agent."
     )
@@ -407,7 +407,7 @@ describe('provider channel tabs', () => {
         </ToastProvider>
       )
 
-      expect(screen.getByText('Communication channels (1)')).toBeVisible()
+      expect(screen.getByText('External channels (1)')).toBeVisible()
       expect(screen.getByRole('cell', { name: 'fixture-supported' })).toBeVisible()
       expect(
         screen.getByRole('button', { name: 'Actions for channel fixture-supported' })
@@ -464,11 +464,11 @@ describe('provider channel tabs', () => {
     expect(screen.getByText('shared')).toBeInTheDocument()
     expect(screen.queryByText('telegram-only')).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search external channels' }), {
       target: { value: 'telegram-only' },
     })
     expect(screen.getByText('No channels match this search.')).toBeInTheDocument()
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search external channels' }), {
       target: { value: '' },
     })
     rerender(view('teams'))
@@ -528,13 +528,13 @@ describe('Slack tab without a reply-to-all banner', () => {
     expect(screen.queryByText(/replies to every message/)).not.toBeInTheDocument()
 
     // The provider rows still feed the search.
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search external channels' }), {
       target: { value: 'slack-c' },
     })
     expect(screen.getByRole('cell', { name: 'slack-c' })).toBeVisible()
     expect(screen.queryByRole('cell', { name: 'slack-a' })).not.toBeInTheDocument()
     expect(screen.queryByRole('cell', { name: 'telegram-t' })).not.toBeInTheDocument()
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search external channels' }), {
       target: { value: '' },
     })
 
@@ -757,7 +757,7 @@ type PendingListRead = {
   reject: (error: Error) => void
 }
 
-describe('communication channels list status poll', () => {
+describe('external channels list status poll', () => {
   const LIST_PATH = '/api/v1/admin/communication-channels'
   const POLL_INTERVAL_MS = 10_000
 
@@ -820,8 +820,8 @@ describe('communication channels list status poll', () => {
     // as it was and no loading row replaces the table.
     expect(api.apiGet).toHaveBeenCalledTimes(2)
     expect(api.apiGet).toHaveBeenLastCalledWith(LIST_PATH, {}, { signal: expect.any(AbortSignal) })
-    expect(screen.getByRole('button', { name: 'Reload communication channels' })).toBeEnabled()
-    expect(screen.queryByText('Loading communication channels…')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reload external channels' })).toBeEnabled()
+    expect(screen.queryByText('Loading external channels…')).not.toBeInTheDocument()
     expect(within(credentialsCell('telegram-alerts')).getByText('Credentials ready')).toBeVisible()
 
     resolvePoll({ items: [missing] })
@@ -829,7 +829,7 @@ describe('communication channels list status poll', () => {
 
     const badge = within(credentialsCell('telegram-alerts')).getByText('Missing Secret')
     expect(badge).toHaveAttribute('title', CREDENTIAL_STATES[0].condition.message)
-    expect(screen.getByRole('button', { name: 'Reload communication channels' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Reload external channels' })).toBeEnabled()
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
@@ -876,7 +876,7 @@ describe('communication channels list status poll', () => {
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
     })
     expect(api.apiGet).toHaveBeenCalledTimes(2)
-    fireEvent.click(screen.getByRole('button', { name: 'Reload communication channels' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reload external channels' }))
     await flush()
     expect(api.apiGet).toHaveBeenCalledTimes(3)
     expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()

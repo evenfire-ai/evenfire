@@ -51,9 +51,9 @@ test.describe('optional QA recorder: Control UI context redirects', () => {
       // (b) Bare /contexts redirects to the Agents list.
       await page.goto(`${CONTROL_UI_URL}/contexts`)
       await expect(page).toHaveURL(/\/agents\/?$/, { timeout: 20_000 })
-      await expect(
-        page.getByText('Manage available agents and their host mappings.', { exact: true })
-      ).toBeVisible({ timeout: 20_000 })
+      await expect(page.getByText('Manage available agents.', { exact: true })).toBeVisible({
+        timeout: 20_000,
+      })
       await screenshotAndLog(page, testInfo, 'context-redirects-legacy-root')
 
       // (c) The legacy create-page deep link also lands on the Agents list.

@@ -19,13 +19,13 @@ Both are managed in **Control UI → Users & Teams**.
 | Teams tab     | `/users-and-teams/teams`            | List teams; create, open, or delete a team                                             |
 | Admins tab    | `/users-and-teams/admins`           | List control admins and pending admin invitations; invite or delete an admin           |
 | Invite admin  | `/users-and-teams/admins/new`       | The admin invitation wizard                                                            |
-| Member detail | `/users-and-teams/users/<id>/<tab>` | Tabs: **Contact**, **Linked accounts**, **Communication Channels**, **Teams**, **Agents** |
+| Member detail | `/users-and-teams/users/<id>/<tab>` | Tabs: **Contact**, **Social channels**, **External Channels**, **Teams**, **Agents** |
 | Team detail   | `/users-and-teams/teams/<id>/<tab>` | Tabs: **Members**, **Agents**                                                          |
 
 `/users-and-teams` opens the Members tab. Older `/profile-admin/*` links
 redirect here, and the old `contexts` and `access` tab URLs on member and team
 pages redirect to the **Agents** tab. The old `approval-dms` tab URL on member
-pages redirects to the **Linked accounts** tab.
+pages redirects to the **Social channels** tab.
 
 ## Team roles
 
@@ -245,7 +245,7 @@ approval buttons do nothing and no notification is sent. Giving the person an
 agent, adding them to a list or opening a channel again does not let them in.
 They keep their agents in the Desktop App.
 
-- **From the Control UI:** open the person's page, tab **Linked accounts**, and
+- **From the Control UI:** open the person's page, tab **Social channels**, and
   choose **Revoke** on an account, or **Remove** on an identity without a
   conversation. This ends every link the person has in that Slack workspace or
   Teams tenant, or in Telegram, and excludes them from it.
@@ -455,9 +455,9 @@ There is no "deactivate" for members. The options are:
   again, exclude them again.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
   no active members, and returns `team_not_empty` otherwise. Remove or delete
-  its members first. A team referenced by workflow audit history is kept, and
+  its members first. A team referenced by plugin audit history is kept, and
   the API returns `team_has_audit_history`. Deleting the team also removes its
-  pending invitations and its agent and Context grants.
+  pending invitations and its access to agents.
 - **Delete admin** (Admins tab). This removes the admin's Control UI access
   immediately: their sessions end and their EvenDrive operator link is
   revoked. It also revokes their pending or opened Control Admin invitations

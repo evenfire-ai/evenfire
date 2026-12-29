@@ -80,7 +80,7 @@ features:
     display_name: 'Evenfire'
     always_online: false
   agent_view:
-    agent_description: 'Answers messages and requests workflow approvals in Slack.'
+    agent_description: 'Answers messages and requests plugin approvals in Slack.'
 oauth_config:
   scopes:
     bot:
@@ -647,19 +647,19 @@ link a Slack account again after its link ended in either of these ways; it can
 be linked again with a code.
 
 An administrator removes it in the Control UI, under **Users & Teams**, on the
-user's page, tab **Linked accounts**, with **Revoke**. That ends every link the
+user's page, tab **Social channels**, with **Revoke**. That ends every link the
 person has in the Slack workspace and excludes the person from it: neither the
 email nor a code links them again until an administrator
 [reverts the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
-Deleting a communication channel does not end a link. The link's conversations
+Deleting an external channel does not end a link. The link's conversations
 on that channel are removed, and the person's next message through another
-communication channel of the same Slack workspace that they can access resolves
+external channel of the same Slack workspace that they can access resolves
 to the same Evenfire user. A link with no
 conversation is listed apart. The person sees it in the Profile UI, page
 **Social channels**, tab **Slack**, under **Linked identities without a
 conversation**, and removes it with **Remove**. An administrator sees it in the
-Control UI, on the user's page, tab **Linked accounts**, under **Identities
+Control UI, on the user's page, tab **Social channels**, under **Identities
 without a conversation**, and removes it with **Remove**. If the link gained a
 conversation after the list was loaded, **Remove** is refused and the list
 reloads; the link is then removed with the connection, as above. Retiring the
@@ -682,7 +682,7 @@ For each Slack app of a workspace your company administers:
 ### Workspaces your company does not administer
 
 Leave `users:read.email` out of every Slack app that serves an Evenfire
-communication channel in such a workspace. The manifest that the Control UI
+external channel in such a workspace. The manifest that the Control UI
 generates always contains the scope, so delete the `users:read.email` line every
 time you paste that manifest: when you create an app, and when you re-apply the
 manifest later, for example to add `files:read`. An app installed without the
@@ -715,7 +715,7 @@ every channel of that workspace that the user can use. For each link written by
 email, control-api logs `slack email link created` with the user (`userId`) and
 the workspace (`providerScopeId`), for as long as your logs are kept. Revoke
 each of those links in the Control UI, under **Users & Teams**, on the user's
-page, tab **Linked accounts**, with **Revoke**. It also excludes the person from
+page, tab **Social channels**, with **Revoke**. It also excludes the person from
 the workspace: to let them link again with a code,
 [revert the exclusion](manage-users-and-teams.md#agent-access-through-external-channels).
 
@@ -748,7 +748,7 @@ HAVING count(DISTINCT user_id) > 1;
 ```
 
 For each row, decide which user keeps the Slack account, and remove it from the
-others: **Users and teams → the user → Linked accounts → Revoke** on that Slack
+others: **Users and teams → the user → Social channels → Revoke** on that Slack
 entry. Run the query again until it returns no rows.
 
 If the migration stops anyway (the migration Job fails and its log gives the

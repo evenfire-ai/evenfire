@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import {
   deleteAdminTeam,
   deleteAdminUser,
@@ -86,7 +86,6 @@ describe('ProfileAdminHome — members invitations', () => {
         },
       ],
       teamAgentCounts: { 'team-1': 0 },
-      teamContextCounts: { 'team-1': 0 },
     })
     vi.mocked(revokeAdminTeamInvitation).mockResolvedValue({
       revoked: true,
@@ -141,7 +140,6 @@ describe('ProfileAdminHome — members invitations', () => {
       ],
       pendingInvitations: [],
       teamAgentCounts: { 'team-1': 0 },
-      teamContextCounts: { 'team-1': 0 },
     })
 
     renderProfileAdminHome()
@@ -215,7 +213,6 @@ describe('ProfileAdminHome — members invitations', () => {
       ],
       pendingInvitations: [],
       teamAgentCounts: {},
-      teamContextCounts: {},
     })
     renderProfileAdminHome()
 
@@ -248,6 +245,31 @@ describe('ProfileAdminHome — members invitations', () => {
     fireEvent.click(trigger)
 
     expect(mockPush).not.toHaveBeenCalled()
+  })
+
+  it('leaves the Context counts control-api sends out of the Teams table', async () => {
+    const answer = {
+      teams: [{ id: 'team-1', name: 'Marketing', memberCount: 2 }],
+      users: [],
+      pendingInvitations: [],
+      teamAgentCounts: { 'team-1': 3 },
+      teamContextCounts: { 'team-1': 7 },
+    }
+    vi.mocked(getProfileAdminOverview).mockResolvedValueOnce(answer)
+
+    renderProfileAdminHome('teams')
+
+    const row = await screen.findByLabelText('Open team Marketing')
+    const cells = within(row).getAllByRole('cell')
+    expect(cells.map(cell => cell.textContent)).toEqual(['Marketing', '2', '3', '⋯'])
+    const headers = screen.getAllByRole('columnheader')
+    expect(headers).toHaveLength(cells.length)
+    const sorts = headers.flatMap(header => within(header).queryAllByRole('button'))
+    expect(sorts.map(sort => sort.getAttribute('aria-label'))).toEqual([
+      expect.stringMatching(/^Sort by Name/),
+      expect.stringMatching(/^Sort by Members/),
+      expect.stringMatching(/^Sort by Agents/),
+    ])
   })
 
   it('renders members first for the users route', async () => {
@@ -411,7 +433,7 @@ describe('ProfileAdminHome — members invitations', () => {
 
     expect(dialog).not.toHaveTextContent(/all memberships/i)
     expect(dialog).toHaveTextContent('Only a team with no active members can be deleted')
-    expect(dialog).toHaveTextContent('a team referenced by workflow audit history is kept')
+    expect(dialog).toHaveTextContent('a team referenced by plugin audit history is kept')
   })
 
   it.each([
@@ -421,7 +443,7 @@ describe('ProfileAdminHome — members invitations', () => {
     ],
     [
       'team_has_audit_history',
-      'This team cannot be deleted because workflow audit history references it, and audit history is retained.',
+      'This team cannot be deleted because plugin audit history references it, and audit history is retained.',
     ],
   ])('explains a %s 409 in the delete-team dialog', async (code, message) => {
     vi.mocked(deleteAdminTeam).mockRejectedValueOnce(conflictError(code))

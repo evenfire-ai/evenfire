@@ -68,7 +68,7 @@ describe('ChannelCredentialsPanel — credential field filtering', () => {
   it('renders the empty-state hint when visibleChannelTypes=[]', () => {
     renderPanel({ ccName: 'cc-empty', visibleChannelTypes: [] })
     expect(
-      screen.getByText(/Select a communication channel provider to configure its credentials/i)
+      screen.getByText(/Select an external channel provider to configure its credentials/i)
     ).toBeInTheDocument()
     expect(screen.queryByLabelText('Telegram bot token')).not.toBeInTheDocument()
   })

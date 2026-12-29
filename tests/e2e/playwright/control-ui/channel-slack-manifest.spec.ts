@@ -49,7 +49,7 @@ async function advanceWizardToSlackManifestStep(
   await test.step('navigate to External Channels via sidebar', async () => {
     await page.locator(CUI_DASHBOARD.TAB_CHANNELS).click()
     await expect(page).toHaveURL(/\/external-channels/, { timeout: 20_000 })
-    await expect(page.locator('.cu-panel-title')).toContainText('Communication channels', {
+    await expect(page.locator('.cu-panel-title')).toContainText('External channels', {
       timeout: 20_000,
     })
     await expect(page.getByRole('button', { name: 'Add channel' })).toBeEnabled({
@@ -57,12 +57,12 @@ async function advanceWizardToSlackManifestStep(
     })
   })
 
-  await test.step('open Create communication channel wizard', async () => {
+  await test.step('open Create external channel wizard', async () => {
     await page.getByRole('button', { name: 'Add channel' }).click()
     await expect(page).toHaveURL(/\/(external-channels|communication-channels)\/new/, {
       timeout: 20_000,
     })
-    await expect(page.getByRole('heading', { name: 'Create communication channel' })).toBeVisible({
+    await expect(page.getByRole('heading', { name: 'Create external channel' })).toBeVisible({
       timeout: 20_000,
     })
     await expect(page.locator('#ch-name')).toBeVisible()

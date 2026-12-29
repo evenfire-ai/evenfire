@@ -1009,9 +1009,9 @@ export function HostWizard({
             <div className="cu-agent-access-section">
               <strong id="agent-type-label">Agent type</strong>
               <span className="cu-muted cu-agent-access-hint">
-                Stateless agents suspend after the idle window and wake on demand. Communication
-                channels currently keep an agent always-on, and desktop agents still require a
-                stateful agent.
+                Stateless agents suspend after the idle window and wake on demand. External channels
+                currently keep an agent always-on, and desktop agents still require a stateful
+                agent.
               </span>
               <div
                 className="cu-agent-radio-group"

@@ -146,7 +146,7 @@ export function HostTable({
             {isInitialLoad ? 'Agents' : `Agents (${filteredRows.length})`}
           </>
         }
-        subtitle="Manage available agents and their host mappings."
+        subtitle="Manage available agents."
         primaryAction={
           <button
             type="button"

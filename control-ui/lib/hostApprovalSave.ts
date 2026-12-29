@@ -579,7 +579,7 @@ const KUBERNETES_NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
 const KUBERNETES_NAME =
   /^(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/
 /** The last error of an attempt whose read, or whose PUT's 2xx answer, held no Host. */
-const NO_HOST_MESSAGE = 'Control API answered without a Host.'
+const NO_HOST_MESSAGE = 'Control API answered without the agent.'
 /**
  * control-api's warnings on a lower ceiling name this field. Since B0 an
  * answer carries one approval warning per capping change, each on its own

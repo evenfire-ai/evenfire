@@ -195,7 +195,7 @@ export function CommunicationChannelProviderSetup({
       <Field htmlFor="ch-provider" label="Provider" required>
         <SelectionDropdown
           id="ch-provider"
-          ariaLabel="Communication channel provider"
+          ariaLabel="External channel provider"
           multiple={false}
           searchable={false}
           value={[activeProvider]}
@@ -492,7 +492,7 @@ export function CommunicationChannelProviderSetup({
                 ) : null}
               </li>
               <li>
-                To deliver workflow files, enable them on the manifest{' '}
+                To deliver files from plugin runs, enable them on the manifest{' '}
                 <strong>before you install the app in Teams</strong>. An installed app keeps the
                 manifest it was installed with, so doing this afterwards means reinstalling. The{' '}
                 <code>--yes</code> is required; without it the command changes nothing and still

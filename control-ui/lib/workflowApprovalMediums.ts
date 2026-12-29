@@ -70,7 +70,7 @@ export async function getAdminUserWorkflowApprovalMediums(
     !Array.isArray(response?.identities) ||
     !Array.isArray(response?.endedIdentities)
   ) {
-    throw new Error('Linked accounts answer is incomplete')
+    throw new Error('Social channels answer is incomplete')
   }
   return {
     items: response.items,

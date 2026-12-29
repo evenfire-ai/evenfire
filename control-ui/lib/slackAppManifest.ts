@@ -35,7 +35,7 @@ const BOT_EVENTS = [
  * Slack requires `agent_description` whenever `agent_view` is present, at most 300
  * characters.
  */
-const AGENT_DESCRIPTION = 'Answers messages and requests workflow approvals in Slack.'
+const AGENT_DESCRIPTION = 'Answers messages and requests plugin approvals in Slack.'
 
 /**
  * A double-quoted YAML scalar, always. Quoting only what looks unsafe leaves the

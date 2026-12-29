@@ -192,7 +192,7 @@ const nextConfig = {
         destination: '/users-and-teams/teams/:id/agents',
         permanent: true,
       },
-      // The member tab "Approval DMs" renamed to "Linked accounts".
+      // The old path of the member tab "Social channels".
       {
         source: '/users-and-teams/users/:id/approval-dms',
         destination: '/users-and-teams/users/:id/linked-accounts',

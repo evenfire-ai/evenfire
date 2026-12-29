@@ -14,12 +14,12 @@ export function isProviderWorkflowChannel(
 
 export function workflowAccessDeniedResponse(channelType: ProviderWorkflowChannel): string {
   if (channelType === 'slack') {
-    return 'Could not verify this Slack workspace conversation for workflow access. Use the verified Slack workspace conversation connected to your Clerum account, then list workflows again.'
+    return 'Could not verify this Slack workspace conversation for workflow access. Use the verified Slack workspace conversation connected to your Evenfire account, then list workflows again.'
   }
   if (channelType === 'teams') {
-    return 'Could not verify this Microsoft Teams conversation for workflow access. Use the verified Teams conversation connected to your Clerum account, then list workflows again.'
+    return 'Could not verify this Microsoft Teams conversation for workflow access. Use the verified Teams conversation connected to your Evenfire account, then list workflows again.'
   }
-  return 'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Clerum account, then list workflows again.'
+  return 'Could not verify this Telegram conversation for workflow access. Use the verified Telegram conversation connected to your Evenfire account, then list workflows again.'
 }
 
 export function workflowAccessDeniedResponseForMessage(

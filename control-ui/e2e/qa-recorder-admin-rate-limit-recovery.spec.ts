@@ -207,9 +207,7 @@ async function openAgents(page: Page): Promise<void> {
     .getByRole('link', { name: 'Agents', exact: true })
     .click()
   await expect(page).toHaveURL(new RegExp(`${escapeRegex(CONTROL_ROUTES.agents.root)}$`))
-  await expect(
-    page.getByText('Manage available agents and their host mappings.', { exact: true })
-  ).toBeVisible()
+  await expect(page.getByText('Manage available agents.', { exact: true })).toBeVisible()
   // Login may already land on Agents. The visible reload provides a real
   // inventory signal even when clicking its current navigation destination.
   const reload = page.getByRole('button', { name: 'Reload agents', exact: true })
