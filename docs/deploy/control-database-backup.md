@@ -182,10 +182,11 @@ allows.
 
    Go on only when the last line starts with `OK`. After `STOP`, repair what the
    errors above it name and run the block again. The next block deletes the old
-   claim, and does nothing in a shell where the check did not pass:
+   claim. It does nothing in a shell where the check did not pass, or when it is
+   run a second time, which would delete the new claim:
 
    ```bash
-   [ "$OLD_DISK_KEPT" = yes ] &&
+   [ "$OLD_DISK_KEPT" = yes ] && OLD_DISK_KEPT=no &&
      kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data &&
      kubectl --context "$KCTX" create -f control-postgres-claim.json &&
      kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
