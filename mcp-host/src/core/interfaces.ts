@@ -251,11 +251,20 @@ export interface ToolOutputProcessor {
 export interface LoopController {
   shouldAccept(content: string, iteration: number): boolean
   onTextRejected(content: string, iteration: number): ChatMessage | null
+  /**
+   * `refuse` answers the call with `content` as an error result, without a
+   * card and without running it (a helper's call the person already refused
+   * in this spawn).
+   */
   beforeTool(
     toolName: string,
     params: Record<string, unknown>,
     toolCallId?: string
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
+  ):
+    | 'proceed'
+    | 'skip'
+    | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
+    | { type: 'refuse'; content: string }
   onExhaustion(iteration: number): string
   refreshTools(currentTools: ToolDefinition[]): Promise<ToolDefinition[]>
 }
@@ -305,6 +314,14 @@ export interface ContextManageOptions {
    * request cap, so pressure counts it as one system message.
    */
   systemPrompt?: string
+
+  /**
+   * Model-only text the loop projects onto the next request (the Slack channel
+   * context block or, on a Slack turn without one, the text about names and
+   * mentions). Like `systemPrompt` it is not part of `messages` yet shares the
+   * request cap, so pressure counts it the same way.
+   */
+  modelOnlyText?: string
 }
 
 export interface ContextManager {

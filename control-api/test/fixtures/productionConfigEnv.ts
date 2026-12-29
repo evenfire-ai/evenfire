@@ -26,7 +26,6 @@ export function applyProdEnv(env: Record<string, string | undefined>): void {
   env.CONTROL_API_JWT_AUDIENCE = 'profile-ui'
   env.CONTROL_API_RPC_JWT_ISSUER = 'control-api'
   env.CONTROL_API_RPC_JWT_AUDIENCE = 'rpc-proxy'
-  env.CONTROL_API_GOOGLE_CLIENT_ID = 'prod-google-client-id'
   env.CONTROL_API_ADMIN_JWT_ISSUER = 'control-api'
   env.CONTROL_API_ADMIN_JWT_AUDIENCE = 'control-ui'
   env.CONTROL_API_ADMIN_BOOTSTRAP_USERNAME = 'admin'

@@ -26,7 +26,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelType: 'group',
         providerTarget: telegramTarget('channels', 'cc-a'),
       },
-      db as never
+      db as never,
+      null
     )
 
     expect(db.query).toHaveBeenCalledTimes(1)
@@ -50,7 +51,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelType: 'group',
         providerTarget: telegramTarget('channels', 'cc-b'),
       },
-      db as never
+      db as never,
+      null
     )
 
     const [, params] = db.query.mock.calls[0]!
@@ -70,7 +72,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelId: '999',
         providerChannelType: 'private',
       },
-      db as never
+      db as never,
+      null
     )
     const [sql, params] = db.query.mock.calls[0]!
     expect(sql).toContain('communication_channel_ref = $5')
@@ -96,6 +99,7 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelType: 'private',
       },
       db as never,
+      null,
       { channelBinding: 'identity-only' }
     )
     expect(db.query).toHaveBeenCalledTimes(1)
@@ -132,7 +136,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelType: 'private',
         providerTarget: { communicationChannelAlias: alias },
       },
-      db as never
+      db as never,
+      null
     )
 
     // Two queries: alias resolution + main filter
@@ -166,7 +171,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelType: 'private',
         providerTarget: { communicationChannelAlias: aliasB },
       },
-      db as never
+      db as never,
+      null
     )
 
     expect(db.query).toHaveBeenCalledTimes(2)
@@ -196,7 +202,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerChannelId: 'D123',
         providerTarget: { communicationChannelAlias: alias },
       },
-      db as never
+      db as never,
+      null
     )
 
     expect(db.query).toHaveBeenCalledTimes(2)
@@ -216,7 +223,8 @@ describe('findVerifiedOperationalMediumAccount — cross-bot channel binding', (
         providerWorkspaceId: 'T123',
         providerChannelId: 'D123',
       },
-      db as never
+      db as never,
+      null
     )
 
     const [sql, params] = db.query.mock.calls[0]!

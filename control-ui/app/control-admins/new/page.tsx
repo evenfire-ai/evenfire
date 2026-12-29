@@ -16,6 +16,7 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import { getAdminTeams, inviteControlAdmin } from '@lib/api'
 import type { TeamRole } from '@lib/api'
 import { permissionsForTeamRole, setDeletePermission, setInvitePermission } from '@lib/teamRoles'
+import { ADMIN_ONLY_STEP_IDS, DESKTOP_ACCESS_STEP_IDS, INVITE_ADMIN_STEPS } from './constants'
 
 const ADMINS_TAB_HREF = CONTROL_ROUTES.usersAndTeams.admins()
 
@@ -37,47 +38,12 @@ export default function CreateControlAdminInvitationPage() {
   const [error, setError] = useState('')
 
   const normalizedEmail = useMemo(() => email.trim().toLowerCase(), [email])
-  const steps = useMemo(() => {
-    if (fromMember) return ['Email', 'Review']
-    return createDesktopAccess
-      ? ['Email', 'Review', 'Teams', 'Send invitation']
-      : ['Email', 'Review']
-  }, [createDesktopAccess, fromMember])
-  const stepDetails = useMemo(
+  const steps = useMemo(
     () =>
-      steps.map((label, index) => {
-        if (label === 'Email') {
-          return {
-            description: 'Enter admin email',
-            eyebrow: `Step ${index + 1} of ${steps.length}`,
-            title: 'Admin email',
-            subtitle: 'Send a Control UI admin invitation to this email address.',
-          }
-        }
-        if (label === 'Teams') {
-          return {
-            description: 'Choose Desktop App teams',
-            eyebrow: `Step ${index + 1} of ${steps.length}`,
-            title: 'Desktop App access',
-            subtitle: 'Select the teams this admin should join as a member.',
-          }
-        }
-        if (label === 'Send invitation') {
-          return {
-            description: 'Review access',
-            eyebrow: `Step ${index + 1} of ${steps.length}`,
-            title: 'Send invitation',
-            subtitle: 'Send one email for Control UI admin and Desktop App access.',
-          }
-        }
-        return {
-          description: 'Confirm invitation',
-          eyebrow: `Step ${index + 1} of ${steps.length}`,
-          title: 'Review invitation',
-          subtitle: 'The invitee will set their username and password after accepting the email.',
-        }
-      }),
-    [steps]
+      (!fromMember && createDesktopAccess ? DESKTOP_ACCESS_STEP_IDS : ADMIN_ONLY_STEP_IDS).map(
+        id => INVITE_ADMIN_STEPS[id]
+      ),
+    [createDesktopAccess, fromMember]
   )
   const canContinue = normalizedEmail.length > 0
   const canSubmit = normalizedEmail.length > 0 && !saving
@@ -189,8 +155,8 @@ export default function CreateControlAdminInvitationPage() {
             currentStep={step}
             onStepChange={setStep}
             canSelectStep={canSelectStep}
-            steps={stepDetails}
-            stepLabels={steps}
+            steps={steps}
+            stepLabels={steps.map(({ label }) => label)}
             titleId="create-control-admin-step-title"
           >
             {step === 0 ? (

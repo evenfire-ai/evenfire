@@ -313,6 +313,20 @@ describe('InLoopContextManager', () => {
     expect(compacted.filter(m => m.role === 'user')).toHaveLength(3)
     expect(compacted.at(-1)?.content).toContain('Response for turn 10')
   })
+
+  it('counts the model-only text against its threshold, as the system prompt (X10)', () => {
+    const msgs = generateMessages(10)
+    const modelOnlyText = 'The block below is the Slack conversation.\n' + 'line '.repeat(400)
+    // One token above the messages alone: the two outcomes below can only
+    // differ by the model-only term.
+    const manager = new InLoopContextManager(estimateTokens(msgs) + 1, 3)
+
+    expect(manager.manage(msgs, makeFakeConversation())).toBe(msgs)
+    const compacted = manager.manage(msgs, makeFakeConversation(), { modelOnlyText })
+    expect(compacted.filter(m => m.role === 'user')).toHaveLength(3)
+    // The text is counted only; it never enters the history the manager returns.
+    expect(compacted.some(m => m.content.includes('Slack conversation'))).toBe(false)
+  })
 })
 
 describe('splitTurns', () => {

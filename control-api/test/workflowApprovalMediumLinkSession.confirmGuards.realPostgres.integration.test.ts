@@ -139,6 +139,7 @@ function confirmBody(
     medium: 'teams',
     providerUserId: `29:${sender}`,
     providerWorkspaceId: TENANT,
+    providerDirectoryUserId: '00000000-0000-4000-8000-0000000000b1',
     providerChannelId: TEAMS_CONV,
     providerChannelType: 'channel',
     communicationChannelRef: TEAMS_REF,
@@ -146,10 +147,10 @@ function confirmBody(
   }
 }
 
-function senderKey(medium: Medium, sender: string, ref?: string): string {
+function senderKey(callerKey: string, medium: Medium, sender: string, ref?: string): string {
   const channelRef = ref ?? (medium === 'slack' ? SLACK_REF : TEAMS_REF)
   const providerUserId = medium === 'slack' ? sender : `29:${sender}`
-  return `link-session-confirm:${medium}:${channelRef}:${providerUserId}`
+  return `link-session-confirm:${callerKey}:${medium}:${channelRef}:${providerUserId}`
 }
 
 describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
@@ -166,9 +167,11 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     authAnswer: { ok: true, user_id: 'U0BOT1', team_id: AUTH_WORKSPACE } as Record<string, unknown>,
   }
   const channels = new Map<string, ChannelSpec>()
+  let communicationChannelReads = 0
 
   const gateway = {
     async getResource(plural: string, name: string, namespace: string) {
+      if (plural === 'communicationchannels') communicationChannelReads += 1
       const spec = channels.get(`${namespace}/${name}`)
       if (plural !== 'communicationchannels' || !spec) throw notFound()
       return structuredClone({ metadata: { name, namespace }, spec })
@@ -261,6 +264,45 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
 
   function confirm(body: Record<string, unknown>, hostRefs: string[] = [HOST]) {
     return confirmThrough(app, hostRefs, body)
+  }
+
+  // The routes with every Host-level limit of the route set at three requests
+  // per window.
+  function limitedRouteApp(): express.Express {
+    const previousLimit = config.approvalRlRequestPerMin
+    config.approvalRlRequestPerMin = 3
+    try {
+      return routeApp()
+    } finally {
+      config.approvalRlRequestPerMin = previousLimit
+    }
+  }
+
+  // Resolve calls with an empty body: each is answered 400 by the handler once
+  // its Host limiter admits it, and 429 when that limiter refuses it.
+  async function resolveStatuses(application: express.Express, calls: number): Promise<number[]> {
+    const statuses: number[] = []
+    for (let call = 0; call < calls; call += 1) {
+      const res = await request(application)
+        .post('/workflow-approval-mediums/resolve')
+        .set('Authorization', `Bearer ${controlToken([HOST])}`)
+        .send({})
+      statuses.push(res.status)
+    }
+    return statuses
+  }
+
+  async function telegramConfirmThrough(application: express.Express, code: string) {
+    const res = await request(application)
+      .post('/workflow-approval-mediums/telegram/challenges/confirm-provider-event')
+      .set('Authorization', `Bearer ${controlToken([HOST])}`)
+      .send({
+        code,
+        providerUserId: '700000001',
+        providerChannelId: '700000001',
+        providerChannelType: 'private',
+      })
+    return { status: res.status, body: res.body as Record<string, unknown> }
   }
 
   async function createSession(medium: Medium, ref?: string) {
@@ -360,6 +402,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       access: { users: [USER_A] },
     })
     channels.clear()
+    communicationChannelReads = 0
     channels.set(SLACK_REF, slackChannel(WORKSPACE))
     channels.set(OTHER_SLACK_REF, slackChannel(WORKSPACE))
     channels.set(UNSET_SLACK_REF, slackChannel(null))
@@ -401,7 +444,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect(firstWindow).toEqual(Array(ATTEMPTS).fill(404))
       const readsBefore = sessionReads()
       expect(readsBefore).toBeGreaterThanOrEqual(ATTEMPTS)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBe(ATTEMPTS)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBe(ATTEMPTS)
 
       const sixth = await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))
       expect(sixth.status).toBe(429)
@@ -433,7 +476,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
           answers.push((await confirm(confirmBody(medium, sender, wrong))).status)
         }
         expect(answers).toEqual([...Array(ATTEMPTS).fill(404), 429])
-        expect(await counterOf(senderKey(medium, sender))).toBe(ATTEMPTS + 1)
+        expect(await counterOf(senderKey(HOST, medium, sender))).toBe(ATTEMPTS + 1)
       }
 
       // Another channel of the same sender is counted apart.
@@ -442,13 +485,41 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
           confirmBody(medium, 'U0S1', wrong, { communicationChannelRef: OTHER_SLACK_REF })
         )
         expect(other.status).toBe(404)
-        expect(await counterOf(senderKey(medium, 'U0S1', OTHER_SLACK_REF))).toBe(1)
+        expect(await counterOf(senderKey(HOST, medium, 'U0S1', OTHER_SLACK_REF))).toBe(1)
       }
 
       // The code owner's confirm in the same window reaches the session.
       const owner = await confirm(confirmBody(medium, 'U0OWNER', session.nonce))
       expect(owner.status).toBe(200)
       expect((await sessionRow(session.id)).consumed).toBe(true)
+    })
+
+    it('a limited sender does not spend the Host limit', async () => {
+      pinToWindowStart()
+      const session = await createSession(medium)
+      const wrong = otherCode(session.nonce)
+
+      const admitted: number[] = []
+      for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
+        admitted.push((await confirm(confirmBody(medium, 'U0SENDER1', wrong))).status)
+      }
+      expect(admitted).toEqual(Array(ATTEMPTS).fill(404))
+
+      const hostCounterBefore = await counterOf(`code-confirm-host:${HOST}`)
+      const channelReadsBefore = communicationChannelReads
+      const sessionReadsBefore = sessionReads()
+      // Witness: every admitted attempt counted the Host and read the channel.
+      expect(hostCounterBefore).toBeGreaterThan(0)
+      expect(channelReadsBefore).toBeGreaterThan(0)
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const refused = await confirm(confirmBody(medium, 'U0SENDER1', wrong))
+        expect(refused.status).toBe(429)
+        expect(refused.body).toMatchObject({ ok: false, error: 'link_session_rate_limited' })
+      }
+      expect(await counterOf(`code-confirm-host:${HOST}`)).toBe(hostCounterBefore)
+      expect(communicationChannelReads).toBe(channelReadsBefore)
+      expect(sessionReads()).toBe(sessionReadsBefore)
     })
 
     it('answers 503 when the limiter cannot count, without reading the session', async () => {
@@ -470,7 +541,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect((await sessionRow(session.id)).consumed).toBe(false)
     })
 
-    it('refuses a Host that does not own the channel before counting, and the owner then confirms the same code', async () => {
+    it('a Host that does not own the channel counts in its own sender bucket', async () => {
       pinToWindowStart()
       const session = await createSession(medium)
 
@@ -478,12 +549,13 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect(foreign.status).toBe(403)
       expect(foreign.body).toEqual({ ok: false, error: 'channel_host_not_allowed' })
       expect(sessionReads()).toBe(0)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBeNull()
+      expect(await counterOf(senderKey(OTHER_HOST, medium, 'U0SENDER1'))).toBe(1)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBeNull()
 
       const owner = await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))
       expect(owner.status).toBe(200)
       expect(sessionReads()).toBeGreaterThan(0)
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBe(1)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBe(1)
     })
 
     it('answers 404 for a channel that does not exist', async () => {
@@ -503,30 +575,44 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       expect((await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))).status).toBe(200)
     })
 
-    it('refuses every confirm through a Host whose shared limiter is full, before the sender is counted, and keeps the code valid', async () => {
+    it('counts the code confirm requests of a Host on their own', async () => {
       pinToWindowStart()
-      const previousLimit = config.approvalRlRequestPerMin
-      config.approvalRlRequestPerMin = 3
-      let limitedApp: express.Express
-      try {
-        limitedApp = routeApp()
-      } finally {
-        config.approvalRlRequestPerMin = previousLimit
+      const limitedApp = limitedRouteApp()
+
+      // A code that is not six digits is answered 400 once the Host limiter
+      // admits the request, and 429 when it refuses it.
+      const confirms: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 4; call += 1) {
+        confirms.push(
+          await confirmThrough(limitedApp, [HOST], confirmBody(medium, 'U0SENDER1', 'abc'))
+        )
       }
+      expect(confirms.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+      expect(confirms[0]!.body).toEqual({ ok: false, error: 'invalid_nonce' })
+      // Witness: the confirm route's Host limiter ran and refused.
+      expect(confirms[3]!.body).toMatchObject({ code: 'rate_limited' })
+      expect(sessionReads()).toBe(0)
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBeNull()
+
+      // The resolve route of the same Host still has its whole limit.
+      expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+    })
+
+    it('a request the Host limit refuses has counted its sender, and the code stays valid', async () => {
+      const windowStart = pinToWindowStart()
+      const limitedApp = limitedRouteApp()
       const session = await createSession(medium)
       const before = await sessionRow(session.id)
 
-      // Resolve calls of the Host fill its bucket; each is answered (the
-      // limiter runs) before the refusal.
-      const resolves: number[] = []
+      // Confirms with a malformed code fill the Host's confirm limit; each is
+      // answered 400 before the Host limiter refuses further confirms.
+      const fill: number[] = []
       for (let call = 0; call < 3; call += 1) {
-        const res = await request(limitedApp)
-          .post('/workflow-approval-mediums/resolve')
-          .set('Authorization', `Bearer ${controlToken([HOST])}`)
-          .send({})
-        resolves.push(res.status)
+        fill.push(
+          (await confirmThrough(limitedApp, [HOST], confirmBody(medium, 'U0SENDER1', 'abc'))).status
+        )
       }
-      expect(resolves).toEqual([400, 400, 400])
+      expect(fill).toEqual([400, 400, 400])
 
       const refused = await confirmThrough(
         limitedApp,
@@ -535,14 +621,192 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
       )
       expect(refused.status).toBe(429)
       expect(refused.body).toMatchObject({ code: 'rate_limited' })
-      expect(await counterOf(senderKey(medium, 'U0SENDER1'))).toBeNull()
+      // The Host limiter runs after the sender limiter, so the refused request counted its sender.
+      expect(await counterOf(senderKey(HOST, medium, 'U0SENDER1'))).toBe(1)
       expect(sessionReads()).toBe(0)
       const after = await sessionRow(session.id)
       expect(after.consumed).toBe(false)
       expect(after.expires_at.getTime()).toBe(before.expires_at.getTime())
 
-      // The code stays valid through a Host whose limiter has room.
-      expect((await confirm(confirmBody(medium, 'U0SENDER1', session.nonce))).status).toBe(200)
+      // The code stays valid through the same limited app in the next window.
+      vi.setSystemTime(windowStart + 60_000 + 2_000)
+      const owner = await confirmThrough(
+        limitedApp,
+        [HOST],
+        confirmBody(medium, 'U0SENDER1', session.nonce)
+      )
+      expect(owner.status).toBe(200)
+      expect((await sessionRow(session.id)).consumed).toBe(true)
+    })
+
+    it('confirms a code through a Host whose resolve limit is reached', async () => {
+      pinToWindowStart()
+      const limitedApp = limitedRouteApp()
+      const session = await createSession(medium)
+
+      expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+      // Witness: the resolve limit of the Host is reached.
+      expect(await resolveStatuses(limitedApp, 1)).toEqual([429])
+
+      const confirmed = await confirmThrough(
+        limitedApp,
+        [HOST],
+        confirmBody(medium, 'U0SENDER1', session.nonce)
+      )
+      expect(confirmed.status).toBe(200)
+      expect((await sessionRow(session.id)).consumed).toBe(true)
+    })
+  })
+
+  it('counts the Telegram code confirms of a Host with the other code confirms', async () => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+
+    const telegram: Array<{ status: number; body: Record<string, unknown> }> = []
+    for (let call = 0; call < 4; call += 1) {
+      telegram.push(await telegramConfirmThrough(limitedApp, 'abc'))
+    }
+    expect(telegram.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+    expect(telegram[0]!.body).toEqual({ error: 'invalid_code' })
+    // Witness: the Telegram route's Host limiter ran and refused.
+    expect(telegram[3]!.body).toMatchObject({ code: 'rate_limited' })
+
+    // The Slack code confirm route counts against the same Host limit.
+    const slack = await confirmThrough(limitedApp, [HOST], confirmBody('slack', 'U0SENDER1', 'abc'))
+    expect(slack.status).toBe(429)
+    expect(slack.body).toMatchObject({ code: 'rate_limited' })
+
+    // The resolve route of the same Host still has its whole limit.
+    expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+  })
+
+  it('counts the Telegram code confirms of a Host with the other code confirms while the limiter counts in memory', async () => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+    failLimiterStatements = true
+    try {
+      const telegram: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 4; call += 1) {
+        telegram.push(await telegramConfirmThrough(limitedApp, 'abc'))
+      }
+      expect(telegram.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+      expect(telegram[0]!.body).toEqual({ error: 'invalid_code' })
+      // Witness: the Telegram route's Host limiter ran and refused.
+      expect(telegram[3]!.body).toMatchObject({ code: 'rate_limited' })
+
+      // The Slack code confirm route counts against the same in-memory Host limit.
+      const slack = await confirmThrough(
+        limitedApp,
+        [HOST],
+        confirmBody('slack', 'U0SENDER1', 'abc')
+      )
+      expect(slack.status).toBe(429)
+      expect(slack.body).toMatchObject({ code: 'rate_limited' })
+
+      // The resolve route of the same Host still has its whole limit.
+      expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+    } finally {
+      failLimiterStatements = false
+    }
+  })
+
+  it.each([
+    ['while the limiter counts in PostgreSQL', false],
+    ['while the limiter counts in memory', true],
+  ] as const)("keeps each Host's code-confirm limit separate %s", async (_label, inMemory) => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+    failLimiterStatements = inMemory
+    try {
+      // A code that is not six digits is answered 400 once the Host limiter
+      // admits the request, and 429 when it refuses it.
+      const first: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 4; call += 1) {
+        first.push(
+          await confirmThrough(limitedApp, [HOST], confirmBody('slack', 'U0SENDER1', 'abc'))
+        )
+      }
+      expect(first.map(answer => answer.status)).toEqual([400, 400, 400, 429])
+      expect(first[0]!.body).toEqual({ ok: false, error: 'invalid_nonce' })
+      // Witness: the first Host's confirm limiter ran and refused.
+      expect(first[3]!.body).toMatchObject({ code: 'rate_limited' })
+
+      // Another Host in the same window still has its whole confirm limit.
+      const other: Array<{ status: number; body: Record<string, unknown> }> = []
+      for (let call = 0; call < 3; call += 1) {
+        other.push(
+          await confirmThrough(limitedApp, [OTHER_HOST], confirmBody('slack', 'U0SENDER1', 'abc'))
+        )
+      }
+      expect(other.map(answer => answer.status)).toEqual([400, 400, 400])
+      expect(other[0]!.body).toEqual({ ok: false, error: 'invalid_nonce' })
+    } finally {
+      failLimiterStatements = false
+    }
+
+    if (inMemory) {
+      // Witness: the limiter tried PostgreSQL before it counted in memory.
+      expect(statements.some(text => text.includes('rate_limit_buckets'))).toBe(true)
+      expect(await counterOf(`code-confirm-host:${HOST}`)).toBeNull()
+    } else {
+      expect(await counterOf(`code-confirm-host:${HOST}`)).toBe(4)
+      expect(await counterOf(`code-confirm-host:${OTHER_HOST}`)).toBe(3)
+    }
+  })
+
+  it('counts the deliveries claim and the pending resolve of a Host against its resolve limit, not its code-confirm limit', async () => {
+    pinToWindowStart()
+    const limitedApp = limitedRouteApp()
+
+    // A claim without a medium and a pending resolve without a provider
+    // identity are answered 400 once the Host limiter admits them, and 429
+    // when it refuses them.
+    async function claimThrough(host: string) {
+      const res = await request(limitedApp)
+        .get('/workflow-approval-notifications/deliveries')
+        .set('Authorization', `Bearer ${controlToken([host])}`)
+      return { status: res.status, body: res.body as Record<string, unknown> }
+    }
+    async function pendingResolveThrough(host: string) {
+      const res = await request(limitedApp)
+        .post('/workflow-approvals/pending/resolve')
+        .set('Authorization', `Bearer ${controlToken([host])}`)
+        .send({})
+      return { status: res.status, body: res.body as Record<string, unknown> }
+    }
+
+    // The resolve route fills the first Host's resolve limit.
+    expect(await resolveStatuses(limitedApp, 3)).toEqual([400, 400, 400])
+    // Witness: the resolve limit of the first Host is reached.
+    expect(await resolveStatuses(limitedApp, 1)).toEqual([429])
+    const claimRefused = await claimThrough(HOST)
+    expect(claimRefused.status).toBe(429)
+    expect(claimRefused.body).toMatchObject({ code: 'rate_limited' })
+    const pendingRefused = await pendingResolveThrough(HOST)
+    expect(pendingRefused.status).toBe(429)
+    expect(pendingRefused.body).toMatchObject({ code: 'rate_limited' })
+
+    // The code confirms of another Host fill only its code-confirm limit.
+    const confirms: number[] = []
+    for (let call = 0; call < 4; call += 1) {
+      confirms.push(
+        (await confirmThrough(limitedApp, [OTHER_HOST], confirmBody('slack', 'U0SENDER1', 'abc')))
+          .status
+      )
+    }
+    // Witness: the other Host's confirm limiter ran and refused.
+    expect(confirms).toEqual([400, 400, 400, 429])
+    const claimAdmitted = await claimThrough(OTHER_HOST)
+    expect(claimAdmitted.status).not.toBe(429)
+    expect(claimAdmitted).toEqual({
+      status: 400,
+      body: { error: 'unsupported_notification_medium' },
+    })
+    const pendingAdmitted = await pendingResolveThrough(OTHER_HOST)
+    expect(pendingAdmitted.status).not.toBe(429)
+    expect(pendingAdmitted).toEqual({
+      status: 400,
+      body: { error: 'providerIdentity is required' },
     })
   })
 
@@ -564,7 +828,7 @@ describeRealPostgres('Link session confirm guards (real PostgreSQL)', () => {
     )
     const statuses = answers.map(answer => answer.status).sort()
     expect(statuses).toEqual([...Array(ATTEMPTS).fill(404), ...Array(ATTEMPTS).fill(429)])
-    expect(await counterOf(senderKey('slack', 'U0SENDER1'))).toBe(2 * ATTEMPTS)
+    expect(await counterOf(senderKey(HOST, 'slack', 'U0SENDER1'))).toBe(2 * ATTEMPTS)
   })
 
   describe('sessions', () => {

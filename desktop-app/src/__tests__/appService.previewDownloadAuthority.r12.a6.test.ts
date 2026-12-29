@@ -32,7 +32,7 @@ it.each([200, 401])(
     const nextToken = 'synthetic-session-b'
     Object.assign(app, {
       authClient: {
-        googleLogin: vi.fn().mockResolvedValue(testLoginResult(oldToken, user)),
+        passwordLogin: vi.fn().mockResolvedValue(testLoginResult(oldToken, user)),
         switchTeam: vi.fn(async (_token: string, teamId: string) =>
           testTeamSwitchResult(teamId, nextToken)
         ),
@@ -43,7 +43,7 @@ it.each([200, 401])(
         })),
       },
     })
-    const old = await app.googleLogin('synthetic-google-token')
+    const old = await app.passwordLogin('user-a@example.test', 'synthetic-password')
     const started = deferred<ServerResponse>()
     const reads: string[] = []
     const server = createServer((request, reply) => {

@@ -199,6 +199,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
       hostRef: HOST_REF,
       providerChannelIds: channels,
       db: pool!,
+      adapter: null,
     })
   }
 

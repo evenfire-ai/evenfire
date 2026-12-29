@@ -243,13 +243,15 @@ export class ControlApiRebuildModel {
       ) {
         return { status: 200, body: buildRebuildStartResponse({ attempt: rebuild.attempt }) }
       }
-      if (rebuild.attempt >= MAX_ATTEMPTS) {
-        this.finish(rebuild, 'failed', 'attempts_exhausted', null)
-        return this.notActive(rebuild)
-      }
+      // Same order as applyStart: a start the epoch rule rejects answers
+      // stale_epoch without spending the cap; only an accepted start counts.
       const { dbId, seq } = this.ingest
       if (dbId === phase.dbId && seq !== null && phase.epochSeqNumber < seq) {
         return { status: 409, body: buildStaleEpochError(seq) }
+      }
+      if (rebuild.attempt >= MAX_ATTEMPTS) {
+        this.finish(rebuild, 'failed', 'attempts_exhausted', null)
+        return this.notActive(rebuild)
       }
       if (dbId !== phase.dbId || seq === null || phase.epochSeqNumber > seq) {
         this.ingest.adopt(phase.dbId, phase.epochSeqNumber)

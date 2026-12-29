@@ -38,9 +38,9 @@
     },
     {
       "case": "key disabled by an admin removal",
-      "status": 404,
+      "status": 403,
       "body": {
-        "error": "medium_account_not_found"
+        "error": "communication_channel_access_denied"
       }
     },
     {
@@ -51,7 +51,7 @@
       }
     },
     {
-      "case": "new user created with the address of a deleted user",
+      "case": "new user with the address of a deleted user who links with a code",
       "status": 200,
       "body": {
         "userId": "0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d02"

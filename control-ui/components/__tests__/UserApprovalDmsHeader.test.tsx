@@ -1,9 +1,11 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import UserTabPage from '../../app/profile-admin/users/[userId]/[tab]/page'
 import UserDetailsPage from '../../app/profile-admin/users/[userId]/page'
 import * as api from '../../lib/api'
 import * as approvalMediums from '../../lib/workflowApprovalMediums'
+import nextConfig from '../../next.config'
 
 const mocks = vi.hoisted(() => ({
   getApprovalMediums: vi.fn(),
@@ -14,7 +16,10 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('next/navigation', () => ({
-  useParams: () => ({ userId: 'user-1', tab: 'approval-dms' }),
+  notFound: () => {
+    throw new Error('not found')
+  },
+  useParams: () => ({ userId: 'user-1', tab: 'linked-accounts' }),
   useRouter: () => ({ push: mocks.routerPush, replace: mocks.routerReplace }),
 }))
 
@@ -85,29 +90,58 @@ vi.mock('../../lib/workflowApprovalMediums', async importOriginal => {
 
 afterEach(cleanup)
 
-describe('UserDetailsPage Approval DM refresh action', () => {
+describe('linked accounts tab URL', () => {
+  const openTab = (tab: string) => UserTabPage({ params: Promise.resolve({ tab }) })
+
+  it('sends the old tab URL to the tab that the member page serves', async () => {
+    const redirects = await nextConfig.redirects()
+    const old = redirects.filter(
+      (entry: { source: string }) => entry.source === '/users-and-teams/users/:id/approval-dms'
+    )
+
+    expect(old).toEqual([
+      {
+        source: '/users-and-teams/users/:id/approval-dms',
+        destination: '/users-and-teams/users/:id/linked-accounts',
+        permanent: true,
+      },
+    ])
+    await expect(openTab('linked-accounts')).resolves.toBeTruthy()
+    await expect(openTab('approval-dms')).rejects.toThrow('not found')
+  })
+})
+
+describe('UserDetailsPage linked accounts refresh action', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
 
   it('wires the header refresh button to the active panel and its loading state', async () => {
-    let finishFirstLoad!: (value: { items: never[]; identities: never[] }) => void
-    let finishRefresh!: (value: { items: never[]; identities: never[] }) => void
+    let finishFirstLoad!: (value: {
+      items: never[]
+      identities: never[]
+      endedIdentities: never[]
+    }) => void
+    let finishRefresh!: (value: {
+      items: never[]
+      identities: never[]
+      endedIdentities: never[]
+    }) => void
     mocks.getApprovalMediums
       .mockImplementationOnce(() => new Promise(resolve => (finishFirstLoad = resolve)))
       .mockImplementationOnce(() => new Promise(resolve => (finishRefresh = resolve)))
 
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     expect(refresh).toBeDisabled()
-    finishFirstLoad({ items: [], identities: [] })
+    finishFirstLoad({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(refresh)
     expect(mocks.getApprovalMediums).toHaveBeenCalledTimes(2)
     await waitFor(() => expect(refresh).toBeDisabled())
-    finishRefresh({ items: [], identities: [] })
+    finishRefresh({ items: [], identities: [], endedIdentities: [] })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     expect(api.getAdminUserContext).toHaveBeenCalledWith('user-1')
@@ -115,20 +149,47 @@ describe('UserDetailsPage Approval DM refresh action', () => {
   })
 
   it('clears and re-registers the header refresh action when switching tabs', async () => {
-    mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [] })
+    mocks.getApprovalMediums.mockResolvedValue({ items: [], identities: [], endedIdentities: [] })
     render(<UserDetailsPage />)
 
-    const refresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    const refresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     await waitFor(() => expect(refresh).toBeEnabled())
 
     fireEvent.click(screen.getByRole('button', { name: 'Contact' }))
-    expect(screen.queryByRole('button', { name: 'Reload approval DMs' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reload linked accounts' })).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Approval DMs' }))
-    const reloadedRefresh = screen.getByRole('button', { name: 'Reload approval DMs' })
+    fireEvent.click(screen.getByRole('button', { name: 'Linked accounts' }))
+    const reloadedRefresh = screen.getByRole('button', { name: 'Reload linked accounts' })
     await waitFor(() => expect(reloadedRefresh).toBeEnabled())
     fireEvent.click(reloadedRefresh)
 
     await waitFor(() => expect(mocks.getApprovalMediums).toHaveBeenCalledTimes(3))
+  })
+
+  it("names an account without a name of its own by the member's name", async () => {
+    mocks.getApprovalMediums.mockResolvedValue({
+      items: [
+        {
+          id: '00000000-0000-4000-8000-000000000031',
+          userId: 'user-1',
+          medium: 'slack',
+          providerUserId: 'UFIXTURE01',
+          providerWorkspaceId: 'TFIXTURE01',
+          providerChannelId: 'DFIXTURE01',
+          displayName: null,
+          isPreferred: false,
+        },
+      ],
+      identities: [],
+      endedIdentities: [],
+    })
+    render(<UserDetailsPage />)
+
+    const providerAccount = await screen.findByText(/user UFIXTURE01/)
+    const row = providerAccount.closest('tr')
+    await waitFor(() => expect(row?.children[1]).toHaveTextContent(/^Ada Lovelace$/))
+    expect(screen.getByRole('columnheader', { name: 'Account' })).toBe(
+      screen.getAllByRole('columnheader')[1]
+    )
   })
 })

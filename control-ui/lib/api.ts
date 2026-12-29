@@ -5,6 +5,7 @@ import {
   METADATA_READ_CACHE_MAX_ENTRIES,
   METADATA_READ_TTL_MS,
 } from '@constants/readRequests'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
 import type {
   ApiRequestError,
   ApiRequestOptions,
@@ -237,9 +238,9 @@ export function formatApiError(res: Response, text: string): Error {
         ? 'That email is already registered.'
         : detail === 'invalid_invitation'
           ? 'This admin invitation is invalid or expired.'
-          : detail === 'member password must be between 8 and 256 characters'
+          : parsedBody?.code === 'invalid_member_password'
             ? 'Desktop App password must be between 8 and 256 characters.'
-            : detail === 'password must be between 8 and 256 characters'
+            : parsedBody?.code === 'invalid_password'
               ? 'Password must be between 8 and 256 characters.'
               : detail === 'precondition_failed'
                 ? 'This item changed since it was loaded. Reload the page, review the latest state, and try again.'
@@ -247,11 +248,14 @@ export function formatApiError(res: Response, text: string): Error {
                   ? 'Agent access could not be updated because the page did not include its current access state. Reload the page and try again.'
                   : detail === 'deleted_agent_history_limit_exceeded'
                     ? 'Agent access was not updated because the deleted-agent history limit was reached. No existing history was removed. Reload the page, review the current access, and try again.'
-                    : // Exact match is correct HERE: control-ui calls control-api directly,
-                      // so a member-registration 503 arrives as the bare { error: '<code>' }
-                      // body. profile-ui reaches these same codes through external-rest-api,
-                      // whose error middleware wraps any 5xx into { message: '...: <code>' },
-                      // so it must use .includes() instead — the two matchers differ on purpose.
+                    : // Exact match on detail is correct here: control-ui calls control-api
+                      // directly (API_BASE), and control-api's error handler answers a
+                      // member-registration failure with 503 and the body
+                      // { error: '<code>', correlationId }, which has no message field
+                      // (control-api/src/http/errorHandler.ts), so detail is the bare code.
+                      // profile-ui gets the same body through external-rest-api, which
+                      // forwards control-api's status and body, and reads the code in its
+                      // own profile-ui/lib/api.ts.
                       detail === 'member_registration_unavailable'
                       ? "Invitations are unavailable — the member-registration service isn't configured or can't be reached. Check the server logs for details."
                       : detail === 'member_registration_misconfigured'
@@ -412,7 +416,7 @@ async function fetchWithTimeout(
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       if (init.signal?.aborted) throw error
-      throw new Error(REQUEST_TIMED_OUT_MESSAGE)
+      throw Object.assign(new Error(REQUEST_TIMED_OUT_MESSAGE), { code: REQUEST_TIMED_OUT_CODE })
     }
     throw error
   } finally {
@@ -1446,8 +1450,15 @@ export type AdminUserContext = {
   channels: AdminUserChannels
 }
 
-export async function getAdminUsers(q = '') {
-  return apiGet('/api/v1/admin/users', { q }) as Promise<{ items?: AdminUser[] }>
+/**
+ * One page of users matching `q`. With `active`, the server leaves retired
+ * users out before it cuts the page.
+ */
+export async function getAdminUsers(q = '', options: { active?: boolean } = {}) {
+  return apiGet('/api/v1/admin/users', {
+    q,
+    ...(options.active ? { active: 'true' } : {}),
+  }) as Promise<{ items?: AdminUser[] }>
 }
 
 export async function getHostDetailBundle(name: string, options?: ApiRequestOptions) {
@@ -2908,16 +2919,45 @@ export async function getContextTeams(contextId: string) {
   }>
 }
 
-export async function getAgentUsers(agentName: string) {
-  return apiGet(`/api/v1/admin/agents/${encodeURIComponent(agentName)}/users`) as Promise<{
+/**
+ * The users granted an agent directly. `activeMembersWithoutAgent` is the number
+ * of active users without a direct grant; a control-api older than that field
+ * does not send it.
+ */
+export async function getAgentUsers(agentName: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/users`,
+    {},
+    options
+  ) as Promise<{
     items?: AgentUser[]
+    activeMembersWithoutAgent?: number
   }>
 }
 
-export async function getAgentTeams(agentName: string) {
-  return apiGet(`/api/v1/admin/agents/${encodeURIComponent(agentName)}/teams`) as Promise<{
+export async function getAgentTeams(agentName: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/teams`,
+    {},
+    options
+  ) as Promise<{
     items?: AgentTeam[]
   }>
+}
+
+/**
+ * Give an agent to several users and teams in one request. It adds and never
+ * removes: all of them receive the agent, or none does.
+ */
+export async function grantAgentAccess(
+  agentName: string,
+  subjects: { userIds: string[]; teamIds: string[] }
+) {
+  return apiSend(
+    'POST',
+    `/api/v1/admin/agents/${encodeURIComponent(agentName)}/grants`,
+    subjects
+  ) as Promise<{ agentName: string; userIds: string[]; teamIds: string[] }>
 }
 
 /**

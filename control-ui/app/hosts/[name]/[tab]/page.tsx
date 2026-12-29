@@ -12,6 +12,7 @@ export default async function HostTabPage({ params }: HostTabPageProps) {
     'identity',
     'model',
     'connectors',
+    'channels',
     'access',
     'approval-settings',
     'advanced',

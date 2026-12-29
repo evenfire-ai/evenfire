@@ -301,10 +301,10 @@ export class DualConversationStore implements ConversationStore {
     ])
   }
 
-  async persistTurnCancel(conv: Conversation): Promise<void> {
+  async persistTurnCancel(conv: Conversation, pendingRequestId?: string): Promise<void> {
     await Promise.all([
-      Promise.resolve(this.memory.persistTurnCancel(conv)),
-      Promise.resolve(this.sqlite.persistTurnCancel(conv)),
+      Promise.resolve(this.memory.persistTurnCancel(conv, pendingRequestId)),
+      Promise.resolve(this.sqlite.persistTurnCancel(conv, pendingRequestId)),
     ])
   }
 
@@ -380,6 +380,10 @@ export class DualConversationStore implements ConversationStore {
       this.memory.persistApprovalResolved(conv, requestId, decision),
       this.sqlite.persistApprovalResolved(conv, requestId, decision),
     ])
+  }
+
+  async persistDeniedTools(conv: Conversation): Promise<void> {
+    await Promise.all([this.memory.persistDeniedTools(conv), this.sqlite.persistDeniedTools(conv)])
   }
 
   async insertChannelAttachment(

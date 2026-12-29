@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
+import { withdrawalCause } from '../../agent/helperApprovalBroker'
+import { TaskExecutionBudget } from '../../agent/taskExecutionBudget'
 import { config as appConfig } from '../../config'
 import type { ExecutionContext, ToolRegistry } from '../../core/interfaces'
 import { SimpleEventEmitter } from '../../core/orchestration/eventEmitter'
@@ -22,6 +24,7 @@ import type { HelperResult } from '../helperOutcome'
 import { HOST_CAP_TEXT } from '../limits'
 import { helperSurface } from '../runHelper'
 import {
+  type HelperSpawnCards,
   SPAWN_AGENT_DESCRIPTION,
   type SpawnAgentDeps,
   SpawnAgentTool,
@@ -57,6 +60,7 @@ function make(over: Partial<SpawnAgentDeps> = {}) {
     capacity,
     safety: new BasicSafety(),
     parentIterationsLeft: () => 10,
+    cardsApply: () => false,
     startHelper,
     ...over,
   }
@@ -265,7 +269,7 @@ describe('SpawnAgentTool.execute', () => {
 
   it('six running + call of three: two start, third refused, is_error false', async () => {
     const capacity = new HelperCapacity()
-    capacity.admit(6)
+    capacity.admitSlots(6)
     const { tool, startHelper } = make({ capacity })
     const out = await tool.execute(tasks(3), ctx())
     expect(out.is_error).toBe(false)
@@ -278,7 +282,7 @@ describe('SpawnAgentTool.execute', () => {
 
   it('eight running + call of one: host_cap, is_error true, exact text', async () => {
     const capacity = new HelperCapacity()
-    capacity.admit(8)
+    capacity.admitSlots(8)
     const { tool, startHelper } = make({ capacity })
     const out = await tool.execute(tasks(1), ctx())
     expect(out.is_error).toBe(true)
@@ -410,7 +414,7 @@ describe('SpawnAgentTool.execute', () => {
 
   it('invalid entry on a full host -> invalid_task, not host_cap', async () => {
     const capacity = new HelperCapacity()
-    capacity.admit(8)
+    capacity.admitSlots(8)
     const { tool } = make({ capacity })
     const out = await tool.execute({ tasks: [{ task: '  ' }] }, ctx())
     expect(parse(out.content).error?.code).toBe('invalid_task')
@@ -434,9 +438,11 @@ describe('SpawnAgentTool.execute', () => {
     expect(startHelper.mock.calls.map(c => c[1])).toEqual(['1-0', '1-1', '2-0'])
   })
 
-  it('executionTimeoutMs is helper limit + 30 s', () => {
-    const { tool } = make({ config: () => ({ ...ENABLED, helperTimeoutMs: 120_000 }) })
-    expect(tool.executionTimeoutMs()).toBe(150_000)
+  it('executionTimeoutMs is helper limit + 30 s when cards do not apply, and 30 minutes when they do', () => {
+    const config = () => ({ ...ENABLED, helperTimeoutMs: 120_000 })
+    // A fresh tool for each read: a read is kept for the execute call that follows.
+    expect(make({ config }).tool.executionTimeoutMs()).toBe(150_000)
+    expect(make({ config, cardsApply: () => true }).tool.executionTimeoutMs()).toBe(1_800_000)
   })
 
   it('declares the flags the loop relies on', () => {
@@ -493,15 +499,23 @@ describe('SpawnAgentTool.execute', () => {
     )
   })
 
-  it('content is sanitized by the tool itself', async () => {
+  it('content is sanitized by the tool itself, the denied shell commands included', async () => {
     const secret = 'fixture-secret-7f3a91c2d4e6b8'
     const { tool } = make({
       safety: new BasicSafety(() => [{ name: 'FIXTURE_SECRET', value: secret }]),
-      startHelper: async task => result(task.label, { answer: `token ${secret}` }),
+      startHelper: async task =>
+        result(task.label, {
+          answer: `token ${secret}`,
+          denied: [{ tool: 'shell_exec', reason: 'denied', command: `echo ${secret}` }],
+        }),
     })
     const out = await tool.execute(tasks(1), ctx())
     expect(out.content).not.toContain(secret)
     expect(parse(out.content).results).toHaveLength(1)
+    // The entry is still there, its command redacted.
+    expect(parse(out.content).results?.[0]?.denied).toEqual([
+      { tool: 'shell_exec', reason: 'denied', command: expect.stringContaining('echo ') },
+    ])
   })
 
   it('strips attachments from the JSON and returns only generated-artifact attachments', async () => {
@@ -526,6 +540,467 @@ describe('SpawnAgentTool.execute', () => {
     const out = await tool.execute(tasks(1), ctx())
     expect(out.content).not.toContain('attachments')
     expect(out.attachments).toEqual([generated])
+  })
+})
+
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(r => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+
+/** Resolves with the signal's reason once it aborts. */
+function aborted(signal: AbortSignal): Promise<unknown> {
+  if (signal.aborted) return Promise.resolve(signal.reason)
+  return new Promise(resolve =>
+    signal.addEventListener('abort', () => resolve(signal.reason), { once: true })
+  )
+}
+
+/** A card wait as runHelper starts one: the slot given back, the clock paused, the card shown. */
+function openCard(cards: HelperSpawnCards, name = 'Jira search'): void {
+  cards.slot.giveBack()
+  cards.clock.pause()
+  cards.waiting('card', name)
+}
+
+/** A parent clock that records its calls and whether it is paused now. */
+function recordingClock() {
+  const calls: string[] = []
+  let paused = false
+  return {
+    calls,
+    get paused() {
+      return paused
+    },
+    clock: {
+      pause: vi.fn(() => {
+        calls.push('pause')
+        paused = true
+      }),
+      resume: vi.fn(() => {
+        calls.push('resume')
+        paused = false
+      }),
+    },
+  }
+}
+
+/** The spawn as the parent's tool loop runs it: the deadline read, then executeWithTimeout. */
+function runInLoop(tool: SpawnAgentTool, n = 1, parent?: AbortSignal) {
+  const registry: ToolRegistry = {
+    get: name => (name === tool.name() ? tool : null),
+    listDefinitions: () => [],
+    register: vi.fn(),
+  }
+  const safety = new BasicSafety()
+  return executeSingleTool(
+    { id: 'spawn-call', name: tool.name(), arguments: tasks(n) },
+    {
+      toolRegistry: registry,
+      toolOutputProcessor: new DefaultToolOutputProcessor(safety),
+      safety,
+      events: new SimpleEventEmitter(),
+      toolTimeout: 1000,
+      progressReporter: undefined,
+      toolProgressInterval: 0,
+      taskId: 'task-9',
+      ...(parent ? { abortSignal: parent } : {}),
+    }
+  )
+}
+
+describe('SpawnAgentTool with approval cards', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('the Host flips helperApprovalCards off mid-spawn: the spawn keeps its cards and its 30-minute bound; the next spawn hands back', async () => {
+    vi.useFakeTimers()
+    let flag = true
+    // The Host edit lands right after the loop read the deadline, before the
+    // spawn body runs (the authority wrapper awaits a checkpoint in between).
+    const cardsApply = vi.fn(() => {
+      const read = flag
+      flag = false
+      return read
+    })
+    const seen: Array<HelperSpawnCards | undefined> = []
+    const causes: string[] = []
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      seen.push(cards)
+      if (!cards) return result(task.label)
+      openCard(cards)
+      // The card stays open until the spawn's deadline withdraws it.
+      causes.push(withdrawalCause(await aborted(signal)))
+      return result(task.label, { status: 'cancelled', answer: '' })
+    })
+    const { tool } = make({
+      cardsApply,
+      startHelper,
+      config: () => ({ ...ENABLED, helperTimeoutMs: 120_000 }),
+    })
+    let done = false
+    const first = runInLoop(tool).finally(() => {
+      done = true
+    })
+    // Past the stage 1 bound (120 s + 30 s): the spawn is still waiting on its card.
+    await vi.advanceTimersByTimeAsync(150_001)
+    expect(done).toBe(false)
+    await vi.advanceTimersByTimeAsync(1_800_000 - 150_001 - 1)
+    expect(done).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    const out = await first
+    expect(done).toBe(true)
+    expect(out.is_error).toBe(false)
+    expect(seen[0]).toBeDefined()
+    expect(causes).toEqual(['deadline'])
+    expect(out.content).toContain('"status":"cancelled"')
+    // The flag was read once for the whole spawn.
+    expect(cardsApply).toHaveBeenCalledTimes(1)
+
+    // The next spawn reads the flag off: the stage 1 bound, and no cards.
+    expect(tool.executionTimeoutMs()).toBe(150_000)
+    const second = await runInLoop(tool)
+    expect(second.content).toContain('"status":"completed"')
+    expect(seen).toHaveLength(2)
+    expect(seen[1]).toBeUndefined()
+    expect(startHelper.mock.calls[1]).toHaveLength(3)
+  })
+
+  it('a card that settles only when its signal aborts: the spawn returns at the 30-minute deadline', async () => {
+    vi.useFakeTimers()
+    const capacity = new HelperCapacity()
+    const parentClock = recordingClock()
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      openCard(cards!)
+      await aborted(signal)
+      return result(task.label, { status: 'cancelled', answer: '' })
+    })
+    const { tool } = make({
+      capacity,
+      cardsApply: () => true,
+      parentClock: parentClock.clock,
+      startHelper,
+    })
+    let done = false
+    const pending = runInLoop(tool, 2).finally(() => {
+      done = true
+    })
+    await vi.advanceTimersByTimeAsync(1_800_000 - 1)
+    expect(done).toBe(false)
+    // Every helper waits on a card, so the parent's clock is paused.
+    expect(parentClock.paused).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    const out = await pending
+    expect(done).toBe(true)
+    expect(out.content.match(/"status":"cancelled"/g)).toHaveLength(2)
+    expect(capacity.running).toBe(0)
+    expect(parentClock.paused).toBe(false)
+  })
+
+  it('a helper cancelled while its slot is given back releases nothing; the peak stays exact', async () => {
+    const capacity = new HelperCapacity()
+    capacity.admitSlots(6)
+    const parent = new AbortController()
+    const gaveBack = deferred()
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      if (task.index === 0) {
+        openCard(cards!)
+        gaveBack.resolve()
+        await aborted(signal)
+        // As runHelper does: the retake is refused because the signal aborted.
+        cards!.waiting('slot')
+        await expect(cards!.slot.retake(signal)).rejects.toBeDefined()
+        return result(task.label, { status: 'cancelled', answer: '' })
+      }
+      await aborted(signal)
+      return result(task.label, { status: 'cancelled', answer: '' })
+    })
+    const { tool } = make({ capacity, cardsApply: () => true, startHelper })
+    const pending = tool.execute(tasks(2), ctx({ signal: parent.signal }))
+    await gaveBack.promise
+    expect(capacity.running).toBe(7)
+    // Another spawn takes the slot the waiting helper gave back.
+    expect(capacity.admitSlots(1)).toHaveLength(1)
+    expect(capacity.running).toBe(8)
+    parent.abort()
+    await pending
+    // Only the running sibling freed a slot.
+    expect(capacity.running).toBe(7)
+    expect(capacity.admitSlots(2)).toHaveLength(1)
+    expect(capacity.running).toBe(8)
+  })
+
+  it('one helper waits on a card while a sibling runs past the parent limit: the parent clock never pauses, and the limit hits', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const budget = new TaskExecutionBudget(60_000, 40, () => Date.now())
+    budget.start(controller)
+    const pause = vi.fn(() => budget.pauseClock())
+    const resume = vi.fn(() => budget.resumeClock(controller))
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      if (task.index === 0) openCard(cards!)
+      // Helper 0 waits on its card; helper 1 keeps running.
+      await aborted(signal)
+      return result(task.label, { status: 'cancelled', answer: '' })
+    })
+    const { tool } = make({
+      cardsApply: () => true,
+      parentClock: { pause, resume },
+      startHelper,
+    })
+    const pending = tool.execute(tasks(2), ctx({ signal: controller.signal }))
+    await vi.advanceTimersByTimeAsync(60_000)
+    const hit = controller.signal.aborted
+    // Settle the spawn either way, so a failure reports instead of hanging.
+    if (!hit) controller.abort()
+    await pending
+    expect(pause).not.toHaveBeenCalled()
+    expect(hit).toBe(true)
+    expect(controller.signal.reason).toMatchObject({ code: 'TASK_DURATION_LIMIT' })
+  })
+
+  it('when every helper waits the parent clock pauses, and it runs again as soon as one runs', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const budget = new TaskExecutionBudget(60_000, 40, () => Date.now())
+    budget.start(controller)
+    const pause = vi.fn(() => budget.pauseClock())
+    const resume = vi.fn(() => budget.resumeClock(controller))
+    const decided = [deferred(), deferred()]
+    const finish = deferred()
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      if (task.index === 0) openCard(cards!)
+      else {
+        cards!.slot.giveBack()
+        cards!.clock.pause()
+        cards!.waiting('queued', 'Jira create issue')
+      }
+      await decided[task.index]!.promise
+      cards!.waiting('slot')
+      await cards!.slot.retake(signal)
+      cards!.clock.resume()
+      cards!.waiting('running')
+      await finish.promise
+      return result(task.label)
+    })
+    const { tool } = make({
+      cardsApply: () => true,
+      parentClock: { pause, resume },
+      startHelper,
+    })
+    const pending = tool.execute(tasks(2), ctx({ signal: controller.signal }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(pause).toHaveBeenCalledTimes(1)
+    expect(resume).not.toHaveBeenCalled()
+    // Paused time does not count toward the parent's limit.
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(controller.signal.aborted).toBe(false)
+    expect(budget.remainingDurationMs).toBe(60_000)
+
+    decided[0]!.resolve()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(resume).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(budget.remainingDurationMs).toBe(50_000)
+
+    decided[1]!.resolve()
+    finish.resolve()
+    await pending
+    expect(pause).toHaveBeenCalledTimes(1)
+    expect(resume).toHaveBeenCalledTimes(1)
+    expect(controller.signal.aborted).toBe(false)
+  })
+
+  it('a sibling that completes while a card is open pauses the parent clock when it settles', async () => {
+    const parentClock = recordingClock()
+    const cardShown = deferred()
+    const siblingMayFinish = deferred()
+    const decided = deferred()
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      if (task.index === 1) {
+        await siblingMayFinish.promise
+        return result(task.label)
+      }
+      openCard(cards!)
+      cardShown.resolve()
+      await decided.promise
+      cards!.waiting('slot')
+      await cards!.slot.retake(signal)
+      cards!.clock.resume()
+      cards!.waiting('running')
+      return result(task.label)
+    })
+    // The progress line comes after the helper's settle, so it reads the
+    // clock as the settle left it.
+    let pausedAtSiblingLine: boolean | undefined
+    const onOutput = vi.fn((line: string) => {
+      if (line === '2 helper-2  completed\n') pausedAtSiblingLine = parentClock.paused
+    })
+    const { tool } = make({
+      cardsApply: () => true,
+      parentClock: parentClock.clock,
+      startHelper,
+    })
+    const pending = tool.execute(tasks(2), ctx({ onOutput }))
+    await cardShown.promise
+    // Helper 1 waits on its card while helper 2 runs: the clock runs.
+    expect(parentClock.calls).toEqual([])
+    siblingMayFinish.resolve()
+    await vi.waitFor(() => expect(pausedAtSiblingLine).toBeDefined())
+    // Helper 2 settled and no helper runs: its settle paused the clock.
+    expect(pausedAtSiblingLine).toBe(true)
+    expect(parentClock.calls).toEqual(['pause'])
+    decided.resolve()
+    const out = await pending
+    expect(out.content.match(/"status":"completed"/g)).toHaveLength(2)
+    expect(parentClock.calls).toEqual(['pause', 'resume'])
+  })
+
+  it('a settled helper no longer counts: one that ends on a refused slot retake leaves the parent clock running before the spawn returns', async () => {
+    const capacity = new HelperCapacity(2)
+    const parentClock = recordingClock()
+    const parent = new AbortController()
+    const firstDone = deferred()
+    const cardShown = deferred()
+    const cardDecided = deferred()
+    const retaking = deferred()
+    const startHelper = vi.fn<Start>(async (task, _key, { signal }, cards) => {
+      if (task.index === 1) return result(task.label)
+      await firstDone.promise
+      openCard(cards!)
+      cardShown.resolve()
+      await cardDecided.promise
+      cards!.waiting('slot')
+      const retake = cards!.slot.retake(signal)
+      retaking.resolve()
+      try {
+        await retake
+      } catch {
+        // As runHelper does when the retake is refused: the helper ends with
+        // 'slot' as the last state it reported.
+        return result(task.label, { status: 'cancelled', answer: '' })
+      }
+      return result(task.label)
+    })
+    let pausedAtLastLine: boolean | undefined
+    const onOutput = vi.fn((line: string) => {
+      if (line === '2 helper-2  completed\n') firstDone.resolve()
+      if (line === '1 helper-1  cancelled\n') pausedAtLastLine = parentClock.paused
+    })
+    const { tool } = make({
+      capacity,
+      cardsApply: () => true,
+      parentClock: parentClock.clock,
+      startHelper,
+    })
+    const pending = tool.execute(tasks(2), ctx({ onOutput, signal: parent.signal }))
+    await cardShown.promise
+    // Helper 2 has settled and helper 1 waits on its card: no helper runs.
+    expect(parentClock.calls).toEqual(['pause'])
+    // The Host fills up while the card is open, so the retake waits.
+    expect(capacity.admitSlots(2)).toHaveLength(2)
+    cardDecided.resolve()
+    await retaking.promise
+    parent.abort()
+    await pending
+    expect(pausedAtLastLine).toBe(false)
+    expect(parentClock.calls).toEqual(['pause', 'resume'])
+  })
+
+  it('every exit from the spawn leaves the parent clock running', async () => {
+    const scenarios: Array<{
+      name: string
+      run: (cards: HelperSpawnCards, signal: AbortSignal) => Promise<HelperResult>
+    }> = [
+      {
+        name: 'the parent aborts while every helper waits',
+        run: async (cards, signal) => {
+          openCard(cards)
+          await aborted(signal)
+          cards.waiting('slot')
+          return result('x', { status: 'cancelled', answer: '' })
+        },
+      },
+      {
+        name: 'a helper throws while it waits on a card',
+        run: async cards => {
+          openCard(cards)
+          throw new Error('card request failed')
+        },
+      },
+    ]
+    for (const scenario of scenarios) {
+      const parentClock = recordingClock()
+      const parent = new AbortController()
+      const capacity = new HelperCapacity()
+      const { tool } = make({
+        capacity,
+        cardsApply: () => true,
+        parentClock: parentClock.clock,
+        startHelper: async (_task, _key, { signal }, cards) => scenario.run(cards!, signal),
+      })
+      const pending = tool.execute(tasks(2), ctx({ signal: parent.signal }))
+      await new Promise(resolve => setTimeout(resolve, 0))
+      parent.abort()
+      await pending
+      expect(parentClock.paused, scenario.name).toBe(false)
+      expect(parentClock.calls.filter(c => c === 'pause').length, scenario.name).toBe(
+        parentClock.calls.filter(c => c === 'resume').length
+      )
+      expect(capacity.running, scenario.name).toBe(0)
+    }
+  })
+
+  it('the waiting and queued lines appear, with the call display name', async () => {
+    const startHelper = vi.fn<Start>(async (task, _key, _signals, cards) => {
+      cards!.waiting('queued', 'Jira create issue')
+      cards!.waiting('card', 'Jira create issue')
+      cards!.waiting('slot')
+      cards!.waiting('running')
+      return result(task.label)
+    })
+    const { tool } = make({ cardsApply: () => true, startHelper })
+    const c = ctx()
+    await tool.execute({ tasks: [{ task: 'a', label: 'jira' }] }, c)
+    const lines = (c.onOutput as ReturnType<typeof vi.fn>).mock.calls.map(call => call[0])
+    expect(lines).toEqual([
+      '1 jira  running\n',
+      '1 jira  queued for you: Jira create issue\n',
+      '1 jira  waiting for you: Jira create issue\n',
+      '1 jira  completed\n',
+    ])
+  })
+
+  it('one spawn-local denial set per spawn, shared by its helpers; each helper has its own denied list, slot and clock', async () => {
+    const seen: HelperSpawnCards[] = []
+    const startHelper = vi.fn<Start>(async (task, _key, _signals, cards) => {
+      seen.push(cards!)
+      return result(task.label)
+    })
+    const { tool } = make({ cardsApply: () => true, startHelper })
+    await tool.execute(tasks(2), ctx())
+    await tool.execute(tasks(1), ctx())
+    expect(seen).toHaveLength(3)
+    expect(seen[0]!.spawnDenials).toBe(seen[1]!.spawnDenials)
+    expect(seen[2]!.spawnDenials).not.toBe(seen[0]!.spawnDenials)
+    expect(seen[0]!.denied).not.toBe(seen[1]!.denied)
+    expect(seen[0]!.slot).not.toBe(seen[1]!.slot)
+    expect(seen[0]!.clock).not.toBe(seen[1]!.clock)
+  })
+
+  it('without cards no helper gets them, and a spawn body reached with no deadline read reads the flag itself', async () => {
+    const off = make()
+    await off.tool.execute(tasks(1), ctx())
+    expect(off.startHelper.mock.calls[0]).toHaveLength(3)
+    const cardsApply = vi.fn(() => true)
+    const on = make({ cardsApply })
+    await on.tool.execute(tasks(1), ctx())
+    expect(cardsApply).toHaveBeenCalledTimes(1)
+    expect(on.startHelper.mock.calls[0]?.[3]).toBeDefined()
   })
 })
 

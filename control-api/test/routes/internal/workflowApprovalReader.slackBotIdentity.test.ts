@@ -34,6 +34,14 @@ const THREAD_STATE_BODY_FIXTURE = new URL(
   '../../fixtures/verify-signature-slack-success-body-thread-state.json',
   import.meta.url
 )
+const THREAD_STATE_SOLE_BODY_FIXTURE = new URL(
+  '../../fixtures/verify-signature-slack-success-body-thread-state-sole.json',
+  import.meta.url
+)
+const THREAD_STATE_SHARED_BODY_FIXTURE = new URL(
+  '../../fixtures/verify-signature-slack-success-body-thread-state-shared.json',
+  import.meta.url
+)
 const NO_IDENTITY_BODY_FIXTURE = new URL(
   '../../fixtures/verify-signature-slack-success-body-no-identity.json',
   import.meta.url
@@ -574,6 +582,54 @@ describe('verify-signature reads the target bot identity with auth.test when req
     )
     expect(authTestRequests()).toHaveLength(1)
   })
+
+  it.each([
+    {
+      state: 'sole',
+      rows: [{ communication_channel_ref: 'channels/slack-app', shared: false }],
+      fixture: THREAD_STATE_SOLE_BODY_FIXTURE,
+    },
+    {
+      state: 'shared',
+      rows: [{ communication_channel_ref: 'channels/slack-app', shared: true }],
+      fixture: THREAD_STATE_SHARED_BODY_FIXTURE,
+    },
+  ])(
+    'the required request body is answered with the $state thread-state body',
+    async ({ rows, fixture }) => {
+      const targetId = await seedSlackTarget(gateway)
+      fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
+      const query = vi.mocked(pool.query)
+      query.mockReset()
+      query.mockResolvedValue({ rows } as never)
+      const requestFixture = JSON.parse(readFileSync(REQUIRED_REQUEST_FIXTURE, 'utf8')) as Record<
+        string,
+        unknown
+      >
+      const rawBody = Buffer.from(String(requestFixture.rawBodyBase64), 'base64')
+      const timestamp = `${Math.floor(Date.now() / 1000)}`
+
+      const res = await request(app)
+        .post(
+          `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+            targetId
+          )}/verify-signature`
+        )
+        .set('authorization', `Bearer ${READER_TOKEN}`)
+        .set('x-service-token', 'workflow-approval-reader')
+        .send({
+          ...requestFixture,
+          timestamp,
+          signature: slackSignature(SIGNING_SECRET, timestamp, rawBody),
+        })
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual(JSON.parse(readFileSync(fixture, 'utf8')))
+      // Witness: the route read the participation table once and the bot identity once.
+      expect(query).toHaveBeenCalledTimes(1)
+      expect(authTestRequests()).toHaveLength(1)
+    }
+  )
 
   it("a request without botIdentity is the dev reader's", async () => {
     const targetId = await seedSlackTarget(gateway)

@@ -389,3 +389,337 @@ describe('run settle warning', () => {
     expect(processor.activeCount).toBe(0)
   })
 })
+
+describe('task-owned session lock and the mid-turn move', () => {
+  let warn: MockInstance<typeof logger.warn>
+  let error: MockInstance<typeof logger.error>
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined)
+    error = vi.spyOn(logger, 'error').mockImplementation(() => undefined)
+  })
+  afterEach(() => {
+    warn.mockRestore()
+    error.mockRestore()
+    vi.useRealTimers()
+  })
+
+  /** Lets settled runs reach the processor's settle handlers. */
+  const flush = (): Promise<void> => vi.advanceTimersByTimeAsync(0).then(() => undefined)
+
+  /** A processor whose runs settle only when the test settles them. */
+  function lockHarness(maxConcurrent = 3) {
+    const lifecycle = new TaskLifecycle()
+    const started: string[] = []
+    const runs = new Map<
+      string,
+      { resolve: (suspended: boolean) => void; reject: (err: unknown) => void }
+    >()
+    const processor = new SessionProcessor({
+      maxConcurrent,
+      lifecycle,
+      executor: task =>
+        new Promise<boolean>((resolve, reject) => {
+          started.push(task.id)
+          runs.set(task.id, { resolve, reject })
+        }),
+    })
+    const send = (sessionKey: string, id: string): void => {
+      const task = createTask(id)
+      lifecycle.register(task)
+      processor.enqueue(sessionKey, task)
+    }
+    const run = (id: string) => {
+      const entry = runs.get(id)
+      if (!entry) throw new Error(`task ${id} never started`)
+      return entry
+    }
+    const settle = async (id: string, suspended: boolean): Promise<void> => {
+      run(id).resolve(suspended)
+      await flush()
+    }
+    const fail = async (id: string, err: Error): Promise<void> => {
+      run(id).reject(err)
+      await flush()
+    }
+    return { lifecycle, started, processor, send, settle, fail }
+  }
+
+  function lockState(processor: SessionProcessor) {
+    const internals = processor as unknown as {
+      activeSessions: Set<string>
+      suspendedSessions: Set<string>
+      sessionOwners: Map<string, string>
+      helperMovedSessions: Set<string>
+    }
+    return {
+      active: [...internals.activeSessions],
+      suspended: [...internals.suspendedSessions],
+      owners: Object.fromEntries(internals.sessionOwners),
+      moved: [...internals.helperMovedSessions],
+    }
+  }
+
+  const unlocked = { active: [], suspended: [], owners: {}, moved: [] }
+
+  it('ordinary turn (guard): the completion release runs before the settle, and the settle frees the key once', async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    h.send('A', 't2')
+    h.send('A', 't3')
+    expect(h.started).toEqual(['t1'])
+
+    // onComplete releases before executor(task) settles.
+    h.processor.releaseSuspendedSession('A', 't1')
+    await flush()
+    expect(h.started).toEqual(['t1'])
+    expect(h.processor.activeCount).toBe(1)
+
+    await h.settle('t1', false)
+    expect(h.started).toEqual(['t1', 't2'])
+    expect(h.processor.activeCount).toBe(1)
+
+    // A repeated release of the ended turn (handleDenial after onComplete).
+    h.processor.releaseSuspendedSession('A', 't1')
+    await flush()
+    expect(h.started).toEqual(['t1', 't2'])
+
+    await h.settle('t2', false)
+    expect(h.started).toEqual(['t1', 't2', 't3'])
+    await h.settle('t3', false)
+    expect(h.processor.activeCount).toBe(0)
+    expect(h.processor.pendingSessionCount).toBe(0)
+  })
+
+  it('race: the completion release of a moved turn frees nothing, and its settle starts message 2 only', async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    expect(h.processor.moveRunningToSuspended('A', 't1')).toBe(true)
+    expect(h.processor.activeCount).toBe(0)
+    h.send('A', 't2')
+    h.send('A', 't3')
+    expect(h.started).toEqual(['t1'])
+
+    h.processor.releaseSuspendedSession('A', 't1')
+    await flush()
+    expect(h.started).toEqual(['t1'])
+    expect(h.processor.activeCount).toBe(0)
+    expect(lockState(h.processor)).toEqual({
+      active: [],
+      suspended: ['A'],
+      owners: { A: 't1' },
+      moved: ['A'],
+    })
+
+    await h.settle('t1', false)
+    expect(h.started).toEqual(['t1', 't2'])
+    expect(h.processor.activeCount).toBe(1)
+
+    h.processor.releaseSuspendedSession('A', 't1')
+    await flush()
+    expect(h.started).toEqual(['t1', 't2'])
+    expect(h.processor.activeCount).toBe(1)
+
+    await h.settle('t2', false)
+    expect(h.started).toEqual(['t1', 't2', 't3'])
+    expect(h.processor.activeCount).toBe(1)
+    await h.settle('t3', false)
+    expect(h.processor.activeCount).toBe(0)
+    expect(lockState(h.processor)).toEqual(unlocked)
+  })
+
+  it("helper card, then the parent's own card: the key stays suspended until task 1's later release", async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    expect(h.processor.moveRunningToSuspended('A', 't1')).toBe(true)
+    h.send('A', 't2')
+
+    // The parent shows its own card in the same turn: the run returns suspended.
+    await h.settle('t1', true)
+    expect(h.started).toEqual(['t1'])
+    expect(h.processor.activeCount).toBe(0)
+    expect(lockState(h.processor)).toEqual({
+      active: [],
+      suspended: ['A'],
+      owners: { A: 't1' },
+      moved: [],
+    })
+
+    // The approval resolves and the resumed turn ends: message 2 starts exactly then.
+    h.processor.releaseSuspendedSession('A', 't1')
+    expect(h.started).toEqual(['t1', 't2'])
+    expect(h.processor.activeCount).toBe(1)
+    await h.settle('t2', false)
+    expect(lockState(h.processor)).toEqual(unlocked)
+  })
+
+  it('resumed turn: the move returns false, and the ordinary release frees the key once', async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    h.send('A', 't2')
+    h.send('A', 't3')
+    await h.settle('t1', true)
+    expect(h.processor.activeCount).toBe(0)
+
+    // A helper card on the resumed turn: the key is already suspended.
+    expect(h.processor.moveRunningToSuspended('A', 't1')).toBe(false)
+    expect(lockState(h.processor)).toEqual({
+      active: [],
+      suspended: ['A'],
+      owners: { A: 't1' },
+      moved: [],
+    })
+
+    h.processor.releaseSuspendedSession('A', 't1')
+    expect(h.started).toEqual(['t1', 't2'])
+    expect(h.processor.activeCount).toBe(1)
+    h.processor.releaseSuspendedSession('A', 't1')
+    await flush()
+    expect(h.started).toEqual(['t1', 't2'])
+
+    await h.settle('t2', false)
+    expect(h.started).toEqual(['t1', 't2', 't3'])
+    await h.settle('t3', false)
+    expect(lockState(h.processor)).toEqual(unlocked)
+  })
+
+  it('the move frees a slot: at maxConcurrent 1, moving A starts the message queued on chat B', async () => {
+    const h = lockHarness(1)
+    h.send('A', 'a1')
+    h.send('B', 'b1')
+    expect(h.started).toEqual(['a1'])
+    expect(h.processor.pendingSessionCount).toBe(1)
+
+    const moved = h.processor.moveRunningToSuspended('A', 'a1')
+    expect(h.started).toEqual(['a1', 'b1'])
+    expect(moved).toBe(true)
+    expect(h.processor.activeCount).toBe(1)
+
+    // A stays locked for its own chat while its turn runs outside the count.
+    h.send('A', 'a2')
+    await h.settle('a1', false)
+    expect(h.started).toEqual(['a1', 'b1'])
+    expect(h.processor.activeCount).toBe(1)
+    await h.settle('b1', false)
+    expect(h.started).toEqual(['a1', 'b1', 'a2'])
+    await h.settle('a2', false)
+    expect(lockState(h.processor)).toEqual(unlocked)
+  })
+
+  it.each(['resolves', 'rejects'] as const)(
+    'cancel while moved: the run that %s after the cancel frees A once',
+    async outcome => {
+      const h = lockHarness()
+      h.send('A', 't1')
+      expect(h.processor.moveRunningToSuspended('A', 't1')).toBe(true)
+      h.send('A', 't2')
+      h.send('A', 't3')
+
+      h.lifecycle.transition('t1', 'cancelled', 'user_requested')
+      // The aborted run's completion or failure callback releases first.
+      h.processor.releaseSuspendedSession('A', 't1')
+      await flush()
+      expect(h.started).toEqual(['t1'])
+
+      if (outcome === 'resolves') await h.settle('t1', false)
+      else await h.fail('t1', new Error('aborted'))
+      expect(h.started).toEqual(['t1', 't2'])
+      expect(h.processor.activeCount).toBe(1)
+      expect(lockState(h.processor)).toEqual({
+        active: ['A'],
+        suspended: [],
+        owners: { A: 't2' },
+        moved: [],
+      })
+
+      await h.settle('t2', false)
+      expect(h.started).toEqual(['t1', 't2', 't3'])
+      await h.settle('t3', false)
+      expect(lockState(h.processor)).toEqual(unlocked)
+    }
+  )
+
+  it('non-owner release: a late release of the previous turn leaves the next turn suspended', async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    h.send('A', 't2')
+    h.send('A', 't3')
+    await h.settle('t1', true)
+    h.processor.releaseSuspendedSession('A', 't1')
+    expect(h.started).toEqual(['t1', 't2'])
+    // Message 2 shows its own card.
+    await h.settle('t2', true)
+
+    h.processor.releaseSuspendedSession('A', 't1')
+    await flush()
+    expect(h.started).toEqual(['t1', 't2'])
+    expect(h.processor.activeCount).toBe(0)
+
+    h.processor.releaseSuspendedSession('A', 't2')
+    expect(h.started).toEqual(['t1', 't2', 't3'])
+  })
+
+  it('a release without a task id skips the owner check, but a moved key still ignores it', async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    h.send('A', 't2')
+    h.send('A', 't3')
+    await h.settle('t1', true)
+
+    h.processor.releaseSuspendedSession('A')
+    expect(h.started).toEqual(['t1', 't2'])
+
+    expect(h.processor.moveRunningToSuspended('A', 't2')).toBe(true)
+    h.processor.releaseSuspendedSession('A')
+    await flush()
+    expect(h.started).toEqual(['t1', 't2'])
+
+    await h.settle('t2', false)
+    expect(h.started).toEqual(['t1', 't2', 't3'])
+  })
+
+  it('non-owner settle: a run whose key another task holds changes no lock', async () => {
+    const h = lockHarness()
+    h.send('A', 't1')
+    h.send('A', 't2')
+    // The lock has passed to another task while t1 still runs.
+    ;(h.processor as unknown as { sessionOwners: Map<string, string> }).sessionOwners.set(
+      'A',
+      'other'
+    )
+
+    await h.settle('t1', false)
+    expect(h.started).toEqual(['t1'])
+    expect(h.processor.activeCount).toBe(1)
+    expect(lockState(h.processor)).toEqual({
+      active: ['A'],
+      suspended: [],
+      owners: { A: 'other' },
+      moved: [],
+    })
+    expect(warn).toHaveBeenCalledWith(
+      { taskId: 't1' },
+      'Run settled for a session lock another task holds; lock left unchanged'
+    )
+  })
+
+  it('a task:suspended listener that throws does not settle the key a second time (guard)', async () => {
+    const h = lockHarness()
+    const failed: string[] = []
+    h.processor.on('task:failed', ({ task }: { task: Task }) => failed.push(task.id))
+    h.processor.once('task:suspended', () => {
+      throw new Error('listener failure')
+    })
+    h.send('A', 't1')
+    h.send('A', 't2')
+
+    await h.settle('t1', true)
+    expect(failed).toEqual(['t1'])
+    expect(h.started).toEqual(['t1'])
+    expect(h.processor.activeCount).toBe(0)
+
+    h.processor.releaseSuspendedSession('A', 't1')
+    expect(h.started).toEqual(['t1', 't2'])
+  })
+})

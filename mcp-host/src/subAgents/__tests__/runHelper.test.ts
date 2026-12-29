@@ -98,6 +98,7 @@ function makeLoop(setup: Setup) {
       get: (n: string) => (resolvable.has(n) ? (spies.get(n) ?? null) : null),
     },
     iterationsUsed: () => used,
+    correlateApproval: () => {},
   }
   const lastMessages = () => {
     const calls = [
@@ -554,6 +555,7 @@ describe('runHelper telemetry', () => {
       helper_key: 'h1',
       status: 'completed',
       needs_approval_count: 1,
+      denied_count: 0,
     })
     expect(typeof events[1].duration_ms).toBe('number')
     const dump = JSON.stringify(
