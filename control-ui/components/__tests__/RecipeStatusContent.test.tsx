@@ -384,6 +384,8 @@ describe('RecipeStatusContent — auto-refresh', () => {
 
 // ─── Failure analysis ─────────────────────────────────────────────────────────
 describe('RecipeStatusContent — failure analysis', () => {
+  const debugCommands = () => screen.getByText(/^kubectl /).textContent?.split('\n')
+
   it.each([
     'spec.workloads[1].env[DB_MODE].value: Unresolved template reference: "computed.db_mode"',
     'fetch failed: ECONNREFUSED',
@@ -403,9 +405,29 @@ describe('RecipeStatusContent — failure analysis', () => {
     expect(
       screen.getByText('Check the coordinator and mcp-host logs for the full error trace.')
     ).toBeInTheDocument()
-    expect(
-      screen.getByText(/describe pod -n sandbox-recipes -l recipe=test-recipe/)
-    ).toBeInTheDocument()
+    expect(debugCommands()).toEqual([
+      'kubectl --context=<context> -n sandbox-recipes get workflowrecipe -l clerum.io/parent-recipe=test-recipe --sort-by=.metadata.creationTimestamp',
+      'kubectl --context=<context> -n sandbox-recipes get workflowrecipe <run-recipe> -o yaml',
+      'kubectl --context=<context> -n sandbox-recipes logs -l clerum.io/recipe=<run-recipe> --tail=100',
+      'kubectl --context=<context> -n sandbox-recipes describe pod -l clerum.io/recipe=<run-recipe>',
+    ])
+    expect(screen.getByText(/^Replace <run-recipe> with the last recipe/)).toBeInTheDocument()
+  })
+
+  it('names the recipe of the run in the debug commands of a run', async () => {
+    mockGetRecipe.mockResolvedValue({
+      metadata: { name: 'test-recipe-abcd1234' },
+      status: { workflowExecution: { phase: 'failed', message: 'boom' } },
+    })
+    render(<RecipeStatusContent {...DEFAULT_PROPS} runId="ABCD1234-aaaa-bbbb-cccc-dddddddddddd" />)
+
+    expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
+    expect(debugCommands()).toEqual([
+      'kubectl --context=<context> -n sandbox-recipes get workflowrecipe test-recipe-abcd1234 -o yaml',
+      'kubectl --context=<context> -n sandbox-recipes logs -l clerum.io/recipe=test-recipe-abcd1234 --tail=100',
+      'kubectl --context=<context> -n sandbox-recipes describe pod -l clerum.io/recipe=test-recipe-abcd1234',
+    ])
+    expect(screen.queryByText(/Replace <run-recipe>/)).not.toBeInTheDocument()
   })
 
   it('shows failure analysis with copy button for debug commands', async () => {

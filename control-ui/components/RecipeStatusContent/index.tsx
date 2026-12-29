@@ -725,8 +725,24 @@ function formatElapsed(startedAt?: string): string {
   return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`
 }
 
-function failureDebugCommands(recipeName: string): string {
-  return `kubectl --context=<context> logs -n sandbox-recipes -l recipe=${recipeName} --tail=100\nkubectl --context=<context> describe pod -n sandbox-recipes -l recipe=${recipeName}`
+/**
+ * Pods carry the name of the recipe created for the run, not of its parent.
+ * Without a run, `/status` answers for the latest one but does not name it, so
+ * the commands list the runs and leave a placeholder.
+ */
+function failureDebugCommands(recipeName: string, runRecipeName: string | null): string {
+  const kubectl = (command: string) => `kubectl --context=<context> -n sandbox-recipes ${command}`
+  const target = runRecipeName ?? '<run-recipe>'
+  const inspectTarget = [
+    kubectl(`get workflowrecipe ${target} -o yaml`),
+    kubectl(`logs -l clerum.io/recipe=${target} --tail=100`),
+    kubectl(`describe pod -l clerum.io/recipe=${target}`),
+  ]
+  if (runRecipeName) return inspectTarget.join('\n')
+  const listRuns = kubectl(
+    `get workflowrecipe -l clerum.io/parent-recipe=${recipeName} --sort-by=.metadata.creationTimestamp`
+  )
+  return [listRuns, ...inspectTarget].join('\n')
 }
 
 function formatDuration(startedAt?: string, completedAt?: string): string | null {
@@ -932,7 +948,7 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
   const hasFailed = wfExecution?.phase === 'failed' || phase?.trim().toLowerCase() === 'failed'
   const failedStep = steps?.find(step => step.phase === 'failed')
   const hasFailureDetail = Boolean(message || failedStep?.error || failedStep?.output)
-  const debugCommands = hasFailed && hasFailureDetail ? failureDebugCommands(name) : null
+  const debugCommands = hasFailed && hasFailureDetail ? failureDebugCommands(name, childName) : null
   const crdArtifacts = status?.artifacts as ArtifactInfo[] | undefined
   const artifacts = crdArtifacts ?? extractArtifactsFromSteps(steps)
 
@@ -1484,6 +1500,12 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
                 <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
                   Check the coordinator and mcp-host logs for the full error trace.
                 </p>
+                {!childName && (
+                  <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
+                    Replace &lt;run-recipe&gt; with the last recipe the first command lists, or with{' '}
+                    {name} if it lists none.
+                  </p>
+                )}
                 <div>
                   <div
                     style={{
