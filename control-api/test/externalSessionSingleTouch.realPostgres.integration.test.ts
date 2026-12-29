@@ -156,12 +156,6 @@ describeRealPostgres('external-session touch ownership on real PostgreSQL', () =
       enforceMinimumClient: false,
     }
 
-    // The renewal route authenticates with purpose 'renew' and then renews.
-    const authentication = await authenticateExternalUserSession(issued.token, {
-      purpose: 'renew',
-      policy,
-    })
-    expect(authentication).toMatchObject({ status: 'authenticated', contract: 'v2' })
     const renewal = await renewExternalUserSession(issued.token, { policy })
     expect(renewal.status).toBe('renewed')
 

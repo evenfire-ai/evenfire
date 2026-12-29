@@ -15,6 +15,7 @@ import {
   USER_SESSION_V2_TTL_SECONDS,
   signUserSessionV2Token,
   verifyUserSessionV2Token,
+  verifyUserSessionV2TokenIgnoringExpiry,
 } from '../src/utils/auth/userSessionV2Token.js'
 
 const input = {
@@ -61,6 +62,7 @@ describe('user-session v2 token contract', () => {
       })
 
     const wrongAudience = sign(input, { audience: 'profile-ui' })
+    const wrongIssuer = sign({ ...input, ver: 2, typ: 'user_session' }, { issuer: 'other' })
     const wrongType = sign({ ...input, ver: 2, typ: 'service' })
     const wrongVersion = sign({ ...input, ver: 3, typ: 'user_session' })
     const forbiddenClaim = sign({ ...input, ver: 2, typ: 'user_session', role: 'admin' })
@@ -77,7 +79,8 @@ describe('user-session v2 token contract', () => {
         expiresIn: USER_SESSION_V2_TTL_SECONDS,
       }
     )
-    const expired = signUserSessionV2Token(input, Math.floor(Date.now() / 1000) - 7200)
+    const twoHoursAgo = verificationTime - 7200
+    const expired = signUserSessionV2Token({ ...input, auth_time: twoHoursAgo }, twoHoursAgo)
     const future = signUserSessionV2Token(
       input,
       verificationTime + USER_SESSION_V2_CLOCK_TOLERANCE_SECONDS + 1
@@ -87,6 +90,7 @@ describe('user-session v2 token contract', () => {
     try {
       for (const token of [
         wrongAudience,
+        wrongIssuer,
         wrongType,
         wrongVersion,
         forbiddenClaim,
@@ -98,6 +102,10 @@ describe('user-session v2 token contract', () => {
         future,
       ]) {
         expect(verifyUserSessionV2Token(token)).toBeNull()
+        // The variant that ignores the expiry ignores nothing else.
+        const lax = verifyUserSessionV2TokenIgnoringExpiry(token)
+        if (token === expired) expect(lax).toMatchObject({ sid: input.sid, jti: input.jti })
+        else expect(lax).toBeNull()
       }
     } finally {
       clock.mockRestore()

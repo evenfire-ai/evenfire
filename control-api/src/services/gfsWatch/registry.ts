@@ -168,9 +168,16 @@ export const GFS_WATCH_ROOTS_GRANTEES_SQL = `WITH g AS (
     JOIN team_members tm ON tm.team_id::text = g.subject_id AND tm.status = 'active'
    WHERE g.subject_type = 'team'`
 
-/** The row is the authority on a session hint; the hint only says which users to read. */
-export const GFS_WATCH_SESSION_CONFIRM_SQL = `SELECT id::text AS id, lifecycle_state, lifecycle_version
-  FROM users WHERE id = ANY($1::uuid[])`
+/**
+ * The rows are the authority on a session hint; the hint only says which users to read. One
+ * statement reads the users and the V2 sessions that hold a stream, so both come from one
+ * snapshot. The user is read for V2 too: a retirement leaves its session rows unrevoked.
+ */
+export const GFS_WATCH_SESSION_CONFIRM_SQL = `SELECT u.id::text AS id, u.lifecycle_state, u.lifecycle_version,
+       s.sid::text AS sid, s.session_version, s.revoked_at IS NULL AS unrevoked
+  FROM users u
+  LEFT JOIN external_user_sessions s ON s.user_id = u.id AND s.sid = ANY($2::uuid[])
+ WHERE u.id = ANY($1::uuid[])`
 
 // ─── Types ────────────────────────────────────────────────────────────────
 
@@ -229,7 +236,13 @@ export type DeferCause =
   | 'auth_deadline'
   | 'suspect'
 
-export type WatchBinding = { userId: Uuid; authGeneration: number }
+/**
+ * Whose stream it is: a V1 session by its authorization generation, a V2 one by its `sid` and
+ * version. Never the `jti`, which changes at every renewal.
+ */
+export type WatchBinding =
+  | { userId: Uuid; authGeneration: number; sid?: undefined; sv?: undefined }
+  | { userId: Uuid; authGeneration?: undefined; sid: Uuid; sv: number }
 
 type KeyRec = { state: 'authorizing' | 'accepted' | 'rejected'; chain: Rid32[] | null }
 
@@ -355,20 +368,32 @@ export type GfsWatchRegistryDeps = {
 }
 
 /**
- * The watch binding of an authenticated V1 session: user and authorization
- * generation as one comparable value, plus the token expiry. Null when the
- * session carries no V1 generation or either value fails its normalizer.
+ * The watch binding of an authenticated session, plus the token expiry. Null
+ * when a value fails its normalizer.
  */
 export function watchBindingOf(
   authentication: AuthenticatedExternalSession
 ): (WatchBinding & { exp: number }) | null {
   const ctx = authentication.authorityContext
-  if (ctx.contract !== 'v1') return null
   const userId = normUid(ctx.userId)
-  const authGeneration = positiveGeneration(ctx.authGeneration)
   const exp = authentication.tokenClaims.exp
-  if (userId === null || authGeneration === null || typeof exp !== 'number') return null
-  return { userId, authGeneration, exp }
+  if (userId === null || typeof exp !== 'number') return null
+  if (ctx.contract === 'v2') {
+    const sid = normUid(ctx.sid)
+    const sv = positiveGeneration(ctx.sessionVersion)
+    return sid === null || sv === null ? null : { userId, sid, sv, exp }
+  }
+  const authGeneration = positiveGeneration(ctx.authGeneration)
+  return authGeneration === null ? null : { userId, authGeneration, exp }
+}
+
+/** Only an equal, present identity matches: two absent ones never do. */
+function cmdMatchesBinding(cmd: WatchCmd, binding: WatchBinding): boolean {
+  if (normUid(cmd.u) !== binding.userId) return false
+  if (binding.sid !== undefined) {
+    return normUid(cmd.sid) === binding.sid && positiveGeneration(cmd.sv) === binding.sv
+  }
+  return positiveGeneration(cmd.g) === binding.authGeneration
 }
 
 function ndjson(value: unknown): string {
@@ -825,15 +850,21 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
   /**
    * A session NOTIFY is only a hint: NOTIFY needs no privilege, so closing on
    * it would let any database role end every session. The user is held at
-   * once and the users row decides. A version at or below the connection's
-   * generation never closes, so a late NOTIFY cannot end a newer session.
+   * once and the rows decide. A version at or below a V1 connection's
+   * generation never closes, so a late NOTIFY cannot end a newer session. A V2
+   * connection has no generation to compare with, so every hint of its user is
+   * confirmed.
    */
   function onSessionHint(hint: SessionHint): void {
     if (shuttingDown()) return
     const { uid, state, version } = hint
     let affected = false
     for (const conn of byUser.get(uid) ?? []) {
-      if (state !== 'active' || version > conn.binding.authGeneration) {
+      if (
+        conn.binding.sid !== undefined ||
+        state !== 'active' ||
+        version > conn.binding.authGeneration
+      ) {
         affected = true
         break
       }
@@ -859,8 +890,19 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
     sessionConfirming.add(u)
     const e = windowEpoch
     try {
+      // Complete for the whole query: a held user is refused an open, so no stream joins U.
+      const sids = new Set<Uuid>()
+      for (const uid of u) {
+        for (const conn of byUser.get(uid) ?? []) {
+          if (conn.binding.sid !== undefined) sids.add(conn.binding.sid)
+        }
+      }
       const res = await rt.total(
-        () => deps.watchPool.query({ text: GFS_WATCH_SESSION_CONFIRM_SQL, values: [[...u]] }),
+        () =>
+          deps.watchPool.query({
+            text: GFS_WATCH_SESSION_CONFIRM_SQL,
+            values: [[...u], [...sids]],
+          }),
         'session-confirm'
       )
       // After a process transition every connection of U is already closed.
@@ -878,13 +920,25 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
               }[],
               row => normUid(row.id)
             )
+      const sessionRows =
+        res === FAILED
+          ? FAILED
+          : byKey(
+              res.rows as {
+                id?: unknown
+                sid?: unknown
+                session_version?: unknown
+                unrevoked?: unknown
+              }[],
+              row => normUid(row.sid)
+            )
       // The whole plan is read before the first close: a close can empty a
       // user's byUser entry, and a throw must not skip the users after it.
       const plan: [WatchConnection, WatchCloseReason][] = []
       for (const uid of u) {
         rt.guardedTick('session-confirm-user', () => {
           for (const conn of [...(byUser.get(uid) ?? [])]) {
-            if (rows === FAILED) {
+            if (rows === FAILED || sessionRows === FAILED) {
               // Not confirmable: the reopen authenticates again and decides.
               plan.push([conn, 'reauthorize'])
               continue
@@ -892,6 +946,20 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
             const row = rows.get(uid)
             if (!row || row.lifecycle_state !== 'active') {
               plan.push([conn, 'session_expired'])
+              continue
+            }
+            if (conn.binding.sid !== undefined) {
+              // Not the currentness observer: it judges the token the stream was opened with,
+              // which every renewal supersedes. An absent row is a session that ended: the
+              // next login deletes the revoked ones.
+              const session = sessionRows.get(conn.binding.sid)
+              if (
+                normUid(session?.id) !== uid ||
+                session?.unrevoked !== true ||
+                positiveGeneration(session.session_version) !== conn.binding.sv
+              ) {
+                plan.push([conn, 'session_expired'])
+              }
               continue
             }
             // BIGINT arrives as a string; compared raw it would never equal the generation.
@@ -1455,10 +1523,7 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
   function onCmd(cmd: WatchCmd): void {
     const conn = byConnId.get(cmd.c)
     if (!conn) return
-    if (
-      normUid(cmd.u) !== conn.binding.userId ||
-      positiveGeneration(cmd.g) !== conn.binding.authGeneration
-    ) {
+    if (!cmdMatchesBinding(cmd, conn.binding)) {
       gfsWatchCmdDroppedTotal.inc({ reason: 'binding_mismatch' })
       return
     }
@@ -1586,8 +1651,9 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
       if (input.keys.size > MAX_KEYS_PER_SET || drivesOf(input.keys).size > MAX_DRIVES_PER_SET) {
         return reply(400, 'bad_request')
       }
-      const binding = watchBindingOf(input.authentication)
-      if (binding === null) return reply(401, 'session_invalid')
+      const bound = watchBindingOf(input.authentication)
+      if (bound === null) return reply(401, 'session_invalid')
+      const { exp, ...binding } = bound
       const uid = binding.userId
       if (!listener.state.listenerReady) {
         return reply(503, 'watch_listener_unavailable', DEFAULT_CLOSE_RETRY_AFTER_SEC)
@@ -1605,11 +1671,11 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
       }
       const c: WatchConnection = {
         connId: randomBytes(16).toString('hex'),
-        binding: { userId: uid, authGeneration: binding.authGeneration },
+        binding,
         // 'user' until the authority is known: fails closed.
         principalKind: 'user',
         authentication: input.authentication,
-        exp: binding.exp,
+        exp,
         phase: 'opening',
         closeCtl: new AbortController(),
         closeReason: null,

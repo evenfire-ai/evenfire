@@ -4,6 +4,7 @@ import { config } from '../config.js'
 import { ControlApiError, controlApiRequestWithStatus } from '../controlApiClient.js'
 import { createRateLimiter } from '../middleware/rateLimit.js'
 import { setProfileSessionCookie } from '../sessionCookie.js'
+import { requestedSessionContract } from './auth.js'
 
 /** Matches Control API's OIDC operation budget. The fetch waits one extra second so that budget can answer first. */
 const OIDC_OPERATION_DEADLINE_MS = 12_000
@@ -294,6 +295,7 @@ export function createOidcProfileFlowRouter(): Router {
       res.status(400).json({ error: 'invalid_oidc_attempt' })
       return
     }
+    const sessionContract = requestedSessionContract(req)
     try {
       const { data } = await controlApiRequestWithStatus<
         | { outcome: 'identity_proof_verified'; memberAuthenticationActivated: false }
@@ -311,7 +313,13 @@ export function createOidcProfileFlowRouter(): Router {
             expiresInSeconds: number
           }
       >('POST', '/external/oidc/profile-flow/complete', {
-        body: { state, code, browserBinding, ...(issuer !== undefined ? { issuer } : {}) },
+        body: {
+          state,
+          code,
+          browserBinding,
+          ...(issuer !== undefined ? { issuer } : {}),
+          ...(sessionContract ? { sessionContract } : {}),
+        },
         ...upstreamCall(req),
       })
       if (

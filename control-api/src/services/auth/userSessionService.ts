@@ -128,6 +128,20 @@ function tokenFromRow(row: SessionRow): string {
   )
 }
 
+/**
+ * The current token of the row, with the lifetime it has left at `now`. During the overlap that
+ * token was issued by an earlier renewal, so it has less than its full lifetime.
+ */
+function currentTokenOfRow(row: SessionRow, now: Date): IssuedUserSession {
+  const issuedAt = atSecond(dateOf(row.current_issued_at))
+  const expiresAt = plusSeconds(issuedAt, USER_SESSION_V2_TTL_SECONDS)
+  return {
+    token: tokenFromRow(row),
+    expiresInSeconds: (expiresAt.getTime() - atSecond(now).getTime()) / 1000,
+    identity: identityFromRow(row),
+  }
+}
+
 async function loadSessionForUpdate(db: SessionDatabase, sid: string): Promise<SessionRow | null> {
   const result = await db.query(
     `SELECT s.sid, s.user_id, u.email, s.session_version,
@@ -313,29 +327,29 @@ export async function validateUserSessionClaims(
   return withTransaction(work, pool, { onDatabaseFailure: options.onDatabaseFailure })
 }
 
+/**
+ * Judges the presented token and renews the session in one transaction, so that a renewal is
+ * decided once. The clock is read after the row lock: a wait for the lock counts against the
+ * overlap and against the session limits.
+ */
 export async function renewUserSession(
   claims: UserSessionV2Claims,
   options: {
     db?: SessionDatabase
     onDatabaseFailure?: (error: unknown) => unknown
   } = {}
-): Promise<IssuedUserSession | UserSessionValidation> {
+): Promise<IssuedUserSession | Exclude<UserSessionValidation, { status: 'valid' }>> {
   const work = async (db: SessionDatabase) => {
     const row = await loadSessionForUpdate(db, claims.sid)
+    if (!row) return { status: 'invalid' as const, reason: 'session_not_found' }
     const now = await loadSessionDatabaseNow(db)
     const validation = await validateLoadedSession(db, row, claims, now, false)
-    if (validation.status !== 'valid' || !row) return validation
+    if (validation.status !== 'valid') return validation
 
     const priorExpiry = nullableDateOf(row.prior_jti_expires_at)
     const legitimateConcurrentRenewal =
       claims.jti === row.prior_jti && priorExpiry !== null && now <= priorExpiry
-    if (legitimateConcurrentRenewal) {
-      return {
-        token: tokenFromRow(row),
-        expiresInSeconds: USER_SESSION_V2_TTL_SECONDS,
-        identity: identityFromRow(row),
-      }
-    }
+    if (legitimateConcurrentRenewal) return currentTokenOfRow(row, now)
 
     const successorRenewalDuringOverlap =
       claims.jti === row.current_jti && priorExpiry !== null && now <= priorExpiry
@@ -348,11 +362,7 @@ export async function renewUserSession(
             AND revoked_at IS NULL`,
         [row.sid, now, plusSeconds(now, USER_SESSION_IDLE_LIFETIME_SECONDS)]
       )
-      return {
-        token: tokenFromRow(row),
-        expiresInSeconds: USER_SESSION_V2_TTL_SECONDS,
-        identity: identityFromRow(row),
-      }
+      return currentTokenOfRow(row, now)
     }
 
     const nextJti = randomUUID()
@@ -387,11 +397,7 @@ export async function renewUserSession(
     )
     const next = rotated.rows[0] as SessionRow | undefined
     if (!next) return { status: 'invalid' as const, reason: 'session_not_found' }
-    return {
-      token: tokenFromRow(next),
-      expiresInSeconds: USER_SESSION_V2_TTL_SECONDS,
-      identity: identityFromRow(next),
-    }
+    return currentTokenOfRow(next, now)
   }
   if (options.db) {
     return work(sessionDatabaseWithFailureProvenance(options.db, options.onDatabaseFailure))

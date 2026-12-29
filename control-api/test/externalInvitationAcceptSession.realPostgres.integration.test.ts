@@ -177,6 +177,12 @@ describeRealPostgres('external invitation acceptance session issuance on real Po
     expect(first.status).toBe(200)
     expect(first.body.token).toEqual(expect.any(String))
     expect(first.body.sessionContract).toBe('v2')
+    // The team is the invitation's; the V2 session it issues belongs to none.
+    expect(first.body).toMatchObject({
+      teamId,
+      teamName: 'Invitation Session Team',
+      role: 'member',
+    })
     expect(first.body).not.toHaveProperty('replay')
     const userId = String(first.body.userId)
     expect(await activeSessionCount(userId)).toBe(1)

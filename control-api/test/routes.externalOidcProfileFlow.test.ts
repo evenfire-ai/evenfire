@@ -359,7 +359,8 @@ describe('Control API OIDC member sign-in completion', () => {
         registrationId: provider.registrationId,
         configurationGeneration: provider.configurationGeneration,
         memberAuthenticationActivated: true,
-      })
+      }),
+      {}
     )
     expect(JSON.stringify(response.body)).not.toMatch(/opaque-provider-subject|member@example/)
 
@@ -415,7 +416,7 @@ describe('Control API OIDC member sign-in completion', () => {
       token: 'session-token-fixture',
       sessionContract: 'v2',
     })
-    expect(signInMember).toHaveBeenCalledWith(invitationContextProof, expect.anything())
+    expect(signInMember).toHaveBeenCalledWith(invitationContextProof, expect.anything(), {})
     const context = {
       registrationId: provider.registrationId,
       issuer: provider.issuer,

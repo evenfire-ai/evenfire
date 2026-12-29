@@ -167,6 +167,26 @@ describe('external user-session authentication boundary', () => {
     ).resolves.toEqual({ status: 'invalid', reason: 'session_contract_not_accepted' })
   })
 
+  it('names the token presented, not the current one, while a rotation overlaps', async () => {
+    const identity = validIdentity()
+    const presented = validIdentity({ sid: identity.sid })
+    // The session row holds the successor; the request still carries the prior token.
+    sessionMocks.validateUserSessionClaims.mockResolvedValue({ status: 'valid', identity })
+
+    const authentication = await authenticateExternalUserSession(v2Token(presented), {
+      purpose: 'verify',
+      policy: policy(),
+    })
+
+    expect(presented.jti).not.toBe(identity.jti)
+    expect(authentication).toMatchObject({
+      status: 'authenticated',
+      claims: { sid: identity.sid, jti: presented.jti },
+      authorityContext: { jti: presented.jti },
+      tokenClaims: { jti: presented.jti },
+    })
+  })
+
   it('allows v2 self-cleanup during acceptance rollback but no protected work', async () => {
     const identity = validIdentity()
     sessionMocks.validateUserSessionClaims.mockResolvedValue({ status: 'valid', identity })
@@ -179,6 +199,47 @@ describe('external user-session authentication boundary', () => {
     await expect(
       authenticateExternalUserSession(token, { purpose: 'protected', policy: rolledBack })
     ).resolves.toEqual({ status: 'invalid', reason: 'session_contract_not_accepted' })
+  })
+
+  it('takes an expired token for a logout only, and only a v2 one', async () => {
+    const identity = validIdentity()
+    sessionMocks.validateUserSessionClaims.mockResolvedValue({ status: 'valid', identity })
+    const refused = { status: 'invalid', reason: 'invalid_representation' }
+    const expiredAt = nowSeconds - 7200
+    const expiredV2 = signUserSessionV2Token(
+      {
+        sub: identity.userId,
+        sid: identity.sid,
+        jti: identity.jti,
+        sv: identity.sessionVersion,
+        auth_time: expiredAt,
+        amr: ['pwd'],
+      },
+      expiredAt
+    )
+    const { exp: _exp, iat: _iat, ...v1Claims } = jwt.decode(v1Token()) as jwt.JwtPayload
+    const v1 = (iat: number) =>
+      jwt.sign({ ...v1Claims, iat, exp: iat + 3600 }, config.sessionJwtPrivateKey, {
+        algorithm: 'RS256',
+      })
+
+    const as = (token: string, purpose: 'revoke_cleanup' | 'protected') =>
+      authenticateExternalUserSession(token, { purpose, policy: policy() })
+    await expect(as(expiredV2, 'protected')).resolves.toEqual(refused)
+    expect(sessionMocks.validateUserSessionClaims).not.toHaveBeenCalled()
+    await expect(as(expiredV2, 'revoke_cleanup')).resolves.toMatchObject({
+      status: 'authenticated',
+      contract: 'v2',
+    })
+
+    sessionMocks.validateLegacyUserSession.mockResolvedValue({
+      status: 'valid',
+      identity: validIdentity({ sid: '', sessionVersion: 0 }),
+    })
+    await expect(as(v1(expiredAt), 'revoke_cleanup')).resolves.toEqual(refused)
+    expect(sessionMocks.validateLegacyUserSession).not.toHaveBeenCalled()
+    // The same token, unexpired, gets in: the expiry is what refused it.
+    await expect(as(v1(nowSeconds), 'revoke_cleanup')).resolves.toMatchObject({ contract: 'v1' })
   })
 
   it('enforces minimum client before live authority work', async () => {
@@ -216,6 +277,33 @@ describe('external user-session authentication boundary', () => {
         policy: policy({ issueV2: true, renewV2: true }),
       })
     ).resolves.toMatchObject({ status: 'renewed', session: { token: 'synthetic-successor' } })
+  })
+
+  it('refuses to renew for a client below the minimum version, before any session work', async () => {
+    const token = v2Token()
+    const minimum = policy({
+      issueV2: true,
+      renewV2: true,
+      minimumClientVersion: '2.3.0',
+      enforceMinimumClient: true,
+    })
+    sessionMocks.renewUserSession.mockResolvedValue({
+      token: 'synthetic-successor',
+      expiresInSeconds: 3600,
+      identity: validIdentity(),
+    })
+
+    for (const client of [{ version: '2.2.9' }, {}, undefined]) {
+      await expect(renewExternalUserSession(token, { policy: minimum, client })).resolves.toEqual({
+        status: 'upgrade_required',
+        reason: 'minimum_client_version',
+      })
+    }
+    expect(sessionMocks.renewUserSession).not.toHaveBeenCalled()
+
+    await expect(
+      renewExternalUserSession(token, { policy: minimum, client: { version: '2.3.0' } })
+    ).resolves.toMatchObject({ status: 'renewed' })
   })
 })
 

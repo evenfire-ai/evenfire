@@ -75,12 +75,26 @@ describe('external session route error boundaries and renewal rate limiting', ()
       .send({ token: 'synthetic-session-token' })
 
     expect(response.status).toBe(200)
-    expect(sessions.authenticateExternalUserSession).toHaveBeenCalledWith(
-      'synthetic-session-token',
-      expect.objectContaining({ purpose: 'renew' })
-    )
+    // Nothing judges the session before the renewal itself does.
+    expect(sessions.authenticateExternalUserSession).not.toHaveBeenCalled()
     expect(sessions.renewExternalUserSession).toHaveBeenCalledOnce()
     expect(limiter.checkAndIncrement).not.toHaveBeenCalled()
+  })
+
+  it('hands the client version to the renewal and answers 426 when it is too old', async () => {
+    sessions.renewExternalUserSession.mockResolvedValueOnce({ status: 'upgrade_required' })
+
+    const response = await request(app())
+      .post('/external/auth/session/renew')
+      .set('x-evenfire-client-version', '1.0.0')
+      .send({ token: 'synthetic-session-token' })
+
+    expect(response.status).toBe(426)
+    expect(response.body.error.code).toBe('upgrade_required')
+    expect(sessions.renewExternalUserSession).toHaveBeenCalledWith(
+      'synthetic-session-token',
+      expect.objectContaining({ client: { version: '1.0.0' } })
+    )
   })
 
   it('keeps an application authentication error on the sanitized 500 path', async () => {

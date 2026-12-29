@@ -46,7 +46,7 @@ function shouldExposeBearerToken(req: { header: (name: string) => string | undef
   return !origin && !fetchSite
 }
 
-/** The session contract a client asks for. Desktop sign-in redeem forwards it the same way. */
+/** The session contract a client asks for. The OIDC sign-ins forward it the same way. */
 export function requestedSessionContract(req: Request): 'v2' | undefined {
   return req.header('x-evenfire-session-contract') === 'v2' ? 'v2' : undefined
 }
@@ -134,7 +134,7 @@ export function createAuthRouter(): Router {
       res.status(200).json({ ok: true, sessionPresented: Boolean(token) })
     } catch (error) {
       // Only control-api's `invalid_session` envelope proves the session is already
-      // gone; a bare 401 is a rejection of this edge's own service credential.
+      // gone; after any other failure it may still be live.
       if (isControlApiInvalidSession(error)) {
         clearProfileSessionCookie(req, res)
         res.status(200).json({ ok: true, sessionPresented: true })

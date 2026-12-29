@@ -111,8 +111,10 @@ export async function observeExternalSessionCurrentness(
         return { status: 'denied', reason: 'v2_authority_mismatch' }
       }
 
+      // Whole seconds, as the session validator reads the clock. A finer clock
+      // would end the overlap of a rotated token up to a second before it does.
       const result = await db.query(
-        `WITH observed_clock AS (SELECT clock_timestamp() AS db_now)
+        `WITH observed_clock AS (SELECT date_trunc('second', clock_timestamp()) AS db_now)
          SELECT s.user_id,
                 s.session_version,
                 s.current_jti,

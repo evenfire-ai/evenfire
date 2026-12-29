@@ -219,24 +219,24 @@ describe('external auth authority unavailability parity', () => {
         .set('x-user-session-token', 'synthetic-session-token')
     }
 
-    beforeEach(() => {
-      sessions.authenticateExternalUserSession.mockResolvedValue(authenticated(v2Claims, 'v2'))
-    })
-
-    it('answers 503 authority_unavailable for a classified database outage', async () => {
+    it('answers 503 session_backend_unavailable for a classified database outage', async () => {
       sessions.renewExternalUserSession.mockRejectedValue(unavailable())
 
       const response = await renewRequest()
 
       expect(response.status).toBe(503)
-      expect(response.body).toMatchObject({
-        error: {
-          code: 'authority_unavailable',
-          message: 'Session authority is temporarily unavailable.',
-          retryable: true,
-        },
-      })
-      expectMarkedAuthorityUnavailable(response, 'external_auth_authority_unavailable')
+      expect(response.body).toEqual({ error: 'session_backend_unavailable', retryAfterSeconds: 2 })
+      expect(response.headers['retry-after']).toBe('2')
+      expect(response.headers['cache-control']).toBe('no-store')
+      expect(JSON.stringify(response.body)).not.toContain('private pg-pool sentinel')
+      expect(warn).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'external_session_backend_unavailable',
+          err: expect.objectContaining({ message: 'private pg-pool sentinel' }),
+        }),
+        'external session validation could not reach PostgreSQL'
+      )
     })
 
     it('keeps a plain dependency error on the sanitized 500 path', async () => {

@@ -87,8 +87,8 @@ function rateLimitContextApp() {
     next()
   })
   value.post(
-    '/external/auth/session/renew',
-    requireExternalSessionRateLimitContext({ purpose: 'renew' }),
+    '/external/auth/session/logout',
+    requireExternalSessionRateLimitContext({ purpose: 'revoke_cleanup' }),
     (_req, res) => res.status(200).json({ ok: true })
   )
   value.use(clerumErrorHandler)
@@ -124,7 +124,7 @@ describe('external session token type boundary', () => {
 
   it('answers the middleware 401 for a non-string body token without coercing it', async () => {
     const response = await request(rateLimitContextApp())
-      .post('/external/auth/session/renew')
+      .post('/external/auth/session/logout')
       .set('x-synthetic-throwing-token-body', 'true')
 
     expect(response.status).toBe(401)
@@ -134,15 +134,51 @@ describe('external session token type boundary', () => {
 
   it('still authenticates a string body token at the same middleware boundary', async () => {
     const response = await request(rateLimitContextApp())
-      .post('/external/auth/session/renew')
+      .post('/external/auth/session/logout')
       .send({ token: 'synthetic-id-token' })
 
     expect(response.status).toBe(200)
     expect(response.body).toEqual({ ok: true })
     expect(sessions.authenticateExternalUserSession).toHaveBeenCalledWith(
       'synthetic-id-token',
-      expect.objectContaining({ purpose: 'renew' })
+      expect.objectContaining({ purpose: 'revoke_cleanup' })
     )
+  })
+
+  describe('the renewal route, which has no authentication middleware in front', () => {
+    const renew = (body: object) =>
+      request(authRouterApp()).post('/external/auth/session/renew').send(body)
+
+    beforeEach(() => {
+      sessions.renewExternalUserSession.mockResolvedValue({
+        status: 'renewed',
+        session: {
+          token: 'synthetic-successor',
+          expiresInSeconds: 3600,
+          identity: { absoluteExpiresAt: new Date('2030-01-01T00:00:00.000Z') },
+        },
+      })
+    })
+
+    it.each([
+      ['a non-string token', { token: THROWING_JSON_VALUE }],
+      ['no token', {}],
+      ['a token over 4096 characters', { token: 'x'.repeat(4097) }],
+    ])('answers 401 for %s without trying to renew', async (_name, body) => {
+      const response = await renew(body)
+
+      expect(sessions.renewExternalUserSession).not.toHaveBeenCalled()
+      expect(response.status).toBe(401)
+      expect(response.body).toMatchObject({ error: { code: 'invalid_session' } })
+    })
+
+    it('still renews with a string token of 4096 characters', async () => {
+      const token = 'x'.repeat(4096)
+      const response = await renew({ token })
+
+      expect(response.status).toBe(200)
+      expect(sessions.renewExternalUserSession).toHaveBeenCalledWith(token, expect.anything())
+    })
   })
 
   it('answers the rpc-token 401 for a non-string sessionToken without coercing it', async () => {

@@ -26,6 +26,7 @@ import {
 } from '../../oidc/protocolResult.js'
 import { OIDC_OPERATION_DEADLINE_MS } from '../../oidc/protocolTransport.js'
 import { resolveEffectiveUserAccessPolicy } from '../../services/access/userAccessRuntimePolicy.js'
+import type { ExternalSessionClient } from '../../services/auth/externalSessionAuthentication.js'
 import { selectExternalSessionRepresentation } from '../../services/auth/externalSessionIssuance.js'
 import type {
   OidcInvitationContext,
@@ -41,6 +42,7 @@ import {
   type OidcMemberSignInResult,
   signInOidcMember,
 } from '../../services/auth/oidcMemberSignIn.js'
+import { externalSessionClient } from './auth.js'
 
 const BROWSER_BINDING_RE = /^[A-Za-z0-9_-]{43}$/
 const STATE_RE = /^[A-Za-z0-9_-]{32,512}$/
@@ -59,7 +61,8 @@ type Engine = Pick<
 
 type SignInMember = (
   proof: VerifiedOidcIdentityProof,
-  provider: Provider
+  provider: Provider,
+  client: ExternalSessionClient
 ) => Promise<OidcMemberSignInResult>
 
 export type ExternalOidcProfileFlowDependencies = Readonly<{
@@ -144,14 +147,14 @@ function defaultEngine(provider: Provider): OidcProtocolEngine {
 
 /**
  * Completes an attempt by what it was started for. A plain attempt (no
- * context) issues the Profile UI session exactly as password login does: no
- * requested contract and no client version, so the same representation is
- * selected. An invitation attempt is the invitee signing in to Profile UI, so
+ * context) issues the Profile UI session exactly as password login does: the
+ * representation is selected from the contract the client asked for on this
+ * request. An invitation attempt is the invitee signing in to Profile UI, so
  * it issues that same session; the context stays on the proof, and account
  * resolution reads it there for the invitation's account-creation exception.
  * A Desktop sign-in attempt mints a one-use code bound to the Desktop's code
- * challenge. It issues no session here, so no session format is selected: the
- * Desktop's redeem selects one. A context of any other kind throws, so it can
+ * challenge. It issues no session here, so the requested contract is ignored:
+ * the Desktop's redeem selects one. A context of any other kind throws, so it can
  * never complete as an ordinary sign-in; the route answers that with the
  * terminal 503.
  *
@@ -161,7 +164,8 @@ function defaultEngine(provider: Provider): OidcProtocolEngine {
 async function defaultSignInMember(
   gateway: K8sGateway,
   proof: VerifiedOidcIdentityProof,
-  provider: Provider
+  provider: Provider,
+  client: ExternalSessionClient
 ): Promise<OidcMemberSignInResult> {
   const policy = provider.memberSignIn
   if (!policy) throw new Error('OIDC member sign-in is switched off')
@@ -188,7 +192,7 @@ async function defaultSignInMember(
     }
   }
   const sessionPolicy = await resolveEffectiveUserAccessPolicy()
-  const selection = selectExternalSessionRepresentation({}, sessionPolicy)
+  const selection = selectExternalSessionRepresentation(client, sessionPolicy)
   if (selection.status !== 'selected') {
     throw new Error('Profile UI session representation is unavailable')
   }
@@ -325,7 +329,7 @@ export function createExternalOidcProfileFlowRouter(
   const createEngine = dependencies.createEngine ?? defaultEngine
   const signInMember: SignInMember =
     dependencies.signInMember ??
-    ((proof, provider) => defaultSignInMember(gateway, proof, provider))
+    ((proof, provider, client) => defaultSignInMember(gateway, proof, provider, client))
   const writeDesktopSignInContext =
     dependencies.writeDesktopSignInContext ?? defaultWriteDesktopSignInContext
   // Built once for the route set: its bucket counts every request's check.
@@ -604,7 +608,7 @@ export function createExternalOidcProfileFlowRouter(
     }
     let result: OidcMemberSignInResult
     try {
-      result = await signInMember(proof, provider)
+      result = await signInMember(proof, provider, externalSessionClient(req))
     } catch (error) {
       // The attempt is already consumed: the browser must start a new one.
       logger.error(

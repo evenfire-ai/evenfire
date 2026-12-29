@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
-import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
+import { EventEmitter, once } from 'node:events'
 import {
   type IncomingHttpHeaders,
   type RequestListener,
@@ -86,17 +87,105 @@ const upstreamStream = { opened: 0, goneAt: null as number | null }
 
 function defaultScenario(): Scenario {
   return {
-    auth: authenticated(USER_1),
+    auth: sessions.v1,
     listenerReady: true,
     limit: { outcome: 'allowed', limit: 10_000, remaining: 9_999, resetMs: 60_000 },
   }
 }
 
-function authenticated(userId: string, contract = 'v1') {
-  return {
-    status: 'authenticated',
-    contract,
-    authorityContext: { contract, userId, authGeneration: 1 },
+/** What control-api's own authentication returns for a session of each contract. */
+let sessions: Record<'v1' | 'v2', unknown>
+
+/**
+ * Real tokens through the real authentication boundary. Only the rows it reads are supplied: this
+ * suite has no Postgres, and a row it cannot use fails the authentication.
+ */
+async function authenticateSessions(): Promise<typeof sessions> {
+  const { pool } = await import('../../control-api/src/db.js')
+  const { authenticateExternalUserSession } =
+    await import('../../control-api/src/services/auth/externalSessionAuthentication.js')
+  const { signExternalSessionToken } =
+    await import('../../control-api/src/utils/auth/externalSessionAuthToken.js')
+  const { signUserSessionV2Token } =
+    await import('../../control-api/src/utils/auth/userSessionV2Token.js')
+  const email = 'user@example.invalid'
+  const now = new Date(Math.floor(Date.now() / 1000) * 1000)
+  const later = new Date(now.getTime() + 86_400_000)
+  const [sid, jti] = [randomUUID(), randomUUID()]
+  const userRow = {
+    id: USER_1,
+    lifecycle_state: 'active',
+    lifecycle_version: '1',
+    valid_after: null,
+    token_revoked: false,
+  }
+  const sessionRow = {
+    sid,
+    user_id: USER_1,
+    email,
+    session_version: 1,
+    current_jti: jti,
+    current_issued_at: now,
+    prior_jti: null,
+    prior_jti_expires_at: null,
+    created_at: now,
+    last_used_at: now,
+    idle_expires_at: later,
+    absolute_expires_at: later,
+    revoked_at: null,
+    revocation_reason: null,
+    authentication_methods: ['pwd'],
+    authenticated_at: now,
+  }
+  const query = async (text: string) => {
+    const row = /FROM external_user_sessions/.test(text)
+      ? sessionRow
+      : /FROM users/.test(text)
+        ? userRow
+        : /AS db_now/.test(text)
+          ? { db_now: now }
+          : null
+    return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
+  }
+  const spies = [
+    vi.spyOn(pool, 'query').mockImplementation(query as never),
+    vi
+      .spyOn(pool, 'connect')
+      .mockImplementation((async () =>
+        Object.assign(new EventEmitter(), { query, release: () => undefined })) as never),
+  ]
+  const authenticate = async (contract: 'v1' | 'v2', token: string) => {
+    const a = await authenticateExternalUserSession(token, { purpose: 'protected' })
+    expect(a).toMatchObject({ status: 'authenticated', contract })
+    return a
+  }
+  try {
+    return {
+      v1: await authenticate(
+        'v1',
+        signExternalSessionToken({
+          userId: USER_1,
+          email,
+          teamId: null,
+          role: 'member',
+          authGeneration: 1,
+        })
+      ),
+      v2: await authenticate(
+        'v2',
+        signUserSessionV2Token({
+          sub: USER_1,
+          sid,
+          jti,
+          sv: 1,
+          email,
+          auth_time: Math.floor(now.getTime() / 1000),
+          amr: ['pwd'],
+        })
+      ),
+    }
+  } finally {
+    for (const spy of spies) spy.mockRestore()
   }
 }
 
@@ -186,7 +275,7 @@ function watchError(r: Reply) {
 
 describe('GFS watch through external-rest-api', () => {
   const originalControlApiBaseUrl = config.controlApiBaseUrl
-  let scenario: Scenario = defaultScenario()
+  let scenario: Scenario
   const upstreamRequests: Recorded[] = []
   let redirectTargetHits = 0
   let upstream: Server
@@ -194,6 +283,7 @@ describe('GFS watch through external-rest-api', () => {
   let resetIngress: () => void
 
   beforeAll(async () => {
+    sessions = await authenticateSessions()
     const watchRoutes = await import('../../control-api/src/routes/external/gfsWatch.routes.js')
     const gfsRoutes = await import('../../control-api/src/routes/external/gfs.js')
     const authority = await import('../../control-api/src/gfs/externalAuthority.js')
@@ -392,6 +482,16 @@ describe('GFS watch through external-rest-api', () => {
     })
   })
 
+  it('serves a V2 session on both routes, as a V1 one', async () => {
+    for (const contract of ['v1', 'v2'] as const) {
+      scenario = { ...defaultScenario(), auth: sessions[contract] }
+      const open = await call(watchUrl(), 'GET', { headers: bearer() })
+      open.close()
+      const put = await call(watchUrl(), 'PUT', { headers: bearer(), body: putBody })
+      expect([open.status, put.status], contract).toEqual([200, 202])
+    }
+  })
+
   describe('error code header', () => {
     type Case = { name: string; arrange: () => void; query?: string }
     const cases = (): Case[] => [
@@ -407,10 +507,6 @@ describe('GFS watch through external-rest-api', () => {
           ).__watchAuthority
           scenario.authorityError = new ExternalGfsAuthorityError(403, 'desktop_user_retired')
         },
-      },
-      {
-        name: 'V2 session',
-        arrange: () => (scenario.auth = authenticated(USER_1, 'v2')),
       },
       {
         name: 'client upgrade required',
@@ -459,9 +555,7 @@ describe('GFS watch through external-rest-api', () => {
           seen.add(String(direct.status))
         }
         expect([...seen].sort()).toEqual(
-          method === 'GET'
-            ? ['400', '401', '409', '426', '429', '503']
-            : ['401', '403', '409', '426', '429']
+          method === 'GET' ? ['400', '401', '426', '429', '503'] : ['401', '403', '426', '429']
         )
       })
     }

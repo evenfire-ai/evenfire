@@ -104,12 +104,28 @@ export function signUserSessionV2Token(
 }
 
 export function verifyUserSessionV2Token(token: string): UserSessionV2Claims | null {
+  return verifyClaims(token, { ignoreExpiration: false })
+}
+
+/**
+ * For operations that judge the session row instead of the age of the token. Only the expiry is
+ * ignored: signature, issuer, audience, shape and a future `iat` still refuse.
+ */
+export function verifyUserSessionV2TokenIgnoringExpiry(token: string): UserSessionV2Claims | null {
+  return verifyClaims(token, { ignoreExpiration: true })
+}
+
+function verifyClaims(
+  token: string,
+  { ignoreExpiration }: { ignoreExpiration: boolean }
+): UserSessionV2Claims | null {
   try {
     const payload = jwt.verify(token, sessionPublicKey(), {
       algorithms: ['RS256'],
       issuer: config.jwtIssuer,
       audience: USER_SESSION_V2_AUDIENCE,
       clockTolerance: USER_SESSION_V2_CLOCK_TOLERANCE_SECONDS,
+      ignoreExpiration,
     }) as jwt.JwtPayload
 
     if (Object.keys(payload).some(claim => !ALLOWED_CLAIMS.has(claim))) return null

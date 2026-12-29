@@ -365,7 +365,7 @@ describeRealPostgres('GFS watch routes on real Postgres', () => {
     )
   })
 
-  it('refuses a V2 session with 409 session_contract_unsupported', async () => {
+  it('opens a stream for a V2 session and applies its command', async () => {
     const policy = await policyWith({ acceptV1: true, acceptV2: true, issueV2: true })
     const url = await mount({
       authenticate: (token, options) =>
@@ -384,19 +384,16 @@ describeRealPostgres('GFS watch routes on real Postgres', () => {
       { policy }
     )
     expect(v2.contract).toBe('v2')
-    expectWatchError(
-      await call(url, 'GET', { headers: { 'x-user-session-token': v2.token } }),
-      409,
-      'session_contract_unsupported'
-    )
-    expectWatchError(
-      await call(url, 'PUT', {
-        headers: { 'x-user-session-token': v2.token },
-        body: { connId: 'a'.repeat(32), seq: 1, keys: [] },
-      }),
-      409,
-      'session_contract_unsupported'
-    )
+    const headers = { 'x-user-session-token': v2.token }
+    const stream = await call(url, 'GET', { headers })
+    const ready = await stream.waitFrame('ready')
+    const put = await call(url, 'PUT', {
+      headers,
+      body: { connId: ready.connId, seq: 1, keys: [] },
+    })
+    expect(put.status).toBe(202)
+    await stream.waitFrame('subscriptions', f => f.seq === 1)
+    stream.close()
   })
 
   it('answers 426 upgrade_required below the minimum client version it reads from the header', async () => {
