@@ -43,7 +43,10 @@ test.describe('optional QA recorder: Control UI agent files mounted-by vocabular
       page.getByText('Workspace volumes that agents can mount read-only into their pods.')
     ).toBeVisible({ timeout: 20_000 })
 
-    await expect(page.locator('th:text-is("Mounted by")')).toBeVisible({ timeout: 20_000 })
+    // The accessible name of a sortable header is the one of its sort button.
+    await expect(
+      page.getByRole('columnheader', { name: /^Sort by Mounted by (ascending|descending)$/u })
+    ).toBeVisible({ timeout: 20_000 })
     // The pre-rename header must be gone everywhere, not just hidden.
     await expect(page.locator('th:has-text("Mounted by Contexts")')).toHaveCount(0)
 
