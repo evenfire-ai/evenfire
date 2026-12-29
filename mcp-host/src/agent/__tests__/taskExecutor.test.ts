@@ -209,7 +209,11 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     },
     modelName: 'test-model',
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,
     taskLifecycle: new TaskLifecycle(),
@@ -1828,10 +1832,11 @@ describe('TaskExecutor', () => {
   )
 
   it('A-1: a second suspension sends no answered result when tool-call ids restart per response', async () => {
-    // The Gemini driver numbers tool calls from call_0 on every response
-    // (googleGenerative.ts), so an id names a call only within its own batch
-    // and the earlier batch's call_0 is not the new call_0 (independent
-    // review round 3, A-1).
+    // Tool-call ids can repeat across responses: histories stored before the
+    // Gemini driver minted random ids number every response's calls from
+    // call_0, and no provider promises unique ids. Then an id names a call
+    // only within its own batch and the earlier batch's call_0 is not the new
+    // call_0 (independent review round 3, A-1).
     const frame = createImageAttachment({
       id: 'frame-1',
       mimeType: 'image/png',
@@ -3573,8 +3578,9 @@ describe('#654 failover identity + per-attempt image guard', () => {
     } as never
   }
 
-  function conversationStub() {
-    return { id: 'conv-identity' } as never
+  /** The usage sink wrapFailoverPort hands every fallback adapter. */
+  function usageSink() {
+    return vi.fn()
   }
 
   function executorWith(overrides: Partial<TaskExecutorDeps>) {
@@ -3603,14 +3609,15 @@ describe('#654 failover identity + per-attempt image guard', () => {
     // resolver is wired. The subject under test is the failover factory's model
     // identity, not the guard.
     const primaryPort = new LlmPortAdapter(throttledProvider('openai'), 'gpt-5.4-mini', 'openai')
+    const onUsageRecorded = usageSink()
     const wrapped = (
       executor as unknown as {
         wrapFailoverPort: (
           port: LlmPortAdapter,
-          conv: unknown
+          onUsageRecorded: (usage: unknown) => void
         ) => { completeWithTools: (r: unknown) => Promise<unknown> }
       }
-    ).wrapFailoverPort(primaryPort, conversationStub())
+    ).wrapFailoverPort(primaryPort, onUsageRecorded)
 
     await wrapped.completeWithTools({ messages: [{ role: 'user', content: 'hi' }], tools: [] })
 
@@ -3619,6 +3626,8 @@ describe('#654 failover identity + per-attempt image guard', () => {
     // …and that is the model the SDK really requests (the pre-#654 bug sent 'gpt-4o').
     expect(create).toHaveBeenCalledTimes(1)
     expect((create.mock.calls[0]?.[0] as { model?: string }).model).toBe('gpt-5.4-mini')
+    // The fallback adapter records its usage through the sink it was given.
+    expect(onUsageRecorded).toHaveBeenCalledTimes(1)
   })
 
   it('re-checks the image capability of the FALLBACK pair before its SDK call', async () => {
@@ -3668,14 +3677,15 @@ describe('#654 failover identity + per-attempt image guard', () => {
       undefined,
       imageInput as never
     )
+    const onUsageRecorded = usageSink()
     const wrapped = (
       executor as unknown as {
         wrapFailoverPort: (
           port: LlmPortAdapter,
-          conv: unknown
+          onUsageRecorded: (usage: unknown) => void
         ) => { completeWithTools: (r: unknown) => Promise<unknown> }
       }
-    ).wrapFailoverPort(primaryPort, conversationStub())
+    ).wrapFailoverPort(primaryPort, onUsageRecorded)
 
     const imageMessage = {
       role: 'user' as const,
@@ -4175,6 +4185,7 @@ describe('approval mode cancel during classify', () => {
           modeCeiling: 'allow_all' as const,
           channels: {},
         },
+        hostLoaded: true,
       }),
       config: {
         maxTaskDuration,

@@ -16,8 +16,8 @@ require_contains() {
 }
 
 # A step name alone proves nothing: the registration is only useful when the
-# step carries the mcp-host gate and runs after the build that produces the
-# dist/ the fixture's SDK test imports. Both are asserted structurally so a
+# step carries the shard-1 gate (Build runs on shard 1 only) and runs after the
+# build that produces the dist/ the fixture's SDK test imports. Both are asserted structurally so a
 # future edit that moves or un-gates the step turns this contract red.
 require_step_gate() {
   local file="$1"
@@ -35,25 +35,26 @@ require_step_gate() {
   fi
 }
 
-require_step_after() {
+# Every shard job has a shard-1 gate and a Build step, so the gate check above
+# also holds when the step moves into another service's shard job, and so
+# would a file-wide "after Build" check. This one tracks the 2-space job ids
+# and requires the step inside `job`, after a step named `earlier_step` in
+# that same job.
+require_step_in_job_after() {
   local file="$1"
-  local later_step="$2"
-  local earlier_step="$3"
-  local description="$4"
-  if ! awk -v later="${later_step}" -v earlier="${earlier_step}" '
-    { line[NR] = $0 }
+  local job="$2"
+  local later_step="$3"
+  local earlier_step="$4"
+  local description="$5"
+  if ! awk -v job="${job}" -v later="${later_step}" -v earlier="${earlier_step}" '
+    /^  [a-z0-9-]+:$/ { current = substr($0, 3, length($0) - 3); earlier_seen = 0; next }
+    current != job { next }
+    $0 == "      - name: " earlier { earlier_seen = 1 }
+    $0 == "      - name: " later { found = 1; if (earlier_seen) ordered = 1 }
     END {
-      later_line = 0
-      for (i = 1; i <= NR; i++) {
-        if (line[i] == "      - name: " later) { later_line = i; break }
-      }
-      if (later_line == 0) { printf("missing step: %s\n", later) > "/dev/stderr"; exit 1 }
-      earlier_line = 0
-      for (i = 1; i < later_line; i++) {
-        if (line[i] == "      - name: " earlier) earlier_line = i
-      }
-      if (earlier_line == 0) {
-        printf("step is not preceded by %s: %s\n", earlier, later) > "/dev/stderr"
+      if (!found) { printf("step is not in job %s: %s\n", job, later) > "/dev/stderr"; exit 1 }
+      if (!ordered) {
+        printf("step is not preceded by %s in job %s: %s\n", earlier, job, later) > "/dev/stderr"
         exit 1
       }
     }
@@ -169,10 +170,11 @@ require_contains "${WORKFLOW}" "tests/e2e/fixtures/image-capabilities/sdk.test.m
 require_contains "${WORKFLOW}" "tests/e2e/fixtures/image-capabilities/provider.test.mjs" \
   "image-capabilities provider registration"
 require_step_gate "${WORKFLOW}" "Test image-capabilities fixtures and runner" \
-  "matrix.service == 'mcp-host'" \
-  "image-capabilities step mcp-host gate"
-require_step_after "${WORKFLOW}" "Test image-capabilities fixtures and runner" "Build" \
-  "image-capabilities step ordered after Build in the same job"
+  "matrix.shard == 1" \
+  "image-capabilities step shard-1 gate"
+require_step_in_job_after "${WORKFLOW}" "mcp-host-shards" \
+  "Test image-capabilities fixtures and runner" "Build" \
+  "image-capabilities step inside mcp-host-shards, after that job's Build"
 require_contains "${RUNNER}" 'bash "${SCRIPT_DIR}/ensure-e2e-deps.sh" tests/e2e' \
   "runner dependency install through the lockfile-aware helper"
 require_contains "${ROOT_DIR}/Makefile" "bash scripts/e2e/ensure-e2e-deps.sh tests/e2e" \

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   DataTable,
   DialogShell,
@@ -10,7 +10,6 @@ import {
   TableViewport,
 } from '@clerum/frontend-components'
 import { Button } from '@components/Button'
-import { CheckboxField } from '@components/CheckboxField'
 import { FormField } from '@components/FormField'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TextInput } from '@components/TextInput'
@@ -23,6 +22,7 @@ import {
   IconTelegram,
   IconTimer,
 } from '@components/icons'
+import { isSilentApiError } from '@lib/api'
 import {
   approvalAccountBotLabel,
   approvalAccountConversationTypeLabel,
@@ -79,11 +79,11 @@ export function TelegramVerificationPanel({
   const [nowMs, setNowMs] = useState(Date.now())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [errorFromCloseRefresh, setErrorFromCloseRefresh] = useState(false)
+  const previousAccountsRef = useRef(accounts)
   const [editingAccount, setEditingAccount] = useState<WorkflowApprovalMediumAccount | null>(null)
   const [displayNameBusy, setDisplayNameBusy] = useState(false)
   const [displayNameError, setDisplayNameError] = useState('')
-  const [teamsReplyInThreads, setTeamsReplyInThreads] = useState(true)
-  const [teamsReplyInThreadsTouched, setTeamsReplyInThreadsTouched] = useState(false)
   const [bypassTargetSelection, setBypassTargetSelection] = useState(false)
   const selectedTarget = useMemo(
     () => targets.find(target => target.id === selectedTargetId) ?? null,
@@ -153,7 +153,7 @@ export function TelegramVerificationPanel({
   const verifyTitle = `Verify your ${providerLabel} channel`
   const verifyDescription =
     medium === 'teams'
-      ? 'Prove you control the Microsoft Teams bot by posting a verification code. It only takes a minute.'
+      ? 'If your Teams account email matches your Profile email, the bot recognizes you automatically on your first message. Otherwise, post this verification code to link your account.'
       : medium === 'slack'
         ? 'Verify your Slack by sending a verification code. It only takes a minute.'
         : `Verify your ${providerLabel} by sending a verification code. It only takes a minute.`
@@ -189,14 +189,21 @@ export function TelegramVerificationPanel({
     return () => window.clearInterval(interval)
   }, [pending])
 
+  useEffect(() => {
+    if (previousAccountsRef.current === accounts) return
+    previousAccountsRef.current = accounts
+    if (modalOpen || !errorFromCloseRefresh) return
+    setError('')
+    setErrorFromCloseRefresh(false)
+  }, [accounts, errorFromCloseRefresh, modalOpen])
+
   function openConnectionModal(preselectTargetId?: string, autoStart = false) {
     setError('')
+    setErrorFromCloseRefresh(false)
     setPending(null)
     setBypassTargetSelection(autoStart)
     const nextTargetId = preselectTargetId || (targets.length === 1 ? targets[0]!.id : '')
     setSelectedTargetId(nextTargetId)
-    setTeamsReplyInThreads(true)
-    setTeamsReplyInThreadsTouched(false)
     setModalOpen(true)
     if (autoStart && nextTargetId) void startConnection(nextTargetId)
   }
@@ -205,7 +212,12 @@ export function TelegramVerificationPanel({
     if (busy) return
     setBypassTargetSelection(false)
     setModalOpen(false)
-    void onAccountsRefresh().catch(() => undefined)
+    void onAccountsRefresh().catch((err: unknown) => {
+      // A silent error is an expired session that the API client has already handled.
+      if (isSilentApiError(err)) return
+      setErrorFromCloseRefresh(true)
+      setError(err instanceof Error ? err.message : `Failed to refresh ${providerLabel} channels`)
+    })
   }
 
   async function handleCopy(value: string, label: string) {
@@ -255,16 +267,12 @@ export function TelegramVerificationPanel({
     if (!targetId) return
     setBusy(true)
     setError('')
+    setErrorFromCloseRefresh(false)
     try {
       if (medium === 'slack' || medium === 'teams') {
-        const target = targets.find(item => item.id === targetId)
         const session = await createWorkflowApprovalMediumLinkSession({
           medium,
           targetId,
-          providerWorkspaceId: target?.providerWorkspaceId ?? null,
-          ...(medium === 'teams' && teamsReplyInThreadsTouched
-            ? { replyInThreads: teamsReplyInThreads }
-            : {}),
         })
         setNowMs(Date.now())
         setPending(session)
@@ -278,6 +286,7 @@ export function TelegramVerificationPanel({
       }
     } catch (err) {
       setBypassTargetSelection(false)
+      setErrorFromCloseRefresh(false)
       setError(err instanceof Error ? err.message : `Failed to start ${providerLabel} connection`)
     } finally {
       setBusy(false)
@@ -487,18 +496,6 @@ export function TelegramVerificationPanel({
                     disabled={disabled || busy}
                   />
                 </FormField>
-                {medium === 'teams' ? (
-                  <CheckboxField
-                    checked={teamsReplyInThreads}
-                    onChange={event => {
-                      setTeamsReplyInThreadsTouched(true)
-                      setTeamsReplyInThreads(event.target.checked)
-                    }}
-                    disabled={disabled || busy}
-                    label="Reply in thread"
-                    description="Keep bot replies, workflow approvals, and results in the Teams thread where the request started."
-                  />
-                ) : null}
               </div>
             ) : (
               <div className="cu-connect-flow__loading" role="status">
@@ -515,9 +512,9 @@ export function TelegramVerificationPanel({
                 <p className="cu-connect-flow__description">{verifyDescription}</p>
                 {medium === 'teams' ? (
                   <p className="cu-connect-flow__description">
-                    Verify once in any post to connect the entire Teams channel. The bot will
-                    recognize you in every current and future post and thread in that channel.
-                    Personal chats are connected separately.
+                    This code links your account once. After that, the bot will recognize you in
+                    every current and future post and thread in that Teams channel. Personal chats
+                    are connected separately.
                   </p>
                 ) : null}
                 {activeTarget ? (
@@ -562,12 +559,18 @@ export function TelegramVerificationPanel({
                                 botHandle || `the selected ${providerLabel} App`
                               } in the conversation you want to connect.`}
                       </p>
-                      {activeTarget?.replyOnlyWhenMentioned ? (
+                      {/* The Slack and Teams readers decide from the mentions (and, for
+                          Slack, the thread), not from the stored reply option, so their
+                          hint does not read it. Telegram still follows the option. */}
+                      {activeTarget &&
+                      (medium === 'slack' ||
+                        medium === 'teams' ||
+                        activeTarget.replyOnlyWhenMentioned) ? (
                         <p className="cu-connect-flow__step-text">
                           {medium === 'teams'
                             ? 'Mention the Microsoft Teams bot in each channel message so it responds.'
                             : medium === 'slack'
-                              ? 'When using a channel, mention the Slack App in each message so it responds.'
+                              ? 'When using a channel, mention the Slack App so it responds. In a thread where it was mentioned, or that started under one of its messages, it also answers replies without a mention until another app or bot is mentioned there or one reply mentions more than 50 other users or bots.'
                               : 'When adding the bot to a group, mention it in each message so it responds.'}
                         </p>
                       ) : null}
@@ -626,7 +629,7 @@ export function TelegramVerificationPanel({
                       <p className="cu-connect-flow__step-title">Send the verification code</p>
                       <p className="cu-connect-flow__step-text">
                         {medium === 'teams'
-                          ? 'Send this one-time code in any post in that Teams channel and mention the bot. You will not need to verify each post or thread.'
+                          ? 'If your Teams account was not recognized automatically, send this one-time code in any post in that Teams channel and mention the bot. You will not need to verify each post or thread.'
                           : medium !== 'telegram'
                             ? `Send this one-time code in that ${providerLabel} conversation. If you are using a channel, mention the app before the code.`
                             : `Send this verification code in ${providerLabel}.`}

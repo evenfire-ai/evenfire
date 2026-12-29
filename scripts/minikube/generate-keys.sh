@@ -37,8 +37,24 @@ ok()  { echo -e "${GREEN}  OK${NC} — $*"; }
 TMPDIR=$(mktemp -d)
 trap "rm -rf $TMPDIR" EXIT
 
+# Reads a Secret with --ignore-not-found, so a missing Secret is empty output
+# with exit 0 and any non-zero exit is a real read failure (API server down,
+# RBAC, wrong context). Treating that failure as "missing" would generate a
+# fresh value and write it over the one the cluster already holds, which
+# invalidates every token and stored ciphertext keyed to it. Abort instead.
+read_secret_or_die() {
+  local out
+  if ! out=$($KC get secret "$@" --ignore-not-found); then
+    echo "ERROR: could not read Secret ($*); refusing to generate keys that could replace existing ones" >&2
+    exit 1
+  fi
+  printf '%s' "$out"
+}
+
 ensure_control_ui_secret() {
-  if $KC get secret control-ui-secrets -n control-plane >/dev/null 2>&1; then
+  local existing
+  existing=$(read_secret_or_die control-ui-secrets -n control-plane -o name)
+  if [ -n "$existing" ]; then
     ok "control-ui-secrets already exists"
     return
   fi
@@ -52,27 +68,27 @@ ensure_control_ui_secret() {
   ok "control-ui-secrets created"
 }
 
-ensure_prompt_history_encryption_key() {
-  local present key encoded patch_file
-  present=$($KC get secret control-api-secrets -n control-plane \
-    -o go-template='{{if index .data "TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY"}}present{{end}}' \
-    2>/dev/null || true)
+# Adds one generated hex encryption key to an existing control-api-secrets
+# when it is missing, without touching the keys already there.
+ensure_control_api_encryption_key() {
+  local key_name="$1" label="$2" present key encoded patch_file
+  present=$(read_secret_or_die control-api-secrets -n control-plane \
+    -o go-template="{{if index .data \"${key_name}\"}}present{{end}}")
   if [ "$present" = "present" ]; then
-    ok "tracing approval prompt-history encryption key already exists"
+    ok "${label} already exists"
     return
   fi
 
-  log "Adding missing tracing approval prompt-history encryption key..."
+  log "Adding missing ${label}..."
   key=$(openssl rand -hex 32)
   encoded=$(printf '%s' "$key" | base64 | tr -d '\n')
-  patch_file="$TMPDIR/control-api-prompt-history-key-patch.json"
-  (umask 077; printf '{"data":{"TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY":"%s"}}' \
-    "$encoded" > "$patch_file")
+  patch_file="$TMPDIR/control-api-${key_name}-patch.json"
+  (umask 077; printf '{"data":{"%s":"%s"}}' "$key_name" "$encoded" > "$patch_file")
   $KC patch secret control-api-secrets -n control-plane \
     --type=merge --patch-file="$patch_file" >/dev/null
   rm -f "$patch_file"
   unset key encoded
-  ok "tracing approval prompt-history encryption key added"
+  ok "${label} added"
 }
 
 # ── ANTI-PATTERN GUARD ──────────────────────────────────────────────────
@@ -80,11 +96,14 @@ ensure_prompt_history_encryption_key() {
 # admin login (password hash was signed with old key). Only generate
 # keys if the Secret does NOT already exist in the cluster.
 # ───────────────────────────────────────────────────────────────────────
-EXISTING_SECRET=$($KC get secret control-api-secrets -n control-plane -o name 2>/dev/null || true)
+EXISTING_SECRET=$(read_secret_or_die control-api-secrets -n control-plane -o name)
 if [ -n "$EXISTING_SECRET" ] && [ "${FORCE_REGEN:-}" != "true" ]; then
   log "JWT signing keys already exist in cluster (control-api-secrets)."
   log "Skipping key generation to preserve existing tokens and sessions."
-  ensure_prompt_history_encryption_key
+  ensure_control_api_encryption_key TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY \
+    "tracing approval prompt-history encryption key"
+  ensure_control_api_encryption_key SESSION_CATALOG_TITLE_ENCRYPTION_KEY \
+    "session catalog title encryption key"
   ensure_control_ui_secret
   log "To force regeneration: FORCE_REGEN=true ./scripts/minikube/generate-keys.sh"
   # Extract existing keys from cluster for the yaml manifest
@@ -140,6 +159,8 @@ OAUTH_STATE_HMAC_SECRET=$(openssl rand -hex 32)
 OAUTH_ENCRYPTION_KEY=$(openssl rand -hex 32)
 log "Generating tracing approval prompt-history encryption key..."
 TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY=$(openssl rand -hex 32)
+log "Generating session catalog title encryption key..."
+SESSION_CATALOG_TITLE_ENCRYPTION_KEY=$(openssl rand -hex 32)
 log "Generating Control UI public token CSRF secret..."
 CONTROL_UI_PUBLIC_TOKEN_CSRF_SECRET=$(openssl rand -hex 32)
 
@@ -217,6 +238,7 @@ $(echo "$ADMIN_PRIVATE" | sed 's/^/    /')
   CONTROL_API_OAUTH_STATE_HMAC_SECRET: "${OAUTH_STATE_HMAC_SECRET}"
   CONTROL_API_OAUTH_ENCRYPTION_KEY: "${OAUTH_ENCRYPTION_KEY}"
   TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY: "${TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY}"
+  SESSION_CATALOG_TITLE_ENCRYPTION_KEY: "${SESSION_CATALOG_TITLE_ENCRYPTION_KEY}"
 ---
 apiVersion: v1
 kind: Secret

@@ -86,12 +86,12 @@ async function emitProfileSessionCookie(
 afterEach(() => vi.restoreAllMocks())
 
 describe('V1 JWT and Profile session-cookie lifetime contract', () => {
-  it('matches the real default JWT and Set-Cookie lifetimes at seven days', async () => {
+  it('matches the real default JWT and Set-Cookie lifetimes at 30 days', async () => {
     await withExternalCookieProducer(undefined, async (cookieTtlSeconds, setCookie) => {
       const { token, ttlSeconds } = signDefaultToken()
 
       expect(ttlSeconds).toBe(cookieTtlSeconds)
-      expect(ttlSeconds).toBe(604_800)
+      expect(ttlSeconds).toBe(2_592_000)
 
       const response = await emitProfileSessionCookie(setCookie, token)
       expect(String(response.headers['set-cookie'])).toContain('Max-Age=' + cookieTtlSeconds)
@@ -103,7 +103,7 @@ describe('V1 JWT and Profile session-cookie lifetime contract', () => {
       const { token, ttlSeconds } = signDefaultToken()
 
       expect(cookieTtlSeconds).toBe(7_200)
-      expect(ttlSeconds).toBe(604_800)
+      expect(ttlSeconds).toBe(2_592_000)
 
       const response = await emitProfileSessionCookie(setCookie, token)
       expect(String(response.headers['set-cookie'])).toContain('Max-Age=7200')

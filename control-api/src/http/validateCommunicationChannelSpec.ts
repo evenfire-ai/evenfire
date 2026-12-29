@@ -4,6 +4,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
+/**
+ * Slack bot user ids as `<@U…>` mentions carry them, the same bound the CRD
+ * declares for `spec.slackSettings.readableExternalBots`. A legacy `B…` bot id
+ * is refused: the context read classifies posts by their `user` id.
+ */
+const SLACK_BOT_USER_ID_RE = /^[UW][A-Z0-9]{2,31}$/
+const READABLE_EXTERNAL_BOTS_MAX = 50
+
+function readableExternalBotsIssues(value: unknown): ValidationIssue[] {
+  const field = 'spec.slackSettings.readableExternalBots'
+  if (!Array.isArray(value)) {
+    return [{ field, message: 'readableExternalBots must be a list of Slack bot user IDs' }]
+  }
+  const issues: ValidationIssue[] = []
+  if (value.length > READABLE_EXTERNAL_BOTS_MAX) {
+    issues.push({
+      field,
+      message: `readableExternalBots can list at most ${READABLE_EXTERNAL_BOTS_MAX} bots`,
+    })
+  }
+  const seen = new Set<string>()
+  value.forEach((entry, index) => {
+    if (typeof entry !== 'string' || !SLACK_BOT_USER_ID_RE.test(entry)) {
+      issues.push({
+        field: `${field}[${index}]`,
+        message: 'readableExternalBots entries must be Slack bot user IDs (U… or W…)',
+      })
+      return
+    }
+    if (seen.has(entry)) {
+      issues.push({ field: `${field}[${index}]`, message: `${entry} is listed twice` })
+    }
+    seen.add(entry)
+  })
+  return issues
+}
+
 export function validateCommunicationChannelSpec(spec: Record<string, unknown>): ValidationIssue[] {
   const errors: ValidationIssue[] = []
   const access = isRecord(spec.access) ? spec.access : null
@@ -60,6 +97,9 @@ export function validateCommunicationChannelSpec(spec: Record<string, unknown>):
       field: 'spec.slackSettings.replyInThreads',
       message: 'replyInThreads must be a boolean',
     })
+  }
+  if (slackSettings?.readableExternalBots !== undefined) {
+    errors.push(...readableExternalBotsIssues(slackSettings.readableExternalBots))
   }
   const teamsSettings = isRecord(spec.teamsSettings) ? spec.teamsSettings : null
   if (teamsSettings?.appName !== undefined) {

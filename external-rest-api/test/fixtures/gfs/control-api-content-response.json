@@ -1,0 +1,9 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/octet-stream",
+    "content-length": "11",
+    "x-gfs-version": "2"
+  },
+  "bodyBase64": "aGVsbG8gd29ybGQ="
+}

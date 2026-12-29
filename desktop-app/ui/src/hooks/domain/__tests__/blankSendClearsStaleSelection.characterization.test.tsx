@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 let clerum: MockClerum
@@ -32,7 +32,7 @@ describe('blank send clears stale pending selection', () => {
   it('selects the send-created chat after leaving and returning to chat', async () => {
     const currentController = renderController({ navItem: 'chat', loadMenuData: false })
     controller = currentController
-    await waitFor(() => expect(currentController.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
 
     act(() => {
       currentController.result.current.setPendingChatSelection('agent-x', null, {

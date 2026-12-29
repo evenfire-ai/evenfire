@@ -1,6 +1,8 @@
-import { evaluateTaskBrake } from '../../budget/taskBrake'
+import { TaskBrakeTripError, evaluateTaskBrake } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { projectGfsApproval } from '../../visualInput/suspension'
+import { copyPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
+import { LlmError, LlmErrorCode } from '../errors'
 import type {
   Attachment,
   ChatMessage,
@@ -11,6 +13,7 @@ import type {
   ToolResult,
 } from '../types'
 import type { LoopConfig } from './loopConfig'
+import { projectModelOnlyContext } from './modelOnlyContext'
 import {
   handleLoopErrorRecovery,
   hasToolResultForCurrentUserTurn,
@@ -45,6 +48,12 @@ import {
   buildWorkflowTriggerImmediateFallbackResponse,
   buildWorkflowTriggerNonRunFallbackWhenResponseOmitsClarification,
 } from './toolUseLoopWorkflowTriggerFallbacks'
+import {
+  logToolCallsTruncated,
+  truncatedToolCallMessages,
+  truncationBudgetSpent,
+  truncationOutputTokens,
+} from './truncatedToolCalls'
 
 export { executeSingleTool } from './toolUseLoopSingleTool'
 export { buildOutputPreview, extractInputPreview } from './toolUseLoopPreviews'
@@ -78,6 +87,10 @@ export async function runToolUseLoop(
   let workflowArtifactTextResponseRecovered = false
   let workflowTriggerTextResponseRecovered = false
   let workflowTriggerAfterListTextResponseRecovered = false
+  // Per invocation: a resume after approval calls the loop again and starts
+  // from zero, so the human who approves bounds the reset.
+  let consecutiveTruncations = 0
+  let truncationsThisTurn = 0
   const collectedAttachments: Attachment[] = []
   const userRequestText = latestUserText(initialMessages)
 
@@ -129,8 +142,13 @@ export async function runToolUseLoop(
 
       messages = await manageMessagesForIteration(config, messages, iteration, tools, true)
 
+      // Model-only input: only the reasoning call's copy carries the block;
+      // `messages` (saved contexts, recovery, history) never does.
       const context: ReasoningContext = {
-        messages,
+        messages:
+          config.modelOnlyContext !== undefined
+            ? projectModelOnlyContext(messages, config.modelOnlyContext)
+            : messages,
         available_tools: tools,
         job_description: jobDescription,
         signal: config.abortSignal,
@@ -144,6 +162,16 @@ export async function runToolUseLoop(
       )
       if (continuingFromToolResults) lastToolResults = null
       if (config.abortSignal?.aborted) return { type: 'cancelled', reason: 'signal_aborted' }
+      // The brake can also refuse the call at dispatch: a helper's model port
+      // checks again once its model slot is granted. That ends the loop as the
+      // check above does, never as a model error.
+      if (result.type === 'error' && result.error instanceof TaskBrakeTripError) {
+        return taskBrakeResult(config, iteration, result.error.trip, collectedAttachments)
+      }
+
+      if (result.type !== 'truncated_tool_calls' && result.type !== 'error') {
+        consecutiveTruncations = 0
+      }
 
       switch (result.type) {
         case 'text': {
@@ -187,6 +215,7 @@ export async function runToolUseLoop(
             Array.isArray(lastCompletedToolResultsForFallback) &&
             lastCompletedToolResultsForFallback.some(result => result.name === 'workflow_list')
           if (
+            config.workflowTriggerRecovery !== false &&
             continuingFromToolResults &&
             !workflowTriggerAfterListTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -232,6 +261,7 @@ export async function runToolUseLoop(
           }
 
           if (
+            config.workflowTriggerRecovery !== false &&
             !continuingFromToolResults &&
             !workflowTriggerTextResponseRecovered &&
             !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
@@ -271,6 +301,8 @@ export async function runToolUseLoop(
           }
 
           if (loopController.shouldAccept(result.content, iteration)) {
+            // A final answer ends the turn a redirect waited on: nothing to count.
+            config.conversation.git_redirect_pending = false
             return responseResult(
               config,
               iteration,
@@ -375,7 +407,13 @@ export async function runToolUseLoop(
                 ...collectedAttachments,
               ]
             }
-            return { type: 'need_approval', approval: projectGfsApproval(pendingApproval) }
+            return {
+              type: 'need_approval',
+              approval: copyPendingApprovalDisplayNameOverride(
+                pendingApproval,
+                projectGfsApproval(pendingApproval)
+              ),
+            }
           }
           if (stopTurn) {
             // A15 U1 — a trusted tool ended the turn: keep the batch's results
@@ -433,6 +471,67 @@ export async function runToolUseLoop(
           continue
         }
 
+        case 'truncated_tool_calls': {
+          consecutiveTruncations++
+          truncationsThisTurn++
+          const terminal = truncationBudgetSpent({
+            consecutive: consecutiveTruncations,
+            thisTurn: truncationsThisTurn,
+          })
+          // The model is the one that served the call, so the provider must be too.
+          const provider = config.servedProviderName?.() ?? config.providerName
+          logToolCallsTruncated({
+            provider,
+            model: result.model,
+            toolNames: result.calls.map(call => call.name),
+            iteration,
+            consecutive: consecutiveTruncations,
+            thisTurn: truncationsThisTurn,
+            outcome: terminal ? 'terminal' : 'recovered',
+          })
+          if (terminal) {
+            // Returned directly rather than through handleLoopErrorRecovery: no
+            // workflow fallback may turn a cut write into a reply.
+            return {
+              type: 'error',
+              error: new LlmError(
+                `Model output was cut at its output limit while emitting tool calls ${truncationsThisTurn} time(s) this turn; the tool calls in the cut responses were not executed`,
+                provider ?? 'unknown',
+                LlmErrorCode.OutputTruncated,
+                false
+              ),
+            }
+          }
+
+          // The partial payload is not replayed: it would only spend context
+          // and invite the model to continue the same oversized call.
+          messages.push({
+            role: 'assistant',
+            content: result.content ?? '',
+            tool_calls: result.calls.map(call => ({ ...call, arguments: {} })),
+            reasoning_content: result.reasoning_content,
+          })
+          const texts = truncatedToolCallMessages(result.calls, {
+            isAvailable: name => toolRegistry.get(name) !== null,
+            outputTokens: truncationOutputTokens(result.usage, result.usage_reported),
+          })
+          const truncatedResults: ToolResult[] = result.calls.map((call, index) => ({
+            tool_call_id: call.id,
+            name: call.name,
+            content: texts[index],
+            is_error: true,
+          }))
+          appendToolResults(
+            messages,
+            truncatedResults,
+            collectedAttachments,
+            config.imageSourceIdentity === true
+          )
+          lastToolResults = truncatedResults
+          validateToolLinkages(messages)
+          continue
+        }
+
         case 'need_approval':
           logger.info({ component: 'Loop', iterations: iteration + 1 }, 'Loop requires approval')
           return { type: 'need_approval', approval: projectGfsApproval(result.approval) }
@@ -447,6 +546,7 @@ export async function runToolUseLoop(
             messages,
             iteration,
             userRequestText,
+            workflowTriggerRecovery: config.workflowTriggerRecovery,
           })
 
           if (recovery.type === 'continue') {
@@ -478,6 +578,11 @@ export async function runToolUseLoop(
             'Loop failed'
           )
           return { type: 'error', error: result.error }
+        }
+
+        default: {
+          const _exhaustive: never = result
+          void _exhaustive
         }
       }
     }

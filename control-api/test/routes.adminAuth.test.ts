@@ -123,6 +123,8 @@ describe('routes/adminAuth', () => {
       .expect(200)
 
     expect(res.body.token).toBeUndefined()
+    expect(adminToken.signAdminToken).toHaveBeenCalled()
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
     expect(String(res.headers['set-cookie'])).toContain('control_ui_admin_session=admin-jwt')
     expect(String(res.headers['set-cookie'])).toContain('HttpOnly')
     expect(String(res.headers['set-cookie'])).toContain('Secure')
@@ -151,6 +153,8 @@ describe('routes/adminAuth', () => {
       .send({ email: 'Admin@Example.com', username: 'admin', password: 'changeme123!' })
       .expect(200)
 
+    expect(adminToken.signAdminToken).toHaveBeenCalled()
+    expect(String(res.headers['set-cookie'])).toContain('Max-Age=604800')
     expect(res.body.me).toMatchObject({
       id: 'admin-id',
       username: 'admin',

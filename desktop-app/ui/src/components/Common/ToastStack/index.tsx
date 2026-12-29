@@ -5,11 +5,11 @@ import type { ToastStackProps } from './types'
 // (polite for status, assertive for alert), so we do NOT set aria-live on
 // the container -- duplicating it caused double-announcements on screen
 // readers for error toasts.
-export function ToastStack({ items, onDismiss }: ToastStackProps) {
+export function ToastStack({ items, onDismiss, placement = 'top' }: ToastStackProps) {
   if (!items.length) return null
 
   return (
-    <aside className="toast-stack">
+    <aside className={`toast-stack toast-stack--${placement}`}>
       {items.map(item => (
         <div
           key={item.id}
@@ -30,6 +30,7 @@ export function ToastStack({ items, onDismiss }: ToastStackProps) {
             <button
               type="button"
               className="toast-action"
+              aria-label={item.action.ariaLabel}
               onClick={() => {
                 item.action?.onAction()
                 onDismiss?.(item.id)

@@ -3,6 +3,14 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+// AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
+// are placeholders, so the real request would go out to the network: no server has published one.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 // The chat store binds to the filesystem (Electron userData). Mock it so
 // passwordLogin can be asserted to bind the env-scoped store without touching
 // real directories.
@@ -374,10 +382,8 @@ describe('AppService invitation configuration lookup', () => {
     process.env.RPC_PROXY_BASE_URL = 'https://rpc.example.com'
     vi.resetModules()
 
-    const [{ AppService }, { getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] = await Promise.all([
-      import('../appService.js'),
-      import('../config.js'),
-    ])
+    const [{ AppService }, { config, getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] =
+      await Promise.all([import('../appService.js'), import('../config.js')])
     const service = new AppService() as unknown as {
       authClient: {
         getMe: ReturnType<typeof vi.fn>
@@ -430,6 +436,12 @@ describe('AppService invitation configuration lookup', () => {
       authenticated: true,
       me,
       sessionGeneration: 3,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: getActiveEnvKey(),
+        restRouteBase: config.externalRestApiBaseUrl.replace(/\/+$/, ''),
+        configuredRpcOrigin: new URL(config.rpcProxyBaseUrl).origin,
+      },
     })
     expect(service.getCachedUserId()).toBe('user-1')
     expect(getSessionToken).not.toHaveBeenCalled()
@@ -461,9 +473,10 @@ describe('AppService invitation configuration lookup', () => {
       },
     }))
 
-    const [{ AppService }, chatStoreBinding] = await Promise.all([
+    const [{ AppService }, chatStoreBinding, runtime] = await Promise.all([
       import('../appService.js'),
       import('../chatStoreBinding.js'),
+      import('../config.js'),
     ])
     chatStoreBinding.__setChatStoreBaseDirForTests(path.dirname(configPath))
     const me = {
@@ -502,10 +515,18 @@ describe('AppService invitation configuration lookup', () => {
     const second = service.getSessionState()
     resolveMe(me)
 
-    await expect(Promise.all([first, second])).resolves.toEqual([
-      { authenticated: true, me, sessionGeneration: 1 },
-      { authenticated: true, me, sessionGeneration: 1 },
-    ])
+    const expected = {
+      authenticated: true,
+      me,
+      sessionGeneration: 1,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: runtime.getActiveEnvKey(),
+        restRouteBase: runtime.config.externalRestApiBaseUrl.replace(/\/+$/, ''),
+        configuredRpcOrigin: new URL(runtime.config.rpcProxyBaseUrl).origin,
+      },
+    }
+    await expect(Promise.all([first, second])).resolves.toEqual([expected, expected])
     expect(getSessionToken).toHaveBeenCalledTimes(1)
     expect(getMe).toHaveBeenCalledTimes(1)
   })

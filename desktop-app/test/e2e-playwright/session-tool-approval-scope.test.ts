@@ -24,8 +24,10 @@
  *       (the per-chat grant is stored).
  *   ALL in allow_all, shell_exec runs with no card and cron_manage create still
  *       shows a card.
- * The canonical minikube Host sets no modeCeiling, so every chat is manual.
- * Each mode row raises the ceiling on the chatllm Host for itself, waits until
+ * The canonical minikube Host sets no modeCeiling, so a Desktop (rpc) chat reads
+ * the manual ceiling; only Telegram, Slack and Teams sessions read allow_all.
+ * A Desktop chat still starts at its stored mode, manual.
+ * Each mode row sets the ceiling on the chatllm Host for itself, waits until
  * mcp-host reports it in a session read, and restores it afterwards. The patch runs under the T2
  * mutation lease and tests the live `spec.approval`, so it never overwrites a
  * concurrent change. No classifier-APPROVE row. The auto row pins
@@ -373,7 +375,7 @@ function patchHost(operations: unknown[]): void {
 }
 
 /**
- * Named precondition: raises `spec.approval.modeCeiling` on the chatllm Host
+ * Named precondition: sets `spec.approval.modeCeiling` on the chatllm Host
  * for one row. Both patches test the Host uid and the whole live
  * `spec.approval`, so a concurrent edit fails the patch instead of being
  * overwritten. The canonical overlay sets no ceiling, so a ceiling that is
@@ -398,7 +400,7 @@ function modeCeilingFixture(ceiling: ApprovalMode, extra: Record<string, string>
   }
   const raised = { ...original.approval, modeCeiling: ceiling, ...extra }
   return {
-    /** The ceiling mcp-host reports once `restore` has run: absent reads manual. */
+    /** The ceiling mcp-host reports once `restore` has run: absent reads manual for rpc. */
     restoredCeiling: 'manual' as ApprovalMode,
     apply: () => {
       patchHost([

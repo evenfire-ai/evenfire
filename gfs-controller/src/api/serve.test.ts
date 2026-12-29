@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { GfsAuthError, type GfsScope, type GfsVerifiedClaims } from '../auth/verify'
 import type { AuthzContext } from '../authz/permissionClient'
@@ -761,6 +763,61 @@ describe('GfsReadServer.tryHandle — served reads', () => {
     expect(res.headers['Content-Length']).toBe('11')
     expect(res.headers['X-Gfs-Uri']).toBe(`gfs://main/${RID}`)
     expect(res.body).toBe('hello world')
+  })
+
+  it('200 content carries the served version as X-Gfs-Version, which only success responses carry', async () => {
+    // Control API and Desktop read-side tests replay this producer response from the fixture.
+    const fixture = JSON.parse(
+      readFileSync(
+        join(process.cwd(), '../control-api/test/fixtures/gfs/content-response.json'),
+        'utf8'
+      )
+    ) as unknown
+    const res = new FakeRes()
+    await run(deps(), req(`/v1/resources/${RID}/content`, { auth: 'Bearer t' }), res)
+    expect({
+      status: res.statusCode,
+      headers: res.headers,
+      bodyBase64: Buffer.from(res.body, 'utf8').toString('base64'),
+    }).toEqual(fixture)
+    expect(res.headers['X-Gfs-Version']).toBe(String(FILE.version))
+
+    const later = new FakeRes()
+    await run(
+      deps({
+        store: {
+          getResource: async () => ({ ...FILE, version: 41 }),
+          listChildren: async () => [],
+        },
+      }),
+      req(`/v1/resources/${RID}/content`, { auth: 'Bearer t' }),
+      later
+    )
+    expect(later.statusCode).toBe(200)
+    expect(later.headers['X-Gfs-Version']).toBe('41')
+    expect(later.headers['X-Gfs-Version']).toMatch(/^\d+$/)
+
+    const failures = [
+      deps({ authorize: async () => ({ allowed: false }) }),
+      deps({ store: { getResource: async () => null, listChildren: async () => [] } }),
+      deps({ store: { getResource: async () => DIR, listChildren: async () => [] } }),
+      deps({
+        store: {
+          getResource: async () => ({ ...FILE, deletedAt: '2026-01-02T00:00:00.000Z' }),
+          listChildren: async () => [],
+        },
+      }),
+    ]
+    const statuses: number[] = []
+    for (const d of failures) {
+      const failed = new FakeRes()
+      await run(d, req(`/v1/resources/${RID}/content`, { auth: 'Bearer t' }), failed)
+      statuses.push(failed.statusCode)
+      expect(Object.keys(failed.headers).map(name => name.toLowerCase())).not.toContain(
+        'x-gfs-version'
+      )
+    }
+    expect(statuses).toEqual([403, 404, 409, 410])
   })
 
   it('destroys the blob stream when the client disconnects mid-download', async () => {

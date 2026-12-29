@@ -7,7 +7,7 @@ import { ChatStore } from '../../src/chatStore'
 import { isPathInside } from '../../src/devIsolation'
 import { assertSafeFilesystemSegment } from '../../src/pathSafety'
 import { type ChatAuthorityScope } from '../../src/types'
-import { SIDEBAR_SESSION_PREVIEW_LIMIT as SIDEBAR_PREVIEW } from '../../ui/src/constants/navigation'
+import { SIDEBAR_SESSION_PREVIEW_LIMIT } from '../../ui/src/constants/navigation'
 import { assertAllowedKubeContext } from './global-setup'
 import { createFixture } from './helpers/chatCacheFixture.mjs'
 import {
@@ -62,6 +62,8 @@ type Sample = {
   trace?: OpenObservation[]
   /** Relaunch metrics: observed before the test's first pointer event in the window. */
   before_first_click?: boolean
+  /** The chat was not among the New chat preview rows when the open started. */
+  beyond_preview?: boolean
 }
 /** Runs a measured window; the Host snapshot loop of the round is paused while it runs. */
 type Timed = <T>(work: () => Promise<T>) => Promise<T>
@@ -84,6 +86,12 @@ const LIMIT_WINDOW_MS = 65_000
 const RATE_LIMITED = /\b429\b|Too Many Requests/g
 // Relaunch rounds per build in L and W.
 const RELAUNCH_ROUNDS = 3
+// The BEFORE build previews 5 sidebar sessions. A precondition on what the sidebar paints
+// must hold in both builds, or BEFORE waits for a row it never renders.
+const BEFORE_SIDEBAR_PREVIEW = 5
+const SIDEBAR_PREVIEW = Math.min(SIDEBAR_SESSION_PREVIEW_LIMIT, BEFORE_SIDEBAR_PREVIEW)
+// Metrics that time a click on a New chat row (phase O).
+const O_METRICS = new Set(['open_remote_ms', 'open_cached_ms', 'open_memo_ms'])
 // A live Desktop from an earlier A/B run would hold the Keychain item this run needs.
 const AB_PROCESS = /Evenfire Issue1091Ab/
 const rows = (host: string) =>
@@ -126,7 +134,7 @@ async function openChat(
   label: string,
   chat: Chat,
   timed: Timed
-): Promise<{ ms: number; blank: boolean; trace: OpenObservation[] }> {
+): Promise<{ ms: number; blank: boolean; trace: OpenObservation[]; beyondPreview: boolean }> {
   // A deadline, not a fixed sleep: wait only for what is left of the pace since the last open.
   const pace = lastOpenAt + OPEN_PACE_MS - Date.now()
   if (pace > 0) await new Promise(resolve => setTimeout(resolve, pace))
@@ -148,14 +156,39 @@ async function openChat(
   }
   await expect(switchAgent).toContainText(label)
   await expect(page.getByRole('textbox', { name: 'Agent message composer' })).toBeVisible()
+  // A chat beyond the New chat preview is reached through "View all" (the All sessions
+  // list, AFTER) or through "Show more"/"Load more" in place (BEFORE). The two routes are
+  // not the same journey, so those opens are flagged and left out of the O metrics.
+  const viewAll = page.getByRole('button', { name: 'View all', exact: true })
   const more = page.getByRole('button', { name: 'Show more', exact: true })
   const loadMore = page.getByRole('button', { name: 'Load more', exact: true })
   const target = page.locator(agentRow(host, chat.id))
+  let reach: 'preview' | 'beyond' | undefined
+  await expect
+    .poll(
+      async () => {
+        if (await target.isVisible()) reach = 'preview'
+        else if (
+          (await viewAll.isVisible()) ||
+          (await more.isVisible()) ||
+          (await loadMore.isVisible())
+        )
+          reach = 'beyond'
+        return reach
+      },
+      {
+        timeout: 30_000,
+        message: `The selected Host must list its sessions before ${chat.id} is opened.`,
+      }
+    )
+    .toBeDefined()
+  const beyondPreview = reach === 'beyond'
   await expect
     .poll(
       async () => {
         if (await target.isVisible()) return true
-        if (await more.isVisible()) await more.click()
+        if (await viewAll.isVisible()) await viewAll.click()
+        else if (await more.isVisible()) await more.click()
         else if ((await loadMore.isVisible()) && (await loadMore.isEnabled()))
           await loadMore.click()
         return target.isVisible()
@@ -166,7 +199,7 @@ async function openChat(
       }
     )
     .toBe(true)
-  return timed(() =>
+  const opened = await timed(() =>
     page.evaluate(
       ({ selector, chat, messages, skeleton, traceLimit }) =>
         new Promise<{ ms: number; blank: boolean; trace: OpenObservation[] }>((resolve, reject) => {
@@ -245,6 +278,7 @@ async function openChat(
       }
     )
   )
+  return { ...opened, beyondPreview }
 }
 async function relaunchPaint(
   page: Page,
@@ -429,6 +463,8 @@ if (
       rounds,
       samples,
       cells: {} as Record<string, ReturnType<typeof quantiles>>,
+      // `metric/host/chatId` of the opens left out of the O metrics (beyond the New chat preview).
+      excludedBeyondPreview: [] as string[],
       gates: [] as Array<Record<string, string | number | boolean>>,
       // Reported, not gated: another branch profile shares the machine (plan addendum A9.2).
       loadSpread: [] as Array<Record<string, string | number | boolean>>,
@@ -871,7 +907,7 @@ if (
                         .toBe(true)
                     })
                   for (const chat of reopen ? reopenOrder : catalog.chats) {
-                    const { ms, blank, trace } = await openChat(
+                    const { ms, blank, trace, beyondPreview } = await openChat(
                       page,
                       catalog.host,
                       hostLabels[catalog.host]!,
@@ -892,6 +928,7 @@ if (
                       ms,
                       blank,
                       trace,
+                      beyond_preview: beyondPreview,
                     })
                     if (!checked.has(chat.id)) {
                       await expect
@@ -1033,21 +1070,42 @@ if (
                 await ready()
               }))
           }
+      // A chat opened beyond the New chat preview, in any build or round, is left out of that
+      // O metric in both builds, so BEFORE and AFTER compare the same chats. open_remote_ms runs
+      // only in BEFORE (round 1) and has no gate, so its set is not cross-checked. The set is kept per
+      // metric: the first remote load re-sorts the list, so the chats past the preview in the
+      // remote pass are not the ones past it in the cached and memo passes, and one set across
+      // metrics would empty them all.
+      const exclusionKey = (sample: Sample) => `${sample.metric}/${sample.host}/${sample.chatId}`
+      const beyondPreview = new Set(
+        samples.filter(sample => sample.beyond_preview).map(exclusionKey)
+      )
+      const measured = (sample: Sample) =>
+        !O_METRICS.has(sample.metric) || !beyondPreview.has(exclusionKey(sample))
+      report.excludedBeyondPreview = [...beyondPreview].sort()
       const values = (build: Build, host: string, metric: string, roundId?: number) =>
         samples
           .filter(
             sample =>
+              measured(sample) &&
               sample.build === build &&
               sample.host === host &&
               sample.metric === metric &&
               (roundId === undefined || sample.round === roundId)
           )
           .map(sample => sample.ms)
-      for (const sample of samples)
+      for (const sample of samples.filter(measured))
         report.cells[`${sample.build}/${sample.host}/${sample.metric}`] = quantiles(
           values(sample.build, sample.host, sample.metric)
         )
       if (phase === 'OL') {
+        for (const host of HOSTS)
+          for (const metric of ['open_cached_ms', 'open_memo_ms'])
+            for (const build of ['before', 'after'] as const)
+              if (!values(build, host, metric).length)
+                throw new Error(
+                  `precondition: every ${build} ${host} ${metric} open was beyond the New chat preview.`
+                )
         for (const host of HOSTS) {
           const before = quantiles(values('before', host, 'open_cached_ms')).p50,
             after = quantiles(values('after', host, 'open_cached_ms')).p50
@@ -1079,6 +1137,7 @@ if (
           const blanks = (build: Build, metric: string) =>
             samples.filter(
               sample =>
+                measured(sample) &&
                 sample.build === build &&
                 sample.host === host &&
                 sample.metric === metric &&

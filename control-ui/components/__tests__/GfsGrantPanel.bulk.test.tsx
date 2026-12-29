@@ -16,6 +16,7 @@ import {
 } from '@lib/api'
 import { GfsGrantPanel } from '../GfsGrantPanel'
 import { ToastProvider } from '../Toast'
+import activeUserFixture from './fixtures/evendrive-active-users.json'
 
 vi.mock('@lib/api', () => ({
   apiGet: vi.fn(),
@@ -109,6 +110,7 @@ describe('GfsGrantPanel bulk access', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
       ],
     })
@@ -434,6 +436,7 @@ describe('GfsGrantPanel bulk access', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
         {
           id: '11111111-1111-1111-1111-111111111110',
@@ -442,6 +445,7 @@ describe('GfsGrantPanel bulk access', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
       ],
     })
@@ -761,6 +765,7 @@ describe('GfsGrantPanel bulk access', () => {
         displayName: `Bulk User ${String(index + 1).padStart(3, '0')}`,
         picture: null,
         activeTeamCount: 0,
+        lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
       })),
     })
     renderPanel()

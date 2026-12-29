@@ -113,6 +113,7 @@ export type ToastMessage = {
 
 export type ToastMessageAction = {
   label: string
+  ariaLabel?: string
   onAction: () => void
 }
 
@@ -142,6 +143,13 @@ export type WorkflowCompletionNotificationTarget = {
   completedAt: string
 }
 
+/**
+ * How an approval notification was resolved. `already_decided` is the Host
+ * refusing a request another surface or device decided first: it does not say
+ * which way, so the notification only stops offering a decision.
+ */
+export type ApprovalNotificationState = 'approved' | 'denied' | 'already_decided'
+
 export type AppNotification = {
   id: string
   kind: AppNotificationKind
@@ -157,7 +165,7 @@ export type AppNotification = {
     requestId: string
     displayName?: string
   }
-  approvalState?: 'approved' | 'denied'
+  approvalState?: ApprovalNotificationState
   workflow?: WorkflowCompletionNotificationTarget
   sdk?: SdkNotificationTarget
   dedupeKey?: string
@@ -180,6 +188,15 @@ export type FailedAgentSend = {
    */
   agentRef?: string
   chatId?: string | null
+  /**
+   * The composer the send was issued from, as the sender supplied it: the blank
+   * (or still attachment-live promoted) composer's draft-owner id, otherwise the
+   * workspace chat tab id of an ordinary saved-chat composer; null when neither
+   * was supplied. Only the draft-owner case matches a saved binding, so a tab id
+   * is inert for handoff handling. Held in memory with the failure; nothing is
+   * persisted.
+   */
+  workspaceTabId?: string | null
   userMessageId?: string
   /** Model validated by the image guard when this attempt carried images. */
   model?: string
@@ -288,6 +305,13 @@ export type ComposerImageAttachment = {
   dataBase64: string
   sizeBytes: number
   previewDataUrl: string
+}
+
+/** Captures one composer owner and clear lifetime for an asynchronous image read. */
+export type ComposerImageReadOwner = {
+  ownerKey: string
+  clearGeneration: number
+  acceptedAgentRef: string | null
 }
 
 type ComposerFileAttachmentBase = {

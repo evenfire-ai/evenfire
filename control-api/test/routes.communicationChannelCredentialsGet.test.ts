@@ -1,8 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import { ApiException } from '@kubernetes/client-node'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
+import { config } from '../src/config.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { MockGateway } from './mockGateway.js'
@@ -180,5 +183,120 @@ describe('GET /admin/communication-channels/:name/credentials — names only', (
     // re-testing the middleware (middleware.controlUIAuth.test.ts owns that).
     expect(getRes.status).toBe(401)
     expect(getRes.status).toBe(putRes.status)
+  })
+})
+
+// The Slack email permission state of a channel, from one direct
+// `auth.test` call against a local Slack fake.
+describe('GET /admin/communication-channels/:name/slack-email-permission', () => {
+  let answer: { status: number; scopes: string | null }
+  let authTestCalls: number
+  let previousRoot: string
+  let close: () => Promise<void>
+
+  beforeEach(async () => {
+    Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    authTestCalls = 0
+    answer = { status: 200, scopes: null }
+    const server = createServer((req, res) => {
+      if (req.url !== '/api/auth.test') {
+        res.writeHead(404).end()
+        return
+      }
+      authTestCalls += 1
+      const headers: Record<string, string> = { 'content-type': 'application/json' }
+      if (answer.scopes !== null) headers['x-oauth-scopes'] = answer.scopes
+      res.writeHead(answer.status, headers)
+      res.end(JSON.stringify({ ok: true, team_id: 'T-fixture', user_id: 'U-bot-fixture' }))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    previousRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+    close = () => new Promise(resolve => server.close(() => resolve()))
+  })
+
+  afterEach(async () => {
+    config.workflowApprovalSlackApiRoot = previousRoot
+    await close()
+  })
+
+  function channelWithToken(token: string | null) {
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
+    })
+    gatewayMock.getSecret.mockResolvedValue({
+      metadata: { name: 'cc-foo-credentials', namespace: 'channels' },
+      data: token ? { 'slack-bot-token': Buffer.from(token).toString('base64') } : {},
+    })
+  }
+
+  it('answers granted when the token holds users:read.email', async () => {
+    channelWithToken('xoxb-fixture-token')
+    answer = { status: 200, scopes: 'chat:write,users:read,users:read.email' }
+
+    const res = await request(makeApp()).get(
+      '/admin/communication-channels/foo/slack-email-permission'
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ state: 'granted' })
+    expect(authTestCalls).toBe(1)
+    expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels')
+  })
+
+  it('answers missing when the scopes lack users:read.email, and when the header is absent', async () => {
+    channelWithToken('xoxb-fixture-token')
+    answer = { status: 200, scopes: 'chat:write,users:read' }
+    const lacking = await request(makeApp()).get(
+      '/admin/communication-channels/foo/slack-email-permission'
+    )
+    answer = { status: 200, scopes: null }
+    const absent = await request(makeApp()).get(
+      '/admin/communication-channels/foo/slack-email-permission'
+    )
+
+    expect(lacking.body).toEqual({ state: 'missing' })
+    expect(absent.body).toEqual({ state: 'missing' })
+    expect(authTestCalls).toBe(2)
+  })
+
+  it('answers unknown without a call when the Secret has no bot token', async () => {
+    channelWithToken(null)
+
+    const res = await request(makeApp()).get(
+      '/admin/communication-channels/foo/slack-email-permission'
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ state: 'unknown' })
+    // Witness: the Secret was read; the provider was not called.
+    expect(gatewayMock.getSecret).toHaveBeenCalledTimes(1)
+    expect(authTestCalls).toBe(0)
+  })
+
+  it('answers unknown when auth.test fails', async () => {
+    channelWithToken('xoxb-fixture-token')
+    answer = { status: 500, scopes: 'users:read.email' }
+
+    const res = await request(makeApp()).get(
+      '/admin/communication-channels/foo/slack-email-permission'
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ state: 'unknown' })
+    expect(authTestCalls).toBe(1)
+  })
+
+  it('rejects an unauthenticated caller like the credentials read', async () => {
+    const app = createApp(new MockGateway('channels') as never)
+
+    const res = await request(app).get(
+      '/api/v1/admin/communication-channels/foo/slack-email-permission'
+    )
+
+    expect(res.status).toBe(401)
+    expect(authTestCalls).toBe(0)
   })
 })

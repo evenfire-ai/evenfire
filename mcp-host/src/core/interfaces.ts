@@ -9,6 +9,7 @@
 import type { ImageInputCapability, VisualInputContext } from '../visualInput/policy'
 import type { GateCause } from './approval/gateCause'
 import type { TokenCounter } from './tokenizer/tokenCounter'
+import type { GitReadAvailability } from './tools/gitRead/probe'
 import {
   AgentEvent,
   ChatMessage,
@@ -114,6 +115,18 @@ export interface ExecutionContext {
   onOutput(chunk: string): void
 }
 
+/**
+ * Workspace paths a tool call reads, as the model wrote them (the same form
+ * `file_read {path}` takes).
+ * - `subtrees`: a path may be a directory, and the call reads all of it.
+ * - `wholeWorkspace`: the call's reads are not bounded by `paths`.
+ */
+export interface FileReads {
+  readonly paths: readonly string[]
+  readonly subtrees?: true
+  readonly wholeWorkspace?: true
+}
+
 export interface ToolEmissionContext {
   measureContent(content: string): number
   renderContent(content: string): string
@@ -129,6 +142,20 @@ export interface Tool {
   /** Optional live parameter validation, run before approval and rechecked by
    * the implementation at dispatch when its schema can change while suspended. */
   validateParams?(params: Record<string, unknown>): ValidationResult | Promise<ValidationResult>
+  /**
+   * Optional. Other native tool names whose CRD `tools.<name>: true` override
+   * also forces a card for this call. A `false` on those names never loosens
+   * this tool.
+   */
+  approvalAlso?(params: Record<string, unknown>): readonly string[]
+  /**
+   * Optional. The workspace files this call reads, so guardrail `file_read`
+   * rules apply to them (rules only; hooks are not called). A single path gets
+   * what `file_read` on it gets. A subtree or whole-workspace read can be
+   * stricter: a rule counts as covering every file in it only when that is
+   * proven. `undefined` means the call reads no file content.
+   */
+  fileReads?(params: Record<string, unknown>): FileReads | undefined
   /**
    * Safe, producer-owned classification for governed replay. This must never
    * include tool arguments or output. Native tools may omit it and are then
@@ -151,6 +178,11 @@ export interface Tool {
    * configured threshold.
    */
   spilloverExempt?(): boolean
+  /**
+   * Optional. This tool's own execution deadline in milliseconds. When present
+   * it replaces `LoopConfig.toolTimeout` for this tool only.
+   */
+  executionTimeoutMs?(): number
   /** Final budget/revocation fence, after result transforms and before publication. */
   finalizeResult?(
     result: ToolResult,
@@ -219,11 +251,20 @@ export interface ToolOutputProcessor {
 export interface LoopController {
   shouldAccept(content: string, iteration: number): boolean
   onTextRejected(content: string, iteration: number): ChatMessage | null
+  /**
+   * `refuse` answers the call with `content` as an error result, without a
+   * card and without running it (a helper's call the person already refused
+   * in this spawn).
+   */
   beforeTool(
     toolName: string,
     params: Record<string, unknown>,
     toolCallId?: string
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
+  ):
+    | 'proceed'
+    | 'skip'
+    | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
+    | { type: 'refuse'; content: string }
   onExhaustion(iteration: number): string
   refreshTools(currentTools: ToolDefinition[]): Promise<ToolDefinition[]>
 }
@@ -273,6 +314,13 @@ export interface ContextManageOptions {
    * request cap, so pressure counts it as one system message.
    */
   systemPrompt?: string
+
+  /**
+   * Model-only text the loop projects onto the next request (the Slack channel
+   * context block). Like `systemPrompt` it is not part of `messages` yet
+   * shares the request cap, so pressure counts it the same way.
+   */
+  modelOnlyText?: string
 }
 
 export interface ContextManager {
@@ -309,4 +357,8 @@ export interface NativeToolConfig {
    *  requires it. Pages are shipped inline, so the value is measured against
    *  the context budget, not the spillover threshold. */
   attachmentTextReadMaxBytes?: number
+  /** The process's git probe (`probeGitRead`). Absent or unavailable: no `git_read`. */
+  gitRead?: GitReadAvailability
+  /** profile-ui origin for EvenDrive web links in GFS tool results; null or absent means none. */
+  profileUiBaseUrl?: string | null
 }

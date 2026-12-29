@@ -252,6 +252,15 @@ assert_both_committed_ghcr_overlays_render_clean() {
   sed 's#__K8S_API_IP__#10.96.0.1#g' \
     "$d/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template" \
     > "$d/deploy/overlays/minikube/patches/k8s-api-ip.yaml"
+  # The second generated patch, through its real generator: a shared profile
+  # and an empty profile cache, so neither the checkout's patch nor the
+  # developer's profiles take part.
+  rm -f "$d/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  if ! CLERUM_PROFILE_CACHE_ROOT="$d/profile-cache" env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+      bash "$REPO_ROOT/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+      --context clerum-test --overlay-dir "$d/deploy/overlays/minikube" >"$d/err-gen" 2>&1; then
+    fail "profile-ui-origin patch generation failed: $(cat "$d/err-gen")"; rm -rf "$d"; return 0
+  fi
   if ! kubectl kustomize "$d/deploy/overlays/minikube-ghcr" > "$d/a.yaml" 2>"$d/err-a"; then
     fail "minikube-ghcr did not render: $(cat "$d/err-a")"; rm -rf "$d"; return 0
   fi

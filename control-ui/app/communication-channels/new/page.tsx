@@ -21,6 +21,10 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import { apiGet, apiSend } from '@lib/api'
 import type { ChannelType } from '@lib/channelTypes'
 import {
+  slackReadableExternalBotIds,
+  slackReadableExternalBotsError,
+} from '@lib/communicationChannelEdit'
+import {
   COMMUNICATION_CHANNEL_PROVIDERS,
   type CommunicationChannelProvider,
 } from '@lib/communicationChannelProviders'
@@ -90,12 +94,13 @@ function providerSettings(provider: ChannelProvider, draft: DraftState) {
     }
   }
   if (provider === 'slack') {
+    const readableExternalBots = slackReadableExternalBotIds(draft.slackReadableExternalBots)
     return {
       slack: [],
       slackSettings: {
         botHandle: draft.slackBotHandle.trim(),
-        replyOnlyWhenMentioned: draft.slackReplyOnlyWhenMentioned,
         replyInThreads: draft.slackReplyInThreads,
+        ...(readableExternalBots.length ? { readableExternalBots } : {}),
       },
     }
   }
@@ -105,7 +110,6 @@ function providerSettings(provider: ChannelProvider, draft: DraftState) {
       appName: draft.teamsAppName.trim(),
       appId: draft.teamsAppId.trim(),
       tenantId: draft.teamsTenantId.trim(),
-      replyOnlyWhenMentioned: draft.teamsReplyOnlyWhenMentioned,
     },
   }
 }
@@ -150,12 +154,11 @@ export default function CreateCommunicationChannelPage() {
     accessUserIds: [],
     hostRef: '',
     slackBotHandle: '',
-    slackReplyOnlyWhenMentioned: true,
-    slackReplyInThreads: false,
+    slackReplyInThreads: true,
+    slackReadableExternalBots: [],
     teamsAppName: '',
     teamsAppId: '',
     teamsTenantId: '',
-    teamsReplyOnlyWhenMentioned: true,
     telegramBotHandle: '',
     telegramReplyOnlyWhenMentioned: true,
   })
@@ -295,6 +298,13 @@ export default function CreateCommunicationChannelPage() {
     if (activeProvider === 'slack' && !draft.slackBotHandle.trim()) {
       setError('Slack App Name is required.')
       return false
+    }
+    if (activeProvider === 'slack') {
+      const readableBotsError = slackReadableExternalBotsError(draft.slackReadableExternalBots)
+      if (readableBotsError) {
+        setError(readableBotsError)
+        return false
+      }
     }
     if (activeProvider === 'teams') {
       if (teamsBotNameError) {

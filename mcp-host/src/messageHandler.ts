@@ -1,7 +1,9 @@
 import { AgentStateMachine } from './agent'
+import { type SuspendedCardPayload, redactHelperCardPayload } from './agent/helperApprovalBroker'
 import type { ShellCardDescriptor } from './core/approval/shellCard'
 import { LlmErrorCode } from './core/errors'
-import type { Attachment } from './core/types'
+import type { AgentEventEmitter } from './core/interfaces'
+import type { AgentEvent, Attachment } from './core/types'
 import type { TaskLifecycle } from './lifecycle/taskLifecycle'
 import type { TaskRecord } from './lifecycle/types'
 import { logger } from './logger'
@@ -9,8 +11,14 @@ import { MessageQueue, Task, TaskResponsePayload } from './queue'
 import type { TaskError } from './queue'
 import { ResultStore } from './resultStore'
 import type { IncomingMessage, MessageResponse } from './server'
-import { parseBackgroundPrefix, serializeSessionKey } from './session'
+import type { ProviderIdentity } from './server/types'
+import { parseBackgroundPrefix, resolveCanonicalSessionKey } from './session'
 import type { SessionProcessor } from './session'
+import {
+  allowlistProviderIdentity,
+  isExternalChannelType,
+  workspaceOrTargetKeyForIdentity,
+} from './workflow/channelIdentity'
 
 export interface PendingTaskEntry {
   status: 'completed' | 'waiting_approval' | 'failed'
@@ -44,6 +52,11 @@ export interface PendingTaskEntry {
     channelId: string
     sender: string
   }
+  /** Issue #1640 (X11) — verified linked user ID & scoped provider identity for ALL-status polling checks. */
+  linkedUserId?: string
+  workspaceOrTargetKey?: string
+  providerChannelId?: string
+  providerIdentity?: ProviderIdentity
   approval?: {
     requestId: string
     userId: string
@@ -74,6 +87,42 @@ export function projectTaskResultApproval(
       : {}),
     ...(approval.alwaysApproveAllowed === false ? { alwaysApproveAllowed: false as const } : {}),
     ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
+  }
+}
+
+/**
+ * A helper sub-agent's open card as a task-result poll shows it, and as a
+ * synchronous message returns it when it is the turn's first card: the same
+ * `waiting_approval` approval as the parent's own card, built at read time
+ * from the card the parent's progress stream carried, so a client that reads
+ * no stream finds the request id to decide. Nothing is stored for it.
+ *
+ * - `displayName` and `inputPreview` are redacted again, as the session views
+ *   do; the input preview exists only for a shell call.
+ * - `notification` names the card only. The parent's notification lists the
+ *   call's parameters; a helper card never carries its raw arguments.
+ * - `alwaysApproveAllowed` is always false: a helper's decision stores no grant.
+ * - No `shellCard` and no `mcpServerName`: a helper card has no shell grant
+ *   buttons, and a connector sign-in is handed back to the parent instead of
+ *   carded, so `reason` is always `approval_required`.
+ */
+export function projectHelperCardTaskResultApproval(
+  taskId: string,
+  card: SuspendedCardPayload,
+  userId: string,
+  redact: (text: string) => string
+): NonNullable<MessageResponse['approval']> {
+  const shown = redactHelperCardPayload(card, redact)
+  return {
+    ...projectTaskResultApproval(taskId, {
+      requestId: shown.requestId,
+      userId,
+      notification: `Approval needed: ${shown.displayName}.`,
+      reason: shown.reason,
+      alwaysApproveAllowed: false,
+    }),
+    displayName: shown.displayName,
+    ...(shown.inputPreview ? { inputPreview: shown.inputPreview } : {}),
   }
 }
 
@@ -131,6 +180,18 @@ export interface MessageHandlerDeps {
   timeoutMs?: number
   sessionProcessor?: SessionProcessor
   taskLifecycle: TaskLifecycle
+  /**
+   * Helper sub-agent cards for the synchronous path. A helper card is
+   * announced only on the agent's core event bus (`events`), never on the
+   * agent emitter the parent's own card uses. `approval` is the task's open
+   * helper card as a task-result poll shows it, or undefined. Without this, a
+   * synchronous message whose first card is a helper's waits until its
+   * timeout.
+   */
+  helperCards?: {
+    events: Pick<AgentEventEmitter, 'on' | 'off'>
+    approval: (taskId: string) => MessageResponse['approval']
+  }
 }
 
 /**
@@ -148,9 +209,30 @@ export class IncomingMessageHandler {
 
   // Bound listener refs for cleanup
   private onApprovalNeeded: ((event: { data: unknown }) => void) | null = null
+  private onHelperCardShown: ((event: AgentEvent) => void) | null = null
   private onApprovalConsumed: ((event: { data: unknown }) => void) | null = null
   private onComplete: ((event: { task?: Task }) => void) | null = null
   private onFail: ((event: { task?: Task }) => void) | null = null
+  private onCancel: ((event: { task?: Task }) => void) | null = null
+
+  private channelIdentityFields(): Pick<
+    PendingTaskEntry,
+    'linkedUserId' | 'workspaceOrTargetKey' | 'providerChannelId' | 'providerIdentity'
+  > {
+    const linkedUserId =
+      this.task.admittedLinkedUserId?.trim() ||
+      this.message.admittedLinkedUserId?.trim() ||
+      undefined
+    const providerIdentity = allowlistProviderIdentity(this.message.providerIdentity)
+    const workspaceOrTargetKey = workspaceOrTargetKeyForIdentity(providerIdentity)
+    const providerChannelId = providerIdentity?.providerChannelId
+    return {
+      ...(linkedUserId ? { linkedUserId } : {}),
+      ...(workspaceOrTargetKey ? { workspaceOrTargetKey } : {}),
+      ...(providerChannelId ? { providerChannelId } : {}),
+      ...(providerIdentity ? { providerIdentity } : {}),
+    }
+  }
 
   constructor(
     private readonly message: IncomingMessage,
@@ -205,14 +287,7 @@ export class IncomingMessageHandler {
       // Dispatch to SessionProcessor if available
       if (this.deps.sessionProcessor) {
         const msg = this.message
-        const sessionKey =
-          this.backgroundSessionKey ??
-          serializeSessionKey({
-            userId: msg.sender,
-            channelType: msg.channelType,
-            channelId: msg.channelId || 'default',
-            threadId: msg.threadId,
-          })
+        const sessionKey = this.backgroundSessionKey ?? resolveCanonicalSessionKey(msg)
         this.deps.sessionProcessor.enqueue(sessionKey, this.task)
       }
 
@@ -259,6 +334,7 @@ export class IncomingMessageHandler {
           channelId: this.message.channelId,
           sender: this.message.sender,
         },
+        ...this.channelIdentityFields(),
       })
     }
 
@@ -277,6 +353,7 @@ export class IncomingMessageHandler {
             channelId: this.message.channelId,
             sender: this.message.sender,
           },
+          ...this.channelIdentityFields(),
           approval: {
             requestId: data.requestId as string,
             userId: data.userId as string,
@@ -305,7 +382,7 @@ export class IncomingMessageHandler {
       this.deps.agent.on('tool:approval_granted', onApprovalConsumed)
       this.deps.agent.on('tool:approval_denied', onApprovalConsumed)
 
-      // Clean up listeners when task completes or fails
+      // Clean up listeners when task completes, fails, or is cancelled
       const cleanup = (event: { task?: { id: string; error?: TaskError } }) => {
         if (event.task?.id !== this.task.id) return
         this.deps.agent?.removeListener('tool:approval_needed', onApproval)
@@ -313,6 +390,7 @@ export class IncomingMessageHandler {
         this.deps.agent?.removeListener('tool:approval_denied', onApprovalConsumed)
         this.deps.messageQueue.off('task:completed', cleanup)
         this.deps.messageQueue.off('task:failed', onFinalFailure)
+        this.deps.messageQueue.off('task:cancelled', onCancelled)
       }
       // Delivery is handled by the overridden responseCallback above — this handler
       // only cleans up the event listeners so we don't leak them after the task ends.
@@ -320,8 +398,13 @@ export class IncomingMessageHandler {
         if (event.task?.id !== this.task.id) return
         cleanup(event)
       }
+      const onCancelled = (event: { task?: { id: string } }) => {
+        if (event.task?.id !== this.task.id) return
+        cleanup(event)
+      }
       this.deps.messageQueue.on('task:completed', cleanup)
       this.deps.messageQueue.on('task:failed', onFinalFailure)
+      this.deps.messageQueue.on('task:cancelled', onCancelled)
     }
 
     logger.info({ taskId: this.task.id }, 'Message queued asynchronously')
@@ -329,14 +412,7 @@ export class IncomingMessageHandler {
     // Dispatch to SessionProcessor if available
     if (this.deps.sessionProcessor) {
       const msg = this.message
-      const sessionKey =
-        this.backgroundSessionKey ??
-        serializeSessionKey({
-          userId: msg.sender,
-          channelType: msg.channelType,
-          channelId: msg.channelId,
-          threadId: msg.threadId,
-        })
+      const sessionKey = this.backgroundSessionKey ?? resolveCanonicalSessionKey(msg)
       this.deps.sessionProcessor.enqueue(sessionKey, this.task)
     }
 
@@ -364,6 +440,35 @@ export class IncomingMessageHandler {
   }): MessageResponse {
     const { reason, priorTaskId, prior } = admission
     const priorStatus = prior.status
+
+    // Issue #1640 (R82): defense-in-depth — never replay a prior external-channel
+    // TaskRecord belonging to a different linkedUserId.
+    if (isExternalChannelType(this.message.channelType)) {
+      const currentLinkedUserId =
+        this.task.admittedLinkedUserId?.trim() || this.message.admittedLinkedUserId?.trim() || null
+      const priorLinkedUserId = prior.linkedUserId?.trim() || null
+      if (
+        (currentLinkedUserId !== null || priorLinkedUserId !== null) &&
+        currentLinkedUserId !== priorLinkedUserId
+      ) {
+        logger.warn(
+          { taskId: this.task.id, reason, priorTaskId, priorStatus },
+          'Refused cross-user duplicate replay on external channel'
+        )
+        return {
+          success: false,
+          status: 'completed',
+          error: {
+            code: 'approval_identity_mismatch',
+            message: 'Your channel account link changed. Please resend your message.',
+            retryable: false,
+            provider: 'unknown',
+          },
+          model: this.deps.getModel(),
+        }
+      }
+    }
+
     logger.warn(
       { taskId: this.task.id, reason, priorTaskId, priorStatus },
       'Duplicate delivery suppressed'
@@ -451,6 +556,7 @@ export class IncomingMessageHandler {
           channelId: this.message.channelId,
           sender: this.message.sender,
         },
+        ...this.channelIdentityFields(),
       })
       if (payload.error) {
         this.resolve({
@@ -486,6 +592,7 @@ export class IncomingMessageHandler {
           channelId: this.message.channelId,
           sender: this.message.sender,
         },
+        ...this.channelIdentityFields(),
       })
     }
   }
@@ -525,6 +632,7 @@ export class IncomingMessageHandler {
             channelId: this.message.channelId,
             sender: this.message.sender,
           },
+          ...this.channelIdentityFields(),
           approval: {
             requestId: data.requestId as string,
             userId: data.userId as string,
@@ -537,6 +645,34 @@ export class IncomingMessageHandler {
 
     if (this.deps.agent) {
       this.deps.agent.on('tool:approval_needed', this.onApprovalNeeded)
+    }
+
+    // A helper's card reaches only the core event bus, so the listener above
+    // never sees it. When it is the turn's first card, return it as the poll
+    // shows it; nothing is stored. A later helper card is left to the poll,
+    // which builds it on each read. The parent's own card also reaches this
+    // bus, from its tool loop and without a task id, and is skipped here.
+    const helperCards = this.deps.helperCards
+    if (helperCards) {
+      this.onHelperCardShown = event => {
+        if (this.resolved || event.data.taskId !== this.task.id) return
+        const approval = helperCards.approval(this.task.id)
+        // Only the card this event announced, as the poll would show it now.
+        if (!approval || approval.requestId !== event.data.requestId) return
+        this.resolved = true
+        this.removeHelperCardListener()
+        logger.info(
+          { taskId: this.task.id, requestId: approval.requestId },
+          'Returning helper approval card'
+        )
+        this.resolve({
+          success: true,
+          status: 'waiting_approval',
+          approval,
+          model: this.deps.getModel(),
+        })
+      }
+      helperCards.events.on('tool:approval_needed', this.onHelperCardShown)
     }
 
     // See executeAsync's onApprovalConsumed for the rationale — same staleness
@@ -578,8 +714,27 @@ export class IncomingMessageHandler {
       }
     }
 
+    // Cancellation listener (cleans up listeners on revoked/cancelled approval)
+    this.onCancel = (event: { task?: Task }) => {
+      if (event.task?.id !== this.task.id) return
+      this.dispose()
+      if (!this.resolved) {
+        this.resolved = true
+        this.resolve({
+          success: false,
+          error: {
+            code: 'TASK_CANCELLED',
+            message: 'Task cancelled',
+            retryable: false,
+            provider: 'unknown',
+          },
+        })
+      }
+    }
+
     this.deps.messageQueue.on('task:completed', this.onComplete)
     this.deps.messageQueue.on('task:failed', this.onFail)
+    this.deps.messageQueue.on('task:cancelled', this.onCancel)
   }
 
   private startTimeout(): void {
@@ -610,6 +765,7 @@ export class IncomingMessageHandler {
       this.deps.agent?.removeListener('tool:approval_needed', this.onApprovalNeeded)
       this.onApprovalNeeded = null
     }
+    this.removeHelperCardListener()
     if (this.onApprovalConsumed) {
       this.deps.agent?.removeListener('tool:approval_granted', this.onApprovalConsumed)
       this.deps.agent?.removeListener('tool:approval_denied', this.onApprovalConsumed)
@@ -623,5 +779,15 @@ export class IncomingMessageHandler {
       this.deps.messageQueue.off('task:failed', this.onFail)
       this.onFail = null
     }
+    if (this.onCancel) {
+      this.deps.messageQueue.off('task:cancelled', this.onCancel)
+      this.onCancel = null
+    }
+  }
+
+  private removeHelperCardListener(): void {
+    if (!this.onHelperCardShown) return
+    this.deps.helperCards?.events.off('tool:approval_needed', this.onHelperCardShown)
+    this.onHelperCardShown = null
   }
 }

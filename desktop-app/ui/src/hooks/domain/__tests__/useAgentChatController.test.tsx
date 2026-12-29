@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { act, cleanup, waitFor as rtlWaitFor } from '@testing-library/react'
 import { classifyBytes } from '@clerum/gfs-interaction-policy'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import { base64Length, composerNonImageShareBytes } from '@lib/composerFileAdmission'
 import { buildComposerFileReferences } from '@lib/composerFileReferences'
 import { buildComposerRequestContent } from '@lib/composerReferencesPrompt'
@@ -354,7 +355,12 @@ describe('useAgentChatController — characterization (D.0)', () => {
         undefined,
         { limit: 40 }
       )
-      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-2')
+      // The entry is born with the first user turn as its title (the
+      // catalog has none), so the lists read it from the index.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-2', {
+        title: 'remote question',
+        updatedAt: expect.any(String),
+      })
       // Server is source of truth → replace, not append (nor upsert, which the
       // real store keeps apart from append).
       expect(clerum.chat.replaceMessages).toHaveBeenCalled()
@@ -365,9 +371,77 @@ describe('useAgentChatController — characterization (D.0)', () => {
       // server title is authoritative and a persisted client-derived title would
       // linger as a stale case-D fallback.
       expect(clerum.chat.rename).not.toHaveBeenCalled()
-      expect(result.current.chatList.find(c => c.id === 'chat-2')?.title).toBe('remote question')
+      expect(
+        (await clerum.chat.getIndex('agent-x')).chats.find((c: { id: string }) => c.id === 'chat-2')
+          ?.title
+      ).toBe('remote question')
       expect(result.current.chatMessages).toHaveLength(2)
       expect(result.current.activeChatId).toBe('chat-2')
+    })
+
+    // The first-turn title is on disk; the hydration that created the
+    // entry reads the index again, and the list shows it from there.
+    it('4.2c shows the first-turn title of a hydrated chat in the list', async () => {
+      clerum.chat.loadMessages.mockResolvedValue([])
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-2',
+        state: 'idle',
+        turns: [
+          {
+            number: 1,
+            user_input: 'remote question',
+            response: 'remote answer',
+            started_at: '2026-05-28T10:00:00Z',
+            completed_at: '2026-05-28T10:00:05Z',
+          },
+        ],
+      })
+      const { result } = renderController()
+      await settleMount()
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-2')
+      })
+      await waitFor(() =>
+        expect(result.current.chatList.find(c => c.id === 'chat-2')?.title).toBe('remote question')
+      )
+    })
+
+    // The first-turn title only names an entry the hydration creates
+    // (it goes in through `createChat`, which ignores the options of an entry
+    // that already exists). An existing entry keeps its own title.
+    it('4.2b does not auto-title an entry that already existed before the hydration', async () => {
+      await clerum.chat.create('agent-x', 'chat-3', { updatedAt: '2026-05-28T10:00:05Z' })
+      clerum.chat.create.mockClear()
+      clerum.chat.loadMessages.mockResolvedValue([]) // nothing cached locally
+      clerum.rpc.loadSessionMessages.mockResolvedValue({
+        agent: 'agent-x',
+        chatId: 'chat-3',
+        state: 'idle',
+        turns: [
+          {
+            number: 1,
+            user_input: 'remote question',
+            response: 'remote answer',
+            started_at: '2026-05-28T10:00:00Z',
+            completed_at: '2026-05-28T10:00:05Z',
+          },
+        ],
+      })
+      const { result } = renderController()
+      await settleMount()
+
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'chat-3')
+      })
+
+      // Witness: the hydration ran over the existing entry, which kept its title.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'chat-3', expect.any(Object))
+      expect(await clerum.chat.create.mock.results[0]!.value).toMatchObject({ title: 'New Chat' })
+      expect(result.current.chatMessages).toHaveLength(2)
+      expect(result.current.chatList.find(c => c.id === 'chat-3')?.title).not.toBe(
+        'remote question'
+      )
     })
 
     it('opens a remote chat at the bottom after its empty cache hydrates', async () => {
@@ -594,7 +668,10 @@ describe('useAgentChatController — characterization (D.0)', () => {
         await sendPromise
       })
 
-      expect(clerum.chat.create).toHaveBeenCalled()
+      // Started on this device: the entry is a local draft, not a server session.
+      expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', expect.any(String), {
+        origin: 'local',
+      })
       const createOrder = clerum.chat.create.mock.invocationCallOrder[0]!
       const invokeOrder = clerum.rpc.invokeHostMessage.mock.invocationCallOrder[0]!
       expect(createOrder).toBeLessThan(invokeOrder)
@@ -1419,7 +1496,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       // A genuinely lost task has NO durable per-task result either (the Fix B
       // durable-result fallback must not recover it): make getTaskResult 404.
       clerum.rpc.getTaskResult.mockRejectedValue(new Error('404 not found'))
-      const { result, spies } = renderController()
+      const { result, spies, draftOwnerId } = renderController()
       await settleMount()
 
       const sendPromise = result.current.handleSendAgentMessage('hola').catch(() => undefined)
@@ -1436,8 +1513,38 @@ describe('useAgentChatController — characterization (D.0)', () => {
       await waitFor(() =>
         expect(spies.pushToast).toHaveBeenCalledWith(expect.stringContaining('failed'), 'error')
       )
-      expect(result.current.failedAgentSend).not.toBeNull()
+      expect(result.current.failedAgentSend).toMatchObject({
+        agentRef: 'agent-x',
+        chatId: result.current.activeChatId,
+        workspaceTabId: draftOwnerId,
+        userMessageId: expect.any(String),
+      })
       await sendPromise
+
+      const staleRetry = result.current.handleRetryFailedAgentSend
+      clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId: 'task-retry' })
+      let retryPromise!: Promise<void>
+      await act(async () => {
+        retryPromise = result.current.handleRetryFailedAgentSend()
+        await Promise.resolve()
+      })
+      await waitForProgressHandler('task-retry')
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
+      expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]).toMatchObject({
+        content: 'hola',
+      })
+      await act(async () => {
+        clerum.emitTaskProgress('task-retry', {
+          type: 'terminal',
+          data: { taskId: 'task-retry', status: 'cancelled', reason: 'test cleanup' },
+        })
+      })
+      await retryPromise
+      await act(async () => {
+        await result.current.switchToChat('agent-x', 'another-chat')
+      })
+      await act(async () => staleRetry())
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
     })
 
     it('SR-5 does not flash a Progress stream error before the reconcile lands', async () => {
@@ -1901,7 +2008,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       })
 
       expect(clerum.chat.getIndex).not.toHaveBeenCalled()
-      expect(clerum.rpc.listSessions).not.toHaveBeenCalled()
+      expect(clerum.catalog.listSessions).not.toHaveBeenCalled()
 
       rerender({ selectedAgent: null, loadMenuData: true })
 
@@ -1923,6 +2030,8 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         ],
       })
+      // Until the first catalog head is published the local index is the list.
+      clerum.catalogServer.holdCalls(true)
       const { result } = renderController()
       await waitFor(() => expect(result.current.latestChatSessions.length).toBeGreaterThan(0))
       const entry = result.current.latestChatSessions.find(e => e.id === 'c1')
@@ -2151,7 +2260,9 @@ describe('useAgentChatController — characterization (D.0)', () => {
       act(() => {
         createPromise = result.current.handleCreateChat()
       })
-      await waitFor(() => expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'uuid-1'))
+      await waitFor(() =>
+        expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'uuid-1', { origin: 'local' })
+      )
 
       rerender({
         selectedAgent: 'agent-y',
@@ -2177,7 +2288,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
       expect(clerum.chat.setLastActive).not.toHaveBeenCalledWith('agent-x', 'uuid-1')
     })
 
-    it('renders local sessions without waiting for remote listSessions', async () => {
+    it('renders local sessions without waiting for the session catalog', async () => {
       clerum.chat.getIndex.mockResolvedValue({
         version: 1,
         lastActiveChatId: null,
@@ -2192,7 +2303,7 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         ],
       })
-      clerum.rpc.listSessions.mockImplementation(() => new Promise(() => undefined))
+      clerum.catalogServer.holdCalls(true)
 
       const { result } = renderController()
 
@@ -2222,261 +2333,37 @@ describe('useAgentChatController — characterization (D.0)', () => {
           },
         ],
       })
-      clerum.rpc.listSessions.mockResolvedValue({
-        items: [
-          {
-            agent: 'agent-x',
-            chatId: 'older-server',
-            turnCount: 1,
-            lastActivityAt: '2026-05-02T00:00:00Z',
-          },
-        ],
-      })
+      clerum.catalogServer.setRows([
+        dbRow('agent-x', 'older-server', Date.parse('2026-05-02T00:00:00Z')),
+      ])
 
       const { result } = renderController({ navItem: 'chat' })
 
       await waitFor(() => expect(result.current.activeChatId).toBe('newer-local'))
-      await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+      await waitFor(() => expect(clerum.catalog.listSessions).toHaveBeenCalled())
+      await waitFor(() =>
+        expect(result.current.chatList.some(chat => chat.id === 'older-server')).toBe(true)
+      )
       expect(result.current.activeChatId).toBe('newer-local')
       expect(clerum.chat.setLastActive).not.toHaveBeenCalledWith('agent-x', 'older-server')
     })
 
-    it('auto-selects the newest server session from an unsorted catalog response', async () => {
+    it('auto-selects the newest catalog session', async () => {
       clerum.chat.getIndex.mockResolvedValue({
         version: 3,
         lastActiveChatId: null,
         onboardingDismissed: false,
         chats: [],
       })
-      clerum.rpc.listSessions.mockResolvedValue({
-        items: [
-          {
-            agent: 'agent-x',
-            chatId: 'older-server',
-            turnCount: 1,
-            lastActivityAt: '2026-05-01T00:00:00Z',
-          },
-          {
-            agent: 'agent-x',
-            chatId: 'newest-server',
-            turnCount: 1,
-            lastActivityAt: '2026-05-03T00:00:00Z',
-          },
-        ],
-      })
+      clerum.catalogServer.setRows([
+        dbRow('agent-x', 'older-server', Date.parse('2026-05-01T00:00:00Z')),
+        dbRow('agent-x', 'newest-server', Date.parse('2026-05-03T00:00:00Z')),
+      ])
 
       const { result } = renderController({ navItem: 'chat' })
 
       await waitFor(() => expect(result.current.activeChatId).toBe('newest-server'))
       expect(clerum.chat.setLastActive).not.toHaveBeenCalledWith('agent-x', 'older-server')
-    })
-
-    it('loads the next remote session page only when requested', async () => {
-      clerum.rpc.listSessions.mockImplementation(
-        async (_hostRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-          if (query?.cursor === 'cursor-2') {
-            return {
-              items: [
-                {
-                  agent: 'agent-x',
-                  chatId: 'remote-page-2',
-                  turnCount: 3,
-                  lastActivityAt: '2026-05-02T00:00:00Z',
-                },
-              ],
-            }
-          }
-          return {
-            items: [
-              {
-                agent: 'agent-x',
-                chatId: 'remote-page-1',
-                turnCount: 2,
-                lastActivityAt: '2026-05-03T00:00:00Z',
-              },
-            ],
-            nextCursor: 'cursor-2',
-          }
-        }
-      )
-
-      const { result } = renderController()
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-1')).toBe(true)
-      )
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(true)
-      expect(
-        clerum.rpc.listSessions.mock.calls.some(
-          call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-2'
-        )
-      ).toBe(false)
-
-      await act(async () => {
-        await result.current.loadMoreChatSessions()
-      })
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-2')).toBe(true)
-      )
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(false)
-      expect(
-        clerum.rpc.listSessions.mock.calls.some(
-          call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-2'
-        )
-      ).toBe(true)
-    })
-
-    it('keeps the remote session cursor after a transient load-more failure', async () => {
-      let cursorTwoCalls = 0
-      clerum.rpc.listSessions.mockImplementation(
-        async (_hostRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-          if (query?.cursor === 'cursor-2') {
-            cursorTwoCalls += 1
-            if (cursorTwoCalls === 1) throw new Error('fetch failed')
-            return {
-              items: [
-                {
-                  agent: 'agent-x',
-                  chatId: 'remote-page-2-after-retry',
-                  turnCount: 3,
-                  lastActivityAt: '2026-05-02T00:00:00Z',
-                },
-              ],
-            }
-          }
-          return {
-            items: [
-              {
-                agent: 'agent-x',
-                chatId: 'remote-page-1',
-                turnCount: 2,
-                lastActivityAt: '2026-05-03T00:00:00Z',
-              },
-            ],
-            nextCursor: 'cursor-2',
-          }
-        }
-      )
-
-      const { result } = renderController()
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-1')).toBe(true)
-      )
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(true)
-
-      await act(async () => {
-        await result.current.loadMoreChatSessions()
-      })
-
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(true)
-
-      await act(async () => {
-        await result.current.loadMoreChatSessions()
-      })
-
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-2-after-retry')).toBe(
-          true
-        )
-      )
-      expect(cursorTwoCalls).toBe(2)
-      expect(result.current.chatListHasMoreRemoteSessions).toBe(false)
-    })
-
-    it('does not advance a session cursor from a stale load-more result', async () => {
-      let resolveStalePage:
-        | ((value: {
-            items: Array<{
-              agent: string
-              chatId: string
-              turnCount: number
-              lastActivityAt: string
-            }>
-            nextCursor?: string
-          }) => void)
-        | undefined
-      const stalePage = new Promise<{
-        items: Array<{
-          agent: string
-          chatId: string
-          turnCount: number
-          lastActivityAt: string
-        }>
-        nextCursor?: string
-      }>(resolve => {
-        resolveStalePage = resolve
-      })
-      let cursorTwoCalls = 0
-      clerum.rpc.listSessions.mockImplementation(
-        async (hostRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-          if (hostRef === 'agent-y') return { items: [] }
-          if (query?.cursor === 'cursor-2') {
-            cursorTwoCalls += 1
-            if (cursorTwoCalls === 1) return stalePage
-            return {
-              items: [
-                {
-                  agent: 'agent-x',
-                  chatId: 'remote-page-2-retry',
-                  turnCount: 3,
-                  lastActivityAt: '2026-05-02T00:00:00Z',
-                },
-              ],
-            }
-          }
-          return {
-            items: [
-              {
-                agent: 'agent-x',
-                chatId: 'remote-page-1',
-                turnCount: 2,
-                lastActivityAt: '2026-05-03T00:00:00Z',
-              },
-            ],
-            nextCursor: 'cursor-2',
-          }
-        }
-      )
-
-      const { result, rerender } = renderController({ agentNames: ['agent-x', 'agent-y'] })
-      await waitFor(() =>
-        expect(result.current.chatList.some(chat => chat.id === 'remote-page-1')).toBe(true)
-      )
-
-      let pendingLoad: Promise<void> | undefined
-      await act(async () => {
-        pendingLoad = result.current.loadMoreChatSessions()
-        await Promise.resolve()
-      })
-      rerender({ selectedAgent: 'agent-y', agentNames: ['agent-x', 'agent-y'] })
-      rerender({ selectedAgent: 'agent-x', agentNames: ['agent-x', 'agent-y'] })
-      await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalledWith('agent-x'))
-      expect(result.current.chatListMoreLoading).toBe(true)
-
-      resolveStalePage?.({
-        items: [
-          {
-            agent: 'agent-x',
-            chatId: 'stale-remote-page',
-            turnCount: 4,
-            lastActivityAt: '2026-05-04T00:00:00Z',
-          },
-        ],
-        nextCursor: 'cursor-3',
-      })
-      await act(async () => {
-        await pendingLoad
-      })
-
-      expect(cursorTwoCalls).toBe(1)
-      expect(
-        clerum.rpc.listSessions.mock.calls.some(
-          call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-3'
-        )
-      ).toBe(false)
-      expect(result.current.chatList.some(chat => chat.id === 'stale-remote-page')).toBe(false)
     })
 
     it('GAP-A persists the outgoing user message to the chat store on send', async () => {

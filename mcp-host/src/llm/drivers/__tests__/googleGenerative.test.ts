@@ -7,6 +7,9 @@ import {
   classifyGoogleError,
 } from '../googleGenerative'
 
+/** `call_` plus 24 lowercase hex characters, the shape the driver mints. */
+const SYNTHETIC_ID = /^call_[0-9a-f]{24}$/
+
 function mockClient(response: unknown): {
   client: GeminiGenerateClient
   generateContent: ReturnType<typeof vi.fn>
@@ -91,8 +94,39 @@ describe('GoogleGenerativeDriver — tool round-trip', () => {
 
     expect(res.content).toBe('let me search')
     expect(res.tool_calls).toHaveLength(1)
-    expect(res.tool_calls![0]).toEqual({ id: 'call_0', name: 'search', arguments: { q: 'x' } })
+    expect(res.tool_calls![0]).toEqual({
+      id: expect.stringMatching(SYNTHETIC_ID),
+      name: 'search',
+      arguments: { q: 'x' },
+    })
     expect(res.finish_reason).toBe(FinishReason.ToolUse)
+  })
+
+  it('mints a distinct random id for each functionCall in one response', async () => {
+    const { client } = mockClient({
+      candidates: [
+        {
+          content: {
+            parts: [
+              { functionCall: { name: 'search', args: { q: 'x' } } },
+              { functionCall: { name: 'search', args: { q: 'y' } } },
+            ],
+          },
+          finishReason: 'STOP',
+        },
+      ],
+    })
+    const driver = new GoogleGenerativeDriver(client, 'gemini-2.5-pro')
+
+    const res = await driver.completeSingleTurnWithTools(
+      [{ role: 'user', content: 'find x and y' }],
+      [{ name: 'search', description: 'Search', parameters: { type: 'object' } }]
+    )
+
+    const ids = (res.tool_calls ?? []).map(call => call.id)
+    expect(ids).toHaveLength(2)
+    expect(ids).toEqual([expect.stringMatching(SYNTHETIC_ID), expect.stringMatching(SYNTHETIC_ID)])
+    expect(new Set(ids).size).toBe(2)
   })
 
   it('omits the tools field when there are no tools (Gemini rejects empty)', async () => {
@@ -172,7 +206,7 @@ describe('GoogleGenerativeDriver — tool round-trip', () => {
     expect(responses).toEqual(['clerum__tool_call', 'orphan_tool'])
   })
 
-  it('names each result after its own turn when the driver reuses call ids across turns', async () => {
+  it('mints a new id in every response and names each result after its own turn', async () => {
     const callResponse = (name: string) => ({
       candidates: [
         { content: { parts: [{ functionCall: { name, args: {} } }] }, finishReason: 'STOP' },
@@ -208,8 +242,10 @@ describe('GoogleGenerativeDriver — tool round-trip', () => {
     }
     await driver.completeSingleTurnWithTools(history, [])
 
-    // Witness: the driver really minted the same id in both turns.
-    expect(mintedIds).toEqual(['call_0', 'call_0'])
+    // Each response gets its own ids: the spillover key and the governed
+    // tool event id of the second call are not those of the first.
+    expect(mintedIds).toHaveLength(2)
+    expect(new Set(mintedIds).size).toBe(2)
     const wire = generateContent.mock.calls[2][0].contents.flatMap(
       (c: {
         parts: Array<{
@@ -263,6 +299,38 @@ describe('GoogleGenerativeDriver — tool round-trip', () => {
       .filter((p: { functionResponse?: { name: string } }) => p.functionResponse)
       .map((p: { functionResponse: { name: string } }) => p.functionResponse.name)
     expect(responses).toEqual(['search', 'file_read', 'late_result'])
+  })
+
+  it('pairs results by turn in a stored history whose turns all reuse call_0', async () => {
+    // Histories stored before the driver minted random ids number the calls
+    // of every response from call_0; they must still pair by name.
+    const { client, generateContent } = mockClient({
+      candidates: [{ content: { parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+    })
+    const driver = new GoogleGenerativeDriver(client, 'gemini-2.5-pro')
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'research and read' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'call_0', name: 'web_search', arguments: {} }],
+      },
+      // Tool messages WITHOUT `name`: only the turn's id→name map can name them.
+      { role: 'tool', content: 'search result', tool_call_id: 'call_0' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'call_0', name: 'file_read', arguments: {} }],
+      },
+      { role: 'tool', content: 'file content', tool_call_id: 'call_0' },
+    ]
+    await driver.completeSingleTurnWithTools(messages, [])
+
+    const responses = generateContent.mock.calls[0][0].contents
+      .flatMap((c: { parts: Array<{ functionResponse?: { name: string } }> }) => c.parts)
+      .filter((p: { functionResponse?: { name: string } }) => p.functionResponse)
+      .map((p: { functionResponse: { name: string } }) => p.functionResponse.name)
+    expect(responses).toEqual(['web_search', 'file_read'])
   })
 })
 

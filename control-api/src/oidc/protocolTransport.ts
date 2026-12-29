@@ -2,7 +2,7 @@ import { type CustomFetch, type FetchBody } from 'openid-client'
 import { pinnedFetch } from '../http/pinnedFetch.js'
 import { resolveValidatedOAuthEndpoint } from '../http/validateMcpServerSpec.js'
 import { checkAsEndpointsSameSite, registrableSite } from '../oauth/discovery.js'
-import type { OidcProviderConfiguration } from './configuration.js'
+import { GOOGLE_SHARED_ISSUER, type OidcProviderConfiguration } from './configuration.js'
 import {
   OidcAttemptRejectedError,
   OidcCallerCancelledError,
@@ -25,6 +25,23 @@ import {
 /** One budget for discovery, the token endpoint, and JWKS on a single operation. */
 export const OIDC_OPERATION_DEADLINE_MS = 12_000
 export const OIDC_REQUEST_TIMEOUT_MS = 15_000
+
+/**
+ * Providers whose token endpoint and key set sit on another registrable site
+ * than the issuer, keyed by the exact configured issuer. Google's issuer is on
+ * google.com while its token endpoint and JWKS are on googleapis.com, so the
+ * issuer-site rule refuses it. For a listed issuer the authorization endpoint
+ * keeps the issuer-site rule and the token endpoint and JWKS URI must equal
+ * these URLs; every other issuer keeps the site rule for all three.
+ */
+const OIDC_CROSS_SITE_PROVIDER_ENDPOINTS: Readonly<
+  Record<string, Readonly<{ tokenEndpoint: string; jwksUri: string }>>
+> = Object.freeze({
+  [GOOGLE_SHARED_ISSUER]: Object.freeze({
+    tokenEndpoint: 'https://oauth2.googleapis.com/token',
+    jwksUri: 'https://www.googleapis.com/oauth2/v3/certs',
+  }),
+})
 
 export class TrustedOidcTransport {
   readonly fetch: CustomFetch
@@ -69,16 +86,42 @@ export class TrustedOidcTransport {
     )
     const tokenEndpoint = requireString(metadata.token_endpoint, 'token endpoint')
     const jwksUri = requireString(metadata.jwks_uri, 'JWKS endpoint')
-    const endpoints = {
-      issuer: this.provider.issuer,
-      authorization: authorizationEndpoint,
-      token: tokenEndpoint,
-    }
-    const sameSite = checkAsEndpointsSameSite(endpoints)
-    if (!sameSite.ok || registrableSite(jwksUri) !== registrableSite(this.provider.issuer)) {
-      throw new OidcProviderIncompatibleError(
-        'OIDC endpoints do not share the configured issuer site'
-      )
+    const pinned = Object.hasOwn(OIDC_CROSS_SITE_PROVIDER_ENDPOINTS, this.provider.issuer)
+      ? OIDC_CROSS_SITE_PROVIDER_ENDPOINTS[this.provider.issuer]
+      : undefined
+    if (pinned) {
+      const issuerSite = registrableSite(this.provider.issuer)
+      if (issuerSite === null || registrableSite(authorizationEndpoint) !== issuerSite) {
+        throw new OidcProviderIncompatibleError(
+          'OIDC endpoints do not share the configured issuer site'
+        )
+      }
+      let offPin: boolean
+      try {
+        offPin =
+          new URL(tokenEndpoint).href !== pinned.tokenEndpoint ||
+          new URL(jwksUri).href !== pinned.jwksUri
+      } catch {
+        // `new URL` throws only for an unparseable endpoint, which cannot equal a pinned URL.
+        offPin = true
+      }
+      if (offPin) {
+        throw new OidcProviderIncompatibleError(
+          'OIDC endpoint does not match the pinned provider endpoint'
+        )
+      }
+    } else {
+      const endpoints = {
+        issuer: this.provider.issuer,
+        authorization: authorizationEndpoint,
+        token: tokenEndpoint,
+      }
+      const sameSite = checkAsEndpointsSameSite(endpoints)
+      if (!sameSite.ok || registrableSite(jwksUri) !== registrableSite(this.provider.issuer)) {
+        throw new OidcProviderIncompatibleError(
+          'OIDC endpoints do not share the configured issuer site'
+        )
+      }
     }
     const endpointCandidates = [
       [authorizationEndpoint, 'authorization endpoint'],

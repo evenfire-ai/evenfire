@@ -8,10 +8,17 @@ import {
 } from '../../middleware/externalSessionAuth.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import {
+  disableIdentityByIdForUser,
+  listActiveIdentitiesWithoutAccount,
+} from '../../services/externalChannelIdentityRevocationService.js'
+import {
   confirmMediumChallenge,
   createMediumChallenge,
 } from '../../services/workflowApprovalMediumIdentityService.js'
-import { createMediumLinkSession } from '../../services/workflowApprovalMediumLinkSessionService.js'
+import {
+  LINK_SESSION_CODE_UNAVAILABLE,
+  createMediumLinkSession,
+} from '../../services/workflowApprovalMediumLinkSessionService.js'
 import {
   listVerifiedMediumAccountsWithPreference,
   preferVerifiedMediumAccount,
@@ -33,6 +40,7 @@ import {
   isTelegramProviderEventChallengeForUser,
 } from '../../services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
+  CHALLENGE_CODE_UNAVAILABLE,
   createTelegramProviderEventChallenge,
   listTelegramApprovalTargets,
 } from '../../services/workflowApprovalMediumTelegramVerificationService.js'
@@ -161,6 +169,11 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           if (err instanceof Error && err.message === 'invalid_target_id') {
             return res.status(400).json({ error: 'invalid_target_id' })
           }
+          // Every code drawn was held by another unfinished challenge. The same request sent
+          // again draws new codes, so this is a temporary condition, not a client error.
+          if (err instanceof Error && err.message === CHALLENGE_CODE_UNAVAILABLE) {
+            return res.status(503).json({ error: CHALLENGE_CODE_UNAVAILABLE })
+          }
           next(err)
         }
       })()
@@ -211,12 +224,14 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
               userId: claims.userId,
               targetId,
             })
+            if (!target.providerWorkspaceId) {
+              throw new Error('teams_target_not_ready')
+            }
             const result = await createMediumLinkSession({
               userId: claims.userId,
               medium,
               providerWorkspaceId: target.providerWorkspaceId,
               communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
-              replyInThreads: body.replyInThreads,
             })
             return res.status(202).json({
               linkSessionId: result.id,
@@ -226,31 +241,28 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
               target,
             })
           }
-          const result = await createMediumLinkSession({
-            userId: claims.userId,
-            medium,
-            providerWorkspaceId: body.providerWorkspaceId,
-          })
-          return res.status(202).json({
-            linkSessionId: result.id,
-            nonce: result.nonce,
-            expiresAt: result.expiresAt,
-            deepLinkUrl: result.deepLinkUrl,
-          })
+          // A link session is issued only for a target the person picked.
+          if (medium === 'telegram' || medium === 'slack' || medium === 'teams') {
+            return res.status(400).json({ error: `${medium}_target_required` })
+          }
+          return res.status(400).json({ error: 'unsupported_medium' })
         } catch (err) {
+          if (err instanceof Error && err.message === 'slack_workspace_unavailable') {
+            return res.status(409).json({ error: err.message })
+          }
           if (
             err instanceof Error &&
-            (err.message === 'unsupported_medium' ||
-              err.message === 'telegram_target_required' ||
-              err.message === 'slack_workspace_id_required' ||
-              err.message === 'teams_tenant_id_required' ||
-              err.message === 'invalid_provider_workspace_id' ||
-              err.message === 'reply_in_threads_must_be_boolean' ||
+            (err.message === 'invalid_provider_workspace_id' ||
               err.message === 'invalid_target_id' ||
               err.message.startsWith('slack_target') ||
               err.message.startsWith('teams_target'))
           ) {
             return res.status(statusForTargetError(err.message)).json({ error: err.message })
+          }
+          // Every code drawn was held by another unconsumed session. The same request sent again
+          // draws new codes, so this is a temporary condition, not a client error.
+          if (err instanceof Error && err.message === LINK_SESSION_CODE_UNAVAILABLE) {
+            return res.status(503).json({ error: LINK_SESSION_CODE_UNAVAILABLE })
           }
           next(err)
         }
@@ -332,7 +344,8 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
             telegramAttached
           )
           const items = await attachTeamsTargetsToAccounts(gateway, claims.userId, slackAttached)
-          return res.status(200).json({ items })
+          const identities = await listActiveIdentitiesWithoutAccount(claims.userId)
+          return res.status(200).json({ items, identities })
         } catch (err) {
           next(err)
         }
@@ -434,6 +447,42 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
               err.message === 'display_name_too_long')
           ) {
             return res.status(400).json({ error: err.message })
+          }
+          next(err)
+        }
+      })()
+    }
+  )
+
+  // Ends one of the person's identities that no active account row stands
+  // for (the `identities` of the list). Registered before the account delete;
+  // the two paths differ in segment count, so neither matches the other's.
+  router.delete(
+    '/external/workflow-approval-mediums/identities/:identityId',
+    ...externalWorkflowApprovalEdgeRateLimits,
+    mcpHostHttpMetrics('external_workflow_approval_medium_identity_delete'),
+    requireValidExternalSessionToken,
+
+    (req, res, next) => {
+      void (async () => {
+        try {
+          const extReq = req as ExternalAuthedRequest
+          const claims = extReq.externalAuth
+          const identityId = String(req.params.identityId || '').trim()
+          if (!claims) return res.status(401).json({ error: 'Unauthorized' })
+          if (!UUID_RE.test(identityId)) {
+            return res.status(400).json({ error: 'invalid_identity_id' })
+          }
+          const disabled = await disableIdentityByIdForUser({
+            userId: claims.userId,
+            identityId,
+            reason: 'user_unlink',
+          })
+          if (!disabled) return res.status(404).json({ error: 'identity_not_found' })
+          return res.status(204).send()
+        } catch (err) {
+          if (err instanceof Error && err.message === 'identity_has_account') {
+            return res.status(409).json({ error: err.message })
           }
           next(err)
         }

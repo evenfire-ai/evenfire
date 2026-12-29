@@ -1,0 +1,113 @@
+name: Next.js supply chain
+
+# Checks the React build bundled inside next, in the installed tree and in the
+# runtime image, and Trivy-scans the control-ui and profile-ui images. Not a
+# required check. It runs on a pull request only when the pull request changes
+# one of its inputs (the paths below), and in full on every push to dev and
+# main. scripts/tests/test-ci-side-workflows.sh, in the required Repo hygiene
+# job, pins these triggers and fails when the paths miss an input it can
+# derive: a Dockerfile, a COPY source, an ignore-file candidate, a path a step
+# names or mounts, a file: dependency of an installed package, the reusable
+# workflow the notify-failure job calls. Both image
+# checks mount the whole scripts/ci directory, so scripts/ci/** is listed.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/side-next-app-supply-chain.yml
+      - .github/workflows/notify-push-failure.yml
+      - .nvmrc
+      - .dockerignore
+      - control-ui/**
+      - control-ui/Dockerfile.dockerignore
+      - profile-ui/**
+      - profile-ui/Dockerfile.dockerignore
+      - packages/desktop-app-links/**
+      - packages/display-field/**
+      - packages/frontend-components/**
+      - packages/gfs-interaction-policy/**
+      - packages/llm-providers/**
+      - packages/workflow-recipe-capability-policy/**
+      - scripts/qa-recorder/**
+      - scripts/ci/**
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+# A newer push to the same pull request cancels the older run: a superseded run
+# only wastes runners. Push runs never share a group (the group is unique per
+# run) and never cancel, so every push to dev and main runs the job in full. The
+# group is prefixed with the workflow name because concurrency groups are
+# repo-wide. This is ci-public.yml's block, copied verbatim.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # ─── React bundled inside next — lockfile scanners cannot see it ──────────
+  # The App Router runs the React build compiled into the next package
+  # (next/dist/compiled), which no lockfile lists, so npm audit / Dependabot
+  # only ever report advisories filed against next itself (#1431). Check the
+  # installed tree and the built runtime image for the fix of every advisory in
+  # scripts/ci/next-bundled-react-advisories.json, then Trivy-scan the image
+  # (node_modules contents, not the lockfile) against a reviewed ignore file.
+  next-app-supply-chain:
+    name: Next.js supply chain (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [control-ui, profile-ui]
+    env:
+      APP: ${{ matrix.app }}
+      IMAGE: next-app-scan/${{ matrix.app }}:ci
+      # Trivy 0.76.1, pinned by index digest.
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: ${{ matrix.app }}/package-lock.json
+      - name: Install dependencies
+        # Only the installed next tree is inspected, so lifecycle scripts are
+        # not needed here; the image build below runs the real npm ci.
+        working-directory: ${{ matrix.app }}
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check the React bundled inside next (installed tree)
+        run: node scripts/ci/check-next-bundled-react.mjs "$APP"
+      - name: Build the runtime image
+        run: timeout 1200s docker build -f "$APP/Dockerfile" -t "$IMAGE" .
+      - name: Check the React bundled inside next (runtime image)
+        # Runs with the image's own node and file layout, without network.
+        run: >-
+          docker run --rm --network none --entrypoint node
+          -v "$GITHUB_WORKSPACE/scripts/ci:/opt/evenfire-ci:ro"
+          "$IMAGE" /opt/evenfire-ci/check-next-bundled-react.mjs "/app/$APP"
+      - name: Trivy image scan (HIGH/CRITICAL)
+        run: >-
+          docker run --rm
+          -v /var/run/docker.sock:/var/run/docker.sock:ro
+          -v "$GITHUB_WORKSPACE/scripts/ci:/opt/evenfire-ci:ro"
+          "$TRIVY_IMAGE" image
+          --scanners vuln
+          --severity HIGH,CRITICAL
+          --ignorefile /opt/evenfire-ci/next-app-image.trivyignore.yaml
+          --exit-code 1
+          --no-progress
+          "$IMAGE"
+
+  # One Telegram message to the deploy channel when a push run on dev or main
+  # has a failed or cancelled job; GitHub reports a job that reached its
+  # timeout-minutes as cancelled, so failure() alone would miss it. It never
+  # runs on pull_request or workflow_dispatch. See notify-push-failure.yml.
+  notify-failure:
+    name: Notify push failure
+    needs: [next-app-supply-chain]
+    if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      actions: read
+    uses: ./.github/workflows/notify-push-failure.yml
+    secrets:
+      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}

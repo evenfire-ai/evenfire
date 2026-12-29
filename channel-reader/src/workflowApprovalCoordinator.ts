@@ -1,3 +1,4 @@
+import { TeamsAdapter } from './channels/teams'
 import { config } from './config'
 import {
   type NotificationDelivery,
@@ -5,6 +6,7 @@ import {
   type NotificationDeliveryMedium,
 } from './notificationDeliveryClient'
 import type { RPCClient } from './rpcClient'
+import { logCaughtError } from './safeLog'
 import type { ChannelAdapter, CommunicationChannelCRD, Message, ProviderIdentity } from './types'
 import type {
   WorkflowApprovalDecisionCallbackCommand,
@@ -13,7 +15,7 @@ import type {
 import { formatNotificationDelivery } from './workflowApprovalNotificationFormatter'
 import { WorkflowApprovalPendingApprovals } from './workflowApprovalPendingApprovals'
 import {
-  getConfiguredProviderChannelGroups,
+  type NotificationPollTarget,
   hostRefForProviderIdentity,
 } from './workflowApprovalProviderChannels'
 
@@ -30,11 +32,14 @@ type WorkflowApprovalNotificationClient = Pick<
 export type WorkflowApprovalCoordinatorOptions = {
   rpcClient: WorkflowApprovalRpcClient
   notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  getAdapters: () => Map<string, ChannelAdapter>
-  getAdapterForChannel?: (
-    medium: NotificationDeliveryMedium,
-    channelRef: { namespace: string; name: string }
-  ) => ChannelAdapter | undefined
+  /**
+   * The poll targets of the running channels (`buildNotificationPollTargets`):
+   * built when the adapters are initialized, and again when a channel change is
+   * applied to the connected adapters. The reader replaces the array when it
+   * builds new targets and when it shuts its adapters down, so a poll that
+   * finds another array has to stop.
+   */
+  getNotificationPollTargets: () => readonly NotificationPollTarget[]
   getChannels: () => CommunicationChannelCRD[]
   sendReply: (message: Message, content: string) => Promise<void>
 }
@@ -42,6 +47,16 @@ export type WorkflowApprovalCoordinatorOptions = {
 type TeamsThreadTarget = {
   conversationId: string
   replyToMessageId: string
+}
+
+/** The reply to a workflow decision that failed. The cause is logged, never shown. */
+const WORKFLOW_DECISION_FAILED_TEXT =
+  "I couldn't record your workflow decision. Please try again. If it keeps happening, contact your admin."
+
+function logWorkflowDecisionRefused(error: string | undefined, approvalRequestId: string): void {
+  logCaughtError('warn', 'workflow_decision_refused', error ?? 'no error message', {
+    approvalRequestId,
+  })
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -57,13 +72,7 @@ function optionalString(value: unknown): string | null {
 export class WorkflowApprovalCoordinator {
   private readonly rpcClient: WorkflowApprovalRpcClient
   private readonly notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  private readonly getAdapters: () => Map<string, ChannelAdapter>
-  private readonly getAdapterForChannel:
-    | ((
-        medium: NotificationDeliveryMedium,
-        channelRef: { namespace: string; name: string }
-      ) => ChannelAdapter | undefined)
-    | null
+  private readonly getNotificationPollTargets: () => readonly NotificationPollTarget[]
   private readonly getChannels: () => CommunicationChannelCRD[]
   private readonly sendReply: (message: Message, content: string) => Promise<void>
   private readonly pendingWorkflowApprovals = new WorkflowApprovalPendingApprovals()
@@ -71,8 +80,7 @@ export class WorkflowApprovalCoordinator {
   constructor(options: WorkflowApprovalCoordinatorOptions) {
     this.rpcClient = options.rpcClient
     this.notificationDeliveryClient = options.notificationDeliveryClient
-    this.getAdapters = options.getAdapters
-    this.getAdapterForChannel = options.getAdapterForChannel ?? null
+    this.getNotificationPollTargets = options.getNotificationPollTargets
     this.getChannels = options.getChannels
     this.sendReply = options.sendReply
   }
@@ -102,10 +110,8 @@ export class WorkflowApprovalCoordinator {
     }
     const result = await this.rpcClient.sendWorkflowApprovalDecision(decisionPayload)
     if (!result.success) {
-      await this.sendReply(
-        msg,
-        `Failed to record workflow approval: ${result.error ?? 'unknown error'}`
-      )
+      logWorkflowDecisionRefused(result.error, resolvedCommand.approvalRequestId)
+      await this.sendReply(msg, WORKFLOW_DECISION_FAILED_TEXT)
       return
     }
 
@@ -141,10 +147,8 @@ export class WorkflowApprovalCoordinator {
     }
     const result = await this.rpcClient.sendWorkflowApprovalDecision(decisionPayload)
     if (!result.success) {
-      await this.sendReply(
-        msg,
-        `Failed to record workflow approval: ${result.error ?? 'unknown error'}`
-      )
+      logWorkflowDecisionRefused(result.error, command.approvalRequestId)
+      await this.sendReply(msg, WORKFLOW_DECISION_FAILED_TEXT)
       return
     }
 
@@ -161,38 +165,34 @@ export class WorkflowApprovalCoordinator {
   async pollNotifications(): Promise<void> {
     if (!this.notificationDeliveryClient) return
 
-    for (const medium of ['telegram', 'slack', 'teams'] as const) {
-      const providerChannelGroups = getConfiguredProviderChannelGroups(medium, this.getChannels())
-      if (providerChannelGroups.length === 0) continue
+    const targets = this.getNotificationPollTargets()
+    for (const target of targets) {
+      // The reader replaces the target array when its adapters shut down (or
+      // new targets are built). A claim after that could go out through an
+      // adapter that is being disconnected, so the poll ends here instead.
+      if (this.getNotificationPollTargets() !== targets) return
 
-      for (const providerChannelGroup of providerChannelGroups) {
-        const adapter =
-          this.getAdapterForChannel?.(medium, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          }) ?? this.getAdapters().get(medium)
-        if (!adapter) continue
+      let deliveries: NotificationDelivery[]
+      try {
+        deliveries = await this.notificationDeliveryClient.fetchDeliveries({
+          ...target.claim,
+          limit: config.notificationDeliveryPollLimit,
+        })
+      } catch (err) {
+        logCaughtError('error', 'workflow_notification_fetch_failed', err, {
+          medium: target.medium,
+        })
+        continue
+      }
 
-        let deliveries: NotificationDelivery[]
-        try {
-          deliveries = await this.notificationDeliveryClient.fetchDeliveries({
-            medium,
-            providerChannelIds: providerChannelGroup.providerChannelIds,
-            providerWorkspaceId: providerChannelGroup.providerWorkspaceId,
-            hostRef: providerChannelGroup.hostRef,
-            limit: config.notificationDeliveryPollLimit,
-          })
-        } catch (err) {
-          console.error(`[WorkflowApproval] Failed to fetch ${medium} notifications:`, err)
-          continue
-        }
-
-        for (const delivery of deliveries) {
-          await this.deliverNotification(adapter, delivery, medium, providerChannelGroup.hostRef, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          })
-        }
+      for (const delivery of deliveries) {
+        await this.deliverNotification(
+          target.adapter,
+          delivery,
+          target.medium,
+          target.hostRef,
+          target.channelRef
+        )
       }
     }
   }
@@ -221,12 +221,17 @@ export class WorkflowApprovalCoordinator {
         communicationChannelRef: `${channelRef.namespace}/${channelRef.name}`,
       })
       const teamsThreadTarget = this.teamsThreadTarget(delivery, channelRef)
+      const sendChannelId = teamsThreadTarget?.conversationId ?? delivery.providerChannelId
+      this.rememberTeamsServiceUrl(adapter, delivery, sendChannelId)
+      // The delivery id as runId makes the Slack and Telegram adapters throw on
+      // a send that did not happen (a disconnected bot or client), so the
+      // catch below records fail() instead of acknowledging it.
       await adapter.sendMessage(
-        teamsThreadTarget?.conversationId ?? delivery.providerChannelId,
+        sendChannelId,
         message.content,
         teamsThreadTarget?.replyToMessageId,
         undefined,
-        message.sendOptions
+        { ...message.sendOptions, runId: delivery.id }
       )
       if (delivery.eventType === 'approval.requested') {
         this.pendingWorkflowApprovals.track(delivery)
@@ -239,7 +244,9 @@ export class WorkflowApprovalCoordinator {
         hostRef,
       })
     } catch (err) {
-      console.error(`[WorkflowApproval] Failed to deliver notification ${delivery.id}:`, err)
+      logCaughtError('error', 'workflow_notification_deliver_failed', err, {
+        deliveryId: delivery.id,
+      })
       try {
         await this.notificationDeliveryClient?.fail(delivery.id, {
           medium,
@@ -249,12 +256,36 @@ export class WorkflowApprovalCoordinator {
           hostRef,
         })
       } catch (failErr) {
-        console.error(
-          `[WorkflowApproval] Failed to record notification delivery failure ${delivery.id}:`,
-          failErr
-        )
+        logCaughtError('error', 'workflow_notification_fail_record_failed', failErr, {
+          deliveryId: delivery.id,
+        })
       }
     }
+  }
+
+  /**
+   * Remember the Teams address a claim or a run-completed payload carries
+   * before its post. A delivery without one keeps the address map as it
+   * was; the post then fails `teams_service_url_missing` as before.
+   */
+  private rememberTeamsServiceUrl(
+    adapter: ChannelAdapter,
+    delivery: NotificationDelivery,
+    channelId: string
+  ): void {
+    if (delivery.medium !== 'teams' || !(adapter instanceof TeamsAdapter)) return
+    const claimed =
+      typeof delivery.serviceUrl === 'string' && delivery.serviceUrl.trim()
+        ? delivery.serviceUrl
+        : null
+    const payloadUrl =
+      delivery.eventType === 'workflow.run.completed' &&
+      typeof delivery.payload.serviceUrl === 'string' &&
+      delivery.payload.serviceUrl.trim()
+        ? delivery.payload.serviceUrl
+        : null
+    const serviceUrl = claimed ?? payloadUrl
+    if (serviceUrl) adapter.rememberConversation(channelId, serviceUrl)
   }
 
   private teamsThreadTarget(
@@ -316,10 +347,7 @@ export class WorkflowApprovalCoordinator {
           recipeName
         )
       } catch (err) {
-        console.error(
-          `[WorkflowApproval] Failed to resolve pending approval through mcp-host:`,
-          err
-        )
+        logCaughtError('error', 'workflow_approval_resolve_failed', err)
         await this.sendReply(
           msg,
           `Could not verify the pending workflow approval for ${recipeName}. Try again after the approval request is delivered.`
@@ -343,10 +371,7 @@ export class WorkflowApprovalCoordinator {
           recipeName
         )
       } catch (err) {
-        console.error(
-          `[WorkflowApproval] Failed to reconcile ambiguous pending workflow approvals through mcp-host:`,
-          err
-        )
+        logCaughtError('error', 'workflow_approval_reconcile_failed', err)
         const message = err instanceof Error ? err.message : ''
         await this.sendReply(
           msg,

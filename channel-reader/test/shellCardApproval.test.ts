@@ -291,7 +291,6 @@ describe('shell card approval handler', () => {
       streamCalls[0]!.fireSuspended({
         taskId: `task-flag-${channel}`,
         requestId: `approval-flag-${channel}`,
-        toolName: 'shell_exec',
         displayName: 'Shell',
         reason: 'approval_required',
         shellCard: { channelCommandOffered: false, desktopCommandOffered: true },
@@ -322,7 +321,7 @@ describe('shell card approval handler', () => {
       const { adapter, edits } = capturingAdapter(channel)
       const getTaskResult = vi.fn(async () => {
         if (scenario === 'thrown lookup') throw new Error('approval lookup failed')
-        if (scenario === 'lookup miss') return { success: false, status: 'pending' as const }
+        if (scenario === 'lookup miss') return { success: true, status: 'pending' as const }
         return {
           success: true,
           status: 'waiting_approval' as const,
@@ -358,7 +357,6 @@ describe('shell card approval handler', () => {
       streamCalls[0]!.fireSuspended({
         taskId,
         requestId: `approval-${taskId}`,
-        toolName: 'shell_exec',
         displayName: 'Shell',
         reason: 'approval_required',
         shellCard: OFFERED,

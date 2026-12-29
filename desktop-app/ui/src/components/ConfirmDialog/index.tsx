@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Button } from '@components/Common'
+import { useDialogFocusBoundary } from '@components/DialogFocus/useDialogFocusBoundary'
 import type { ConfirmDialogProps } from './types'
 
 export function ConfirmDialog({
@@ -36,51 +37,13 @@ export function ConfirmDialog({
     })
   }
 
-  useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    cancelButtonRef.current?.focus()
-    const keepFocusInside = (event: FocusEvent) => {
-      const dialog = dialogRef.current
-      if (dialog && !dialog.contains(event.target as Node)) {
-        const target = dialog.querySelector<HTMLElement>('button:not(:disabled)') ?? dialog
-        target.focus()
-      }
-    }
-    const handleEscape = (event: KeyboardEvent) => {
-      const dialog = dialogRef.current
-      if (!dialog) return
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        if (!pendingRef.current) onCancelRef.current()
-      }
-      if (event.key !== 'Tab') return
-      const buttons = Array.from(
-        dialog.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
-      )
-      const first = buttons[0] ?? dialog
-      const last = buttons.at(-1) ?? dialog
-      if (
-        event.shiftKey &&
-        (document.activeElement === first || document.activeElement === dialog)
-      ) {
-        event.preventDefault()
-        last.focus()
-      } else if (
-        !event.shiftKey &&
-        (document.activeElement === last || document.activeElement === dialog)
-      ) {
-        event.preventDefault()
-        first.focus()
-      }
-    }
-    window.addEventListener('keydown', handleEscape)
-    document.addEventListener('focusin', keepFocusInside)
-    return () => {
-      window.removeEventListener('keydown', handleEscape)
-      document.removeEventListener('focusin', keepFocusInside)
+  useDialogFocusBoundary({
+    open: true,
+    dialogRef,
+    initialFocusRef: cancelButtonRef,
+    restoreFocus: previous => {
       const { returnFocusTo: opener, fallbackFocusWithin: region } = focusTargetsRef.current
-      const target = opener?.isConnected
+      return opener?.isConnected
         ? opener
         : previous?.isConnected &&
             previous !== document.body &&
@@ -89,7 +52,22 @@ export function ConfirmDialog({
           : region?.isConnected
             ? region.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex="0"]')
             : null
-      target?.focus()
+    },
+  })
+
+  useEffect(() => {
+    const handleEscape = (event: KeyboardEvent) => {
+      const dialog = dialogRef.current
+      if (!dialog) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!pendingRef.current) onCancelRef.current()
+      }
+    }
+    window.addEventListener('keydown', handleEscape)
+    return () => {
+      window.removeEventListener('keydown', handleEscape)
     }
   }, [])
 

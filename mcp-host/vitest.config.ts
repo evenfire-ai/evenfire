@@ -3,9 +3,9 @@ import { fileURLToPath } from 'node:url'
 
 export default defineConfig({
   test: {
+    globalSetup: ['./test/setupRunControlApiJwtTestKeys.ts'],
     setupFiles: [
       '../scripts/testing/bind-loopback-in-tests.mjs',
-      '../scripts/testing/install-control-api-jwt-test-keys.ts',
       './test/setupHostEdgeAssertionKey.ts',
     ],
     // Client construction in unit tests uses a fixture, never a live context.

@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { HelperCardOutcome, SuspendedCardPayload } from '../../agent/helperApprovalBroker'
+import { AgentStateMachine } from '../../agent/stateMachine'
+import type { ApprovalConfigSnapshot } from '../../core/approval/approvalMode'
+import { shellCardDescriptor } from '../../core/approval/shellCard'
 import { ConversationManager } from '../../core/conversation/conversation'
 import {
   type StoreHandle,
@@ -13,10 +17,16 @@ import {
 } from '../../core/extensions/mcpApprovalGateController'
 import type { ToolRegistry } from '../../core/interfaces'
 import { BasicSafety } from '../../core/safety/safety'
+import type { PendingApproval } from '../../core/types'
+import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
+import { SseProgressReporter, progressReporterRegistry } from '../../progress/sseProgressReporter'
+import type { ProgressEvent, SuspendedEvent } from '../../progress/types'
+import { MessageQueue } from '../../queue/messageQueue'
+import type { Task } from '../../queue/types'
 import { createSessionRouteHandlers } from '../sessionRouteHandlers'
 
-/** No Host approval config: every session reads manual. */
-const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined })
+/** No Host read yet: every session reads manual. */
+const noApprovalConfig = () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false })
 /** No Host model, as main.ts reports it: no classifier. */
 const noHostModel = () => ({ providerType: 'unknown', modelName: 'unknown' })
 
@@ -27,6 +37,7 @@ function makeHandlersUnderTest() {
     redactToolError: (_toolName, rawError) => rawError,
     redactTitle: rawTitle => rawTitle,
     approvalSnapshot: noApprovalConfig,
+    openHelperCard: () => undefined,
     sessionModel: noHostModel,
   })
   return { convManager, handleSessionsList, handleSessionMessages }
@@ -241,6 +252,7 @@ describe('createSessionRouteHandlers — handleSessionsList title projection (sp
       redactTitle: raw =>
         safety.sanitizeFreeformContent(raw, { secretWarning: 'secret in title' }).content,
       approvalSnapshot: noApprovalConfig,
+      openHelperCard: () => undefined,
       sessionModel: noHostModel,
     })
 
@@ -280,6 +292,7 @@ describe('createSessionRouteHandlers — Always approve eligibility on every vie
         redactToolError: (_toolName, rawError) => rawError,
         redactTitle: rawTitle => rawTitle,
         approvalSnapshot: noApprovalConfig,
+        openHelperCard: () => undefined,
         sessionModel: noHostModel,
       }),
     }
@@ -368,6 +381,7 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
       redactToolError: (_toolName, rawError) => rawError,
       redactTitle: rawTitle => rawTitle,
       approvalSnapshot: noApprovalConfig,
+      openHelperCard: () => undefined,
       sessionModel: () => session,
       servedModel: () => served,
     })
@@ -408,6 +422,7 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
       redactToolError: (_toolName, rawError) => rawError,
       redactTitle: rawTitle => rawTitle,
       approvalSnapshot: noApprovalConfig,
+      openHelperCard: () => undefined,
       sessionModel: () => ({ providerType: 'openai', modelName: 'gpt-5.4-mini' }),
       servedModel: () => ({ provider: 'zai', model: 'glm-4.6', fallback: true }),
       shellClassifierPair: () => ({ providerType: 'openai', modelName: 'gpt-5.5' }),
@@ -426,10 +441,330 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
       redactToolError: (_toolName, rawError) => rawError,
       redactTitle: rawTitle => rawTitle,
       approvalSnapshot: noApprovalConfig,
+      openHelperCard: () => undefined,
       sessionModel: () => ({ providerType: 'claude', modelName: 'claude-sonnet-4-5' }),
       shellClassifierPair: () => ({ providerType: 'openai', modelName: 'gpt-4.1-mini' }),
     })
     const list = await handleSessionsList('user-1', {})
     expect(list.items[0]!.shellClassifierAvailable).toBe(false)
+  })
+})
+
+describe('createSessionRouteHandlers — approval mode view', () => {
+  it('an rpc session view reports the manual ceiling of a loaded Host that sets none', async () => {
+    const convManager = new ConversationManager()
+    let hostLoaded = true
+    let hostSpec: ApprovalConfigSnapshot['hostSpec'] = undefined
+    const { handleSessionsList } = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: rawTitle => rawTitle,
+      approvalSnapshot: () => ({ effective: undefined, hostSpec, hostLoaded }),
+      openHelperCard: () => undefined,
+      sessionModel: noHostModel,
+    })
+    const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-1', {
+      channelType: 'rpc',
+      approvalMode: 'auto',
+    })
+    await convManager.startTurn(conv, 'q', 'task')
+    await convManager.completeTurn(conv, 'a')
+    // A row whose channel type is null reads the same manual ceiling.
+    const untyped = await convManager.getOrCreate('user-A:rpc:agent-x:chat-2', {
+      approvalMode: 'auto',
+    })
+    expect(untyped.channel_type).toBeUndefined()
+    await convManager.startTurn(untyped, 'q', 'task')
+    await convManager.completeTurn(untyped, 'a')
+
+    const loaded = await handleSessionsList('user-A', {})
+    expect(loaded.items).toHaveLength(2)
+    for (const item of loaded.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // Witness: the view reads the live snapshot. A present allow_all ceiling
+    // lets the rpc session's stored auto run; the untyped row stays at its
+    // manual cap.
+    hostSpec = { defaultPolicy: 'channel_users', channels: {}, modeCeiling: 'allow_all' }
+    const present = await handleSessionsList('user-A', {})
+    expect(present.items.find(item => item.chatId === 'chat-1')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      effectiveApprovalMode: 'auto',
+    })
+    expect(present.items.find(item => item.chatId === 'chat-2')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      channelCap: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
+
+    // Hand-built snapshot: an allow_all spec with hostLoaded=false. No
+    // production path produces this pair. It is the one step of this test in
+    // which only the hostLoaded rule gives the manual ceiling, so it pins that
+    // the route passes the live snapshot to readModeCeiling unchanged.
+    hostLoaded = false
+    const unread = await handleSessionsList('user-A', {})
+    expect(unread.items).toHaveLength(2)
+    for (const chatId of ['chat-1', 'chat-2']) {
+      expect(unread.items.find(item => item.chatId === chatId)).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // The agent's state before its first Host read: no spec, not loaded. The
+    // route is served only after that read, so this pins the defensive default.
+    hostSpec = undefined
+    const unreadNoSpec = await handleSessionsList('user-A', {})
+    expect(unreadNoSpec.items).toHaveLength(2)
+    for (const item of unreadNoSpec.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+  })
+})
+
+// Task 14: a helper's approval card is in none of the parent's own records, so
+// a reload reads it from the broker. The cards below are published by the REAL
+// helper-approval broker on a real AgentStateMachine, not hand-built.
+describe('createSessionRouteHandlers — an open helper card on reload', () => {
+  const OWNER = 'user-A'
+  const HOST_REF = 'host-ref-fixture'
+  const CHAT = 'chat-helper'
+  const SESSION_KEY = `${OWNER}:rpc:agent-x:${CHAT}`
+  const PARENT = 'task-parent'
+  // A secret the Host knows only now: the card was published before it was
+  // rotated in, so the reporter did not redact it.
+  const ROTATED = { name: 'ROTATED_TOKEN', value: 'fake-rotated-secret-fixture-77b2' }
+  const registered: string[] = []
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    for (const taskId of registered.splice(0)) progressReporterRegistry.delete(taskId)
+    vi.useRealTimers()
+  })
+
+  /** A manual connector call, as an ordinary card builds it. */
+  function connectorApproval(requestId: string): PendingApproval {
+    return {
+      request_id: requestId,
+      tool_name: 'jira__create_issue',
+      tool_kind: 'mcp_server_tool',
+      tool_source_ref: 'jira',
+      parameters: { summary: 'Quarterly report' },
+      description: 'Create a Jira issue',
+      tool_call_id: `call-${requestId}`,
+      context_snapshot: [],
+      authorization_scope: 'turn_tools',
+    }
+  }
+
+  /** An auto shell call the classifier escalated: its gate approval carries shellCard. */
+  function shellApproval(requestId: string, command: string): PendingApproval {
+    const parameters = { command }
+    return {
+      request_id: requestId,
+      tool_name: 'shell_exec',
+      tool_kind: 'internal_tool',
+      parameters,
+      description: 'Tool "shell_exec" requires approval before execution',
+      tool_call_id: `call-${requestId}`,
+      context_snapshot: [],
+      authorization_scope: 'exact_invocation',
+      shellCard: shellCardDescriptor(parameters, { truncated: false, redacted: false }),
+    }
+  }
+
+  async function startParent() {
+    const lifecycle = new TaskLifecycle()
+    const queue = new MessageQueue()
+    queue.setLifecycle(lifecycle)
+    const agent = new AgentStateMachine(queue, lifecycle, {
+      autoStart: false,
+      approvalTimeout: 60_000,
+    })
+    const sourceTask = {
+      id: PARENT,
+      source: 'channel',
+      sourceMessage: {
+        content: 'research these companies',
+        sender: OWNER,
+        channelType: 'rpc',
+        channelId: HOST_REF,
+        messageId: 'msg-1',
+        timestamp: new Date().toISOString(),
+        hostRef: HOST_REF,
+      },
+      priority: 'normal',
+      status: 'pending',
+      conversationHistory: [],
+      createdAt: new Date(),
+    } as unknown as Task
+    ;(agent as unknown as { activeExecutors: Map<string, unknown> }).activeExecutors.set(PARENT, {
+      executorState: 'processing',
+      pendingApproval: undefined,
+      sessionKey: SESSION_KEY,
+      sourceTask,
+      resumeAfterApproval: vi.fn(async () => {}),
+      deny: vi.fn(async () => {}),
+      abort: vi.fn(),
+      waitForCompletion: vi.fn(async () => {}),
+    })
+    // No ConfigStore secret yet: the reporter publishes the command as it is.
+    const reporter = new SseProgressReporter(PARENT, lifecycle, new BasicSafety(() => []))
+    progressReporterRegistry.set(PARENT, reporter)
+    registered.push(PARENT)
+    const events: ProgressEvent[] = []
+    reporter.subscribe(event => events.push(event))
+
+    const convManager = new ConversationManager()
+    const conv = await convManager.getOrCreate(SESSION_KEY)
+    await convManager.startTurn(conv, 'research these companies', PARENT)
+
+    const secretSafety = new BasicSafety(() => [ROTATED])
+    const handlers = createSessionRouteHandlers({
+      getConversationManager: () => convManager,
+      redactToolError: (_toolName, rawError) => rawError,
+      redactTitle: raw =>
+        secretSafety.sanitizeFreeformContent(raw, { secretWarning: 'secret in title' }).content,
+      approvalSnapshot: noApprovalConfig,
+      openHelperCard: key => agent.openHelperCardForSession(key),
+      sessionModel: noHostModel,
+    })
+
+    const ask = (name: string, approval: PendingApproval) =>
+      agent.getHelperApprovalBroker().request({
+        parentTaskId: PARENT,
+        helperKey: `1-${name}`,
+        label: name,
+        approval,
+        recheck: () => ({ kind: 'card' as const }),
+        onQueued: () => {},
+        onVisible: () => {},
+        onSettled: (_outcome: HelperCardOutcome) => {},
+        signal: new AbortController().signal,
+      })
+    const decide = async (requestId: string) => {
+      const result = await agent.handleApproval(OWNER, requestId, false, 'rpc', HOST_REF)
+      await vi.advanceTimersByTimeAsync(0)
+      return result
+    }
+    const suspended = (): SuspendedEvent[] =>
+      events.flatMap(event => (event.type === 'suspended' ? [event.data] : []))
+    return { agent, handlers, ask, decide, suspended }
+  }
+
+  async function views(h: Awaited<ReturnType<typeof startParent>>) {
+    const list = await h.handlers.handleSessionsList(OWNER, {})
+    const messages = await h.handlers.handleSessionMessages(OWNER, 'agent-x', CHAT, {})
+    return { list: list.items.find(item => item.chatId === CHAT), messages }
+  }
+
+  it('a manual connector card: both views are awaiting_approval and carry the stored payload', async () => {
+    const h = await startParent()
+    // Before any card: the stored state is processing and no card is shown.
+    const before = await views(h)
+    expect(before.list?.state).toBe('processing')
+    expect(before.list?.pendingApproval).toBeUndefined()
+
+    void h.ask('jira', connectorApproval('req-jira'))
+    const stored = h.agent.openHelperCardForSession(SESSION_KEY)
+    expect(stored).toMatchObject({ requestId: 'req-jira', alwaysApproveAllowed: false })
+    expect(stored?.displayName).toContain('Helper jira')
+
+    const after = await views(h)
+    for (const view of [after.list, after.messages]) {
+      expect(view?.state).toBe('awaiting_approval')
+      expect(view?.pendingApproval).toEqual(stored)
+      expect(view?.pendingApproval).not.toHaveProperty('shellCard')
+    }
+  })
+
+  it('an auto shell card: the preview is redacted on both views and shellCard is dropped', async () => {
+    const h = await startParent()
+    void h.ask('ops', shellApproval('req-ops', `deploy --token ${ROTATED.value}`))
+    const stored = h.agent.openHelperCardForSession(SESSION_KEY)
+    // The broker stored the preview as the reporter published it, unredacted.
+    expect(stored?.inputPreview?.text).toContain(ROTATED.value)
+    expect(stored).not.toHaveProperty('shellCard')
+
+    const { list, messages } = await views(h)
+    for (const view of [list, messages]) {
+      expect(view?.state).toBe('awaiting_approval')
+      expect(view?.pendingApproval).toMatchObject({
+        requestId: 'req-ops',
+        displayName: stored?.displayName,
+        alwaysApproveAllowed: false,
+      })
+      expect(view?.pendingApproval).not.toHaveProperty('shellCard')
+      expect(
+        (view?.pendingApproval as SuspendedCardPayload | undefined)?.inputPreview?.text
+      ).toContain('deploy --token')
+      expect(JSON.stringify(view)).not.toContain(ROTATED.value)
+      // Redaction changed the command, so the preview is not claimed exact.
+      expect(
+        (view?.pendingApproval as SuspendedCardPayload | undefined)?.inputPreview?.truncated
+      ).toBe(true)
+    }
+  })
+
+  it.each([
+    ['a connector card, with no input preview', connectorApproval('req-label')],
+    ['a shell card, with an input preview', shellApproval('req-label', 'printf ok')],
+  ])(
+    '%s: a label holding a secret rotated in after the card was published is redacted in the display name on both views',
+    async (_name, approval) => {
+      const h = await startParent()
+      void h.ask(ROTATED.value, approval)
+      const stored = h.agent.openHelperCardForSession(SESSION_KEY)
+      // The broker stored the display name as the reporter published it.
+      expect(stored?.displayName).toContain(`Helper ${ROTATED.value}: `)
+      expect(Boolean(stored?.inputPreview)).toBe(approval.tool_name === 'shell_exec')
+
+      const { list, messages } = await views(h)
+      for (const view of [list, messages]) {
+        expect(view?.state).toBe('awaiting_approval')
+        expect(view?.pendingApproval?.displayName).toBe(
+          stored!.displayName.replace(ROTATED.value, '[REDACTED:ROTATED_TOKEN]')
+        )
+        expect(JSON.stringify(view)).not.toContain(ROTATED.value)
+      }
+    }
+  )
+
+  it('after the decision both views show the next queued card, then processing', async () => {
+    const h = await startParent()
+    void h.ask('a', connectorApproval('req-a'))
+    void h.ask('b', connectorApproval('req-b'))
+    expect((await views(h)).list?.pendingApproval?.requestId).toBe('req-a')
+
+    expect(await h.decide('req-a')).toEqual({ success: true })
+    const next = h.agent.openHelperCardForSession(SESSION_KEY)
+    expect(next?.requestId).toBe('req-b')
+    const second = await views(h)
+    for (const view of [second.list, second.messages]) {
+      expect(view?.state).toBe('awaiting_approval')
+      expect(view?.pendingApproval).toEqual(next)
+    }
+
+    expect(await h.decide('req-b')).toEqual({ success: true })
+    expect(h.agent.openHelperCardForSession(SESSION_KEY)).toBeUndefined()
+    const last = await views(h)
+    for (const view of [last.list, last.messages]) {
+      expect(view?.state).toBe('processing')
+      expect(view?.pendingApproval).toBeUndefined()
+    }
   })
 })

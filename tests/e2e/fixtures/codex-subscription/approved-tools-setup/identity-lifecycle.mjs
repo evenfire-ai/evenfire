@@ -427,7 +427,7 @@ async function appendFixturePermissions(db, journal, action, append, includeWork
 
 /**
  * Legacy deletion is permitted only for fresh active users with no operator-link
- * or OIDC-link history, matching adminDeleteUser's retention boundary. Operator
+ * or OIDC-link history, matching the retention boundary of `retireDesktopUser`'s hard delete. Operator
  * links are checked below; an OIDC link blocks the delete through its ON DELETE
  * RESTRICT foreign key. Retained-history cases fail closed for governed
  * retirement; no lifecycle history is erased here.

@@ -29,6 +29,9 @@ vi.mock('../src/db.js', () => ({
   advisoryLockModelName: async () => {},
   advisoryLockModelNames: async () => {},
   boundCarrierTransactionIdleTimeout: async () => {},
+  assertCarrierTransactionAlive: async (db: { query: (...a: unknown[]) => unknown }) => {
+    await db.query('SELECT 1')
+  },
 }))
 
 vi.mock('../src/utils/auth/adminAuthToken.js', () => ({

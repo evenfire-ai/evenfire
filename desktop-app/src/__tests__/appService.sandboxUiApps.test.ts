@@ -51,6 +51,14 @@ vi.mock('../sandboxUiSessionRefresh.js', () => ({
   startSandboxUiRefresh: mockStartSandboxUiRefresh,
 }))
 
+// config.js is replaced wholesale here, so the discovered Profile origin layer that reads it is
+// replaced too: no server has published an origin.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 vi.mock('../config.js', () => ({
   getActiveDeploymentProfileUiBaseUrl: mockGetActiveDeploymentProfileUiBaseUrl,
   getActiveRuntimeConfigOptionId: () => null,

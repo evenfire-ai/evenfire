@@ -285,6 +285,147 @@ fi
 [[ ! -e "${RECORD}" ]] || fail 'record_process persisted an unavailable start identity'
 pass 'new ownership fails closed when process-start cannot be captured'
 
+# --- kubectl exec wait --------------------------------------------------------
+# Until the child calls execve, ps(1) shows the forked shell, `nohup kubectl
+# ...` or a script interpreter for the PID that `$!` returned. Production reads
+# state and command inside $(...), so the fixture sequences and the read and
+# pause counters live in files: a shell variable would not advance in the
+# parent shell. State read 1 is record_process's pre-wait read; the wait's
+# rounds are state reads 2, 3, ... The last line of a sequence repeats.
+unset PF_OWNER_EXEC_ATTEMPTS PF_OWNER_EXEC_DELAY
+EXEC_STATE_SEQ="${TMP_ROOT}/exec-state.seq"
+EXEC_COMMAND_SEQ="${TMP_ROOT}/exec-command.seq"
+EXEC_STATE_READS="${TMP_ROOT}/exec-state.reads"
+EXEC_COMMAND_READS="${TMP_ROOT}/exec-command.reads"
+EXEC_PAUSES="${TMP_ROOT}/exec-pauses"
+EXEC_OUT="${TMP_ROOT}/exec-wait.out"
+EXACT_COMMAND="/usr/local/bin/kubectl --context=${CONTEXT} -n ${NAMESPACE} port-forward --address=127.0.0.1 svc/${SERVICE} ${LOCAL_PORT}:${REMOTE_PORT}"
+NOHUP_COMMAND="nohup ${EXACT_COMMAND}"
+
+line_count() {
+  local count
+  count="$(wc -l <"$1")"
+  printf '%s\n' "$((count))"
+}
+
+next_fixture_line() {
+  local sequence="$1" counter="$2" index total
+  printf 'read\n' >>"${counter}"
+  index="$(line_count "${counter}")"
+  total="$(line_count "${sequence}")"
+  (( index <= total )) || index="${total}"
+  sed -n "${index}p" "${sequence}"
+}
+
+pf_owner_process_state() {
+  next_fixture_line "${EXEC_STATE_SEQ}" "${EXEC_STATE_READS}"
+}
+
+pf_owner_process_command() {
+  next_fixture_line "${EXEC_COMMAND_SEQ}" "${EXEC_COMMAND_READS}"
+}
+
+pf_owner_process_start() {
+  printf '%s\n' "${RECORDED_START}"
+}
+
+pf_owner_pause() {
+  printf 'pause %s\n' "$1" >>"${EXEC_PAUSES}"
+}
+
+# reset_exec_fixture <state sequence> <command line>...
+reset_exec_fixture() {
+  local -a states=()
+  read -r -a states <<<"$1"
+  shift
+  rm -f -- "${RECORD}"
+  : >"${EXEC_STATE_READS}"
+  : >"${EXEC_COMMAND_READS}"
+  : >"${EXEC_PAUSES}"
+  printf '%s\n' "${states[@]}" >"${EXEC_STATE_SEQ}"
+  printf '%s\n' "$@" >"${EXEC_COMMAND_SEQ}"
+}
+
+record_exec() {
+  pf_owner_record_process "${RECORD}" "${PID}" "${PROFILE}" "${CONTEXT}" \
+    "${WORKTREE}" "${NAMESPACE}" "${SERVICE}" "${LOCAL_PORT}" "${REMOTE_PORT}" \
+    >"${EXEC_OUT}" 2>&1
+}
+
+expect_exec_counts() {
+  local label="$1" states="$2" commands="$3" pauses="$4"
+  [[ "$(line_count "${EXEC_STATE_READS}")" == "${states}" ]] ||
+    fail "${label}: expected ${states} state reads, got $(line_count "${EXEC_STATE_READS}")"
+  [[ "$(line_count "${EXEC_COMMAND_READS}")" == "${commands}" ]] ||
+    fail "${label}: expected ${commands} command reads, got $(line_count "${EXEC_COMMAND_READS}")"
+  [[ "$(line_count "${EXEC_PAUSES}")" == "${pauses}" ]] ||
+    fail "${label}: expected ${pauses} pauses, got $(line_count "${EXEC_PAUSES}")"
+}
+
+expect_exec_refusal() {
+  local label="$1" message="$2"
+  if record_exec; then
+    fail "${label} was recorded"
+  fi
+  grep -Fq -- "${message}" "${EXEC_OUT}" || fail "${label} did not report: ${message}"
+  [[ ! -e "${RECORD}" ]] || fail "${label} persisted an ownership record"
+}
+
+# (a) nohup has not exec'd kubectl for three reads.
+reset_exec_fixture live "${NOHUP_COMMAND}" "${NOHUP_COMMAND}" "${NOHUP_COMMAND}" "${EXACT_COMMAND}"
+record_exec || fail "record_process refused a child that exec'd kubectl after three reads: $(cat "${EXEC_OUT}")"
+grep -Fxq "PID=${PID}" "${RECORD}" || fail 'exec wait did not write the ownership record'
+grep -Fxq "PROCESS_START=${RECORDED_START}" "${RECORD}" || fail 'exec wait record lost the start identity'
+expect_exec_counts 'nohup exec wait' 5 4 3
+grep -Fxq 'pause 0.05' "${EXEC_PAUSES}" || fail 'exec wait did not use the default 0.05 s delay'
+pass 'record_process waits through nohup until the child execs kubectl'
+
+# (b) the PID still shows the launcher's own forked shell.
+reset_exec_fixture live "/opt/homebrew/bin/bash ${ROOT}/scripts/minikube-profiles/branch-profile.sh pf" "${EXACT_COMMAND}"
+record_exec || fail "record_process refused a child that exec'd kubectl after the launcher image: $(cat "${EXEC_OUT}")"
+grep -Fxq "PID=${PID}" "${RECORD}" || fail 'exec wait after the launcher image did not write the record'
+expect_exec_counts 'launcher exec wait' 3 2 1
+pass 'record_process waits through the launcher image until kubectl'
+
+# (c) a kubectl with another argv is judged once and never retried.
+reset_exec_fixture live \
+  "kubectl --context=other-context -n ${NAMESPACE} port-forward --address=127.0.0.1 svc/${SERVICE} ${LOCAL_PORT}:${REMOTE_PORT}" \
+  "${EXACT_COMMAND}"
+expect_exec_refusal 'foreign kubectl argv' "PID ${PID} does not have the exact expected kubectl argv"
+expect_exec_counts 'foreign kubectl argv' 2 1 0
+pass 'a kubectl with another argv fails on the first judgement'
+
+# (d) nohup never execs kubectl within the bound.
+reset_exec_fixture live "${NOHUP_COMMAND}"
+PF_OWNER_EXEC_ATTEMPTS=5 expect_exec_refusal 'unbounded nohup' \
+  "PID ${PID} did not exec kubectl within the bound of 5 reads (last state: live; last image: nohup)"
+expect_exec_counts 'unbounded nohup' 6 5 4
+pass 'the exec wait is bounded and names the last image it saw'
+
+# (e) the child dies before it execs kubectl.
+reset_exec_fixture 'live live dead' "${NOHUP_COMMAND}"
+expect_exec_refusal 'dead before exec' \
+  "PID ${PID} exited before ownership could be proven (last image: nohup)"
+expect_exec_counts 'dead before exec' 3 1 1
+pass 'a child that exits before execve fails at once'
+
+# The exec-wait policy fails loud before any wait round.
+for policy in 'PF_OWNER_EXEC_ATTEMPTS=0' 'PF_OWNER_EXEC_ATTEMPTS=abc' 'PF_OWNER_EXEC_ATTEMPTS=201' \
+  'PF_OWNER_EXEC_DELAY=-1' 'PF_OWNER_EXEC_DELAY=0' 'PF_OWNER_EXEC_DELAY=1.5'; do
+  case "${policy}" in
+    PF_OWNER_EXEC_ATTEMPTS=*) policy_message='kubectl exec-wait attempts must be an integer from 1 to 200' ;;
+    *) policy_message='kubectl exec-wait delay must be a number of seconds above 0 and at most 1' ;;
+  esac
+  reset_exec_fixture live "${EXACT_COMMAND}"
+  (
+    export "${policy?}"
+    expect_exec_refusal "invalid exec-wait policy ${policy}" "${policy_message}"
+  ) || exit 1
+  expect_exec_counts "invalid exec-wait policy ${policy}" 1 0 0
+  pass "invalid exec-wait policy ${policy} fails loud"
+done
+unset PF_OWNER_EXEC_ATTEMPTS PF_OWNER_EXEC_DELAY
+
 # Execute the real forwarding entrypoint against command stubs. The first
 # required health endpoint fails, so the script must exit non-zero and remove
 # the exact owned process/record. The fake kubectl only execs /bin/sleep.

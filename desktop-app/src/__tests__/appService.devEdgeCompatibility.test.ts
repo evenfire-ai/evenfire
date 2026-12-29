@@ -47,9 +47,15 @@ async function restoreAgainst(response: () => Response) {
 
   const session = await service.initialize()
 
-  // Witness: the restore asked /me exactly once, with the saved token.
-  expect(fetchSpy).toHaveBeenCalledTimes(1)
-  const [url, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit]
+  // Witness: the restore asked /me exactly once, with the saved token. Startup also asks the
+  // public desktop environment endpoint for the Profile UI origin; nothing else is requested.
+  const calls = fetchSpy.mock.calls as unknown as Array<[string, RequestInit]>
+  const meCalls = calls.filter(([url]) => url === 'https://api.example.test/api/v1/me')
+  expect(meCalls).toHaveLength(1)
+  expect(calls.filter(([url]) => url !== 'https://api.example.test/api/v1/me')).toEqual(
+    calls.filter(([url]) => url === 'https://api.example.test/api/v1/desktop/environment')
+  )
+  const [url, init] = meCalls[0]!
   expect(url).toBe('https://api.example.test/api/v1/me')
   expect(init.method).toBe('GET')
   expect((init.headers as Record<string, string>).authorization).toBe(`Bearer ${SAVED_TOKEN}`)

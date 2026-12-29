@@ -19,6 +19,7 @@ vi.mock('@contexts/ChatListContext', () => ({
     activeChatId: null,
     latestChatSessions: [],
     latestChatSessionsLoading: false,
+    sessionUnion: [],
     sessionStateByChatKey: {},
   }),
 }))
@@ -39,7 +40,7 @@ vi.mock('@contexts/NavigationContext', () => ({
 }))
 // The real hook reads the access catalog through TanStack Query.
 vi.mock('@hooks/domain/useAgentsDataController', () => ({
-  useAgentsDataController: () => ({ agentDisplayByName: {} }),
+  useAgentsDataController: () => ({ agentDisplayByName: {}, agentNames: [] }),
 }))
 
 // This row stands in for the tree, without its GFS data, and mounts the real
@@ -51,7 +52,9 @@ vi.mock('../SidebarNav/FileExplorerTree', () => ({
     const actions = buildGfsResourceActions({
       kind: 'file',
       uri: 'gfs://main/0123456789abcdef0123456789abcdef',
-      handlers: { share: vi.fn(), 'copy-link': vi.fn(), 'copy-route': vi.fn(), rename: vi.fn() },
+      moveApplicable: true,
+      previewable: true,
+      handlers: { share: vi.fn(), 'copy-link': vi.fn(), rename: vi.fn() },
       canShare: true,
       canRename: true,
     })
@@ -89,6 +92,7 @@ function CompactDrawer() {
     onNewChat: vi.fn(),
     onOpenSandboxUiApp: vi.fn(),
     onSelect: vi.fn(),
+    onShowAllSessions: vi.fn(),
     onOpenFilesSection: vi.fn(),
     onOpenPreviewSection: vi.fn(),
     pushToast: vi.fn(),
@@ -195,13 +199,13 @@ describe('anchored GfsResourceMenu inside the compact sidebar drawer', () => {
     expect(drawerOpen()).toBe(false)
   })
 
-  it('keeps Escape for the open menu when a click on an inert spot drops focus to body', () => {
+  it('keeps Escape for the open menu when focus drops from a greyed-out item to body', () => {
     renderDrawerWithTree()
     openMenu()
-    const rename = screen.getByRole('menuitem', { name: 'Rename' }) as HTMLButtonElement
-    expect(rename.disabled).toBe(true)
-    // A click on a disabled item or the panel padding blurs the focused item
-    // in a browser; jsdom does not move focus on click.
+    const rename = screen.getByRole('menuitem', { name: 'Rename' })
+    expect(rename.getAttribute('aria-disabled')).toBe('true')
+    // A click on the panel padding blurs the focused item in a browser; jsdom
+    // does not move focus on click.
     fireEvent.click(rename)
     ;(document.activeElement as HTMLElement).blur()
     expect(document.activeElement).toBe(document.body)

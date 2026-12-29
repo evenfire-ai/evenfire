@@ -256,6 +256,30 @@ describe('gfs runtime gfsc client', () => {
     expect(Buffer.from(body.contentBase64, 'base64').equals(png)).toBe(true)
   })
 
+  it('names the drive on the replace route and sends the bytes as contentBase64', async () => {
+    const fetchFn = vi.fn(async (_input: string, _init?: RequestInit) =>
+      jsonResponse({ ok: true, data: {} })
+    )
+    const client = createGfscClient(
+      { get: key => (key === 'MCP_HOST_GFS_TOKEN' ? 'gfs-access' : undefined), fetch: fetchFn },
+      clientOptions
+    )
+    const contentBase64 = Buffer.from([0x00, 0xff, 0x0a]).toString('base64')
+    await client.replaceFromBytes({
+      drive: 'team/a&b',
+      resourceId: 'file/id',
+      contentBase64,
+      ifMatch: 4,
+    })
+    expect(fetchFn).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchFn.mock.calls[0]!
+    expect(url).toBe(
+      'http://gfsc-writer.gfs.svc.cluster.local:8087/v1/resources/file%2Fid/content?drive=team%2Fa%26b'
+    )
+    expect(init?.method).toBe('PUT')
+    expect(JSON.parse(String(init?.body))).toEqual({ contentBase64, ifMatch: 4 })
+  })
+
   it('fails loud when the mounted runtime token file is empty', async () => {
     const client = createGfscClient(
       {
@@ -1115,6 +1139,14 @@ describe('gfsc client retry: cancellation, deadline, scope and jitter', () => {
         'write',
         (client, call) =>
           client.write({ drive: 'main', resourceId: 'rid', content: 'x', ifMatch: 1 }, call),
+      ],
+      [
+        'replaceFromBytes',
+        (client, call) =>
+          client.replaceFromBytes(
+            { drive: 'main', resourceId: 'rid', contentBase64: 'eA==', ifMatch: 1 },
+            call
+          ),
       ],
       [
         'createFile',

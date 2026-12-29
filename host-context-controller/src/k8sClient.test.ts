@@ -20,6 +20,10 @@ import {
   type NetworkPolicyReconciler,
 } from './networkPolicyReconciler'
 import { ContextMapperServer } from './server'
+import {
+  SESSION_CATALOG_REBUILDS_PATH,
+  SessionCatalogRebuildRegistrar,
+} from './sessionCatalogRebuildRegistrar'
 import type { HostCRD, McpServerCRD } from './types'
 
 function deferred<T = void>(): {
@@ -425,6 +429,11 @@ vi.mock('./hostReconciler', () => ({
     }
   },
   HostReconciler: class {
+    // The deps McpServerWatcher builds for the reconciler, for wiring tests.
+    readonly constructedDeps: unknown
+    constructor(_kc: unknown, deps?: unknown) {
+      this.constructedDeps = deps
+    }
     fullReconcile = mocks.hostFullReconcile
     reconcileHosts = mocks.hostReconcileHosts
     reconcile = vi.fn()
@@ -7375,6 +7384,47 @@ describe('McpServerWatcher wires CC counter into HostReconciler', () => {
   })
 })
 
+describe('McpServerWatcher wires the session catalog rebuild registrar', () => {
+  type RegistrarInternals = {
+    url: string
+    getCachedHost: (name: string) => HostCRD | undefined
+  }
+  const observerOf = (watcher: McpServerWatcher) =>
+    (
+      watcher.getHostReconciler() as unknown as {
+        constructedDeps: { sessionCatalogRebuildObserver?: unknown }
+      }
+    ).constructedDeps.sessionCatalogRebuildObserver
+
+  it('hands HostReconciler a registrar that posts to control-api and reads the live Host cache', () => {
+    const watcher = new McpServerWatcher()
+    const observer = observerOf(watcher)
+    expect(observer).toBeInstanceOf(SessionCatalogRebuildRegistrar)
+    const internals = observer as unknown as RegistrarInternals
+    expect(internals.url).toBe(`${mockConfig.controlApiBaseUrl}${SESSION_CATALOG_REBUILDS_PATH}`)
+    // The closure reads the cache as it is at call time: a terminal rebuild
+    // stops being read only once the cached Host carries its result.
+    expect(internals.getCachedHost('rebuild-host')).toBeUndefined()
+    const entry = {
+      name: 'rebuild-host',
+      namespace: 'mcp-host',
+      spec: { host: 'rebuild-host', contextRef: 'c', secretRef: 's' },
+    } as unknown as HostCRD
+    ;(watcher as unknown as { hosts: Map<string, HostCRD> }).hosts.set('rebuild-host', entry)
+    expect(internals.getCachedHost('rebuild-host')).toBe(entry)
+  })
+
+  it('wires no registrar without a control-api URL', () => {
+    const baseUrl = mockConfig.controlApiBaseUrl
+    mockConfig.controlApiBaseUrl = ''
+    try {
+      expect(observerOf(new McpServerWatcher())).toBeUndefined()
+    } finally {
+      mockConfig.controlApiBaseUrl = baseUrl
+    }
+  })
+})
+
 describe('McpServerWatcher Host mutation dependency wiring', () => {
   it('H2: wires a uid-guarded cache reflector into HostReconciler', () => {
     const watcher = new McpServerWatcher()
@@ -10857,6 +10907,157 @@ describe('McpServerWatcher.startCommunicationChannelWatch', () => {
     expect(reconcileSpy).toHaveBeenCalledTimes(2)
     const names = reconcileSpy.mock.calls.map(c => (c[0] as any).name).sort()
     expect(names).toEqual(['new-host', 'old-host'])
+  })
+
+  describe('MODIFIED events that change no cached field', () => {
+    const skipLine =
+      '[K8s] CommunicationChannel cc-1 MODIFIED without a hostRef or credentials Secret change; no Host reconcile'
+
+    function ccWatcher({ realFleetRetry = false } = {}) {
+      const watcher = new McpServerWatcher()
+      markHostInventoryAuthoritative(watcher)
+      const cache = (watcher as any).communicationChannels as Map<string, any>
+      cache.set('cc-1', {
+        name: 'cc-1',
+        namespace: 'channels',
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+      ;((watcher as any).hosts as Map<string, any>).set('h1', {
+        name: 'h1',
+        namespace: 'mcp-host',
+        spec: { host: 'h1', contextRef: 'c', secretRef: 's' },
+      })
+      const reconciler = watcher.getHostReconciler()
+      const p1 = vi.spyOn(reconciler, 'reconcile').mockResolvedValue(undefined)
+      const p2 = vi
+        .spyOn(reconciler, 'patchChannelReaderRevisionAnnotation')
+        .mockResolvedValue(undefined)
+      const fleetRetry = vi.spyOn(watcher as any, 'requestHostFleetReconcile')
+      if (!realFleetRetry) fleetRetry.mockResolvedValue(undefined)
+      const info = vi.spyOn(hccLogger, 'info')
+      info.mockClear()
+      const callback = (watcher as any).getCommunicationChannelWatchCallback()
+      return { cache, p1, p2, fleetRetry, info, callback, reconciler }
+    }
+
+    it.each([
+      ['True', 'SecretFound'],
+      ['False', 'ReaderAccessNotGranted'],
+    ])('a status-only event (%s, %s) runs no turn', async (status, reason) => {
+      const { cache, p1, p2, fleetRetry, info, callback } = ccWatcher()
+      expect(cache.has('cc-1')).toBe(true)
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+        status: { conditions: [{ type: 'SecretResolved', status, reason }] },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).not.toHaveBeenCalled()
+      expect(p2).not.toHaveBeenCalled()
+      expect(fleetRetry).not.toHaveBeenCalled()
+    })
+
+    it('a re-save that changes no cached field runs no turn', async () => {
+      const { cache, p1, p2, info, callback } = ccWatcher()
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: {
+          hostRef: 'h1',
+          credentialsSecretRef: { name: 'cred-a' },
+          userIds: ['u-2'],
+        },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(cache.get('cc-1')).toEqual({
+        name: 'cc-1',
+        namespace: 'channels',
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+      expect(p1).not.toHaveBeenCalled()
+      expect(p2).not.toHaveBeenCalled()
+    })
+
+    it('a MODIFIED event for a CC the cache does not hold runs a turn', async () => {
+      const { cache, p1, p2, info, callback } = ccWatcher()
+      cache.delete('cc-1')
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } },
+      })
+
+      expect(cache.has('cc-1')).toBe(true)
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledWith('h1')
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toEqual([])
+    })
+
+    it('a skipped re-save leaves an earlier fleet retry request in place', async () => {
+      const { p1, p2, fleetRetry, info, callback } = ccWatcher()
+      p1.mockRejectedValueOnce(new Error('fixture reconcile failure'))
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      })
+      expect(p1).toHaveBeenCalledOnce()
+      expect(fleetRetry).toHaveBeenCalledOnce()
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' }, userIds: ['u-2'] },
+      })
+
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledOnce()
+      expect(fleetRetry).toHaveBeenCalledOnce()
+    })
+
+    it('the fleet retry a failed turn requested still runs after a skipped re-save', async () => {
+      const { p1, fleetRetry, info, callback, reconciler } = ccWatcher({ realFleetRetry: true })
+      const fleetPass = vi.spyOn(reconciler, 'reconcileHosts').mockResolvedValue(undefined)
+      p1.mockRejectedValueOnce(new Error('fixture reconcile failure'))
+
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      })
+      expect(fleetRetry).toHaveBeenCalledOnce()
+      await callback('MODIFIED', {
+        metadata: { name: 'cc-1', namespace: 'channels' },
+        spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' }, userIds: ['u-2'] },
+      })
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toHaveLength(1)
+      expect(p1).toHaveBeenCalledOnce()
+
+      await fleetRetry.mock.results[0].value
+
+      expect(fleetPass).toHaveBeenCalledOnce()
+      expect(fleetPass.mock.calls[0][0].map(host => host.name)).toEqual(['h1'])
+    })
+
+    it.each([
+      [
+        'MODIFIED with a new credentials Secret name',
+        'MODIFIED',
+        { hostRef: 'h1', credentialsSecretRef: { name: 'cred-b' } },
+      ],
+      ['ADDED', 'ADDED', { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } }],
+      ['DELETED', 'DELETED', { hostRef: 'h1', credentialsSecretRef: { name: 'cred-a' } }],
+    ] as const)('control: %s runs a Host reconcile and a revision patch', async (_, type, spec) => {
+      const { p1, p2, info, callback } = ccWatcher()
+
+      await callback(type, { metadata: { name: 'cc-1', namespace: 'channels' }, spec })
+
+      expect(p1).toHaveBeenCalledOnce()
+      expect(p2).toHaveBeenCalledWith('h1')
+      expect(info.mock.calls.filter(([message]) => message === skipLine)).toEqual([])
+    })
   })
 
   it('ignores unknown event types (e.g. BOOKMARK) without mutating cache or reconciling', async () => {

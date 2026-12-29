@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { FILE_REFERENCE_MAX_COUNT } from '@clerum/gfs-interaction-policy'
 import {
   fileView,
@@ -28,6 +28,64 @@ function renderComposer() {
 }
 
 describe('useComposerAttachments — addSuggestedFileReference', () => {
+  it('retains the existing reset behavior for structured references after an agent switch', async () => {
+    const [notes] = await pickedReferences(hookMock.useGfsBrowserController, [await fileView(0)])
+    const hook = renderHook(
+      ({ selectedAgent }: { selectedAgent: string }) =>
+        useComposerAttachments({ selectedAgent, clearSendError: vi.fn() }),
+      { initialProps: { selectedAgent: 'agent-1' } }
+    )
+    act(() => hook.result.current.handleAddComposerReferenceAttachments([notes!]))
+    expect(hook.result.current.composerReferenceAttachments).toEqual([
+      expect.objectContaining({ id: notes?.id, gfsUri: expect.any(String) }),
+    ])
+
+    hook.rerender({ selectedAgent: 'agent-2' })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    expect(hook.result.current.composerReferenceAttachments).toEqual([])
+    hook.unmount()
+  })
+
+  it("resets a blank owner's structured references when the same owner changes agent, and keeps them reset", async () => {
+    const [notes] = await pickedReferences(hookMock.useGfsBrowserController, [await fileView(0)])
+    const hook = renderHook(
+      ({ agent }: { agent: string }) =>
+        useComposerAttachments({
+          ownerId: 'blank-owner',
+          isComposerOwnerLive: () => true,
+          acceptedDestinationAgent: agent,
+          selectedAgent: agent,
+          clearSendError: vi.fn(),
+        }),
+      { initialProps: { agent: 'agent-1' } }
+    )
+    act(() => hook.result.current.handleAddComposerReferenceAttachments([notes!]))
+    expect(hook.result.current.composerReferenceAttachments).toEqual([
+      expect.objectContaining({ id: notes?.id, gfsUri: expect.any(String) }),
+    ])
+    const ownerKey = hook.result.current.composerAttachmentOwnerKey
+    const revisionBefore = hook.result.current.getComposerAttachmentRevision(ownerKey)
+
+    // The same blank owner is retargeted A -> B: its references do not follow.
+    hook.rerender({ agent: 'agent-2' })
+    await waitFor(() => expect(hook.result.current.composerReferenceAttachments).toEqual([]))
+    expect(hook.result.current.composerAttachmentOwnerKey).toBe(ownerKey)
+    expect(hook.result.current.getComposerAttachmentRevision(ownerKey)).toBeGreaterThan(
+      revisionBefore
+    )
+
+    // Going back B -> A must not bring them back.
+    hook.rerender({ agent: 'agent-1' })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(hook.result.current.composerReferenceAttachments).toEqual([])
+    hook.unmount()
+  })
+
   it('adds the suggested file, ordered after what is attached, and moves the attachment revision', async () => {
     const [notes] = await pickedReferences(hookMock.useGfsBrowserController, [await fileView(1)])
     const candidate = await suggestedCandidate(await fileView(2, 'report.md'))

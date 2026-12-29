@@ -49,7 +49,7 @@ export async function applySessionApprovalMode(
     conversation,
     rawMode,
     {
-      ceiling: readModeCeiling(live),
+      ceiling: readModeCeiling(live, conversation.channel_type),
       cap: readChannelCap(live, conversation.channel_type, conversation.user_id),
       channelSwitch: readChannelSwitch(live, conversation.channel_type),
     },

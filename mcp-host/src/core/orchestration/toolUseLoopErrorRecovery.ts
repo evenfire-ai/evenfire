@@ -17,6 +17,8 @@ interface LoopErrorRecoveryInput {
   messages: ChatMessage[]
   iteration: number
   userRequestText: string
+  /** False turns off the workflow-trigger recovery prompt. Default true. */
+  workflowTriggerRecovery?: boolean
 }
 
 type LoopErrorRecoveryResult =
@@ -45,11 +47,13 @@ export function handleLoopErrorRecovery(input: LoopErrorRecoveryInput): LoopErro
     messages,
     iteration,
     userRequestText,
+    workflowTriggerRecovery,
   } = input
 
   if (isEmptyResponseAfterToolResults(error)) {
     if (continuingFromToolResults && !emptyResponseAfterToolResultsRecovered) {
       const recoverWorkflowTriggerAfterToolResults =
+        workflowTriggerRecovery !== false &&
         !workflowTriggerTextResponseRecovered &&
         !hasWorkflowTriggerResultForCurrentUserTurn(messages) &&
         shouldRecoverWorkflowTriggerTextResponse(userRequestText, '') &&

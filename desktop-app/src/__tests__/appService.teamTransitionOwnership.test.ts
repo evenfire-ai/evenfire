@@ -110,7 +110,17 @@ describe('AppService deliberate team transition ownership', () => {
     await getMeStarted.promise
     getMeResponse.resolve(me)
 
-    await expect(restore).resolves.toEqual({ authenticated: true, me, sessionGeneration: 1 })
+    await expect(restore).resolves.toEqual({
+      authenticated: true,
+      me,
+      sessionGeneration: 1,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: runtimeConfig.getActiveEnvKey(),
+        restRouteBase: restA,
+        configuredRpcOrigin: 'https://rpc-discovered.example.test',
+      },
+    })
   })
 
   it('accepts Google login when RPC discovery enriches its captured REST profile', async () => {
@@ -163,7 +173,17 @@ describe('AppService deliberate team transition ownership', () => {
     await loginStarted.promise
     loginResponse.resolve(testLoginResult('synthetic-session-a', me))
 
-    await expect(login).resolves.toEqual({ authenticated: true, me, sessionGeneration: 2 })
+    await expect(login).resolves.toEqual({
+      authenticated: true,
+      me,
+      sessionGeneration: 2,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: runtimeConfig.getActiveEnvKey(),
+        restRouteBase: restA,
+        configuredRpcOrigin: 'https://rpc-discovered.example.test',
+      },
+    })
   })
 
   it('persists RPC discovery after a saved-session restore advances the generation', async () => {
@@ -214,7 +234,17 @@ describe('AppService deliberate team transition ownership', () => {
       appName: 'Environment A',
     })
     await save
-    await expect(restore).resolves.toEqual({ authenticated: true, me, sessionGeneration: 3 })
+    await expect(restore).resolves.toEqual({
+      authenticated: true,
+      me,
+      sessionGeneration: 3,
+      sandboxUiSessionEpoch: 1,
+      editorService: {
+        environmentKey: runtimeConfig.getActiveEnvKey(),
+        restRouteBase: restA,
+        configuredRpcOrigin: 'https://rpc-discovered.example.test',
+      },
+    })
     expect(getDesktopEnvironment).toHaveBeenCalledOnce()
 
     expect(runtimeConfig.getDesktopRuntimeConfigState().currentConfig.rpcProxyBaseUrl).toBe(
@@ -250,11 +280,8 @@ describe('AppService deliberate team transition ownership', () => {
         return workflowResponse.promise
       }),
     }
-    const prewarmHost = vi
-      .fn()
-      .mockResolvedValueOnce({ status: 'wake-requested' })
-      .mockResolvedValueOnce({ status: 'active' })
-    app.rpcClient = { prewarmHost }
+    const wakeHost = vi.fn().mockResolvedValue({ status: 'wake-requested' })
+    app.rpcClient = { wakeHost }
     app.rpcTokenManager = {
       clear: vi.fn(),
       getOrIssue: vi.fn().mockResolvedValue({ token: 'synthetic-rpc-token' }),
@@ -264,24 +291,23 @@ describe('AppService deliberate team transition ownership', () => {
     const sessionGeneration = app.getSessionGeneration()
     vi.useFakeTimers()
 
-    await expect(service.prewarmHost('chatllm')).resolves.toEqual({
-      requested: true,
+    await expect(service.wakeHost('chatllm')).resolves.toMatchObject({
       status: 'wake-requested',
     })
+    expect(wakeHost).toHaveBeenCalledTimes(1)
     const workflowRead = app.readWorkflow('team-a', 'flow-a')
     await workflowStarted.promise
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(prewarmHost).toHaveBeenCalledTimes(2)
 
     workflowResponse.resolve({ workflow: 'result' })
     await expect(workflowRead).resolves.toEqual({ workflow: 'result' })
 
     expect(app.getSessionGeneration()).toBe(sessionGeneration)
-    await expect(service.prewarmHost('chatllm')).resolves.toEqual({
-      requested: false,
-      skipped: 'cooldown',
+    // A transient team hop is not an auth transition: the wake cache survives it.
+    await expect(service.wakeHost('chatllm')).resolves.toMatchObject({
+      status: 'wake-requested',
     })
-    expect(prewarmHost).toHaveBeenCalledTimes(2)
+    expect(wakeHost).toHaveBeenCalledTimes(1)
   })
 
   it('advances session generation when a failed restore leaves the borrowed team active', async () => {
@@ -290,6 +316,8 @@ describe('AppService deliberate team transition ownership', () => {
     const meB = testSessionMe({ teamId: 'team-b', teamName: 'Team B' })
     const app = service as unknown as {
       authClient: unknown
+      rpcClient: unknown
+      rpcTokenManager: unknown
       me: { teamId: string } | null
       sessionToken: string | null
       readWorkflow(ns: string, name: string): Promise<unknown>
@@ -310,7 +338,15 @@ describe('AppService deliberate team transition ownership', () => {
       getMe: vi.fn(async () => (currentTeamId === 'team-a' ? meA : meB)),
       readWorkflow: vi.fn().mockResolvedValue({ workflow: 'result' }),
     }
+    const wakeHost = vi.fn().mockResolvedValue({ status: 'active' })
+    app.rpcClient = { wakeHost }
+    app.rpcTokenManager = {
+      clear: vi.fn(),
+      getOrIssue: vi.fn().mockResolvedValue({ token: 'synthetic-rpc-token' }),
+    }
     await service.googleLogin('synthetic-google-token')
+    await service.wakeHost('chatllm')
+    expect(wakeHost).toHaveBeenCalledTimes(1)
     app.workflowTeamByKey.set(app.workflowKey('team-a', 'flow-a'), 'team-b')
     const previousGeneration = app.getSessionGeneration()
 
@@ -319,6 +355,9 @@ describe('AppService deliberate team transition ownership', () => {
     expect(app.me?.teamId).toBe('team-b')
     expect(app.sessionToken).toBe('session-team-b')
     expect(app.getSessionGeneration()).toBe(previousGeneration + 1)
+    // The team-a wake answer does not carry over to the team-b session.
+    await service.wakeHost('chatllm')
+    expect(wakeHost).toHaveBeenCalledTimes(2)
   })
 
   it.each(['Google', 'password'])(

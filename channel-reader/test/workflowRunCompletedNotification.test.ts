@@ -4,10 +4,12 @@ import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../src/ty
 import type { WorkflowApprovalDecisionCommand } from '../src/workflowApprovalDecision'
 
 let WorkflowApprovalCoordinator: typeof import('../src/workflowApprovalCoordinator').WorkflowApprovalCoordinator
+let buildNotificationPollTargets: typeof import('../src/workflowApprovalProviderChannels').buildNotificationPollTargets
 
 beforeAll(async () => {
   process.env.CLERUM_DEV_MODE = 'true'
   ;({ WorkflowApprovalCoordinator } = await import('../src/workflowApprovalCoordinator'))
+  ;({ buildNotificationPollTargets } = await import('../src/workflowApprovalProviderChannels'))
 })
 
 function telegramChannel(): CommunicationChannelCRD {
@@ -32,6 +34,24 @@ function message(content: string): Message {
   }
 }
 
+/**
+ * A bound-adapter lookup that returns `adapter` only for `medium` on `channel`,
+ * the way the reader returns only the adapter initializeAdapters bound to a
+ * CommunicationChannel.
+ */
+function boundAdapterFor(
+  medium: 'telegram' | 'slack',
+  channel: CommunicationChannelCRD,
+  adapter: ChannelAdapter
+) {
+  return (requestedMedium: string, channelRef: { namespace: string; name: string }) =>
+    requestedMedium === medium &&
+    channelRef.namespace === channel.namespace &&
+    channelRef.name === channel.name
+      ? adapter
+      : undefined
+}
+
 function adapter(channelType: 'telegram' | 'slack'): ChannelAdapter {
   return {
     channelType,
@@ -40,6 +60,7 @@ function adapter(channelType: 'telegram' | 'slack'): ChannelAdapter {
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'sent-1'),
     editMessage: vi.fn(),
+    ...(channelType === 'slack' ? { connectedTeamId: () => 'T123' } : {}),
   }
 }
 
@@ -79,10 +100,14 @@ describe('workflow.run.completed notification delivery', () => {
       acknowledge: vi.fn(async () => undefined),
       fail: vi.fn(async () => undefined),
     }
+    const targets = buildNotificationPollTargets(
+      [telegramChannel()],
+      boundAdapterFor('telegram', telegramChannel(), telegram)
+    )
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient,
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getNotificationPollTargets: () => targets,
       getChannels: () => [telegramChannel()],
       sendReply,
     })
@@ -104,6 +129,7 @@ describe('workflow.run.completed notification delivery', () => {
             },
           ],
         ],
+        runId: 'delivery-1',
       }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-1', {
@@ -161,34 +187,54 @@ describe('workflow.run.completed notification delivery', () => {
       acknowledge: vi.fn(async () => undefined),
       fail: vi.fn(async () => undefined),
     }
+    const slackChannel: CommunicationChannelCRD = {
+      name: 'slack',
+      namespace: 'channels',
+      spec: {
+        hostRef: 'chatllm',
+        slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U123'] }],
+      },
+    }
+    const targets = buildNotificationPollTargets(
+      [slackChannel],
+      boundAdapterFor('slack', slackChannel, slack)
+    )
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['slack', slack]]),
-      getChannels: () => [
-        {
-          name: 'slack',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'chatllm',
-            slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U123'] }],
-          },
-        },
-      ],
+      getNotificationPollTargets: () => targets,
+      getChannels: () => [slackChannel],
       sendReply: vi.fn(),
     })
 
     await coordinator.pollNotifications()
 
     expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith(
-      expect.objectContaining({ medium: 'slack', providerWorkspaceId: 'T123' })
+      expect.objectContaining({
+        medium: 'slack',
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack',
+        providerChannelIds: [],
+      })
     )
     expect(slack.sendMessage).toHaveBeenCalledWith(
       'C123',
       '<@U123> Workflow due-diligence finished with status Failed.',
       undefined,
       undefined,
-      undefined
+      {
+        slackBlocks: [
+          {
+            type: 'section',
+            block_id: 'evenfire_notice:workflow_run_completed',
+            text: {
+              type: 'mrkdwn',
+              text: '<@U123> Workflow due-diligence finished with status Failed.',
+            },
+          },
+        ],
+        runId: 'delivery-2',
+      }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-2', {
       medium: 'slack',
@@ -227,10 +273,14 @@ describe('workflow.run.completed notification delivery', () => {
       acknowledge: vi.fn(async () => undefined),
       fail: vi.fn(async () => undefined),
     }
+    const targets = buildNotificationPollTargets(
+      [telegramChannel()],
+      boundAdapterFor('telegram', telegramChannel(), telegram)
+    )
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getNotificationPollTargets: () => targets,
       getChannels: () => [telegramChannel()],
       sendReply: vi.fn(),
     })

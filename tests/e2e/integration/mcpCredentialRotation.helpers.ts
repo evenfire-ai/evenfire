@@ -604,6 +604,8 @@ export function localMcpServerYaml(opts: {
   image?: string
   envSecretName: string
   keys: Array<{ secretKey: string; envVar: string }>
+  /** spec.description; the credential-rotation suites keep the default. */
+  description?: string
 }): string {
   const {
     name,
@@ -611,6 +613,7 @@ export function localMcpServerYaml(opts: {
     image = MOCK_MCP_IMAGE,
     envSecretName,
     keys,
+    description = 'issue #223 credential-rotation E2E fixture',
   } = opts
   const keyLines = keys
     .map(k => `      - secretKey: ${k.secretKey}\n        envVar: ${k.envVar}`)
@@ -621,7 +624,7 @@ metadata:
   name: ${name}
   namespace: ${namespace}
 spec:
-  description: "issue #223 credential-rotation E2E fixture"
+  description: ${JSON.stringify(description)}
   image: ${image}
   transport:
     type: streamableHttp

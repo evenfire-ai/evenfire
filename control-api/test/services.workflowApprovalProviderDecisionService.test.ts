@@ -58,6 +58,7 @@ vi.mock('../src/services/userApprovalRequestService.js', () => ({
 
 vi.mock('../src/services/workflowApprovalMediumOperationalIdentityService.js', () => ({
   findVerifiedOperationalMediumAccount: vi.fn(),
+  matchButtonDecisionIdentity: vi.fn(),
   normalizeTelegramProviderChannelType: vi.fn(value => {
     const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
     if (
@@ -395,13 +396,15 @@ describe('workflowApprovalProviderDecisionService', () => {
         medium: 'slack',
         providerUserId: 'U123',
         providerWorkspaceId: 'T999',
+        providerDirectoryUserId: null,
         providerChannelId: 'C123',
         // Figure D: Slack approval decisions now bind through providerTarget.
         // No target here means the operational lookup must fail closed.
         communicationChannelRef: null,
         providerTarget: undefined,
       },
-      expect.any(Object)
+      expect.any(Object),
+      null
     )
     expect(userApprovalRequestService.recordDecision).not.toHaveBeenCalled()
   })
@@ -543,13 +546,15 @@ describe('workflowApprovalProviderDecisionService', () => {
         medium: 'telegram',
         providerUserId: '123456',
         providerWorkspaceId: null,
+        providerDirectoryUserId: null,
         providerChannelId: '123456',
         providerChannelType: 'private',
         providerTarget: undefined,
         // Figure D: private DM has no channel → null ref (authz filter no-ops).
         communicationChannelRef: null,
       },
-      expect.objectContaining({ query: expect.any(Function) })
+      expect.objectContaining({ query: expect.any(Function) }),
+      null
     )
     expect(userApprovalRequestService.recordDecision).toHaveBeenCalledWith(
       APPROVAL_ID,

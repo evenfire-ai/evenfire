@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
   disconnect: vi.fn(),
   isSilentApiError: vi.fn(),
-  listWorkflowApprovalMediums: vi.fn(),
+  listWorkflowApprovalMediumsAndIdentities: vi.fn(),
   refreshApprovalTargets: vi.fn(),
   showToast: vi.fn(),
 }))
@@ -65,7 +65,7 @@ vi.mock('@lib/api', () => ({
 vi.mock('@lib/approvalChannels', async importOriginal => ({
   ...(await importOriginal<typeof import('@lib/approvalChannels')>()),
   disconnectWorkflowApprovalMedium: mocks.disconnect,
-  listWorkflowApprovalMediums: mocks.listWorkflowApprovalMediums,
+  listWorkflowApprovalMediumsAndIdentities: mocks.listWorkflowApprovalMediumsAndIdentities,
 }))
 
 vi.mock('../../channels/TelegramVerificationPanel', async importOriginal => {
@@ -88,7 +88,7 @@ function target(id: string, medium: string): ApprovalChannelTarget {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.isSilentApiError.mockReturnValue(false)
-  mocks.listWorkflowApprovalMediums.mockResolvedValue([])
+  mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({ accounts: [], identities: [] })
   mocks.refreshApprovalTargets.mockResolvedValue([])
   profileAccess.targets = [target('tg-1', 'telegram'), target('slack-1', 'slack')]
   profileAccess.loading = false
@@ -101,9 +101,10 @@ describe('Social channel loading and targetless records', () => {
     'hides disconnected %s records on load',
     async medium => {
       profileAccess.targets = []
-      mocks.listWorkflowApprovalMediums.mockResolvedValue(
-        producerOutput.disabled.map(account => ({ ...account, medium }))
-      )
+      mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+        accounts: producerOutput.disabled.map(account => ({ ...account, medium })),
+        identities: [],
+      })
       render(<ChannelsContent activeChannel={medium} />)
       expect(
         await screen.findByText(new RegExp('No .* channels are assigned to you\\.'))
@@ -130,10 +131,16 @@ describe('Social channel loading and targetless records', () => {
         disabledAt: producerOutput.disabled[0]!.disabledAt,
         targets: [],
       }
-      mocks.listWorkflowApprovalMediums.mockResolvedValue([account])
+      mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+        accounts: [account],
+        identities: [],
+      })
       mocks.confirm.mockResolvedValue(true)
       mocks.disconnect.mockImplementation(async () => {
-        mocks.listWorkflowApprovalMediums.mockResolvedValue([disconnected])
+        mocks.listWorkflowApprovalMediumsAndIdentities.mockResolvedValue({
+          accounts: [disconnected],
+          identities: [],
+        })
       })
       render(<ChannelsContent activeChannel={medium} />)
       expect(await screen.findByText('Demo connection')).toBeInTheDocument()
@@ -150,8 +157,12 @@ describe('Social channel loading and targetless records', () => {
       )
       expect(screen.queryByText('Demo connection')).not.toBeInTheDocument()
       expect(screen.queryByText('Disconnected')).not.toBeInTheDocument()
+      // The list read takes no options, so it never asks for disabled records.
+      // Witness for the check below: the load, the reload after the disconnect and the refresh
+      // each read the list once.
+      expect(mocks.listWorkflowApprovalMediumsAndIdentities).toHaveBeenCalledTimes(3)
       expect(
-        mocks.listWorkflowApprovalMediums.mock.calls.every(args => !args[0]?.includeDisabled)
+        mocks.listWorkflowApprovalMediumsAndIdentities.mock.calls.every(args => args.length === 0)
       ).toBe(true)
     }
   )
@@ -160,7 +171,9 @@ describe('Social channel loading and targetless records', () => {
     'shows a failed load without empty panels (targets present: %s)',
     async hasTargets => {
       profileAccess.targets = hasTargets ? producerOutput.targets : []
-      mocks.listWorkflowApprovalMediums.mockRejectedValue(new Error('Service unavailable'))
+      mocks.listWorkflowApprovalMediumsAndIdentities.mockRejectedValue(
+        new Error('Service unavailable')
+      )
       render(<ChannelsContent activeChannel="telegram" />)
       expect(await screen.findByText('Service unavailable')).toBeInTheDocument()
       expect(screen.queryByTestId('channel-panel')).not.toBeInTheDocument()

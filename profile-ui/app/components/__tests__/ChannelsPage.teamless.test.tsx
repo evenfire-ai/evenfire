@@ -63,7 +63,8 @@ vi.mock('@lib/api', () => ({
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mocks.apiGet.mockResolvedValue({ items: [] })
+  // One answer for every list read: the person's approval list also carries `identities`.
+  mocks.apiGet.mockResolvedValue({ items: [], identities: [] })
 })
 
 afterEach(cleanup)

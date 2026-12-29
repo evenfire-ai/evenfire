@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { disableExternalChannelIdentityKey } from './externalChannelIdentityService.js'
+import { externalChannelMediumAdapterFor } from './externalChannelMediumAdapters.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -9,6 +11,7 @@ export type MediumIdentityInput = {
   medium: string
   providerUserId: string
   providerWorkspaceId?: string | null
+  providerDirectoryUserId?: string | null
   providerChannelId?: string | null
   // Figure D multi-bot: "namespace/name" of the CommunicationChannel this
   // identity was verified through (reader-link / Modo A — channel-reader
@@ -58,6 +61,7 @@ export function normalizeMediumIdentity(input: MediumIdentityInput): {
   medium: WorkflowApprovalMedium
   providerUserId: string
   providerWorkspaceId: string | null
+  providerDirectoryUserId: string | null
   providerChannelId: string | null
   communicationChannelRef: string | null
 } {
@@ -75,6 +79,10 @@ export function normalizeMediumIdentity(input: MediumIdentityInput): {
     providerWorkspaceId: normalizeOptional(
       input.providerWorkspaceId,
       'invalid_provider_workspace_id'
+    ),
+    providerDirectoryUserId: normalizeOptional(
+      input.providerDirectoryUserId,
+      'invalid_provider_directory_user_id'
     ),
     providerChannelId: normalizeOptional(input.providerChannelId, 'invalid_provider_channel_id'),
     communicationChannelRef: normalizeOptional(
@@ -316,7 +324,8 @@ export async function listVerifiedMediumAccounts(
 }
 
 // Ownership + active guard in one query: the account must exist, belong to the
-// user, and not be disabled. Used to validate a preferred_account_id before it
+// user, and not be disabled. Rows the email link projected are not
+// selectable as a preferred account. Used to validate a preferred_account_id before it
 // is persisted on user_notification_preferences.
 export async function getVerifiedMediumAccountById(
   userId: string,
@@ -333,7 +342,7 @@ export async function getVerifiedMediumAccountById(
             display_name AS "displayName",
             disabled_at AS "disabledAt"
        FROM workflow_approval_medium_accounts
-      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL AND NOT projected
       LIMIT 1`,
     [accountId, userId]
   )
@@ -345,6 +354,38 @@ export async function disableVerifiedMediumAccount(params: {
   accountId: string
 }): Promise<boolean> {
   return withTransaction(async db => {
+    // An admin unlink of an identity-medium row removes the key: its identity
+    // (`admin_removal`) and every active row of the key.
+    const selected = await db.query(
+      `SELECT medium,
+              provider_workspace_id AS "providerWorkspaceId",
+              provider_user_id AS "providerUserId",
+              provider_directory_user_id AS "providerDirectoryUserId"
+         FROM workflow_approval_medium_accounts
+        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+        LIMIT 1`,
+      [params.accountId, params.userId]
+    )
+    const row = selected.rows[0] as
+      | {
+          medium: string
+          providerWorkspaceId: string | null
+          providerUserId: string
+          providerDirectoryUserId: string | null
+        }
+      | undefined
+    const adapter = row ? externalChannelMediumAdapterFor(row.medium) : null
+    const key = adapter
+      ? adapter.identityKey({
+          providerWorkspaceId: row!.providerWorkspaceId,
+          providerUserId: row!.providerUserId,
+          providerDirectoryUserId: row!.providerDirectoryUserId,
+        })
+      : null
+    if (adapter && key) {
+      await disableExternalChannelIdentityKey(db, adapter, key, 'admin_removal')
+      return true
+    }
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()

@@ -7,7 +7,10 @@ import {
   renderAppController,
 } from '../domain/__tests__/__fixtures__/appControllerHarness'
 import { deferred } from '../domain/__tests__/__fixtures__/catalogFixtures'
-import { renderController } from '../domain/__tests__/__fixtures__/controllerHarness'
+import {
+  renderController,
+  waitForLocalIndexRead,
+} from '../domain/__tests__/__fixtures__/controllerHarness'
 import { installMockClerum, uninstallMockClerum } from '../domain/__tests__/__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -74,7 +77,7 @@ describe('Round 9 selection error ownership', () => {
     }
     const controller = renderController({ loadMenuData: false })
     unmount = controller.unmount
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     await act(async () => controller.result.current.switchToChat('agent-x', 'chat-1'))
     const gate = deferred<void>()
     const entered = deferred<void>()
@@ -128,7 +131,7 @@ describe('Round 9 selection error ownership', () => {
     const controller = renderController({ navItem: 'agents', loadMenuData: false })
     unmount = controller.unmount
 
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     clerum.chat.setLastActive.mockRejectedValue(new Error('chat store write failed'))
 
     await act(async () => {

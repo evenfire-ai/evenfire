@@ -13,15 +13,29 @@ Endpoints (plain `node:http`, no framework):
 - `GET /health`
 - `POST /webhooks/telegram` — Telegram bot webhook updates
 - `POST /webhooks/slack/:targetId` — Slack events / interactivity, per target
+- `POST /webhooks/teams/:targetId` — Microsoft Teams activities, per target
 
 In the cluster, provider traffic reaches these routes through `webhook-proxy`
-(`/webhooks/telegram` and `/webhooks/slack/:targetId` are forwarded to this
-service — the path-forwarding rule lives in
-`webhook-proxy/src/server.ts:181-184`; the proxy deployment is
+(`/webhooks/telegram`, `/webhooks/slack/:targetId` and
+`/webhooks/teams/:targetId` are forwarded to this service — the path-forwarding rule lives in
+`isWorkflowApprovalReaderRoute` in `webhook-proxy/src/server.ts`; the proxy
+deployment is
 `../deploy/base/webhook-ingress/webhook-proxy.yaml`).
 
-Each request goes through: rate limit → 1 MB body cap → provider auth →
-parse → normalize → dispatch. Normalized payloads become one of:
+Each Telegram and Teams request goes through: 1 MB body cap → provider auth →
+rate limit → parse → normalize → dispatch. No request consumes a rate-limit
+bucket before it authenticates. An authenticated Teams request consumes its
+target's bucket (`teams:<target id>`) once, whatever the reader then does with
+it; an authenticated Telegram request consumes the one bucket of the medium
+(`telegram`), because the Telegram webhook secret names no target. A Slack
+request goes through 1 MB body cap → provider auth → `X-Slack-Retry-Num` check
+(a malformed one is answered `400 invalid_slack_retry_num`) → parse → normalize, and
+consumes its channel's bucket (`slack:<channel ref>`, the communication channel
+control-api resolved, so every target id of one channel shares it) only when the
+reader acts on it (a hand-off or a decision), so the bot's own posts and
+unauthenticated requests never spend it. A repeated delivery of one event is acted on, so it
+spends the bucket too.
+Normalized payloads become one of:
 
 - **Decision** — Telegram `callback_query` data or Slack `block_actions` value,
   in verbose form `approve:<uuid>[:sandbox-recipes/<recipe>][:<channelAlias>]`
@@ -41,20 +55,70 @@ parse → normalize → dispatch. Normalized payloads become one of:
   (`/v1/runtime/workflow-approval-mediums/link-sessions/confirm`), resolving
   the CommunicationChannel ref via control-api first; Slack enrollments are
   handed off to the per-host channel-reader.
-- **Slack message** — ordinary channel messages for the bot (mention-gated
-  only when the target's `replyOnlyWhenMentioned` flag is set — default false —
-  and DMs bypass the gate; inline `/approve <target>` / `/deny <target>`
-  commands pass the mention gate)
+- **Slack message** — ordinary channel messages for the bot (a 1:1 DM always
+  passes; in a channel or group DM a message passes when its text mentions the
+  target's own bot in any position, the `botUserId` that control-api's
+  verify-signature reads with Slack `auth.test`, or, for a reply in a thread,
+  when verify-signature answers `threadState: 'sole'`, meaning this bot follows
+  that thread alone; a mention of anyone else does not count, and the stored
+  `replyOnlyWhenMentioned` is not read)
   are handed off to `channel-reader-{host}:8099/internal/slack/handoff` with a
-  bearer handoff token. Slack `url_verification` challenges are echoed.
+  bearer handoff token. A typed approval command (`/approve`, `/approve always`,
+  `/deny`, their `\` forms, and `/approve <target>` / `/deny <target>`) is
+  recognised on the text left after every mention of the own bot is removed,
+  and is handed off as that command text in every conversation; the hand-off's `mentionedTargetBot` says whether the text mentioned the
+  own bot, and channel-reader answers a command without it with a notice,
+  except in a 1:1 DM, where it decides. The reader asks verify-signature for the bot identity
+  (`botIdentity: 'required'`) only for a human message, the only payload it
+  matches against the bot's mentions; an answer to that request without
+  `botUserId` is refused with `502 slack_bot_user_id_missing`. Every other
+  payload (`url_verification` challenges, button clicks, other events, a body
+  that does not parse) is verified with `botIdentity: 'not_required'`, so it
+  needs neither the bot token nor `auth.test`. Whatever the identity request,
+  a verify-signature answer without a non-empty `communicationChannelRef` is
+  refused with `502 channel_ref_missing`, and one without a non-empty `hostRef`
+  with `502 control_api_target_incomplete`. A Teams target resolve answer is
+  refused the same way, and also with `502 control_api_target_incomplete` when
+  it lacks `providerWorkspaceId`.
 
 Slack and Teams button decisions are acknowledged with `200` immediately and
 submitted in the background, once. The original message is updated when the
 decision is recorded, or when the click finds the approval no longer pending.
-Any other result is sent as a separate message, placed per the channel's
-reply-in-threads setting (Slack and Teams), through control-api's target proxy
-endpoints, and the original message keeps its buttons. A decision is submitted
-once; the reader does not send it again.
+Any other result is sent as a separate message through control-api's target
+proxy endpoints, and the original message keeps its buttons. For a decision
+made inside a thread that message goes to the same thread; for a top-level one
+the channel's reply-in-threads setting decides (Slack and Teams). A decision is
+submitted once; the reader does not send it again.
+
+Slack hand-offs (messages, enrollments, and clicks handed to channel-reader)
+are answered only after the hand-off ends, within a 2.5 s budget from the
+request's arrival (`SLACK_ACK_BUDGET_MS`). Signature verification may use that
+budget minus 1 s (`SLACK_HANDOFF_RESERVE_MS`); the hand-off uses what is left.
+A retryable failure (channel-reader unreachable or not answering in time, a
+`503` from channel-reader, such as `slack_adapter_unavailable` when it has no
+Slack adapter that can deliver, a `500` when its handler threw, or the budget
+spent) answers
+`503 channel_reader_retry`, so Slack delivers the event again. At Slack's last retry of an Events API delivery
+(`X-Slack-Retry-Num` of `SLACK_LAST_RETRY_NUM`, 3, or more) Slack sends the event
+no more, so the same failure answers `200` and logs the error
+`slack_handoff_dropped`; a click is never capped, since Slack never retries one.
+Any other end answers `200`, including channel-reader's
+`429 conversation_queue_saturated` for a full conversation queue. The reader reads
+Slack's `X-Slack-Retry-Num` header (0 when absent) for the last-retry cap and the
+`slack_rate_limited` log; no hand-off carries it. On any Slack request, a header that is not a non-negative
+integer is refused with `400 invalid_slack_retry_num`.
+
+Measurement: two `info` records time the Slack path. `slack_verify_duration`
+is written once per signature verification, unless control-api is not
+configured (`outcome` `ok`, `refused`, `refused_target`, `deadline`, `timeout`
+or `error`); `slack_handoff_duration` once per Slack hand-off
+(`kind` `message` or `enrollment`: an enrollment click counts as an enrollment,
+any other click as a message; `outcome`
+`ok`, `retryable`, `definitive` or `crashed`). Each carries `durationMs` and the
+`waitMs` it was given: a duration is cut off at its `waitMs`, and
+`SLACK_ACK_BUDGET_MS - SLACK_HANDOFF_RESERVE_MS - waitMs` (verification) or
+`SLACK_ACK_BUDGET_MS - waitMs` (hand-off) is the time already spent before it.
+Neither record carries a token, a signature, a body or a Slack user or channel id.
 
 ## Configuration
 
@@ -69,14 +133,14 @@ once; the reader does not send it again.
 | `WORKFLOW_APPROVAL_READER_MCP_HOST_TIMEOUT_MS`               | Timeout for decision/enrollment calls to mcp-hosts.                                                                                                                       | `5000`                              |
 | `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL`              | control-api base URL for Slack verification, can-approve, and channel-ref resolution.                                                                                     | — (disables control-api calls)      |
 | `WORKFLOW_APPROVAL_READER_CONTROL_API_TOKEN`                 | Static bearer token for control-api internal endpoints.                                                                                                                   | —                                   |
-| `WORKFLOW_APPROVAL_READER_CONTROL_API_TIMEOUT_MS`            | Timeout for control-api calls.                                                                                                                                            | `4000`                              |
+| `WORKFLOW_APPROVAL_READER_CONTROL_API_TIMEOUT_MS`            | Timeout for control-api calls; Slack signature verification is bounded by the Slack answer budget instead.                                                                                                                                            | `4000`                              |
 | `WORKFLOW_APPROVAL_READER_RATE_LIMIT_WINDOW_MS`              | Fixed rate-limit window.                                                                                                                                                  | `60000`                             |
-| `WORKFLOW_APPROVAL_READER_RATE_LIMIT_MAX_REQUESTS`           | Max requests per window per key.                                                                                                                                          | `120`                               |
+| `WORKFLOW_APPROVAL_READER_RATE_LIMIT_MAX_REQUESTS`           | Max authenticated requests per window per key (`slack:<channel ref>`, `teams:<target id>`, `telegram`).                                                                   | `120`                               |
 | `WORKFLOW_APPROVAL_READER_CHANNEL_READER_URL_TEMPLATE`       | Per-host channel-reader URL template (`{host}` is replaced with the host ref).                                                                                            | `http://channel-reader-{host}:8099` |
-| `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TOKEN`      | Bearer token for channel-reader handoff; unset disables Slack handoff (the internal 503 is only logged — handoff is fire-and-forget, so the Slack caller still gets 200). | —                                   |
-| `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TIMEOUT_MS` | Timeout for channel-reader handoff calls.                                                                                                                                 | `5000`                              |
+| `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TOKEN`      | Bearer token for channel-reader handoff; unset disables Slack handoff (the reader logs `channel_reader_handoff_not_configured` and answers Slack 200, since a retry cannot succeed). | —                                   |
+| `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TIMEOUT_MS` | Timeout for Teams channel-reader handoff calls; Slack handoffs are bounded by the Slack answer budget instead.                                                                                                                                 | `WORKFLOW_APPROVAL_READER_MCP_HOST_MESSAGE_TIMEOUT_MS` (`120000`) |
 | `WORKFLOW_APPROVAL_READER_SLACK_SIGNING_SECRET`              | Loaded into config but currently unused — Slack verification is delegated to control-api.                                                                                 | —                                   |
-| `WORKFLOW_APPROVAL_READER_MCP_HOST_MESSAGE_TIMEOUT_MS`       | Loaded into config but currently unused by the request path.                                                                                                              | `120000`                            |
+| `WORKFLOW_APPROVAL_READER_MCP_HOST_MESSAGE_TIMEOUT_MS`       | Default for `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TIMEOUT_MS`; not read anywhere else on the request path.                                                     | `120000`                            |
 
 ## Ports
 
@@ -95,11 +159,27 @@ once; the reader does not send it again.
   any control-api error means the decision is **not** forwarded (`403`). The
   check is skipped when control-api is not configured — the authoritative
   binding is enforced again by control-api at transmission time.
-- **Abuse controls**: fixed-window in-memory rate limit (`429`, keyed per Slack
-  target or per peer IP), 1 MB body cap (`413`), and a 10-minute provider-event
-  dedupe — applied to Slack enrollment events and Slack messages only; decision
-  callbacks (Telegram `callback_query`, Slack `block_actions`) are not deduped
-  by the reader. All three are in-memory and best-effort: they reset on restart, so
+- **Abuse controls**: fixed-window in-memory rate limit (`429`) on authenticated
+  requests only, keyed per Slack channel (consumed only by Slack requests the
+  reader acts on), per Teams target, or once for Telegram; a bucket whose window
+  has ended starts a new window when it is next consumed, and a sweep that runs
+  at most once per window deletes the buckets whose window has ended. A Slack
+  request refused by a spent bucket is logged as `slack_rate_limited`, at error
+  level on Slack's last retry and at warn level otherwise. The reader has no
+  request-rate bound before authentication: `webhook-proxy` limits the requests
+  of each client address before it forwards them, and a bound on unauthenticated
+  traffic spread over many addresses belongs at the edge, see
+  `docs/deploy/production.md`, section "How users reach the platform",
+  paragraph "Rate-limit the webhook hostname at the edge". The other controls
+  are a 1 MB body cap (`413`) and a 10-minute provider-event dedupe — applied to Teams
+  enrollment, message and file-consent events, keyed by the channel that
+  control-api resolved and the provider event id, so one event delivered to two
+  channels is processed once at each, and two URL spellings of one channel count
+  as one. The reader does not dedupe Slack deliveries: every Slack delivery that
+  passes admission is handed off, and channel-reader decides whether its event
+  was already accepted. Decision callbacks (Telegram `callback_query`, Slack
+  `block_actions`) are not deduped by the reader either. The rate limit and the
+  Teams dedupe are in-memory and best-effort: they reset on restart, so
   downstream approval handling must stay idempotent and authorization-backed.
 - **Network**: NetworkPolicy restricts ingress on 8098 to `webhook-proxy` pods
   and the `ingress-nginx` namespace; dedicated egress policies cover mcp-host,
@@ -125,3 +205,17 @@ Manifests live in `../deploy/base/channels/workflow-approval-request-reader/`
 `../deploy/base/channels/networkpolicies/`. Secrets (Telegram webhook secret,
 control-api token, channel-reader handoff token) come from the
 `workflow-approval-request-reader-credentials` Secret.
+
+Deploy channel-reader to every Host first, then this reader.
+[Upgrade order in Connect Slack](../docs/how-to/connect-slack.md#upgrade-order)
+gives the full order and what each mix of versions does.
+
+This reader sends `opensThread` with every verify-signature request for a
+message or mention from a person, and refuses an answer without a known
+`threadState` with `502 slack_thread_state_missing`. A control-api from before
+the release that adds Slack threads does not send it, so while that control-api
+runs with this reader (deployed before it, or left after control-api is rolled
+back on its own) those messages, `verify` codes included, do not reach the
+agent; `url_verification` challenges, button clicks and other events keep
+working. Deploy control-api first, and to roll the release back, roll back this
+reader before control-api.

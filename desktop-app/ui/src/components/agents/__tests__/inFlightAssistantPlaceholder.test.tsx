@@ -213,7 +213,7 @@ describe('InFlightAssistantPlaceholder (D.5)', () => {
           chatId="c1"
           localMessageIds={new Set()}
           onCancelTask={vi.fn()}
-          decideApproval={vi.fn(async () => undefined)}
+          decideApproval={vi.fn(async () => 'ok' as const)}
           agentContextByName={catalog.agentContextByName}
         />
       </AgentTaskTrackerContext.Provider>

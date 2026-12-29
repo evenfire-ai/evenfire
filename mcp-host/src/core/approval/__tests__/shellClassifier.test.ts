@@ -276,6 +276,52 @@ describe('shell classifier', () => {
     expect(await runWithAbortedTaskSignal()).toBe('CANCELLED')
   })
 
+  it('a call signal aborts the provider call and is CANCELLED while the task signal stays live', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined)
+    vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const task = new AbortController()
+    const call = new AbortController()
+    let providerSignal: AbortSignal | undefined
+    const verdict = await classifyToolCall({
+      ...baseInput({
+        taskSignal: task.signal,
+        provider: {
+          completeSingleTurn: (_messages, options) =>
+            new Promise((_resolve, reject) => {
+              providerSignal = options?.signal
+              options?.signal?.addEventListener(
+                'abort',
+                () => reject(new DOMException('The operation was aborted', 'AbortError')),
+                { once: true }
+              )
+              call.abort()
+            }),
+        },
+      }),
+      signal: call.signal,
+    })
+    expect(providerSignal?.aborted).toBe(true)
+    expect(task.signal.aborted).toBe(false)
+    expect(verdict).toBe('CANCELLED')
+    expect(warn).not.toHaveBeenCalled()
+  })
+
+  it('an already aborted call signal is CANCELLED before the provider is called', async () => {
+    vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const call = new AbortController()
+    call.abort()
+    const completeSingleTurn = vi.fn(async () => modelResponse('APPROVE'))
+    const verdict = await classifyToolCall({
+      ...baseInput({ provider: { completeSingleTurn } }),
+      signal: call.signal,
+    })
+    expect(verdict).toBe('CANCELLED')
+    expect(completeSingleTurn).not.toHaveBeenCalled()
+    // The same input without the call signal does reach the provider.
+    expect(await classifyToolCall(baseInput({ provider: { completeSingleTurn } }))).toBe('APPROVE')
+    expect(completeSingleTurn).toHaveBeenCalledTimes(1)
+  })
+
   it('logs one warn line for a provider error with its class and status, and no content', async () => {
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined)

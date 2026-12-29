@@ -5,10 +5,19 @@ import type { K8sGateway } from '../k8s.js'
 //
 // This mirrors `channel-reader/src/credentials.ts` (Figure C reads the same
 // per-channel Secret), but is intentionally NOT shared as a package: the two
-// have divergent lifecycles (channel-reader resolves once at adapter init from a
-// CRD object; this worker resolves per delivery from a ref string), and sharing
-// would force a build-pipeline rewrite of channel-reader for ~40 lines. Keep the
-// two in sync by hand. See `.ralph/plans/figure-d-multibot-pr1.md` (Option C).
+// have divergent lifecycles (channel-reader resolves in every start and restart
+// pass from a CRD object; this worker resolves per delivery from a ref string),
+// and sharing would force a build-pipeline rewrite of channel-reader for ~40
+// lines. Keep in sync by hand only the Secret keys both read (Telegram, Slack,
+// Teams) and the Secret 404 that resolves to no credentials. The rest differs
+// on purpose:
+// - channel-reader refuses a ref that is not the channel's own
+//   `cc-<name>-credentials` without reading it; this resolver reads the stored
+//   ref (docs/crds/communicationchannel.md), so do not copy that refusal here;
+// - channel-reader turns a 403 into a typed denial; this resolver rethrows it;
+// - this resolver also answers no credentials when the CommunicationChannel
+//   itself is gone (404).
+// See `.ralph/plans/figure-d-multibot-pr1.md` (Option C).
 
 /** Bot credentials the delivery worker needs (Telegram + Slack + Teams; no email). */
 export interface ResolvedChannelCredentials {

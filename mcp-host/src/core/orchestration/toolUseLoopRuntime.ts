@@ -1,4 +1,4 @@
-import type { TaskBrakeTrip } from '../../budget/taskBrake'
+import { type TaskBrakeTrip, TaskBrakeTripError } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { clerumCompactionTotal } from '../extensions/contextManager'
 import type {
@@ -52,6 +52,7 @@ export async function manageMessagesForIteration(
   const managed = await config.contextManager.manage(messages, config.conversation, {
     tools,
     systemPrompt: config.systemPromptFor?.(tools),
+    modelOnlyText: config.modelOnlyContext,
   })
   if (managed.length < beforeCount) {
     if (logCompaction) {
@@ -106,6 +107,9 @@ export async function callReasoningForIteration(
     }
 
     let result = await callReasoning()
+    // A call the per-task brake refused never reached the provider. It is not
+    // retryable, so no retry follows it.
+    const reachedProvider = !(result.type === 'error' && result.error instanceof TaskBrakeTripError)
     if (
       result.type === 'error' &&
       isRetryableLlmTransportError(result.error) &&
@@ -121,11 +125,14 @@ export async function callReasoningForIteration(
     // Latency attribution — one event per reasoning roundtrip (covers the
     // single transport retry above when it fires). Consumed by the
     // TaskExecutor [TurnTiming] recorder; with no subscriber this is a no-op.
-    config.events.emit({
-      type: 'llm:completed',
-      data: { iteration, durationMs: Date.now() - callStartedAt },
-      timestamp: new Date(),
-    })
+    // A refused call is not reported as a model call.
+    if (reachedProvider) {
+      config.events.emit({
+        type: 'llm:completed',
+        data: { iteration, durationMs: Date.now() - callStartedAt },
+        timestamp: new Date(),
+      })
+    }
     return { result, continuingFromToolResults }
   } finally {
     if (heartbeatInterval) clearInterval(heartbeatInterval)
@@ -171,9 +178,9 @@ export function responseResult(
 
 /**
  * User-facing message returned when the P2 per-task budget brake trips. The
- * brake fires BETWEEN iterations (before the next LLM call), so any work
- * already produced (tool results, attachments) is preserved and returned
- * alongside this notice.
+ * brake fires before an LLM call is sent (between iterations, or for a helper
+ * once its model slot is granted), so any work already produced (tool results,
+ * attachments) is preserved and returned alongside this notice.
  */
 export const TASK_BUDGET_BRAKE_MESSAGE =
   'This task reached its per-task usage budget and was stopped before the next ' +

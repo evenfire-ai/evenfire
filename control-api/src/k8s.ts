@@ -231,8 +231,12 @@ export class K8sGateway {
     return this.namespace
   }
 
-  async listResource(plural: ClerumResourceType, namespace = '*'): Promise<unknown[]> {
-    return this.resources.listResource(plural, namespace)
+  async listResource(
+    plural: ClerumResourceType,
+    namespace = '*',
+    signal?: AbortSignal
+  ): Promise<unknown[]> {
+    return this.resources.listResource(plural, namespace, signal)
   }
 
   async listResourcePage(
@@ -276,9 +280,10 @@ export class K8sGateway {
       }
       spec: Record<string, unknown>
     },
-    namespace?: string
+    namespace?: string,
+    options?: Parameters<ResourceService['createResource']>[3]
   ): Promise<unknown> {
-    return this.resources.createResource(plural, body, namespace)
+    return this.resources.createResource(plural, body, namespace, options)
   }
 
   async updateResource(

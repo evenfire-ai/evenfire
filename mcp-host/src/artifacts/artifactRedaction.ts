@@ -10,6 +10,18 @@ export type ArtifactSecretEntry = {
   value: string
 }
 
+/**
+ * The forms a configured secret takes in text: the plain value and, when
+ * different, its JSON string encoding (a value holding `"`, `\` or a control
+ * character appears escaped inside raw JSON). The encoded form, never shorter,
+ * comes first so the plain pass cannot split it. Callers skip values too short
+ * to redact, by the length of the value: escaping must not make one eligible.
+ */
+export function configuredSecretForms(value: string): string[] {
+  const encoded = JSON.stringify(value).slice(1, -1)
+  return encoded === value ? [value] : [encoded, value]
+}
+
 export function redactArtifactBuffer(
   buf: Buffer,
   entries: ArtifactSecretEntry[]
@@ -17,19 +29,23 @@ export function redactArtifactBuffer(
   if (entries.length === 0) return { buffer: buf, redactedCount: 0 }
 
   let text = buf.toString('latin1')
-  let redactedCount = 0
+  const redacted = new Set<ArtifactSecretEntry>()
 
-  const sortedEntries = [...entries].sort((a, b) => b.value.length - a.value.length)
-  for (const entry of sortedEntries) {
-    if (!entry.value || entry.value.length < 4) continue
-    const valueAsLatin1 = Buffer.from(entry.value, 'utf-8').toString('latin1')
-    if (!text.includes(valueAsLatin1)) continue
+  // Sorted by form across all secrets, not by value: the encoded form of a
+  // short value can hold a longer value of another secret, which would split it.
+  const forms = entries
+    .filter(entry => entry.value && entry.value.length >= 4)
+    .flatMap(entry => configuredSecretForms(entry.value).map(form => ({ entry, form })))
+    .sort((a, b) => b.form.length - a.form.length)
+  for (const { entry, form } of forms) {
+    const formAsLatin1 = Buffer.from(form, 'utf-8').toString('latin1')
+    if (!text.includes(formAsLatin1)) continue
 
     const before = text
-    text = text.split(valueAsLatin1).join(`[REDACTED:${entry.name}]`)
-    if (text !== before) redactedCount += 1
+    text = text.split(formAsLatin1).join(`[REDACTED:${entry.name}]`)
+    if (text !== before) redacted.add(entry)
   }
 
-  if (redactedCount === 0) return { buffer: buf, redactedCount: 0 }
-  return { buffer: Buffer.from(text, 'latin1'), redactedCount }
+  if (redacted.size === 0) return { buffer: buf, redactedCount: 0 }
+  return { buffer: Buffer.from(text, 'latin1'), redactedCount: redacted.size }
 }

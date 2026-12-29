@@ -180,7 +180,11 @@ async function runTaskWith(
       ? { contextWindowTokens: options.contextWindowTokens }
       : {}),
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     config: {
       maxTaskDuration: 300000,
       maxToolCallsPerTask: options.readEveryResponse ? 100 : 10,

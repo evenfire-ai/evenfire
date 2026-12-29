@@ -98,6 +98,8 @@ const INLINE_STYLE_DYNAMIC_HINTS = [
   '--seg-width',
   // Portaled flyout position computed from getBoundingClientRect (useFlyoutPosition).
   'FlyoutPosition',
+  // Mermaid zoom percentage bubble positioned above its live range thumb.
+  'zoomTooltipPosition',
 ]
 
 function isCssTarget(file) {

@@ -107,7 +107,10 @@ Every matching budget is checked once per task. The most restrictive one wins.
 **Max per task** applies to `block` budgets only. When several matching
 budgets set it, the smallest cap per unit applies. mcp-host tracks the tokens,
 or cost, that one task has used and stops the task before its next LLM call
-once it goes over the cap.
+once it goes over the cap. Model calls already in flight when the cap is
+crossed (with helpers, up to 4) still complete, so a task can end a few calls
+over its cap. A helper's next reasoning or summary call that is still queued
+when the cap is crossed is not started.
 
 When the remaining amount is already below one task's cap, control-api also
 reserves that cap for the starting task. That way two tasks that start at the

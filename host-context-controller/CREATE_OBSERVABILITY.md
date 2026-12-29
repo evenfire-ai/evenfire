@@ -2,8 +2,9 @@
 
 The read-first stage of [issue #598](https://github.com/evenfire-ai/evenfire/issues/598)
 uses `ensureResource` at 22 create expressions. Existing resources retain their
-convergence or preservation policies. The runtime Secret and safety-inventory
-NetworkPolicy writer remain exempt; all 24 create expressions are instrumented.
+convergence or preservation policies. The runtime Secret, the safety-inventory
+NetworkPolicy writer and the per-Host channel-reader ServiceAccount, Role and
+RoleBinding writer remain exempt; all 27 create expressions are instrumented.
 Only an observed absence permits a new POST.
 
 ## Counters
@@ -67,21 +68,22 @@ count as `error` when the wrapper catches them; the original rejection is retain
 
 ## Coverage
 
-All 24 production `createNamespaced*` expressions are observed, including the
-already-read-first Secret and the safety-inventory NetworkPolicy writer. Their
-exemption from conversion does not exempt them from measurement.
+All 27 production `createNamespaced*` expressions are observed, including the
+already-read-first Secret, the safety-inventory NetworkPolicy writer and the
+per-Host channel-reader RBAC writer. Their exemption from conversion does not
+exempt them from measurement.
 
-The 26 instrumented existence-read expressions are:
+The 29 instrumented existence-read expressions are:
 
-| File                                | Read paths                                                                                                             | Expressions |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ----------: |
-| `src/utils.ts`                      | Shared NetworkPolicy conflict convergence                                                                              |           1 |
-| `src/hostReconciler.ts`             | ServiceAccount, Role, RoleBinding; runtime Secret; channel-reader Service/Deployment; PVC; Host Service and Deployment |           9 |
-| `src/reconciler.ts`                 | ConfigMap, Deployment, Service conflict convergence                                                                    |           3 |
-| `src/llmHookReconciler.ts`          | Deployment, Service, NetworkPolicy conflict convergence                                                                |           3 |
-| `src/sharedFileSystemReconciler.ts` | PVC, Deployment and Service presence/convergence                                                                       |           3 |
-| `src/k8s/gfsK8sApi.ts`              | PVC/Service presence; Deployment update check/convergence; PDB convergence                                             |           5 |
-| `src/networkPolicyReconciler.ts`    | Fresh external-egress observation; safety-create conflict convergence                                                  |           2 |
+| File                                | Read paths                                                                                                                  | Expressions |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ----------: |
+| `src/utils.ts`                      | Shared NetworkPolicy conflict convergence                                                                                   |           1 |
+| `src/hostReconciler.ts`             | ServiceAccount, Role, RoleBinding; runtime Secret; channel-reader Service/Deployment/RBAC; PVC; Host Service and Deployment |          12 |
+| `src/reconciler.ts`                 | ConfigMap, Deployment, Service conflict convergence                                                                         |           3 |
+| `src/llmHookReconciler.ts`          | Deployment, Service, NetworkPolicy conflict convergence                                                                     |           3 |
+| `src/sharedFileSystemReconciler.ts` | PVC, Deployment and Service presence/convergence                                                                            |           3 |
+| `src/k8s/gfsK8sApi.ts`              | PVC/Service presence; Deployment update check/convergence; PDB convergence                                                  |           5 |
+| `src/networkPolicyReconciler.ts`    | Fresh external-egress observation; safety-create conflict convergence                                                       |           2 |
 
 Counts refer to source expressions, not requests per reconciliation. Retry paths
 can execute more than once. The fresh external-egress helper has several callers;
@@ -96,8 +98,8 @@ or its read path changes; do not instrument both the API call and its retry wrap
 The read-inventory test scans all production TypeScript under `src` for direct
 dot-property `readNamespaced*`/`readCluster*` calls. Each must be observed or match an explicit
 exclusion keyed by file, enclosing operation and SDK method, with an expected
-expression count and reason. It currently accounts for 26 observed expressions
-and 46 excluded ones. New unclassified reads and stale exclusions fail the test.
+expression count and reason. It currently accounts for 29 observed expressions
+and 51 excluded ones. New unclassified reads and stale exclusions fail the test.
 The plan's forecast of 27 reads became 26: 21 original expressions plus six new
 ones minus the duplicate channel-reader Deployment expression. That retry now
 uses the helper's validated read callback; no retry path was removed.

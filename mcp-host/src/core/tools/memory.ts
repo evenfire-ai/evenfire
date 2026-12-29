@@ -6,7 +6,8 @@ import {
 import type { Workspace } from '../../workspace/service'
 import { adminManagedIdentityFileMessage, isLockedPath } from '../../workspace/service'
 import { Tool } from '../interfaces'
-import { ToolOutput } from '../types'
+import { ToolOutput, ValidationResult } from '../types'
+import { requiredArgumentsValidator } from './requiredArguments'
 
 // ─── Persistent (filesystem-backed) memory tools ────────────────────────────
 
@@ -52,6 +53,11 @@ export class MemorySearchTool implements Tool {
   }
   requiresApproval() {
     return false
+  }
+
+  private readonly checkParams = requiredArgumentsValidator(this.parametersSchema())
+  validateParams(params: Record<string, unknown>): ValidationResult {
+    return this.checkParams(params)
   }
 
   async execute(params: Record<string, unknown>): Promise<ToolOutput> {
@@ -117,6 +123,11 @@ export class PersistentMemoryWriteTool implements Tool {
   }
   requiresApproval() {
     return false
+  }
+
+  private readonly checkParams = requiredArgumentsValidator(this.parametersSchema())
+  validateParams(params: Record<string, unknown>): ValidationResult {
+    return this.checkParams(params)
   }
 
   private rejectionOutput(err: unknown, startTime: number): ToolOutput | null {

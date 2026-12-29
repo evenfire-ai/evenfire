@@ -232,6 +232,7 @@ it('keeps the exact workspace receipt through same-batch image suspension, SQLit
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,
+      hostLoaded: true,
     }),
     config: {
       maxTaskDuration: 30_000,

@@ -51,17 +51,161 @@ describe('TeamsAdapter approval card text', () => {
       },
     ])
   })
+
+  it('PB-R2-TEAMS: sends a plugin notice as an actionless plain-text card with no text field', async () => {
+    const literal =
+      '[bank](https://evil.example)\n<a href="https://evil.example">bank</a> *bold* <https://evil.example|docs>'
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ access_token: 'token', expires_in: 3600 }), { status: 200 })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: 'card-1' }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const adapter = new TeamsAdapter()
+    await adapter.connect({
+      teamsAppId: 'app-1',
+      teamsTenantId: 'tenant-1',
+      teamsAppPassword: 'fixture-secret',
+    })
+    adapter.rememberConversation('conversation-1', 'https://smba.trafficmanager.net/amer/')
+
+    await adapter.sendMessage('conversation-1', literal, undefined, undefined, {
+      teamsPlainText: true,
+    })
+
+    const activityRequest = fetchMock.mock.calls[1]?.[1] as RequestInit
+    const activity = JSON.parse(String(activityRequest.body)) as {
+      text?: unknown
+      attachments?: Array<{
+        contentType?: string
+        content?: { body?: Array<Record<string, unknown>>; actions?: unknown }
+      }>
+    }
+    const attachment = activity.attachments?.[0]
+    expect(attachment?.contentType).toBe('application/vnd.microsoft.card.adaptive')
+    expect(attachment?.content?.body).toEqual([
+      {
+        type: 'RichTextBlock',
+        inlines: [{ type: 'TextRun', text: literal }],
+      },
+    ])
+    expect('actions' in (attachment?.content ?? {})).toBe(false)
+    expect('text' in activity).toBe(false)
+  })
 })
 
 describe('TeamsAdapter serviceUrl validation', () => {
-  it('allows Microsoft Bot Framework service hosts', () => {
+  it('allows only the exact Teams service host over https', () => {
     expect(isAllowedTeamsServiceUrl('https://smba.trafficmanager.net/amer/')).toBe(true)
-    expect(isAllowedTeamsServiceUrl('https://api.botframework.com')).toBe(true)
+    expect(isAllowedTeamsServiceUrl('https://smba.trafficmanager.net/fixture/path')).toBe(true)
+    expect(isAllowedTeamsServiceUrl('https://api.botframework.com')).toBe(false)
+    expect(isAllowedTeamsServiceUrl('https://files.trafficmanager.net/amer/')).toBe(false)
   })
 
   it('rejects non-Microsoft or non-HTTPS service URLs', () => {
     expect(isAllowedTeamsServiceUrl('https://attacker.example.com')).toBe(false)
     expect(isAllowedTeamsServiceUrl('http://smba.trafficmanager.net/amer/')).toBe(false)
+  })
+})
+
+describe('TeamsAdapter message without a text', () => {
+  const textFile = (id: string) => ({
+    id,
+    kind: 'file' as const,
+    mimeType: 'text/plain',
+    encoding: 'base64' as const,
+    dataBase64: Buffer.from(`contents of ${id}`).toString('base64'),
+    filename: `${id}.txt`,
+    sourceTool: 'workflow_result',
+  })
+  const binaryFile = { ...textFile('binary'), mimeType: 'application/zip', filename: 'b.zip' }
+
+  /** An adapter whose nth activity post gets the id `activity-<n>`, or fails with `failWith`. */
+  async function connectedAdapter(failWith?: string) {
+    const posts: Array<{ url: string; text?: string; replyToId?: string; attachments?: unknown }> =
+      []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (String(url).includes('/oauth2/')) {
+          return new Response(JSON.stringify({ access_token: 'token', expires_in: 3600 }))
+        }
+        posts.push({ url: String(url), ...JSON.parse(String(init?.body)) })
+        if (failWith) return new Response(JSON.stringify({ error: failWith }), { status: 500 })
+        return new Response(JSON.stringify({ id: `activity-${posts.length}` }))
+      })
+    )
+    const adapter = new TeamsAdapter()
+    await adapter.connect({
+      teamsAppId: 'app-1',
+      teamsTenantId: 'tenant-1',
+      teamsAppPassword: 'fixture-secret',
+    })
+    adapter.rememberConversation('conversation-1', 'https://smba.trafficmanager.net/amer/')
+    return { adapter, posts }
+  }
+
+  it('posts the attachments only and returns the id of the first one', async () => {
+    const { adapter, posts } = await connectedAdapter()
+    const messageId = await adapter.sendMessage('conversation-1', '', 'root-1', [
+      textFile('first'),
+      textFile('second'),
+      binaryFile,
+    ])
+    expect(posts.map(post => post.text)).toEqual([
+      expect.stringContaining('Generated file: first.txt'),
+      expect.stringContaining('Generated file: second.txt'),
+      '1 generated file(s) could not be delivered to Teams.',
+    ])
+    expect(posts.map(post => post.replyToId)).toEqual(['root-1', 'root-1', 'root-1'])
+    expect(posts.every(post => post.url.endsWith('/activities/root-1'))).toBe(true)
+    expect(messageId).toBe('activity-1')
+  })
+
+  it('posts only the notice when no attachment can be shown', async () => {
+    const { adapter, posts } = await connectedAdapter()
+    expect(await adapter.sendMessage('conversation-1', '', undefined, [binaryFile])).toBe(
+      'activity-1'
+    )
+    expect(posts.map(post => post.text)).toEqual([
+      '1 generated file(s) could not be delivered to Teams.',
+    ])
+  })
+
+  it('rejects when the attachment post fails', async () => {
+    const { adapter, posts } = await connectedAdapter('fixture-refused')
+    await expect(
+      adapter.sendMessage('conversation-1', '', undefined, [textFile('first')])
+    ).rejects.toThrow('fixture-refused')
+    expect(posts).toHaveLength(1)
+  })
+
+  it.each([[undefined], [[]]])('posts a blank message without attachments (%j)', async files => {
+    const { adapter, posts } = await connectedAdapter()
+    expect(await adapter.sendMessage('conversation-1', '', undefined, files)).toBe('activity-1')
+    expect(posts.map(post => post.text)).toEqual([' '])
+  })
+
+  it('posts a text or a card before the attachments and returns its id', async () => {
+    const withText = await connectedAdapter()
+    expect(
+      await withText.adapter.sendMessage('conversation-1', 'Answer', undefined, [textFile('first')])
+    ).toBe('activity-1')
+    expect(withText.posts.map(post => post.text)).toEqual([
+      'Answer',
+      expect.stringContaining('Generated file: first.txt'),
+    ])
+
+    const withCard = await connectedAdapter()
+    expect(
+      await withCard.adapter.sendMessage('conversation-1', '', undefined, [textFile('first')], {
+        teamsActions: [{ title: 'Allow once', value: 'tool:a:fake-test-token1' }],
+      })
+    ).toBe('activity-1')
+    expect(withCard.posts).toHaveLength(2)
+    expect(withCard.posts[0]!.attachments).toHaveLength(1)
+    expect(withCard.posts[1]!.text).toContain('Generated file: first.txt')
   })
 })
 

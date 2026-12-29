@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 afterEach(() => {
@@ -25,7 +25,7 @@ it('preserves a successful same-intent switch while a duplicate effect waits for
     ])
   }
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   await act(async () => controller.result.current.switchToChat('agent-x', 'chat-1'))
   clerum.chat.setLastActive.mockClear()
   await act(async () => {
@@ -49,7 +49,7 @@ it('preserves a successful same-intent switch while a duplicate effect waits for
   expect(controller.result.current.chatMessagesLoading).toBe(false)
   expect(clerum.chat.setLastActive).toHaveBeenCalledTimes(1)
   await act(async () => catalog.resolve(await clerum.readIndex('agent-x')))
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   expect(controller.result.current.activeChatId).toBe('chat-2')
   expect(controller.result.current.chatMessages).toEqual(expectedHistory)
   expect(controller.result.current.chatMessagesLoading).toBe(false)
@@ -67,10 +67,10 @@ it('retries an independently launched effect after the imperative execution sett
     ])
   }
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   await act(async () => controller.result.current.switchToChat('agent-x', 'chat-1'))
   act(() => controller.rerender({ navItem: DESKTOP_ROUTES.chat }))
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   // Re-open after the route's implicit selection settles, exactly as the user
   // starts launch-from-chat with a committed conversation.
   await act(async () => controller.result.current.switchToChat('agent-x', 'chat-1'))
@@ -106,7 +106,7 @@ it('keeps a captured in-flight duplicate even when it settles before catalog com
     { id: 'history-2', role: 'user', content: 'second transcript', timestamp: 1 },
   ])
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const catalog = deferred<Awaited<ReturnType<typeof clerum.readIndex>>>()
   const opening = deferred<void>()
   clerum.chat.getIndex.mockReturnValueOnce(catalog.promise)
@@ -127,7 +127,7 @@ it('keeps a captured in-flight duplicate even when it settles before catalog com
     expect(await observed).toBe(error)
     catalog.resolve(await clerum.readIndex('agent-x'))
   })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   expect(clerum.chat.setLastActive).toHaveBeenCalledTimes(1)
   expect(controller.spies.pushToast).toHaveBeenCalledTimes(1)
   expect(controller.result.current.activeChatId).toBe('chat-2')
@@ -145,7 +145,7 @@ it('settles a superseded rejection without settling or duplicating its in-flight
     ])
   }
   const controller = renderController({ loadMenuData: false })
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   const old = deferred<void>()
   const successor = deferred<void>()
   clerum.chat.setLastActive
@@ -179,7 +179,7 @@ it('settles a superseded rejection without settling or duplicating its in-flight
   // assertions after it hold vacuously.
   await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalledTimes(catalogCalls + 1))
   await act(async () => catalog.resolve(await clerum.readIndex('agent-x')))
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   expect(clerum.chat.setLastActive.mock.calls.map(([, id]) => id)).toEqual(['chat-1', 'chat-2'])
   expect(controller.result.current.chatMessagesLoading).toBe(true)
   expect(controller.result.current.chatMessages).toEqual([])

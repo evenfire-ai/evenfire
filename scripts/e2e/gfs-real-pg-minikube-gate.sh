@@ -162,6 +162,10 @@ verify_profile_postgres() {
     "${PROFILE_PG_FORWARD_PORT}" 5432; then
     pf_owner_abort_child "${PROFILE_PG_FORWARD_PID}" "${T2_CONTEXT}" \
       "${CONTROL_NS}" control-postgres "${PROFILE_PG_FORWARD_PORT}" 5432 || true
+    # kubectl may have started and exited (for example the port was taken):
+    # its own error is in the log.
+    sanitize_file "${TMP_DIR}/profile-postgres-port-forward.log"
+    cat "${TMP_DIR}/profile-postgres-port-forward.log" >&2 || true
     die 'branch-profile control-postgres port-forward ownership could not be proven'
   fi
   if ! wait_for_tcp "${PROFILE_PG_FORWARD_PORT}"; then

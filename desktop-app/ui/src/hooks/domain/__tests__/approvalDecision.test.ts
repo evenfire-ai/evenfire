@@ -128,7 +128,13 @@ describe('decideApproval — failure (step 5)', () => {
     expect(await decideApproval(deps, target)).toBe('already_decided')
     // Optimistic processing is kept (converged), not reverted.
     expect(deps.fsm.getState(chatKey)?.phase).toBe('processing')
-    expect(deps.resolveApprovalNotification).toHaveBeenCalled()
+    // The Host does not say which way it went: the notification resolves neutral.
+    expect(deps.resolveApprovalNotification).toHaveBeenCalledWith({
+      agentName: 'agent-a',
+      taskId: 't1',
+      requestId: 'req-1',
+      state: 'already_decided',
+    })
     expect(deps.reconcile).toHaveBeenCalledWith(chatKey, 'approval_conflict', target.taskId)
     expect(deps.pushToast).toHaveBeenCalledWith('That request was already decided.', 'info')
   })

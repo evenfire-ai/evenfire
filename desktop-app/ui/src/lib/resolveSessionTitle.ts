@@ -1,53 +1,57 @@
 /**
- * Session-title precedence resolver (spec 15 §2.2 — the D3 decision module).
+ * Session-title precedence resolver: the one place that decides which title a
+ * session shows and where it came from. Rows keep their sources (what the
+ * server's newest page said, what this device last wrote) and every read
+ * resolves them here, so the answer never depends on the order in which pages,
+ * local index reads and local writers arrived.
  *
- * Pure function that answers a single question for one session: "which title do
- * I show, and where did it come from?", given the local cache state, the
- * server-reported title, and whether a local rename is pending.
+ * `L = localTitle ?? indexTitle`. "With text" = a non-empty string.
  *
- * The invariant (§2.2): the server wins when it has a title AND there is no
- * pending local rename for that session; a pending local rename wins over the
- * server until it is confirmed or rolled back.
+ *  | Case | First condition that holds                                      | Title          | Source        |
+ *  |------|-----------------------------------------------------------------|----------------|---------------|
+ *  | E/F  | a pending rename with text (in flight or offline)               | pending title  | `pending`     |
+ *  | G    | a settled rename with text, and no server title seq or one ≤ it | settled title  | `settled`     |
+ *  | A/C  | the server title has text                                       | server title   | `server`      |
+ *  | D    | `L` has text                                                    | `L`            | `local`       |
+ *  | B    | -                                                               | placeholder    | `placeholder` |
  *
- * Decision table:
- *
- *  | Case | inCache | pendingRename | serverTitle | -> source     |
- *  |------|---------|---------------|-------------|---------------|
- *  |  A   |   no    |    none       |   present   |  server       |
- *  |  B   |   no    |    none       |   absent    |  placeholder  |
- *  |  C   |   yes   |    none       |   present   |  server       |
- *  |  D   |   yes   |    none       |   absent    |  local        |
- *  |  E   |   yes   |  in-flight    |   any       |  local        |
- *  |  F   |   yes   |   offline     |   any       |  local        |
- *
- * PHASE SCOPE: cases A–D are exercised now (Fase A / desktop). Cases E and F
- * (optimistic rename in-flight / offline queue) belong to Fase B: `pendingRename`
- * is part of the signature and the table today, but every caller passes 'none'
- * until Fase B populates the pending-rename queue. The 'in-flight'/'offline'
- * branches already return the local title, which is exactly what Fase B needs —
- * Fase B only has to feed the real pending state; it does not restructure this
- * module.
+ * G exists because a page requested before the server took a rename still
+ * carries the title the rename replaced; only a page issued after the rename was
+ * confirmed can speak for the server again.
  */
 
-/**
- * Pending-rename state for a session. 'none' in Fase A; 'in-flight' (optimistic
- * PATCH awaiting confirmation) and 'offline' (queued for reconnect) arrive in
- * Fase B.
- */
+/** Pending-rename state of a queued rename. */
 export type PendingRename = 'none' | 'in-flight' | 'offline'
 
-export type TitleSource = 'server' | 'local' | 'placeholder'
+export type TitleSource = 'pending' | 'settled' | 'server' | 'local' | 'placeholder'
+
+/** What a feed row keeps about its server title. */
+export interface SessionTitleSources {
+  /** The title of the highest-sequence page that listed the row, or null. */
+  serverTitle: string | null
+  /** That page's issue sequence; null when no page listed the row. */
+  serverTitleSeq: number | null
+}
+
+export interface PendingRenameView {
+  title: string
+  state: PendingRename
+}
+
+export interface SettledRename {
+  /** Catalog sequence taken when the server confirmed the rename. */
+  seq: number
+  title: string
+}
 
 export interface ResolveSessionTitleInput {
-  /** Whether the client has this session in its local chat cache/index. */
-  inCache: boolean
-  /** The local cache title (only meaningful when `inCache`). */
-  localTitle?: string
-  /** The sanitized server title, if the host reported one. */
-  serverTitle?: string
-  /** Local rename state for this session. Always 'none' in Fase A. */
-  pendingRename: PendingRename
-  /** Placeholder to show for a server-only session with no title (case B). */
+  row: SessionTitleSources
+  /** The last title this device wrote live for the session, or null (one per session, not per feed). */
+  localTitle: string | null
+  pending: PendingRenameView | null
+  settled: SettledRename | null
+  /** The local index's title for the session, or null. */
+  indexTitle: string | null
   placeholder: string
 }
 
@@ -56,30 +60,24 @@ export interface ResolvedSessionTitle {
   source: TitleSource
 }
 
-function hasText(value: string | undefined): value is string {
+function hasText(value: string | null | undefined): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
 export function resolveSessionTitle(input: ResolveSessionTitleInput): ResolvedSessionTitle {
-  const hasServer = hasText(input.serverTitle)
-  const hasLocal = input.inCache && hasText(input.localTitle)
-
-  // E/F: a pending local rename wins over the server until it is confirmed.
-  // (Fase B; in Fase A `pendingRename` is always 'none' so this never fires.)
-  if (input.pendingRename !== 'none' && hasLocal) {
-    return { title: input.localTitle as string, source: 'local' }
+  const { row, pending, settled } = input
+  if (pending !== null && pending.state !== 'none' && hasText(pending.title)) {
+    return { title: pending.title, source: 'pending' }
   }
-
-  // A/C: server-authoritative when it has a title and nothing local is pending.
-  if (hasServer) {
-    return { title: input.serverTitle as string, source: 'server' }
+  if (
+    settled !== null &&
+    hasText(settled.title) &&
+    (row.serverTitleSeq === null || row.serverTitleSeq <= settled.seq)
+  ) {
+    return { title: settled.title, source: 'settled' }
   }
-
-  // D: a cached local name survives as fallback when the server has none.
-  if (hasLocal) {
-    return { title: input.localTitle as string, source: 'local' }
-  }
-
-  // B: server-only session with no title yet.
+  if (hasText(row.serverTitle)) return { title: row.serverTitle, source: 'server' }
+  const local = input.localTitle ?? input.indexTitle
+  if (hasText(local)) return { title: local, source: 'local' }
   return { title: input.placeholder, source: 'placeholder' }
 }

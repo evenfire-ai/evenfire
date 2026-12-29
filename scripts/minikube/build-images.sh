@@ -1032,7 +1032,15 @@ build_image() {
   fi
   local service_version="unknown"
   if [[ -f "${package_dir}/package.json" ]]; then
-    service_version="$(node -e 'const p=require(process.argv[1]); process.stdout.write(String(p.version))' "${package_dir}/package.json")"
+    local version_revision
+    if ! version_revision="$(git -C "${PROJECT_DIR}" rev-parse HEAD)"; then
+      err "Could not resolve the build commit for ${name}'s service version"
+      exit 1
+    fi
+    if [[ -n "$(git -C "${PROJECT_DIR}" status --porcelain)" ]]; then
+      version_revision="${version_revision}.dirty"
+    fi
+    service_version="$(node "${PROJECT_DIR}/scripts/ci/resolve-package-version.cjs" "${package_dir}/package.json" "$version_revision")"
   fi
   local docker_args=(
     -t "$tag"

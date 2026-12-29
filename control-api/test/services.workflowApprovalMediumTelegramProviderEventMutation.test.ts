@@ -1,16 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import { confirmTelegramProviderEventChallenge } from '../src/services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
   addTelegramTargetAssociation,
   removeTelegramAssociations,
 } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
-import {
-  TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-  listTelegramApprovalTargets,
-} from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { listTelegramApprovalTargets } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
 vi.mock('../src/db.js', () => ({
@@ -55,22 +51,13 @@ async function seedTelegramChannel(gateway: MockGateway) {
 }
 
 function challengeRow(targetId: string) {
-  const codeHash = createChallengeCodeHash({
-    userId: 'user-1',
-    medium: 'telegram',
-    providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-    code: '123456',
-    saltHex: 'abcd'.repeat(8),
-  })
   return {
     id: 'challenge-1',
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash,
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
 }
 
@@ -262,6 +249,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -306,6 +294,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -349,6 +338,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -378,6 +368,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -406,6 +397,7 @@ describe('Telegram provider event CommunicationChannel mutation', () => {
 
     const providerEvent = {
       gateway: gateway as never,
+      callerHostRefs: ['agent-a'],
       code: '123456',
       providerUserId: '777',
       providerChannelId: '777',

@@ -10,6 +10,7 @@
  * by path. Diverging from the server grammar would break deep links.
  */
 import { config } from '../config.js'
+import { editorRouteUrl, isEditorIfMatch } from './editorAuthority.js'
 
 const RID_RE = /^[0-9a-f]{32}$/
 const TRAILING_RID_RE = /-([0-9a-f]{32})$/
@@ -87,7 +88,14 @@ export interface GfsTransport {
   requestJson<T>(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     url: string,
-    options?: { token?: string; body?: unknown; timeoutMs?: number; signal?: AbortSignal }
+    options?: {
+      token?: string
+      body?: unknown
+      timeoutMs?: number
+      signal?: AbortSignal
+      redirect?: 'error'
+      observeResponse?: (originalRoute: boolean, status: number) => void
+    }
   ): Promise<T>
   /**
    * Binary fetch for downloads (resolves to the raw bytes). `opts.maxBytes`
@@ -345,7 +353,8 @@ async function replaceGfsFile(
   transport: GfsTransport,
   input: GfsReplaceInput,
   session: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  editor?: { timeoutMs: number; observeResponse?: (originalRoute: boolean, status: number) => void }
 ): Promise<GfsResourceView> {
   const q = new URLSearchParams()
   q.set('drive', input.drive ?? DEFAULT_DRIVE)
@@ -356,19 +365,38 @@ async function replaceGfsFile(
   const path = `/api/v1/me/gfs/resources/${encodeURIComponent(input.resourceId)}/content?${q.toString()}`
   // Replace uploads carry the same base64 body as create: use the generous GFS
   // upload deadline instead of the 60s app-wide default.
-  const options = { body, timeoutMs: config.gfsUploadTimeoutMs } as {
+  const options = {
+    body,
+    timeoutMs: editor?.timeoutMs ?? config.gfsUploadTimeoutMs,
+    ...(editor ? { redirect: 'error' as const, observeResponse: editor.observeResponse } : {}),
+  } as {
     token?: string
     body?: unknown
     timeoutMs?: number
     signal?: AbortSignal
+    redirect?: 'error'
+    observeResponse?: (originalRoute: boolean, status: number) => void
   }
   options[TRANSPORT_TOKEN_FIELD] = session
   if (signal) options.signal = signal
   const payload = await transport.requestJson<GfsEnvelope<GfsResourceView>>(
     'PUT',
-    joinUrl(transport.baseUrl, path),
+    editor
+      ? editorRouteUrl(transport.baseUrl.replace(/\/+$/, ''), path)
+      : joinUrl(transport.baseUrl, path),
     options
   )
+  if (
+    editor &&
+    (!payload ||
+      typeof payload !== 'object' ||
+      payload.ok !== true ||
+      !payload.data ||
+      typeof payload.data !== 'object' ||
+      Array.isArray(payload.data))
+  ) {
+    throw new Error('invalid_editor_success_envelope')
+  }
   return unwrap(payload)
 }
 
@@ -439,13 +467,18 @@ export class GfsClient {
   constructor(private readonly transport: GfsTransport) {}
 
   /** Resolve a gfs:// URI to its current resource (validates the URI locally first). */
-  async resolveUri(uri: string, token: string, signal?: AbortSignal): Promise<ResolvedGfsResource> {
+  async resolveUri(
+    uri: string,
+    token: string,
+    signal?: AbortSignal,
+    observeResponse?: (originalRoute: boolean) => void
+  ): Promise<ResolvedGfsResource> {
     parseGfsUri(uri) // fail fast on a malformed URI before a round-trip
     try {
       const payload = await this.transport.requestJson<GfsEnvelope<ResolvedGfsResource>>(
         'GET',
         joinUrl(this.transport.baseUrl, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`),
-        { token, signal }
+        { token, signal, ...(observeResponse ? { observeResponse } : {}) }
       )
       return unwrap(payload)
     } catch (error) {
@@ -737,6 +770,19 @@ export class GfsClient {
     signal?: AbortSignal
   ): Promise<GfsResourceView> {
     return replaceGfsFile(this.transport, input, session, signal)
+  }
+
+  /** Dedicated editor path: no unconditional write, redirects, or renewed timeout. */
+  async replaceEditorFile(
+    input: GfsReplaceInput & { ifMatch: number },
+    session: string,
+    signal: AbortSignal,
+    timeoutMs: number,
+    observeResponse?: (originalRoute: boolean, status: number) => void
+  ): Promise<GfsResourceView> {
+    if (!isEditorIfMatch(input.ifMatch)) throw new Error('invalid_editor_condition')
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('invalid_editor_deadline')
+    return replaceGfsFile(this.transport, input, session, signal, { timeoutMs, observeResponse })
   }
 
   async renameResource(

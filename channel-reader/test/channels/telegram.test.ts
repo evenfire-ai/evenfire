@@ -45,6 +45,7 @@ const mockCfg = vi.hoisted(
 )
 
 const TEST_TOKEN = '123456:AAFtest'
+const WORKFLOW_RUN_ID = '11111111-2222-3333-4444-555555555555'
 const PROVIDER_TARGET = {
   hostRef: 'agent-a',
   communicationChannelNamespace: 'channels',
@@ -105,8 +106,8 @@ beforeEach(() => {
 // ── Helpers ──
 
 function getMessageHandler(bot: { on: ReturnType<typeof vi.fn> }) {
-  const call = bot.on.mock.calls.find((c: unknown[]) => c[0] === 'message:text')
-  if (!call) throw new Error('message:text handler not registered on bot')
+  const call = bot.on.mock.calls.find((c: unknown[]) => c[0] === 'message')
+  if (!call) throw new Error('message handler not registered on bot')
   return call[1] as (ctx: unknown) => void
 }
 
@@ -196,12 +197,12 @@ describe('TelegramAdapter — connect()', () => {
     })
   })
 
-  it('registers a message:text handler on the bot', async () => {
+  it('registers a message handler on the bot', async () => {
     const adapter = new TelegramAdapter()
     await adapter.connect({ telegramBotToken: TEST_TOKEN })
 
     const bot = grammy.instances[0]!
-    expect(bot.on).toHaveBeenCalledWith('message:text', expect.any(Function))
+    expect(bot.on).toHaveBeenCalledWith('message', expect.any(Function))
   })
 
   it('registers a callback_query:data handler on the bot', async () => {
@@ -490,7 +491,7 @@ describe('TelegramAdapter — fetchMessages()', () => {
     expect(messages).toHaveLength(1)
   })
 
-  it('with replyOnlyWhenMentioned, /approve bypasses mention requirement', async () => {
+  it('with replyOnlyWhenMentioned, a bare /approve in a group is kept and marked as not addressed', async () => {
     const adapter = new TelegramAdapter()
     await adapter.connect({ telegramBotToken: TEST_TOKEN })
 
@@ -516,6 +517,8 @@ describe('TelegramAdapter — fetchMessages()', () => {
       telegramOptions('group', { replyOnlyWhenMentioned: true })
     )
     expect(messages).toHaveLength(1)
+    expect(messages[0]!.content).toBe('/approve')
+    expect(messages[0]!.mentionedTargetBot).toBe(false)
   })
 
   it('with replyOnlyWhenMentioned, drops group messages when bot id is not available', async () => {
@@ -699,7 +702,7 @@ describe('TelegramAdapter — fetchMessages()', () => {
     expect(messages).toHaveLength(1)
   })
 
-  it('with replyOnlyWhenMentioned, /approve always and /deny bypass in group', async () => {
+  it('with replyOnlyWhenMentioned, a bare /approve always and a bare /deny in a group are kept', async () => {
     const adapter = new TelegramAdapter()
     await adapter.connect({ telegramBotToken: TEST_TOKEN })
     const bot = grammy.instances[0]!
@@ -1246,6 +1249,63 @@ describe('TelegramAdapter — fetchMessages()', () => {
     })
   })
 
+  it('answers a failed workflow result download with a fixed text and logs the cause', async () => {
+    const hostMessage = 'storage backend refused artifact 42'
+    const downloadWorkflowResultByRun = vi.fn(async () => ({
+      success: false,
+      error: {
+        code: 'WORKFLOW_RESULT_UNAVAILABLE',
+        message: hostMessage,
+        retryable: true,
+        provider: 'unknown',
+      },
+    }))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter({
+        confirmTelegramChallenge: vi.fn(),
+        downloadWorkflowResultByRun,
+      })
+      await adapter.connect({ telegramBotToken: TEST_TOKEN })
+      const bot = grammy.instances[0]!
+      await adapter.fetchMessages('111222', new Set(['123456']), telegramOptions('group'))
+
+      await getCallbackHandler(bot)(
+        makeCallbackCtx({
+          senderId: '123456',
+          data: telegramWorkflowResultCallbackData(WORKFLOW_RUN_ID)!,
+          chatId: '111222',
+          chatType: 'group',
+          messageId: 80,
+        })
+      )
+
+      await vi.waitFor(() => expect(bot.api.sendMessage).toHaveBeenCalled())
+      expect(bot.api.sendMessage.mock.calls).toEqual([
+        [
+          '111222',
+          'Workflow result could not be downloaded.',
+          expect.objectContaining({ reply_to_message_id: 80 }),
+        ],
+      ])
+      const logged = warn.mock.calls
+        .map(([line]) => String(line))
+        .filter(line => line.includes('workflow_result_download_failed'))
+        .map(line => JSON.parse(line))
+      expect(logged).toEqual([
+        expect.objectContaining({
+          level: 'warn',
+          message: hostMessage,
+          errorCode: 'WORKFLOW_RESULT_UNAVAILABLE',
+          retryable: true,
+          workflowRunId: WORKFLOW_RUN_ID,
+        }),
+      ])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
   it('does not enqueue legacy workflow result callbacks without a workflow run', async () => {
     const downloadWorkflowResultByRun = vi.fn()
     const adapter = new TelegramAdapter({
@@ -1494,9 +1554,318 @@ describe('TelegramAdapter — sendMessage()', () => {
 
 // ── channelType ──
 
+describe('TelegramAdapter — canDeliver()', () => {
+  it('is true only while a bot is connected', async () => {
+    const adapter = new TelegramAdapter()
+    expect(adapter.canDeliver()).toBe(false)
+
+    await adapter.connect({ telegramBotToken: undefined })
+    expect(adapter.canDeliver()).toBe(false)
+
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    expect(adapter.canDeliver()).toBe(true)
+
+    await adapter.disconnect()
+    expect(adapter.canDeliver()).toBe(false)
+  })
+
+  it('is false before polling starts and after polling fails', async () => {
+    const { Bot } = await import('grammy')
+    let reportStart!: () => void
+    let failPolling!: (err: Error) => void
+    vi.mocked(Bot).mockImplementationOnce(function () {
+      return {
+        on: vi.fn(),
+        catch: vi.fn(),
+        start: vi.fn(
+          (opts: { onStart: (info: { username: string; id: number }) => void }) =>
+            new Promise<void>((_resolve, reject) => {
+              reportStart = () => opts.onStart({ username: 'test_bot', id: 888001 })
+              failPolling = reject
+            })
+        ),
+        stop: vi.fn(),
+        api: {},
+      } as never
+    })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter()
+      const connecting = adapter.connect({ telegramBotToken: TEST_TOKEN })
+      expect(adapter.canDeliver()).toBe(false)
+
+      reportStart()
+      await connecting
+      expect(adapter.canDeliver()).toBe(true)
+
+      failPolling(new Error('409: terminated by other getUpdates request'))
+      await vi.waitFor(() => expect(adapter.canDeliver()).toBe(false))
+    } finally {
+      error.mockRestore()
+    }
+  })
+})
+
+describe('TelegramAdapter — dropChats()', () => {
+  const SENDER = '123456'
+  const DROPPED = '-1001'
+  const KEPT = '-1002'
+  const PRIMED = '-1003'
+
+  async function connectedAdapter() {
+    const confirmTelegramChallenge = vi.fn(async () => ({
+      ok: true as const,
+      accountId: 'account-1',
+      userEmail: 'user@example.com',
+    }))
+    const adapter = new TelegramAdapter({ confirmTelegramChallenge } as never)
+    await adapter.connect({ telegramBotToken: TEST_TOKEN, providerTarget: PROVIDER_TARGET })
+    const bot = grammy.instances[0]!
+    const receive = getMessageHandler(bot)
+    const poll = async (chatId: string, overrides: Record<string, unknown> = {}) =>
+      (
+        await adapter.fetchMessages(
+          chatId,
+          new Set([SENDER]),
+          telegramOptions('supergroup', overrides)
+        )
+      ).map(message => message.content)
+    const say = (chatId: string, text: string) =>
+      receive(makeCtx({ senderId: SENDER, chatId, chatType: 'supergroup', text }))
+    const verify = async (chatId: string) => {
+      const repliesBefore = bot.api.sendMessage.mock.calls.length
+      say(chatId, '/verify 123456')
+      await vi.waitFor(() =>
+        expect(bot.api.sendMessage.mock.calls.length).toBeGreaterThan(repliesBefore)
+      )
+      expect(confirmTelegramChallenge).toHaveBeenCalled()
+      // The chat is primed in the continuation of the reply.
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    }
+    return { adapter, receive, poll, say, verify }
+  }
+
+  it('forgets a dropped chat and keeps another chat of the bot and a primed chat', async () => {
+    const { adapter, poll, say, verify } = await connectedAdapter()
+    await poll(DROPPED)
+    await poll(KEPT)
+    await verify(PRIMED)
+    say(DROPPED, 'buffered in the dropped chat')
+    say(KEPT, 'buffered in the kept chat')
+    say(PRIMED, 'buffered in the primed chat')
+
+    adapter.dropChats([DROPPED])
+    say(DROPPED, 'sent after the drop')
+    say(KEPT, 'sent after the drop')
+    say(PRIMED, 'sent after the drop')
+
+    expect(await poll(DROPPED)).toEqual([])
+    expect(await poll(KEPT)).toEqual(['buffered in the kept chat', 'sent after the drop'])
+    expect(await poll(PRIMED)).toEqual(['buffered in the primed chat', 'sent after the drop'])
+  })
+
+  it('cancels the open album of a dropped chat and delivers the album of a kept one', async () => {
+    const { adapter, receive, poll } = await connectedAdapter()
+    await poll(DROPPED)
+    await poll(KEPT)
+    vi.useFakeTimers()
+    try {
+      const albumItem = (chatId: string, caption: string) => {
+        const ctx = makeCtx({ senderId: SENDER, chatId, chatType: 'supergroup' })
+        receive({
+          ...ctx,
+          message: {
+            ...ctx.message,
+            text: undefined,
+            caption,
+            media_group_id: `album-${chatId}`,
+            photo: [{ file_id: `photo-${chatId}`, width: 10, height: 10 }],
+          },
+        })
+      }
+      albumItem(DROPPED, 'album of the dropped chat')
+      albumItem(KEPT, 'album of the kept chat')
+      expect(vi.getTimerCount()).toBe(2)
+
+      adapter.dropChats([DROPPED])
+      expect(vi.getTimerCount()).toBe(1)
+      // The chat is listed again before the album would have been flushed.
+      expect(await poll(DROPPED)).toEqual([])
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(await poll(DROPPED)).toEqual([])
+      expect(await poll(KEPT)).toEqual(['album of the kept chat'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not apply the old mention setting when a dropped chat is verified again', async () => {
+    const { adapter, poll, say, verify } = await connectedAdapter()
+    await poll(DROPPED, { replyOnlyWhenMentioned: true })
+    say(DROPPED, 'no mention before the drop')
+    expect(await poll(DROPPED, { replyOnlyWhenMentioned: true })).toEqual([])
+
+    adapter.dropChats([DROPPED])
+    await verify(DROPPED)
+    say(DROPPED, 'no mention after the verification')
+    expect(await poll(DROPPED)).toEqual(['no mention after the verification'])
+  })
+})
+
 describe('TelegramAdapter — channelType', () => {
   it('reports channelType as telegram', () => {
     const adapter = new TelegramAdapter()
     expect(adapter.channelType).toBe('telegram')
+  })
+})
+
+// ── editMessage / sendMessage failure contract (X18, S53) ──
+
+describe('TelegramAdapter — edit and send failure contract', () => {
+  async function connectedWithEdit(editMessageText: ReturnType<typeof vi.fn>) {
+    const adapter = new TelegramAdapter()
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    const bot = grammy.instances[0]!
+    ;(bot.api as typeof bot.api & { editMessageText: typeof editMessageText }).editMessageText =
+      editMessageText
+    return adapter
+  }
+
+  function loggedLines(spy: { mock: { calls: unknown[][] } }): Array<Record<string, unknown>> {
+    return spy.mock.calls
+      .map(call => {
+        try {
+          return JSON.parse(String(call[0])) as Record<string, unknown>
+        } catch {
+          return null
+        }
+      })
+      .filter((line): line is Record<string, unknown> => line !== null)
+  }
+
+  it.each([
+    [
+      'a 429 error',
+      Object.assign(new Error('Too Many Requests: retry after 5'), { error_code: 429 }),
+    ],
+    ['a network error', new Error('Network request for editMessageText failed')],
+  ])('editMessage rethrows a provider error (%s)', async (_label, providerError) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const editMessageText = vi.fn().mockRejectedValue(providerError)
+      const adapter = await connectedWithEdit(editMessageText)
+
+      await expect(
+        adapter.editMessage('111222', '77', 'Approval needed', { runId: 'task-1' })
+      ).rejects.toBe(providerError)
+
+      expect(editMessageText).toHaveBeenCalledTimes(1)
+      const failures = loggedLines(errorSpy).filter(line => line.msg === 'telegram_edit_failed')
+      expect(failures).toHaveLength(1)
+      expect(failures[0]).toMatchObject({ messageId: '77', message: providerError.message })
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('message is not modified stays silent', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const editMessageText = vi
+        .fn()
+        .mockRejectedValue(
+          new Error("Call to 'editMessageText' failed! (400: Bad Request: message is not modified)")
+        )
+      const adapter = await connectedWithEdit(editMessageText)
+
+      await expect(
+        adapter.editMessage('111222', '77', 'Same text', { runId: 'task-1' })
+      ).resolves.toBeUndefined()
+
+      expect(editMessageText).toHaveBeenCalledTimes(1)
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('a null bot throws telegram_not_connected when runId is set', async () => {
+    const adapter = new TelegramAdapter()
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    expect(grammy.instances).toHaveLength(1)
+    await adapter.disconnect()
+    expect(grammy.instances[0]!.stop).toHaveBeenCalledTimes(1)
+
+    await expect(
+      adapter.editMessage('111222', '77', 'Approval needed', { runId: 'task-1' })
+    ).rejects.toThrow('telegram_not_connected')
+    await expect(
+      adapter.sendMessage('111222', 'Sorry', undefined, undefined, { runId: 'task-1' })
+    ).rejects.toThrow('telegram_not_connected')
+    expect(grammy.instances[0]!.api.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('a null bot without runId keeps its behaviour', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter()
+
+      await expect(adapter.sendMessage('111222', 'Should not send')).resolves.toBeUndefined()
+      await expect(adapter.editMessage('111222', '77', 'Text')).resolves.toBeUndefined()
+
+      expect(warnSpy).toHaveBeenCalledWith('[Telegram] Bot not connected, cannot send message')
+      expect(grammy.instances).toHaveLength(0)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+})
+
+// ── receive log (P05) ──
+
+describe('TelegramAdapter — receive log', () => {
+  it('T-P05-1: logs ids and the text length of a received message, never its text or the username', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter()
+      await adapter.connect({ telegramBotToken: TEST_TOKEN })
+      const handler = getMessageHandler(grammy.instances[0]!)
+      await adapter.fetchMessages('111222', new Set(['123456']), telegramOptions())
+
+      const text = 'fixture message marker: example private words'
+      const username = 'fixture_example_username'
+      handler({
+        from: { id: 123456, username },
+        message: { text, message_id: 42, date: Math.floor(Date.now() / 1000) },
+        chat: { id: 111222, type: 'private' },
+      })
+
+      const lines = logSpy.mock.calls.map(call => call.map(arg => String(arg)).join(' '))
+      expect(lines.filter(line => line.includes('fixture message marker'))).toEqual([])
+      expect(lines.filter(line => line.includes(username))).toEqual([])
+
+      const received = lines
+        .filter(line => line.startsWith('{'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+        .filter(entry => entry.msg === 'telegram_message_received')
+      expect(received).toEqual([
+        {
+          level: 'info',
+          msg: 'telegram_message_received',
+          chatId: '111222',
+          chatType: 'private',
+          senderId: '123456',
+          textLength: text.length,
+          attachmentCount: 0,
+        },
+      ])
+
+      // Witness: the message itself went through the receive path.
+      const messages = await adapter.fetchMessages('111222', new Set(['123456']), telegramOptions())
+      expect(messages.map(m => m.content)).toEqual([text])
+    } finally {
+      logSpy.mockRestore()
+    }
   })
 })

@@ -420,6 +420,70 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
     await expect(memberships(String(accepted.data.userId))).resolves.toHaveLength(1)
   })
 
+  // #1541: the unlocked first read sees a pending invitation, so the acceptance inserts the
+  // invitee and its profile, then queues on the invitation row lock. A revocation that
+  // commits first is refused on the locked row, and that refusal must not commit the user
+  // or profile rows inserted for it.
+  it.each([
+    [
+      'by id (control-admin completion)',
+      (fixture: InvitationFixture) => acceptInvitationById(fixture.email, fixture.id),
+    ],
+    [
+      'by token (member Accept)',
+      (fixture: InvitationFixture) =>
+        acceptInvitationForEmail(fixture.email, fixture.token, fixture.id),
+    ],
+  ])(
+    'a revocation that wins the invitation lock leaves no invitee user behind, %s',
+    async (_label, accept) => {
+      const invitation = await createInvitation({ label: 'refused-after-insert' })
+      const barrier = await holder.pool.connect()
+      let committed = false
+      let accepting: Promise<unknown> | undefined
+      try {
+        await barrier.query('BEGIN')
+        await barrier.query(`SELECT id FROM invitations WHERE id = $1 FOR UPDATE`, [invitation.id])
+        accepting = accept(invitation)
+        const deadline = Date.now() + 5_000
+        for (;;) {
+          const waiting = await holder.pool.query<{ n: number }>(
+            `SELECT count(*)::int AS n
+               FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND wait_event_type = 'Lock'
+                AND query LIKE '%FOR UPDATE OF i%'`
+          )
+          if (waiting.rows[0]!.n >= 1) break
+          if (Date.now() > deadline)
+            throw new Error('acceptance never queued on the invitation row')
+          await new Promise(resolve => setTimeout(resolve, 20))
+        }
+        // The invitee was inserted before the acceptance queued (not yet committed).
+        await barrier.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [
+          invitation.id,
+        ])
+        await barrier.query('COMMIT')
+        committed = true
+      } finally {
+        barrier.release(!committed)
+      }
+
+      // Liveness: the refusal decided on the locked invitation row was reached.
+      await expect(accepting).resolves.toEqual({ error: 'not_pending' })
+      await expect(invitationUserCount(invitation.email)).resolves.toBe(0)
+      const profiles = await holder.pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM profiles p JOIN users u ON u.id = p.user_id WHERE u.email = $1`,
+        [invitation.email]
+      )
+      expect(profiles.rows[0]!.n).toBe(0)
+      await expect(invitationState(invitation.id)).resolves.toMatchObject({
+        status: 'revoked',
+        accepted_user_id: null,
+      })
+    }
+  )
+
   it('refuses a password-reset invitation until its purpose is a member invitation', async () => {
     const invitation = await createInvitation({
       label: 'password-reset-purpose',

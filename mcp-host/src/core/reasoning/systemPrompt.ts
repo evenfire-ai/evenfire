@@ -87,6 +87,14 @@ export interface BuilderInput {
    * load-bearing for correctness.
    */
   memoryGuidance: string
+  /**
+   * When to start helpers (`HELPERS_TEXT`). Empty or absent unless
+   * `clerum__spawn_agent` is in the turn's tool list; absent gives the same
+   * `context` tier, byte for byte, as a prompt built without it. Part of the
+   * executor's cache identity, so a Host switch change rebuilds the parts on
+   * the next turn.
+   */
+  helpersGuidance?: string
 }
 
 export interface IdentityFiles {

@@ -22,19 +22,24 @@ describe('SlackAdapter.sendEphemeral', () => {
     )
   })
 
-  it('resolves without throwing when Slack rejects the post', async () => {
+  it('rejects with the Slack error when Slack rejects the post', async () => {
+    const refusal = Object.assign(new Error('An API error occurred: user_not_in_channel'), {
+      code: 'slack_webapi_platform_error',
+      data: { ok: false, error: 'user_not_in_channel' },
+    })
     const postEphemeral = vi.fn(async () => {
-      throw new Error('user_not_in_channel')
+      throw refusal
     })
     const adapter = new SlackAdapter()
     // @ts-expect-error test seam
     adapter.client = { chat: { postEphemeral } }
 
-    await expect(adapter.sendEphemeral('C1', 'U1', 'hello')).resolves.toBeUndefined()
+    await expect(adapter.sendEphemeral('C1', 'U1', 'hello')).rejects.toBe(refusal)
+    expect(postEphemeral).toHaveBeenCalledTimes(1)
   })
 
-  it('is a no-op when the adapter is not connected', async () => {
+  it('rejects when the adapter is not connected', async () => {
     const adapter = new SlackAdapter()
-    await expect(adapter.sendEphemeral('C1', 'U1', 'hello')).resolves.toBeUndefined()
+    await expect(adapter.sendEphemeral('C1', 'U1', 'hello')).rejects.toThrow('slack_not_connected')
   })
 })

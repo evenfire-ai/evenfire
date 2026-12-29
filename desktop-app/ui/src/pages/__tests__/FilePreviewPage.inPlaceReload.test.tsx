@@ -83,6 +83,11 @@ async function imageDownload(seed: number): Promise<Download> {
   return downloadResult(resolvedFile('notes', 'diagram.png', { gfsUri: URI, bytes: 3 }), bytes)
 }
 
+async function videoDownload(seed: number): Promise<Download> {
+  const bytes = new Uint8Array([seed, seed, seed]).buffer as ArrayBuffer
+  return downloadResult(resolvedFile('notes', 'clip.mp4', { gfsUri: URI, bytes: 3 }), bytes)
+}
+
 const queryClients: QueryClient[] = []
 
 function renderPage(initial: Partial<FilePreviewPageProps>) {
@@ -223,7 +228,7 @@ describe('FilePreviewPage in-place reload', () => {
     )
   })
 
-  it('remounts the body on a manual refresh', async () => {
+  it('refreshes the body in place on a manual refresh', async () => {
     const { pending } = stubGfs()
     const titlebar = document.createElement('div')
     document.body.appendChild(titlebar)
@@ -233,11 +238,60 @@ describe('FilePreviewPage in-place reload', () => {
 
     fireEvent.click(within(titlebar).getByRole('button', { name: 'Refresh' }))
 
-    expect(await screen.findByText('Loading preview…')).toBeTruthy()
-    expect(screen.queryByRole('heading', { name: 'Version 3', level: 1 })).toBeNull()
+    expect(screen.getByRole('heading', { name: 'Version 3', level: 1 })).toBeTruthy()
     await waitFor(() => expect(pending).toHaveLength(2))
     await act(async () => pending[1]!.resolve(await markdownDownload('# Version 4')))
     expect(await screen.findByRole('heading', { name: 'Version 4', level: 1 })).toBeTruthy()
+    titlebar.remove()
+  })
+
+  it.each([
+    {
+      fileKind: 'image' as const,
+      fileName: 'diagram.png',
+      mimeType: 'image/png',
+      download: imageDownload,
+      shown: () => screen.getByAltText('Preview of diagram.png'),
+    },
+    {
+      fileKind: 'video' as const,
+      fileName: 'clip.mp4',
+      mimeType: 'video/mp4',
+      download: videoDownload,
+      shown: () => screen.getByLabelText('Video preview of clip.mp4'),
+    },
+  ])('downloads the current $fileKind again after manual Refresh', async scenario => {
+    const { pending, downloadPreview } = stubGfs()
+    const titlebar = document.createElement('div')
+    document.body.appendChild(titlebar)
+    const view = renderPage({
+      fileName: scenario.fileName,
+      fileKind: scenario.fileKind,
+      mimeType: scenario.mimeType,
+      byteLength: 3,
+      reloadVersion: 3,
+      titlebarLeadingTarget: titlebar,
+    })
+
+    await act(async () => pending[0]!.resolve(await scenario.download(3)))
+    await waitFor(() => expect(scenario.shown()).toBeTruthy())
+    const initialUrl = scenario.shown().getAttribute('src')
+    expect(initialUrl).toBe('blob:gfs-preview-1')
+
+    fireEvent.click(within(titlebar).getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(downloadPreview).toHaveBeenCalledTimes(2))
+    expect(
+      screen.queryByRole(scenario.fileKind === 'image' ? 'img' : 'video', {
+        name:
+          scenario.fileKind === 'image'
+            ? `Preview of ${scenario.fileName}`
+            : `Video preview of ${scenario.fileName}`,
+      })
+    ).toBeNull()
+
+    await act(async () => pending[1]!.resolve(await scenario.download(4)))
+    await waitFor(() => expect(scenario.shown().getAttribute('src')).toBe('blob:gfs-preview-2'))
+    view.unmount()
     titlebar.remove()
   })
 })

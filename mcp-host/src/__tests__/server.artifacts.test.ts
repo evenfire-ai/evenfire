@@ -279,6 +279,26 @@ describe('RPCServer runtime artifact routes', () => {
     }
   })
 
+  it('redacts a secret value that a JSON artifact holds only escaped', async () => {
+    outputDir = makeOutputDir()
+    const value = 'fixture"pa\\ss-7781'
+    const file = JSON.stringify({ token: value })
+    expect(file).not.toContain(value)
+    fs.writeFileSync(path.join(outputDir, 'settings.json'), file)
+    const { server, baseUrl } = await startServer(outputDir, [{ name: 'API_TOKEN', value }])
+
+    try {
+      const res = await fetch(`${baseUrl}/v1/runtime/artifacts/settings.json/download`, {
+        headers: rpcEdgeHeaders,
+      })
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('{"token":"[REDACTED:API_TOKEN]"}')
+      expect(res.headers.get('x-clerum-redaction')).toBe('applied')
+    } finally {
+      await server.stop()
+    }
+  })
+
   it('does not expose chat runtime artifact endpoints from workflow-mode mcp-host pods', async () => {
     outputDir = makeOutputDir()
     fs.writeFileSync(path.join(outputDir, 'report.md'), '# workflow output\n')

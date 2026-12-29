@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import { initDb, pool } from '../src/db.js'
 import { adminDeleteTeam } from '../src/services/directory/teams.js'
-import { adminDeleteUser, listUsers, retireDesktopUser } from '../src/services/directory/users.js'
+import { listUsers, retireDesktopUser } from '../src/services/directory/users.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
@@ -269,23 +269,5 @@ describeRealPostgres('OIDC-linked member retirement on real PostgreSQL', () => {
     expect(await listUsers(await emailOf(activeId))).toEqual([
       expect.objectContaining({ id: activeId, lifecycleState: 'active' }),
     ])
-  })
-
-  it('refuses adminDeleteUser for a linked member', async () => {
-    const userId = await seedLinkedUser('linked-admin-delete')
-
-    await expect(adminDeleteUser(userId)).resolves.toEqual({ error: 'linked_identity' })
-
-    const user = await testPool.query(`SELECT 1 FROM users WHERE id = $1::uuid`, [userId])
-    expect(user.rowCount).toBe(1)
-  })
-
-  it('still hard-deletes an unlinked member through adminDeleteUser', async () => {
-    const userId = await seedUser('unlinked-admin-delete')
-
-    await expect(adminDeleteUser(userId)).resolves.toEqual({ ok: true, id: userId })
-
-    const user = await testPool.query(`SELECT 1 FROM users WHERE id = $1::uuid`, [userId])
-    expect(user.rowCount).toBe(0)
   })
 })

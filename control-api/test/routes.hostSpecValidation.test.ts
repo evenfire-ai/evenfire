@@ -938,6 +938,74 @@ describe('validateHostSpec', () => {
       })
     })
 
+    // The approval object itself is strict too: the CRD would prune an unknown
+    // key on write, and an absent modeCeiling reads allow_all for Telegram, Slack
+    // and Teams sessions in mcp-host.
+    it('rejects an unknown key on spec.approval', async () => {
+      const res = await validateHostSpec({ approval: { modeCieling: 'manual' } }, deps())
+      expect(res).toEqual({
+        errors: [{ field: 'spec.approval', message: expect.stringContaining('modeCieling') }],
+      })
+    })
+
+    it('accepts each known top-level key', async () => {
+      const spec = {
+        approval: {
+          defaultPolicy: 'designated_approvers',
+          modeCeiling: 'auto',
+          shellClassifierModel: 'gpt-5.5',
+          channels: { telegram: { enabled: true, approvers: ['user-1'], allowModeChange: true } },
+          tools: { shell_exec: true, file_read: false },
+        },
+      }
+      expect(await validateHostSpec(spec, deps())).toBeNull()
+      expect(Object.keys(spec.approval).sort()).toEqual([
+        'channels',
+        'defaultPolicy',
+        'modeCeiling',
+        'shellClassifierModel',
+        'tools',
+      ])
+    })
+
+    it('reports an unknown approval key and a lifecycle error together', async () => {
+      const res = await validateHostSpec(
+        { approval: { modeCieling: 'manual' }, lifecycle: { stateless: 'yes' } },
+        deps()
+      )
+      expect(res).not.toBeNull()
+      expect(res!.errors).toHaveLength(2)
+      expect(res!.errors).toEqual(
+        expect.arrayContaining([
+          { field: 'spec.approval', message: expect.stringContaining('modeCieling') },
+          expect.objectContaining({ field: 'spec.lifecycle.stateless' }),
+        ])
+      )
+    })
+
+    it.each([29, 901, 30.5, '300'])('rejects spec.subAgents.helperTimeoutSeconds = %p', async v => {
+      const res = await validateHostSpec(
+        { subAgents: { enabled: true, helperTimeoutSeconds: v } },
+        deps()
+      )
+      expect(res?.errors[0].field).toBe('spec.subAgents.helperTimeoutSeconds')
+    })
+
+    it('accepts a valid spec.subAgents block', async () => {
+      expect(
+        await validateHostSpec(
+          { subAgents: { enabled: true, helperTimeoutSeconds: 120, helperApprovalCards: true } },
+          deps()
+        )
+      ).toBeNull()
+    })
+
+    it('rejects an unknown spec.subAgents key', async () => {
+      const res = await validateHostSpec({ subAgents: { enabled: true, helpers: 3 } }, deps())
+      expect(res?.errors[0].field).toBe('spec.subAgents')
+      expect(res?.errors[0].message).toContain('helpers')
+    })
+
     it('rejects a non-boolean allowModeChange', async () => {
       const res = await validateHostSpec(
         { approval: { channels: { teams: { allowModeChange: 'false' } } } },

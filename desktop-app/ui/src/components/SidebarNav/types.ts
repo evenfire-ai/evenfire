@@ -1,3 +1,4 @@
+import type { GfsBrowserChild } from '@hooks/domain/useGfsBrowserController'
 import type { SidebarResizeControls } from '@hooks/useSidebarResize'
 import type { GfsPreviewResource } from '@lib/gfsPreview'
 import type { ActiveSandboxUiApp, NavItem, Tone } from '@/uiTypes'
@@ -19,12 +20,15 @@ export type SidebarNavProps = {
   onOpenSandboxUiApp: (app: ActiveSandboxUiApp) => void
   onSettingsMenuOpenChange?: (open: boolean) => void
   onSelect: (item: NavItem) => void
+  /** Open the All sessions tab with every agent's sessions ("Show all"). */
+  onShowAllSessions: () => void
   /** Open (or focus) a files tab at a folder's gfsUri — the file explorer's
    *  double-click / Enter action on a folder. */
   onOpenFilesSection: (gfsUri: string) => void
   /** Open (or focus) a preview tab — the file explorer's single-click / Enter
    *  action on a previewable file. */
   onOpenPreviewSection: (preview: GfsPreviewResource) => void
+  onEditFile?: (resource: GfsBrowserChild) => void
   /** Transient feedback for the file explorer's download fallback. */
   pushToast: (message: string, tone: Tone) => void
   /** The file explorer's expanded, rendered folders as gfs:// URIs, in screen order. */

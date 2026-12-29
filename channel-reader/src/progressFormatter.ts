@@ -1,4 +1,4 @@
-import type { ProgressStep } from './types'
+import type { Message, ProgressStep } from './types'
 
 const MAX_MESSAGE_LENGTH = 4096
 
@@ -83,8 +83,17 @@ export function formatProgressUpdate(steps: ProgressStep[]): string {
   return lines.join('\n')
 }
 
-export function formatFinalMessage(steps: ProgressStep[], response: string): string {
-  if (steps.length === 0) return response
+/**
+ * The text a run ends with. Teams and Telegram get a line above it that sums up
+ * the tools used, and the whole is cut to one message. Slack gets the response
+ * alone and whole: it is sent in pieces, and the first one starts with the answer.
+ */
+export function formatFinalMessage(
+  channelType: Message['channelType'],
+  steps: ProgressStep[],
+  response: string
+): string {
+  if (channelType === 'slack' || steps.length === 0) return response
 
   const errorCount = steps.filter(s => s.state === 'error').length
   const totalDuration = steps.reduce((sum, s) => sum + (s.durationMs ?? 0), 0)
@@ -93,7 +102,6 @@ export function formatFinalMessage(steps: ProgressStep[], response: string): str
 
   const summary = `${icon} ${steps.length} tool${steps.length > 1 ? 's' : ''} used · ${toolNames} · ${formatDuration(totalDuration)}`
   const full = `${summary}\n\n${response}`
-
   if (full.length <= MAX_MESSAGE_LENGTH) return full
 
   if (response.length > MAX_MESSAGE_LENGTH - 4) {

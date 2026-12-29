@@ -1,16 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
-import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import { confirmTelegramProviderEventChallenge } from '../src/services/workflowApprovalMediumTelegramProviderEventService.js'
 import {
   addTelegramTargetAssociation,
   removeTelegramTargetAssociation,
 } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
-import {
-  TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-  listTelegramApprovalTargets,
-} from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
+import { listTelegramApprovalTargets } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
 import { MockGateway } from './mockGateway.js'
 
 vi.mock('../src/db.js', () => ({
@@ -60,16 +56,8 @@ function seedFinalChallengeExpiredMocks(targetId: string) {
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash: createChallengeCodeHash({
-      userId: 'user-1',
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code: '123456',
-      saltHex: 'abcd'.repeat(8),
-    }),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
   mockedQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 } as never)
   const txQuery = vi.fn()
@@ -86,16 +74,8 @@ function seedFinalChallengeConsumedMocks(targetId: string, verifiedAfterConsumpt
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash: createChallengeCodeHash({
-      userId: 'user-1',
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code: '123456',
-      saltHex: 'abcd'.repeat(8),
-    }),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
   mockedQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 } as never).mockResolvedValueOnce({
     rows: verifiedAfterConsumption ? [{ id: 'account-1' }] : [],
@@ -118,16 +98,8 @@ function seedFinalIdentityAlreadyVerifiedBySameUserMocks(targetId: string) {
     userId: 'user-1',
     userEmail: 'user@example.com',
     targetId,
-    codeHash: createChallengeCodeHash({
-      userId: 'user-1',
-      medium: 'telegram',
-      providerUserId: TELEGRAM_PROVIDER_EVENT_PENDING_USER_ID,
-      code: '123456',
-      saltHex: 'abcd'.repeat(8),
-    }),
     isExpired: false,
     consumedAt: null,
-    attempts: 0,
   }
   mockedQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 } as never)
   const txQuery = vi.fn()
@@ -172,6 +144,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -208,6 +181,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -239,6 +213,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -272,6 +247,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',
@@ -318,6 +294,7 @@ describe('Telegram provider event association rollback', () => {
     await expect(
       confirmTelegramProviderEventChallenge({
         gateway: gateway as never,
+        callerHostRefs: ['agent-a'],
         code: '123456',
         providerUserId: '777',
         providerChannelId: '777',

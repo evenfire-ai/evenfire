@@ -79,7 +79,6 @@ log "Phase 3: ServiceAccounts Exist"
 declare -A SA_MAP=(
   ["control-plane/control-api"]="control-api in control-plane"
   ["mcp-host/mcp-host"]="mcp-host in mcp-host"
-  ["channels/clerum-channel-reader"]="clerum-channel-reader in channels"
 )
 
 for key in "${!SA_MAP[@]}"; do

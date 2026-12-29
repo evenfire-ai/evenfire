@@ -14,6 +14,7 @@ import {
   parseNativeToolPresentation,
 } from './core/orchestration/toolPresentationPolicy'
 import { SHELL_TIMEOUT_CLEANUP_MS } from './core/tools/shellTimeouts'
+import { resolveProfileUiLinkBase } from './internalTools/gfsWebLinks'
 import { ALL_PROVIDERS, type LlmProvider, descriptorFor, isLlmProvider } from './llm/registryCore'
 import { logger } from './logger'
 import type { McpCatalogBootstrapConfig } from './mcp/grantProbe'
@@ -221,6 +222,18 @@ export interface Config {
    *  (CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS, default 30000). An explicitly
    *  set non-positive-integer value fails config load loudly. */
   statelessHeartbeatIntervalMs: number
+  /** Session catalog drain hold ceiling in ms (MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS,
+   *  default 120000): the longest a backlog of unpublished catalog changes keeps a
+   *  stateless host from reporting drained. */
+  sessionCatalogDrainHoldMs: number
+  /** Session catalog rebuild hold ceiling in ms (MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS,
+   *  default 900000): the longest a running rebuild keeps the host from draining,
+   *  counted from the first start of its nonce, and how long it retries transient
+   *  failures. */
+  sessionCatalogRebuildHoldMs: number
+  /** Session catalog rebuild poll cadence in ms (MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS,
+   *  default 60000). */
+  sessionCatalogRebuildPollMs: number
   /** Stage 3 — pod UID from the Kubernetes downward API (CLERUM_POD_UID).
    *  HCC injects it via `fieldRef: metadata.uid` on stateless Hosts; empty
    *  when not injected (StatelessHeartbeat fails loud at construction). */
@@ -247,6 +260,14 @@ export interface Config {
   // Native tool configuration
   nativeTool: NativeToolConfig
 
+  /**
+   * profile-ui origin for EvenDrive web links (MCP_HOST_PROFILE_UI_BASE_URL).
+   * Null when unset, invalid, or local-only without
+   * MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI=true: then no tool result carries a
+   * webLink and the turn context has no link instruction.
+   */
+  profileUiBaseUrl: string | null
+
   // Attachment delivery configuration
   enableResponseAttachments: boolean
   attachmentMaxCount: number
@@ -257,6 +278,17 @@ export interface Config {
    * `server.ts` and rpc-proxy (issue #678).
    */
   attachmentFileMaxBytes: number
+  /**
+   * Issue #1640 — maximum raw bytes accepted on
+   * `POST /v1/runtime/channel-attachments/ingest`. Defaults to
+   * `attachmentFileMaxBytes` (11 MiB) and is configurable up to 20 MiB.
+   */
+  channelAttachmentMaxBytes: number
+  /**
+   * Issue #1640 — retention TTL in hours for PVC-backed channel attachments.
+   * Default 168h (7 days).
+   */
+  channelAttachmentTtlHours: number
   /** Bytes one `clerum__attachment_read` call may return (issue #666). */
   attachmentTextReadMaxBytes: number
   /**
@@ -465,6 +497,36 @@ export function resolveMcpHostRuntimeKind(input: {
 }
 
 /**
+ * Parse MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS, the longest a backlog of
+ * unpublished session catalog changes keeps a stateless host from reporting
+ * drained. Unset or "" is 120 s; anything else must be plain positive digits
+ * that fit a Node timer, or config load fails.
+ */
+export function parseSessionCatalogDrainHoldMs(raw: string | undefined): number {
+  return parseSessionCatalogTimerMs('MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS', raw, 120_000)
+}
+
+/**
+ * Parse a session catalog timer setting (drain hold, rebuild hold, rebuild
+ * poll). Unset or "" is the default; anything else must be plain positive
+ * digits that fit a Node timer, or config load fails.
+ */
+export function parseSessionCatalogTimerMs(
+  name: string,
+  raw: string | undefined,
+  defaultMs: number
+): number {
+  const parsed = plainPositiveIntegerOrDefault(raw, defaultMs)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMER_DELAY_MS) {
+    throw new Error(
+      `[Config] ${name}='${raw}' is not a positive integer ` +
+        `in plain digits of at most ${MAX_TIMER_DELAY_MS}`
+    )
+  }
+  return parsed
+}
+
+/**
  * Stage 3 (stateless-agents) — parse CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS.
  *
  * Fail loud: a set value that is not a positive integer in plain digits
@@ -606,6 +668,9 @@ function buildDevHostConfig(provider?: LlmProvider, modelName?: string): HostSpe
 }
 
 const devMode = getEnvBool('CLERUM_DEV_MODE', false)
+// Read once: the top-level field feeds the turn context, `nativeTool` carries
+// it to the GFS tools.
+const profileUiBaseUrl = resolveProfileUiLinkBase(process.env)
 // Read once: the top-level field documents the limit, `nativeTool` carries it
 // to `clerum__attachment_read` (#666). A page is shipped inline (the tool is
 // spillover-exempt). Its byte ceiling is separate from the measured page and
@@ -621,6 +686,18 @@ const attachmentFileMaxBytes = getExecutionLimit(
   11_534_336,
   false,
   11_534_336
+)
+const channelAttachmentMaxBytes = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_MAX_BYTES',
+  attachmentFileMaxBytes,
+  false,
+  20_971_520
+)
+const channelAttachmentTtlHours = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_TTL_HOURS',
+  168,
+  false,
+  8_760
 )
 const configuredWorkflowEnabled = getEnvBool('CLERUM_WORKFLOW_ENABLED', false)
 const configuredRuntimeKind = resolveMcpHostRuntimeKind({
@@ -1091,7 +1168,9 @@ export const config: Config = {
   // suspended session only blocks its OWN session's next tasks (it frees the
   // global concurrency slot in SessionProcessor), and the durable pending row is
   // still bounded by `pendingApprovalTtlMs` (7d) + the boot-time reaper.
-  agentApprovalTimeout: parseInt(getEnv('CLERUM_APPROVAL_TIMEOUT', '0')!, 10),
+  // Whole ms from 0 to the Node.js timer range; anything else stops the Host at
+  // config load.
+  agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
   pendingApprovalTtlMs:
     parseInt(getEnv('CLERUM_PENDING_APPROVAL_TTL_HOURS', '168')!, 10) * 3600 * 1000, // 7d default
 
@@ -1241,6 +1320,19 @@ export const config: Config = {
   statelessHeartbeatIntervalMs: parseStatelessHeartbeatIntervalMs(
     getEnv('CLERUM_STATELESS_HEARTBEAT_INTERVAL_MS')
   ),
+  sessionCatalogDrainHoldMs: parseSessionCatalogDrainHoldMs(
+    getEnv('MCP_HOST_SESSION_CATALOG_DRAIN_HOLD_MS')
+  ),
+  sessionCatalogRebuildHoldMs: parseSessionCatalogTimerMs(
+    'MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS',
+    getEnv('MCP_HOST_SESSION_CATALOG_REBUILD_HOLD_MS'),
+    900_000
+  ),
+  sessionCatalogRebuildPollMs: parseSessionCatalogTimerMs(
+    'MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS',
+    getEnv('MCP_HOST_SESSION_CATALOG_REBUILD_POLL_MS'),
+    60_000
+  ),
   // Stage 3 — Kubernetes downward API pod UID. Empty when the operator has
   // not injected it; StatelessHeartbeat fails loud at construction when the
   // stateless lifecycle needs it.
@@ -1307,13 +1399,17 @@ export const config: Config = {
     // the cron_manage stateless notice.
     statelessLifecycle: getEnvBool('CLERUM_STATELESS_LIFECYCLE', false),
     attachmentTextReadMaxBytes,
+    profileUiBaseUrl,
   },
+  profileUiBaseUrl,
 
   // Attachment delivery
   enableResponseAttachments: getEnvBool('CLERUM_ENABLE_RESPONSE_ATTACHMENTS', true),
   attachmentMaxCount: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_COUNT', '3')!, 10),
   attachmentMaxBytes: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_BYTES', '52428800')!, 10),
   attachmentFileMaxBytes,
+  channelAttachmentMaxBytes,
+  channelAttachmentTtlHours,
   attachmentTextReadMaxBytes,
   fileReferenceMaxCount: FILE_REFERENCE_MAX_COUNT,
   activityBufferSize: parseInt(getEnv('MCP_HOST_ACTIVITY_BUFFER_SIZE', '1000')!, 10),

@@ -349,4 +349,122 @@ else
   fail 'Plugin Workload SDK Make target still permits global kubectl context fallback'
 fi
 
+# USER_REF is placed in SQL, JSON, sed and grep patterns after it is set. Run the
+# production is_uuid function and the block that sets and checks USER_REF, with
+# the database lookup and the logging stubbed. Fixed-string anchors keep BSD awk
+# and GNU awk on the same lines.
+awk '
+  index($0, "is_uuid()") == 1 { capture = 1 }
+  capture { print }
+  capture && $0 == "}" { exit }
+' "$SCRIPT" >"$TMP_ROOT/is-uuid.sh"
+
+# shellcheck disable=SC2016 # the anchors are literal script text
+awk -v start='USER_REF="${E2E_SDK_USER_REF:-' -v stop='ok "SDK clientNotifications userRef targets' '
+  index($0, start) == 1 { capture = 1 }
+  capture { print }
+  capture && index($0, stop) == 1 { exit }
+' "$SCRIPT" >"$TMP_ROOT/user-ref-block.sh"
+
+if [[ -s "$TMP_ROOT/is-uuid.sh" ]]; then
+  pass 'production script exposes is_uuid'
+else
+  fail 'production script does not expose is_uuid'
+fi
+
+if [[ -s "$TMP_ROOT/user-ref-block.sh" ]]; then
+  pass 'production script exposes the USER_REF block'
+else
+  fail 'production script does not expose the USER_REF block'
+fi
+
+# shellcheck disable=SC2016 # literal script text
+if grep -Fq 'is_uuid "$USER_REF"' "$TMP_ROOT/user-ref-block.sh"; then
+  pass 'the USER_REF block checks the value with is_uuid'
+else
+  fail 'the USER_REF block does not check the value with is_uuid'
+fi
+
+# Arguments: set|unset, the E2E_SDK_USER_REF value, the resolver stub output.
+# Sets user_ref_output and user_ref_status.
+run_user_ref_block() {
+  user_ref_output="$(
+    # shellcheck disable=SC2034 # read by the sourced block
+    E2E_DESKTOP_USER_EMAIL='desktop-user@example.invalid'
+    if [[ "$1" == set ]]; then
+      # shellcheck disable=SC2034 # read by the sourced block
+      E2E_SDK_USER_REF=$2
+    else
+      unset E2E_SDK_USER_REF
+    fi
+    RESOLVER_OUTPUT=$3
+    # shellcheck disable=SC2329 # called by the sourced block
+    resolve_e2e_desktop_user_id() { printf '%s' "$RESOLVER_OUTPUT"; }
+    # shellcheck disable=SC2329 # called by the sourced block
+    ok() { printf 'OK-REACHED\n'; }
+    # shellcheck disable=SC2329 # called by the sourced block
+    fail() { printf 'FAIL-CALLED: %s\n' "$1"; }
+    # shellcheck source=/dev/null
+    source "$TMP_ROOT/is-uuid.sh"
+    # shellcheck source=/dev/null
+    source "$TMP_ROOT/user-ref-block.sh"
+  )"
+  user_ref_status=$?
+}
+
+user_ref_uuid='3f6c2a1e-8b4d-4c7a-9e2f-0d1b5a6c7e8f'
+user_ref_uuid_upper='3F6C2A1E-8B4D-4C7A-9E2F-0D1B5A6C7E8F'
+
+run_user_ref_block set "$user_ref_uuid" ''
+if [[ "$user_ref_status" == 0 && "$user_ref_output" == *OK-REACHED* && "$user_ref_output" != *FAIL-CALLED* ]]; then
+  pass 'U-1 a lowercase UUID userRef runs the block to its last line'
+else
+  fail "U-1 a lowercase UUID userRef did not reach the end of the block (exit $user_ref_status)"
+fi
+
+run_user_ref_block set "$user_ref_uuid_upper" ''
+if [[ "$user_ref_status" == 0 && "$user_ref_output" == *OK-REACHED* && "$user_ref_output" != *FAIL-CALLED* ]]; then
+  pass 'U-2 an uppercase UUID userRef runs the block to its last line'
+else
+  fail "U-2 an uppercase UUID userRef did not reach the end of the block (exit $user_ref_status)"
+fi
+
+user_ref_injection="x' OR '1'='1"
+run_user_ref_block set "$user_ref_injection" ''
+if [[ "$user_ref_status" == 1 && "$user_ref_output" == *FAIL-CALLED* && "$user_ref_output" != *OK-REACHED* &&
+      "$user_ref_output" != *"$user_ref_injection"* ]]; then
+  pass 'U-3 a quoted SQL injection userRef fails before use without printing the value'
+else
+  fail "U-3 a quoted SQL injection userRef was not rejected without printing the value (exit $user_ref_status)"
+fi
+
+run_user_ref_block set "${user_ref_uuid}'; DROP TABLE x; --" ''
+if [[ "$user_ref_status" == 1 && "$user_ref_output" == *FAIL-CALLED* && "$user_ref_output" != *OK-REACHED* ]]; then
+  pass 'U-4 a UUID followed by SQL fails before use'
+else
+  fail "U-4 a UUID followed by SQL was not rejected (exit $user_ref_status)"
+fi
+
+run_user_ref_block set "zz${user_ref_uuid}" ''
+if [[ "$user_ref_status" == 1 && "$user_ref_output" == *FAIL-CALLED* && "$user_ref_output" != *OK-REACHED* ]]; then
+  pass 'U-5 a prefixed UUID fails before use'
+else
+  fail "U-5 a prefixed UUID was not rejected (exit $user_ref_status)"
+fi
+
+run_user_ref_block unset '' ''
+if [[ "$user_ref_status" == 1 && "$user_ref_output" == *'FAIL-CALLED: could not resolve desktop user id'* &&
+      "$user_ref_output" != *OK-REACHED* ]]; then
+  pass 'U-6 an unset userRef with no resolved user fails with the resolve message'
+else
+  fail "U-6 an unset userRef with no resolved user did not fail with the resolve message (exit $user_ref_status)"
+fi
+
+run_user_ref_block set '' "$user_ref_uuid"
+if [[ "$user_ref_status" == 0 && "$user_ref_output" == *OK-REACHED* && "$user_ref_output" != *FAIL-CALLED* ]]; then
+  pass 'U-7 an empty userRef falls back to the resolved UUID'
+else
+  fail "U-7 an empty userRef did not fall back to the resolved UUID (exit $user_ref_status)"
+fi
+
 exit "$FAIL"

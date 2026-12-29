@@ -57,13 +57,20 @@ describe('approval mode writer surfaces', () => {
   it('reads the ceiling from spec.approval, and from the env config only in dev mode', () => {
     const main = sources.find(source => source.rel === 'main.ts')
     expect(main).toBeDefined()
-    expect(main!.text).toContain(
-      'const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval'
+    // The Host publish lives in publishHostPolicies; main.ts must delegate to it.
+    expect(main!.text).toMatch(/publishHostPolicies\(\s*agent,\s*host,/)
+    const publish = sources.find(source => source.rel === 'subAgents/hostConfig.ts')
+    expect(publish).toBeDefined()
+    expect(publish!.text).toContain(
+      'const hostSpec = cfg.devMode ? cfg.approvalConfig : host.spec.approval'
     )
-    expect(main!.text).toContain(
-      'agent.setApprovalConfig(approvalCfg, config.devMode ? config.approvalConfig : undefined)'
+    // A read Host is loaded; before it, only dev mode counts as loaded.
+    expect(publish!.text).toContain('agent.setApprovalConfig(effective, hostSpec, true)')
+    expect(main!.text).toMatch(
+      /agent\.setApprovalConfig\(\s*approvalCfg,\s*config\.devMode \? config\.approvalConfig : undefined,\s*config\.devMode\s*\)/
     )
     expect(main!.text).not.toMatch(/hostSpec\s*=\s*config\.approvalConfig\b/)
+    expect(publish!.text).not.toMatch(/hostSpec\s*=\s*cfg\.approvalConfig\b/)
   })
 
   it('keeps the SQLite worker from computing the ceiling, the cap, or the effective mode', () => {

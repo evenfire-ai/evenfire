@@ -209,6 +209,10 @@ export interface WorkflowConfig {
   pluginWorkloadSdkEnabled?: boolean
   /** Grok subscription master switch (WRC_GROK_SUBSCRIPTION_ENABLED). */
   grokSubscriptionEnabled?: boolean
+  /** profile-ui origin for EvenDrive web links (WRC_PROFILE_UI_BASE_URL). */
+  profileUiBaseUrl?: string
+  /** Lets a loopback profile-ui origin through (WRC_ALLOW_LOOPBACK_PROFILE_UI). */
+  allowLoopbackProfileUi?: boolean
   maxWorkflowSteps: number
   allowedCoordinatorImagePrefixes?: string[]
   requireCoordinatorImageDigest?: boolean

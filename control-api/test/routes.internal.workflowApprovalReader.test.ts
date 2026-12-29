@@ -1,12 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, createHmac } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
+import { config } from '../src/config.js'
 import { encodeSlackTargetId } from '../src/utils/slackTargetId.js'
 import { encodeTeamsTargetId } from '../src/utils/teamsTargetId.js'
+import { type FakeSlackAuthTest, startFakeSlackAuthTest } from './helpers/fakeSlackAuthTest.js'
 import { MockGateway } from './mockGateway.js'
 
 const READER_TOKEN = 'dev-wa-reader-token'
+// The 200 body the Teams target resolve route returns for `seedTeamsTarget`'s
+// defaults. workflow-approval-request-reader's `producerContracts.test.ts` reads
+// the same file, so it must stay the body the route really returns.
+const TEAMS_RESOLVE_BODY_FIXTURE = new URL(
+  './fixtures/teams-resolve-success-body.json',
+  import.meta.url
+)
 
 const mockPoolQuery = vi.fn()
 vi.mock('../src/db.js', () => ({
@@ -81,7 +91,7 @@ async function seedSlackTarget(
       metadata: { name },
       spec: {
         credentialsSecretRef: { name: 'slack-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         slackSettings: {
           replyInThreads: true,
           replyOnlyWhenMentioned: true,
@@ -121,7 +131,7 @@ async function seedTeamsTarget(
       metadata: { name },
       spec: {
         credentialsSecretRef: { name: 'teams-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         ...(overrides.teams ? { teams: overrides.teams } : {}),
         teamsSettings: {
           ...(appId ? { appId } : {}),
@@ -181,6 +191,21 @@ describe('GET /api/v1/internal/workflow-approval-reader/approvals/:id/can-approv
     )
     expect(res.status).toBe(400)
     expect(res.body.error).toBe('unsupported_medium')
+  })
+
+  it('rejects a non-GUID providerDirectoryUserId with 400 before reading the approval, and accepts an absent field', async () => {
+    const invalid = await authedGet(
+      app,
+      `/api/v1/internal/workflow-approval-reader/approvals/${UUID}/can-approve?medium=teams&providerUserId=U123&providerDirectoryUserId=not-a-guid&providerWorkspaceId=T123&providerChannelId=D123&channelAlias=${ALIAS_A}`
+    )
+    expect(invalid.status).toBe(400)
+    expect(invalid.body).toEqual({ error: 'invalid_provider_directory_user_id' })
+    expect(mockPoolQuery).not.toHaveBeenCalled()
+
+    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+    const absent = await authedGet(app, slackCanApproveUrl(ALIAS_A))
+    expect(absent.status).toBe(200)
+    expect(absent.body).toEqual({ canApprove: false, reason: 'approval_not_found' })
   })
 
   it('returns 400 when Slack workspace or channel is missing', async () => {
@@ -253,11 +278,15 @@ describe('GET /api/v1/internal/workflow-approval-reader/approvals/:id/can-approv
 
   it('returns canApprove=true for Slack only when workspace, channel, and alias match', async () => {
     mockPoolQuery.mockResolvedValueOnce({ rows: [{ status: 'pending', isExpired: false }] })
+    // Binding read: a request whose binding has no ref keeps the row check.
+    mockPoolQuery.mockResolvedValueOnce({ rows: [] })
     mockPoolQuery.mockResolvedValueOnce({ rows: [{ communicationChannelRef: REF_A }] })
     const res = await authedGet(app, slackCanApproveUrl(ALIAS_A))
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ canApprove: true })
-    const [, params] = mockPoolQuery.mock.calls[1]!
+    const [, bindingParams] = mockPoolQuery.mock.calls[1]!
+    expect(bindingParams).toEqual([UUID, 'slack'])
+    const [, params] = mockPoolQuery.mock.calls[2]!
     expect(params).toEqual(['slack', 'U123', 'T123', 'D123'])
   })
 })
@@ -326,9 +355,26 @@ describe('Slack target proxy routes', () => {
   let app: ReturnType<typeof createApp>
   let gateway: MockGateway
   let targetId: string
+  // verify-signature with `botIdentity: 'required'` reads the target bot's
+  // identity from Slack auth.test. Tests that stub `fetch` never reach this fake.
+  let slackApi: FakeSlackAuthTest
+  let previousSlackApiRoot: string
+
+  beforeAll(async () => {
+    slackApi = await startFakeSlackAuthTest()
+    previousSlackApiRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = slackApi.baseUrl
+  })
+
+  afterAll(async () => {
+    config.workflowApprovalSlackApiRoot = previousSlackApiRoot
+    await slackApi.close()
+  })
 
   beforeEach(async () => {
     mockPoolQuery.mockReset()
+    slackApi.reset()
+    slackApi.identity('xoxb-test-token', 'T123', 'U0BOTFIXTURE')
     gateway = new MockGateway('channels')
     targetId = await seedSlackTarget(gateway)
     app = createApp(gateway as never)
@@ -346,6 +392,7 @@ describe('Slack target proxy routes', () => {
         rawBodyBase64: rawBody.toString('base64'),
         signature: slackSignature('signing-secret', timestamp, rawBody),
         timestamp,
+        botIdentity: 'required',
       }
     )
 
@@ -353,11 +400,13 @@ describe('Slack target proxy routes', () => {
     expect(res.body).toMatchObject({
       ok: true,
       communicationChannelRef: 'channels/slack-app',
-      hostRef: 'sandbox-recipes/agent-a',
+      hostRef: 'agent-a',
       providerWorkspaceId: 'T123',
       replyInThreads: true,
       replyOnlyWhenMentioned: true,
+      botUserId: 'U0BOTFIXTURE',
     })
+    expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
   })
 
   it('infers the Slack workspace from a signed event when the target has none configured', async () => {
@@ -378,6 +427,7 @@ describe('Slack target proxy routes', () => {
         rawBodyBase64: rawBody.toString('base64'),
         signature: slackSignature('signing-secret', timestamp, rawBody),
         timestamp,
+        botIdentity: 'required',
       }
     )
 
@@ -386,7 +436,9 @@ describe('Slack target proxy routes', () => {
       ok: true,
       communicationChannelRef: 'channels/slack-app-unbound',
       providerWorkspaceId: 'T-INFERRED',
+      botUserId: 'U0BOTFIXTURE',
     })
+    expect(slackApi.requests).toEqual([{ path: '/api/auth.test', token: 'xoxb-test-token' }])
   })
 
   it('updates Slack messages through the stored bot token', async () => {
@@ -419,12 +471,146 @@ describe('Slack target proxy routes', () => {
     const init = fetchMock.mock.calls[0]?.[1] as RequestInit
     const headers = init.headers as Headers
     expect(headers.get('Authorization')).toBe('Bearer xoxb-test-token')
+    // X15: the replaced message keeps the notice marker block.
     expect(JSON.parse(String(init.body))).toEqual({
-      blocks: [],
+      blocks: [
+        {
+          type: 'section',
+          block_id: 'evenfire_notice:approval_decision',
+          text: { type: 'mrkdwn', text: 'agent reply' },
+        },
+      ],
       channel: 'C123',
       text: 'agent reply',
       ts: '1710000000.000002',
     })
+  })
+
+  const slackProxyRoutes = [
+    {
+      route: 'send-message',
+      slackMethod: '/chat.postMessage',
+      error: 'slack_send_failed',
+      body: { channelId: 'C123', text: 'agent reply' },
+    },
+    {
+      route: 'update-message',
+      slackMethod: '/chat.update',
+      error: 'slack_update_failed',
+      body: { channelId: 'C123', messageTs: '1710000000.000002', text: 'agent reply' },
+    },
+  ]
+  const nonObjectBodies = [
+    { kind: 'HTML', contentType: 'text/html', text: '<html><body>Bad gateway</body></html>' },
+    { kind: 'empty', contentType: 'application/json', text: '' },
+    { kind: 'null', contentType: 'application/json', text: 'null' },
+  ]
+
+  function postSlackProxy(route: string, body: unknown) {
+    return authedPost(
+      app,
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        targetId
+      )}/${route}`,
+      body
+    )
+  }
+
+  it.each(
+    slackProxyRoutes.flatMap(proxy => nonObjectBodies.map(answer => ({ ...proxy, ...answer })))
+  )(
+    'a 2xx $kind body that is not a JSON object answers 502 $error with http_200 ($route)',
+    async ({ route, slackMethod, error, body, contentType, text }) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(
+          new Response(text, { status: 200, headers: { 'content-type': contentType } })
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const res = await postSlackProxy(route, body)
+
+      expect(res.status).toBe(502)
+      expect(res.body).toEqual({ error, providerError: 'http_200' })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it.each(slackProxyRoutes)(
+    'a non-2xx HTML answer and a Slack ok:false answer still answer 502 ($route)',
+    async ({ route, slackMethod, error, body }) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response('<html><body>Service Unavailable</body></html>', {
+            status: 503,
+            headers: { 'content-type': 'text/html' },
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: false, error: 'channel_not_found' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const unavailable = await postSlackProxy(route, body)
+      expect(unavailable.status).toBe(502)
+      expect(unavailable.body).toEqual({ error, providerError: 'http_503' })
+
+      const refused = await postSlackProxy(route, body)
+      expect(refused.status).toBe(502)
+      expect(refused.body).toEqual({ error, providerError: 'channel_not_found' })
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock.mock.calls[1]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it.each(slackProxyRoutes)(
+    'a 2xx answer whose body stream fails answers 500 through the error handler ($route)',
+    async ({ route, slackMethod, body }) => {
+      // A 2xx whose body cannot be read is not a provider verdict: the read
+      // error is not a SyntaxError, so slackWebApiAnswer rethrows it and the
+      // route hands it to the error handler instead of answering 502.
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error('socket reset'))
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      const res = await postSlackProxy(route, body)
+
+      expect(res.status).toBe(500)
+      expect(res.body.error).toBe('Internal Server Error')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(fetchMock.mock.calls[0]?.[0]).toContain(slackMethod)
+    }
+  )
+
+  it('sends a Slack message through chat.postMessage and answers its ts', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, ts: '1710000000.000003' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await postSlackProxy('send-message', { channelId: 'C123', text: 'agent reply' })
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual({ ok: true, ts: '1710000000.000003' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]?.[0]).toContain('/chat.postMessage')
   })
 })
 
@@ -534,6 +720,20 @@ async function teamsTargetApp(
   const targetId = await seedTeamsTarget(gateway, overrides)
   return { app: createApp(gateway as never), targetId }
 }
+
+describe('Teams target resolve route', () => {
+  it('answers 200 with the body the reader consumes', async () => {
+    const { app, targetId } = await teamsTargetApp()
+
+    const res = await authedGet(
+      app,
+      `/api/v1/internal/workflow-approval-reader/teams-targets/${encodeURIComponent(targetId)}/resolve`
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(JSON.parse(readFileSync(TEAMS_RESOLVE_BODY_FIXTURE, 'utf8')))
+  })
+})
 
 describe('Teams update-message route refusals', () => {
   const updateBody = {
@@ -754,6 +954,113 @@ describe('Teams send-message route', () => {
       method: 'POST',
       authorization: 'Bearer teams-access-token',
       body: { type: 'message', text: TEXT },
+    })
+  })
+
+  describe.each([
+    { threads: 'on', replyInThreads: true },
+    { threads: 'off', replyInThreads: false },
+  ])('with reply-in-threads $threads', ({ replyInThreads }) => {
+    const settingUrl = replyInThreads ? threadedUrl : topLevelUrl
+
+    it.each([
+      {
+        name: 'a pressed card inside a thread',
+        source: { sourceMessageId: '1700000005555' },
+        url: threadedUrl,
+      },
+      {
+        name: 'a pressed card that is the root of the thread',
+        source: { sourceMessageId: REPLY_TO_ID },
+        url: settingUrl,
+      },
+      {
+        name: 'a root id that arrives percent-encoded',
+        source: {
+          sourceMessageId: '17000:1',
+          threadConversationId: `${CONVERSATION_ID};messageid=17000%3A1`,
+        },
+        url: replyInThreads
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_CONVERSATION_ID}%3Bmessageid%3D17000%253A1/activities/${REPLY_TO_ID}`
+          : topLevelUrl,
+      },
+      {
+        name: 'a conversation without a thread root',
+        source: { sourceMessageId: '1700000005555', threadConversationId: CONVERSATION_ID },
+        url: replyInThreads
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_CONVERSATION_ID}/activities/${REPLY_TO_ID}`
+          : topLevelUrl,
+      },
+      { name: 'a request without the source id', source: {}, url: settingUrl },
+      { name: 'an empty source id', source: { sourceMessageId: '' }, url: settingUrl },
+      { name: 'a blank source id', source: { sourceMessageId: '  ' }, url: settingUrl },
+      {
+        name: 'a number as the source id',
+        source: { sourceMessageId: 1700000005555 },
+        url: settingUrl,
+      },
+      {
+        name: 'an object as the source id',
+        source: { sourceMessageId: { id: '1' } },
+        url: settingUrl,
+      },
+      { name: 'null as the source id', source: { sourceMessageId: null }, url: settingUrl },
+    ])('places the notice for $name', async ({ source, url }) => {
+      const fetchMock = stubSuccessfulSend()
+      const { app, targetId } = await teamsTargetApp({
+        teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
+      })
+
+      const res = await authedPost(app, sendPath(targetId), { ...sendBody, ...source })
+
+      expect(res.status).toBe(200)
+      expect(sentActivity(fetchMock)).toEqual({
+        url,
+        method: 'POST',
+        authorization: 'Bearer teams-access-token',
+        body:
+          url === topLevelUrl
+            ? { type: 'message', text: TEXT }
+            : { type: 'message', text: TEXT, replyToId: REPLY_TO_ID },
+      })
+    })
+
+    // A decision typed inside a thread carries the thread root as its reply id and its
+    // own id as the source id.
+    it.each([
+      {
+        name: 'inside a thread',
+        typedId: '1700000007777',
+        replyToId: REPLY_TO_ID,
+        threaded: true,
+      },
+      {
+        name: 'at the top level',
+        typedId: REPLY_TO_ID,
+        replyToId: REPLY_TO_ID,
+        threaded: replyInThreads,
+      },
+    ])('places the notice for a decision typed $name', async ({ typedId, replyToId, threaded }) => {
+      const fetchMock = stubSuccessfulSend()
+      const { app, targetId } = await teamsTargetApp({
+        teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
+      })
+
+      const res = await authedPost(app, sendPath(targetId), {
+        ...sendBody,
+        replyToId,
+        sourceMessageId: typedId,
+      })
+
+      expect(res.status).toBe(200)
+      expect(sentActivity(fetchMock)).toMatchObject({
+        url: threaded
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_THREAD_CONVERSATION_ID}/activities/${replyToId}`
+          : topLevelUrl,
+        body: threaded
+          ? { type: 'message', text: TEXT, replyToId }
+          : { type: 'message', text: TEXT },
+      })
     })
   })
 

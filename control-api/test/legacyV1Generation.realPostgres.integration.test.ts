@@ -201,7 +201,7 @@ describeRealPostgres('legacy V1 generation ordering on real PostgreSQL', () => {
     )
     expect(successorClaims.iat).toBeLessThanOrEqual(Math.floor(Date.now() / 1000))
     expect(successorClaims.exp - successorClaims.iat).toBeGreaterThan(0)
-    expect(successorClaims.exp - successorClaims.iat).toBe(60 * 60 * 24 * 7)
+    expect(successorClaims.exp - successorClaims.iat).toBe(60 * 60 * 24 * 30)
     const basePredecessorClaims = verifyBaseExternalSessionToken(predecessor)
     expect(basePredecessorClaims).not.toBeNull()
     await expect(

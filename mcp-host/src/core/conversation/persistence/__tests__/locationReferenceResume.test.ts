@@ -74,15 +74,22 @@ describe('folder reference across a cold restart', () => {
   const saved = {
     promptCacheEnabled: appConfig.promptCacheEnabled,
     dynamicToolsEnabled: appConfig.dynamicToolsEnabled,
+    profileUiBaseUrl: appConfig.profileUiBaseUrl,
   }
+  const savedNativeToolBase = appConfig.nativeTool.profileUiBaseUrl
 
   beforeEach(() => {
     dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'clerum-folder-resume-')), 'state.db')
     Object.assign(appConfig, { promptCacheEnabled: false, dynamicToolsEnabled: false })
+    // The folder line below is the one without EvenDrive links: a base from
+    // the environment would add a webLink to it.
+    Object.assign(appConfig, { profileUiBaseUrl: null })
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: null })
   })
 
   afterEach(() => {
     Object.assign(appConfig, saved)
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: savedNativeToolBase })
     fs.rmSync(path.dirname(dbPath), { recursive: true, force: true })
   })
 

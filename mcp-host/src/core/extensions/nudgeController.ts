@@ -15,7 +15,7 @@
  * - After any tool is called: accept text responses (nudge served its purpose)
  */
 import { LoopController } from '../interfaces'
-import { ChatMessage, PendingApproval, ToolDefinition } from '../types'
+import { ChatMessage, ToolDefinition } from '../types'
 
 export class NudgeController implements LoopController {
   private readonly delegate: LoopController
@@ -69,7 +69,7 @@ export class NudgeController implements LoopController {
     toolName: string,
     params: Record<string, unknown>,
     toolCallId?: string
-  ): 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval } {
+  ): ReturnType<LoopController['beforeTool']> {
     this.toolsExecutedInLoop = true
     return this.delegate.beforeTool(toolName, params, toolCallId)
   }

@@ -252,6 +252,10 @@ export interface InternalToolDefinition {
   name: string
   description: string
   parameters: Record<string, unknown>
+  /** In chat, the native `Tool.fileReads`: the workspace files the call reads. */
+  fileReads?: (params: Record<string, unknown>) => { paths: readonly string[] } | undefined
+  /** In chat, the native `Tool.approvalAlso`: names whose `true` override also forces a card. */
+  approvalAlso?: (params: Record<string, unknown>) => readonly string[]
   execute: (
     args: Record<string, unknown>,
     outputDir: string,

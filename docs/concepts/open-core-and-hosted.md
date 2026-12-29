@@ -77,8 +77,10 @@ evenfire is licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — an
 OSI-approved, file-level copyleft license. You can use, modify, self-host, and
 build commercial products on it; changes to MPL-licensed files must remain under
 MPL when distributed, while larger works that combine with this code may carry
-their own license. See [LICENSE](../../LICENSE) and the root README's
-[community and license](../../README.md#community-and-license) section.
+their own license. Keyper Labs does not relicense the files in this repository
+under proprietary terms. The hosted-only components named above are separate
+works. See [LICENSE](../../LICENSE), [CLA.md](../../CLA.md), and the root
+README's [community and license](../../README.md#community-and-license) section.
 
 ## Related
 

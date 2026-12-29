@@ -247,11 +247,14 @@ export function formatApiError(res: Response, text: string): Error {
                   ? 'Agent access could not be updated because the page did not include its current access state. Reload the page and try again.'
                   : detail === 'deleted_agent_history_limit_exceeded'
                     ? 'Agent access was not updated because the deleted-agent history limit was reached. No existing history was removed. Reload the page, review the current access, and try again.'
-                    : // Exact match is correct HERE: control-ui calls control-api directly,
-                      // so a member-registration 503 arrives as the bare { error: '<code>' }
-                      // body. profile-ui reaches these same codes through external-rest-api,
-                      // whose error middleware wraps any 5xx into { message: '...: <code>' },
-                      // so it must use .includes() instead — the two matchers differ on purpose.
+                    : // Exact match on detail is correct here: control-ui calls control-api
+                      // directly (API_BASE), and control-api's error handler answers a
+                      // member-registration failure with 503 and the body
+                      // { error: '<code>', correlationId }, which has no message field
+                      // (control-api/src/http/errorHandler.ts), so detail is the bare code.
+                      // profile-ui gets the same body through external-rest-api, which
+                      // forwards control-api's status and body, and reads the code in its
+                      // own profile-ui/lib/api.ts.
                       detail === 'member_registration_unavailable'
                       ? "Invitations are unavailable — the member-registration service isn't configured or can't be reached. Check the server logs for details."
                       : detail === 'member_registration_misconfigured'
@@ -384,6 +387,13 @@ async function apiPublicPost<T>(path: string, body: unknown): Promise<T> {
   }
 }
 
+/**
+ * What a request ended by its client-side timeout reports: `fetchWithTimeout`'s
+ * own timeout, and callers that time requests out on their own clock
+ * (lib/hostApprovalSave.ts).
+ */
+export const REQUEST_TIMED_OUT_MESSAGE = 'Request timed out. Check that Control API is reachable.'
+
 async function fetchWithTimeout(
   input: RequestInfo | URL,
   init: RequestInit = {},
@@ -405,7 +415,7 @@ async function fetchWithTimeout(
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       if (init.signal?.aborted) throw error
-      throw new Error('Request timed out. Check that Control API is reachable.')
+      throw new Error(REQUEST_TIMED_OUT_MESSAGE)
     }
     throw error
   } finally {
@@ -639,7 +649,7 @@ export async function apiSend(
   body?: unknown,
   query: Record<string, string | undefined> = {},
   extraHeaders: Record<string, string> = {},
-  options: { timeoutMs?: number } = {}
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
 ) {
   const res = await fetchWithTimeout(
     `${API_BASE}${path}${qs(query)}`,
@@ -651,6 +661,7 @@ export async function apiSend(
         ...extraHeaders,
       },
       body: body ? JSON.stringify(body) : undefined,
+      signal: options.signal,
     },
     options.timeoutMs
   )
@@ -1442,9 +1453,11 @@ export async function getAdminUsers(q = '') {
   return apiGet('/api/v1/admin/users', { q }) as Promise<{ items?: AdminUser[] }>
 }
 
-export async function getHostDetailBundle(name: string) {
+export async function getHostDetailBundle(name: string, options?: ApiRequestOptions) {
   return apiGet(
-    `/api/v1/admin/hosts/${encodeURIComponent(name)}/detail`
+    `/api/v1/admin/hosts/${encodeURIComponent(name)}/detail`,
+    undefined,
+    options
   ) as Promise<HostDetailBundle>
 }
 
@@ -1468,8 +1481,12 @@ export async function getHosts() {
   return apiGet('/api/v1/admin/hosts') as Promise<{ items?: HostResource[] }>
 }
 
-export async function getHost(name: string) {
-  return apiGet(`/api/v1/admin/hosts/${encodeURIComponent(name)}`) as Promise<HostResource>
+export async function getHost(name: string, options?: ApiRequestOptions) {
+  return apiGet(
+    `/api/v1/admin/hosts/${encodeURIComponent(name)}`,
+    undefined,
+    options
+  ) as Promise<HostResource>
 }
 
 export type HostPersonalization = {

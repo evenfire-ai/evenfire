@@ -3,14 +3,21 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { boundedRequest, startExternalRestHttpProcess } from './helpers/externalRestHttpProcess.js'
 
-const seams = vi.hoisted(() => ({ spawn: vi.fn(), access: vi.fn() }))
+const seams = vi.hoisted(() => ({
+  spawn: vi.fn(),
+  access: vi.fn(),
+  realSpawn: undefined as unknown as (...args: any[]) => any,
+  realAccess: undefined as unknown as (...args: any[]) => any,
+}))
 vi.mock('node:child_process', async original => {
   const real = await original<typeof import('node:child_process')>()
+  seams.realSpawn = real.spawn
   seams.spawn.mockImplementation(real.spawn)
   return { ...real, spawn: seams.spawn }
 })
 vi.mock('node:fs/promises', async original => {
   const real = await original<typeof import('node:fs/promises')>()
+  seams.realAccess = real.access
   seams.access.mockImplementation(real.access)
   return { ...real, access: seams.access }
 })
@@ -20,7 +27,10 @@ const config = {
 }
 afterEach(() => {
   vi.useRealTimers()
-  vi.clearAllMocks()
+  // mockReset empties the once-queues, so a result a test queued and never consumed cannot reach
+  // the next test; the real functions are installed again for the test that runs the real build.
+  seams.spawn.mockReset().mockImplementation(seams.realSpawn)
+  seams.access.mockReset().mockImplementation(seams.realAccess)
 })
 function fakeChild(output?: string, hang = false, exitEarly = false) {
   const child = new EventEmitter() as EventEmitter & Record<string, any>
@@ -31,6 +41,8 @@ function fakeChild(output?: string, hang = false, exitEarly = false) {
     if (!hang || signal === 'SIGKILL') child.emit('exit', signal === 'SIGKILL' ? 137 : 0)
     return true
   })
+  // A fake child stands for the built app, so the build check passes without the build.
+  seams.access.mockResolvedValueOnce(undefined)
   seams.spawn.mockImplementationOnce(() => {
     queueMicrotask(() =>
       exitEarly
@@ -102,7 +114,6 @@ describe('bounded External REST HTTP process ownership', () => {
   })
   it('bounds absent readiness and terminates the child', async () => {
     vi.useFakeTimers()
-    seams.access.mockResolvedValueOnce(undefined)
     const child = fakeChild()
     const pending = expect(startExternalRestHttpProcess(config)).rejects.toThrow(
       'readiness exceeded 10 seconds'
@@ -119,7 +130,6 @@ describe('bounded External REST HTTP process ownership', () => {
   })
   it('kills a hung child after the shutdown deadline and reports failure', async () => {
     vi.useFakeTimers()
-    seams.access.mockResolvedValueOnce(undefined)
     const child = fakeChild('http://127.0.0.1:43122', true)
     const running = await startExternalRestHttpProcess(config)
     const pending = expect(running.stop()).rejects.toThrow('shutdown exceeded 5 seconds')

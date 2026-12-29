@@ -1,0 +1,55 @@
+{
+  "cases": {
+    "paired": {
+      "forgotPassword": {
+        "url": "https://profile.explicit.example.test:9444/forgot-password?email=user%40example.test"
+      },
+      "settingsWithEmail": {
+        "url": "https://profile.explicit.example.test:9444/settings/profile"
+      },
+      "settingsWithoutEmail": {
+        "url": "https://profile.explicit.example.test:9444/settings/profile"
+      },
+      "copyGfsLink": {
+        "url": "https://profile.explicit.example.test:9444/open/files?uri=gfs%3A%2F%2Fmain%2F0123456789abcdef0123456789abcdef"
+      },
+      "copySandboxLink": {
+        "url": "https://profile.explicit.example.test:9444/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42"
+      }
+    },
+    "unpaired": {
+      "forgotPassword": {
+        "url": "https://profile.explicit.example.test:9444/forgot-password?email=user%40example.test"
+      },
+      "settingsWithEmail": {
+        "url": "https://profile.explicit.example.test:9444/settings/profile"
+      },
+      "settingsWithoutEmail": {
+        "url": "https://profile.explicit.example.test:9444/settings/profile"
+      },
+      "copyGfsLink": {
+        "url": "https://profile.golden.example.test/open/files?uri=gfs%3A%2F%2Fmain%2F0123456789abcdef0123456789abcdef"
+      },
+      "copySandboxLink": {
+        "url": "https://profile.golden.example.test/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42"
+      }
+    },
+    "absent": {
+      "forgotPassword": {
+        "url": "https://profile.golden.example.test/forgot-password?email=user%40example.test"
+      },
+      "settingsWithEmail": {
+        "url": "https://profile.hub.example.test/settings/profile"
+      },
+      "settingsWithoutEmail": {
+        "url": "https://profile.golden.example.test/settings/profile"
+      },
+      "copyGfsLink": {
+        "url": "https://profile.golden.example.test/open/files?uri=gfs%3A%2F%2Fmain%2F0123456789abcdef0123456789abcdef"
+      },
+      "copySandboxLink": {
+        "url": "https://profile.golden.example.test/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42"
+      }
+    }
+  }
+}

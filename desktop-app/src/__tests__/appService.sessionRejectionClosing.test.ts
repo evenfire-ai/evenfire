@@ -60,7 +60,7 @@ function createService() {
   const service = new AppService({ tokenStore: tokenStore as never, onSessionCleared }) as any
   service.sessionToken = 'token-a'
   service.me = sessionMe('user-a', 'team-a')
-  service.beginPrewarmAuthTransition = () => () => undefined
+  service.beginWakeAuthTransition = () => () => undefined
   service.bindCurrentChatStore = vi.fn().mockResolvedValue(undefined)
   service.activateGfsAuthScope = vi.fn()
   service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)

@@ -8,7 +8,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { config as appConfig } from '../../config'
 import { LlmPortAdapter } from '../../core/adapters/llmPortAdapter'
-import { makeFakeConversation } from '../../core/conversation/__testing__/makeFakeConversation'
 import { ConversationManager } from '../../core/conversation/conversation'
 import { LlmError, LlmErrorCode } from '../../core/errors'
 import type { LlmPort } from '../../core/interfaces'
@@ -119,7 +118,11 @@ function agentPort(primary: SingleTurnProvider, fallback: SingleTurnProvider) {
     mcpManager: null,
     workspaceService: undefined,
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     config: {
       maxTaskDuration: 300_000,
       maxToolCallsPerTask: 10,
@@ -146,9 +149,9 @@ function agentPort(primary: SingleTurnProvider, fallback: SingleTurnProvider) {
   )
   const port = (
     executor as unknown as {
-      wrapFailoverPort: (port: LlmPortAdapter, conversation: unknown) => LlmPort
+      wrapFailoverPort: (port: LlmPortAdapter, onUsageRecorded: (usage: unknown) => void) => LlmPort
     }
-  ).wrapFailoverPort(primaryPort, makeFakeConversation())
+  ).wrapFailoverPort(primaryPort, vi.fn())
   return { port, engine, switches, buildProvider }
 }
 

@@ -3,7 +3,9 @@ import { createHash } from 'node:crypto'
 import type { ToolDefinition } from '../../types'
 import {
   DefaultPromptBuilder,
+  HELPERS_TEXT,
   MCP_SERVER_SELECTION_TEXT,
+  MEMORY_GUIDANCE_TEXT,
   TOOL_DISCOVERY_TEXT,
   WORKFLOW_RECIPES_TEXT,
 } from '../promptBuilder'
@@ -193,5 +195,46 @@ describe('DefaultPromptBuilder.buildParts (T2.2)', () => {
 
     const withoutSearch = builder.buildSystemPrompt([tool('shell_exec')]).content as string
     expect(withoutSearch).not.toContain(TOOL_DISCOVERY_TEXT)
+  })
+})
+
+describe('helpers guidance', () => {
+  it('is the agreed text', () => {
+    expect(HELPERS_TEXT).toBe(
+      'Helpers: clerum__spawn_agent runs up to 4 helpers at once. When a request covers several independent subjects that each need their own research or several tool calls (for example a list of companies, products, repositories or sources), start one helper per subject in a single spawn call, then combine their answers. Do short, single-lookup or step-by-step work yourself.'
+    )
+  })
+
+  it('tiered path: context ends with it when provided; empty or absent builds the parts of an input without the field', () => {
+    const builder = new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
+    const withoutField = builder.buildParts(makeInput())
+    const withHelpers = builder.buildParts(makeInput({ helpersGuidance: HELPERS_TEXT }))
+    expect(withHelpers.context).toBe(`${withoutField.context}\n\n${HELPERS_TEXT}`)
+    expect(withHelpers.stable).toBe(withoutField.stable)
+    expect(withHelpers.stableHash).toBe(withoutField.stableHash)
+    expect(builder.buildParts(makeInput({ helpersGuidance: '' }))).toEqual(withoutField)
+    expect(builder.buildParts(makeInput({ helpersGuidance: undefined }))).toEqual(withoutField)
+  })
+
+  it('legacy path: buildSystemPrompt emits it only when clerum__spawn_agent is a callable tool, after memory guidance and before the date', () => {
+    const builder = new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
+    const withSpawn = builder.buildSystemPrompt([tool('memory_read'), tool('clerum__spawn_agent')])
+      .content as string
+    expect(withSpawn.split(HELPERS_TEXT)).toHaveLength(2)
+    expect(withSpawn.indexOf(HELPERS_TEXT)).toBeGreaterThan(withSpawn.indexOf(MEMORY_GUIDANCE_TEXT))
+    expect(withSpawn.indexOf(HELPERS_TEXT)).toBeLessThan(
+      withSpawn.indexOf('Current date and time:')
+    )
+
+    // A spawn tool that native auto keeps out of tools[] is still callable.
+    const hidden = new DefaultPromptBuilder({
+      nativeToolPresentation: 'auto',
+      discoverableNatives: [tool('clerum__spawn_agent')],
+    }).buildSystemPrompt([tool('clerum__tool_search')]).content as string
+    expect(hidden).toContain(HELPERS_TEXT)
+
+    const withoutSpawn = builder.buildSystemPrompt([tool('memory_read')]).content as string
+    expect(withoutSpawn).toContain(MEMORY_GUIDANCE_TEXT)
+    expect(withoutSpawn).not.toContain(HELPERS_TEXT)
   })
 })

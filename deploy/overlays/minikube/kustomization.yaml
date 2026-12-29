@@ -93,6 +93,8 @@ patchesStrategicMerge:
   - patches/image-pull-policy.yaml
   - patches/service-tokens.yaml
   - patches/nginx-workflow-approval-gateway.yaml
+  # profileUiBaseUrl published by GET /desktop/environment; base leaves it unset.
+  - patches/external-rest-api-profile-ui-base.yaml
   # Registry auth off for workflow-recipes. The registry URL is NOT patched here:
   # the base Deployment projects it from configmaps/control-api-config.yaml, the
   # one key that also feeds control-api.
@@ -103,6 +105,10 @@ patchesStrategicMerge:
   # Grok subscriptions for workflow recipes, set explicitly like every other
   # subscription switch in this overlay (base ships it off).
   - patches/workflow-recipes-grok.yaml
+  # Development only: lets the loopback profile-ui origin of this overlay
+  # reach the pods that build EvenDrive web links. Never copy into an overlay
+  # whose users reach profile-ui through a real hostname.
+  - patches/profile-ui-loopback.yaml
   # Multi-document YAML must use patchesStrategicMerge — kubectl's embedded
   # kustomize (e.g. v4.5.x) rejects the same files under `patches:` with:
   # "unable to parse SM or JSON patch from [...]".
@@ -114,6 +120,18 @@ patchesStrategicMerge:
   # `kubectl apply -k` without that script will fail on the missing file —
   # run the script (or make target) first.
   - patches/k8s-api-ip.yaml
+  # The profile's Profile UI origin: control-api-config, the channel-reader
+  # config and a pod-template annotation that rolls control-api, HCC and
+  # workflow-recipes when it changes. The only source of those two keys in this
+  # overlay, so its position among the patches does not matter.
+  # RENDERED FILE (gitignored), like k8s-api-ip.yaml above: generated from
+  # patches/profile-ui-origin.yaml.template by
+  # scripts/minikube/render-profile-ui-origin-patch.sh on every
+  # `make minikube-deploy-all` / `make minikube-setup` / `make minikube-pre-gate-sync`
+  # / `make minikube-db-reset`. A bare `kubectl apply -k` without it fails on
+  # the missing file; run `scripts/minikube/render-profile-ui-origin-patch.sh
+  # ensure --context <profile> --overlay-dir deploy/overlays/minikube` first.
+  - patches/profile-ui-origin.yaml
 
 patches:
   # ConfigMap overrides: replace base values with minikube-specific config

@@ -112,6 +112,7 @@ vi.mock('electron', () => ({
     }
   },
   app: {
+    getAppPath: () => '/Applications/Evenfire.app/Contents/Resources/app.asar',
     dock: undefined,
     isPackaged: false,
     isReady: () => true,
@@ -141,6 +142,8 @@ vi.mock('electron', () => ({
   },
   safeStorage: { isEncryptionAvailable: () => false },
   nativeTheme: { shouldUseDarkColors: false, on: vi.fn() },
+  // main.ts installs the file-host request guard on the default session.
+  session: { defaultSession: { webRequest: { onBeforeRequest: vi.fn() } } },
   powerMonitor: { on: vi.fn() },
   Notification: vi.fn(),
   clipboard: { writeText: vi.fn() },
@@ -199,9 +202,6 @@ vi.mock('../sandboxUiDeepLinks.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../sandboxUiDeepLinks.js')>()
   return { ...actual, parseSandboxUiDeepLink: harness.parseSandboxUiDeepLink }
 })
-vi.mock('../sandboxUiProtocolWindowPolicy.js', () => ({
-  shouldAcceptSandboxUiProtocolLink: vi.fn(() => true),
-}))
 vi.mock('../sandboxUiSessionRefresh.js', () => ({ notifySandboxUiHostResumed: vi.fn() }))
 vi.mock('../shortcutRouter.js', () => ({ wireHostDesktopShortcutRouting: vi.fn() }))
 vi.mock('../systemIcon.js', () => ({
@@ -242,6 +242,25 @@ describe('macOS Quit drain', () => {
     harness.readyResolver?.()
     await vi.waitFor(() => expect(harness.windows).toHaveLength(1))
   }
+
+  it('restores the current window after Electron accepts a renderer close veto', async () => {
+    await startMain()
+    const window = harness.windows[0]!
+    const handler = window.webContents.on.mock.calls.find(
+      (call: unknown[]) => call[0] === 'will-prevent-unload'
+    )?.[1]
+    expect(handler).toBeTypeOf('function')
+    window.restore.mockClear()
+    window.show.mockClear()
+    window.focus.mockClear()
+    window.isMinimized.mockReturnValue(true)
+    const preventDefault = vi.fn()
+    handler({ preventDefault })
+    expect(window.restore).toHaveBeenCalledOnce()
+    expect(window.show).toHaveBeenCalledOnce()
+    expect(window.focus).toHaveBeenCalledOnce()
+    expect(preventDefault).not.toHaveBeenCalled()
+  })
 
   afterEach(async () => {
     try {

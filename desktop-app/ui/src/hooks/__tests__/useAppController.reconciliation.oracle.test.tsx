@@ -175,6 +175,10 @@ describe('useAppController reconciliation ownership oracle', () => {
             chatListLoading: controller.chatListLoading,
             latestChatSessions: controller.latestChatSessions,
             latestChatSessionsLoading: controller.latestChatSessionsLoading,
+            sessionUnion: controller.sessionUnion,
+            sessionsTableFeed: controller.sessionsTableFeed,
+            heldAgentRefs: controller.heldAgentRefs,
+            mountSessionsTableFeed: controller.mountSessionsTableFeed,
             sessionStateByChatId: controller.sessionStateByChatId,
             sessionStateByChatKey: controller.sessionStateByChatKey,
           }}

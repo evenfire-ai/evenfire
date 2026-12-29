@@ -28,6 +28,19 @@ export type WorkflowApprovalMediumAccount = {
   targets?: ApprovalChannelTarget[]
 }
 
+/**
+ * A linked Slack or Teams identity of the signed-in person that has no active
+ * conversation (account row) of its key. The list endpoint returns these next
+ * to the accounts, and the person can remove them by id.
+ */
+export type WorkflowApprovalMediumIdentity = {
+  id: string
+  medium: 'slack' | 'teams'
+  /** The scope of the identity's key: the Slack workspace or the Teams tenant. */
+  providerWorkspaceId: string
+  createdAt: string
+}
+
 export type WorkflowApprovalMediumChallenge = {
   challengeId: string
   expiresAt: string
@@ -61,6 +74,4 @@ export type CreateWorkflowApprovalMediumChallengeInput =
 export type CreateWorkflowApprovalMediumLinkSessionInput = {
   medium: 'slack' | 'teams'
   targetId: string
-  providerWorkspaceId?: string | null
-  replyInThreads?: boolean
 }

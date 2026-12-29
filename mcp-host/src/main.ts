@@ -23,6 +23,7 @@ import { createFileReferenceGfsGate } from './agent/fileReferenceGfsGate'
 import { createIncomingAdmission, replayedIncomingMessage } from './agent/incomingAdmission'
 import { INCOMING_ATTACHMENT_MAX_COUNT } from './agent/incomingAttachments'
 import { IncomingDelivery } from './agent/incomingDelivery'
+import { workflowAccessDeniedResponseForMessage } from './agent/providerWorkflowAccessGate'
 import { applySessionApprovalMode } from './agent/sessionApprovalMode'
 import {
   type SessionModelSelectionOptions,
@@ -60,13 +61,14 @@ import {
 import { validateApprovalConfig } from './core/extensions'
 import type { ApprovalDecision } from './core/extensions/approvalTypes'
 import { BasicSafety } from './core/safety/safety'
+import { createSessionTitleRedactor } from './core/safety/sessionTitleRedaction'
 import { SessionSearchService } from './core/sessionSearch'
 import { SpilloverStorage } from './core/spillover'
 import { FsSpilloverResolver } from './core/spillover/fsResolver'
 import { isInternalGeneratedArtifactAttachment } from './core/tools/generatedArtifactAttachments'
-import { NativeToolRegistry } from './core/tools/nativeToolRegistry'
+import { probeGitRead } from './core/tools/gitRead/probe'
+import { knownNativeToolNames as knownNativeToolNamesFor } from './core/tools/nativeToolRegistry'
 import { WorkflowResultTool } from './core/tools/workflow'
-import { WorkflowBrokerRequestError } from './core/tools/workflowBrokerClient.js'
 import type { Attachment } from './core/types'
 import { ConversationState } from './core/types'
 import { wireActivityEvents } from './eventWiring'
@@ -75,6 +77,11 @@ import {
   resolveGuardrailHookDescriptors,
   withResolvedHookDescriptors,
 } from './guardrailHookResolver'
+import {
+  ChannelAttachmentStore,
+  ChannelAttachmentStoreError,
+  prepareChannelAttachmentStoreAtBoot,
+} from './internalTools/channelAttachmentStore'
 import { createGfscClient, inspectGfsToolScopes } from './internalTools/gfsClient'
 import { GfsDownloadStore } from './internalTools/gfsDownloadStore'
 import { HostWatcher, LlmHookWatcher, getHost, getLlmHook } from './k8sClient'
@@ -134,6 +141,7 @@ import { startMcpInitializationInBackground } from './mcpBackgroundInit'
 import {
   IncomingMessageHandler,
   PendingTaskEntry,
+  projectHelperCardTaskResultApproval,
   projectTaskResultApproval,
 } from './messageHandler'
 import {
@@ -154,9 +162,8 @@ import {
   checkpointMcpHostActivityStreamAuthority,
   runtimeActionCheckpointDecision,
 } from './runtime/actionAuthorityCheckpointClient'
-import { markFileAttachmentsDelivered } from './runtime/fileAttachmentDelivery'
 import { startPr2ReadinessReporter } from './runtime/pr2ReadinessReporter'
-import { isUndeliveredResult, markResultDelivered } from './runtime/resultDelivery'
+import { isUndeliveredResult, markResultDelivered, readCronResults } from './runtime/resultDelivery'
 import { dispatchMcpHostRuntime } from './runtimeDispatch'
 import {
   ActivitySnapshotVisibility,
@@ -165,6 +172,7 @@ import {
   IncomingMessage,
   MessageResponse,
   ProviderMessageAuthorization,
+  ProviderMessageAuthorizationResult,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalResolve,
   ProviderWorkflowResultRequest,
@@ -178,11 +186,19 @@ import {
   WorkflowApprovalNotificationClaim,
   WorkflowApprovalNotificationTerminal,
 } from './server'
+import {
+  ChannelAttachmentIngestTracker,
+  createChannelAttachmentIngestHandler,
+} from './server/channelAttachmentIngest'
+import { readerChannelRefused } from './server/readerChannel'
 import { createSessionRouteHandlers } from './server/sessionRouteHandlers'
 import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
 import { SessionProcessor } from './session'
 import { serializeSessionKey } from './session/types.js'
+import { catalogSyncHold } from './sessionCatalog/drainGate'
+import { SessionCatalogPublisher } from './sessionCatalog/publisher'
+import { SessionCatalogRebuilder } from './sessionCatalog/rebuilder'
 import { approxDecodedBytes } from './shared/encoding'
 import {
   StatelessBootError,
@@ -190,6 +206,7 @@ import {
   resolveSessionDbPathFrom,
 } from './statelessBootGuard'
 import { StatelessCronPolicyError, assertStatelessCronPolicyConfig } from './statelessCronPolicy'
+import { publishHostPolicies } from './subAgents/hostConfig'
 import { ApiKeys, HostCRD, McpServerInfo, ProviderCredentials } from './types'
 import { ApprovalPromptHistoryClient } from './usage/approvalPromptHistoryClient'
 import {
@@ -198,8 +215,16 @@ import {
   createGovernedRunReporter,
 } from './usage/usageReporter'
 import { VISUAL_INPUT_LIMITS } from './visualInput/policy'
+import {
+  classifyAuthorizationFailureDetailed,
+  communicationChannelRefForIdentity,
+  isExternalChannelType,
+  logResolveFailure,
+  workspaceOrTargetKeyForIdentity,
+} from './workflow/channelIdentity'
 import { getOutputDir, setOutputDirHostAccessor } from './workflow/internalTools'
 import { loadPersistedWorkflowControlToken } from './workflow/mcpHostJwtState'
+import { forwardSlackContextSenders } from './workflow/providerSlackContextSendersClient'
 import { submitProviderWorkflowApprovalDecision } from './workflow/providerWorkflowApprovalDecisionClient'
 import { confirmProviderWorkflowApprovalMediumEnrollment } from './workflow/providerWorkflowApprovalMediumEnrollmentClient'
 import {
@@ -275,6 +300,10 @@ let workspaceProvider: ScopedWorkspaceProvider | null = null
 let gfsWorkspaceProvider: ScopedWorkspaceProvider | null = null
 let gfsDownloadStore: GfsDownloadStore | null = null
 let gfsRuntimeStop: (() => Promise<void>) | null = null
+let channelAttachmentStore: ChannelAttachmentStore | null = null
+const inFlightChannelAttachmentIngests = new ChannelAttachmentIngestTracker()
+let channelAttachmentSweepTimer: ReturnType<typeof setInterval> | null = null
+const CHANNEL_ATTACHMENT_SWEEP_INTERVAL_MS = 15 * 60 * 1000
 let spilloverStorage: SpilloverStorage | null = null
 let conversationStoreHandle: ConversationStoreHandle | null = null
 let promptCache: PromptCache | null = null
@@ -292,6 +321,12 @@ const PERSIST_FAILURE_FLUSH_TIMEOUT_MS = 5_000
 let mcpInitializationGeneration = 0
 // Stage 3 (stateless-agents) — heartbeat emitter + DRAINING fence holder.
 let statelessHeartbeat: StatelessHeartbeat | null = null
+// Publishes this host's rpc sessions to the cross-agent catalog. Null in
+// memory mode and without runtime credentials (dev mode without HCC).
+let sessionCatalogPublisher: SessionCatalogPublisher | null = null
+// Runs the catalog rebuilds control-api hands out for this host. Same
+// prerequisites as the publisher.
+let sessionCatalogRebuilder: SessionCatalogRebuilder | null = null
 
 // Shared mcp-host → control-api auth credential. Built once at startup
 // from MCP_HOST_RUNTIME_* env (HCC- or WRC-injected) and passed to every
@@ -321,9 +356,10 @@ let governedRunReporter: GovernedRunReporter | null = null
 // "unknown" by validateApprovalConfig if an operator overrides them here. v1
 // scope (http_request and the other always-on tools) is unaffected. Widen this
 // snapshot if/when overrides are extended past the always-registered set.
-const knownNativeToolNames: Set<string> = new Set(
-  new NativeToolRegistry(config.nativeTool, '').listDefinitions().map(d => d.name)
-)
+// git_read: one synchronous git probe at startup (at most 3 s), memoised, so
+// the tool list never changes between tasks.
+config.nativeTool.gitRead = probeGitRead()
+const knownNativeToolNames: Set<string> = knownNativeToolNamesFor(config.nativeTool)
 
 /**
  * Stores final responses or intermediate approval notifications for tasks
@@ -971,7 +1007,8 @@ async function initializeProvider(
 }
 
 /**
- * Publish this host's approval policy. Effective tools stay
+ * Publish this host's approval policy and sub-agents switch (see
+ * publishHostPolicies). Effective tools stay
  * `spec.approval || CLERUM_APPROVAL_CONFIG`. The ceiling and the channel switch
  * read `spec.approval` alone, except dev mode, which passes the env config. The
  * approver policy in the channel cap reads the effective policy.
@@ -980,10 +1017,12 @@ async function initializeProvider(
  */
 function publishApproval(host: HostCRD): void {
   if (!agent) return
-  const effective = host.spec.approval || config.approvalConfig
-  const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval
-  agent.setApprovalConfig(effective, hostSpec)
-  validateApprovalConfig(effective, knownNativeToolNames, config.nativeTool.httpAllowlist)
+  publishHostPolicies(agent, host, {
+    approvalConfig: config.approvalConfig,
+    devMode: config.devMode,
+    knownNativeToolNames,
+    httpAllowlist: config.nativeTool.httpAllowlist,
+  })
 }
 
 const mcpFleetCoordinator = new AuthoritativeMcpFleetCoordinator(
@@ -1893,6 +1932,7 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
     heartbeatMs: config.dbWorkerHeartbeatMs,
     pendingApprovalTtlMs: config.pendingApprovalTtlMs,
     barrierMode,
+    onWriteAcked: () => sessionCatalogPublisher?.nudge(),
     onPersistFailure: exitOnPersistFailure(() => isShuttingDown, {
       // Flush buffered usage and governed-run events before the exit 1.
       // Marking the Host as shutting down keeps a SIGTERM during the flush
@@ -1962,6 +2002,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
   // reads the live policy + sticky failover state. Null when no policy.
   created.setFailoverSupport(currentFailoverSupport)
   created.setShellClassifierProvider(shellClassifierCaller)
+  created.setPendingTaskResults(pendingTaskResults)
   return created
 }
 
@@ -1998,7 +2039,15 @@ async function initializeAgent(): Promise<void> {
   const approvalCfg = currentHost?.spec.approval || config.approvalConfig
   if (currentHost) publishApproval(currentHost)
   else {
-    agent.setApprovalConfig(approvalCfg, config.devMode ? config.approvalConfig : undefined)
+    // Defensive default with no production producer: both boot paths
+    // (startDevMode, startProductionMode) set `currentHost` before
+    // `initializeAgent()`. Outside dev mode `hostLoaded` is false here, so the
+    // ceiling would read manual until the first Host event.
+    agent.setApprovalConfig(
+      approvalCfg,
+      config.devMode ? config.approvalConfig : undefined,
+      config.devMode
+    )
     validateApprovalConfig(approvalCfg, knownNativeToolNames, config.nativeTool.httpAllowlist)
   }
 
@@ -2164,6 +2213,47 @@ async function initializeAgent(): Promise<void> {
   // happen before agent.bootstrap() so pending_approvals can rehydrate.
   conversationStoreHandle = await initializeConversationStore()
 
+  // Issue #1640 (X3/X4) — Construct Host-owned PVC channel attachment store,
+  // initialize it from the attachment inventory (X704: quota totals and blob
+  // owners, orphan `.bin` removal), clean up orphan `.partial` files from any
+  // previous crash, and schedule periodic expiry sweeps. Fails closed in
+  // `memory` sessionStoreMode.
+  const attachmentWorkspaceRoot =
+    memoryCfg?.workspacePath ?? config.memory.workspacePath ?? config.nativeTool.workspacePath
+  channelAttachmentStore = new ChannelAttachmentStore({
+    hostWorkspaceRoot: attachmentWorkspaceRoot,
+    sessionStoreMode: config.sessionStoreMode,
+    maxFileBytes: config.channelAttachmentMaxBytes,
+  })
+  agent.setChannelAttachmentStore(channelAttachmentStore)
+  if (channelAttachmentStore.isAvailable() && conversationStoreHandle) {
+    const activeAttachmentStore = channelAttachmentStore
+    const activeConversationStore = conversationStoreHandle.store
+    if (activeConversationStore.listChannelAttachmentInventory) {
+      await prepareChannelAttachmentStoreAtBoot(activeAttachmentStore, {
+        listChannelAttachmentInventory:
+          activeConversationStore.listChannelAttachmentInventory.bind(activeConversationStore),
+      })
+    }
+    if (activeConversationStore.sweepExpiredChannelAttachments) {
+      const sweeper = {
+        sweepExpiredChannelAttachments:
+          activeConversationStore.sweepExpiredChannelAttachments.bind(activeConversationStore),
+      }
+      channelAttachmentSweepTimer = setInterval(() => {
+        void activeAttachmentStore
+          .sweepExpired(sweeper, { partialGraceWindowMs: 5 * 60 * 1000 })
+          .catch(err => {
+            logger.warn(
+              { err },
+              '[Main] Channel attachment periodic expiry sweep failed (non-fatal):'
+            )
+          })
+      }, CHANNEL_ATTACHMENT_SWEEP_INTERVAL_MS)
+      channelAttachmentSweepTimer.unref()
+    }
+  }
+
   // T3.1 — Session search. Requires SQLite persistence (the FTS5 index lives
   // there) AND the feature flag. In `memory` mode there is no `persistQueue`
   // so the tool/endpoint simply stay unregistered.
@@ -2283,11 +2373,38 @@ function applySessionTitle(
 }
 
 /**
+ * The session views' title redactor. It also redacts a helper card's display
+ * name and input preview wherever a client reads the card: the session views,
+ * a task-result poll and a synchronous message's response.
+ */
+const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
+
+/**
+ * A helper sub-agent's open card of this task as a client reads it, or
+ * undefined when none is open. Built on each read from the broker and never
+ * stored; once the card is decided, expires or is withdrawn, the broker no
+ * longer returns it.
+ */
+function helperCardApproval(
+  taskId: string,
+  redact: (text: string) => string
+): MessageResponse['approval'] {
+  const helperCard = agent?.openHelperCardForTask(taskId)
+  if (!helperCard) return undefined
+  return projectHelperCardTaskResultApproval(taskId, helperCard.card, helperCard.userId, redact)
+}
+
+/** Test seam: the synchronous message timeout. Undefined keeps the handler's default. */
+let syncMessageTimeoutMs: number | undefined
+
+/**
  * Handle incoming message from channel-reader.
  *
  * Two-phase response for approval flow:
  * - Phase 1: If a tool needs approval, resolve immediately with status "waiting_approval"
  *   and the notification text. Channel-reader sends the notification to the user.
+ *   A helper sub-agent's card that is the turn's first card resolves it the same
+ *   way, as a task-result poll shows that card.
  * - Phase 2: After approval/denial, the final response is stored in pendingTaskResults
  *   for channel-reader to poll via GET /task/:id/result.
  */
@@ -2305,6 +2422,15 @@ function dispatchIncomingMessage(
     sanitizeAttachments,
     sessionProcessor: sessionProcessor ?? undefined,
     taskLifecycle: taskLifecycle!,
+    ...(syncMessageTimeoutMs !== undefined ? { timeoutMs: syncMessageTimeoutMs } : {}),
+    ...(agent
+      ? {
+          helperCards: {
+            events: agent.getCoreEvents(),
+            approval: taskId => helperCardApproval(taskId, redactTitle),
+          },
+        }
+      : {}),
   })
 
   if (options?.async) {
@@ -2314,16 +2440,125 @@ function dispatchIncomingMessage(
   return handler.execute()
 }
 
-function handleIncomingMessage(
+async function handleIncomingMessage(
   message: IncomingMessage,
   options?: { async?: boolean }
-): MessageResponse | Promise<MessageResponse> {
-  if (!messageQueue) return prepareIncomingMessage(message, options)
+): Promise<MessageResponse> {
+  // Issue #1640 (X11, R82/R88): resolve live `linkedUserId` BEFORE
+  // `incomingDelivery.run` / `messageQueue.admit` for external channel messages
+  // carrying `providerIdentity` or `channelAttachmentIds`, and stamp
+  // `admittedLinkedUserId` so `deliveryKeyOf`, `TaskRecord`, and `TaskExecutor`
+  // all bind to the verified caller identity.
+  let effectiveMessage = message
+  if (
+    isExternalChannelType(message.channelType) &&
+    (message.providerIdentity || (message.channelAttachmentIds?.length ?? 0) > 0)
+  ) {
+    const model = currentHost?.spec.model?.name || 'unknown'
+    const provider = currentHost?.spec.model?.provider ?? 'unknown'
+    const deniedText =
+      workflowAccessDeniedResponseForMessage(message) ??
+      'Could not verify this channel conversation for your Clerum account.'
+    if (!message.providerIdentity) {
+      return {
+        success: false,
+        status: 'completed',
+        response: deniedText,
+        error: {
+          code: 'CHANNEL_IDENTITY_UNRESOLVED',
+          message: deniedText,
+          retryable: false,
+          provider,
+        },
+        model,
+      }
+    }
+    const identity = message.providerIdentity
+    try {
+      const callerContext = await resolveProviderWorkflowCallerContext(
+        message,
+        key => process.env[key],
+        message.traceContext
+      )
+      const liveLinkedUserId = callerContext?.targetUserId?.trim() ?? ''
+      if (!liveLinkedUserId) {
+        await agent?.reconcileChannelIdentity({
+          medium: identity.medium,
+          workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+          providerUserId: identity.providerUserId,
+          channelScope: null,
+          liveLinkedUserId: null,
+        })
+        return {
+          success: false,
+          status: 'completed',
+          response: deniedText,
+          error: {
+            code: 'CHANNEL_IDENTITY_UNRESOLVED',
+            message: deniedText,
+            retryable: false,
+            provider,
+          },
+          model,
+        }
+      }
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId,
+      })
+      effectiveMessage = { ...message, admittedLinkedUserId: liveLinkedUserId }
+    } catch (error) {
+      const kind = classifyAuthorizationFailureDetailed(error)
+      if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
+        await agent?.reconcileChannelIdentity({
+          medium: identity.medium,
+          workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+          providerUserId: identity.providerUserId,
+          channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
+          liveLinkedUserId: null,
+          communicationChannelRef:
+            kind === 'channel_access_denied' ? communicationChannelRefForIdentity(identity) : null,
+        })
+        return {
+          success: false,
+          status: 'completed',
+          response: deniedText,
+          error: {
+            code: 'CHANNEL_IDENTITY_UNRESOLVED',
+            message: deniedText,
+            retryable: false,
+            provider,
+          },
+          model,
+        }
+      }
+      logResolveFailure(kind, identity, {
+        fields: { channelType: message.channelType, err: error },
+        message:
+          '[Main] Transient error resolving external-channel sender identity before admission:',
+      })
+      return {
+        success: false,
+        error: {
+          code: 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE',
+          message: 'Unable to verify sender identity right now. Please try again.',
+          retryable: true,
+          provider,
+        },
+        model,
+      }
+    }
+  }
+
+  if (!messageQueue) return prepareIncomingMessage(effectiveMessage, options)
   return incomingDelivery.run(
-    message,
+    effectiveMessage,
     messageQueue,
-    () => prepareIncomingMessage(message, options),
-    () => dispatchIncomingMessage(replayedIncomingMessage(message), options)
+    () => prepareIncomingMessage(effectiveMessage, options),
+    () => dispatchIncomingMessage(replayedIncomingMessage(effectiveMessage), options)
   )
 }
 
@@ -2438,6 +2673,23 @@ function runtimeCallerCanReadTask(
 ): boolean {
   if (!caller) return false
 
+  // A reader caller reads only tasks of its own channel, so it names a
+  // non-empty channel type other than rpc. A Desktop task has channel type
+  // rpc and is read through rpc-proxy.
+  if (caller.caller !== 'rpc-proxy' && readerChannelRefused(caller.channelType)) {
+    logger.warn(
+      {
+        event: 'runtime_reader_channel_refused',
+        route,
+        taskId,
+        caller: caller.caller,
+        callerChannelType: caller.channelType ?? null,
+      },
+      'Host runtime event'
+    )
+    return false
+  }
+
   const pending = pendingTaskResults.get(taskId)
   if (pending) {
     const matches = sourceMatchesRuntimeCaller(pending.source, caller)
@@ -2459,16 +2711,146 @@ function runtimeCallerCanReadTask(
 }
 
 /**
- * Handle task result polling from channel-reader (after approval flow).
+ * Handle task result polling: channel-reader after an approval flow, and an
+ * rpc-proxy client (the Desktop or an API client) for its own `rpc` task.
+ *
+ * The stored entry answers first: the parent's own card (`waiting_approval`)
+ * or the final result. While the parent runs, a helper sub-agent's open card
+ * has no stored entry; the poll then shows that card as `waiting_approval`,
+ * built at read time from the broker, so a client that reads no progress
+ * stream still gets the request id to decide. The read check runs first, so
+ * only a caller that may read the task sees its card. `redact` is the
+ * session views' title redactor, which also redacts a helper card there.
  */
 async function handleTaskResult(
   taskId: string,
-  caller?: RuntimeCallerContext
+  caller: RuntimeCallerContext | undefined,
+  redact: (text: string) => string
 ): Promise<MessageResponse | null> {
   if (!runtimeCallerCanReadTask(taskId, caller, 'task_result')) return null
 
   const result = pendingTaskResults.get(taskId)
   if (result) {
+    // Issue #1640 (X11/R79): re-verify live linked identity on ALL external
+    // channel pendingTaskResults statuses (waiting_approval, completed, failed)
+    // before returning any response, attachments, or approval payload.
+    if (
+      isExternalChannelType(result.source.channelType) &&
+      (result.linkedUserId || result.providerIdentity)
+    ) {
+      const provider = currentHost?.spec.model?.provider ?? 'unknown'
+      if (!result.linkedUserId || !result.providerIdentity) {
+        pendingTaskResults.delete(taskId)
+        return {
+          success: false,
+          status: 'completed',
+          error: {
+            code: 'approval_identity_revoked',
+            message: 'Your channel account link is no longer active.',
+            retryable: false,
+            provider,
+          },
+          model: result.model,
+        }
+      }
+      const identity = result.providerIdentity
+      try {
+        const liveContext = await resolveProviderWorkflowCallerContext(
+          {
+            content: '',
+            channelType: identity.medium,
+            channelId: result.source.channelId,
+            sender: result.source.sender,
+            timestamp: new Date().toISOString(),
+            messageId: `task-result-verify-${taskId}`,
+            hostRef: identity.providerTarget?.hostRef || currentHost?.name || config.hostName,
+            providerIdentity: identity,
+          },
+          key => process.env[key]
+        )
+        const liveLinkedUserId = liveContext?.targetUserId?.trim() ?? ''
+        if (!liveLinkedUserId) {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: null,
+            liveLinkedUserId: null,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_revoked',
+              message: 'Your channel account link is no longer active.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+        if (liveLinkedUserId !== result.linkedUserId) {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: null,
+            liveLinkedUserId,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_mismatch',
+              message: 'Your channel account link changed.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+      } catch (error) {
+        const kind = classifyAuthorizationFailureDetailed(error)
+        if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
+            liveLinkedUserId: null,
+            communicationChannelRef:
+              kind === 'channel_access_denied'
+                ? communicationChannelRefForIdentity(identity)
+                : null,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_revoked',
+              message: 'Your channel account link is no longer active.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+        // Transient broker error or a missing Slack scope: keep entry intact and
+        // do not disclose body.
+        logResolveFailure(kind, identity, {
+          fields: { taskId, channelType: result.source.channelType, err: error },
+          message: '[Main] Transient error verifying identity for task result poll:',
+        })
+        return {
+          success: true,
+          status: 'pending',
+        }
+      }
+    }
+
     if (result.status === 'waiting_approval' && result.approval) {
       // Another tool needs approval — return notification for channel-reader
       return {
@@ -2505,6 +2887,24 @@ async function handleTaskResult(
     return response
   }
 
+  if (taskLifecycle?.getStatus(taskId) === 'cancelled') {
+    return {
+      success: false,
+      status: 'cancelled',
+    }
+  }
+
+  // A helper's open card: projected on each read, never stored.
+  const helperCard = helperCardApproval(taskId, redact)
+  if (helperCard) {
+    return {
+      success: true,
+      status: 'waiting_approval',
+      approval: helperCard,
+      model: currentHost?.spec.model?.name || 'unknown',
+    }
+  }
+
   // Task still processing or not found
   return {
     success: true,
@@ -2515,9 +2915,11 @@ async function handleTaskResult(
 /**
  * Phase 6: Handle approval/denial decisions from /approve and /deny endpoints.
  */
-async function handleApprovalDecision(
-  decision: ApprovalDecision
-): Promise<{ success: boolean; error?: string }> {
+async function handleApprovalDecision(decision: ApprovalDecision): Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}> {
   if (!agent) {
     return { success: false, error: 'Agent not initialized' }
   }
@@ -2576,39 +2978,22 @@ async function handleProviderWorkflowApprovalDecision(
 }
 
 /**
- * Each code is bound to the ONE status control-api emits it with. A pair that
- * does not match exactly (403 medium_account_not_found, 404
- * communication_channel_access_denied) is 'error', so a code reused later under a
- * different status with a different meaning cannot silently widen this whitelist.
- */
-const UNRESOLVED_BROKER_CODE_STATUS = new Map<string, number>([
-  ['medium_account_not_found', 404],
-  ['communication_channel_access_denied', 403],
-])
-
-/**
  * An unlinked or access-denied identity reaches us as a THROWN 404/403 from the
  * broker, not as a null context. Only these map to 'unresolved'; everything else
- * (5xx, timeouts, network failures, unrecognized codes) is 'error', which keeps
- * channel-reader silent so a control-api outage never tells linked users they are
+ * (5xx, timeouts, network failures, unrecognized codes, and a Slack app without
+ * the users:read.email scope, class 'configuration') is 'error'. channel-reader
+ * then does not process the message and tries to tell the sender so, without saying
+ * they are unlinked, so a control-api outage never tells linked users they are
  * unlinked.
  */
 export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'error' {
-  if (error instanceof WorkflowBrokerRequestError && error.code) {
-    const expectedStatus = UNRESOLVED_BROKER_CODE_STATUS.get(error.code)
-    // `expectedStatus !== undefined` first: an unrecognized code lookup and a
-    // missing status would otherwise compare undefined === undefined and classify
-    // 'unresolved'.
-    if (expectedStatus !== undefined && expectedStatus === error.status) {
-      return 'unresolved'
-    }
-  }
-  return 'error'
+  const kind = classifyAuthorizationFailureDetailed(error)
+  return kind === 'account_unresolved' || kind === 'channel_access_denied' ? 'unresolved' : 'error'
 }
 
 export async function handleProviderMessageAuthorization(
   input: ProviderMessageAuthorization
-): Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }> {
+): Promise<ProviderMessageAuthorizationResult> {
   const identity = input.providerIdentity
   try {
     const context = await resolveProviderWorkflowCallerContext(
@@ -2624,20 +3009,56 @@ export async function handleProviderMessageAuthorization(
       },
       key => process.env[key]
     )
-    if (context?.targetUserId) {
+    const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
+    if (liveLinkedUserId) {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId,
+      })
       return { authorized: true }
     }
     // A null context is unreachable for validated Slack traffic: channel-reader's
     // handoff validation already rejects malformed provider identities before this
-    // runs. Treat it as 'error' (fail closed, stay silent) rather than invent a
+    // runs. Treat it as 'error' (fail closed, never reported as unlinked) rather than invent a
     // reason we cannot substantiate.
     return { authorized: false, reason: 'error' }
   } catch (error) {
-    const reason = classifyAuthorizationFailure(error)
-    logger.warn(
-      { reason: reason, err: error },
-      '[Main] Provider message authorization failed closed ():'
-    )
+    const detailed = classifyAuthorizationFailureDetailed(error)
+    const reason =
+      detailed === 'account_unresolved' || detailed === 'channel_access_denied'
+        ? 'unresolved'
+        : 'error'
+    if (detailed === 'account_unresolved') {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId: null,
+      })
+    } else if (detailed === 'channel_access_denied') {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: identity.providerChannelId,
+        liveLinkedUserId: null,
+        communicationChannelRef: communicationChannelRefForIdentity(identity),
+      })
+    }
+    logResolveFailure(detailed, identity, {
+      fields: { reason: reason, err: error },
+      message: '[Main] Provider message authorization failed closed ():',
+    })
+    if (detailed === 'account_unresolved') {
+      return { authorized: false, reason, noticeReason: 'no_match' }
+    }
+    if (detailed === 'channel_access_denied') {
+      return { authorized: false, reason, noticeReason: 'missing_channel_grant' }
+    }
     return { authorized: false, reason }
   }
 }
@@ -2681,7 +3102,10 @@ async function handleProviderWorkflowResultRequest(
   try {
     context = await resolveProviderWorkflowCallerContext(message, key => process.env[key])
   } catch (error) {
-    logger.warn({ err: error }, '[Main] Provider workflow result access failed closed:')
+    logResolveFailure(classifyAuthorizationFailureDetailed(error), input.providerIdentity, {
+      fields: { err: error },
+      message: '[Main] Provider workflow result access failed closed:',
+    })
     context = null
   }
   if (!context?.targetUserId && !context?.targetTeamId) {
@@ -2759,21 +3183,7 @@ function getCronResults(caller?: RuntimeCallerContext): Array<PendingCronResult 
       ? entries.filter(([, entry]) => sourceMatchesRuntimeCaller(entry.origin, caller))
       : entries
 
-  const results = filteredEntries.map(([id, entry]) => ({
-    id,
-    ...entry,
-  }))
-  for (const [id, entry] of filteredEntries) {
-    // D8 delivered-on-read: the caller fetched this cron result. Stamp it
-    // BEFORE markFileAttachmentsDelivered (which re-sets a spread copy) so
-    // the stamp survives. A read is delivery — the explicit ACK delete below
-    // remains the strong consumption signal; the stamp only unpins the
-    // stateless pendingResults idle gauge.
-    markResultDelivered(entry)
-    markFileAttachmentsDelivered(pendingCronResults, id, entry)
-  }
-
-  return results
+  return readCronResults(filteredEntries)
 }
 
 /**
@@ -2975,20 +3385,13 @@ async function startRPCServer(): Promise<void> {
   const toolErrorSafety = new BasicSafety(() => configStore?.listSecretEntries() ?? [])
   const redactToolError = (toolName: string, rawError: string): string =>
     sanitizeError(toolErrorSafety.sanitizeOutput(toolName, rawError).content)
-  // spec 15 — re-redact a session title before it hits the list wire (defense in
-  // depth §5). Uses the non-logging redaction primitive so a 100-item page does
-  // not emit 100 log lines, and skips `sanitizeError` (which would truncate a
-  // legit title). Same operator secret list as the tool-error path.
-  const redactTitle = (rawTitle: string): string =>
-    toolErrorSafety.sanitizeFreeformContent(rawTitle, {
-      secretWarning: 'Potential secret detected in session title',
-    }).content
 
   const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
     getConversationManager: () => agent!.getConversationManager(),
     redactToolError,
     redactTitle,
     approvalSnapshot: () => agent!.approvalSnapshot(),
+    openHelperCard: sessionKey => agent!.openHelperCardForSession(sessionKey),
     sessionModel: selections => {
       const pair = taskModelPair(selections)
       // No Host model means no task can run; 'unknown' reads as "no classifier".
@@ -3109,6 +3512,39 @@ async function startRPCServer(): Promise<void> {
     )
 
   rpcServer.onMessage(handleIncomingMessage)
+  // Issue #1640 (X4) — streaming inbound channel attachment ingest route.
+  rpcServer.onChannelAttachmentIngest(
+    createChannelAttachmentIngestHandler({
+      store:
+        channelAttachmentStore ??
+        new ChannelAttachmentStore({ hostWorkspaceRoot: null, sessionStoreMode: 'memory' }),
+      insertAttachment: async row => {
+        const store = conversationStoreHandle?.store
+        if (!store?.insertChannelAttachment) {
+          throw new ChannelAttachmentStoreError(
+            'channel_attachment_store_unavailable',
+            'Durable conversation store is unavailable for channel attachments'
+          )
+        }
+        return store.insertChannelAttachment(row)
+      },
+      resolveCallerContext: msg =>
+        resolveProviderWorkflowCallerContext(msg, key => process.env[key], msg.traceContext),
+      lifecycleGate: {
+        isIntakeFenced: () => statelessHeartbeat?.isIntakeFenced() ?? false,
+        noteIntakeActivity: () => {
+          statelessHeartbeat?.noteIntakeActivity()
+        },
+        noteFencedIntake: () => {
+          statelessHeartbeat?.noteFencedIntake()
+        },
+      },
+      tracker: inFlightChannelAttachmentIngests,
+      maxBytes: config.channelAttachmentMaxBytes,
+      ttlHours: config.channelAttachmentTtlHours,
+      sessionStoreMode: config.sessionStoreMode,
+    })
+  )
   rpcServer.setArtifactSecretEntriesProvider(() => configStore?.listSecretEntries() ?? [])
   // Generated files are per user: each Desktop user lists and downloads only
   // their own folder under the Host's caller roots.
@@ -3135,6 +3571,7 @@ async function startRPCServer(): Promise<void> {
   rpcServer.onApproval(handleApprovalDecision)
   wireWorkflowApprovalRuntimeRoutes(rpcServer, {
     providerMessageAuthorization: handleProviderMessageAuthorization,
+    slackContextSenders: input => forwardSlackContextSenders(input),
     providerWorkflowApprovalDecision: handleProviderWorkflowApprovalDecision,
     providerWorkflowApprovalResolve: handleProviderWorkflowApprovalResolve,
     workflowApprovalNotificationClaim: handleWorkflowApprovalNotificationClaim,
@@ -3143,7 +3580,7 @@ async function startRPCServer(): Promise<void> {
     telegramWorkflowApprovalVerification: handleTelegramWorkflowApprovalVerification,
   })
   rpcServer.onProviderWorkflowResultRequest(handleProviderWorkflowResultRequest)
-  rpcServer.onTaskResult(handleTaskResult)
+  rpcServer.onTaskResult((taskId, caller) => handleTaskResult(taskId, caller, redactTitle))
   rpcServer.onCronResults(getCronResults)
   rpcServer.onCronResultAck(acknowledgeCronResult)
   rpcServer.onSessionsList(handleSessionsList)
@@ -3264,6 +3701,82 @@ async function startRPCServer(): Promise<void> {
   await rpcServer.start()
 }
 
+function operatorSecretEntries(): Array<{ name: string; value: string }> {
+  return configStore?.listSecretEntries() ?? []
+}
+
+/** Bound on the catalog cycle the drain runs after its final checkpoint. */
+const SESSION_CATALOG_FLUSH_TIMEOUT_MS = 10_000
+/** Bound on waiting for a catalog cycle in flight at shutdown. */
+const SESSION_CATALOG_STOP_TIMEOUT_MS = 2_000
+
+/**
+ * Start publishing this host's rpc sessions to the cross-agent catalog. Needs
+ * the durable store (the outbox lives in state.db) and the runtime
+ * credentials; without them the host simply stays out of the catalog. Must run
+ * before the stateless heartbeat, whose drain gate reads it.
+ */
+function startSessionCatalogPublisher(): void {
+  const persistQueue = conversationStoreHandle?.persistQueue
+  if (!persistQueue) return
+  const gatewayBaseUrl = config.mcpHostGatewayUrl
+  if (!gatewayBaseUrl || !config.hostName) {
+    logger.info({}, '[Main] Session catalog publisher disabled: no gateway URL or host name')
+    return
+  }
+  let auth: McpHostRuntimeAuth | null
+  try {
+    if (!runtimeAuth) runtimeAuth = createMcpHostRuntimeAuth()
+    auth = runtimeAuth
+  } catch (err) {
+    logger.error({ err }, '[Main] Session catalog publisher disabled: invalid runtime credentials')
+    return
+  }
+  if (!auth) {
+    logger.info({}, '[Main] Session catalog publisher disabled: no runtime credentials')
+    return
+  }
+  const publisherAuth = auth
+  startRuntimeAuthProactiveRefresh(publisherAuth)
+  sessionCatalogPublisher = new SessionCatalogPublisher({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    drainHoldMs: config.sessionCatalogDrainHoldMs,
+    // Read on each answer: the rebuilder is created below.
+    getSnapshotPageWatermarks: () => sessionCatalogRebuilder,
+  })
+  sessionCatalogPublisher.start()
+  logger.info({ hostRef: config.hostName }, '[Main] Session catalog publisher started')
+
+  // After the publisher: its first poll may start a rebuild right away.
+  sessionCatalogRebuilder = new SessionCatalogRebuilder({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    // Created right after this; a host that is not stateless has none and is
+    // always active.
+    getLifecycleState: () => statelessHeartbeat?.getState() ?? 'active',
+    holdMs: config.sessionCatalogRebuildHoldMs,
+    pollIntervalMs: config.sessionCatalogRebuildPollMs,
+  })
+  sessionCatalogRebuilder.start()
+}
+
 /**
  * Stage 3 (stateless-agents) — start the push heartbeat emitter and wire the
  * reversible DRAINING fence into the runtime intake route. No-op unless
@@ -3338,7 +3851,7 @@ function startStatelessHeartbeat(): void {
     // the store's RAM cache (reconcilePinning), so the in-RAM scan cannot
     // miss an active or awaiting session.
     getConditions: () => {
-      let activeTask = false
+      let activeTask = inFlightChannelAttachmentIngests.count > 0
       let awaitingApproval = false
       for (const { conversation } of handle.store.listByPrefix('')) {
         if (
@@ -3378,9 +3891,18 @@ function startStatelessHeartbeat(): void {
         // scheduler store per tick (in-RAM jobs-map scan); no scheduler wired
         // means no schedules exist on this host.
         activeCronSchedules: cronScheduler !== null && cronScheduler.hasEnabledJobs(),
+        catalogSync: catalogSyncHold(sessionCatalogPublisher, sessionCatalogRebuilder, Date.now()),
       }
     },
-    flushFinalCheckpoint: () => persistQueue.drain(),
+    flushFinalCheckpoint: async () => {
+      await inFlightChannelAttachmentIngests.waitForAll()
+      await persistQueue.drain()
+    },
+    // The final checkpoint may have left catalog rows the last cycle has not
+    // counted; one more cycle, bounded, refreshes the gate before the re-check.
+    flushCatalog: () =>
+      sessionCatalogPublisher?.flushNow({ timeoutMs: SESSION_CATALOG_FLUSH_TIMEOUT_MS }) ??
+      Promise.resolve(),
   })
   rpcServer.setLifecycleGate(heartbeat)
   heartbeat.start()
@@ -3428,9 +3950,21 @@ async function shutdown(signal: string): Promise<void> {
   mcpAuthorityStalenessDeadline.clear()
   stopMcpStatusHeartbeat()
   statelessHeartbeat?.stop()
+  // The outbox is durable: whatever is unsent goes out after the next start.
+  // Stop scheduling now; the bounded wait for a cycle in flight runs alongside
+  // the rest of the shutdown and is awaited only before the store closes, so a
+  // hung control-api cannot eat into the grace period the store drain needs.
+  const catalogPublisherStopped = Promise.all([
+    sessionCatalogPublisher?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+    sessionCatalogRebuilder?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+  ])
   if (guardrailResolveTimer) {
     clearInterval(guardrailResolveTimer)
     guardrailResolveTimer = null
+  }
+  if (channelAttachmentSweepTimer) {
+    clearInterval(channelAttachmentSweepTimer)
+    channelAttachmentSweepTimer = null
   }
 
   if (agent) {
@@ -3464,10 +3998,12 @@ async function shutdown(signal: string): Promise<void> {
   await pluginWorkloadSdkBootstrapServer?.stop()
   await pluginWorkloadSdkServer?.stop()
   await rpcServer?.stop()
+  await inFlightChannelAttachmentIngests.waitForAll()
 
   // T2.1 — drain pending DB writes, then terminate the SQLite worker. A
   // write that could not be persisted makes the process exit 1.
   let exitCode = 0
+  await catalogPublisherStopped
   if (conversationStoreHandle) {
     const handle = conversationStoreHandle
     exitCode = await storeShutdownExitCode(() => handle.shutdown())
@@ -3582,6 +4118,9 @@ async function startDevMode(): Promise<void> {
   // Start RPC server
   await startRPCServer()
 
+  // Before the heartbeat: its drain gate reads the publisher.
+  startSessionCatalogPublisher()
+
   // Stage 3 — stateless lifecycle heartbeat + reversible DRAINING fence.
   startStatelessHeartbeat()
 
@@ -3653,6 +4192,9 @@ async function startProductionMode(): Promise<void> {
 
   // Start RPC server — readiness answers from here on
   await startRPCServer()
+
+  // Before the heartbeat: its drain gate reads the publisher.
+  startSessionCatalogPublisher()
 
   // Stage 3 — stateless lifecycle heartbeat + reversible DRAINING fence.
   startStatelessHeartbeat()
@@ -3963,6 +4505,7 @@ async function main(): Promise<void> {
       rpcServer.setWorkflowService(workflowService)
       wireWorkflowApprovalRuntimeRoutes(rpcServer, {
         providerMessageAuthorization: handleProviderMessageAuthorization,
+        slackContextSenders: input => forwardSlackContextSenders(input),
         providerWorkflowApprovalDecision: handleProviderWorkflowApprovalDecision,
         providerWorkflowApprovalResolve: handleProviderWorkflowApprovalResolve,
         workflowApprovalNotificationClaim: handleWorkflowApprovalNotificationClaim,
@@ -4018,8 +4561,15 @@ export const mainRpcTestSeams = {
   setMessageQueue(next: MessageQueue | null): void {
     messageQueue = next
   },
+  setTaskLifecycle(next: TaskLifecycle | null): void {
+    taskLifecycle = next
+  },
   failoverEngine(): FailoverEngine | null {
     return failoverEngine
+  },
+  /** Undefined restores the handler's default timeout. */
+  setSyncMessageTimeoutMs(ms: number | undefined): void {
+    syncMessageTimeoutMs = ms
   },
   async startRPCServer(): Promise<RPCServer> {
     await startRPCServer()

@@ -1,5 +1,6 @@
 import { ApiError } from '../../../../../../src/httpClient'
 import { RpcProxyClient } from '../../../../../../src/rpcProxyClient'
+import type { WakeHostResult } from '../../../../../../src/types'
 import {
   HOST_ACCESS_DENIED_CODE,
   HOST_ACCESS_REVOKED_CODE,
@@ -22,6 +23,14 @@ import {
 
 const RPC_TOKEN = 'rpc-token'
 
+/**
+ * The producers get their base URL here, not from `config`: this module builds
+ * an answer at load, and importers that mock `src/config.js` with only the
+ * fields they use would otherwise crash it on import. `fetch` is stubbed and no
+ * producer message carries the URL, so its value never reaches a fixture.
+ */
+const newRpcProxyClient = (): RpcProxyClient => new RpcProxyClient(() => 'http://rpc-proxy.test')
+
 /** rpc-proxy's own Host-access denial body (cross-layer contract, R1-M6). */
 const HOST_ACCESS_DENIAL_ERROR = 'Forbidden: user cannot access this host'
 
@@ -31,6 +40,9 @@ export type RpcChannel =
   | 'rpc:renameSession'
   | 'rpc:invokeHostMessage'
   | 'rpc:getTaskResult'
+  | 'rpc:wakeHost'
+  | 'rpc:getHostStatus'
+  | 'rpc:getHostModels'
 
 /** The rejection `ipcRenderer.invoke` produces for a main-process throw. */
 export function wrapLikeElectronIpc(channel: string, error: Error): Error {
@@ -61,7 +73,7 @@ async function rejectionOf(
     return response.clone()
   }) as typeof fetch
   try {
-    await call(new RpcProxyClient())
+    await call(newRpcProxyClient())
   } catch (error) {
     if (fetchCalls === 0) {
       throw new Error(`producer rejected before calling fetch: ${String(error)}`)
@@ -92,6 +104,12 @@ function callFor(channel: RpcChannel): (client: RpcProxyClient) => Promise<unkno
         )
     case 'rpc:getTaskResult':
       return client => client.getTaskResult(RPC_TOKEN, 'agent-x', 'task-1')
+    case 'rpc:wakeHost':
+      return client => client.wakeHost(RPC_TOKEN, 'agent-x')
+    case 'rpc:getHostStatus':
+      return client => client.getHostStatus(RPC_TOKEN, 'agent-x')
+    case 'rpc:getHostModels':
+      return client => client.getHostModels(RPC_TOKEN, 'agent-x', '')
   }
 }
 
@@ -164,10 +182,13 @@ export function ipcServerErrorMentioning403(channel: RpcChannel): Promise<Error>
  * name contains a status-looking number (R1-M16: `support-401 is waking`).
  * `AppService` pulls in Electron main-process modules, so the mapping's text
  * is reproduced here; `appService.hostWaking.test.ts` pins the producer side.
- * Only the Host send path maps a waking Host to this text (R3-L15); every other
- * channel surfaces the raw 503, so build those with `ipcHttpError`.
+ * The Host send and the transcript read map a waking Host to this text; every
+ * other channel surfaces the raw 503, so build those with `ipcHttpError`.
  */
-export function ipcHostWaking(channel: 'rpc:invokeHostMessage', hostRef: string): Error {
+export function ipcHostWaking(
+  channel: 'rpc:invokeHostMessage' | 'rpc:loadSessionMessages',
+  hostRef: string
+): Error {
   const cause = new ApiError(
     '503 Service Unavailable: Host is waking up',
     503,
@@ -179,3 +200,42 @@ export function ipcHostWaking(channel: 'rpc:invokeHostMessage', hostRef: string)
     new Error(`host_waking: agent host "${hostRef}" is waking up — retry shortly`)
   )
 }
+
+/**
+ * rpc-proxy's wake-route bodies, copied from its handler (`routes/rpc.ts`, the
+ * wake passthrough) the same way the main-process wake tests do; the client
+ * parses them with the REAL `RpcProxyClient.wakeHost`.
+ */
+const WAKE_ROUTE_REPLIES = {
+  active: { status: 200, body: { status: 'active' } },
+  'wake-requested': { status: 202, body: { status: 'wake-requested' } },
+  'not-stateless': { status: 409, body: { status: 'not-stateless' } },
+} as const
+
+/**
+ * A resolved `rpc:wakeHost` answer as the renderer receives it: the REAL
+ * `RpcProxyClient.wakeHost` parses rpc-proxy's body, and main adds the age of
+ * the request (`AppService.settleWakeOutcome` spreads the client's answer and
+ * appends `ageMs`; `AppService` itself cannot load outside Electron main).
+ * `unavailable` is main's own projection of a failure and is not built here.
+ */
+export async function ipcWakeAnswer(
+  status: keyof typeof WAKE_ROUTE_REPLIES,
+  ageMs = 0
+): Promise<WakeHostResult> {
+  const reply = WAKE_ROUTE_REPLIES[status]
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => jsonResponse(reply.status, 'OK', reply.body)) as typeof fetch
+  try {
+    const answer = await newRpcProxyClient().wakeHost(RPC_TOKEN, 'agent-x')
+    return { ...answer, ageMs } as WakeHostResult
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+/**
+ * Built once at load, for synchronous factories (the mock bridge's default):
+ * calling ipcWakeAnswer per request would swap the global fetch concurrently.
+ */
+export const WAKE_ANSWER_NOT_STATELESS: WakeHostResult = await ipcWakeAnswer('not-stateless')

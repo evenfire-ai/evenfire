@@ -1,6 +1,15 @@
-import { pool } from '../db.js'
+import { pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { getUserAgents } from './directory/index.js'
+import {
+  disableExternalChannelIdentityKey,
+  selectIdentitiesOfKeyForUpdate,
+} from './externalChannelIdentityService.js'
+import {
+  type ExternalChannelIdentityKey,
+  type ExternalChannelMediumAdapter,
+  externalChannelMediumAdapterFor,
+} from './externalChannelMediumAdapters.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 import { removeSlackAssociations } from './workflowApprovalMediumSlackVerificationService.js'
 import { removeTeamsAssociations } from './workflowApprovalMediumTeamsVerificationService.js'
@@ -290,6 +299,52 @@ export async function attachTelegramTargetsToAccounts(
   })
 }
 
+/**
+ * Deletes the user's disabled row of an identity medium's key (a Slack row
+ * with workspace, a Teams row with object id). When no active account row of
+ * the key remains, matched on the adapter's account-row key column, and the
+ * key's active identity is this user's, that identity ends with
+ * `user_unlink`. The identities of the key are locked first, as the key-wide
+ * disable does; the identity of another user is never changed.
+ */
+async function deleteDisabledRowAndEndIdentity(params: {
+  adapter: ExternalChannelMediumAdapter
+  userId: string
+  accountId: string
+  key: ExternalChannelIdentityKey
+}): Promise<boolean> {
+  const { adapter } = params
+  return withTransaction(async db => {
+    const identities = await selectIdentitiesOfKeyForUpdate(db, adapter, params.key)
+    const deleted = await db.query(
+      `DELETE FROM workflow_approval_medium_accounts
+        WHERE id = $1 AND user_id = $2 AND disabled_at IS NOT NULL`,
+      [params.accountId, params.userId]
+    )
+    if ((deleted.rowCount ?? 0) === 0) return false
+    const ownActive = identities.find(
+      identity => identity.disabledAt === null && identity.userId === params.userId
+    )
+    if (!ownActive) return true
+    const activeRows = await db.query(
+      `SELECT 1
+         FROM workflow_approval_medium_accounts
+        WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
+          AND disabled_at IS NULL
+        LIMIT 1`,
+      [adapter.medium, params.key.providerScopeId, params.key.providerAccountId]
+    )
+    if ((activeRows.rowCount ?? 0) > 0) return true
+    await db.query(
+      `UPDATE external_channel_identities
+          SET disabled_at = now(), disabled_reason = 'user_unlink'
+        WHERE id = $1`,
+      [ownActive.id]
+    )
+    return true
+  })
+}
+
 export async function disableVerifiedMediumAccountWithTelegramAssociations(params: {
   gateway: K8sGateway
   userId: string
@@ -299,6 +354,7 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
     `SELECT id,
             medium,
             provider_user_id AS "providerUserId",
+            provider_directory_user_id AS "providerDirectoryUserId",
             provider_workspace_id AS "providerWorkspaceId",
             provider_channel_id AS "providerChannelId",
             disabled_at AS "disabledAt"
@@ -311,17 +367,57 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
   const row = current.rows[0] as {
     medium: string
     providerUserId: string
+    providerDirectoryUserId: string | null
     providerWorkspaceId: string | null
     providerChannelId: string | null
     disabledAt: string | null
   }
+  const adapter = externalChannelMediumAdapterFor(row.medium)
+  const key = adapter
+    ? adapter.identityKey({
+        providerWorkspaceId: row.providerWorkspaceId,
+        providerUserId: row.providerUserId,
+        providerDirectoryUserId: row.providerDirectoryUserId,
+      })
+    : null
   if (row.disabledAt) {
+    if (adapter && key) {
+      return deleteDisabledRowAndEndIdentity({
+        adapter,
+        userId: params.userId,
+        accountId: params.accountId,
+        key,
+      })
+    }
+    // A row without an identity key (Telegram, Discord, Slack without
+    // workspace, Teams with object id NULL): only the row is deleted.
     const deleted = await pool.query(
       `DELETE FROM workflow_approval_medium_accounts
         WHERE id = $1 AND user_id = $2 AND disabled_at IS NOT NULL`,
       [params.accountId, params.userId]
     )
     return (deleted.rowCount ?? 0) > 0
+  }
+  if (adapter && key) {
+    // A user unlink of an identity-medium row removes the key: its identity
+    // (`user_unlink`) and every active row of the key, then each disabled
+    // row's channel association with that row's sender id.
+    const providerWorkspaceId = row.providerWorkspaceId
+    const keyRows = await withTransaction(db =>
+      disableExternalChannelIdentityKey(db, adapter, key, 'user_unlink')
+    )
+    if (!keyRows.some(disabledRow => disabledRow.id === params.accountId)) return false
+    for (const disabledRow of keyRows) {
+      if (disabledRow.userId !== params.userId || !disabledRow.providerChannelId) continue
+      await adapter.removeChannelAssociations({
+        gateway: params.gateway,
+        userId: params.userId,
+        providerUserId: disabledRow.providerUserId,
+        providerWorkspaceId,
+        providerChannelId: disabledRow.providerChannelId,
+      })
+    }
+    return true
   }
   const disabled = await pool.query(
     `UPDATE workflow_approval_medium_accounts

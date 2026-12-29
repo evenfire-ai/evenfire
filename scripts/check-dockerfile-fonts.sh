@@ -149,7 +149,8 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
 done
 
 if [ -n "$workflow" ]; then
-  # The apt install of the job that runs the mcp-host tests: the one naming fonts.
+  # The apt installs of the job that runs the mcp-host tests: every line naming
+  # fonts (the download and the install) must name each package.
   lines="$(grep -n 'apt-get install' "$workflow" | grep 'fonts-' || true)"
   if [ -z "$lines" ]; then
     report "$workflow: no apt-get install of the mcp-host fonts"

@@ -1,10 +1,9 @@
 /** Control-plane directory: users, teams, membership, invites, context/agent access. */
-export type { AdminDeleteTeamResult, AdminDeleteUserResult } from './types.js'
+export type { AdminDeleteTeamResult } from './types.js'
 
 export { googleLoginData, passwordLoginData, verifyUserPassword } from './login.js'
 
 export {
-  adminDeleteUser,
   createAdminUser,
   DesktopUserRetirementError,
   getAdminUserContext,

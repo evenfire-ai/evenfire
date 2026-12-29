@@ -1629,8 +1629,9 @@ describe('HostReconciler Host inventory mutation authority', () => {
     }
     const authority = { current: { known: true, generation: 9 } }
     wireAuthoritativeHost(reconciler, host, authority)
+    reconciler.setIsCommunicationChannelCacheSynced(() => true)
     const revisionStarted = deferred()
-    const releaseRevision = deferred<string>()
+    const releaseRevision = deferred<{ revision: string; notFoundSecretNames: Set<string> }>()
     vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockImplementation(
       async () => {
         revisionStarted.resolve(undefined)
@@ -1644,7 +1645,7 @@ describe('HostReconciler Host inventory mutation authority', () => {
     const pending = reconciler.patchChannelReaderRevisionAnnotation(host.name)
     await revisionStarted.promise
     authority.current = { known: false, generation: 10 }
-    releaseRevision.resolve('resolved-revision')
+    releaseRevision.resolve({ revision: 'resolved-revision', notFoundSecretNames: new Set() })
     await pending
 
     expect(patchDeployment).not.toHaveBeenCalled()
@@ -1672,8 +1673,9 @@ describe('HostReconciler Host inventory mutation authority', () => {
       let current: HostCRD = host
       reconciler.setResolveCurrentHost(name => (name === host.name ? current : undefined))
       reconciler.setHostWatchAuthority(() => ({ known: true, generation: 9 }))
+      reconciler.setIsCommunicationChannelCacheSynced(() => true)
       const revisionStarted = deferred()
-      const releaseRevision = deferred<string>()
+      const releaseRevision = deferred<{ revision: string; notFoundSecretNames: Set<string> }>()
       vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockImplementation(
         async () => {
           revisionStarted.resolve(undefined)
@@ -1687,7 +1689,7 @@ describe('HostReconciler Host inventory mutation authority', () => {
       const pending = reconciler.patchChannelReaderRevisionAnnotation(host.name)
       await revisionStarted.promise
       current = replaceCurrent(host)
-      releaseRevision.resolve('resolved-revision')
+      releaseRevision.resolve({ revision: 'resolved-revision', notFoundSecretNames: new Set() })
       await pending
 
       expect(patchDeployment).not.toHaveBeenCalled()
@@ -1715,9 +1717,11 @@ describe('HostReconciler Host inventory mutation authority', () => {
       liveRevision = 'revision-a'
       order.push('reconcile-a:write')
     })
-    vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockResolvedValue(
-      'revision-b'
-    )
+    reconciler.setIsCommunicationChannelCacheSynced(() => true)
+    vi.spyOn(reconciler as any, 'computeChannelReaderRevisionForHost').mockResolvedValue({
+      revision: 'revision-b',
+      notFoundSecretNames: new Set<string>(),
+    })
     const patchDeployment = vi
       .spyOn((reconciler as any).appsApi, 'patchNamespacedDeployment')
       .mockImplementation(async (request: any) => {

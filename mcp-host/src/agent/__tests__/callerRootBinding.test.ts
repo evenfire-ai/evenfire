@@ -159,7 +159,7 @@ describe('degraded GFS caller-root binding', () => {
           return { workspaceFile, localExecutor: workspaceFile, visual: false }
         },
         logger: { info: vi.fn(), warn: vi.fn() },
-        approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+        approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
       }
 
       const admit = createIncomingAdmission(deps)

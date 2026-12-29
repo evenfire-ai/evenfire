@@ -133,6 +133,8 @@ interface DriveOptions {
   shellClassifier?: ShellClassifierCaller
   usageReporter?: UsageReporter
   usageStaticContext?: AdapterStaticContext
+  /** A loaded Host with no `spec.approval`: the policy is the env policy only. */
+  noHostSpec?: boolean
 }
 
 interface DriveResult {
@@ -145,6 +147,8 @@ interface DriveResult {
   executor: TaskExecutor
   manager: ConversationManager
   holder: PolicyHolder
+  /** The scheduler the task ran with; absent when the helper wires none. */
+  scheduler?: CronScheduler
 }
 
 async function drive(options: DriveOptions): Promise<DriveResult> {
@@ -230,7 +234,11 @@ async function drive(options: DriveOptions): Promise<DriveResult> {
       : {}),
     modelName: 'claude-test',
     approvalConfig: holder.policy,
-    approvalConfigProvider: () => ({ effective: holder.policy, hostSpec: holder.policy }),
+    approvalConfigProvider: () => ({
+      effective: holder.policy,
+      hostSpec: options.noHostSpec ? undefined : holder.policy,
+      hostLoaded: true,
+    }),
     guardrailsConfig: options.guardrails,
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: scheduler,
@@ -265,6 +273,7 @@ async function drive(options: DriveOptions): Promise<DriveResult> {
     executor,
     manager,
     holder,
+    scheduler,
   }
 }
 
@@ -1011,6 +1020,84 @@ describe('approval mode admission', () => {
   })
 })
 
+describe('fixed-channel wiring through TaskExecutor', () => {
+  /** The text as the model reads it inside the serialized turn. */
+  function asSeen(text: string): string {
+    return JSON.stringify(text).slice(1, -1)
+  }
+
+  it('a Slack task stored manual carries its channel, requested mode and stateless flag', async () => {
+    const askShell: GuardrailsConfig = {
+      rules: [
+        {
+          id: 'ask-shell',
+          action: 'ask',
+          match: { tool: { provenance: 'native', name: 'shell_exec' } },
+        },
+      ],
+    }
+    // Prints fixed-ran, a string the call itself does not contain.
+    const command = "printf '%s-%s' fixed ran"
+    const slackShell = await drive({
+      mode: 'manual',
+      channelType: 'slack',
+      ceiling: 'allow_all',
+      calls: [shell('sh-slack-ask', command)],
+      guardrails: askShell,
+    })
+    expect(slackShell.approval).toBeUndefined()
+    expect(slackShell.completed).toBe(true)
+    const slackShellTurn = JSON.stringify(slackShell.messages)
+    expect(slackShellTurn).toContain(
+      asSeen(
+        'Blocked by guardrail policy (rule:ask-shell): "shell_exec" needs an approval and this ' +
+          'channel has no approval step.'
+      )
+    )
+    expect(slackShellTurn).not.toContain('fixed-ran')
+    const rpcShell = await drive({
+      mode: 'allow_all',
+      channelType: 'rpc',
+      ceiling: 'allow_all',
+      calls: [shell('sh-rpc-ask', command)],
+      guardrails: askShell,
+    })
+    expect(rpcShell.approval?.tool_name).toBe('shell_exec')
+
+    appConfig.statelessLifecycle = true
+    appConfig.nativeTool.statelessLifecycle = true
+    process.env[STATELESS_ALLOW_CRON_MANAGE_ENV] = 'true'
+    const create: ToolCall = {
+      id: 'cron-slack',
+      name: 'cron_manage',
+      arguments: { action: 'create', name: 'job', schedule: '0 0 * * *', task: 'ping' },
+    }
+    const slackCron = await drive({
+      mode: 'manual',
+      channelType: 'slack',
+      ceiling: 'allow_all',
+      stateless: true,
+      calls: [create],
+    })
+    expect(slackCron.approval).toBeUndefined()
+    expect(JSON.stringify(slackCron.messages)).toContain(
+      asSeen(
+        'Blocked: "cron_manage" cannot create or enable a scheduled task on a stateless agent ' +
+          'from this channel.'
+      )
+    )
+    expect(slackCron.scheduler?.getAllJobs()).toEqual([])
+    const rpcCron = await drive({
+      mode: 'allow_all',
+      channelType: 'rpc',
+      ceiling: 'allow_all',
+      stateless: true,
+      calls: [{ ...create, id: 'cron-rpc' }],
+    })
+    expect(rpcCron.approval?.tool_name).toBe('cron_manage')
+  })
+})
+
 describe('grant memory through admission', () => {
   it('a ceiling drop and a kill-switch dip both make the next shell call classify', async () => {
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
@@ -1064,10 +1151,12 @@ describe('grant memory through admission', () => {
     const high = effectiveApprovalMode('auto', 'allow_all', 'allow_all')
     syncEffectiveMode(conversation, high)
     expect(conversation.auto_shell_grants.wholeTool).toBe(false)
+    // Slack asks for allow_all; the auto ceiling keeps the session at auto.
     const next = await drive({
       mode: 'auto',
       channelType: 'slack',
       sender: 'cap-user',
+      ceiling: 'auto',
       manager,
       calls: [shell('sh-restored', 'printf admission-ok')],
     })
@@ -1416,7 +1505,7 @@ describe('L2 and L4', () => {
       expect(l2[0]).toMatchObject({
         event: 'L2',
         session: approvalLogId(result.conversation.id),
-        storedMode: 'allow_all',
+        requestedMode: 'allow_all',
         previousEffectiveMode: 'allow_all',
         effectiveApprovalMode: 'manual',
       })
@@ -1525,6 +1614,8 @@ describe('L2 and L4', () => {
           storedMode: () => 'allow_all' as const,
           ceiling: () => 'allow_all' as const,
           channelCap: () => 'allow_all' as const,
+          channelType: () => 'rpc',
+          statelessLifecycle: () => false,
           classifierAvailable: () => true,
           classify: async () => 'APPROVE' as const,
         },
@@ -1613,7 +1704,7 @@ async function driveUnavailable(): Promise<DriveResult> {
     workspaceService: undefined,
     modelName: 'gpt-5.4-mini',
     approvalConfig: host,
-    approvalConfigProvider: () => ({ effective: host, hostSpec: host }),
+    approvalConfigProvider: () => ({ effective: host, hostSpec: host, hostLoaded: true }),
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: null,
     taskLifecycle: lifecycle,
@@ -1640,3 +1731,47 @@ async function driveUnavailable(): Promise<DriveResult> {
     holder: { policy: host },
   }
 }
+
+describe('a loaded Host with no spec.approval', () => {
+  it('an rpc session that stored allow_all asks on a Host with no ceiling', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    try {
+      // zach88's repro: the env policy forces shell_exec (cause admin_forced),
+      // and its allow_all ceiling is ignored because the Host spec is absent.
+      const rpc = await drive({
+        mode: 'allow_all',
+        channelType: 'rpc',
+        noHostSpec: true,
+        tools: { shell_exec: true },
+        calls: [shell('sh-no-ceiling-rpc', 'printf admission-ok')],
+      })
+      // M1: an as_produced card, not the exact-invocation card of M2.
+      expect(rpc.approval).toMatchObject({
+        tool_name: 'shell_exec',
+        authorization_scope: 'turn_tools',
+      })
+      expect(rpc.completed).toBe(false)
+      expect(rpc.classifyCalls).toBe(0)
+      expect(rpc.conversation.approval_mode).toBe('allow_all')
+      expect(rpc.conversation.last_effective_approval_mode).toBe('manual')
+      expect(infoEvents(info, 'L4')).toEqual([])
+
+      // Witness: a Slack session on the same Host runs the same call (X1).
+      const slack = await drive({
+        mode: 'manual',
+        channelType: 'slack',
+        noHostSpec: true,
+        tools: { shell_exec: true },
+        calls: [shell('sh-no-ceiling-slack', 'printf admission-ok')],
+      })
+      expect(slack.approval).toBeUndefined()
+      expect(slack.completed).toBe(true)
+      expect(slack.classifyCalls).toBe(0)
+      expect(infoEvents(info, 'L4')).toEqual([
+        expect.objectContaining({ tool: 'shell_exec', cause: 'admin_forced', mode: 'allow_all' }),
+      ])
+    } finally {
+      info.mockRestore()
+    }
+  })
+})

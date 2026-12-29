@@ -138,15 +138,20 @@ export function createDevJwtVerifierContract(options: VerifierContractOptions) {
     const moduleDir = join(layout, options.service, runtime)
     const policyDir = join(layout, 'node_modules/@clerum/jwt-key-policy')
     const contractsDir = join(layout, 'node_modules/@clerum/action-context-contracts')
+    const linksDir = join(layout, 'node_modules/@clerum/desktop-app-links')
     mkdirSync(join(layout, 'control-api'), { recursive: true })
     mkdirSync(moduleDir, { recursive: true })
     mkdirSync(policyDir, { recursive: true })
     mkdirSync(contractsDir, { recursive: true })
+    mkdirSync(linksDir, { recursive: true })
     for (const name of ['package.json', 'index.cjs', 'index.d.ts', 'dev-store.cjs', 'dev-store.d.ts']) {
       copyFileSync(join(repoRoot, 'packages/jwt-key-policy', name), join(policyDir, name))
     }
     for (const name of ['package.json', 'index.cjs', 'index.d.ts']) {
       copyFileSync(join(repoRoot, 'packages/action-context-contracts', name), join(contractsDir, name))
+    }
+    for (const name of ['package.json', 'index.cjs', 'index.d.ts']) {
+      copyFileSync(join(repoRoot, 'packages/desktop-app-links', name), join(linksDir, name))
     }
     const configPath = join(moduleDir, runtime === 'src' ? 'config.ts' : 'config.js')
     copyFileSync(runtime === 'src' ? options.configSource : join(artifactRoot, 'config.js'), configPath)

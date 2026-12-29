@@ -35,7 +35,13 @@ printf '%s\n' '#!/usr/bin/env bash' \
   '  fi' \
   '  exit 0' \
   'fi' \
-  'if [[ "${1:-}" == info ]]; then exit 0; fi' \
+  'if [[ "${1:-}" == info ]]; then' \
+  '  if [[ -n "${FAKE_DOCKER_TIMEOUT_MARKER:-}" ]]; then' \
+  '    touch "$FAKE_DOCKER_TIMEOUT_MARKER"' \
+  '    exec sleep 5' \
+  '  fi' \
+  '  exit 0' \
+  'fi' \
   'exit 1' >"$fake_bin/docker"
 chmod +x "$fake_bin/node" "$fake_bin/npm" "$fake_bin/docker"
 
@@ -45,7 +51,8 @@ source "$PREFLIGHT"
 PATH="$fake_bin:$PATH"
 REAL_NODE="$real_node"
 export PATH REAL_NODE
-unset VITEST_MAX_WORKERS
+# The stub owns Docker context resolution, including verification of its socket.
+unset DOCKER_HOST DOCKER_CONTEXT VITEST_MAX_WORKERS FAKE_DOCKER_TIMEOUT_MARKER
 real_pg_local_preflight "$project" true >/dev/null
 [[ "$VITEST_MAX_WORKERS" == 1 ]] || {
   echo 'FAIL: preflight did not pin T1 to one worker' >&2
@@ -88,17 +95,19 @@ fi
 [[ "$REAL_PG_PREFLIGHT_ERROR_CODE" == LOCAL_DEPENDENCY_MISSING ]]
 chmod +x "$project/gfs-controller/node_modules/.bin/vitest"
 
-printf '%s\n' '#!/usr/bin/env bash' 'exec sleep 5' >"$fake_bin/docker"
-chmod +x "$fake_bin/docker"
 REAL_PG_DOCKER_INFO_TIMEOUT_SECONDS=1
 export REAL_PG_DOCKER_INFO_TIMEOUT_SECONDS
 started="$SECONDS"
-if real_pg_local_preflight "$project" true >"$tmp/docker.out" 2>&1; then
+if FAKE_DOCKER_TIMEOUT_MARKER="$tmp/info.started" real_pg_local_preflight "$project" true >"$tmp/docker.out" 2>&1; then
   echo 'FAIL: preflight accepted a Docker daemon timeout' >&2
   exit 1
 fi
 elapsed=$((SECONDS - started))
 [[ "$REAL_PG_PREFLIGHT_ERROR_CODE" == LOCAL_DEPENDENCY_MISSING ]]
+[[ -f "$tmp/info.started" ]] || {
+  echo 'FAIL: the Docker timeout case never reached docker info' >&2
+  exit 1
+}
 (( elapsed < 4 )) || {
   echo 'FAIL: Docker preflight timeout was not bounded' >&2
   exit 1

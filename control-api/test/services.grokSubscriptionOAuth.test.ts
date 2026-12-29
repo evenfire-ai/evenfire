@@ -7,6 +7,25 @@ import {
   GrokSubscriptionStaleRevisionError,
 } from '../src/services/grokSubscriptionConnection.js'
 
+const forcedOAuthRandom = vi.hoisted(() => ({
+  state: null as Buffer | null,
+}))
+
+// Same spelling the Codex device-start flake hit: randomBytes(24) base64url
+// can contain "sk-", and this start result returns that state.
+const STATE_WITH_SK = Buffer.from('1sk-q0rKEaaaaaaaaaaaaaaaaaaaaaaa', 'base64url')
+
+vi.mock('node:crypto', async () => {
+  const actual = await vi.importActual<typeof import('node:crypto')>('node:crypto')
+  return {
+    ...actual,
+    randomBytes(size: number) {
+      if (size === 24 && forcedOAuthRandom.state) return Buffer.from(forcedOAuthRandom.state)
+      return actual.randomBytes(size)
+    },
+  }
+})
+
 const repos = vi.hoisted(() => ({
   insertState: vi.fn(),
   consumeState: vi.fn(),
@@ -90,8 +109,17 @@ function fingerprint(subject: string): string {
   return createHash('sha256').update(subject, 'utf8').digest('hex')
 }
 
+// The device state is public base64url and can spell "sk-". Drop that
+// field before the leak scan. Every other field is still scanned.
+function withoutPublicOAuthRandom(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value
+  const record = { ...(value as Record<string, unknown>) }
+  if (typeof record.state === 'string') delete record.state
+  return record
+}
+
 function assertNoLeak(value: unknown): void {
-  const serialized = JSON.stringify(value)
+  const serialized = JSON.stringify(withoutPublicOAuthRandom(value))
   expect(serialized).not.toMatch(
     /sk-|Bearer |eyJ[A-Za-z0-9_-]+\.|refresh-secret|access-secret|device-secret|cookie/i
   )
@@ -112,9 +140,11 @@ function deps(fetchFn: typeof fetch) {
 describe('grok subscription OAuth device broker', () => {
   beforeEach(() => {
     for (const fn of Object.values(repos)) fn.mockReset()
+    forcedOAuthRandom.state = null
   })
 
   it('starts RFC 8628 device authorization without leaking the device code', async () => {
+    forcedOAuthRandom.state = STATE_WITH_SK
     repos.insertState.mockImplementation(
       async (
         _db: unknown,
@@ -165,8 +195,10 @@ describe('grok subscription OAuth device broker', () => {
       deviceCode: 'device-secret',
       connectionKey: CONNECTION_KEY,
     })
+    expect(result.state).toBe('1sk-q0rKEaaaaaaaaaaaaaaaaaaaaaaa')
     assertNoLeak(result)
     expect(JSON.stringify(result)).not.toContain('device-secret')
+    expect(() => assertNoLeak({ ...result, accessToken: 'access-secret' })).toThrow()
   })
 
   // Live xAI device endpoint (probed 2026-09-18) returns

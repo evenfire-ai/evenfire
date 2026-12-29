@@ -396,22 +396,59 @@ for (const mode of ['local', 'configured']) {
 }
 
 
+// The hosted lane runs as shard jobs (control-api-migration) behind one gate
+// job (control-api-migration-gate). Each shard selects and runs its share of
+// the suites; the gate checks the exact public report on the combined report of
+// every shard, because no single shard holds every public suite.
+function workflowJob(workflow, id) {
+  return workflow
+    .split(new RegExp(`^  ${id}:\\s*$`, 'm'))[1]
+    ?.split(/^  [a-zA-Z0-9_-]+:\s*$/m)[0]
+}
+
+function stepCommands(job, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const step = job.split(new RegExp(`^      - name: ${escaped}\\s*$`, 'm'))[1]?.split(/^      - /m)[0]
+  return step?.split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+}
+
 test('hosted real-PostgreSQL job enforces the same public inventory as Minikube', () => {
   const workflow = readFileSync(join(root, '.github/workflows/ci-public.yml'), 'utf8')
-  const job = workflow.split(/^  control-api-migration:\s*$/m)[1]?.split(/^  [a-zA-Z0-9_-]+:\s*$/m)[0]
+  const job = workflowJob(workflow, 'control-api-migration')
   assert.ok(job, 'control-api-migration job must exist')
-  const step = job.split(/^      - name: Run control-api real Postgres suites \(migration \+ GFS\)\s*$/m)[1]?.split(/^      - /m)[0]
-  assert.ok(step, 'real PostgreSQL step must exist')
-  const commands = step.split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+  const commands = stepCommands(job, 'Run control-api real Postgres suites (migration + GFS)')
+  assert.ok(commands, 'real PostgreSQL step must exist')
   const verify = commands.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs verify')
   const privateSelection = commands.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs private all')
-  const run = commands.indexOf('npm test -- --run realPostgres')
-  const report = commands.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs report publicPostgres "$report"')
-  assert.ok(verify >= 0 && verify < privateSelection && privateSelection < run && run < report,
-    'CI must validate the inventory, exclude the declared private suites, run PostgreSQL, and verify the exact public report')
+  const run = commands.indexOf('npm test -- --run realPostgres --shard="$SHARD"')
+  assert.ok(verify >= 0 && verify < privateSelection && privateSelection < run,
+    'each shard must validate the inventory, exclude the declared private suites, then run PostgreSQL')
   assert.match(commands, /"\$\{exclude_args\[@\]\}"/)
-  const pinBlock = commands.split('node ../scripts/ci/assert-pinned-vitest-suites.mjs "$report"')[1]
-  assert.ok(pinBlock, 'pinned security suites must still be checked')
+  assert.match(commands, /--outputFile\.json="\$RUNNER_TEMP\/report\.json"/)
+
+  const list = stepCommands(job, 'List test files')
+  assert.ok(list, 'the unsharded file list must exist')
+  const listPrivate = list.indexOf('node ../scripts/ci/password-recovery-suite-contract.mjs private all')
+  const listRun = list.indexOf('npx vitest list --filesOnly --json="$RUNNER_TEMP/files.json" realPostgres "${exclude_args[@]}"')
+  assert.ok(listPrivate >= 0 && listPrivate < listRun,
+    'the file list must use the same filter and private exclusions as the run')
+
+  const gate = workflowJob(workflow, 'control-api-migration-gate')
+  assert.ok(gate, 'control-api-migration-gate job must exist')
+  const census = stepCommands(gate, 'Every public PostgreSQL suite ran and passed')
+  assert.ok(census, 'the gate must check the combined report')
+  assert.ok(
+    census.includes('node scripts/ci/password-recovery-suite-contract.mjs report publicPostgres "$RUNNER_TEMP/vitest-combined.json"'),
+    'the gate must verify the exact public report'
+  )
+  const pinStep = stepCommands(gate, 'Pinned suites ran and passed')
+  assert.ok(pinStep, 'pinned security suites must still be checked')
+  const [pinBlock, pinRun] = pinStep.split(/^        run: /m)
+  assert.match(pinBlock, /^          PINNED_SUITES: >-$/m)
+  assert.ok(
+    pinRun?.includes('node scripts/ci/assert-pinned-vitest-suites.mjs "$RUNNER_TEMP/vitest-combined.json" $PINNED_SUITES'),
+    'the pinned suites must be checked against the combined report'
+  )
   const pins = pinBlock.match(/[A-Za-z0-9_.-]+realPostgres[A-Za-z0-9_.-]*\.test\.ts/g) || []
   const publicNames = new Set(manifest.publicPostgres.map(path => path.split('/').pop()))
   assert.ok(pins.length > 0, 'the pinned suite list must not be empty')

@@ -24,6 +24,7 @@ function Renderer() {
         onSelect={item => {
           if (item === 'agents' || item === 'chat') state.navigate(item)
         }}
+        onShowAllSessions={() => undefined}
         onOpenFilesSection={() => undefined}
         onOpenPreviewSection={() => undefined}
         pushToast={() => undefined}

@@ -14,6 +14,7 @@ import {
   listAccessiblePage,
   listChildrenPage,
   listSharesFailureMessage,
+  renameResourceResult,
   resolveResource,
   resolvedDirectory,
   resolvedFile,
@@ -56,7 +57,13 @@ interface Drive {
   resolved: Record<string, Resolved>
 }
 
-async function installBridge(drive: Drive, team: { current: string }) {
+type BridgeOverrides = Partial<Pick<typeof window.clerum.gfs, 'renameResource'>>
+
+async function installBridge(
+  drive: Drive,
+  team: { current: string },
+  overrides: BridgeOverrides = {}
+) {
   const held = await affordancesResult(heldAffordances(MANAGE))
   const authority = delegationAffordances(new Set(held.held), held.isOperator)
   const emptyChildren = await listChildrenPage([])
@@ -74,6 +81,7 @@ async function installBridge(drive: Drive, team: { current: string }) {
     listGrants: vi.fn(async () => noGrants),
     listShares: vi.fn(async (_resourceId: string) => noShares),
     grant: vi.fn(async () => undefined),
+    ...overrides,
   }
   Object.defineProperty(window, 'clerum', {
     configurable: true,
@@ -270,6 +278,64 @@ describe('FilesPage Share target', () => {
     expect(await within(dialog).findByTestId('gfs-access-row-share-share-1')).toBeTruthy()
     await waitFor(() => expect(within(dialog).queryByRole('button', { name: 'Retry' })).toBeNull())
     expect(within(dialog).queryByTestId('gfs-access-list-error')).toBeNull()
+  })
+
+  it('disables the inline Share and Rename of every other row while an EvenDrive change is in flight', async () => {
+    // The real controller derives `mutating` from its own pending rename; the
+    // bridge holds that rename open until the test settles it.
+    const team = { current: 'team-a' }
+    const receipt = await renameResourceResult('notes', 'renamed.txt', 4)
+    let finishRename: (() => void) | undefined
+    const renameResource = vi.fn(
+      () =>
+        new Promise<typeof receipt>(resolve => {
+          finishRename = () => resolve(receipt)
+        })
+    )
+    await installBridge(
+      {
+        roots: { 'team-a': await listAccessiblePage([folderRoot('folder-a', 'Folder A')]) },
+        children: {
+          'folder-a': await listChildrenPage([
+            childView('notes', 'notes.txt', 'file', { parentResourceId: 'folder-a', version: 3 }),
+            childView('report', 'report.txt', 'file', { parentResourceId: 'folder-a' }),
+            childView('summary', 'summary.txt', 'file', { parentResourceId: 'folder-a' }),
+          ]),
+        },
+        resolved: {
+          'folder-a': await resolveResource(resolvedDirectory('folder-a', 'Folder A')),
+        },
+      },
+      team,
+      { renameResource }
+    )
+    renderPage(team)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Folder A' }))
+    const otherRows = ['report.txt', 'summary.txt']
+    const inlineState = () =>
+      otherRows.flatMap(name =>
+        ['Share', 'Rename'].map(
+          action =>
+            (screen.getByRole('button', { name: `${action} ${name}` }) as HTMLButtonElement)
+              .disabled
+        )
+      )
+    await waitFor(() => expect(inlineState()).toEqual([false, false, false, false]))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rename notes.txt' }))
+    const renameForm = await screen.findByRole('form', { name: 'Rename resource' })
+    fireEvent.change(within(renameForm).getByLabelText('New name'), {
+      target: { value: 'renamed.txt' },
+    })
+    fireEvent.click(within(renameForm).getByRole('button', { name: 'Save name' }))
+    await waitFor(() => expect(renameResource).toHaveBeenCalledOnce())
+
+    await waitFor(() => expect(inlineState()).toEqual([true, true, true, true]))
+
+    expect(finishRename).toBeDefined()
+    await act(async () => finishRename!())
+    await waitFor(() => expect(inlineState()).toEqual([false, false, false, false]))
   })
 
   describe('across a session change', () => {

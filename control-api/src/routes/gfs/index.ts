@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { registerGfsEntityChangeRoutes } from './entityChanges.js'
 import { registerGfsGrantRoutes } from './grants.js'
 import { registerLegacyStandaloneGrantReportRoute } from './legacyStandaloneGrants.js'
+import { registerGfsLinksRoutes } from './links.js'
 import { registerGfsProvisionerTokenRoute } from './provisionerToken.js'
 import { registerGfsProxyRoute } from './proxy.js'
 import { registerGfsResolveRoutes } from './resolve.js'
@@ -23,6 +24,7 @@ export function createGfsRouter(): Router {
   registerGfsEntityChangeRoutes(router)
   registerGfsProvisionerTokenRoute(router)
   registerGfsResolveRoutes(router)
+  registerGfsLinksRoutes(router)
   registerGfsTreeRoutes(router)
   registerGfsSeedRoute(router)
   registerGfsGrantRoutes(router)

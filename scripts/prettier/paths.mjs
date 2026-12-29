@@ -47,6 +47,5 @@ export const rootFormatTargets = [
   'commitlint.config.cjs',
   'package.json',
   'prettier.config.cjs',
-  'scripts/precommit',
   'scripts/prettier',
 ]

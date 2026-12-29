@@ -33,6 +33,28 @@ assert_contains() {
   fi
 }
 
+# assert_in_order <target> <needle>... : each needle appears in `make -n`
+# output, and after the previous one.
+assert_in_order() {
+  local target="$1" out rest needle prev=""
+  shift
+  out="$(make -n MAKE=: "$target" 2>&1 || true)"
+  rest="$out"
+  for needle in "$@"; do
+    if [[ "$rest" != *"$needle"* ]]; then
+      echo "FAIL: make -n $target lacks '$needle'${prev:+ after '$prev'}"
+      echo "---"
+      echo "$out"
+      echo "---"
+      FAIL=1
+      return
+    fi
+    rest="${rest#*"$needle"}"
+    prev="$needle"
+  done
+  echo "PASS: make -n $target runs in order: $*"
+}
+
 assert_electron_materialized_before_lock() {
   local target="$1"
   local out before_lock
@@ -292,6 +314,40 @@ assert_contains minikube-deploy-all-body "minikube-sync-auth-key"
 assert_contains minikube-deploy-all-body "assert-rpc-proxy-edge-apply-safe.rb"
 assert_contains minikube-deploy-all-body "scripts/minikube/sync-external-rest-api-cors-origin.sh"
 assert_contains minikube-sync-external-rest-api-cors-origin "scripts/minikube/sync-external-rest-api-cors-origin.sh"
+assert_not_contains minikube-sync-external-rest-api-cors-origin "--write-era-only"
+assert_not_contains minikube-sync-external-rest-api-cors-origin "--verify-cluster-origin"
+# The Profile UI origin rides in the render: the generated patch is written for
+# this profile before image-mode.sh copies deploy/, checked on the copy right
+# before the apply, external-rest-api (reset to the overlay literal by that
+# apply) is rewritten immediately after it, and the read-only verification runs
+# last, after GFS, so it can never skip the DSN reconciliation.
+assert_in_order minikube-deploy-all-body \
+  "render-profile-ui-origin-patch.sh ensure" \
+  "--overlay-dir deploy/overlays/minikube" \
+  "image-mode.sh --render-dir" \
+  "render-profile-ui-origin-patch.sh check" \
+  '--overlay-dir "$render_dir/../minikube"' \
+  "apply -f" \
+  "sync-external-rest-api-cors-origin.sh --context=clerum-test --write-era-only" \
+  "apply-inter-service-tokens.sh" \
+  "reconcile-gfs-deploy-credentials.sh" \
+  "skipping post-overlay GFS credential reconciliation" \
+  "sync-external-rest-api-cors-origin.sh --context=clerum-test" \
+  "--verify-cluster-origin --overlay-dir deploy/overlays/minikube"
+# The worktree branch renders the overlay, which needs the generated origin
+# patch for this profile; write it first instead of failing on a missing file
+# until the next deploy.
+assert_in_order minikube-verify-networkpolicies \
+  "Using worktree overlay: deploy" \
+  "render-profile-ui-origin-patch.sh ensure" \
+  "--context clerum-test --overlay-dir deploy/overlays/minikube" \
+  "deploy/scripts/verify-networkpolicies.sh --overlay minikube"
+# The DB reset resolves the origin before it deletes anything.
+assert_in_order minikube-db-reset-body \
+  "render-profile-ui-origin-patch.sh ensure" \
+  "--overlay-dir deploy/overlays/minikube" \
+  "reset-control-db-storage.sh" \
+  "apply -k deploy/overlays/minikube"
 assert_contains minikube-build-images "with-t2-mutation-lock.sh"
 assert_contains minikube-build-images-body "require-t2-mutation-lock.sh"
 assert_contains minikube-build-custom-coordinator-fixture "with-t2-mutation-lock.sh"

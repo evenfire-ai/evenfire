@@ -17,6 +17,9 @@ control_admin_invitations	none
 control_admin_password_reset_requests	none
 control_admin_revoked_tokens	none
 control_admin_users	none
+external_channel_identities	none
+external_channel_unmatched_senders	none
+communication_channel_thread_participation	none
 external_user_session_security_epochs	none
 external_user_sessions	none
 external_v1_session_revocations	none
@@ -58,6 +61,12 @@ oauth_grants	none
 oidc_protocol_attempts	none
 oidc_connections	none
 user_oidc_links	none
+oidc_attempt_sign_in_contexts	none
+oidc_desktop_sign_in_codes	none
+session_catalog_hosts	none
+session_catalog	none
+session_catalog_hidden	none
+session_catalog_rebuilds	none
 password_admission_rollout_state	none
 password_identifier_state	none
 password_verification_pace	none

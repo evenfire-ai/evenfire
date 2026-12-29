@@ -34,27 +34,32 @@ const claims = {
 afterEach(() => vi.restoreAllMocks())
 
 describe('V1 external session lifetime', () => {
-  it('issues a seven-day default JWT and enforces its exact expiration boundary', () => {
+  it('issues a 30-day default JWT and enforces its exact expiration boundary', () => {
     const now = vi.spyOn(Date, 'now').mockReturnValue(issuedAt * 1000)
     const token = signExternalSessionToken(claims)
     const signed = jwt.decode(token) as jwt.JwtPayload
 
-    expect(signed.exp! - signed.iat!).toBe(604_800)
-    now.mockReturnValue((issuedAt + 604_800 - 1) * 1000)
+    expect(signed.exp! - signed.iat!).toBe(2_592_000)
+    now.mockReturnValue((issuedAt + 604_800 + 1) * 1000)
     expect(verifyExternalSessionToken(token)).not.toBeNull()
-    now.mockReturnValue((issuedAt + 604_800) * 1000)
+    now.mockReturnValue((issuedAt + 2_592_000 - 1) * 1000)
+    expect(verifyExternalSessionToken(token)).not.toBeNull()
+    now.mockReturnValue((issuedAt + 2_592_000) * 1000)
     expect(verifyExternalSessionToken(token)).toBeNull()
   })
 
-  it.each([43_200, 7_200])('honors an explicit %i-second signer TTL through expiration', ttl => {
-    vi.spyOn(Date, 'now').mockReturnValue(issuedAt * 1000)
-    const token = signExternalSessionToken(claims, ttl)
-    const signed = jwt.decode(token) as jwt.JwtPayload
+  it.each([604_800, 43_200, 7_200])(
+    'honors an explicit %i-second signer TTL through expiration',
+    ttl => {
+      vi.spyOn(Date, 'now').mockReturnValue(issuedAt * 1000)
+      const token = signExternalSessionToken(claims, ttl)
+      const signed = jwt.decode(token) as jwt.JwtPayload
 
-    expect(signed.exp! - signed.iat!).toBe(ttl)
-    vi.spyOn(Date, 'now').mockReturnValue((issuedAt + ttl - 1) * 1000)
-    expect(verifyExternalSessionToken(token)).not.toBeNull()
-    vi.spyOn(Date, 'now').mockReturnValue((issuedAt + ttl) * 1000)
-    expect(verifyExternalSessionToken(token)).toBeNull()
-  })
+      expect(signed.exp! - signed.iat!).toBe(ttl)
+      vi.spyOn(Date, 'now').mockReturnValue((issuedAt + ttl - 1) * 1000)
+      expect(verifyExternalSessionToken(token)).not.toBeNull()
+      vi.spyOn(Date, 'now').mockReturnValue((issuedAt + ttl) * 1000)
+      expect(verifyExternalSessionToken(token)).toBeNull()
+    }
+  )
 })

@@ -301,3 +301,92 @@ describe('runToolUseLoop workflow trigger recovery', () => {
     expect(workflowTriggerTool.execute).not.toHaveBeenCalled()
   })
 })
+
+describe('runToolUseLoop workflowTriggerRecovery switch', () => {
+  const emptyResponse: RespondResult = {
+    type: 'error',
+    error: new LlmError(
+      'LLM produced empty response (no text, no tool calls)',
+      'test',
+      LlmErrorCode.InvalidResponse,
+      true
+    ),
+  }
+  const scenarios = {
+    'after workflow_list': {
+      user: '@Evenfire Test App run research-summary-workflow topic "the roman empire"',
+      results: [
+        { type: 'tool_calls', calls: [{ id: 'tc_list', name: 'workflow_list', arguments: {} }] },
+        { type: 'text', content: 'research-summary-workflow is available for this conversation.' },
+        {
+          type: 'tool_calls',
+          calls: [{ id: 'tc_t', name: 'workflow_trigger', arguments: { name: 'research' } }],
+        },
+        { type: 'text', content: 'handled' },
+      ] as RespondResult[],
+      prompt: 'listed or described workflows but did not trigger',
+    },
+    'text-only trigger': {
+      user: 'trigger the workflow recipe daily-report',
+      results: [
+        { type: 'text', content: 'I will take care of that.' },
+        {
+          type: 'tool_calls',
+          calls: [{ id: 'tc_t', name: 'workflow_trigger', arguments: { name: 'daily-report' } }],
+        },
+        { type: 'text', content: 'handled' },
+      ] as RespondResult[],
+      prompt: 'did not trigger the requested workflow. The user asked to trigger',
+    },
+    'error recovery': {
+      user: 'Run e2e-telegram-risk-review now.',
+      results: [
+        { type: 'tool_calls', calls: [{ id: 'tc_list', name: 'workflow_list', arguments: {} }] },
+        emptyResponse,
+        {
+          type: 'tool_calls',
+          calls: [{ id: 'tc_t', name: 'workflow_trigger', arguments: { name: 'e2e' } }],
+        },
+        { type: 'text', content: 'handled' },
+      ] as RespondResult[],
+      prompt: 'listed workflows but did not trigger the requested workflow',
+    },
+  }
+
+  async function run(name: keyof typeof scenarios, workflowTriggerRecovery?: boolean) {
+    const scenario = scenarios[name]
+    const reasoning = createMockReasoning(scenario.results)
+    const trigger = createMockTool('workflow_trigger')
+    const config = buildLoopConfig({
+      reasoning,
+      toolRegistry: createMockRegistry([createMockTool('workflow_list'), trigger]),
+      safety: new BasicSafety(),
+      events: new SimpleEventEmitter(),
+      conversation: makeFakeConversation(),
+      maxIterations: 5,
+    })
+    if (workflowTriggerRecovery !== undefined)
+      config.workflowTriggerRecovery = workflowTriggerRecovery
+    const result = await runToolUseLoop(config, [{ role: 'user', content: scenario.user }])
+    const sent = JSON.stringify([
+      ...vi.mocked(reasoning.respondWithTools).mock.calls,
+      ...vi.mocked(reasoning.continueWithToolResults).mock.calls,
+    ])
+    return { result, trigger, sent, prompt: scenario.prompt }
+  }
+
+  it.each(Object.keys(scenarios) as (keyof typeof scenarios)[])(
+    'workflowTriggerRecovery=false: no recovery prompt (%s); default config injects it',
+    async name => {
+      const on = await run(name)
+      expect(on.sent).toContain(on.prompt)
+      expect(on.trigger.execute).toHaveBeenCalledTimes(1)
+
+      const off = await run(name, false)
+      expect(off.sent).not.toContain(off.prompt)
+      // The error-recovery script calls the trigger itself, whatever the prompt said.
+      if (name !== 'error recovery') expect(off.trigger.execute).not.toHaveBeenCalled()
+      expect(off.result.type).toBe('response')
+    }
+  )
+})

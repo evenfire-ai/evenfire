@@ -24,11 +24,9 @@ import { readCachedGfsChildNames } from '@lib/gfsCachedChildNames'
 import { saveGfsFileToDisk } from '@lib/gfsDownload'
 import { fetchGfsAuthority } from '@lib/gfsFreshPermissions'
 import { resolveGfsPreview } from '@lib/gfsPreview'
+import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
-import {
-  gfsPendingRowActionAvailability,
-  gfsRowActionAvailability,
-} from '@lib/gfsRowActionAvailability'
+import { gfsRowActionAvailability } from '@lib/gfsRowActionAvailability'
 import { sanitizeAppTabTitle } from '@lib/sanitizeAppTabTitle'
 import { isGfsChildrenDenied, purgeDeniedGfsChildren } from '@/gfs/deniedChildren'
 import { useGfsDragAdjudication } from '@/gfs/dragAdjudication'
@@ -46,6 +44,7 @@ import {
 import { commitGfsExplicitMove } from '@/gfs/explicitMoveDialog'
 import type { GfsExplicitMoveCommitOptions } from '@/gfs/explicitMoveDialog.types'
 import { GfsMoveConfirmDialog } from '@/gfs/moveConfirmDialog'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from '../../../../../src/gfs/editorPolicy'
 import { IconChevronRight, IconContexts } from '../icons'
 import type {
   FileExplorerMenuAnchor,
@@ -595,6 +594,7 @@ function FileExplorerNode({
 export function FileExplorerTree({
   onOpenFolder,
   onOpenPreview,
+  onEdit,
   pushToast,
   onVisibleExpandedFoldersChange,
   onGfsMenuOpenChange,
@@ -1177,7 +1177,7 @@ export function FileExplorerTree({
         : null
       void Promise.all([rowRead, parentRead]).then(([rowAffordances, parentAffordances]) => {
         if (rowMenuTokenRef.current !== token) return
-        // The parent's bits only decide Move: a failed parent read withholds
+        // The parent's bits only decide Move: a failed parent read greys out
         // Move and leaves every other action on its row's bits. Unlike the
         // Files page, a 429 does not keep earlier parent bits; this read has
         // none of its own to keep.
@@ -1259,66 +1259,72 @@ export function FileExplorerTree({
 
   const rowMenuActions = (menu: FileExplorerRowMenu) => {
     const { target } = menu
-    // Built like the Files row menu. Until the bits settle every bit-dependent
-    // action is listed and the menu keeps it inert.
-    const availability =
-      menu.bits === 'ok'
-        ? gfsRowActionAvailability({
-            resource: target,
-            listing: menu.listing,
-            rowAffordances: menu.rowAffordances,
-            parentAffordances: menu.parentAffordances,
-          })
-        : gfsPendingRowActionAvailability(target)
-    const isDirectory = target.kind === 'directory'
-    const readable = target.readable !== false
-    const canPreview = !isDirectory && readable && resolveGfsPreview(target) !== null
-    const canWrite = isDirectory && availability.canWrite
-    const inHost = (actionId: GfsHostActionId) =>
-      host
-        ? () => {
-            // A menu opened under another session never reaches the host,
-            // even before the session-change cleanup has closed it.
-            const live = liveAuthorityRef.current
-            if (
-              liveDragScopeRef.current === null ||
-              live.scope !== menu.authority.scope ||
-              live.generation !== menu.authority.generation
-            ) {
-              closeRowMenu()
-              return
-            }
-            host.openGfsAction(target, actionId)
-          }
-        : undefined
+    const availability = gfsRowActionAvailability({
+      resource: target,
+      listing: menu.listing,
+      rowAffordances: menu.rowAffordances,
+      parentAffordances: menu.parentAffordances,
+    })
+    const inHost = (actionId: GfsHostActionId) => () => {
+      if (!host) return
+      // A menu opened under another session never reaches the host,
+      // even before the session-change cleanup has closed it.
+      const live = liveAuthorityRef.current
+      if (
+        liveDragScopeRef.current === null ||
+        live.scope !== menu.authority.scope ||
+        live.generation !== menu.authority.generation
+      ) {
+        closeRowMenu()
+        return
+      }
+      host.openGfsAction(target, actionId)
+    }
+    // Built like the Files row menu.
     return getGfsMenuActions(
-      buildGfsResourceActions({
-        kind: target.kind,
-        uri: target.gfsUri,
-        handlers: {
-          'copy-link': inHost('copy-link'),
-          'copy-route': inHost('copy-route'),
-          'open-folder': isDirectory ? () => handleActivateFolder(target) : undefined,
-          'new-folder': inHost('new-folder'),
-          'upload-file': inHost('upload-file'),
-          rename: inHost('rename'),
-          move: inHost('move'),
-          share: inHost('share'),
-          delete: inHost('delete'),
-          preview: canPreview ? () => handleActivateFile(target) : undefined,
-          download: inHost('download'),
-        },
-        canOpenFolder: isDirectory,
-        canRename: availability.canRename,
-        canMove: availability.canMove,
-        canCreateFolder: canWrite,
-        canUpload: canWrite,
-        canShare: availability.canManage,
-        canDelete: availability.canDelete,
-        canPreview,
-        canDownload: !isDirectory && readable,
-        mutating: ctrl.mutating,
-      })
+      buildGfsResourceActions(
+        sidebarRowActionOptions({
+          kind: target.kind,
+          uri: target.gfsUri,
+          readable: target.readable,
+          previewable: resolveGfsPreview(target) !== null,
+          parentResourceId: target.parentResourceId,
+          availability,
+          hostAvailable: Boolean(host),
+          mutating: ctrl.mutating,
+          handlers: {
+            'copy-link': inHost('copy-link'),
+            'open-folder': () => handleActivateFolder(target),
+            'new-folder': inHost('new-folder'),
+            'upload-file': inHost('upload-file'),
+            rename: inHost('rename'),
+            move: inHost('move'),
+            share: inHost('share'),
+            delete: inHost('delete'),
+            preview: () => handleActivateFile(target),
+            edit:
+              onEdit &&
+              target.kind === 'file' &&
+              availability.canWrite &&
+              isEditorSupportedName(target.name) &&
+              typeof target.bytes === 'number' &&
+              Number.isSafeInteger(target.bytes) &&
+              target.bytes >= 0 &&
+              target.bytes <= MAX_EDITOR_BYTES
+                ? () => {
+                    const live = liveAuthorityRef.current
+                    if (
+                      liveDragScopeRef.current !== null &&
+                      live.scope === menu.authority.scope &&
+                      live.generation === menu.authority.generation
+                    )
+                      onEdit(target)
+                  }
+                : undefined,
+            download: inHost('download'),
+          },
+        })
+      )
     )
   }
 

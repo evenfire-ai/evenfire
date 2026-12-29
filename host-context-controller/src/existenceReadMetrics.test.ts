@@ -46,6 +46,18 @@ const readExclusions: Record<string, readonly [number, string]> = {
     1,
     'Ownership before deletion',
   ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedRoleBinding': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedRole': [
+    1,
+    'Ownership before deletion',
+  ],
+  'hostReconciler.ts::deleteHostRuntimeResources::readNamespacedServiceAccount': [
+    1,
+    'Ownership before deletion',
+  ],
   'hostReconciler.ts::deleteMcpHostRuntimeTokenSecret::readNamespacedSecret': [
     1,
     'Ownership before deletion',
@@ -63,6 +75,10 @@ const readExclusions: Record<string, readonly [number, string]> = {
   'hostReconciler.ts::checkChannelReaderStatus::readNamespacedDeployment': [
     1,
     'Status observation',
+  ],
+  'hostReconciler.ts::patchChannelReaderRevisionAnnotation::readNamespacedDeployment': [
+    1,
+    'Gate: a revision patch turn stops when the Deployment is absent',
   ],
   'hostReconciler.ts::deleteRuntimeResources::readNamespacedDeployment': [
     1,
@@ -198,7 +214,7 @@ function readProductionSources(): Record<string, string> {
 function assertReadInventory(sources: Record<string, string>): void {
   const expectedWrapped: Record<string, number> = {
     'utils.ts': 1,
-    'hostReconciler.ts': 9,
+    'hostReconciler.ts': 12,
     'reconciler.ts': 3,
     'llmHookReconciler.ts': 3,
     'sharedFileSystemReconciler.ts': 3,
@@ -266,8 +282,8 @@ function assertReadInventory(sources: Record<string, string>): void {
     expect(reason.length, id).toBeGreaterThan(0)
     expect(excluded[id], `Stale or changed read exclusion: ${id}`).toBe(count)
   }
-  expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(26)
-  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(47)
+  expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(29)
+  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(51)
 }
 
 it('classifies every direct dot-property production SDK read as observed or explicitly excluded', () => {

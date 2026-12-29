@@ -1152,7 +1152,8 @@ export function createExternalGfsRouter(
         req,
         res,
         driveOf(req.query.drive),
-        `/v1/resources/${encodeURIComponent(rid)}/content`
+        `/v1/resources/${encodeURIComponent(rid)}/content`,
+        true
       )
     })
   )
@@ -1170,7 +1171,8 @@ async function proxyReadToGfsc(
   req: ExternalAuthedRequest,
   res: import('express').Response,
   drive: string,
-  gfscPath: string
+  gfscPath: string,
+  forwardContentVersion = false
 ): Promise<void> {
   const authority = authorityOf(req as ExternalGfsRequest)
   let issued: { token: string } | null
@@ -1235,6 +1237,10 @@ async function proxyReadToGfsc(
     return
   }
   res.status(upstream.status)
+  if (forwardContentVersion && upstream.status >= 200 && upstream.status < 300) {
+    const version = upstream.headers.get('x-gfs-version')
+    if (version) res.setHeader('x-gfs-version', version)
+  }
   for (const h of ['content-type', 'content-disposition', 'content-length']) {
     const v = upstream.headers.get(h)
     if (v) res.setHeader(h, v)
@@ -1256,8 +1262,10 @@ async function proxyReadToGfsc(
     // never swallow silently. If headers are already committed we can only end
     // the (now-truncated) response; the logged error is the operator's trace.
     rootLogger.error({ err, gfscPath }, 'gfs external read proxy: gfsc upstream stream error')
-    if (!res.headersSent) res.status(502).json({ error: 'gfsc upstream error' })
-    else res.end()
+    if (!res.headersSent) {
+      if (forwardContentVersion) res.removeHeader('x-gfs-version')
+      res.status(502).json({ error: 'gfsc upstream error' })
+    } else res.end()
   }
 }
 

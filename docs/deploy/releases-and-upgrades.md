@@ -5,92 +5,134 @@ to read before you upgrade.
 
 ## Version numbers
 
-evenfire uses two kinds of version number. They mean different things.
+evenfire uses three version numbers, in two kinds: the release (which the Desktop App shares) and the per-service counter. They mean different things.
 
-| Version                     | Where it lives                                                                                  | What it means                                                                                                                                   |
-| --------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Release** `vX.Y.Z`        | Git tag, image tag `ghcr.io/evenfire-ai/<image>:vX.Y.Z`                                         | The repository release. Released images, the Desktop App, and the ghcr image pin all carry this one number.                                     |
-| **Desktop App** `X.Y.Z`     | `desktop-app/package.json`                                                                      | Always equal to the release version. Only the release script writes it.                                                                         |
-| **Service counter** `0.1.N` | `version` in each service's `package.json` (`external-rest-api`, `rpc-proxy`, `control-api`, …) | A per-service change counter. The pre-commit hook bumps the patch number on every commit that touches that service. It is not a release number. |
+| Version                     | Where it lives                                                                                  | What it means                                                                                                                               |
+| --------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Release** `vX.Y.Z`        | Git tag, image tag `ghcr.io/evenfire-ai/<image>:vX.Y.Z`                                         | The repository release. Released images, the Desktop App, and the ghcr image pin all carry this one number.                                 |
+| **Desktop App** `X.Y.Z`     | `desktop-app/package.json`                                                                      | Always equal to the release version. Only the release script writes it.                                                                     |
+| **Service counter** `0.1.N` | `version` in each service's `package.json` (`external-rest-api`, `rpc-proxy`, `control-api`, …) | A per-service counter, raised once per release for every service whose code changed since the previous release. It is not a release number. |
 
-So `v0.10.0` is a release, and `external-rest-api` `0.1.100` only means that
-service has changed about a hundred times. Do not compare service counters
-across services, and do not use them to pick a release.
+So `v0.10.0` is a release, and `external-rest-api` `0.1.100` is only that
+service's counter, raised in a release that changed the service. A counter
+can repeat across releases: a release that leaves the service's code alone does
+not raise it, and a patch release cut from `main` (prepared with
+`--no-service-counters`) raises none. Do not compare
+service counters across services, and do not use them to pick a release. A
+build is identified by the release ID and by the `<counter>+<sha7>` version
+below, not by the counter alone.
 
 ### How service counters are bumped
 
-The tracked pre-commit hook (`.githooks/pre-commit`) runs
-`npm run version:staged`. For every package root that has staged changes and
-whose `package.json` version still equals `HEAD`, it raises the patch number by
-one and stages `package.json` and `package-lock.json`. Run
-`make install-git-hooks` (or `npm run install-git-hooks`) once to enable the
-hook.
+Feature branches never change them. The release preparation raises them:
+`scripts/release/prepare-release.mjs` first runs
+[`bump-service-counters.mjs`](../../scripts/release/bump-service-counters.mjs),
+which raises the patch number (keeping any prerelease suffix) of every counter
+root with code changes since the previous release. It syncs each
+`package-lock.json` and regenerates `external-rest-api/src/releaseManifest.ts`,
+so one change carries the counters and the Desktop version. The roots are the
+`packageRoots` in `scripts/prettier/paths.mjs`, and a change counts only for its
+innermost root. A shared runtime package (`packages/jwt-key-policy/`,
+`packages/desktop-app-links/`, the `SHARED_RUNTIME_PACKAGES` in
+`scripts/release/service-counter-roots.mjs`) counts for the roots that declare
+it as a `file:` dependency. Rerunning it for the same release bumps nothing more.
+
+A release `X.Y.0` runs this step unless you pass `--no-service-counters`. The
+version alone does not say where a patch release (`X.Y.Z`, Z > 0) is cut, so
+`prepare-release.mjs` refuses one until you name its lane:
+
+- A patch release cut from `main` (the hotfix lane) passes
+  `--no-service-counters`. It ships `main`'s tree under the counters it finds,
+  and the script prints that it bumped none.
+- A patch release prepared on `dev` passes `--service-counters` and bumps like
+  an `X.Y.0` release.
+
+`--since` names the base of the bump, so it cannot be combined with
+`--no-service-counters`.
+
+The previous release is the highest `vX.Y.Z` tag by version in your clone;
+pre-release tags such as `v1.0.0-rc.1` do not count. The script warns if that
+tag is not merged into `HEAD` and stops with `no v* release tag found; pass
+--since <ref>` if there is none. Pass `--since <ref>` to
+`prepare-release.mjs` (or to `bump-service-counters.mjs`) to name another base.
+Both print the base they used and the commit it names.
+
+Release tags sit on `main`, so a clone that fetched only `dev` can lack the
+newest one, and an older base would hide what that release raised. So, without
+`--since`, `prepare-release.mjs` stops before writing anything if the tag of the
+release it follows, `v<committed Desktop App version>`, is not in your clone.
+Run `git fetch origin --tags`, or pass `--since <ref>`.
+The pre-commit hook does not bump versions; `make install-git-hooks` only
+enables Prettier and the style rules.
 
 Two counters are also published to clients. `external-rest-api/src/releaseManifest.ts`
-declares `externalRestApiVersion` and `rpcProxyVersion`, so the hook regenerates
-and stages that file when either package is bumped. CI checks both rules on
+declares `externalRestApiVersion` and `rpcProxyVersion`. CI checks both rules on
 every pull request:
 
 - `update-desktop-release-manifest.mjs --validate-only` fails if the manifest
   disagrees with the package versions.
-- `validate-release-version-bumps.mjs` fails if a file under `external-rest-api/` or
-  `rpc-proxy/`, or the `packages/jwt-key-policy/` they both ship, changed but that
-  package's version did not. It counts the same files for those two services as the
-  required check below does. Bump that package's version to fix it.
+- `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-On pull requests into `dev`, the required check `Repo hygiene (no internal working
-artifacts)` runs the same script with `--all-services` against the merge result.
-`dev` requires branches to be up to date, so that result contains `dev`'s tip. A
-version line that merged cleanly into the same number on both sides fails, and so
-does a version below the base; the hook bumps only a version equal to `HEAD`, so
-set a lower one above the base by hand. A service the base does not have yet passes,
-so one pull request can add or rename a service and list it.
+Once `dev`'s merge queue is switched on, a pull request into `dev` merges
+through the queue by default. Merging past the queue with the admin bypass is
+kept for a hotfix and for a queue that is broken.
 
-The check covers `channel-reader`, `control-api`, `control-ui`, `external-rest-api`,
-`host-context-controller`, `mcp-host`, `mcp-proxy`, `mcp-servers/doc-generator`,
-`mcp-servers/web-search`, `profile-ui`, `rpc-proxy`, `stdio-bridge` and
-`workflow-recipes`. Like the hook, it looks at every file under a service's directory,
-and at `packages/jwt-key-policy/` for the three services that declare it (`control-api`,
-`external-rest-api`, `rpc-proxy`), and it leaves out
-`external-rest-api/src/releaseManifest.ts`, which the release script writes. Unlike the
-hook, it counts both sides of a rename, so a file moved out of a service with nothing
-else changed there fails the check with no hook bump: set that service's version by
-hand. The same holds for a file whose path git would quote (a double quote, a backslash,
-a control character such as a tab or a newline, or, with git's default `core.quotePath`,
-a non-ASCII character), which the hook does not match to its service. It also leaves out what a running service does not load: test code (`test/`,
-`tests/` and `e2e/` at the service's root, `__tests__/`, JavaScript and TypeScript files
-named `*.test.*` or `*.spec.*`, `*.testFixtures.ts`), Markdown, the dev-only files
-`Makefile`, `makefile`, `vitest.config.*` and `.env.example` at the service's root, and
-`scripts/` in `control-api`, `mcp-host` and `workflow-recipes`. The same names lower down
-still count, and so does `scripts/` in any other service. `channel-reader` and
-`external-rest-api` compile the test files under `src/` into `dist/`, so for those two one
-version can name two `dist/` trees that differ only in test modules no production module
-imports.
-
-It covers nothing else, so a change elsewhere can still leave one version on two
-trees: services the hook does not bump (`workflow-approval-request-reader`,
-`gfs-controller`, `workspace-files-controller`, `webhook-gateway`, `webhook-proxy`,
-`codex-llm-proxy`, `grok-llm-proxy`), images with no `package.json`
-(`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), `packages/**` other than
-`packages/jwt-key-policy/`, and `mcp-servers/` outside the two services above. A pull
-request retargeted to `dev` after its last push also has no run of the check, because
-GitHub starts no run when the base changes: close and reopen it, or push a commit.
-
-**A `stayed at` failure means a service changed with no bump.** The usual cause is
-a commit made without the hook: `--no-verify`, a web edit, or a clone where
-`make install-git-hooks` never ran. Make a commit in that service with the hook on,
-or set its version above the base's with the `npm version` command below.
-
-**A revert fails this check on purpose.** `git revert` and GitHub's Revert button run
-no hook, so a revert lowers every version it touches and the check reports `went down`.
-The next hook bump would otherwise issue a number that already named the reverted code.
-In the revert pull request, set each package the error names above the base's version:
+On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
+hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
+--all-services` against the merge result's first parent. In the merge queue that
+result is the commit `dev` moves to, built on `dev`'s tip or on the pull request
+queued ahead of it. That relies on two queue settings in `dev`'s ruleset: merge
+commits (or squash), and every entry must pass. A rebase can make the first parent
+one of the pull request's own commits, and a queue that requires only its last entry
+to pass can merge an entry whose check failed. With `--all-services`, a counter may
+change only in a release preparation, that is, a change that raises
+`desktop-app/package.json`'s version. Any other change to a counter fails with
+`version changed … outside a release preparation`. To fix it, reset the version and
+do not bump it:
 
 ```bash
-(cd <service> && npm version --no-git-tag-version --ignore-scripts <version above the base>)
-git add <service>/package.json <service>/package-lock.json
-git commit -m "chore: set versions above the base after the revert"
+(cd <service> && npm version --no-git-tag-version <version on the base>)
+git checkout <base sha> -- external-rest-api/src/releaseManifest.ts   # external-rest-api and rpc-proxy only
 ```
+
+What counts as a code change is the same for the bump script and for the check: every file under a root, except what a running service does not
+load. That is test code (`test/`, `tests/` and `e2e/` at the root,
+`__tests__/`, JavaScript and TypeScript files named `*.test.*` or `*.spec.*`,
+`*.testFixtures.ts`), Markdown, the dev-only files `Makefile`, `makefile`,
+`vitest.config.*` and `.env.example` at the root, and `scripts/` in
+`control-api`, `mcp-host` and `workflow-recipes`. The same names lower down
+still count, and so does `scripts/` in any other service. `external-rest-api/src/releaseManifest.ts` is not a change either, because the release script writes it.
+`channel-reader` and `external-rest-api` compile the test files under `src/`
+into `dist/`, so for those two one counter can name two `dist/` trees that
+differ only in test modules no production module imports.
+
+Services without a counter (`workflow-approval-request-reader`,
+`gfs-controller`, `workspace-files-controller`, `webhook-gateway`,
+`webhook-proxy`, `codex-llm-proxy`, `grok-llm-proxy`), and images with no
+`package.json` (for example `nginx-egress-proxy`, `hooks/reference-guardrail-hook`,
+`mcp-servers/airtable` and `mcp-servers/playwright`), are not
+covered.
+
+#### Service version in an image
+
+Each image is built with `EVENFIRE_SERVICE_VERSION=<counter>+<sha7>`: the
+counter in the service's `package.json` at the built revision, plus the first
+seven characters of that revision (resolved by
+`scripts/ci/resolve-package-version.cjs <package.json> <revision>`). Local
+minikube builds add `.dirty` when the tree has uncommitted changes. Because the
+counter alone repeats across builds between releases, the `+<sha7>` part is
+what names the build.
+
+The `serviceVersion` of each row in `CONTROL_API_PR2_BUILD_EVIDENCE_RECORD` must
+equal the `EVENFIRE_SERVICE_VERSION` of the image it describes, read from that
+image. The repository does not produce this record.
+
+**A revert fails this check on purpose.** `git revert` and GitHub's Revert button
+can lower a counter that a release raised, and the check reports `service counters never go down`. A revert that
+changes a counter at all also fails the check on a pull request into `dev`, so in the
+revert pull request set each package the error names back to exactly the base's
+version, with the `npm version --no-git-tag-version` command above, and for
+`external-rest-api` and `rpc-proxy` restore the release manifest as the error says.
 
 **If the check itself is wrong**, fix it in the pull request that needs it. The check
 runs from the merge result, workflow and script included, so a corrected
@@ -101,15 +143,16 @@ required checks and the approval still apply. Removing only the first step turns
 second one red, and removing or renaming the job leaves the required status missing, so
 that pull request cannot merge until the ruleset changes.
 
-`desktop-app` is not a hook package root, so the hook never bumps it. See
-[CONTRIBUTING.md](../../CONTRIBUTING.md#the-pre-commit-hook-may-edit-your-commit)
-for what the hook does to your commits.
+`desktop-app` has no service counter: its version is the release version, set only
+by `scripts/release/prepare-release.mjs`. Raising it is what makes a change a release
+preparation.
 
 ## How a release is made
 
-Images are built by `build-publish.yml`: automatically on every push to `dev`,
-or when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
-with `build_all`). A release never rebuilds them. It copies images that were
+Images are built by `build-publish.yml`: automatically on pushes to `dev`, or
+when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
+with `build_all`). It runs one at a time on a branch, so a push whose run is
+replaced while waiting builds nothing; the next push's run builds its images. A release never rebuilds them. It copies images that were
 already built to the release tag.
 
 ```text
@@ -122,22 +165,64 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
                                      release-images.yml ──► :vX.Y.Z (and :stable)
 ```
 
-1. **Continuous builds.** On every push to `dev`,
+1. **Continuous builds.** On a push to `dev`,
    [`build-publish.yml`](../../.github/workflows/build-publish.yml) rebuilds only
-   the images whose source paths changed. Each image is built natively for
+   the images whose source paths changed since the last push whose run succeeded. Each image is built natively for
    `linux/amd64` and `linux/arm64` and merged into one manifest list tagged
    `sha-<7 chars>` and `latest`. The manifest list records the commit it was
    built from in the `org.opencontainers.image.revision` annotation. Pushes to
    `main` do not build images.
+
+   Because runs on a branch wait for each other, every job has a time limit:
+   10 minutes to detect changed images, 45 for each per-architecture build, 15
+   for each manifest merge, 10 for the infra dispatch and 5 for the failure
+   message (see [Failed push runs](#failed-push-runs)). A job that reaches
+   its limit is cancelled and the run does not succeed, so the next push's run
+   builds its images again.
+   - **Superseded runs.** A run on `dev` is superseded when a push run that
+     succeeded has already published a newer commit that contains this run's
+     commit. It does not move `:latest` or dispatch the infra deploy, so the
+     dev pins stay on the newer build. A first run, or a re-run of all
+     jobs, ends green without building anything; its "Resolve build mode"
+     step names the newer run. "Re-run failed jobs" and a single-job re-run
+     do not run that step again unless detect itself is re-run, so each manifest merge and the infra
+     dispatch check again: the failed legs still rebuild, each manifest
+     merge still pushes `sha-<7 chars>` but not `:latest`, and the dispatch
+     is skipped. So do not re-run a replaced or older run: once a newer run
+     has succeeded, the re-run does not move `:latest` or the dev pins, and
+     while it waits it can replace the waiting run for `dev`'s tip. Push
+     again, or run the workflow on `dev` with `build_all`.
+     If the check cannot decide, for example on a GitHub API error, it prints
+     a warning and each job goes on as if the run were not superseded:
+     - On a push run, "Resolve build mode" goes on to look up the last push
+       run that succeeded, which also calls the GitHub API. If that lookup
+       fails, the run fails before it builds anything, and the next push's
+       run builds its images. A manual run makes no lookup and builds every
+       image.
+     - Each manifest merge pushes `:latest` as well as `sha-<7 chars>`.
+     - The infra dispatch is sent, so a superseded re-run dispatches its older
+       commit. It uses `INFRA_DISPATCH_TOKEN`, not the token the check uses, so
+       it can succeed while the check fails; in a full GitHub API outage it
+       fails too and the run does not succeed.
+   - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
+     run has waited more than about 30 minutes behind another, the running one
+     is stuck: cancel it, and the waiting run starts.
+
 2. **Cut the release.** A maintainer runs:
 
    ```bash
    node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
-     [--minimum-desktop-version A.B.C]
+     [--minimum-desktop-version A.B.C] \
+     [--service-counters | --no-service-counters] [--since <ref>]
    ```
 
    It refuses a version that is not greater than the last committed Desktop App
-   version. It writes every release coordinate (listed in
+   version, and a patch version that names no lane. First, unless you pass
+   `--no-service-counters`, it raises the service counters (see
+   [How service counters are bumped](#how-service-counters-are-bumped)) for every
+   service that changed since the highest `vX.Y.Z` tag; it stops if there is no
+   such tag, or if the previous release's tag is not in your clone, unless you
+   pass `--since <ref>`. Then it writes every release coordinate (listed in
    [`release-coordinates.mjs`](../../scripts/release/release-coordinates.mjs)):
 
    | Coordinate                                                   | Rule                                                                               |
@@ -146,7 +231,7 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    | `releaseManifest.desktopVersion`                             | Equals `X.Y.Z`                                                                     |
    | `releaseManifest.releaseId`                                  | Set explicitly (never `local`)                                                     |
    | `releaseManifest.minimumDesktopVersion`                      | A floor, at most `X.Y.Z`. Changes only when `--minimum-desktop-version` is passed. |
-   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters                                            |
+   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters, as this release leaves them               |
    | `newTag` of every row in `deploy/components/ghcr-images`     | Equals `vX.Y.Z`                                                                    |
 
    `node scripts/release/validate-release-tag.mjs --version X.Y.Z` checks that
@@ -187,6 +272,31 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
 The hosted evenfire service deploys from these same images through a separate,
 private pipeline. That pipeline is not part of this repository.
+
+### Failed push runs
+
+A push run on `dev` or `main` of Build & Publish, or of one of the side
+workflows (Node image runtime, Next.js supply chain, Egress proxy TLS), that
+has a failed or cancelled job posts one message to the deploy Telegram
+channel. Each of these workflows ends with a `notify-failure` job that needs
+every other job and calls
+[`notify-push-failure.yml`](../../.github/workflows/notify-push-failure.yml).
+The message names the workflow, the branch, the short commit and its subject,
+the jobs that failed, were cancelled or timed out, and links to the run.
+Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
+
+- A job that reached its time limit counts: GitHub reports it as cancelled.
+  So a run someone cancels by hand while its jobs run posts too.
+- Pull request runs and manual runs (`workflow_dispatch`) post nothing.
+- Re-running a failed run re-runs `notify-failure`, so a re-run that fails
+  again posts again.
+- The job reads the `TELEGRAM_DEPLOY_BOT_TOKEN` and `TELEGRAM_DEPLOY_CHAT_ID`
+  repository secrets, the ones merge announcements use. Without them it prints
+  the message as a warning in the run log and posts nothing.
+
+Once `dev`'s merge queue is on, push runs on `dev` belong to
+`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
+this message is the report.
 
 ### What is fixed and what moves
 
@@ -323,23 +433,32 @@ Read the notes for every release you skip over, not only the target release.
 
 ### Feature-specific notes
 
-| Note                                                                               | Read it when                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                      | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                    |
-| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md) | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                          |
-| [GFS permission-store credential lifecycle](gfs-permission-store.md)               | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                             |
-| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                              | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                   |
-| [Snippet runner Node permissions](#snippet-runner-node-permissions)                | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                     |
-| [rpc-proxy default changes](#rpc-proxy-default-changes)                            | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                              |
-| [User access foundation upgrade](user-access-foundation-upgrade.md)                | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                |
-| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)          | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                      |
-| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)              | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                      |
-| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change. |
-| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                               |
-| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                  |
-| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
-| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
-| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
+| Note                                                                                     | Read it when                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                            | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                                                                                                                                                                  |
+| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md)       | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                                                                                                                                                                        |
+| [GFS permission-store credential lifecycle](gfs-permission-store.md)                     | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                                                                                                                                                                           |
+| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                                    | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                                                                                                                                                                 |
+| [Snippet runner Node permissions](#snippet-runner-node-permissions)                      | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                                                                                                                                                                   |
+| [rpc-proxy default changes](#rpc-proxy-default-changes)                                  | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                                                                                                                                                                            |
+| [User access foundation upgrade](user-access-foundation-upgrade.md)                      | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                                                                                                                                                              |
+| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)                | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                    |
+| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)                    | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                                                                                                                                                                    |
+| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                          | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                               |
+| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)                | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                             |
+| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                                  | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                                                                                                                                                                |
+| [Per-Host channel-reader RBAC](#per-host-channel-reader-rbac)                            | Every cluster. Apply the CRDs and the HCC channels Role, and roll the channel-reader image, before you roll the new host-context-controller image. Managed tenants update MCC's HCC channels Role.                                                                                                                                                                                                                                                                          |
+| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                          | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                |
+| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)                    | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                    |
+| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                      | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                       |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)                  | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                         |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                  |
+| [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                                                                                                                                                                    |
+| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app of a workspace your company administers first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.                                                                                                                     |
+| [Teams directory ids](#teams-directory-ids)                                              | You upgrade to the release that links Teams accounts by Microsoft Entra object id (migration `0170_workflow_approval_medium_directory_user_id`). The migration disables every active Teams account row, so every Teams user links again. Roll workflow-approval-request-reader, then control-api, then mcp-host and channel-reader close together. Teams messages, codes and notifications stop from the control-api rollout until channel-reader and mcp-host have rolled. |
+| [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                                                                                                                                                                       |
+| [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                  |
+| [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply.                                                                                      |
 
 #### Snippet runner Node permissions
 
@@ -378,6 +497,17 @@ the runner exits.
 
 These defaults apply only where a variable is unset. Check the env of your
 Deployments against each item before you upgrade.
+
+- **Session lifetimes.** Shared V1 session tokens have a fixed 30-day issuance
+  lifetime (2592000 seconds), with no environment-variable override. Profile
+  session cookies also default to 30 days and their retention can be changed
+  with `EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS`; changing cookie
+  retention does not shorten the signed V1 token's authority. Both the V1
+  lifetime and Profile cookie retention were 12 hours in v0.12.1 and 7 days on
+  development after #1356. The Control API administrator session defaults to
+  7 days (previously 1 hour); `CONTROL_API_ADMIN_JWT_TTL_SECONDS` overrides
+  it, and both managed configuration maps now set 7 days. Existing signed
+  tokens keep their expiration.
 
 - **Host memory limit (HCC).** `CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY` now defaults to `2Gi` (was `512Mi` on v0.12.0 and v0.12.1). The request stays `128Mi`. An install that does not set the variable rolls every running non-Desktop Host once. Desktop Hosts use `desktopResources` and do not roll for this change. A suspended Host keeps its current template until it wakes, and a Host whose suspension is blocked takes the new limit when the hold ends. `512Mi` refused every document read, because admission needs about 568–598 MiB at an idle Host's working set. Set the variable to `512Mi` before the upgrade only if you intend to keep that refusal. HCC now also refuses to start when any of the eight Host or Desktop request and limit quantities is empty or not a Kubernetes quantity. A bad Desktop or CPU value used to fail only the Hosts that read it, at reconcile.
 - **Host and workspace-files-controller pull Secret (HCC).** `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` and `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` now default to empty (no `imagePullSecrets`) instead of `clerum`. If neither variable is set on your HCC Deployment, as in installs that use `deploy/base` without an overlay, the first reconcile after the upgrade removes `imagePullSecrets: [{name: clerum}]` from every Host and workspace-files-controller Deployment. Both use the `Recreate` strategy, so every running non-Desktop Host pod and every workspace-files-controller pod restarts once; suspended Hosts stay suspended, and a Host whose suspension is blocked changes when the hold ends. Upgrade HCC in a maintenance window. If you rely on a pull Secret named `clerum`, set both variables to `clerum` on HCC before the upgrade, and before the [Host PVC layout](host-pvc-layout-upgrade.md#before-the-upgrade) `inventory` if you run it: the pull-Secret change then leaves the pod templates identical; Hosts still roll once for the Host memory limit unless `CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY` is set (see above). Overlays that set both pull-Secret variables, including to `""` as the minikube overlay does, are unaffected by the pull-Secret change. They still roll for the Host memory limit when that variable is unset.
@@ -535,6 +665,97 @@ readiness budget is published at HCC's next re-read of the Deployment (every
 60 s) instead of within seconds. Control UI can still report a false failure
 for a credential rotation that converges between 120 s and 180 s when that
 correction arrives after 180 s.
+
+### Per-Host channel-reader RBAC
+
+host-context-controller (HCC) now gives each Host's channel-reader its own
+ServiceAccount, Role and RoleBinding, all named `channel-reader-<host>`, in the
+channels namespace. The Role grants `list` and `watch` on CommunicationChannels
+and `get` on only the own credentials Secret of each of the Host's
+CommunicationChannels, `cc-<channel-name>-credentials`. HCC also writes a
+`SecretResolved` condition to each CommunicationChannel's status, which Control
+UI shows as the channel's credentials state.
+
+A CommunicationChannel whose `spec.credentialsSecretRef` names another Secret,
+for example one that several channels share, gets no grant for it. Its condition
+is `False` with reason `ReaderAccessNotGranted`. The channel-reader of this
+release also refuses such a channel itself, without reading the Secret, so the
+refusal starts when the reader image rolls, even before the new HCC image. Once
+any channel of the Host has a provider entry or provider settings, the Host's
+reader reads the credentials of all of them: it leaves the refused channel out,
+and it does not start when every channel that names a Secret is refused. control-api answers 400 when you save the channel with
+that reference and 409 when you change its credentials.
+Channels created in Control UI already use their own Secret. List the others
+before you upgrade, in every namespace of the cluster: managed tenants keep their
+channels in `channels-<slug>`. No output and no error means there is nothing to
+repair in the cluster that `KCTX` names:
+
+```bash
+KCTX='<kubectl context of the cluster you upgrade>'
+kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -o json \
+  | jq -r '.items[]
+      | select(.spec.credentialsSecretRef != null
+          and .spec.credentialsSecretRef.name != "cc-\(.metadata.name)-credentials")
+      | "\(.metadata.namespace)/\(.metadata.name) -> \(.spec.credentialsSecretRef.name)"'
+```
+
+Until you repair a refused channel, the reader does not post the cron results
+of jobs created in its Slack, Teams or Telegram conversations. Such a job
+records the CommunicationChannel it was created through, and its results go out
+only through that channel's adapter, which a refused channel does not have. The
+reader logs `channel_adapter_missing` once and a
+`No adapter for <medium>, cannot deliver cron result <id>` warning at every
+poll, leaves the result in mcp-host and still delivers the results after it.
+mcp-host keeps an unacknowledged result for 30 minutes after the end of its
+run: a result is posted when you repair the channel within that time, and is
+dropped after it. A job stored before mcp-host recorded the channel goes out
+through the adapter of another channel of the Host that lists the same
+conversation, or else through the Host's first adapter of the same medium, so
+another channel's bot can post it. The reader sends no email cron results: it
+has no recipient for them.
+
+To repair one, see
+[Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).
+
+Before you roll the new HCC image:
+
+1. Apply the CRDs
+   (`kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/`). The
+   CommunicationChannel CRD now declares `status.conditions`.
+2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
+   gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
+   `rolebindings`, `update` on `roles` and `rolebindings`, and `get` and `patch` on
+   `communicationchannels/status`. If your CD identity may not patch Roles,
+   re-run `deploy/scripts/bootstrap-rbac.sh`, or the RBAC sync step of your
+   deployment pipeline.
+3. Roll out the channel-reader image of this release together with or before
+   the new HCC image: it is the `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` value on
+   the HCC Deployment. When it is unset, HCC uses the default built into its
+   own image.
+
+Managed (MCC) tenants run HCC with a channels namespace `channels-<slug>`, whose
+HCC channels Role comes from MCC, not from `deploy/base`. Update that Role with
+the same rules, including the `communicationchannels/status` grant, and install
+the updated CommunicationChannel CRD in that cluster before the new HCC image
+reaches the tenant.
+
+If the image rolls first, every reader ServiceAccount, Role and RoleBinding call
+answers 403 until the Role is applied: reader reconciles fail (error in the HCC
+log, controller error `channel_reader_reconcile_failed`),
+no reader Deployment is created, scaled or rolled, credential rotations are
+logged and not rolled out, Host deletes and orphan sweeps fail on the reader
+RBAC 403 after their other deletes ran, and a missing Host Secret is reported as
+a reconcile exception. Running reader pods keep the shared ServiceAccount and
+keep serving. Without the `communicationchannels/status` grant HCC logs each
+refused status write; with the previous CRD the API server drops the status and
+the credentials badge stays `Unknown`.
+
+The five shared objects (ServiceAccount `clerum-channel-reader`, Role and
+RoleBinding `clerum-channel-reader-secrets`, ClusterRole and ClusterRoleBinding
+`clerum-channel-reader`) are no longer in `deploy/base`, and an overlay apply
+does not delete them. Delete them only after the rollback window closes and the
+pod check in [Running evenfire on your own cluster](production.md) passes; a
+rollback after the deletion re-applies them first.
 
 ### HCC McpServer verdict changes
 
@@ -717,6 +938,9 @@ node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
   --minimum-desktop-version X.Y.Z
 ```
 
+For a patch release, also pass `--service-counters` or `--no-service-counters`
+(see [How service counters are bumped](#how-service-counters-are-bumped)).
+
 You cannot raise the floor ahead of the release in a feature branch. The script
 refuses a floor above `--version`, and it refuses a `--version` that is not
 greater than the Desktop App version already committed.
@@ -724,3 +948,696 @@ greater than the Desktop App version already committed.
 Before that release is cut, only a cluster deployed from `dev` serves the new
 routes. Older Desktop Apps pointed at such a cluster lose live updates in the
 same way.
+
+### Channel attachments rollout order
+
+Roll the images in this order:
+
+1. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
+   until every Host pod runs it.
+2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`), and wait until every
+   `channel-reader-<host>` Deployment has rolled.
+3. workflow-approval-request-reader.
+
+Out of order, file messages degrade only during the window. With a new
+workflow-approval-request-reader and an old channel-reader, Slack and Teams file
+messages get the "attachments are temporarily unavailable" notice. With a new
+channel-reader and an old mcp-host, a message whose files all fail before
+upload loses the per-file failure notice. Text-only messages are unaffected by
+the image order.
+
+During the rollout in the order above there are two short-lived effects.
+Between the mcp-host and channel-reader rollouts, if control-api becomes
+unreachable between the authorization of a channel message and its admission,
+the old channel-reader drops that message with no reply (its log shows
+`Failed to process message: HTTP 503`); the user resends it. Between the
+channel-reader and workflow-approval-request-reader rollouts, an old
+result-download button (posted by a release built before mid-July 2026)
+accepts one click per message for 10 minutes; another person's click in that
+time is ignored and can be repeated after the rollout.
+
+This release changes which messages share an agent session, and sessions are
+not migrated. A conversation in progress in a Slack direct message with
+`replyInThreads: true`, a Teams personal or group chat, a thread in a Slack
+channel, private channel or group DM with `replyInThreads` false or unset, or a
+Teams channel thread continues in a new session, without its earlier turns.
+Slack direct messages with `replyInThreads` false or unset keep their session.
+
+- Slack direct messages and Teams personal or group chats: one session per
+  sender for the whole chat. Before, in Teams chats and in Slack direct
+  messages with `replyInThreads: true`, the session followed the message's
+  reply target, so a new message could start a session of its own (in Slack,
+  every new top-level message did). Slack direct messages with
+  `replyInThreads` false or unset already had one session per sender.
+- Slack channels, private channels and group DMs with `replyInThreads` false or
+  unset: a message inside a thread uses that thread's own session, and the
+  agent's reply is posted in that thread. Before, it shared the sender's channel
+  session. In this release, workflow-approval decision notices still post at the
+  top level; later releases post them in that thread too.
+- Teams channels: one session per sender and thread, keyed by the thread's root
+  post.
+
+The Teams channel change starts when mcp-host rolls (step 1): from then on a
+Teams channel thread continues in a new session. The Slack direct message and
+Teams personal or group chat changes start when channel-reader rolls (step 2).
+The Slack channel thread change starts when workflow-approval-request-reader
+rolls (step 3).
+
+A Slack app installed before this release lacks the `files:read` bot scope:
+add it and reinstall the app (see "Upgrading to file attachments" in the Slack
+how-to). Until then text messages work and every shared file is reported to the
+user as not readable.
+While workflow-approval-request-reader itself rolls to this release, a Slack
+post with a file that a pod of the previous release receives can be answered
+without its files, because that release does not read Slack files; resend it.
+
+`clerum-channel-reader-config` gets `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
+`CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
+channel-reader image. A channel-reader pod that starts without them exits at
+config load and restarts until they arrive.
+
+### File-read hooks and `json_transform`
+
+`json_transform` can read a workspace JSON file through its `file` argument.
+Guardrail `file_read` rules apply to those reads, but hooks are not called for
+them: a `preToolUse` hook receives the real call, named `json_transform`. If a
+hook enforces your file-read policy by matching `file_read`, extend it to
+`json_transform` calls that carry a `file` argument, or express the policy as
+`file_read` rules before you upgrade. See
+[`file_read` rules cover `json_transform` file reads](../how-to/configure-guardrails.md#file_read-rules-cover-json_transform-file-reads).
+
+### Slack email linking rollout order
+
+v0.14.0 links a Slack sender to the Evenfire user with the same email,
+except guests, bots and deactivated accounts, adds migrations
+`0163_external_channel_identities`, `0164_delivery_claimed_medium`,
+`0165_external_channel_remembered_senders`,
+`0166_workflow_approval_link_code_unique` and
+`0167_communication_channel_thread_participation`, and gives each
+communication channel in a conversation its own agent session. Follow this
+order.
+
+Before you upgrade:
+
+1. Add the `users:read.email` bot scope to every Slack app that serves a
+   communication channel, reinstall each app, and re-check the bot token stored
+   in each channel, since a reinstall can issue a new one. The steps are in
+   [Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking).
+   Leave the scope out only in a
+   [workspace your company does not administer](../how-to/connect-slack.md#workspaces-your-company-does-not-administer).
+   The release you run now does not read the scope, so you can add it at any
+   time before the upgrade. After the upgrade, a Slack channel without the scope
+   links nobody new, its edit page shows an error that names the scope, and a
+   pending task of a user you retire is not ended through that channel: it stays
+   pending until the scope is added. Until then, no message from a sender who
+   is not linked is processed, and the app tries to tell them so at most once a
+   minute in each conversation, without naming the scope. Each such message
+   repeats the read of the channel, the read of its bot token Secret and a call
+   to Slack's `auth.test`.
+2. Find Slack accounts linked to two Evenfire users and remove the extra links:
+   [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
+   Migration `0163_external_channel_identities` stops on such an account. The
+   migration Job then fails, the deploy stops before the new control-api image
+   rolls out, and the old control-api keeps serving. Remove the links and deploy
+   again.
+3. Apply every Role, RoleBinding and NetworkPolicy of this release before the
+   images move. host-context-controller moves each per-Host channel-reader and
+   mcp-host Deployment. When it lacks a permission, the Host reconcile fails
+   and it logs `Fleet reconcile failed for Host`; the check after the apply
+   shows whether every Host moved. If you deploy from
+   rendered manifests, `kubectl diff -f <your rendered manifests>` lists every
+   object that is not applied yet. Then check the controller's permissions:
+
+   ```bash
+   SA=system:serviceaccount:control-plane:host-context-controller
+   kubectl auth can-i get deployments.apps/rpc-proxy -n rpc-proxy --as="$SA"
+   kubectl auth can-i watch deployments.apps -n mcp-server --as="$SA"
+   kubectl auth can-i create deployments.apps -n channels --as="$SA"
+   kubectl auth can-i create deployments.apps -n mcp-host --as="$SA"
+   ```
+
+   Each command prints `yes`. For a full check, compare
+   `kubectl auth can-i --list -n <namespace> --as="$SA"` with the Role in
+   `deploy/base/<namespace>/rbac.yaml` for `channels`, `gfs`, `llm-hooks`,
+   `mcp-host`, `mcp-server`, `rpc-proxy`, `sandbox-recipes` and `sandbox-ui`.
+
+Roll the images in this order:
+
+1. control-api. A migration Job applies migrations
+   `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
+   `0165_external_channel_remembered_senders`,
+   `0166_workflow_approval_link_code_unique` and
+   `0167_communication_channel_thread_participation` before the new image
+   rolls out.
+   control-api runs one replica with the `Recreate` strategy, so the old and the
+   new pod never serve at the same time. The old image can still serve the
+   migrated schema: from the end of the migration Job until the rollout replaces
+   its pod, and after a rollback. A plugin notification that a channel claimed in
+   the 30 seconds before the new control-api serves, or across a rollback, can be
+   sent twice: the new control-api accepts the acknowledgement only for the
+   medium and the channel it recorded when it claimed the delivery, so the
+   channel claims it again.
+
+   Migration `0166_workflow_approval_link_code_unique` lets one unfinished
+   Slack or Teams verification in Profile hold a six-digit code of its medium at
+   a time. The migration ends the unfinished verifications that share a code
+   with another one; those users start verification again in Profile. While the
+   old image serves the migrated schema, starting a verification can fail with
+   a server error when the drawn code is still held by an unfinished one,
+   including an expired one; no account is linked to the wrong user, and the
+   user starts again. A Slack code that the old image confirms on the migrated
+   schema links only that conversation: after the upgrade, unless email linking
+   links them, the person's other conversations are not linked, and approval
+   requests for workflow runs asked for in a Slack conversation do not reach
+   them in Slack. An approval request that is not tied to a conversation can
+   still be sent to the confirmed conversation. They fix both by linking again
+   with a code.
+
+2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
+   host-context-controller), and wait until every `channel-reader-<host>`
+   Deployment has rolled.
+3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
+   until every Host pod runs it.
+4. control-ui. Before control-api has rolled, the channel edit page cannot read
+   the Slack permission and shows that it cannot verify it, and the user page
+   tab **Approval DMs** shows an error instead of the approval list.
+5. External REST API, then Profile UI. Before control-api and the External REST
+   API have rolled, the Profile UI page **Social channels** shows an error
+   instead of the approval list.
+
+A Slack link removed while an image older than this release serves the migrated
+schema comes back once the new image serves. This covers a removal between the
+end of the migration Job and the control-api rollout, and one made after a
+rollback. The older image disables only the account of the conversation, and the
+link in `external_channel_identities` stays active, so the person's next message
+restores the account. Remove those links again after the upgrade.
+
+When a Slack CommunicationChannel's `spec.hostRef` changes, control-api can
+accept delivery claims, and acknowledgements and failures of plugin
+notifications, from the previous Host for up to 30 seconds, because it keeps
+each channel's Host in memory for that time. Acknowledgements and failures of
+conversational approvals have no such limit: control-api checks the Host that
+asked for the approval, not the channel's current Host. Linking and resolving
+senders reads the Host live.
+
+Deploy channel-reader before mcp-host for this release. With a new mcp-host and
+an old channel-reader, two communication channels of one Host that serve the
+same conversation get separate sessions, but the old channel-reader still
+groups their pending approvals together: when the second channel asks a person
+for an approval, the old channel-reader can drop the first channel's pending
+approval for that person in that conversation. The opposite pair, a new
+channel-reader with the old mcp-host, can keep the first channel's approval
+prompt after that approval has ended, when the second channel asks: for up to
+10 minutes after it was posted, a click on it reaches mcp-host, which refuses
+it because no approval is pending.
+
+An upgrade that skips this release and goes straight to one with the
+[Slack conversation read](../how-to/connect-slack.md#upgrade-order) rolls
+mcp-host before channel-reader instead. With a new channel-reader and an old
+mcp-host, a Slack mention gets a `host_upgrading` reply whenever the read finds
+an earlier message to classify. The dropped approval described above can then
+happen until channel-reader has rolled, so keep the time between the two short.
+
+The order above still has a window. From the control-api rollout until mcp-host
+has rolled, every Slack notification that channel-reader claims stops: workflow
+approval requests and updates, run results and plugin notifications. control-api
+refuses the old components' delivery claims with
+`communication_channel_ref_required`, and the old mcp-host refuses the new
+channel-reader's claims. The reverse pair stops them too: a new mcp-host answers
+every Slack claim of an old channel-reader with
+`400 communicationChannelRef is required`, which happens when channel-reader is
+rolled back alone or when both roll at the same time. This window is accepted:
+no component accepts the old claim for one more release. It belongs to the
+upgrade that crosses this release, not to later ones. Once both have rolled:
+
+- an approval request is sent only while it is still pending and has not
+  expired, so a request that expires, is cancelled or is decided elsewhere
+  during the window never reaches Slack. For a workflow run asked for in a Slack
+  conversation, the Host waits 3 minutes for the decision and cancels the
+  request only when that wait ends, so most of those asked for during the window
+  are cancelled before they can be sent, and the person has to ask again. A
+  request is not cancelled when the Host stops waiting earlier: its pod is
+  replaced while it waits, which happens to requests made in the last 3 minutes
+  before the Host rolls, or its status read fails, which can happen while
+  control-api rolls. Such a request stays pending for 24 hours by default
+  (`WORKFLOW_APPROVAL_DEFAULT_TTL_SEC`), is sent to Slack once both have rolled,
+  and approving it creates the run. A request made by asking again is a
+  separate one;
+- an approval update (for example approved or denied) is sent only within
+  5 minutes of the change, so an update older than that is lost;
+- a run result is sent late, if it is less than 7 days old;
+- a plugin notification is sent late, if it is less than 72 hours old.
+
+Keep the time between the control-api and mcp-host rollouts short, and check
+right after the apply that host-context-controller moved every Host:
+
+```bash
+kubectl -n control-plane set env deployment/host-context-controller --list \
+  | grep -E '^CONTEXT_MAPPER_(CHANNEL_READER|HOST|DESKTOP)_IMAGE='
+kubectl -n channels get deployments \
+  -l app=channel-reader,clerum.io/managed-by=host-context-controller \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[?(@.name=="channel-reader")].image,READY:.status.readyReplicas,WANTED:.spec.replicas'
+kubectl -n mcp-host get deployments \
+  -l clerum.io/managed-by=host-context-controller,clerum.io/host \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[?(@.name=="mcp-host")].image,READY:.status.readyReplicas,WANTED:.spec.replicas'
+kubectl -n control-plane logs deployment/host-context-controller --since=15m \
+  | grep -c 'Fleet reconcile failed for Host'
+```
+
+- The first command lists the images the controller pins. It shows only
+  variables set on the Deployment itself, not those from `envFrom`. If
+  `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` or `CONTEXT_MAPPER_HOST_IMAGE` is not
+  set at all, the controller uses its built-in default, which is not this
+  release's image: set it.
+- Every `channel-reader-<host>` row shows the pinned channel-reader image, and
+  every Host row shows the pinned mcp-host image, or the desktop image for a
+  desktop Host. READY equals WANTED. A Deployment scaled to 0 (a Host without
+  communication channels, or a suspended stateless Host) shows no READY value, and its
+  image must still match.
+- The last command prints `0`.
+
+Run the mcp-host check in the namespace of your Host resources if it is not
+`mcp-host`.
+
+After the deploy:
+
+- Each Slack, Teams and Telegram conversation starts a new agent session once,
+  with its first message after the deploy. Sessions are not migrated: the new
+  session does not have the earlier turns.
+- The channel attachments of the old session cannot be read from the new
+  session.
+- Workspace files and daily logs are kept, and the new session can read them.
+- A task that was paused for an approval before the deploy continues in its old
+  session once the approval is decided. A new message in that conversation
+  meanwhile goes to the new session.
+- A scheduled job created in a Slack, Teams or Telegram conversation before the
+  deploy keeps running in that conversation's old session: its runs do not see
+  the new session's turns. To move a job to the new session, delete it and
+  create it again from the conversation after the deploy.
+
+### Teams directory ids
+
+This section covers the upgrade from v0.14.0 to the release that links Teams
+senders by their Microsoft Entra object id. Against v0.14.0 it adds two
+migrations, `0169_workflow_approval_link_code_limits` and
+`0170_workflow_approval_medium_directory_user_id`; the migrations from
+`0163_external_channel_identities` to `0168_session_catalog` shipped in
+v0.14.0. After this upgrade every Teams user links again.
+
+Roll the images in this order:
+
+1. workflow-approval-request-reader. It reads the object id from each Teams
+   activity and passes it on. The v0.14.0 control-api, mcp-host and
+   channel-reader do not check for it, so Teams works as before until step 2,
+   with two exceptions: the reader drops an activity whose object id is not a
+   GUID, and it refuses with HTTP 401 a request whose service URL it does not
+   accept, as described below.
+2. control-api. A migration Job applies
+   `0169_workflow_approval_link_code_limits` and
+   `0170_workflow_approval_medium_directory_user_id` before the new image rolls
+   out.
+
+   Migration `0170_workflow_approval_medium_directory_user_id` adds the
+   nullable column `provider_directory_user_id` to
+   `workflow_approval_medium_accounts`. No row has a value before the
+   migration, so it disables every active Teams row, clears
+   `preferred_account_id` in each notification preference that points to one
+   of those rows, and logs both counts. The preferred medium of those
+   preferences is kept. It then rebuilds the two unique indexes of active rows:
+   Teams moves to the index that includes the CommunicationChannel ref, which
+   Slack already used, and the other index now covers only the remaining
+   media. Slack, Telegram and other rows are not changed, and a second run
+   changes nothing. Its first statement adds a column, so reads and writes of
+   `workflow_approval_medium_accounts` wait from that statement until the
+   migration commits. The same transaction reinstalls the
+   `workflow_runs_notify` trigger, so queries on `workflow_runs` can wait too.
+   Each lock wait is limited to 10 seconds and each statement to 15 seconds.
+   When a lock wait runs out, the Job pod runs the migration again, at most
+   twice more. If those runs fail too, the Job starts a new pod, at most twice,
+   so the migration runs at most nine times within the Job deadline of 300
+   seconds, and then the deploy fails. A rollback does not reverse the
+   migration: there is no down migration, and the rows it disabled stay
+   disabled.
+
+   Migration `0169_workflow_approval_link_code_limits` records the Host that
+   issued each Telegram verification and lets one unfinished Telegram
+   verification in Profile hold a six-digit code at a time. It ends every
+   unfinished Telegram verification; no row is deleted, and those users start
+   verification again in Profile. Its first statement adds a column, so reads
+   and writes of that table wait from that statement until the migration
+   commits. While the old control-api image serves the migrated schema, from
+   the end of the migration Job until the rollout and after a rollback, it can
+   still start and finish Telegram verifications with the codes it issues. A
+   user whose code the other image refuses starts again in Profile. After the
+   upgrade, a Telegram code is confirmed only through a Host that owned the
+   channel of the verification when the code was issued: control-api finds
+   only the verifications issued by the caller's Hosts, then checks with one
+   read of that channel that the caller still owns it. A code issued before
+   its channel moved to another Host is not found through the new Host; the
+   user starts again in Profile. A confirmed code then records the Telegram
+   target on the same channel, and that update reads the channel again.
+
+3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), then
+   channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
+   host-context-controller), with as little time between them as you can.
+   Before channel-reader, restart `nginx-workflow-approval-gateway` as in
+   [Upgrade order](../how-to/connect-slack.md#upgrade-order).
+   Wait until every Host pod and every `channel-reader-<host>` Deployment runs
+   this release; the commands in
+   [Slack email linking rollout order](#slack-email-linking-rollout-order)
+   check both.
+
+control-api goes before channel-reader and mcp-host because the v0.14.0
+control-api refuses their Teams notification claims with
+`provider_channel_id_required`. workflow-approval-request-reader goes first
+because the v0.14.0 images accept what it sends, which keeps it out of the
+window below. For Teams, channel-reader and mcp-host stop the same flows in
+either order; mcp-host goes first because the same release adds the Slack
+conversation read, which needs it (see
+[Upgrade order](../how-to/connect-slack.md#upgrade-order)).
+
+Each Teams flow needs a different set of images of this release. Until step 2,
+Teams works as in v0.14.0, except for the two step 1 refusals above. From the
+control-api rollout:
+
+- **Typed messages.** control-api answers every Teams sender, linked before or
+  not, with 404 `medium_account_not_found`, and channel-reader replies that the
+  account is not linked and points to Profile. A message can link a person
+  again only once workflow-approval-request-reader, channel-reader and mcp-host
+  all run this release, because each of them carries the object id to
+  control-api.
+- **Connect Teams codes.** control-api refuses every code with HTTP 409
+  `teams_directory_id_missing` until the same three run this release. The
+  channel-reader of this release tells the person that Teams sent no directory
+  ID; the v0.14.0 channel-reader replies that the verification failed.
+- **Approval buttons.** A click is refused with HTTP 403
+  (`account_not_verified` or `medium_identity_not_verified`) until the person
+  has linked again. The click itself needs only workflow-approval-request-reader
+  and control-api of this release, but nobody can link again before
+  channel-reader and mcp-host have rolled too.
+- **Notifications**: approval requests and updates, run results and plugin
+  notifications. Every Teams claim fails until both channel-reader and mcp-host
+  run this release. control-api refuses the v0.14.0 mcp-host's Teams claims
+  with `communication_channel_ref_required`, the v0.14.0 mcp-host answers this
+  release's channel-reader with `400 providerChannelIds are required`, and this
+  release's mcp-host answers the v0.14.0 channel-reader with
+  `400 communicationChannelRef is required`. workflow-approval-request-reader
+  takes no part in claims. Once both have rolled, a delivery queued during the
+  window is sent only to a person who has linked again, only if it has not
+  expired, and, for an approval request, only while the request is pending.
+
+So no Teams flow works from the control-api rollout until step 3 ends, and
+after step 3 each person gets Teams back once they link again.
+
+A person links again in one of two ways:
+
+- **By email, on their first message.** control-api links the Teams account
+  at once, with no code, when all of these hold:
+  - the message comes from the Teams tenant set on the channel, and Teams
+    reports the member in that tenant;
+  - the member is not a guest;
+  - Teams reports an email for the member, and exactly one active Evenfire
+    user has that email, ignoring letter case;
+  - that user can use the channel: its Host is one of their agents, and the
+    channel's `spec.access` names them or one of their teams.
+
+  Evenfire trusts the email that the channel's tenant reports for its members.
+  An administrator of that tenant who gives a member the email of an Evenfire
+  user who can use the channel links that member to that user.
+
+- **With a Connect Teams code** from Profile, sent in the conversation.
+
+For runs asked for in a Teams conversation of the channel, a person linked
+only by email gets approval requests, approval updates and run results in
+Teams, but no plugin notifications. A plugin notification goes only
+to a conversation the person confirmed with a **Connect Teams** code in that
+channel, and only when channel fallback is on in their notification
+preferences. To get plugin notifications in Teams, they also use a code.
+
+A Teams approval request whose binding has no CommunicationChannel ref matches
+no claim of this release: it is never sent, and its deliveries stay queued or
+retrying. The v0.14.0 mcp-host writes the ref when the message that asked for
+the run names its CommunicationChannel; a request created through an older
+mcp-host has none.
+
+While the v0.14.0 control-api serves the migrated schema, from the end of the
+migration Job until the rollout replaces its pod and after a rollback, a
+**Connect Teams** code it confirms writes a Teams row without an object id.
+This release does not match such a row. The row is disabled, with its
+preferences cleared, when that person's next Teams message in that
+conversation and channel carries an object id and is linked; a
+**Connect Teams** code in that conversation and channel updates it in place
+instead.
+
+Removing a Teams account now ends the person's Teams link, as removing a Slack
+account does. **Delete connection** in the Profile UI, **Revoke** in the Control
+UI and retiring the user disable every active Teams row with the same tenant
+and object id, not only the row of that conversation. **Revoke** on a row
+without an object id disables only that row.
+
+Rolling back one image:
+
+- **control-api.** The v0.14.0 control-api refuses the Teams claims of this
+  release's mcp-host with `provider_channel_id_required`, so Teams
+  notifications stop. It matches Teams rows by the Teams user id of the
+  conversation, so a person who linked again after the upgrade is still
+  recognised in the conversations they linked in; a person who had not linked
+  again stays unlinked. Codes it confirms write rows without an object id, as
+  described above.
+- **mcp-host or channel-reader.** Teams notifications stop with
+  `400 providerChannelIds are required` (mcp-host rolled back) or
+  `400 communicationChannelRef is required` (channel-reader rolled back). Every
+  Teams message, from a linked person or not, gets the reply for an unlinked
+  account, and every code is refused with `teams_directory_id_missing`.
+- **workflow-approval-request-reader.** Teams buttons are refused with HTTP
+  403, every Teams message gets the reply for an unlinked account, and every
+  code is refused with `teams_directory_id_missing`. Notifications keep
+  working.
+
+No test starts the v0.14.0 images on the migrated schema. The tests run only
+the previous image's account statements against it, so the rollback effects
+above are read from the code, not tested.
+
+channel-reader accepts a Teams service URL only on `https://smba.trafficmanager.net`,
+without credentials or a port. Earlier releases also accepted any
+`botframework.com` or `trafficmanager.net` host. Before you upgrade, check that
+each `serviceUrl` in the `spec.teams` list of your Teams CommunicationChannels
+uses that host. channel-reader takes a conversation's address from its
+`serviceUrl` in the channel's `spec.teams`, from a message received since it
+started, or from the approval request. It does not keep an address on another
+host from a message or a request. Approval requests created through this
+release's mcp-host carry the address of their conversation; those created
+through the v0.14.0 mcp-host carry none, and plugin notifications never carry
+one. A reply or a notification to a conversation without an address fails with
+`teams_service_url_missing` in the channel-reader log, and one whose address
+is on another host fails with `teams_service_url_unsupported`.
+
+workflow-approval-request-reader accepts a Teams request only when the
+activity names a service URL, the token's signed service URL is the same URL,
+and that URL is on `https://smba.trafficmanager.net`, over HTTPS, without
+credentials or a port. Earlier releases checked the signed service URL only
+when the activity named one, and accepted any host. A Teams request whose
+activity has no `serviceUrl`, or whose body does not parse, now gets HTTP 401
+`teams_activity_service_url_missing`. A signed service URL on another host,
+including the service hosts of other Microsoft clouds, or with `http`,
+credentials or a port, gets HTTP 401 `teams_service_url_not_allowed`. The
+reader logs neither refusal. This applies from step 1 of the order above.
+
+### Approval mode in Telegram, Slack and Teams
+
+After the mcp-host upgrade, Telegram, Slack and Microsoft Teams sessions run at
+`allow_all`, whatever mode they stored, unless the Host's
+`spec.approval.modeCeiling` or that channel's cap is lower
+(`allowModeChange: false`, or an approver policy that does not allow the
+session's owner). At `allow_all` these sessions show no approval card: a
+guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host
+are refused, and every other gated call runs.
+
+A Host whose `modeCeiling` was never set has no ceiling. That includes one
+whose approval settings come only from Control UI's per-tool overrides (it may
+carry `spec.approval.tools`). Each such Host with an active Telegram, Slack or
+Teams channel moves to `allow_all` in those channels. Desktop and email
+sessions do not change: they read an absent ceiling as `manual`.
+
+To keep cards in those three channels:
+
+1. Apply the Host CRD first (see [General order](#general-order)). On an
+   older CRD, control-api refuses `modeCeiling` with
+   `422 approval_field_unsupported`, and the API server prunes it from a
+   write that does not use strict field validation.
+2. Set `modeCeiling` on the Host before upgrading mcp-host, through
+   control-api or by writing the Host CR directly (`kubectl`). While a
+   Telegram, Slack or Teams channel of the Host is active, the new control-api
+   accepts the field and answers with a warning that those sessions get
+   approval cards again.
+
+See [Configure approvals](../how-to/configure-approvals.md#ceiling) and the
+[Kill switch](../how-to/configure-approvals.md#kill-switch).
+
+### Approval writes through control-api
+
+Three changes reach API clients and scripts that create or update Hosts
+through control-api:
+
+- While a Telegram, Slack or Teams channel of the Host is active, a write that
+  lowers `modeCeiling`, moves `defaultPolicy` to a more restricting value, or
+  sets `allowModeChange: false` for Telegram, Slack or Teams is stored. Its
+  answer (200, or 201 for a create) carries one `warnings` entry per change.
+  Before, control-api stored such a write with no warning. The codes and
+  messages are in
+  [Kill switch](../how-to/configure-approvals.md#kill-switch).
+- A create that sets `spec.approval`, or an update that changes it, is sent
+  with strict field validation. If it carries a field the cluster's Host CRD
+  does not declare, nothing is stored and control-api answers 422 with
+  `error` `approval_field_unsupported` and the `fields` it names. The v0.12.1
+  Host CRD, for example, does not declare `modeCeiling`,
+  `shellClassifierModel`, `allowModeChange` or `channels.teams`. Before, the
+  API server pruned such a field and the write succeeded. Apply the current
+  Host CRD before you send these fields.
+- When every field such a write carries that the Host schema does not
+  declare is outside `spec.approval`, the answer is the ordinary 422 with
+  only `errors`, one entry per field, on any Host CRD; before, the API
+  server pruned such a field. A strict-validation refusal that names no
+  readable field gets that answer too, with one entry naming `spec`; any
+  other 400 is passed through as before. A Host write that does not change
+  `spec.approval` is sent as before.
+
+### Session catalog rollout
+
+The Desktop App's All sessions view reads one catalog per user that
+control-api keeps from what every Host reports. A Host reports a session only
+when it changes, so sessions that existed before the upgrade are missing
+until you rebuild the catalog once. Do these steps in order:
+
+1. **Add the title key** to Secret `control-api-secrets` (namespace
+   `control-plane`) if it is not there. On a new install `gen-jwt-keys.sh`
+   creates it, and `scripts/minikube/generate-keys.sh` also adds it to an
+   existing Secret. On an existing cluster do not run `gen-jwt-keys.sh` again
+   (it regenerates every key); add this one by hand:
+
+   ```bash
+   KCTX=<your-context>
+   unset KEY
+   if ! STATE=$(kubectl --context "$KCTX" -n control-plane get secret control-api-secrets \
+         -o jsonpath='{.metadata.resourceVersion} {.data.SESSION_CATALOG_TITLE_ENCRYPTION_KEY}') \
+       || [ -z "${STATE%% *}" ]; then
+     echo "could not read control-api-secrets: nothing written" >&2
+   elif [ -n "${STATE#* }" ]; then
+     echo "the key is already set: nothing written"
+   elif ! KEY=$(openssl rand -hex 32) || [ "${#KEY}" -ne 64 ]; then
+     echo "could not generate the key: nothing written" >&2
+   else
+     printf '{"metadata":{"resourceVersion":"%s"},"stringData":{"SESSION_CATALOG_TITLE_ENCRYPTION_KEY":"%s"}}' \
+         "${STATE%% *}" "$KEY" \
+       | kubectl --context "$KCTX" -n control-plane patch secret control-api-secrets \
+           --type merge --patch-file /dev/stdin \
+       || unset KEY
+   fi
+   ```
+
+   `printf` is a shell builtin, so the key goes to `kubectl` through stdin
+   and never appears on a command line. The patch carries the
+   `resourceVersion` it read, so the API server refuses it with a conflict
+   if the Secret changed since. The block has no comments because a zsh
+   without `interactivecomments`, the macOS default, would not read them as
+   comments. The guard leaves an existing key alone: overwriting it is an
+   unplanned rotation that makes every stored title unreadable. It writes nothing when
+   it cannot read the Secret or generate the key. If the patch fails with a
+   conflict, the Secret changed between the read and the write: run the block
+   again, and it leaves a key that is now set alone. `$KEY` is set only
+   when the patch succeeded, and the block clears it each time it runs: store
+   it where you keep your other cluster secrets before you run anything else,
+   this block included, then `unset KEY`. Do not read it back with
+   `kubectl get secret`. The key is not
+   needed for disaster recovery: if it is lost, set a new key and change
+   `SESSION_CATALOG_TITLE_KEY_VERSION`, then restart control-api and rebuild
+   as described after these steps.
+
+   Without the key control-api still starts, but it logs
+   `session_catalog_titles_unavailable` and stores every session without a
+   title. See the [control-api README](../../control-api/README.md#key-environment-variables)
+   for the key and `SESSION_CATALOG_TITLE_KEY_VERSION`.
+
+2. **Roll out control-api, mcp-host and host-context-controller** from the
+   same release, as in [General order](#general-order). The control-api
+   migration Job must apply `0168_session_catalog` and finish before the new
+   control-api starts. No CRD changes.
+3. **Restart `nginx-workflow-approval-gateway`** and check its routes. mcp-host
+   sends catalog events and rebuilds through this gateway, and only this
+   release's ConfigMap `nginx-workflow-approval-gateway` has the two catalog
+   routes. Applying the release restarts the gateway only if its Deployment
+   changed since the release you run, and the routes do not change it. Its pods
+   mount `nginx.conf` with `subPath` and never see a ConfigMap change: a pod
+   started before the new ConfigMap answers 403 on both routes while its health
+   checks pass, and every rebuild in step 4 fails. Apply the ConfigMap, then:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/nginx-workflow-approval-gateway
+   kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/nginx-workflow-approval-gateway
+   for pod in $(kubectl --context "${KCTX:?}" -n control-plane get pods \
+       -l app=nginx-workflow-approval-gateway -o name); do
+     printf '%s %s\n' "$pod" "$(kubectl --context "${KCTX:?}" -n control-plane exec "$pod" -- \
+       grep -c 'location = /api/v1/mcp-host/session-catalog/' /etc/nginx/nginx.conf)"
+   done
+   ```
+
+   Set `KCTX` as in step 1: with `${KCTX:?}` each command refuses to run
+   when it is unset instead of falling back to your current context. Every
+   pod must print `2`, one per route. A pod that prints `0` still runs
+   the old configuration: wait until old pods finish terminating and run the
+   loop again. A `/health` check does not tell the two configurations apart.
+
+4. **Rebuild every Host's catalog** once:
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/rebuild-session-catalog.sh --all
+   ```
+
+   The script writes the `clerum.io/session-catalog-rebuild` annotation on
+   each Host. host-context-controller registers the request with control-api,
+   control-api wakes the Host (suspended ones too), and the Host sends a full
+   snapshot of its sessions. The script waits for each Host's
+   `clerum.io/session-catalog-rebuild-result` annotation and prints one row
+   per Host (status, rows, error). It needs `jq` and `openssl`. Exit codes:
+   `0` every Host completed, `1` a Host failed or the run was superseded, `2`
+   a usage error, a request it could not write, or Host reads that keep
+   failing, `3` timeout (27 min by default). A `1` can come with `pending`
+   rows, as a `3` always does: those Hosts are still rebuilding. A `2` can
+   come after some or all of the requests were written. In those cases do
+   not start another run right away: a new run supersedes the one in
+   progress. Keep the nonce the script logs (`nonce=…`, next to the Host
+   namespace as `namespace=…`) and read each Host's result:
+
+   ```bash
+   kubectl --context "$KCTX" -n <host-namespace> get hosts.clerum.io/<host> \
+     -o jsonpath='{.metadata.annotations.clerum\.io/session-catalog-rebuild-result}'
+   ```
+
+   The result reads `<nonce>:<status>:<rows>:<error>` and counts only when it
+   starts with this run's nonce. When every Host that got the request has
+   one, rebuild with `--host <ref>` the Hosts that ended `failed` (a
+   `superseded` Host is already in a newer run) and the Hosts whose `clerum.io/session-catalog-rebuild` annotation does
+   not carry the nonce (a `2` while writing the requests leaves the Hosts
+   after the failed one without it). `--help` lists every option.
+
+5. **Ship the Desktop App** that shows All sessions only after the rebuild
+   completed.
+
+Run the rebuild again for every Host after you rotate the title key or change
+`SESSION_CATALOG_TITLE_KEY_VERSION` (stored titles are unreadable under the
+new key until the Host writes them again), and for a Host after a Host
+restore. After a key or version change, restart control-api first and wait
+until its rollout has finished: control-api reads both values only when it
+starts, and a rebuild served by the old process completes with every title
+written under the old key.
+
+```bash
+kubectl --context "${KCTX:?}" -n control-plane rollout restart deployment/control-api
+kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/control-api
+```
+
+control-api runs one replica with the `Recreate` strategy, so once
+`rollout status` returns no old process is serving. After a rotation because
+the key leaked, the rebuild is also what replaces the titles
+encrypted under the old key in the database.

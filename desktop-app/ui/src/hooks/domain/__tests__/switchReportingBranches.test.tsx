@@ -2,8 +2,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
-import { deferred, serverSessions } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { catalogRows, deferred } from './__fixtures__/catalogFixtures'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 afterEach(() => {
@@ -23,7 +23,7 @@ it.each(['effect cleanup', 'ownerless switch'] as const)(
       ])
     }
     const controller = renderController({ loadMenuData: false })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     const entered = deferred<void>()
     const gate = deferred<void>()
     const setLastActive = clerum.chat.setLastActive.getMockImplementation()!
@@ -61,14 +61,15 @@ it.each(['effect cleanup', 'ownerless switch'] as const)(
 
 it('reports the current catalog auto-selection failure exactly once', async () => {
   const clerum = installMockClerum()
-  const catalog = deferred<ReturnType<typeof serverSessions>>()
-  clerum.rpc.listSessions.mockReturnValue(catalog.promise)
-  const controller = renderController({ navItem: DESKTOP_ROUTES.chat, loadMenuData: false })
-  await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+  clerum.catalogServer.setRows(catalogRows([{ agent: 'agent-x', chatId: 'remote-newest' }]))
+  clerum.catalogServer.holdCalls(true)
+  const controller = renderController({ navItem: DESKTOP_ROUTES.chat })
+  await waitFor(() => expect(clerum.catalogServer.pending().length).toBeGreaterThan(0))
   clerum.chat.setLastActive.mockRejectedValueOnce(new Error('catalog destination failed'))
-  await act(async () =>
-    catalog.resolve(serverSessions([{ agent: 'agent-x', chatId: 'remote-newest' }]))
-  )
+  await act(async () => {
+    clerum.catalogServer.holdCalls(false)
+    for (const call of clerum.catalogServer.pending()) call.release()
+  })
   await waitFor(() => expect(controller.spies.pushToast).toHaveBeenCalledTimes(1))
   expect(controller.spies.pushToast).toHaveBeenCalledWith(
     'Could not open conversation: catalog destination failed',
@@ -90,7 +91,7 @@ it.each([false, true])(
       ])
     }
     const controller = renderController({ loadMenuData: false })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     act(() =>
       controller.result.current.setPendingChatSelection('agent-x', 'restore', { deferSwitch: true })
     )

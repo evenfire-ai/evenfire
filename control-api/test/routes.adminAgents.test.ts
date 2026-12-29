@@ -22,7 +22,6 @@ const svc = vi.hoisted(() => ({
   acceptInvitation: vi.fn(),
   acceptInvitationForEmail: vi.fn(),
   adminDeleteTeam: vi.fn(),
-  adminDeleteUser: vi.fn(),
   addMemberToTeam: vi.fn(),
   createAdminUser: vi.fn(),
   createInvitation: vi.fn(),

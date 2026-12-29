@@ -40,6 +40,8 @@ function createReconciler(finders: FinderOpts) {
     coreApi: asCoreApi(coreApi),
     networkingApi: asNetworkingApi(networkingApi),
     rbacApi: asRbacApi(rbacApi),
+    // A fully initialized CommunicationChannel watcher.
+    isCommunicationChannelCacheSynced: () => true,
   })
   reconciler.setFindCommunicationChannelsByCredentialsSecretName(finders.findByName)
   reconciler.setFindCommunicationChannelsByHostRef(finders.findByHost)
@@ -60,7 +62,7 @@ describe('reconcileChannelReaderRevision (cache-based)', () => {
     expect(appsApi.patchNamespacedDeployment).not.toHaveBeenCalled()
   })
 
-  it('patches each affected host exactly once when multiple CCs share a secret', async () => {
+  it('patches each affected host exactly once when multiple CCs name the same Secret', async () => {
     const sharedCCs: CommunicationChannelCRD[] = [
       {
         name: 'cc-1',

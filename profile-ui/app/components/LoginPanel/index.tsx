@@ -6,6 +6,7 @@ import Image from 'next/image'
 import Link from 'next/link'
 import { useAuth } from '@components/AuthContext'
 import { Button } from '@components/Button'
+import { OidcButtonContent } from '@components/OidcButtonContent'
 import { TextInput } from '@components/TextInput'
 import { PROFILE_ROUTES } from '@constants/routes'
 import { getOidcSignInMethod } from '@lib/api'
@@ -14,13 +15,16 @@ import type { LoginPanelProps } from './types'
 
 export function LoginPanel({
   description = 'Sign in with your Evenfire account credentials.',
+  returnTo,
 }: LoginPanelProps) {
   const { login, signOutIncomplete, signOutPending, retrySignOut } = useAuth()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
-  const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>(null)
+  const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>()
+  const [passwordSelected, setPasswordSelected] = useState<boolean>()
+  const showPasswordForm = passwordSelected === true || oidcMethod === null
   const forgotPasswordHref = PROFILE_ROUTES.forgotPassword({
     email: email.trim().toLowerCase(),
   })
@@ -73,47 +77,79 @@ export function LoginPanel({
             </div>
           </div>
           <p className="cu-code-hint">{description}</p>
-          <form onSubmit={handleLogin}>
-            <div className="cu-field">
-              <label htmlFor="profile-login-email">Email</label>
-              <TextInput
-                id="profile-login-email"
-                type="email"
-                value={email}
-                onChange={event => setEmail(event.target.value)}
-                autoComplete="username"
-                required
-              />
-            </div>
-            <div className="cu-field">
-              <label htmlFor="profile-login-password">Password</label>
-              <TextInput
-                id="profile-login-password"
-                type="password"
-                value={password}
-                onChange={event => setPassword(event.target.value)}
-                autoComplete="current-password"
-                required
-              />
-            </div>
-            <Button
-              type="submit"
-              className="cu-btn--block"
-              disabled={isSubmitting || !email.trim() || !password}
-            >
-              {isSubmitting ? 'Signing in...' : 'Sign in'}
-            </Button>
-          </form>
-          {oidcMethod ? (
-            <form className="cu-auth-oidc-form" method="post" action={PROFILE_ROUTES.oidcStart}>
-              <Button type="submit" variant="secondary" className="cu-btn--block">
-                Continue with {oidcMethod.label}
+          {showPasswordForm ? (
+            <>
+              <form onSubmit={handleLogin}>
+                <div className="cu-field">
+                  <label htmlFor="profile-login-email">Email</label>
+                  <TextInput
+                    id="profile-login-email"
+                    type="email"
+                    value={email}
+                    onChange={event => setEmail(event.target.value)}
+                    autoComplete="username"
+                    autoFocus={passwordSelected}
+                    required
+                  />
+                </div>
+                <div className="cu-field">
+                  <label htmlFor="profile-login-password">Password</label>
+                  <TextInput
+                    id="profile-login-password"
+                    type="password"
+                    value={password}
+                    onChange={event => setPassword(event.target.value)}
+                    autoComplete="current-password"
+                    required
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  className="cu-btn--block"
+                  disabled={isSubmitting || !email.trim() || !password}
+                >
+                  {isSubmitting ? 'Signing in...' : 'Sign in'}
+                </Button>
+              </form>
+              <div className="cu-auth-password-actions">
+                <Link className="text-link" href={forgotPasswordHref}>
+                  Forgot password
+                </Link>
+                {oidcMethod !== null ? (
+                  <Button
+                    variant="ghost"
+                    disabled={isSubmitting}
+                    onClick={() => setPasswordSelected(false)}
+                  >
+                    Back
+                  </Button>
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <>
+              {oidcMethod ? (
+                <form className="cu-auth-oidc-form" method="post" action={PROFILE_ROUTES.oidcStart}>
+                  {returnTo ? <input type="hidden" name="returnTo" value={returnTo} /> : null}
+                  <Button type="submit" className="cu-btn--block cu-oidc-button">
+                    <OidcButtonContent label={oidcMethod.label} />
+                  </Button>
+                </form>
+              ) : (
+                <p className="cu-code-hint" role="status">
+                  Loading sign-in options…
+                </p>
+              )}
+              <Button
+                variant="secondary"
+                className="cu-btn--block cu-auth-oidc-form"
+                autoFocus={passwordSelected === false}
+                onClick={() => setPasswordSelected(true)}
+              >
+                Sign in with a password
               </Button>
-            </form>
-          ) : null}
-          <Link className="text-link cu-auth-secondary-link" href={forgotPasswordHref}>
-            Forgot password
-          </Link>
+            </>
+          )}
         </div>
       </div>
 

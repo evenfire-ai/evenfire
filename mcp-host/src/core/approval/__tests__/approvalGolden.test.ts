@@ -127,6 +127,7 @@ function guardrailFor(
       ? { ...submitted, rewritten: true }
       : submitted
   return {
+    derivedFileReadDecision: () => undefined,
     async decide() {
       return { decision, reasonCode: 'golden', effectiveInput, source: 'host_rule' }
     },
@@ -189,6 +190,8 @@ const manualMode: ApprovalModeInputs = {
   storedMode: () => 'manual',
   ceiling: () => 'manual',
   channelCap: () => 'allow_all',
+  channelType: () => 'rpc',
+  statelessLifecycle: () => false,
   classifierAvailable: () => false,
   classify: async () => 'ESCALATE',
 }

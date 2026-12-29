@@ -369,6 +369,12 @@ export const mcpserverMissingSecret = gauge({
   labelNames: ['namespace', 'name', 'secret_name'] as const,
 })
 
+export const channelReaderCredentialsUnavailable = gauge({
+  name: 'clerum_hcc_channel_reader_credentials_unavailable',
+  help: "Number of a Host's CommunicationChannels whose credentials Secret the channel reader cannot use",
+  labelNames: ['host'] as const,
+})
+
 /**
  * The reconcile steps whose failed Kubernetes call can decide the published
  * readiness verdict, and what happened to the verdict.

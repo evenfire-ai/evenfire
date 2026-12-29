@@ -60,6 +60,13 @@ vi.mock('../src/services/directory/index.js', async () => {
   return directoryMock
 })
 vi.mock('../src/services/rateLimiterService.js', () => rateLimitMock)
+// The directory factory above loads membership.js -> directory/users.ts ->
+// externalChannelMediumAdapters.ts -> the Slack and the Teams verification services, and
+// each of those imports the directory module whose factory is still pending, so vitest
+// waits forever. No invitation path reads Slack or Teams channels: empty mocks cut those
+// edges, and any access to an export of either throws.
+vi.mock('../src/services/workflowApprovalMediumSlackVerificationService.js', () => ({}))
+vi.mock('../src/services/workflowApprovalMediumTeamsVerificationService.js', () => ({}))
 
 function makeApp() {
   const app = express()

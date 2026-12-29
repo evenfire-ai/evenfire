@@ -20,7 +20,6 @@ describe('GfsResourceMenu', () => {
         onRename={vi.fn()}
         onReplace={vi.fn()}
         resourceName="report.txt"
-        resourceUri="gfs://main/report.txt"
       />
     )
 
@@ -55,7 +54,9 @@ describe('GfsResourceMenu', () => {
     const shareMenu = screen.getByRole('menu', { name: 'Share options for report.txt' })
     expect(shareItem.getAttribute('aria-expanded')).toBe('true')
     expect(within(shareMenu).getByRole('menuitem', { name: 'Share' })).toBeTruthy()
-    expect(within(shareMenu).getByRole('menuitem', { name: 'Copy link' })).toBeTruthy()
+    expect(
+      within(shareMenu).getByRole('menuitem', { name: 'Copy link' }).getAttribute('title')
+    ).toBe('Copies a shareable EvenDrive link')
     expect(within(shareMenu).queryByRole('menuitem', { name: 'Manage access' })).toBeNull()
     expect(
       shareMenu
@@ -67,5 +68,23 @@ describe('GfsResourceMenu', () => {
     fireEvent.click(within(shareMenu).getByRole('menuitem', { name: 'Share' }))
     expect(onManage).toHaveBeenCalledOnce()
     expect(screen.queryByRole('menu', { name: 'Actions for report.txt' })).toBeNull()
+  })
+
+  it('describes the top-level Copy link action without naming the gfs:// ID', () => {
+    render(
+      <GfsResourceMenu
+        onCopyLink={vi.fn()}
+        onDelete={vi.fn()}
+        onRename={vi.fn()}
+        resourceName="report.txt"
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for report.txt' }))
+
+    const menu = screen.getByRole('menu', { name: 'Actions for report.txt' })
+    expect(within(menu).getByRole('menuitem', { name: 'Copy link' }).getAttribute('title')).toBe(
+      'Copies a shareable EvenDrive link'
+    )
   })
 })

@@ -53,9 +53,10 @@ Additionally, **bash E2E scripts** in `scripts/e2e/` exercise full WorkflowRecip
   for ad-hoc suites.
 - LLM/external-service suites are opt-in because they require dedicated model,
   credential, and runtime-policy profiles:
-  `E2E_RUN_SOFTWARE_CREATION=1`, `E2E_RUN_NATIVE_TOOLS=1`,
-  `E2E_RUN_CONTEXT_COMPACTION=1`, `E2E_RUN_MCP_COMPACTION=1`,
-  `E2E_RUN_CRON_SCHEDULER=1`, or `E2E_RUN_TELEGRAM_HTTP_DIRECT=1`.
+  `E2E_RUN_TOOL_DISCOVERY_MESSAGE=1`, `E2E_RUN_SOFTWARE_CREATION=1`,
+  `E2E_RUN_NATIVE_TOOLS=1`, `E2E_RUN_CONTEXT_COMPACTION=1`,
+  `E2E_RUN_MCP_COMPACTION=1`, `E2E_RUN_CRON_SCHEDULER=1`, or
+  `E2E_RUN_TELEGRAM_HTTP_DIRECT=1`.
 
 ### Canonical Seeded Identity
 

@@ -6,7 +6,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { useAgentChatController } from '../useAgentChatController'
 import { deferred } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { useHarnessHostAuthority } from './__fixtures__/hostAuthorityHarness'
 import { installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -67,7 +67,7 @@ it('does not restore an old-team chat when create rejects in the new render layo
     },
     { wrapper: ({ children }) => <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider> }
   )
-  await waitFor(() => expect(app.result.current.controller.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
   act(() =>
     app.result.current.controller.setPendingChatSelection('agent-x', 'chat-b', {
       deferSwitch: true,

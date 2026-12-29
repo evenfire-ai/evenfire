@@ -4,7 +4,7 @@ import type { PropsWithChildren } from 'react'
 export type Seed = {
   names: Record<string, string>
   refs: string[]
-  sessions: Array<{ agentRef: string; id: string; title: string }>
+  sessions: Array<{ agentRef: string; id: string; title: string; unreadTerminal?: boolean }>
 }
 type Event = { action: string; ref: string; id?: string }
 type State = {
@@ -122,6 +122,8 @@ export function useChatListContext() {
     activeChatId: active,
     latestChatSessions: seed.sessions,
     latestChatSessionsLoading: false,
+    // Every session the fixture shows is in `all`: the union is that list.
+    sessionUnion: seed.sessions,
     sessionStateByChatKey: {},
   }
 }

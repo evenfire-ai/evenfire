@@ -10,7 +10,7 @@ import {
   loadOidcProviderConfiguration,
   readOidcClientSecret,
 } from '../../src/oidc/configuration.js'
-import { MEMBER_POLICY_EVIDENCE_CLAIM_NAMES } from '../../src/oidc/memberEligibility.js'
+import { memberPolicyEvidenceClaimNames } from '../../src/oidc/memberEligibility.js'
 import { OidcProtocolEngine, type VerifiedOidcIdentityProof } from '../../src/oidc/protocol.js'
 import {
   OIDC_R5_PUBLIC_IP,
@@ -57,7 +57,11 @@ export type OidcMemberSignInFakeProviderOptions = {
 
 export type OidcMemberSignInFakeProvider = {
   provider: OidcProviderConfiguration
-  /** Built with the route's own policy evidence claim names (MEMBER_POLICY_EVIDENCE_CLAIM_NAMES). */
+  /**
+   * Built with the policy evidence claim names the route derives from the
+   * provider (memberPolicyEvidenceClaimNames): the base list, which always
+   * collects `roles`, plus the configured required claim name.
+   */
   engine: OidcProtocolEngine
   /** The exact `CONTROL_API_OIDC_*` environment the provider was loaded from. */
   env: Record<string, string>
@@ -83,7 +87,7 @@ const DEFAULT_SUBJECT = 'fake-member-subject'
 const REGISTRATION_ID = 'fake-member-sign-in'
 const CLIENT_ID = 'fake-member-sign-in-client'
 const CLIENT_SECRET = 'fake-member-sign-in-client-secret'
-const REDIRECT_URI = 'https://control.example.test/api/v1/oidc/callback'
+const REDIRECT_URI = 'https://profile.example.test/api/oidc/callback'
 const GENERATION_KEY_HEX = 'cd'.repeat(32)
 const ID_TOKEN_LIFETIME_SECONDS = 300
 
@@ -222,7 +226,7 @@ export function createOidcMemberSignInFakeProvider(
     db: options.db ?? new OidcR5MemoryAttemptDb().client,
     getClientSecret: () => readOidcClientSecret(provider, env),
     encryptionKeyHex: GENERATION_KEY_HEX,
-    policyEvidenceClaimNames: MEMBER_POLICY_EVIDENCE_CLAIM_NAMES,
+    policyEvidenceClaimNames: memberPolicyEvidenceClaimNames(provider.memberEligibility),
     now: () => Date.now(),
   })
 
