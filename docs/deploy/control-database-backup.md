@@ -129,25 +129,44 @@ allows.
    pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"
    ```
 
-4. Set the role passwords again from the existing Secrets with
-   [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh),
-   then start control-api.
+4. If the release that is deployed is newer than the backup, meaning it has
+   migrations after the manifest's `newest_migration`, apply them now with
+   [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh).
+   Without this, control-api does not start (`missing migrations`). The script
+   applies only what is missing, so run it if you are not sure. Read the
+   [upgrade notes](releases-and-upgrades.md#upgrade-notes) of the releases in
+   between.
 
    ```bash
-   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" PG_NAMESPACE="$NS" \
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
+     deploy/scripts/run-control-api-db-migration.sh --overlay <your-overlay>
+   ```
+
+   It needs what an upgrade needs: the overlay that is deployed, `ruby`, `crane`
+   access to the image registry for the release-floor check, the restored roles
+   (step 3) and the existing Secrets. It runs as the database superuser, so it
+   does not need the role passwords, and the services stay stopped.
+
+5. Set the role passwords again from the existing Secrets with
+   [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh),
+   then start control-api and wait until it is ready.
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" \
      deploy/scripts/provision-control-api-runtime-roles.sh
    kubectl --context "$KCTX" -n "$NS" scale --replicas=<count> deployment/control-api
+   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-api --timeout=180s
    ```
 
    For a tenant, also set `PG_HOST`, `PG_DATABASE` and `PG_SUPERUSER` to the
    values the tenant uses; the defaults are those of the `control-plane`
    namespace.
 
-5. If you use the Global File System, mark its two roles `NOLOGIN`, **scale
+6. If you use the Global File System, mark its two roles `NOLOGIN`, **scale
    both controllers back up**, and let
    [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore
    their login from the existing Secrets. It tests the login from the
-   control-api pod, so step 4 comes first. See
+   control-api pod, so step 5 comes first. See
    [GFS credential lifecycle](gfs-permission-store.md).
 
    Do not run the script while a controller is at 0 replicas: it stops with
@@ -164,5 +183,5 @@ allows.
    GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
    ```
 
-6. Start the other services with their earlier replica counts, the
+7. Start the other services with their earlier replica counts, the
    host-context-controller last, and check that you can sign in.
