@@ -6,6 +6,7 @@ import {
   downloadWorkflowRunArtifact,
   listWorkflowRunArtifacts,
 } from '../src/services/workflows/workflowRunArtifactService.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const mockPoolQuery = vi.fn()
@@ -36,6 +37,12 @@ vi.mock('../src/utils/auth/mcpHostJwtToken.js', () => ({
 }))
 
 const RECIPE_NS = 'sandbox-recipes'
+const USER_ID = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
+const PARENT_REF = { namespace: RECIPE_NS, name: 'parent-workflow' }
+const ACCESS_TO_PARENT = workflowAccessQueryResult(
+  workflowMemberState(USER_ID, { direct: [PARENT_REF] }),
+  [USER_ID, PARENT_REF.namespace, PARENT_REF.name]
+)
 const PARENT_RECIPE = {
   metadata: { name: 'parent-workflow', namespace: RECIPE_NS },
   spec: { steps: [{ id: 'trigger' }] },
@@ -85,7 +92,7 @@ const RUN_ROW = {
   recipe_name: 'parent-workflow',
   phase: 'Succeeded',
   actor_type: 'user',
-  actor_id: 'user-123',
+  actor_id: USER_ID,
   idempotency_key: 'key-1',
   trigger_source: 'onDemand',
   inputs: null,
@@ -108,7 +115,7 @@ const RUN_ROW = {
 const caller = {
   kind: 'user-session' as const,
   claims: {
-    userId: 'user-123',
+    userId: USER_ID,
     email: 'test@clerum.io',
     teamId: 'team-1',
     role: 'member' as const,
@@ -159,7 +166,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
 
     const artifacts = await listWorkflowRunArtifacts({
@@ -193,7 +200,7 @@ describe('workflowRunArtifactService', () => {
       approval_request_id: '00000000-0000-4000-8000-000000000123',
     }
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [approvalBoundRun], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
 
@@ -214,7 +221,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
     const fetchMock = vi.fn().mockResolvedValue(
       new Response('artifact-bytes', {
@@ -238,8 +245,8 @@ describe('workflowRunArtifactService', () => {
     expect(result.status).toBe(200)
     expect(result.body).toBeInstanceOf(Buffer)
     expect(mockSignWrcDelegationToken).toHaveBeenCalledWith({
-      adminUserId: 'user-123',
-      subject: 'user:user-123',
+      adminUserId: USER_ID,
+      subject: `user:${USER_ID}`,
       recipeName: 'child-run-recipe',
       recipeNamespace: RECIPE_NS,
       runId: 'run-123',
@@ -258,7 +265,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway, CHILD_RECIPE_WITHOUT_RUN_LABEL)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
     vi.stubGlobal(
       'fetch',
@@ -283,8 +290,8 @@ describe('workflowRunArtifactService', () => {
 
     expect(result.status).toBe(200)
     expect(mockSignWrcDelegationToken).toHaveBeenCalledWith({
-      adminUserId: 'user-123',
-      subject: 'user:user-123',
+      adminUserId: USER_ID,
+      subject: `user:${USER_ID}`,
       recipeName: 'child-run-recipe',
       recipeNamespace: RECIPE_NS,
       artifactName: 'custom-sdk-result.json',
@@ -296,7 +303,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway, CHILD_RECIPE_WITH_CONFLICTING_RUN_LABEL)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
     vi.stubGlobal('fetch', vi.fn())
 
@@ -317,7 +324,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
     vi.stubGlobal(
       'fetch',
@@ -351,7 +358,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
     vi.stubGlobal(
       'fetch',
@@ -485,7 +492,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
 
     await expect(
@@ -508,7 +515,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await gateway.createResource('workflowrecipes', PARENT_RECIPE as never, RECIPE_NS)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
 
     await expect(
@@ -526,7 +533,7 @@ describe('workflowRunArtifactService', () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
     mockPoolQuery
-      .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [RUN_ROW], rowCount: 1 })
     const err = new Error('deadline exceeded')
     err.name = 'TimeoutError'
@@ -564,9 +571,7 @@ describe('workflowRunArtifactService', () => {
   it('returns 403 when the user lacks a grant on the parent recipe', async () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
-    mockPoolQuery
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
 
     const result = listWorkflowRunArtifacts({
       gateway: gateway as never,
@@ -583,7 +588,7 @@ describe('workflowRunArtifactService', () => {
   it('does not expose another user artifact even when caller has a grant to the same recipe', async () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 }).mockResolvedValueOnce({
+    mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_PARENT).mockResolvedValueOnce({
       rows: [
         {
           ...RUN_ROW,
@@ -611,7 +616,7 @@ describe('workflowRunArtifactService', () => {
   it('returns 404 when runId belongs to a different parent recipe', async () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 }).mockResolvedValueOnce({
+    mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_PARENT).mockResolvedValueOnce({
       rows: [{ ...RUN_ROW, recipe_name: 'other-workflow' }],
       rowCount: 1,
     })
@@ -630,7 +635,7 @@ describe('workflowRunArtifactService', () => {
   it('rejects child WorkflowRecipe namespaces outside the sandbox invariant', async () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 }).mockResolvedValueOnce({
+    mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_PARENT).mockResolvedValueOnce({
       rows: [{ ...RUN_ROW, child_recipe_namespace: 'mcp-server' }],
       rowCount: 1,
     })
@@ -650,7 +655,7 @@ describe('workflowRunArtifactService', () => {
   it('returns 404 for audit or pending runs without executionRef', async () => {
     const gateway = makeGateway()
     await seedRecipes(gateway)
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 }).mockResolvedValueOnce({
+    mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_PARENT).mockResolvedValueOnce({
       rows: [{ ...RUN_ROW, child_recipe_name: null, child_recipe_namespace: null }],
       rowCount: 1,
     })

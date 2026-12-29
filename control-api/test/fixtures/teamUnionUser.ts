@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { config } from '../../src/config.js'
 import type { DbClient } from '../../src/db.js'
 import { resolveEffectiveUserAccessPolicy } from '../../src/services/access/userAccessRuntimePolicy.js'
 import { issueExternalUserSession } from '../../src/services/auth/externalSessionIssuance.js'
@@ -7,6 +8,10 @@ import { setTeamAgents } from '../../src/services/directory/agentAccess.js'
 import { setTeamContexts } from '../../src/services/directory/contextAccess.js'
 import { addMemberToTeam, softDeleteMember } from '../../src/services/directory/membership.js'
 import { createTeamForUser } from '../../src/services/directory/teams.js'
+import {
+  setTeamWorkflowGrants,
+  setWorkflowGrants,
+} from '../../src/services/directory/workflowGrants.js'
 import { seedActiveMember } from './contextAllowlist.js'
 
 /** One Host per way of reaching it, for the user `seedTeamUnionUser` creates. */
@@ -35,6 +40,17 @@ export const UNION_CONTEXTS = {
   formerTeam: 'ctx-former-team',
   none: 'ctx-none',
   directButDeleted: 'ctx-deleted',
+} as const
+
+/** The same for workflow recipes. */
+export const UNION_RECIPES = {
+  direct: 'recipe-direct',
+  teamA: 'recipe-team-a',
+  teamB: 'recipe-team-b',
+  bothTeams: 'recipe-both-teams',
+  formerTeam: 'recipe-former-team',
+  none: 'recipe-none',
+  directButDeleted: 'recipe-deleted',
 } as const
 
 export interface TeamUnionUser {
@@ -78,6 +94,28 @@ export async function seedTeamUnionUser(
   await softDeleteMember(teamC, userId, operator)
   const { rows } = await db.query('SELECT email FROM users WHERE id = $1', [userId])
   return { userId, email: (rows[0] as { email: string }).email, teamA, teamB, teamC }
+}
+
+/**
+ * Grants `UNION_RECIPES` to a user of `seedTeamUnionUser` and to their teams, in
+ * place of whoever had them.
+ */
+export async function grantUnionRecipes(user: TeamUnionUser, operator: string): Promise<void> {
+  // The writers fail when one call both adds and removes grantees.
+  const replacing =
+    (set: typeof setWorkflowGrants | typeof setTeamWorkflowGrants) =>
+    async (recipe: string, grantees: string[]) => {
+      await set(config.sandboxNamespace, recipe, [], operator)
+      await set(config.sandboxNamespace, recipe, grantees, operator)
+    }
+  const grantUser = replacing(setWorkflowGrants)
+  const grantTeams = replacing(setTeamWorkflowGrants)
+  await grantUser(UNION_RECIPES.direct, [user.userId])
+  await grantUser(UNION_RECIPES.directButDeleted, [user.userId])
+  await grantTeams(UNION_RECIPES.teamA, [user.teamA])
+  await grantTeams(UNION_RECIPES.teamB, [user.teamB])
+  await grantTeams(UNION_RECIPES.bothTeams, [user.teamA, user.teamB])
+  await grantTeams(UNION_RECIPES.formerTeam, [user.teamC])
 }
 
 /** The token of a V1 session of `teamId`, from the production issuer. */

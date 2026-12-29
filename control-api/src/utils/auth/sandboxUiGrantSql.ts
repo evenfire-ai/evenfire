@@ -4,11 +4,8 @@ export function isSandboxUiTeamId(value: string): boolean {
   return UUID_RE.test(value)
 }
 
-export function sandboxUiTeamGrantsCte(projection: 'exists' | 'recipe'): string {
-  const select = projection === 'exists' ? '1' : 'twt.recipe_namespace, twt.recipe_name'
-
-  return `team_grants AS (
-         SELECT ${select}
+export const SANDBOX_UI_TEAM_GRANTS_CTE = `team_grants AS (
+         SELECT 1
          FROM team_members tm
          JOIN team_workflow_triggers twt
            ON twt.team_id = tm.team_id
@@ -20,4 +17,3 @@ export function sandboxUiTeamGrantsCte(projection: 'exists' | 'recipe'): string 
            AND tm.team_id = $2::uuid
            AND tm.status = 'active'
        )`
-}

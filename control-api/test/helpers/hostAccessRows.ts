@@ -2,6 +2,7 @@ import type { DbClient } from '../../src/db.js'
 import { retireDesktopUserInTransaction } from '../../src/services/directory/users.js'
 import type { ContextAccessState } from '../fixtures/contextAccessModel.js'
 import type { HostAccessState } from '../fixtures/hostAccessModel.js'
+import type { WorkflowAccessState } from '../fixtures/workflowAccessModel.js'
 
 type People = Pick<HostAccessState, 'users' | 'teams' | 'memberships'>
 
@@ -84,6 +85,34 @@ export async function writeContextAccessState(
       grant.teamId,
       grant.contextId,
     ])
+  }
+  await retireUsers(db, state, operator)
+}
+
+/** As `writeHostAccessState`, for the trigger grants and approval allowlists of recipes. */
+export async function writeWorkflowAccessState(
+  db: DbClient,
+  state: WorkflowAccessState,
+  operator?: string
+): Promise<void> {
+  await writePeople(db, state)
+  for (const { userId, recipe } of state.userTriggers) {
+    await db.query(
+      'INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, $3)',
+      [userId, recipe.namespace, recipe.name]
+    )
+  }
+  for (const { teamId, recipe } of state.teamTriggers) {
+    await db.query(
+      'INSERT INTO team_workflow_triggers (team_id, recipe_namespace, recipe_name) VALUES ($1, $2, $3)',
+      [teamId, recipe.namespace, recipe.name]
+    )
+  }
+  for (const { teamId, recipe } of state.allowedTeams) {
+    await db.query(
+      'INSERT INTO workflow_recipe_allowed_teams (team_id, recipe_namespace, recipe_name) VALUES ($1, $2, $3)',
+      [teamId, recipe.namespace, recipe.name]
+    )
   }
   await retireUsers(db, state, operator)
 }

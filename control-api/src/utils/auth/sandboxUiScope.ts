@@ -2,7 +2,7 @@ import { config } from '../../config.js'
 import { DbClient } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import { rootLogger } from '../../observability/logger.js'
-import { sandboxUiTeamGrantsCte } from './sandboxUiGrantSql.js'
+import { SANDBOX_UI_TEAM_GRANTS_CTE } from './sandboxUiGrantSql.js'
 
 const logger = rootLogger.child({ module: 'sandbox-ui-scope' })
 
@@ -77,7 +77,7 @@ export async function userHasUiBearingRecipeAccess(
           AND ui.recipe_name = uwt.recipe_name
          WHERE uwt.user_id = $1
        ),
-       ${sandboxUiTeamGrantsCte('exists')}
+       ${SANDBOX_UI_TEAM_GRANTS_CTE}
        SELECT 1 FROM direct_grants
        UNION ALL
        SELECT 1 FROM team_grants
