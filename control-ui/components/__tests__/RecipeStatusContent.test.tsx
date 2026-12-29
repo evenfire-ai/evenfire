@@ -403,7 +403,9 @@ describe('RecipeStatusContent — failure analysis', () => {
     expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
     expect(screen.getByText(message)).toBeInTheDocument()
     expect(
-      screen.getByText('Check the coordinator and mcp-host logs for the full error trace.')
+      screen.getByText(
+        'Start with the error above and the recipe spec. If the run started, check the coordinator and mcp-host logs.'
+      )
     ).toBeInTheDocument()
     expect(debugCommands()).toEqual([
       'kubectl --context=<context> -n sandbox-recipes get workflowrecipe -l clerum.io/parent-recipe=test-recipe --sort-by=.metadata.creationTimestamp',
@@ -454,6 +456,18 @@ describe('RecipeStatusContent — failure analysis', () => {
       expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
     }
   )
+
+  it('does NOT show failure analysis when nothing says why the recipe failed', async () => {
+    mockGetStatus.mockResolvedValue({
+      phase: 'failed',
+      workflowExecution: { phase: 'failed' },
+      steps: [{ id: 's1', phase: 'failed' }],
+    })
+    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
+    expect(await screen.findByTestId('wf-execution-phase')).toHaveTextContent('failed')
+    expect(screen.queryByText('Workflow Execution Failed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Debug commands:')).not.toBeInTheDocument()
+  })
 
   it('does NOT show failure analysis when workflow succeeded', async () => {
     mockGetStatus.mockResolvedValue({

@@ -198,7 +198,9 @@ function findTextDecisions(file, content) {
   }
 
   const tokensOf = node => {
-    if (ts.isStringLiteral(node)) return [JSON.stringify(node.text)]
+    // A tag can read the raw text, where different templates have the same value.
+    const isTagged = ts.isTaggedTemplateExpression(node.parent)
+    if (ts.isStringLiteralLike(node) && !isTagged) return [JSON.stringify(node.text)]
     const children = node.getChildren(source).filter(child => !ts.isJSDoc(child))
     return children.length > 0 ? children.flatMap(tokensOf) : [node.getText(source)]
   }

@@ -1498,7 +1498,8 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
                   Workflow Execution Failed
                 </div>
                 <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
-                  Check the coordinator and mcp-host logs for the full error trace.
+                  Start with the error above and the recipe spec. If the run started, check the
+                  coordinator and mcp-host logs.
                 </p>
                 {!childName && (
                   <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
