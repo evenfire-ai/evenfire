@@ -1365,6 +1365,18 @@ describe('ipc host status stream handlers', () => {
     expect(result).toEqual({ ok: true })
   })
 
+  it('passes a denied approval to main as a denial, with its note', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('approvals:decide')
+    await Promise.resolve(
+      handler?.(event, { approvalId: 'approval-1', decision: 'deny', note: 'not this release' })
+    )
+
+    expect(service.decideWorkflowApproval.mock.calls).toStrictEqual([
+      ['approval-1', 'deny', 'not this release'],
+    ])
+  })
+
   it('does not let the renderer choose the team of an approval decision', async () => {
     const { event } = makeTrustedEvent()
     const handler = testState.handlers.get('approvals:decide')

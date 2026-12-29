@@ -21,6 +21,7 @@ const sessionChanged = () =>
 
 function renderController(listPending: () => Promise<PendingWorkflowApproval[]>) {
   let emit: ((event: WorkflowNotificationStreamEvent) => void) | null = null
+  const decide = vi.fn<typeof window.clerum.approvals.decide>(async () => ({ ok: true }))
   Object.defineProperty(window, 'clerum', {
     configurable: true,
     writable: true,
@@ -32,7 +33,7 @@ function renderController(listPending: () => Promise<PendingWorkflowApproval[]>)
           return async () => undefined
         }),
       },
-      approvals: { listPending },
+      approvals: { listPending, decide },
     },
   })
   const setStatus = vi.fn()
@@ -49,6 +50,8 @@ function renderController(listPending: () => Promise<PendingWorkflowApproval[]>)
   )
   return {
     setStatus,
+    decide,
+    deny: (approvalId: string) => result.current.handleDecidePendingApproval(approvalId, 'deny'),
     listedIds: () => result.current.pendingApprovals.map(approval => approval.id),
     refresh: (options?: { silent?: boolean }) =>
       result.current.handleRefreshPendingApprovals(options),
@@ -59,12 +62,31 @@ function renderController(listPending: () => Promise<PendingWorkflowApproval[]>)
   }
 }
 
-describe('pending approvals when a refresh is rejected', () => {
-  afterEach(() => {
-    cleanup()
-    delete (window as { clerum?: unknown }).clerum
-  })
+afterEach(() => {
+  cleanup()
+  delete (window as { clerum?: unknown }).clerum
+})
 
+describe('denying a pending approval', () => {
+  it('sends the denial of that approval and takes it off the list', async () => {
+    const listPending = vi.fn(async () => [
+      approvalOf('user-a', 'a-1'),
+      approvalOf('user-a', 'a-2'),
+    ])
+    const controller = renderController(listPending)
+    await act(() => controller.refresh({ silent: true }))
+    // The refresh that follows a decision never answers, so only the decision
+    // itself can take the approval off the list.
+    listPending.mockReturnValue(new Promise(() => undefined))
+
+    await act(() => controller.deny('a-1'))
+
+    expect(controller.decide.mock.calls).toEqual([['a-1', 'deny']])
+    expect(controller.listedIds()).toEqual(['a-2'])
+  })
+})
+
+describe('pending approvals when a refresh is rejected', () => {
   it.each([
     ['silent', true, 0],
     ['visible', false, 1],
