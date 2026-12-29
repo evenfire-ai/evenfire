@@ -649,15 +649,27 @@ describe('RecipeStatusContent — runId child resolution', () => {
     // First call: spec one-shot — child fetch fails with 404.
     // Second call: spec one-shot fallback to parent — also empty (best-effort).
     // Third call: runtime status fetcher with childName — also 404.
-    const { formatApiError } =
+    const { getRecipe: realGetRecipe } =
       await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
-    const missing = formatApiError(
-      new Response(null, { status: 404, statusText: 'Not Found' }),
-      JSON.stringify({
-        error: 'workflowrecipes/test-recipe-abcd1234 not found in namespace sandbox-recipes',
-        correlationId: 'c1',
-      })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'workflowrecipes/test-recipe-abcd1234 not found in namespace sandbox-recipes',
+              correlationId: 'c1',
+            }),
+            { status: 404, statusText: 'Not Found' }
+          )
+      )
     )
+    const missing: Error = await realGetRecipe('test-recipe-abcd1234')
+      .then(
+        () => expect.unreachable('the read must fail'),
+        caught => caught
+      )
+      .finally(() => vi.unstubAllGlobals())
     missing.message = 'Reworded'
     mockGetRecipe.mockRejectedValue(missing)
     render(<RecipeStatusContent {...DEFAULT_PROPS} runId="ABCD1234-aaaa-bbbb-cccc-dddddddddddd" />)
