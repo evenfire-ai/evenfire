@@ -76,7 +76,16 @@ It does not see:
   `['expired', 'gone'].includes(err.message)`;
 - `err['message']`, `err.toString()` or `` `${err}` ``;
 - text passed through a method other than `toLowerCase`, `toUpperCase`, `trim`,
-  `toString`, `slice` or `replace`, such as `split` or `substring`.
+  `toString`, `slice` or `replace`, such as `split` or `substring`;
+- a comparison with anything but a literal or an identifier in capitals, such as
+  `err.message === ERRORS.notFound`.
+
+It can also flag code that does not decide by the wording of an error. Both cases
+take an [exception](#exceptions):
+
+- a search for something else in the text, such as `message.includes('\n')`;
+- a name that hides an outer variable with error text, unless it is a simple
+  parameter or a variable declared directly in a `{ }` block.
 
 To fix it, decide by `status` or `code`. If the error comes from a third party
 that returns no code, add an [exception](#exceptions).
@@ -98,6 +107,7 @@ each `case` counts on its own. There is no baseline file:
   install it. In both cases it says so and runs the other rules.
   `git merge --squash` and a cherry-pick with conflicts do not count as a merge:
   there the hook can report cases that come from the other branch.
+- A `git revert` that brings a case back counts as adding it, and CI reports it.
 
 ## Exceptions
 
