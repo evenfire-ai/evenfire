@@ -17,7 +17,7 @@ const RULE_IDS = new Set(rules.map(rule => rule.id))
 const SEVERITY_ORDER = ['error', 'warn', 'note']
 const GITHUB_COMMANDS = { error: 'error', warn: 'warning', note: 'notice' }
 
-/** Applies the given rules to one file and marks as `excepted` what its exceptions cover. */
+/** Applies the given rules to one file and drops what its exceptions cover. */
 function inspect(file, content, applicable) {
   const lines = content.split(/\r?\n/)
   const exceptions = parseExceptions(file, lines, RULE_IDS)
@@ -30,7 +30,10 @@ function inspect(file, content, applicable) {
       const exception = exceptions.find(
         ({ target, ruleId, problem }) => !problem && ruleId === rule.id && target === v.line
       )
-      if (exception) exception.used = true
+      if (exception) {
+        exception.used = true
+        continue
+      }
       findings.push({
         file,
         line: v.line,
@@ -38,7 +41,6 @@ function inspect(file, content, applicable) {
         ruleId: rule.id,
         message: v.message,
         key: v.key,
-        excepted: exception !== undefined,
       })
     }
   }
@@ -112,9 +114,8 @@ export function checkFiles(files, comparison, skippedRuleIds = new Set()) {
       )
     )
     for (const finding of findings) {
-      if (finding.key !== undefined) {
-        if (changed) candidates.push(finding)
-      } else if (!finding.excepted) violations.push(finding)
+      if (finding.key === undefined) violations.push(finding)
+      else if (changed) candidates.push(finding)
     }
     violations.push(...exceptionViolations(file, exceptions, skippedRuleIds))
   }

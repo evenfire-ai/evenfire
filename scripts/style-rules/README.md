@@ -118,6 +118,8 @@ rejects the whole file, does not accept one: add the file to
   or for a rule that does not exist, is an error.
 - In a `switch`, the exception goes above each `case`, not above the `switch`.
 - An exception that prevents nothing is a warning.
+- An exception on a case that already existed leaves room for one identical copy
+  in the same change, which is not reported.
 
 ## Commands
 

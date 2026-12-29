@@ -383,17 +383,6 @@ test('an exception in an unchanged file still counts as used, and removing it fa
   assertFails(repo.ci(), [`error ${UI}:1 no-text-decision`])
 })
 
-test('an exception on an existing case does not make room for a copy of it', () => {
-  const excepted = `// ${EXCEPTION}\n${decide(EXPIRED)}`
-  const elsewhere = new Repository({ [UI]: decide(EXPIRED) })
-  elsewhere.mergePullRequest({ [UI]: excepted, [OTHER_UI]: decide(EXPIRED) })
-  assertFails(elsewhere.ci(), [`error ${OTHER_UI}:1 no-text-decision`])
-
-  const below = new Repository({ [UI]: decide(EXPIRED) })
-  below.mergePullRequest({ [UI]: `${excepted}export const copy = ${EXPIRED}\n` })
-  assertFails(below.ci(), [`error ${UI}:3 no-text-decision`])
-})
-
 test('a case with its exception does not take the place of an identical one without it', () => {
   const excepted = `// ${EXCEPTION}\nexport const known = ${EXPIRED}\n`
   const added = new Repository({ [UI]: decide(EXPIRED) })
@@ -407,6 +396,16 @@ test('a case with its exception does not take the place of an identical one with
   const both = new Repository({ [UI]: `${excepted}${decide(EXPIRED)}` })
   both.mergePullRequest({ [UI]: `${excepted}${decide(EXPIRED)}export {}\n` })
   assertPasses(both.ci())
+})
+
+test('two files that swap functions, one of them with an exception, add nothing', () => {
+  // The line of the case is the same in both, so git sees it as untouched.
+  const body = `  if (${EXPIRED}) retry()\n}\n`
+  const known = `export function known(message) {\n  // ${EXCEPTION}\n${body}`
+  const old = `export function old(message) {\n${body}`
+  const repo = new Repository({ [UI]: known, [OTHER_UI]: old })
+  repo.mergePullRequest({ [UI]: old, [OTHER_UI]: known })
+  assertPasses(repo.ci())
 })
 
 test('committing a merge skips no-text-decision, says so once and runs the other rules', () => {
