@@ -66,6 +66,7 @@ function SessionUnavailable() {
   const [failedRetries, setFailedRetries] = useState(0)
 
   async function retry() {
+    if (retrying) return
     setRetrying(true)
     const { status } = await checkAuth()
     setRetrying(false)
@@ -84,7 +85,8 @@ function SessionUnavailable() {
               moment.
             </p>
           </div>
-          <Button className="cu-btn--block" onClick={() => void retry()} disabled={retrying}>
+          {/* Not `disabled`: the browser would take the focus away from whoever just pressed it. */}
+          <Button className="cu-btn--block" onClick={() => void retry()} aria-disabled={retrying}>
             {retrying ? 'Trying again...' : 'Try again'}
           </Button>
           <Button variant="secondary" className="cu-btn--block cu-auth-oidc-form" onClick={logout}>

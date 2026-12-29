@@ -145,13 +145,13 @@ describe('opening a page while the server cannot answer for the session', () => 
 
     click('Try again')
     await settle()
-    expect(button('Trying again...')).toBeDisabled()
+    expect(button('Trying again...')).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByText(UNAVAILABLE)).toBeInTheDocument()
     expect(screen.queryByRole('status', { name: 'Loading profile session' })).toBeNull()
     expect(meCalls()).toBe(2)
 
     await retry.release(edge('meBackendUnavailable'))
-    expect(button('Try again')).toBeEnabled()
+    expect(button('Try again')).toHaveAttribute('aria-disabled', 'false')
     const announcedAgain = screen.getByRole('alert')
     expect(announcedAgain).toHaveTextContent(UNAVAILABLE)
     expect(announcedAgain).not.toBe(announced)
@@ -160,6 +160,30 @@ describe('opening a page while the server cannot answer for the session', () => 
     await settle()
     expect(screen.getByRole('alert')).not.toBe(announcedAgain)
     expect(meCalls()).toBe(3)
+  })
+
+  // jsdom keeps the focus on a button that becomes disabled and browsers do not, so what this can
+  // pin is that the button is never disabled and that pressing it again sends nothing.
+  it('keeps the retry button focusable while it retries, without a second check', async () => {
+    const retry = held()
+    await openSettings({ 'GET /me': [edge('meOutage'), retry.step, edge('me')] })
+    const tryAgain = button('Try again')
+    tryAgain.focus()
+
+    click('Try again')
+    click('Trying again...')
+    await settle()
+    expect(tryAgain).toBeEnabled()
+    click('Trying again...')
+    await settle()
+    expect(meCalls()).toBe(2)
+
+    await retry.release(edge('meOutage'))
+    expect(button('Try again')).toBe(tryAgain)
+    expect(tryAgain).toHaveFocus()
+    click('Try again')
+    await settle()
+    expectSettingsOf(PAGE_USER.email)
   })
 
   it('logs out on the server too, so opening the page again stays signed out', async () => {
