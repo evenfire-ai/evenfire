@@ -90,10 +90,14 @@ does not lower the
 allows.
 
 1. Stop everything that uses the database, the host-context-controller first
-   because it can start the GFS controllers again. Note the replica counts.
+   because it can start the GFS controllers again. Write down the replica counts
+   before you do: later steps need them.
 
    ```bash
    export KCTX=<kube-context> NS=control-plane BACKUP=<backup directory>
+   kubectl --context "$KCTX" -n "$NS" get deployment host-context-controller \
+     control-api workflow-recipes trace-maintenance-worker
+   kubectl --context "$KCTX" -n gfs get deployment gfsc-writer gfsc-reader
    kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/host-context-controller
    kubectl --context "$KCTX" -n "$NS" scale --replicas=0 \
      deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker
@@ -139,15 +143,23 @@ allows.
    values the tenant uses; the defaults are those of the `control-plane`
    namespace.
 
-5. If you use the Global File System, mark its two roles `NOLOGIN` and let
+5. If you use the Global File System, mark its two roles `NOLOGIN`, **scale
+   both controllers back up**, and let
    [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore
    their login from the existing Secrets. It tests the login from the
-   control-api pod, so step 4 comes first. A tenant also needs `PG_NS`,
-   `PG_HOST`, `PG_DB`, `PG_SUPERUSER` and `GFS_NS`. See
+   control-api pod, so step 4 comes first. See
    [GFS credential lifecycle](gfs-permission-store.md).
+
+   Do not run the script while a controller is at 0 replicas: it stops with
+   `no live ... pod exists for credential proof` and leaves the Secret in
+   `rollout-running`, which it then refuses to touch without
+   `GFS_RECOVER_ABANDONED_STATE=true`. Do not wait for the controllers to become
+   ready first: they cannot until their login is restored.
 
    ```bash
    pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"'
+   kubectl --context "$KCTX" -n gfs scale --replicas=<count> deployment/gfsc-writer
+   kubectl --context "$KCTX" -n gfs scale --replicas=<count> deployment/gfsc-reader
    GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-writer
    GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
    ```
