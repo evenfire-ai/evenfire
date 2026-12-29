@@ -139,6 +139,9 @@ Run every block from the root of the checkout of the release that is deployed:
 later steps use its scripts. Step 2 writes `control-postgres-claim.json` into that
 directory. It holds no secret; do not commit it.
 
+If the restore cannot be finished, [go back to the old
+volume](#go-back-to-the-old-volume).
+
 1. Close your ingress or tunnel, so that users cannot reach the platform, and stop
    automatic deploys: a deploy during the restore starts the services again and
    migrates the empty database.
@@ -221,9 +224,11 @@ directory. It holds no secret; do not commit it.
    }
    ```
 
-   Go on only when the last line starts with `OK`. After `STOP`, repair what the
-   errors above it name and run the block again. If the error is that the claim was not
-   found, go on with **If the claim is gone** at the end of this step.
+   Go on only when the last line starts with `OK`. If you run this step more than
+   once, the name from the first time stays the one of your old database. After
+   `STOP`, repair what the errors above it name and run the block again. If the error
+   is that the claim was not found, go on with **If the claim is gone** further down in
+   this step.
 
    The next block saves a claim with the same settings and no volume in
    `control-postgres-claim.json`, and then stops Postgres, because a claim that a pod
@@ -356,7 +361,8 @@ directory. It holds no secret; do not commit it.
    Go on only after `OK`. After `STOP`, repair what the errors name and run the block
    again. If it then stops because other roles already exist, the first try created
    them: give Postgres an empty volume again, with step 2 from its first block, and
-   repeat this step. The volume of the failed try is kept too.
+   repeat this step. The volume of the failed try is kept too. If you cannot repair
+   it, [go back to the old volume](#go-back-to-the-old-volume).
 
    The dump creates the database with its grants and settings. This block does
    nothing in a shell where the roles were not restored, or when `KCTX` or `NS` has
@@ -430,3 +436,120 @@ directory. It holds no secret; do not commit it.
    repeat the removals, password changes and revocations made after the backup,
    and only then open access and turn automatic deploys on again. Delete the old
    volume when the restore is confirmed.
+
+### Go back to the old volume
+
+> **Not rehearsed yet.** These steps have not been run against a cluster.
+
+Use this when the restore cannot be finished. It puts Postgres back on the volume
+from before the restore. The new volume is kept too: what was written after the
+restore is only there.
+
+1. If you have started a service since, stop everything again with the last two
+   blocks of step 1. This lists the volumes of the claim and changes nothing:
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 1}" get pv --sort-by=.metadata.creationTimestamp \
+     -o custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp,STATUS:.status.phase,NS:.spec.claimRef.namespace,CLAIM:.spec.claimRef.name |
+     grep -E "^NAME|  *${NS:?set it as in step 1}  *control-postgres-data *$"
+   ```
+
+   Postgres uses the one that is `Bound`. The old volume has the name you wrote down
+   in step 2 and is `Released`, or `Available` after a try that stopped. If you ran
+   step 2 more than once, it is the name from the first time. If you cannot tell which
+   one it is, stop here: so far nothing has changed.
+
+   ```bash
+   GO_BACK_PV='<name of the old volume>'
+   ```
+
+2. This block checks that volume and writes a claim for it into
+   `control-postgres-old-claim.json`. It changes nothing in the cluster:
+
+   ```bash
+   {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${GO_BACK_PV:?set it first}"
+     GO_BACK=no
+     kubectl --context "$KCTX" get pv "$GO_BACK_PV" -o json | ruby -rjson -e '
+       s = JSON.parse(STDIN.read)["spec"]
+       owner = (s["claimRef"] || {}).slice("namespace", "name")
+       abort("not a volume of this claim") if owner.values != [ARGV[0], "control-postgres-data"]
+       abort("its policy is not Retain") if s["persistentVolumeReclaimPolicy"] != "Retain"
+       puts({ apiVersion: "v1", kind: "PersistentVolumeClaim",
+         metadata: owner.merge(labels: { app: "control-postgres" }),
+         spec: { accessModes: s["accessModes"], volumeMode: s["volumeMode"], volumeName: ARGV[1],
+           storageClassName: s["storageClassName"].to_s, resources: { requests: s["capacity"] } } }.to_json)
+     ' "$NS" "$GO_BACK_PV" >old.new && mv -f old.new control-postgres-old-claim.json &&
+       GO_BACK="yes $KCTX/$NS/$GO_BACK_PV"
+     [ "$GO_BACK" = no ] && echo "STOP: see above." || echo "OK: $GO_BACK_PV"
+   }
+   ```
+
+   Go on only after `OK`. After `STOP`, here or in the next two blocks, repair what the
+   errors name and start again from this block.
+
+3. This block keeps the new volume, stops Postgres and deletes the new claim. It
+   deletes no volume, and it leaves a claim that already uses the old volume alone:
+
+   ```bash
+   {
+     NEW_GONE=no
+     CLAIM=unknown
+     [ "$GO_BACK" = "yes $KCTX/$NS/$GO_BACK_PV" ] &&
+       CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
+         -o jsonpath='{.status.phase} {.spec.volumeName}') || CLAIM=unknown
+     PV=${CLAIM#* }
+     if [ "$CLAIM" = "Bound $GO_BACK_PV" ]; then
+       NEW_GONE=back
+     elif [ "$CLAIM" != unknown ] &&
+       { [ -z "$PV" ] || kubectl --context "$KCTX" patch pv "$PV" \
+         -p '{"spec": {"persistentVolumeReclaimPolicy": "Retain"}}'; } &&
+       kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres; then
+       kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
+       PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres -o name) && [ -z "$PODS" ] &&
+         kubectl --context "$KCTX" -n "$NS" delete pvc/control-postgres-data --ignore-not-found &&
+         NEW_GONE=$GO_BACK
+     fi
+     [ "$NEW_GONE" = no ] && echo "STOP: see above." || echo OK
+   }
+   ```
+
+4. The old volume still names the claim that is gone, by its id, so a new claim would
+   stay `Pending`. This block removes that id, creates the saved claim, and starts
+   Postgres only when the claim has the old volume:
+
+   ```bash
+   {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${GO_BACK_PV:?set it first}"
+     [ "$NEW_GONE" = "yes $KCTX/$NS/$GO_BACK_PV" ] && NEW_GONE=no &&
+       kubectl --context "$KCTX" patch pv "$GO_BACK_PV" \
+         -p '{"spec": {"claimRef": {"uid": null, "resourceVersion": null}}}' &&
+       kubectl --context "$KCTX" create -f control-postgres-old-claim.json &&
+       kubectl --context "$KCTX" -n "$NS" wait pvc/control-postgres-data \
+         --for=jsonpath='{.status.phase}'=Bound --timeout=120s
+     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.status.phase} {.spec.volumeName}')
+     if [ "$CLAIM" = "Bound $GO_BACK_PV" ] &&
+       kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
+       kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s; then
+       echo "OK: Postgres runs on the old volume $GO_BACK_PV."
+     else
+       echo "STOP: the claim is '$CLAIM'."
+     fi
+   }
+   ```
+
+5. After `OK`, look at the database before you start anything:
+
+   ```bash
+   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT max(version) AS newest_migration, (SELECT count(*) FROM users) AS users FROM schema_migrations"' </dev/null
+   ```
+
+   It worked when this shows the newest migration and the number of users that the
+   platform had before the restore. The manifest of the backup has both from a little
+   earlier, as `newest_migration` and `users_rows`. If it shows an error or numbers that
+   do not fit, start no service: this is not the old volume. All volumes are kept, so
+   begin again with step 1 of this section.
+
+6. Start the platform with [steps 5 to 7 of the restore](#restore-for-real). In step 7
+   there is nothing to repeat, because the old database still has every change. The
+   volume that is left over is now the new one.
