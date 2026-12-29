@@ -19,7 +19,7 @@ export function SecretsScopeTabs({ activeValue }: { activeValue: SecretsTabScope
           label: 'LLM Subscriptions',
         },
         { value: 'mcp', href: CONTROL_ROUTES.secrets.connector, label: 'Connector' },
-        { value: 'recipe', href: CONTROL_ROUTES.secrets.recipe, label: 'Recipe' },
+        { value: 'recipe', href: CONTROL_ROUTES.secrets.recipe, label: 'Plugin' },
       ]}
     />
   )

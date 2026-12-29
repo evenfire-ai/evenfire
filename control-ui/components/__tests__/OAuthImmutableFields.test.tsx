@@ -116,7 +116,7 @@ describe('OAuthImmutableFields — immutables read-only in edit (D-B7)', () => {
     )
     // The synthetic remote provider label plus the discovered endpoints/knobs are shown…
     expect((screen.getByLabelText('Provider') as HTMLInputElement).value).toBe(
-      'Remote MCP server (auto-discovered)'
+      'Remote connector (auto-discovered)'
     )
     const issuer = screen.getByLabelText('Issuer') as HTMLInputElement
     const authEndpoint = screen.getByLabelText('Authorization endpoint') as HTMLInputElement

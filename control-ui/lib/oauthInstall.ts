@@ -270,7 +270,8 @@ export function referenceSecretIssue(
   if (!clientIdKey || !clientSecretKey) return 'Name the Client ID key and the Client Secret key.'
 
   const match = secrets.find(secret => secret.name === secretName)
-  if (!match) return `Secret "${secretName}" was not found in the MCP servers namespace.`
+  if (!match)
+    return `Secret "${secretName}" was not found in the connectors namespace (mcp-server by default).`
 
   const keySet = new Set(match.keys)
   const missing = [clientIdKey, clientSecretKey].filter(key => !keySet.has(key))

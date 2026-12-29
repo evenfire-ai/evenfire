@@ -34,7 +34,7 @@ export function credentialAttachUnavailable(server: McpServerResource): string |
   if (Object.hasOwn(spec, 'oauth'))
     return 'OAuth credentials must be managed through the OAuth configuration.'
   if (spec.managed === false)
-    return "This connector's credentials are managed by its WorkflowRecipe. Add the Secret through the recipe's secrets."
+    return "This connector's credentials are managed by its plugin. Add the Secret through the plugin's secrets."
   if (spec.enabled === false)
     return 'Enable this connector before attaching credentials and restarting it.'
   return undefined

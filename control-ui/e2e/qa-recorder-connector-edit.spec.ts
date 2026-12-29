@@ -53,11 +53,11 @@ async function createEmptyContext(page: Page, contextName: string): Promise<void
 async function createDiscoveryConnector(page: Page, connectorName: string): Promise<void> {
   await page.getByRole('link', { name: 'Installed Connectors', exact: true }).click()
   await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
-  // Creation is a header button next to "Add remote server" and the Marketplace CTA.
+  // Creation is a header button next to "Add remote connector" and the Marketplace CTA.
   await page.getByRole('button', { name: 'Create connector', exact: true }).click()
   await expect(page).toHaveURL(/\/connectors\/new$/, { timeout: 20_000 })
 
-  await page.getByPlaceholder('my-mcp-server').fill(connectorName)
+  await page.getByPlaceholder('my-connector').fill(connectorName)
   await page
     .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
     .fill('qa-recorder/example:dev')

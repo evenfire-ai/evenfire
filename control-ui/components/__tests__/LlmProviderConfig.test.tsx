@@ -250,7 +250,7 @@ describe('LlmProviderConfig — Grok capability gate', () => {
 describe('LlmProviderConfig (spec Topic 3a — per-host allowed-models subset)', () => {
   it('defaults the primary provider to the "All models" (unrestricted) state', () => {
     render(<Harness />)
-    expect(screen.getByText(/this host offers every enabled OpenAI model/i)).toBeInTheDocument()
+    expect(screen.getByText(/this agent offers every enabled OpenAI model/i)).toBeInTheDocument()
     // No restriction yet — the model dropdown still offers the full enabled list.
     fireEvent.click(screen.getByLabelText('Model', { selector: '#llm-primary-model' }))
     expect(screen.getByRole('option', { name: 'gpt-5.4-mini' })).toBeInTheDocument()
@@ -261,7 +261,7 @@ describe('LlmProviderConfig (spec Topic 3a — per-host allowed-models subset)',
     // enabled OpenAI models) — mirrors normalizeAllowedModels on edit load.
     render(<Harness initialAllowed={[{ provider: 'openai', model: 'gpt-5.4-mini' }]} />)
     expect(
-      screen.getByText(/Restricted — this host offers only the 1 selected OpenAI model/i)
+      screen.getByText(/Restricted — this agent offers only the 1 selected OpenAI model/i)
     ).toBeInTheDocument()
     const modelSelect = screen.getByLabelText('Model', { selector: '#llm-primary-model' })
     fireEvent.click(modelSelect)
@@ -297,6 +297,6 @@ describe('LlmProviderConfig (spec Topic 3a — per-host allowed-models subset)',
     )
     // The fallback-providers allowed-models section appears with a Claude control.
     expect(screen.getByText('Allowed models · fallback providers')).toBeInTheDocument()
-    expect(screen.getByText(/this host offers every enabled Anthropic model/i)).toBeInTheDocument()
+    expect(screen.getByText(/this agent offers every enabled Anthropic model/i)).toBeInTheDocument()
   })
 })

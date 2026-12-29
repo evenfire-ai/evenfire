@@ -661,7 +661,7 @@ describe('catalog attention dialog Used by', () => {
     const dialog = await openReview()
 
     const row = pendingRow(dialog, implicitItem)
-    expect(within(row).getByText('1 recipe')).toBeInTheDocument()
+    expect(within(row).getByText('1 plugin')).toBeInTheDocument()
     expect(within(row).getByText('sandbox-recipes/nightly-summary')).toBeInTheDocument()
     expect(within(row).getByText('mcp-host/agent-a')).toBeInTheDocument()
     expect(within(row).getByText('(allows all models)')).toBeInTheDocument()

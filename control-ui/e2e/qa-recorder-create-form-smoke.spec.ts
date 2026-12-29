@@ -93,7 +93,7 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
     await expectShell(
       page,
       'Create LLM secret',
-      'Store provider credentials for agent host secrets.'
+      'Store the LLM provider credentials your agents use.'
     )
     await expect(page.locator('#llm-secret-name')).toBeVisible({ timeout: 20_000 })
 
@@ -112,12 +112,12 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
     await screenshotAndLog(page, testInfo, 'control-ui-create-secret-mcp')
   })
 
-  test('Create recipe secret form mounts', async ({ page }, testInfo) => {
+  test('Create plugin secret form mounts', async ({ page }, testInfo) => {
     await openCreatePage(page, '/secrets/new?scope=recipe')
     await expectShell(
       page,
-      'Create recipe secret',
-      'Create a Kubernetes secret in sandbox-recipes for recipe credential injection.'
+      'Create plugin secret',
+      'Create a Kubernetes secret in sandbox-recipes for plugin credential injection.'
     )
     await expect(page.locator('#recipe-secret-name')).toBeVisible({ timeout: 20_000 })
 

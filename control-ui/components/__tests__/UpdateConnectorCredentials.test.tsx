@@ -898,7 +898,7 @@ describe('UpdateConnectorCredentials — recipe-owned', () => {
   it('renders an explanation and no form when the Secret belongs to a WorkflowRecipe', async () => {
     await renderPanel(ENV_SECRET, 'recipe-owned')
 
-    expect(screen.getByText(/managed by its WorkflowRecipe/i)).toBeInTheDocument()
+    expect(screen.getByText(/managed by its plugin/i)).toBeInTheDocument()
     // No form at all: neither the inputs nor either submit button.
     expect(screen.queryByLabelText('api-key')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Rotate credentials' })).not.toBeInTheDocument()
@@ -933,7 +933,7 @@ describe('UpdateConnectorCredentials — recipe-owned, late 404', () => {
     await submitRotation({ 'api-key': 'only-one' })
 
     // The 404 must point at the recipe, not at a create form.
-    expect(screen.getByText(/managed by its WorkflowRecipe/i)).toBeInTheDocument()
+    expect(screen.getByText(/managed by its plugin/i)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Set credentials' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Rotate credentials' })).not.toBeInTheDocument()
     expect(screen.queryByLabelText('api-key')).not.toBeInTheDocument()
@@ -947,7 +947,7 @@ describe('UpdateConnectorCredentials — recipe-owned, late 404', () => {
   it('never renders the create form for a recipe-owned connector handed surface="set"', async () => {
     await renderPanel(ENV_SECRET, 'set', true)
 
-    expect(screen.getByText(/managed by its WorkflowRecipe/i)).toBeInTheDocument()
+    expect(screen.getByText(/managed by its plugin/i)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Set credentials' })).not.toBeInTheDocument()
     expect(screen.queryByText(/needs credentials before it can start/i)).not.toBeInTheDocument()
     expect(screen.queryByLabelText('api-key')).not.toBeInTheDocument()
@@ -966,7 +966,7 @@ describe('UpdateConnectorCredentials — recipe-owned, late 404', () => {
     await submitRotation({ 'api-key': 'only-one' })
 
     expect(screen.getByRole('button', { name: 'Set credentials' })).toBeInTheDocument()
-    expect(screen.queryByText(/managed by its WorkflowRecipe/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/managed by its plugin/i)).not.toBeInTheDocument()
   })
 })
 

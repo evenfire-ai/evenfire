@@ -281,7 +281,7 @@ export function AddRemoteServerWizard({
       })
       const res = await installRemoteServer(body)
       showToast(
-        `Remote server ${res.serverName} installed. Give agents access from the Installed Connectors list whenever you’re ready.`,
+        `Remote connector ${res.serverName} installed. Give agents access from the Installed Connectors list whenever you’re ready.`,
         { tone: 'success' }
       )
       if (res.registrationMode === 'pre-registered' && res.redirectUri) {
@@ -318,7 +318,7 @@ export function AddRemoteServerWizard({
         }}
       >
         <CreateStepFlow
-          ariaLabel="Add remote server steps"
+          ariaLabel="Add remote connector steps"
           className="cu-create-step-flow--3"
           currentStep={step}
           onStepChange={target => {
@@ -377,7 +377,7 @@ export function AddRemoteServerWizard({
               <Field
                 description="Kubernetes resource name: lowercase alphanumeric and hyphens, max 63 chars."
                 error={serverNameError || undefined}
-                label="Server name"
+                label="Connector name"
                 htmlFor="remote-server-name"
                 required
               >
@@ -550,7 +550,7 @@ export function AddRemoteServerWizard({
               {needsCredentials ? (
                 <div className="cu-form-grid">
                   <Field
-                    description="The client_id of the pre-registered OAuth client for this server."
+                    description="The client_id of the pre-registered OAuth client for this connector."
                     label="Client ID"
                     htmlFor="remote-client-id"
                     required
@@ -582,7 +582,7 @@ export function AddRemoteServerWizard({
               ) : null}
 
               <Field
-                description="Whether each user authorizes their own token or the context shares one."
+                description="Whether each user authorizes their own account or an agent's users share one. One user authorizes a shared account, and the others act with it."
                 label="Grant scope"
                 htmlFor="remote-grant-scope"
               >
@@ -623,7 +623,7 @@ export function AddRemoteServerWizard({
             <div className="cu-form-stack cu-agent-form-stack">
               <section className="cu-summary-list" aria-label="Install summary">
                 <div className="cu-summary-list__row">
-                  <span>Server name</span>
+                  <span>Connector name</span>
                   <strong>{serverName}</strong>
                 </div>
                 <div className="cu-summary-list__row">
@@ -640,7 +640,7 @@ export function AddRemoteServerWizard({
                 </div>
                 <div className="cu-summary-list__row">
                   <span>Grant scope</span>
-                  <strong>{grantScope === 'user' ? 'Per user' : 'Per context'}</strong>
+                  <strong>{grantScope === 'user' ? 'Per user' : 'Shared account'}</strong>
                 </div>
                 <div className="cu-summary-list__row">
                   <span>Authorization endpoint</span>
@@ -764,7 +764,7 @@ export function AddRemoteServerWizard({
                 type="submit"
                 variant="primary"
               >
-                {installing ? 'Installing…' : 'Install remote server'}
+                {installing ? 'Installing…' : 'Install remote connector'}
               </Button>
             ) : null}
           </div>

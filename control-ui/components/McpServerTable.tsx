@@ -29,7 +29,7 @@ import { TablePanelHeader } from './TablePanelHeader'
 import { IconChevronRight, IconRefresh } from './icons'
 import { Button } from './ui'
 
-const ENABLED_TOOLTIP = 'Enabled controls whether this server is available to agents.'
+const ENABLED_TOOLTIP = 'Enabled controls whether this connector is available to agents.'
 type ConnectorSortKey = 'name' | 'description' | 'authentication' | 'managed' | 'enabled' | 'status'
 type SortDirection = 'asc' | 'desc'
 
@@ -259,7 +259,7 @@ export function McpServerTable({
                   ? [
                       {
                         key: 'add-remote-server',
-                        label: 'Add remote server',
+                        label: 'Add remote connector',
                         onClick: onAddRemote,
                         disabled: isInitialLoad,
                       },

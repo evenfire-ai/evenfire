@@ -521,7 +521,7 @@ export function LlmCredentialFields({
               <p className="cu-field__hint cu-llm-cred-group__env-hint">
                 {group.nonSecretEnv.join(', ')} {group.nonSecretEnv.length > 1 ? 'are' : 'is'} not a
                 secret — configure {group.nonSecretEnv.length > 1 ? 'them' : 'it'} in{' '}
-                <Link href={HOST_ENV_HREF}>Host → Environment</Link>.
+                <Link href={HOST_ENV_HREF}>Agent → Advanced → Env vars</Link>.
               </p>
             ) : null}
 
@@ -629,7 +629,7 @@ export function LlmCredentialFields({
                     {locked ? (
                       <span
                         className="cu-chip"
-                        title="An active Host fallback still references this credential slot. Update the fallback configuration before removing this key."
+                        title="An active agent fallback still references this credential slot. Update the fallback configuration before removing this key."
                       >
                         fallback-locked
                       </span>

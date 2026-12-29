@@ -160,7 +160,7 @@ async function submitPartialRotateAndGet404() {
 /** Invariant O2 at the page level: explanation only. */
 function expectExplanationOnly() {
   const panel = credentialPanel()
-  expect(within(panel).getByText(/managed by its WorkflowRecipe/i)).toBeInTheDocument()
+  expect(within(panel).getByText(/managed by its plugin/i)).toBeInTheDocument()
   // No credential form at all…
   expect(panel.querySelectorAll('form')).toHaveLength(0)
   // …no password inputs (the only kind this screen renders for credentials)…
@@ -188,7 +188,7 @@ function expectRecoveredIntoCreateForm() {
   // "api-key *" in set mode — every declared key is required there.
   expect(screen.getByLabelText('api-key *')).toBeInTheDocument()
   expect(screen.getByLabelText('workspace-id *')).toBeInTheDocument()
-  expect(screen.queryByText(/managed by its WorkflowRecipe/i)).not.toBeInTheDocument()
+  expect(screen.queryByText(/managed by its plugin/i)).not.toBeInTheDocument()
   // Still no POST: recovering into the form is not submitting it.
   expect(mockCreateMcpSecret).not.toHaveBeenCalled()
 }
@@ -299,7 +299,7 @@ describe('EditMcpServerPage — ownership survives a late 404 for every status s
       await submitPartialRotateAndGet404()
 
       await waitFor(() => {
-        expect(screen.getByText(/managed by its WorkflowRecipe/i)).toBeInTheDocument()
+        expect(screen.getByText(/managed by its plugin/i)).toBeInTheDocument()
       })
       expectExplanationOnly()
       // The partial draft really was submitted — one key of two — so this is

@@ -453,7 +453,7 @@ describe('Edit LLM secret page — fallback credential slot guard', () => {
     expect(lockedChip).toBeInTheDocument()
     expect(lockedChip).toHaveAttribute(
       'title',
-      'An active Host fallback still references this credential slot. Update the fallback configuration before removing this key.'
+      'An active agent fallback still references this credential slot. Update the fallback configuration before removing this key.'
     )
     const removeButton = within(sectionFor('Anthropic')).getByRole('button', {
       name: 'Remove extra credential slot',

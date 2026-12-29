@@ -34,7 +34,7 @@ Sidebar destinations map to the public routes in `app/constants/routes.ts` (`com
 | Files › Agent Outputs | `/agent-outputs/recipe-artifacts`                                                      | Generated outputs                                                                                  |
 | External Channels     | `/external-channels`                                                                   | Communication channel resources                                                                    |
 | LLM Models            | `/llm-models`                                                                          | Model allowlist catalog and discovery review                                                       |
-| Secrets               | `/secrets/llm`                                                                         | Secrets by scope, LLM subscriptions, recipe secrets (values are write-only from the UI)            |
+| Secrets               | `/secrets/llm`                                                                         | Secrets by scope, LLM subscriptions, plugin secrets (values are write-only from the UI)            |
 | Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets` | Token usage dashboard, model prices, token budgets                                                 |
 | Settings              | `/settings/ui`                                                                         | Control settings panel                                                                             |
 
@@ -42,7 +42,7 @@ Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin
 
 ## Notable Features
 
-- **UsageDashboard** (`components/UsageDashboard`) — recharts stacked-area chart of input/output tokens over time, with breakdowns including team, model, agent (host), and desktop user (8 group-by dimensions in all — also recipe, provider, LLM secret, and source kind).
+- **UsageDashboard** (`components/UsageDashboard`) — recharts stacked-area chart of input/output tokens over time, with breakdowns including team, model, agent, and desktop user (8 group-by dimensions in all — also plugin, provider, LLM secret, and source kind).
 - **LlmPriceTable / TokenBudgetTable** — per-1M-token model prices (input, output, cache read/write) and token budgets with scope and progress. Budgets are cost control, not a security boundary.
 - **RegistryCatalog** (`components/RegistryCatalog.tsx`) — marketplace entries with trust levels (high/mid/low), a guided install flow, and org-scoped publish API keys (create/reveal/revoke) under `/registry/keys`.
 - **HostApprovalsTab** (`components/HostApprovalsTab`) — the agent page's Approvals tab: read views of the approval settings, the "Set to Manual now" off switch, and a banner for manifest-managed agents. It embeds **HostApprovalSection** (`components/HostApprovalSection`), the per-tool editor (Default/Required/Skip) for a host's native tools, which confirms every change that loosens approval before it saves.

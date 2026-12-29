@@ -86,7 +86,7 @@ test.describe('optional QA recorder: Control UI connector secret lifecycle', () 
       // shell and clean up through the Control API below.
       await expect(page).toHaveURL(/\/secrets\/connector$/, { timeout: 20_000 })
       await expect(
-        page.getByText('Manage LLM, connector, and recipe credentials in one place.', {
+        page.getByText('Manage LLM, connector, and plugin credentials in one place.', {
           exact: true,
         })
       ).toBeVisible({ timeout: 20_000 })

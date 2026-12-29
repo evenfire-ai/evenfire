@@ -47,7 +47,7 @@ function render(children: ReactNode) {
 }
 
 async function fillIdentity(name = 'brave-search') {
-  fireEvent.change(await screen.findByPlaceholderText('my-mcp-server'), {
+  fireEvent.change(await screen.findByPlaceholderText('my-connector'), {
     target: { value: name },
   })
   fireEvent.change(
@@ -169,7 +169,7 @@ describe('CreateMcpServerForm — render', () => {
 describe('CreateMcpServerForm — name validation', () => {
   it('lowercases and strips invalid characters from name input', () => {
     render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
-    const nameField = screen.getByPlaceholderText('my-mcp-server') as HTMLInputElement
+    const nameField = screen.getByPlaceholderText('my-connector') as HTMLInputElement
     fireEvent.change(nameField, { target: { value: 'My_MCP.Server!' } })
     // Uppercase → lowercase, invalid chars (_, ., !) stripped
     expect(nameField.value).toBe('mymcpserver')
@@ -177,7 +177,7 @@ describe('CreateMcpServerForm — name validation', () => {
 
   it('accepts a valid DNS-label name', () => {
     render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
-    const nameField = screen.getByPlaceholderText('my-mcp-server') as HTMLInputElement
+    const nameField = screen.getByPlaceholderText('my-connector') as HTMLInputElement
     fireEvent.change(nameField, { target: { value: 'brave-search' } })
     expect(nameField.value).toBe('brave-search')
     // No error banner for a valid name

@@ -150,9 +150,9 @@ export function displayClientMode(detected: RemoteDetected): RemoteClientMode {
  * server's acceptance, so a name that passes here never 400s on the name check.
  */
 export function getRemoteServerNameError(name: string): string {
-  if (!name.trim()) return 'Server name is required.'
+  if (!name.trim()) return 'Connector name is required.'
   if (!isValidK8sName(name)) {
-    return 'Server name must be a valid Kubernetes name: lowercase letters, numbers, and hyphens, starting and ending alphanumeric, max 63 characters.'
+    return 'Connector name must be a valid Kubernetes name: lowercase letters, numbers, and hyphens, starting and ending alphanumeric, max 63 characters.'
   }
   return ''
 }
@@ -181,10 +181,10 @@ export function remoteCallbackBlocker(
   if (remoteCallbackVariant(discovery) !== 'per-server') return ''
   const { callback } = discovery
   if (!callback) {
-    return 'This authorization server does not support RFC 9207, and this control-api version can only install servers that do. Update control-api to install it with a redirect URI of its own.'
+    return 'This authorization server does not support RFC 9207, and this control-api version cannot install a connector without it. Update control-api to install it with a redirect URI of its own.'
   }
   if (!callback.configured) {
-    return 'The public OAuth callback URL is not configured on this deployment (CONTROL_API_OAUTH_CALLBACK_BASE_URL, a bare origin). This authorization server needs a redirect URI of its own, so it cannot be installed until that is set.'
+    return 'The public OAuth callback URL is not configured on this deployment (CONTROL_API_OAUTH_CALLBACK_BASE_URL, a bare origin). This authorization server needs a redirect URI of its own, so the connector cannot be installed until that is set.'
   }
   return ''
 }
@@ -350,7 +350,7 @@ export function describeDiscoveryError(
     case 'invalid_metadata':
       return "The server's OAuth metadata is missing or malformed."
     case 'no_s256':
-      return "The authorization server does not advertise PKCE S256, which is required. This server can't be installed."
+      return "The authorization server does not advertise PKCE S256, which is required. This connector can't be installed."
     case 'no_authorization_server':
       return 'The server does not point to an OAuth authorization server, so it cannot be installed as a remote OAuth connector.'
     case 'redirect_blocked':
@@ -376,7 +376,7 @@ export function describeDiscoveryError(
  */
 function describeCrossSite(field: string | undefined): string {
   const why =
-    'It does not identify itself in OAuth responses (RFC 9207), so the connector only trusts endpoints on the issuer’s own domain, and this server cannot be installed.'
+    'It does not identify itself in OAuth responses (RFC 9207), so the connector only trusts endpoints on the issuer’s own domain, and this connector cannot be installed.'
   if (field === 'issuer') {
     return `The authorization server's issuer has no registrable domain of its own (it is a shared hosting suffix, an IP address, or carries credentials). ${why}`
   }
@@ -428,7 +428,7 @@ function describeDcrRejection(kind: RemoteDcrRejectionKind): string {
     case 'redirect_uris_mismatch':
       return 'The authorization server registered a different redirect URI than the one requested, so the new client was discarded and nothing was installed.'
     case 'redirect_uris_missing':
-      return "The authorization server did not confirm the redirect URI it registered, which this server's own callback requires, so the new client was discarded and nothing was installed."
+      return "The authorization server did not confirm the redirect URI it registered, which this connector's own callback requires, so the new client was discarded and nothing was installed."
     case 'client_id_is_cimd_identity':
       return "The authorization server returned this platform's CIMD identity as the new client ID, so the client was discarded and nothing was installed."
   }
@@ -443,13 +443,13 @@ const DCR_REJECTION_KINDS: readonly string[] = [
 function describeClientIdConflict(conflict: unknown): string {
   switch (conflict as RemoteClientIdConflict) {
     case 'remote_server':
-      return 'This client ID is already used by another remote server. Register a separate OAuth client for this server at the provider, with its own redirect URI.'
+      return 'This client ID is already used by another remote connector. Register a separate OAuth client for this connector at the provider, with its own redirect URI.'
     case 'dynamic_client':
-      return 'This client ID belongs to a client this platform registered dynamically. Register a separate OAuth client for this server at the provider.'
+      return 'This client ID belongs to a client this platform registered dynamically. Register a separate OAuth client for this connector at the provider.'
     case 'cimd_client':
-      return "This client ID is the platform's CIMD identity, which cannot back a single server. Register a separate OAuth client for this server at the provider."
+      return "This client ID is the platform's CIMD identity, which cannot back a single connector. Register a separate OAuth client for this connector at the provider."
     default:
-      return 'This client ID already backs another client. Register a separate OAuth client for this server at the provider.'
+      return 'This client ID already backs another client. Register a separate OAuth client for this connector at the provider.'
   }
 }
 
@@ -490,7 +490,7 @@ export function mapRemoteInstallError(
       // The backend explains exactly which mode the AS actually resolved to.
       return serverMessage || 'The requested registration mode is not supported by this server.'
     case 'auth_method_unsupported':
-      return "The authorization server assigned a client authentication method this platform cannot present, so this server can't be installed automatically."
+      return "The authorization server assigned a client authentication method this platform cannot present, so this connector can't be installed automatically."
     case 'dcr_registration_failed': {
       const kind = discoveryDetailKind(body)
       if (kind && DCR_REJECTION_KINDS.includes(kind)) {
@@ -505,7 +505,7 @@ export function mapRemoteInstallError(
     case 'callback_base_url_unconfigured':
       return context.callbackVariant === 'per-server'
         ? 'The public OAuth callback URL is not configured on this deployment (CONTROL_API_OAUTH_CALLBACK_BASE_URL, a bare origin). This authorization server needs a redirect URI of its own, so set it before installing.'
-        : 'The public OAuth callback URL is not configured on this deployment. Set CONTROL_API_OAUTH_CALLBACK_BASE_URL (a bare origin) before installing this server.'
+        : 'The public OAuth callback URL is not configured on this deployment. Set CONTROL_API_OAUTH_CALLBACK_BASE_URL (a bare origin) before installing this connector.'
     case 'issuer_binding_required':
       return (
         serverMessage ||
@@ -555,7 +555,7 @@ export function mapRemoteInstallError(
 
   // Secret and CR failures arrive as a plain `{ error: '<string>' }`;
   // formatApiError surfaces that string in `.message`.
-  return e.message?.trim() || 'Failed to install the remote server.'
+  return e.message?.trim() || 'Failed to install the remote connector.'
 }
 
 // ── Request assembly ─────────────────────────────────────────────────────────

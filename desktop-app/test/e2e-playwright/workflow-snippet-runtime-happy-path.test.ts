@@ -393,11 +393,11 @@ async function provisionSnippetSecretsThroughControlUi(
   await expect(addSecret).toBeVisible({ timeout: 30_000 })
   await addSecret.click()
   await expect(page).toHaveURL(/\/secrets\/new\?/, { timeout: 30_000 })
-  await expect(page.getByRole('heading', { name: 'Create recipe secret' })).toBeVisible({
+  await expect(page.getByRole('heading', { name: 'Create plugin secret' })).toBeVisible({
     timeout: 30_000,
   })
   await expect(page.locator('#recipe-secret-name')).toHaveValue(secretName)
-  await expect(page.getByLabel('Owner recipe')).toHaveValue(recipeName)
+  await expect(page.getByLabel('Owner plugin', { exact: true })).toHaveValue(recipeName)
   await page.getByRole('button', { name: 'Continue', exact: true }).click()
 
   const keyInputs = page.getByPlaceholder('API_KEY')

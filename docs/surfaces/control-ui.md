@@ -22,7 +22,7 @@ five steps live together.
 
 1. **See it** — `UsageDashboard` (`components/UsageDashboard`), at
    `/cost-and-usage/usage`. A stacked-area chart of input/output tokens over time, with
-   **8 group-by dimensions**: team, model, agent (host), desktop user, recipe,
+   **8 group-by dimensions**: team, model, agent, desktop user, plugin,
    provider, LLM secret, and source kind
    (`components/UsageDashboard/types.ts`). The desktop-user dimension is what
    makes per-person attribution possible — no other surface in the platform

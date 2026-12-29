@@ -172,7 +172,7 @@ describe('SecretsTable — connector marketplace source', () => {
       expect(screen.getByText(/@newtenantwf\/conn@1\.0\.0/)).toBeTruthy()
     })
     const row = screen.getByText('newtenantwf-conn-credentials').closest('tr')!
-    expect(within(row).getByText('1 server(s): newtenantwf-conn')).toBeInTheDocument()
+    expect(within(row).getByText('1 connector(s): newtenantwf-conn')).toBeInTheDocument()
   })
 
   it('still derives registryEntries from LABELS for legacy (pre-annotation) installs', async () => {
@@ -250,7 +250,7 @@ describe('SecretsTable — connector marketplace source', () => {
     expect(within(freshRow).getByText('Not yet attached to a connector.')).toBeInTheDocument()
     expect(within(freshRow).getByText('Created manually or source unknown.')).toBeInTheDocument()
     const attachedRow = screen.getByText('attached-conn-credentials').closest('tr')!
-    expect(within(attachedRow).getByText('1 server(s): attached-conn')).toBeInTheDocument()
+    expect(within(attachedRow).getByText('1 connector(s): attached-conn')).toBeInTheDocument()
   })
 })
 
@@ -283,7 +283,7 @@ describe('SecretsTable — recipe deletion identity', () => {
     renderTable('recipe')
 
     const trigger = await screen.findByRole('button', {
-      name: 'Actions for recipe secret legacy-recipe-credentials',
+      name: 'Actions for plugin secret legacy-recipe-credentials',
     })
     fireEvent.click(trigger)
     const deleteAction = screen.getByRole('menuitem', { name: 'Delete' })
@@ -298,7 +298,7 @@ describe('SecretsTable — recipe deletion identity', () => {
     expect(deleteRecipeSecretMock).not.toHaveBeenCalled()
   })
 
-  it('sends the listed identity when deleting a current recipe Secret', async () => {
+  it('sends the listed identity when deleting a current plugin Secret', async () => {
     getRecipeSecretsMock.mockResolvedValue({
       items: [
         {
@@ -316,11 +316,11 @@ describe('SecretsTable — recipe deletion identity', () => {
     renderTable('recipe')
 
     const trigger = await screen.findByRole('button', {
-      name: 'Actions for recipe secret current-recipe-credentials',
+      name: 'Actions for plugin secret current-recipe-credentials',
     })
     fireEvent.click(trigger)
     fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
-    const dialog = await screen.findByRole('alertdialog', { name: 'Delete Recipe Secret' })
+    const dialog = await screen.findByRole('alertdialog', { name: 'Delete Plugin Secret' })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
 
     await waitFor(() => {
@@ -346,7 +346,7 @@ describe('SecretsTable — recipe pending refs', () => {
     cleanup()
   })
 
-  it('surfaces missing snippet secretRef keys as recipe secrets to add', async () => {
+  it('surfaces missing snippet secretRef keys as plugin secrets to add', async () => {
     getRecipeSecretsMock.mockResolvedValue({ items: [] })
     getRecipesMock.mockResolvedValue({
       items: [
@@ -378,7 +378,7 @@ describe('SecretsTable — recipe pending refs', () => {
     })
   })
 
-  it('surfaces missing oauth client secret refs as recipe secrets to add', async () => {
+  it('surfaces missing oauth client secret refs as plugin secrets to add', async () => {
     getRecipeSecretsMock.mockResolvedValue({ items: [] })
     getRecipesMock.mockResolvedValue({
       items: [
@@ -402,7 +402,7 @@ describe('SecretsTable — recipe pending refs', () => {
     await waitFor(() => {
       expect(screen.getByText('github-oauth')).toBeTruthy()
       expect(screen.getByText('clientId, clientSecret')).toBeTruthy()
-      expect(screen.getByRole('button', { name: 'Add recipe secret github-oauth' })).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Add plugin secret github-oauth' })).toBeTruthy()
     })
   })
 
@@ -432,7 +432,7 @@ describe('SecretsTable — recipe pending refs', () => {
     renderTable('recipe', createFor)
 
     const addButton = await screen.findByRole('button', {
-      name: 'Add recipe secret transport-creds',
+      name: 'Add plugin secret transport-creds',
     })
     expect(screen.getByText('mcp-server')).toBeTruthy()
 
@@ -446,7 +446,7 @@ describe('SecretsTable — recipe pending refs', () => {
     )
   })
 
-  it('opens provisioned runtime recipe secrets with their namespace', async () => {
+  it('opens provisioned runtime plugin secrets with their namespace', async () => {
     getRecipeSecretsMock.mockResolvedValue({
       items: [
         {
@@ -462,7 +462,7 @@ describe('SecretsTable — recipe pending refs', () => {
     renderTable('recipe')
 
     const trigger = await screen.findByRole('button', {
-      name: 'Actions for recipe secret ui-creds',
+      name: 'Actions for plugin secret ui-creds',
     })
     fireEvent.click(trigger)
     fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
@@ -632,8 +632,8 @@ describe('SecretsTable — connector row actions', () => {
     )
     const malformedRow = malformedIdentity.closest('tr')!
     const canonicalRow = screen.getByText('linear-credentials').closest('tr')!
-    expect(within(malformedRow).getByText('1 server(s): stale-conn')).toBeInTheDocument()
-    expect(within(canonicalRow).getByText('1 server(s): canonical-conn')).toBeInTheDocument()
+    expect(within(malformedRow).getByText('1 connector(s): stale-conn')).toBeInTheDocument()
+    expect(within(canonicalRow).getByText('1 connector(s): canonical-conn')).toBeInTheDocument()
     expect(within(canonicalRow).queryByText(/stale-conn/)).not.toBeInTheDocument()
 
     fireEvent.click(within(malformedRow).getByRole('button'))
@@ -743,7 +743,7 @@ describe('SecretsTable — LLM empty state', () => {
       '/secrets/llm/subscriptions'
     )
     expect(screen.getByRole('tab', { name: 'Connector' })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: 'Recipe' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Plugin' })).toBeInTheDocument()
     expect(screen.queryByRole('tab', { name: 'API-KEY' })).not.toBeInTheDocument()
   })
 })
@@ -773,7 +773,7 @@ describe('SecretsTable — connector Secret management guidance', () => {
     renderTable('recipe')
 
     expect(
-      screen.getByText('Manage LLM, connector, and recipe credentials in one place.')
+      screen.getByText('Manage LLM, connector, and plugin credentials in one place.')
     ).toBeInTheDocument()
     expect(screen.queryByText(/Change assigned Secret/)).not.toBeInTheDocument()
   })

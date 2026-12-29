@@ -510,8 +510,8 @@ test(persistenceTestName, async ({ page, browser }) => {
     await expect(page).toHaveURL(/\/connectors\/?$/)
     await page.getByRole('button', { name: 'Connector actions' }).click()
     await page.getByRole('menuitem', { name: 'Create connector', exact: true }).click()
-    await expect(page.getByPlaceholder('my-mcp-server')).toBeVisible()
-    await page.getByPlaceholder('my-mcp-server').fill(connector)
+    await expect(page.getByPlaceholder('my-connector')).toBeVisible()
+    await page.getByPlaceholder('my-connector').fill(connector)
     await page
       .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
       .fill('clerum/mock-mcp-server:test')

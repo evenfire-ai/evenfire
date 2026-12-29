@@ -26,7 +26,7 @@ export function ModelReferences({
       {hostsAffected.length > 0 ? (
         <div>
           <span className="cu-model-refs__label">
-            {hostsAffected.length} Host{hostsAffected.length === 1 ? '' : 's'}
+            {hostsAffected.length} agent{hostsAffected.length === 1 ? '' : 's'}
           </span>
           <ul className="cu-model-refs__list">
             {hostsAffected.map(host => (
@@ -62,7 +62,7 @@ export function ModelReferences({
       {recipesAffected.length > 0 ? (
         <div>
           <span className="cu-model-refs__label">
-            {recipesAffected.length} recipe{recipesAffected.length === 1 ? '' : 's'}
+            {recipesAffected.length} plugin{recipesAffected.length === 1 ? '' : 's'}
           </span>
           <ul className="cu-model-refs__list">
             {recipesAffected.map(recipe => (

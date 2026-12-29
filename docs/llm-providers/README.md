@@ -198,7 +198,7 @@ surfacing as an opaque `401` on the first message.
    provider, derived from the shared package. It is **write-only**: values are
    never read back, only key names. To rotate, re-enter.
 2. **Non-secret config** (region, project, endpoint) → Control UI
-   **Host → Environment**. These are _not_ credentials and never belong in the
+   **Agent → Advanced → Env vars**. These are _not_ credentials and never belong in the
    Secret.
 3. **Allowlist the models** → Control UI **LLM Models** (`/llm-models`). Nothing
    is usable until this exists.

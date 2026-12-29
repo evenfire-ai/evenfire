@@ -37,10 +37,10 @@ export const GROUP_BY_OPTIONS: ReadonlyArray<{
 }> = [
   { value: GROUP_BY_NONE_VALUE, label: '(no breakdown)' },
   { value: 'team_id', label: 'Team' },
-  { value: 'recipe_name', label: 'Recipe' },
+  { value: 'recipe_name', label: 'Plugin' },
   { value: 'model', label: 'Model' },
   { value: 'provider', label: 'Provider' },
-  { value: 'host_ref', label: 'Agent (host)' },
+  { value: 'host_ref', label: 'Agent' },
   { value: 'llm_secret_name', label: 'LLM secret' },
   { value: 'user_id', label: 'Desktop user' },
   { value: 'source_kind', label: 'Source kind' },

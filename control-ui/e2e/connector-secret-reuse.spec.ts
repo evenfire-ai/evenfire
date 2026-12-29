@@ -252,7 +252,7 @@ function appAlert(page: Page) {
  *  the number of steps fails here instead of timing out on a missing button. */
 async function openSecretsStep(page: Page, name: string) {
   await page.goto('/connectors/new')
-  await page.getByPlaceholder('my-mcp-server').fill(name)
+  await page.getByPlaceholder('my-connector').fill(name)
   await page
     .getByPlaceholder('us-central1-docker.pkg.dev/my-project/repo/mcp-server:latest')
     .fill('ghcr.io/example/brave-mcp:1.0')

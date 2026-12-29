@@ -551,7 +551,7 @@ describe('mapRemoteInstallError', () => {
 
   it('maps a per-server client_id conflict to "register a separate client"', () => {
     const copy = mapRemoteInstallError(apiErrorFrom(CLIENT_ID_IN_USE_FAILURE))
-    expect(copy).toMatch(/another remote server/i)
+    expect(copy).toMatch(/another remote connector/i)
     expect(copy).toMatch(/separate OAuth client/i)
   })
 

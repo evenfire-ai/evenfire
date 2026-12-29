@@ -213,8 +213,8 @@ export type LlmCredentialField = {
 // providers render one field; Bedrock renders its access-key pair; Vertex
 // renders the service-account JSON textarea. `nonSecretEnv` are the non-secret
 // per-Host env vars (VERTEX_PROJECT_ID/-LOCATION, AWS_REGION) surfaced as a hint
-// with a link to Host → Environment — they are NEVER credential fields
-// (spec R4.5.4).
+// with a link to Agent → Advanced → Env vars — they are NEVER credential
+// fields (spec R4.5.4).
 export type LlmCredentialGroup = {
   provider: LlmProvider
   label: string

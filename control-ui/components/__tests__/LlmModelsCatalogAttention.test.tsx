@@ -648,7 +648,7 @@ describe('catalog attention banner — one line plus review dialog', () => {
       .getByRole('link', { name: reviewLinkName(referenced) })
       .closest('tr')!
     expect(within(row).getByText(`${hosts[0].namespace}/${hosts[0].name}`)).toBeInTheDocument()
-    expect(within(row).getByText('1 Host')).toBeInTheDocument()
+    expect(within(row).getByText('1 agent')).toBeInTheDocument()
     // The deprecated item carries references too, and its group lists them.
     expect(
       within(deprecatedTable).getByRole('columnheader', { name: 'Used by' })

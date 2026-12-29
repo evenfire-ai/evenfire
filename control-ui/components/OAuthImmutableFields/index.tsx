@@ -9,7 +9,7 @@ import type { OAuthImmutableFieldsProps } from './types'
 
 const GRANT_SCOPE_LABELS: Record<string, string> = {
   user: 'Per user',
-  context: 'Shared (context)',
+  context: 'Shared account',
 }
 
 const REMOTE_SECRET_POSTURE_LABELS: Record<RemoteSecretPosture, string> = {

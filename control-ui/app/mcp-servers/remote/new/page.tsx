@@ -21,7 +21,7 @@ export default function AddRemoteServerPage() {
           pageHeader={
             <CreatePageHeader
               icon={<IconServer />}
-              title="Add remote server"
+              title="Add remote connector"
               subtitle="Discover a remote MCP server by URL and install it as an OAuth connector."
               backLabel="Back to connectors"
               onBack={() => router.push(CONTROL_ROUTES.connectors.root)}
