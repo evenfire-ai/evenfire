@@ -76,7 +76,9 @@ case "$args" in
     cat "$S/render.yaml"
     ;;
   apply\ *)
-    cat >/dev/null
+    # Only `-f -` takes a manifest on stdin. Reading it for `-f <file>` would
+    # wait on whatever stdin the caller of this test left open.
+    [[ "$args" != *'-f -'* ]] || cat >/dev/null
     ;;
   'get job '*)
     [[ "$args" == *'-o json'* && -s "$S/job.json" ]] || exit 1
