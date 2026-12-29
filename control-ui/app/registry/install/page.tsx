@@ -21,6 +21,7 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import { DEFAULT_WORKFLOW_RECIPE_NAMESPACE } from '@constants/workflowRecipes'
 import { getRegistryEntryVersion, installRecipeFromRegistry } from '@lib/api'
 import type { LlmAllowedModel, RegistryEntry } from '@lib/api'
+import { getConnectorPresentation } from '@lib/connectorPresentation'
 import { analyzeWorkflowRecipeEgress } from '@lib/egressModel'
 import type { EgressBinding, EgressEditorStatus } from '@lib/egressModel'
 import { useLlmAllowedModels } from '@lib/hooks/useLlmAllowedModels'
@@ -636,8 +637,8 @@ function RemoteOAuthInstallRedirect({
   return (
     <>
       <p className="cu-field__hint">
-        {entry.name} can be installed once per grant scope. Choose the slot to install; each slot is
-        a separate connector.
+        {getConnectorPresentation(entry.name).name} can be installed once per grant scope. Choose
+        the slot to install; each slot is a separate connector.
       </p>
       <div className="cu-create-actions">
         <Button onClick={onCancel} size="sm" variant="ghost">

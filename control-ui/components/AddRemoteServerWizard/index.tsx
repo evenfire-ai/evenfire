@@ -10,6 +10,7 @@ import { IconCopy } from '@components/icons'
 import { Button, CheckboxField, Field, SelectInput, TextInput } from '@components/ui'
 import { isSilentApiError } from '@lib/api'
 import { copyTextToClipboard } from '@lib/clipboard'
+import { getConnectorPresentation } from '@lib/connectorPresentation'
 import {
   buildCatalogRemoteInstallRequest,
   buildRemoteInstallRequest,
@@ -423,7 +424,7 @@ export function AddRemoteServerWizard({
                     <span>
                       Marketplace entry{' '}
                       <strong>
-                        {catalog.entry.name} v{catalog.entry.version}
+                        {getConnectorPresentation(catalog.entry.name).name} v{catalog.entry.version}
                       </strong>
                     </span>
                     <RemoteOAuthProvenanceBadge
@@ -808,7 +809,7 @@ export function AddRemoteServerWizard({
                   <div className="cu-summary-list__row">
                     <span>Marketplace entry</span>
                     <strong>
-                      {catalog.entry.name} v{catalog.entry.version}
+                      {getConnectorPresentation(catalog.entry.name).name} v{catalog.entry.version}
                     </strong>
                   </div>
                 ) : null}

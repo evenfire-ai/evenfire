@@ -10,6 +10,7 @@ import {
 } from '@testing-library/react'
 import { CONTROL_ROUTES } from '../../app/constants/routes'
 import * as api from '../../lib/api'
+import { getConnectorPresentation } from '../../lib/connectorPresentation'
 import { __resetRegistryCapabilityCacheForTests } from '../../lib/hooks/useRegistryCapability'
 import { CATALOG_SLOTS } from '../../test/fixtures/catalogRemoteOAuthWire'
 import {
@@ -53,14 +54,21 @@ function render(children: ReactNode) {
   return rtlRender(<ToastProvider>{children}</ToastProvider>)
 }
 
+// Rows show the friendly name; the registry name stays in the title.
 async function rowFor(name: string): Promise<HTMLElement> {
-  const cell = await screen.findByText(name, { selector: '.cu-registry-name' })
+  const cell = await screen.findByText(getConnectorPresentation(name).name, {
+    selector: '.cu-registry-name',
+  })
   return cell.closest('tr') as HTMLElement
 }
 
 async function openMenu(name: string): Promise<string[]> {
   const row = await rowFor(name)
-  fireEvent.click(within(row).getByRole('button', { name: `Actions for ${name} v1.0.0` }))
+  fireEvent.click(
+    within(row).getByRole('button', {
+      name: `Actions for ${getConnectorPresentation(name).name} v1.0.0`,
+    })
+  )
   return screen.getAllByRole('menuitem').map(item => item.textContent ?? '')
 }
 
@@ -231,8 +239,8 @@ describe('Marketplace Remote OAuth filter', () => {
     }
     const listedNames = () =>
       screen
-        .getAllByText(/^@/, { selector: '.cu-registry-name' })
-        .map(node => node.textContent)
+        .getAllByText(/./, { selector: '.cu-registry-name' })
+        .map(node => node.closest('[title]')?.getAttribute('title'))
         .sort()
 
     choose('Remote OAuth')
