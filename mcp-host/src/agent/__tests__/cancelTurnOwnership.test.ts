@@ -264,6 +264,18 @@ describe('a cancel of a waiting approval deletes its stored approval', () => {
     expect(await sessionRow()).toMatchObject({ state: 'idle', active_task_id: null })
   })
 
+  it('a cancel of a waiting approval makes no approval write besides the cancel boundary', async () => {
+    const { t2 } = await suspendSecondTurn()
+    expect(await pendingRows()).toEqual([{ request_id: 'req-2' }])
+    const resolved = vi.spyOn(handle.store, 'persistApprovalResolved')
+
+    expect(lifecycle.transition(t2.id, 'cancelled', 'user_requested').kind).toBe('applied')
+
+    expect((await storedRows()).at(-1)).toEqual(['assistant', CANCEL_TEXT, 2])
+    expect(resolved).not.toHaveBeenCalled()
+    expect(await pendingRows()).toEqual([])
+  })
+
   it('a cancel while the approval is being saved still leaves no stored approval', async () => {
     respond('first reply')
     await agent.executeTask(makeTask('t1', 'first'))

@@ -334,15 +334,6 @@ export class AgentStateMachine extends EventEmitter {
   // they don't race on shared `Conversation` state (compactionState, daily
   // log writes) across the LLM await.
   private compactionsInFlight = new Set<string>()
-  // B5 — durable `clearPendingApproval` retry queue. The cancel-during-approval
-  // path used to fire-and-forget the SQLite delete; a transient worker
-  // failure left an orphan pending_approval row that cold-start would
-  // resurrect with no source task. The retry queue + bounded backoff makes
-  // the durable write best-effort with eventual consistency. Layer 2 (the
-  // B7 TTL filter in `SqliteColdStartLoader`) is the safety net for rows
-  // we ultimately give up on.
-  private clearPendingApprovalRetries = new Map<string, { attempts: number; nextTry: number }>()
-  private clearRetryTimer: ReturnType<typeof setInterval> | null = null
   private isRunning: boolean = false
 
   // Core infrastructure
@@ -1909,15 +1900,6 @@ export class AgentStateMachine extends EventEmitter {
 
     logger.info({ component: 'Agent' }, 'Starting agent')
     this.isRunning = true
-    // B5 — start the clear-pending-approval retry drain. Every 30s we try
-    // every entry whose `nextTry` has passed. The interval is `.unref()`'d
-    // so it doesn't keep the process alive on its own.
-    if (this.clearRetryTimer === null) {
-      this.clearRetryTimer = setInterval(() => {
-        this.drainClearPendingApprovalRetries()
-      }, 30_000)
-      this.clearRetryTimer.unref()
-    }
     this.setState('idle')
   }
 
@@ -1927,14 +1909,6 @@ export class AgentStateMachine extends EventEmitter {
   async stop(): Promise<void> {
     logger.info({ component: 'Agent' }, 'Stopping agent')
     this.isRunning = false
-
-    // B5 — stop the clear-pending-approval retry drain. Anything still in
-    // the map will be re-loaded on next boot by `loadAllPendingApprovals`
-    // (and filtered by the B7 TTL guard if too old).
-    if (this.clearRetryTimer !== null) {
-      clearInterval(this.clearRetryTimer)
-      this.clearRetryTimer = null
-    }
 
     // Shutdown drain — transition every non-terminal task to cancelled with
     // reason='system_shutdown' (spec §5.7). This fires the same subscribers
@@ -2378,7 +2352,7 @@ export class AgentStateMachine extends EventEmitter {
       if (ev.to !== 'cancelled') return
       // Issue #1640 (X11/R85): identity revocation/relink reconciliation owns
       // its own unwind + `endObsoleteApprovalSession` boundary; do not run the
-      // generic `cancelTurnBySessionKey` / `clearPendingApproval` subscriber.
+      // generic `cancelTurnBySessionKey` subscriber.
       if (ev.reason === 'identity_revoked' || ev.reason === 'identity_changed') {
         return
       }
@@ -2401,16 +2375,7 @@ export class AgentStateMachine extends EventEmitter {
             executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
           this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
           // cancelTurnBySessionKey deletes the approval's stored row in the
-          // same write as the cancel message. On that path clearPendingApproval
-          // below finds no approval in memory and does not reach the store.
-          // It reaches the store only when the cancel found no open turn of
-          // this task while the conversation still held a stale approval: for
-          // example, a linked-channel cancel before startTurn, on a
-          // conversation where a cold load re-attached an old approval. There
-          // B5's bounded retry queue covers a transient SQLite failure;
-          // `tryClearPendingApproval` is fire-and-forget by design (the
-          // lifecycle subscriber is sync) and the retry timer drains failures.
-          this.tryClearPendingApproval(sessionKey)
+          // same write as the cancel message.
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // defensive; no-op while suspended
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
@@ -2427,74 +2392,6 @@ export class AgentStateMachine extends EventEmitter {
         // Invariant I11: do NOT re-throw; SseProgressReporter must still fire
       }
     })
-  }
-
-  // ─── B5 — clear-pending-approval retry queue ────────────────────────────
-
-  /** Max number of attempts before we drop a clearPendingApproval entry
-   *  and rely on the cold-start TTL filter (B7) as last-resort cleanup. */
-  private static readonly CLEAR_RETRY_MAX_ATTEMPTS = 10
-  /** Base backoff (ms). Each retry waits `base * 2^(attempt-1)`, capped at 1h. */
-  private static readonly CLEAR_RETRY_BASE_MS = 5_000
-  private static readonly CLEAR_RETRY_CAP_MS = 3_600_000
-
-  /**
-   * Attempt to clear a pending approval and enqueue a retry on failure.
-   * Replaces the legacy fire-and-forget `.catch(log)` pattern so transient
-   * SQLite errors don't silently leak orphan `pending_approval` rows that
-   * cold-start would later resurrect.
-   */
-  private tryClearPendingApproval(sessionKey: string): void {
-    this.conversationManager
-      .clearPendingApproval(sessionKey)
-      .then(() => {
-        // Success — drop any prior retry bookkeeping.
-        this.clearPendingApprovalRetries.delete(sessionKey)
-      })
-      .catch(err => {
-        this.scheduleClearRetry(sessionKey, err)
-      })
-  }
-
-  private scheduleClearRetry(sessionKey: string, lastErr: unknown): void {
-    const prior = this.clearPendingApprovalRetries.get(sessionKey)
-    const attempts = (prior?.attempts ?? 0) + 1
-    if (attempts > AgentStateMachine.CLEAR_RETRY_MAX_ATTEMPTS) {
-      logger.error(
-        {
-          attempts: attempts - 1,
-          err: lastErr instanceof Error ? lastErr : new Error('Non-error persistence failure'),
-        },
-        'Approval cleanup exhausted retries; awaiting cold-start recovery'
-      )
-      this.clearPendingApprovalRetries.delete(sessionKey)
-      return
-    }
-    const backoff = Math.min(
-      AgentStateMachine.CLEAR_RETRY_BASE_MS * 2 ** (attempts - 1),
-      AgentStateMachine.CLEAR_RETRY_CAP_MS
-    )
-    const nextTry = Date.now() + backoff
-    this.clearPendingApprovalRetries.set(sessionKey, { attempts, nextTry })
-    logger.warn(
-      {
-        attempts,
-        backoffMs: backoff,
-        err: lastErr instanceof Error ? lastErr : new Error('Non-error persistence failure'),
-      },
-      'Approval cleanup failed; retry scheduled'
-    )
-  }
-
-  private drainClearPendingApprovalRetries(): void {
-    if (this.clearPendingApprovalRetries.size === 0) return
-    const now = Date.now()
-    for (const [sessionKey, entry] of this.clearPendingApprovalRetries) {
-      if (entry.nextTry > now) continue
-      // Re-attempt. `tryClearPendingApproval` either deletes the entry on
-      // success or re-schedules via `scheduleClearRetry`.
-      this.tryClearPendingApproval(sessionKey)
-    }
   }
 
   /**

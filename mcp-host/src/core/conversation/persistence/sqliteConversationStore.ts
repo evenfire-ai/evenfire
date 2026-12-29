@@ -1162,8 +1162,8 @@ export class SqliteConversationStore implements ConversationStore {
     if (decision === 'cancel') {
       // Today only SqliteColdStartLoader.releaseDropped reaches this arm: its cold
       // load left the counter on the dropped (last) turn, so the next turn starts one
-      // past that turn's number. clearPendingApproval does not reach it, because
-      // cancelTurn has already cleared pending_approval. The max is defensive: a
+      // past that turn's number. clearPendingApproval does not reach it in
+      // production: it has no production caller. The max is defensive: a
       // cancel resolution after persistTurnCancel advanced the counter leaves it.
       // Both arms adjust an existing counter only: a conversation returned uncached
       // (CacheOverflowError in getOrLoad) has none, and creating one here would leak.

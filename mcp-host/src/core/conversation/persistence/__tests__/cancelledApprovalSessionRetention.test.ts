@@ -4,10 +4,10 @@
  * carries an end stamp older than its cutoff, so a stamped live session (and
  * its messages) would be deleted while still in use.
  *
- * Both production callers of `persistApprovalResolved(..., 'cancel')` are
- * driven against a real file-backed SQLite store and the real dispatcher:
- * `ConversationManager.clearPendingApproval` and the cold-start loader's
- * `releaseDropped` (an approval past its TTL at boot).
+ * The one production caller of `persistApprovalResolved(..., 'cancel')`, the
+ * cold-start loader's `releaseDropped` (an approval past its TTL at boot), and
+ * a direct `ConversationManager.clearPendingApproval` call are driven against a
+ * real file-backed SQLite store and the real dispatcher.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'

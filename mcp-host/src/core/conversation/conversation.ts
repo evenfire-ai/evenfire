@@ -803,7 +803,13 @@ export class ConversationManager {
   }
 
   /**
-   * Clear pending approval on cancel-during-waiting_approval path (spec §4.4, §5.3).
+   * Clear a pending approval and release the turn lock (spec §4.4, §5.3).
+   *
+   * No production path calls this. A cancel during waiting_approval deletes the
+   * approval's stored row through `cancelTurn`, in the same write as the cancel
+   * message. The method remains for the tests that use it as their cancel step;
+   * its removal is tracked.
+   *
    * Distinct from deny() — does NOT append assistant/user messages to history and
    * does NOT require the conversation to be in AwaitingApproval state.
    * The task is being cancelled, not denied; conversation state should reflect a
