@@ -24,7 +24,6 @@ type App = {
   accessCatalog: Catalog | null
   rpcTokenManager: unknown
   passwordLogin(email: string, password: string): Promise<unknown>
-  listPendingWorkflowApprovals(limit?: number): Promise<unknown[]>
   listWorkflows(): Promise<unknown>
   switchTeam(teamId: string): Promise<unknown>
   logout(): Promise<number>
@@ -103,7 +102,6 @@ async function setup(
         { id: 'team-b', name: 'Team B' },
       ],
     })),
-    listPendingWorkflowApprovals: vi.fn(heldInTeamB),
     listWorkflows: vi.fn(heldInTeamB),
     getMyContexts: vi.fn(async () => ({ contextIds: [] })),
     getMyAgents: vi.fn(async (token: string) => {
@@ -165,16 +163,11 @@ const settled = (promise: Promise<Catalog>) =>
   )
 
 describe('access catalog: the session is read while it is being replaced', () => {
-  it.each([
-    ['listPendingWorkflowApprovals', 'refreshAccessCatalog'],
-    ['listWorkflows', 'refreshAccessCatalog'],
-    ['listPendingWorkflowApprovals', 'getAccessCatalog'],
-  ] as const)(
-    'a catalog requested while a %s hop is open is built from the home session (%s)',
-    async (hopSource, entry) => {
+  it.each(['refreshAccessCatalog', 'getAccessCatalog'] as const)(
+    'a catalog requested while a listWorkflows hop is open is built from the home session (%s)',
+    async entry => {
       const { app, hopOperation, hopStarted, teamAgentsTokens } = await setup()
-      const hop =
-        hopSource === 'listWorkflows' ? app.listWorkflows() : app.listPendingWorkflowApprovals(20)
+      const hop = app.listWorkflows()
       await hopStarted.promise
       expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
         me: 'team-b',
@@ -199,7 +192,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
     const { app, hopOperation, teamBGetMe, teamBGetMeStarted, teamAgentsTokens } = await setup({
       pauseTeamBGetMe: true,
     })
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     await teamBGetMeStarted.promise
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-a',
@@ -210,7 +203,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
     expect(teamAgentsTokens).toEqual([])
     teamBGetMe.resolve()
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     const catalog = await pending
     expect(teamAgentsTokens).toEqual(['synthetic-session-team-a'])
     expect(catalog.teamId).toBe('team-a')
@@ -220,7 +213,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
   it('a catalog requested while the hop restore is half applied is built from the home session', async () => {
     const { app, hopOperation, hopStarted, restoreGetMe, restoreGetMeStarted, teamAgentsTokens } =
       await setup({ pauseRestoreGetMe: true })
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     await hopStarted.promise
     hopOperation.resolve({ items: [] })
     await restoreGetMeStarted.promise
@@ -232,7 +225,7 @@ describe('access catalog: the session is read while it is being replaced', () =>
     await yieldToPendingWork()
     expect(teamAgentsTokens).toEqual([])
     restoreGetMe.resolve()
-    await approvals
+    await workflows
     const catalog = await pending
     expect(teamAgentsTokens).toEqual(['synthetic-session-team-a'])
     expect(catalog.teamId).toBe('team-a')
@@ -268,7 +261,7 @@ describe('access catalog: a build in flight delays nothing else', () => {
     const { gate, started } = holdNextBuild()
     const pending = app.refreshAccessCatalog()
     await started.promise // the build is in flight, held in its team-agents request
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     // The hop's operation starts while the build is still held.
     expect(await settlesWithin(hopStarted.promise)).toBe(true)
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
@@ -276,7 +269,7 @@ describe('access catalog: a build in flight delays nothing else', () => {
       token: 'synthetic-session-team-b',
     })
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     // The hop closed with a new home token; the build still holds the earlier one.
     expect({ me: app.me?.teamId, token: app.sessionToken }).toEqual({
       me: 'team-a',
@@ -295,13 +288,13 @@ describe('access catalog: a build in flight delays nothing else', () => {
     const { gate, started } = holdNextBuild()
     const pending = app.refreshAccessCatalog()
     await started.promise
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     expect(await settlesWithin(hopStarted.promise)).toBe(true)
     gate.resolve() // the build finishes while the hop is open
     await yieldToPendingWork()
     expect(app.me?.teamId).toBe('team-b') // the hop is still open
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     const catalog = await pending
     expect(teamAgentsTokens).toEqual(['synthetic-session-a'])
     expect(catalog.teamId).toBe('team-a')
@@ -370,10 +363,10 @@ describe('access catalog: a build in flight delays nothing else', () => {
     await started.promise // the build for the session with no team is in flight
     // The hops: into team-a with nothing to restore, then into team-b and back
     // to team-a.
-    const approvals = app.listPendingWorkflowApprovals(20)
+    const workflows = app.listWorkflows()
     await hopStarted.promise
     hopOperation.resolve({ items: [] })
-    await approvals
+    await workflows
     // Witness: the team moved and the generation did not, so only the team
     // comparison can tell the build's session from the current one.
     expect({

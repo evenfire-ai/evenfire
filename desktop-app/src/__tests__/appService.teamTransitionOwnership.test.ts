@@ -9,53 +9,75 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../testSupport/authTestFixtures.js'
+import {
+  type FakePrincipal,
+  createFakeExternalRest,
+  isApprovalDecision,
+} from '../../testSupport/fakeExternalRest.js'
+import { pendingApproval } from '../../testSupport/workflowApprovalFixtures.js'
+import type { AuthClient } from '../authClient.js'
 
 afterEach(async () => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   await cleanupNativeCommitTestHarness()
 })
 
 describe('AppService deliberate team transition ownership', () => {
-  it('returns a committed same-team approval before a queued logout', async () => {
+  const APPROVAL_ID = 'aaaaaaaa-0000-4000-8000-000000000001'
+  type MutatingApp = {
+    authClient: AuthClient
+    sessionToken: string | null
+    decideWorkflowApproval: (id: string, decision: 'approve') => Promise<unknown>
+    runWithTeamContext: <T>(
+      teamId: string,
+      operation: (token: string) => Promise<T>,
+      options: { mutation: true }
+    ) => Promise<T>
+  }
+  it.each<[string, (app: MutatingApp) => Promise<unknown>]>([
+    ['approval decision', app => app.decideWorkflowApproval(APPROVAL_ID, 'approve')],
+    [
+      'mutation routed to the current team',
+      app =>
+        app.runWithTeamContext(
+          'team-a',
+          token => app.authClient.decideWorkflowApproval(token, APPROVAL_ID, 'approve'),
+          { mutation: true }
+        ),
+    ],
+  ])('returns a committed %s before a queued logout', async (_name, mutate) => {
+    const team = { id: 'team-a', name: 'Team A' }
+    const user: FakePrincipal = {
+      id: 'user-a',
+      email: 'user-a@example.test',
+      homeTeam: team,
+      teams: [team],
+      approvals: [pendingApproval({ id: APPROVAL_ID, target: { team } })],
+    }
+    const rest = createFakeExternalRest({ principals: [user] })
     const { service } = await createNativeCommitTestHarness()
-    const decisionResponse = deferred<{ approvalId: string; status: string }>()
-    const decisionStarted = deferred<void>()
-    const logoutCleanupStarted = vi.fn()
-    const me = testSessionMe()
-    const app = service as unknown as {
-      authClient: unknown
-      decideWorkflowApproval(
-        approvalId: string,
-        decision: 'approve' | 'reject',
-        note?: string,
-        options?: { teamId?: string | null }
-      ): Promise<{ approvalId: string; status: string }>
-      suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-    }
-    app.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('synthetic-session-a', me)),
-      decideWorkflowApproval: vi.fn(() => {
-        decisionStarted.resolve()
-        return decisionResponse.promise
-      }),
-    }
-    app.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {
-      logoutCleanupStarted()
-    })
-    await service.passwordLogin('user-a@example.test', 'synthetic-password')
+    const app = service as unknown as MutatingApp
+    await service.passwordLogin(user.email, 'synthetic-password')
 
-    const decision = app.decideWorkflowApproval('approval-a', 'approve', undefined, {
-      teamId: 'team-a',
-    })
-    await decisionStarted.promise
-    const logout = service.logout()
-    await new Promise(resolve => setTimeout(resolve, 0))
-    expect(logoutCleanupStarted).not.toHaveBeenCalled()
+    const sent = rest.hold(isApprovalDecision)
+    const mutation = mutate(app)
+    await sent.reached
+    const settled: string[] = []
+    void mutation.finally(() => settled.push('mutation'))
+    const logout = service.logout().finally(() => settled.push('logout'))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // The logout has not cleared the session while the mutation is in flight.
+    expect(app.sessionToken).not.toBeNull()
 
-    const committedResponse = { approvalId: 'approval-a', status: 'approved' }
-    decisionResponse.resolve(committedResponse)
-    await expect(decision).resolves.toEqual(committedResponse)
+    sent.release()
+    await expect(mutation).resolves.toEqual({ ok: true })
     await expect(logout).resolves.toBeTypeOf('number')
+    expect(settled).toEqual(['mutation', 'logout'])
+    expect(app.sessionToken).toBeNull()
+    expect(rest.log.filter(isApprovalDecision)).toEqual([
+      expect.objectContaining({ userId: 'user-a', teamId: 'team-a' }),
+    ])
   })
 
   it('keeps a saved-session restore when RPC discovery completes before getMe', async () => {

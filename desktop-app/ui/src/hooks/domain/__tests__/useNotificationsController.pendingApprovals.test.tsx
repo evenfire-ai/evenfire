@@ -1,0 +1,114 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import type {
+  PendingWorkflowApproval,
+  WorkflowNotificationStreamEvent,
+} from '../../../../../src/types'
+import {
+  notificationSnapshotEvent,
+  pendingApproval,
+} from '../../../../../testSupport/workflowApprovalFixtures'
+import { useNotificationsController } from '../useNotificationsController'
+
+const approvalOf = (userId: string, id: string) => pendingApproval({ id, target: { userId } })
+
+// ipcRenderer.invoke rejects with the main error's message behind this prefix.
+const sessionChanged = () =>
+  new Error(
+    "Error invoking remote method 'approvals:listPending': Error: stale_auth_epoch: the session changed"
+  )
+
+function renderController(listPending: () => Promise<PendingWorkflowApproval[]>) {
+  let emit: ((event: WorkflowNotificationStreamEvent) => void) | null = null
+  Object.defineProperty(window, 'clerum', {
+    configurable: true,
+    writable: true,
+    value: {
+      notifications: {
+        ack: vi.fn(async () => ({ ok: true })),
+        subscribe: vi.fn(async (handler: (event: WorkflowNotificationStreamEvent) => void) => {
+          emit = handler
+          return async () => undefined
+        }),
+      },
+      approvals: { listPending },
+    },
+  })
+  const setStatus = vi.fn()
+  const { result } = renderHook(() =>
+    useNotificationsController({
+      isAuthenticated: true,
+      notificationSoundVolume: 0,
+      canDeliverChatResponseNotification: () => false,
+      showDesktopNotification: vi.fn(async () => 'granted' as const),
+      decideApproval: vi.fn(async () => 'ok' as const),
+      pushToast: vi.fn(),
+      setStatus,
+    })
+  )
+  return {
+    setStatus,
+    listedIds: () => result.current.pendingApprovals.map(approval => approval.id),
+    refresh: (options?: { silent?: boolean }) =>
+      result.current.handleRefreshPendingApprovals(options),
+    snapshot: async (items: PendingWorkflowApproval[]) => {
+      await waitFor(() => expect(emit).not.toBeNull())
+      act(() => emit!(notificationSnapshotEvent(items)))
+    },
+  }
+}
+
+describe('pending approvals when a refresh is rejected', () => {
+  afterEach(() => {
+    cleanup()
+    delete (window as { clerum?: unknown }).clerum
+  })
+
+  it.each([
+    ['silent', true, 0],
+    ['visible', false, 1],
+  ])(
+    'a rejected %s refresh leaves the list as it was, and the next one replaces it',
+    async (_kind, silent, errorsShown) => {
+      const listPending = vi.fn(async () => [
+        approvalOf('user-a', 'a-1'),
+        approvalOf('user-a', 'a-2'),
+      ])
+      const controller = renderController(listPending)
+      await act(() => controller.refresh({ silent: true }))
+      expect(controller.listedIds()).toEqual(['a-1', 'a-2'])
+
+      listPending.mockRejectedValueOnce(sessionChanged())
+      await act(() => controller.refresh({ silent }))
+      expect(controller.listedIds()).toEqual(['a-1', 'a-2'])
+      expect(controller.setStatus).toHaveBeenCalledTimes(errorsShown)
+
+      listPending.mockResolvedValueOnce([approvalOf('user-a', 'a-3')])
+      await act(() => controller.refresh({ silent }))
+      expect(controller.listedIds()).toEqual(['a-3'])
+    }
+  )
+
+  it('a refresh rejected late does not touch a newer snapshot', async () => {
+    let rejectListing!: (error: Error) => void
+    const controller = renderController(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectListing = reject
+        })
+    )
+    let refresh!: Promise<void>
+    act(() => {
+      refresh = controller.refresh({ silent: true })
+    })
+    await controller.snapshot([approvalOf('user-b', 'b-1')])
+    expect(controller.listedIds()).toEqual(['b-1'])
+
+    await act(async () => {
+      rejectListing(sessionChanged())
+      await refresh
+    })
+    expect(controller.listedIds()).toEqual(['b-1'])
+  })
+})
