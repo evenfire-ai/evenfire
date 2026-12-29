@@ -536,8 +536,7 @@ declare global {
         decide: (
           approvalId: string,
           decision: 'approve' | 'deny',
-          note?: string,
-          options?: { teamId?: string | null }
+          note?: string
         ) => Promise<WorkflowApprovalDecisionResult>
       }
       notifications: {

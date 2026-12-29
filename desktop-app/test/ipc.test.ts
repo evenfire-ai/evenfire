@@ -1361,13 +1361,25 @@ describe('ipc host status stream handlers', () => {
       handler?.(event, { approvalId: 'approval-1', decision: 'approve', note: 'ship it' })
     )
 
-    expect(service.decideWorkflowApproval).toHaveBeenCalledWith(
-      'approval-1',
-      'approve',
-      'ship it',
-      { teamId: undefined }
-    )
+    expect(service.decideWorkflowApproval).toHaveBeenCalledWith('approval-1', 'approve', 'ship it')
     expect(result).toEqual({ ok: true })
+  })
+
+  it('does not let the renderer choose the team of an approval decision', async () => {
+    const { event } = makeTrustedEvent()
+    const handler = testState.handlers.get('approvals:decide')
+    await Promise.resolve(
+      handler?.(event, {
+        approvalId: 'approval-1',
+        decision: 'approve',
+        note: 'ship it',
+        teamId: 'team-x',
+      })
+    )
+
+    expect(service.decideWorkflowApproval.mock.calls).toStrictEqual([
+      ['approval-1', 'approve', 'ship it'],
+    ])
   })
 
   it('rejects invalid approval decisions at the IPC boundary', async () => {

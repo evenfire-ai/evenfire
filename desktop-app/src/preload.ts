@@ -440,12 +440,8 @@ const clerum = Object.freeze({
   },
   approvals: {
     listPending: (limit?: number) => ipcRenderer.invoke('approvals:listPending', { limit }),
-    decide: (
-      approvalId: string,
-      decision: 'approve' | 'deny',
-      note?: string,
-      options?: { teamId?: string | null }
-    ) => ipcRenderer.invoke('approvals:decide', { approvalId, decision, note, ...options }),
+    decide: (approvalId: string, decision: 'approve' | 'deny', note?: string) =>
+      ipcRenderer.invoke('approvals:decide', { approvalId, decision, note }),
   },
   notifications: {
     isSupported: () => ipcRenderer.invoke('notifications:isSupported'),

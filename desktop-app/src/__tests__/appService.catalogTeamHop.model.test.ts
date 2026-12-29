@@ -1,7 +1,7 @@
 /**
  * The session catalog read against the team queue of main. A transient team
- * hop (`runWithTeamContext` to another team: workflow approvals, workflows,
- * RPC tokens of another team's hosts) installs that team's session token
+ * hop (`runWithTeamContext` to another team: workflows, RPC tokens of another
+ * team's hosts) installs that team's session token
  * between two `switch-team` calls without any change the renderer can see.
  * control-api filters a catalog page by the token's team, so a read that
  * leaves inside the hop lists the other team's sessions, and a tail cursor
@@ -17,7 +17,8 @@
  * - S-T1: every catalog request carries a token of the session's deliberate
  *   team at that instant (the last team fixed by sign-in or a deliberate
  *   switch, or the target of a deliberate switch in flight).
- * - K-T1: no `switch-team` call is caused by a catalog read.
+ * - K-T1: no `switch-team` call is caused by a catalog read, nor by a listing of
+ *   workflow approvals.
  *
  * Seed: CATALOG_HOP_MODEL_SEED, runs: CATALOG_HOP_MODEL_RUNS.
  */
@@ -384,7 +385,8 @@ class Approvals extends Step {
   start(real: Real) {
     track(
       real,
-      causedBy('approvals', () => real.service.listPendingWorkflowApprovals())
+      causedBy('approvals', () => real.service.listPendingWorkflowApprovals()),
+      ok => count(ok ? 'approvals ok' : 'approvals failed')
     )
   }
 }
@@ -528,11 +530,11 @@ async function runModel(seed: number, numRuns: number, replayPath?: string) {
         real.service = signedIn(real.fake)
         await fc.asyncModelRun(() => ({ model: {}, real }), commands)
         await drainAll(real)
-        const fromCatalog = switches(real.fake).filter(s => s.cause === 'catalog')
-        if (fromCatalog.length > 0) {
-          real.violations.push(
-            `K-T1: ${fromCatalog.length} switch-team calls caused by a catalog read`
-          )
+        for (const cause of ['catalog', 'approvals'] as const) {
+          const caused = switches(real.fake).filter(s => s.cause === cause).length
+          if (caused > 0) {
+            real.violations.push(`K-T1: ${caused} switch-team calls caused by a read of ${cause}`)
+          }
         }
         for (const s of switches(real.fake)) count(`switch by ${s.cause}`)
         expect(real.violations, `${commands.toString()}`).toEqual([])
@@ -550,5 +552,6 @@ describe('catalog reads and team hops — reference model', () => {
     expect(tally.get('switch by workflows') ?? 0).toBeGreaterThan(0)
     expect(tally.get('switch by deliberate') ?? 0).toBeGreaterThan(0)
     expect(tally.get('catalog request') ?? 0).toBeGreaterThan(0)
+    expect(tally.get('approvals ok') ?? 0).toBeGreaterThan(0)
   }, 120_000)
 })

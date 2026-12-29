@@ -1596,7 +1596,6 @@ export function registerIpcHandlers(
         approvalId: string
         decision: 'approve' | 'deny'
         note?: string
-        teamId?: string
       }
     ) => {
       assertTrustedSender(event)
@@ -1607,8 +1606,7 @@ export function registerIpcHandlers(
       return service.decideWorkflowApproval(
         sanitizeString(payload?.approvalId),
         decision,
-        sanitizeString(payload?.note) || undefined,
-        { teamId: sanitizeString(payload?.teamId) || undefined }
+        sanitizeString(payload?.note) || undefined
       )
     }
   )

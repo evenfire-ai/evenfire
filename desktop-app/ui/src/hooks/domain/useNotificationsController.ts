@@ -576,9 +576,7 @@ export function useNotificationsController({
       const approval = pendingApprovals.find(item => item.id === approvalId) ?? null
       try {
         setPendingApprovalActionId(approvalId)
-        const result = await window.clerum.approvals.decide(approvalId, decision, undefined, {
-          teamId: approval?.target.teamId,
-        })
+        const result = await window.clerum.approvals.decide(approvalId, decision)
         setPendingApprovals(current => current.filter(item => item.id !== approvalId))
         if (approval) {
           void Promise.resolve(onWorkflowApprovalDecision?.({ approval, decision, result })).catch(

@@ -1139,7 +1139,6 @@ export class AppService {
   // V1. Read and written only through the `sessionGeneration` accessor pair (D6).
   private sessionGenerationValue = 0
   private sandboxUiLifecycleQueue: Promise<void> = Promise.resolve()
-  private workflowApprovalTeamById = new Map<string, string>()
   private workflowTeamByKey = new Map<string, string>()
   private readonly wakeCacheByHostRef = new Map<string, WakeCacheEntry>()
   private readonly wakeInFlightByHostRef = new Map<string, WakeInFlight>()
@@ -1297,18 +1296,6 @@ export class AppService {
       return new Error(`host_draining: agent host "${hostRef}" is draining — retry shortly`)
     }
     return null
-  }
-
-  private rememberWorkflowApprovalTeam(approval: PendingWorkflowApproval): void {
-    const teamId = String(approval.target?.teamId || '').trim()
-    if (!approval.id || !teamId) return
-    this.workflowApprovalTeamById.set(approval.id, teamId)
-  }
-
-  private rememberWorkflowApprovalTeams(approvals: PendingWorkflowApproval[]): void {
-    for (const approval of approvals) {
-      this.rememberWorkflowApprovalTeam(approval)
-    }
   }
 
   private workflowKey(ns: string, name: string): string {
@@ -2310,7 +2297,6 @@ export class AppService {
     this.profileUiBaseUrlCache = null
     this.accessCatalog = null
     this.teamDirectoryCache = null
-    this.workflowApprovalTeamById.clear()
     this.workflowTeamByKey.clear()
     this.rpcTokenManager.clear()
     unbindChatStore()
@@ -2629,7 +2615,6 @@ export class AppService {
         this.gfsWatch.onSessionToken(token)
         this.accessCatalog = null
         this.teamDirectoryCache = null
-        this.workflowApprovalTeamById.clear()
         this.workflowTeamByKey.clear()
         // Persisted uploads are never auto-resumed. The active owner/team/env can
         // list only its own scoped records and must explicitly resume one, at
@@ -2769,7 +2754,6 @@ export class AppService {
       await this.bindCurrentChatStore(result.me.id)
       this.accessCatalog = null
       this.teamDirectoryCache = null
-      this.workflowApprovalTeamById.clear()
       this.workflowTeamByKey.clear()
       this.rpcTokenManager.clear()
       await this.tokenStore.setSessionToken(result.token, getActiveEnvKey())
@@ -4832,50 +4816,38 @@ export class AppService {
     return this.me.id
   }
 
+  /**
+   * control-api lists these by user, whatever the session's team, so one call
+   * covers every team.
+   *
+   * The answer belongs to the user who asked. If the session's user changed while
+   * the request was in flight, this rejects instead of returning an empty list,
+   * which the renderer would show in place of the new session's approvals. Only
+   * the user id is compared: a team hop, a team switch or another profile of the
+   * same backend changes the token or the session generation, and the answer
+   * still holds.
+   */
   async listPendingWorkflowApprovals(limit = 20): Promise<PendingWorkflowApproval[]> {
     const token = this.requireSessionToken()
-    try {
-      const listed = await this.authClient.listTeams(token)
-      const teams = Array.isArray(listed.items) ? listed.items : []
-      if (!teams.length) {
-        const result = await this.authClient.listPendingWorkflowApprovals(token, limit)
-        const items = Array.isArray(result.items) ? result.items : []
-        this.rememberWorkflowApprovalTeams(items)
-        return items
-      }
-
-      const allApprovals: PendingWorkflowApproval[] = []
-      const seen = new Set<string>()
-      for (const team of teams) {
-        const teamId = String(team.id || '').trim()
-        if (!teamId) continue
-        try {
-          const result = await this.runWithTeamContext(teamId, teamToken =>
-            this.authClient.listPendingWorkflowApprovals(teamToken, limit)
-          )
-          const items = Array.isArray(result.items) ? result.items : []
-          for (const approval of items) {
-            if (seen.has(approval.id)) continue
-            seen.add(approval.id)
-            allApprovals.push(approval)
-          }
-        } catch (error) {
-          console.warn(`[AppService] Failed loading approvals for team ${teamId}:`, error)
-        }
-      }
-      allApprovals.sort(
-        (left, right) =>
-          new Date(right.requestedAt).getTime() - new Date(left.requestedAt).getTime()
-      )
-      const items = allApprovals.slice(0, limit)
-      this.rememberWorkflowApprovalTeams(items)
-      return items
-    } catch {
-      const result = await this.authClient.listPendingWorkflowApprovals(token, limit)
-      const items = Array.isArray(result.items) ? result.items : []
-      this.rememberWorkflowApprovalTeams(items)
-      return items
+    const userId = this.me?.id
+    if (!userId) {
+      throw new Error('stale_auth_epoch: no committed principal for the approvals listing')
     }
+    const assertSameUser = () => {
+      if (this.me?.id !== userId) {
+        throw new Error('stale_auth_epoch: the session changed during the approvals listing')
+      }
+    }
+    let result: Awaited<ReturnType<AuthClient['listPendingWorkflowApprovals']>>
+    try {
+      result = await this.authClient.listPendingWorkflowApprovals(token, limit)
+    } catch (error) {
+      // An error of the previous user's request is not a failure of this session.
+      assertSameUser()
+      throw error
+    }
+    assertSameUser()
+    return Array.isArray(result.items) ? result.items : []
   }
 
   async acknowledgeNotificationDelivery(
@@ -4909,21 +4881,32 @@ export class AppService {
     return this.authClient.updateNotificationPreferences(token, body)
   }
 
+  /**
+   * control-api authorizes a decision by the approval's own target, so it needs no
+   * team hop. It takes the auth owner in the call itself and does not wait for the
+   * team queue: a logout can finish while that queue is held, and a decision the
+   * user had already made would then be rejected.
+   */
   async decideWorkflowApproval(
     approvalId: string,
     decision: 'approve' | 'deny',
-    note?: string,
-    options: { teamId?: string | null } = {}
+    note?: string
   ): Promise<WorkflowApprovalDecisionResult> {
-    const targetTeamId =
-      String(options.teamId || '').trim() || this.workflowApprovalTeamById.get(approvalId) || null
-    const result = await this.runWithTeamContext(
-      targetTeamId,
-      token => this.authClient.decideWorkflowApproval(token, approvalId, decision, note),
-      { mutation: true }
-    )
-    this.workflowApprovalTeamById.delete(approvalId)
-    return result
+    this.requireSessionToken()
+    const userId = this.me?.id
+    if (!userId) throw new Error('stale_auth_epoch: no committed principal for the decision')
+    return this.withNativeAuthEnvironmentCommit(async () => {
+      // A login that was already waiting for the owner may have replaced the user.
+      if (this.me?.id !== userId) {
+        throw new Error('stale_auth_epoch: the session changed before the decision')
+      }
+      return this.authClient.decideWorkflowApproval(
+        this.requireSessionToken(),
+        approvalId,
+        decision,
+        note
+      )
+    })
   }
 
   startWorkflowNotificationStream(
@@ -4988,12 +4971,6 @@ export class AppService {
               gracefulStreamClosing = true
               const current = this.notificationStreams.get(streamId)
               if (current) current.state = 'connecting'
-            }
-            if (event.type === 'approval.requested') {
-              this.rememberWorkflowApprovalTeam(event.approval)
-            }
-            if (event.type === 'notification.snapshot') {
-              this.rememberWorkflowApprovalTeams(event.items)
             }
             const current = this.notificationStreams.get(streamId)
             if (current && event.type === 'approval.requested') current.approvalRequested += 1
