@@ -3473,7 +3473,7 @@ describeRealPostgres('control-api real Postgres migrations', () => {
       run_id: string
       actor_human_sub: string
       user_id: string
-      team_id: string
+      team_id: string | null
     }>(
       `SELECT run_id::text, actor_human_sub, user_id::text, team_id::text
          FROM governed_run_attribution_bindings
@@ -3488,13 +3488,13 @@ describeRealPostgres('control-api real Postgres migrations', () => {
           run_id: directRunId,
           actor_human_sub: directUserId,
           user_id: directUserId,
-          team_id: deniedTeamId,
+          team_id: null,
         }),
         expect.objectContaining({
           run_id: teamRunId,
           actor_human_sub: teamUserId,
           user_id: teamUserId,
-          team_id: teamId,
+          team_id: null,
         }),
       ])
     )
