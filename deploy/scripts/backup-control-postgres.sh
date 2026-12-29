@@ -75,9 +75,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-in_pod() {
-  kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-postgres -c postgres -- "$@"
-}
+# An array and not a function: the background session below must be kubectl
+# itself, so that cleanup can stop it.
+IN_POD=(kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-postgres -c postgres --)
 
 # Runs in the pod. It sends the output of a command to stdout and the SHA-256 of
 # what it sent to stderr, without writing the output to the pod's disk.
@@ -98,7 +98,7 @@ echo "stream-sha256 $sum" >&2'
 stream_from_pod() { # <local file> <pod command> [command args...]
   local file="$1" sent status=0
   shift
-  in_pod sh -c "$POD_STREAM" sh "$@" >"$file" 2>"$WORK/stream.err" || status=$?
+  "${IN_POD[@]}" sh -c "$POD_STREAM" sh "$@" >"$file" 2>"$WORK/stream.err" || status=$?
   sed '/^stream-sha256 /d' "$WORK/stream.err" >&2
   [ "$status" = 0 ] || die "$(basename -- "$file") could not be read from the pod (exit $status)"
   sent="$(sed -n 's/^stream-sha256 //p' "$WORK/stream.err")"
@@ -111,7 +111,7 @@ stream_from_pod() { # <local file> <pod command> [command args...]
 mkfifo "$WORK/session"
 : >"$WORK/facts"
 # shellcheck disable=SC2016
-in_pod sh -c 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+"${IN_POD[@]}" sh -c 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
   <"$WORK/session" >"$WORK/facts" &
 HOLDER_PID=$!
 exec 3>"$WORK/session"
