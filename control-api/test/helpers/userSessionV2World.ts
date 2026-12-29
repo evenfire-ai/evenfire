@@ -420,6 +420,8 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
 
   return {
     connectionString,
+    base,
+    serviceToken,
     corePool,
     side,
     sessions,

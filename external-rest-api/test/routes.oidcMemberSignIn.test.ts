@@ -161,6 +161,23 @@ describe('External REST OIDC member sign-in', () => {
     expect(response.headers['set-cookie']).toBeUndefined()
   })
 
+  it.each([
+    ['v2', { sessionContract: 'v2' }],
+    ['V2', {}],
+    [undefined, {}],
+  ])('forwards the session contract asked for with the header %s', async (header, forwarded) => {
+    controlApi.mockResolvedValue({
+      data: { outcome: 'refused', memberAuthenticationActivated: true, reason: 'no_account' },
+      status: 200,
+    } as never)
+
+    const call = request(buildApp()).post('/api/v1/oidc/profile-flow/complete').send(completeBody)
+    if (header) call.set('x-evenfire-session-contract', header)
+    expect((await call).status).toBe(200)
+
+    expect(controlApi.mock.calls[0]![2]!.body).toEqual({ ...completeBody, ...forwarded })
+  })
+
   it('passes the identity-proof outcome through while sign-in is off', async () => {
     const response = await complete({
       outcome: 'identity_proof_verified',

@@ -46,7 +46,7 @@ function shouldExposeBearerToken(req: { header: (name: string) => string | undef
   return !origin && !fetchSite
 }
 
-/** The session contract a client asks for. Desktop sign-in redeem forwards it the same way. */
+/** The session contract a client asks for. The OIDC sign-ins forward it the same way. */
 export function requestedSessionContract(req: Request): 'v2' | undefined {
   return req.header('x-evenfire-session-contract') === 'v2' ? 'v2' : undefined
 }
