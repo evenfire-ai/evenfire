@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { getGovernedTraceEvents } from '@lib/governedTrace'
 import { GovernedEventExplorer } from '../GovernedTraceSurface/GovernedEventExplorer'
+import { ADMINISTRATIVE_FILTERS } from '../GovernedTraceSurface/TraceFilters/constants'
 
 const navigation = vi.hoisted(() => ({
   pathname: '/traces/administrative',
@@ -238,6 +239,51 @@ describe('GovernedEventExplorer', () => {
       )
     )
   })
+
+  it.each([
+    { field: 'action', legend: 'Action', eventKey: 'eventType', column: 'Change / approval' },
+    { field: 'targetType', legend: 'Target type', eventKey: 'targetType', column: 'Target' },
+    { field: 'outcome', legend: 'Outcome', eventKey: 'outcome', column: 'Outcome' },
+  ])(
+    'names every $field in its row as the filter does',
+    async ({ field, legend, eventKey, column }) => {
+      const codes = ADMINISTRATIVE_FILTERS.flatMap(definition => definition.fields)
+        .find(candidate => candidate.key === field)!
+        .options!.map(option => option.value)
+      mockGetEvents.mockResolvedValue({
+        events: codes.map(code => ({
+          ...ADMIN_EVENT,
+          eventId: code,
+          targetRef: 'the-target',
+          [eventKey]: code,
+        })),
+        nextCursor: null,
+        capturedHighWatermark: '40',
+      })
+
+      const { container } = render(
+        <GovernedEventExplorer
+          family="administrative"
+          subtitle="Administrative changes"
+          title="Administrative"
+        />
+      )
+
+      await waitFor(() =>
+        expect(container.querySelectorAll('td[data-label]').length).toBeGreaterThan(0)
+      )
+      const rowLabels = Array.from(container.querySelectorAll(`td[data-label="${column}"]`), cell =>
+        cell.firstElementChild?.textContent?.replace(' · the-target', '')
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Open filters' }))
+      const options = within(await screen.findByRole('group', { name: legend }))
+        .getAllByRole('checkbox')
+        .map(checkbox => checkbox.closest('label')?.textContent)
+
+      expect(rowLabels).toHaveLength(codes.length)
+      expect(rowLabels).toEqual(options)
+    }
+  )
 
   it('renders a clickable infrastructure workload and sends scope filters to the server', async () => {
     navigation.pathname = '/traces/infrastructure'

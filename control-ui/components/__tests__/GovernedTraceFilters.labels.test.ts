@@ -27,12 +27,15 @@ describe('trace labels', () => {
   })
 
   it.each([
-    ['action', 'host_mutation'],
-    ['action', 'agent_mutation'],
-    ['targetType', 'host'],
-    ['targetType', 'agent'],
-  ])('names the %s %s in a row as its filter does', (key, value) => {
-    expect(formatTraceLabel(value)).toBe(optionLabels(key)[value])
+    ['action', 'host_mutation', 'Agent mutation'],
+    ['action', 'agent_mutation', 'Agent subject mutation'],
+    ['action', 'control_admin_deleted', 'Control administrator deleted'],
+    ['targetType', 'host', 'Agent'],
+    ['targetType', 'agent', 'Agent subject'],
+    ['targetType', 'control_admin', 'Control administrator'],
+  ])('names the %s %s as "%s"', (key, value, label) => {
+    expect(optionLabels(key)[value]).toBe(label)
+    expect(formatTraceLabel(value)).toBe(label)
   })
 
   it('labels the workload kinds of the filter without changing what it sends', () => {

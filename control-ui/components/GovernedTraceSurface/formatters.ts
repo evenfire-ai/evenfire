@@ -9,10 +9,12 @@ export function displayTraceValue(value: string | null | undefined): string {
   return value?.trim() || 'Unavailable'
 }
 
-// Codes that name a resource by its Kubernetes kind, which the console calls something else.
+// Codes whose words are not the ones the console uses for the same thing.
 const TRACE_CODE_LABELS: Readonly<Record<string, string>> = {
   agent: 'Agent subject',
   agent_mutation: 'Agent subject mutation',
+  control_admin: 'Control administrator',
+  control_admin_deleted: 'Control administrator deleted',
   Host: 'Agent',
   host: 'Agent',
   host_mutation: 'Agent mutation',

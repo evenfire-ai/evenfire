@@ -1,4 +1,4 @@
-import { formatTraceWorkloadKind } from '../formatters'
+import { formatTraceLabel, formatTraceWorkloadKind } from '../formatters'
 import type { TraceColumnFilterDefinition } from './types'
 
 const OUTCOME_OPTIONS = [
@@ -9,13 +9,18 @@ const OUTCOME_OPTIONS = [
   { label: 'Unknown', value: 'unknown' },
 ] as const
 
-const ADMINISTRATIVE_OUTCOME_OPTIONS = [
-  { label: 'Attempted', value: 'attempted' },
-  { label: 'Committed', value: 'committed' },
-  { label: 'Succeeded', value: 'succeeded' },
-  { label: 'Failed', value: 'failed' },
-  { label: 'Rejected', value: 'rejected' },
-] as const
+// The same function names these codes in the rows, so a filter and its rows cannot differ.
+function eventCodeOptions(codes: readonly string[]) {
+  return codes.map(value => ({ label: formatTraceLabel(value), value }))
+}
+
+const ADMINISTRATIVE_OUTCOME_OPTIONS = eventCodeOptions([
+  'attempted',
+  'committed',
+  'succeeded',
+  'failed',
+  'rejected',
+])
 
 const INFRASTRUCTURE_OUTCOME_OPTIONS = [
   { label: 'Started', value: 'started' },
@@ -109,19 +114,19 @@ export const ADMINISTRATIVE_FILTERS: readonly TraceColumnFilterDefinition[] = [
         key: 'action',
         label: 'Action',
         type: 'enum',
-        options: [
-          { label: 'Agent subject mutation', value: 'agent_mutation' },
-          { label: 'Agent mutation', value: 'host_mutation' },
-          { label: 'Permission grant', value: 'permission_grant' },
-          { label: 'Permission revoke', value: 'permission_revoke' },
-          { label: 'Delegated resource mutation', value: 'delegated_resource_mutation' },
-          { label: 'Folder mutation', value: 'folder_mutation' },
-          { label: 'Resource mutation', value: 'resource_mutation' },
-          { label: 'Configuration mutation', value: 'configuration_mutation' },
-          { label: 'Service maintenance', value: 'service_maintenance' },
-          { label: 'Control administrator deleted', value: 'control_admin_deleted' },
-          { label: 'External channel link ended', value: 'external_channel_link_ended' },
-        ],
+        options: eventCodeOptions([
+          'agent_mutation',
+          'host_mutation',
+          'permission_grant',
+          'permission_revoke',
+          'delegated_resource_mutation',
+          'folder_mutation',
+          'resource_mutation',
+          'configuration_mutation',
+          'service_maintenance',
+          'control_admin_deleted',
+          'external_channel_link_ended',
+        ]),
       },
     ],
   },
@@ -156,18 +161,18 @@ export const ADMINISTRATIVE_FILTERS: readonly TraceColumnFilterDefinition[] = [
         key: 'targetType',
         label: 'Target type',
         type: 'enum',
-        options: [
-          { label: 'Agent subject', value: 'agent' },
-          { label: 'Agent', value: 'host' },
-          { label: 'Permission', value: 'permission' },
-          { label: 'Delegated resource', value: 'delegated_resource' },
-          { label: 'Folder', value: 'folder' },
-          { label: 'Resource', value: 'resource' },
-          { label: 'Configuration', value: 'configuration' },
-          { label: 'Service', value: 'service' },
-          { label: 'Control administrator', value: 'control_admin' },
-          { label: 'External channel identity', value: 'external_channel_identity' },
-        ],
+        options: eventCodeOptions([
+          'agent',
+          'host',
+          'permission',
+          'delegated_resource',
+          'folder',
+          'resource',
+          'configuration',
+          'service',
+          'control_admin',
+          'external_channel_identity',
+        ]),
       },
       {
         key: 'targetRef',
