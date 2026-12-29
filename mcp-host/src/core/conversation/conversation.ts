@@ -543,6 +543,9 @@ export class ConversationManager {
       )
       return
     }
+    // Read before the clear below: the cancel write deletes this approval's
+    // stored row in the same transaction as the cancel message.
+    const pendingRequestId = conversation.pending_approval?.request_id
     conversation.state = ConversationState.Idle
     conversation.pending_approval = undefined
     conversation.activeTaskId = undefined // D.1 — turn done, no task in flight
@@ -553,7 +556,7 @@ export class ConversationManager {
       currentTurn.response = '[Task cancelled by user before completion]'
       currentTurn.completed_at = new Date()
     }
-    void this.store.persistTurnCancel(conversation)
+    void this.store.persistTurnCancel(conversation, pendingRequestId)
   }
 
   /**

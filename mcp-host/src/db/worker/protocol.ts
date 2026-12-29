@@ -357,6 +357,11 @@ export type WorkerOp =
        * never overwrites, and a rename set earlier wins.
        */
       title?: string
+      /**
+       * Consume this pending approval in the SAME transaction, so a resolved
+       * decision never commits without its session/denial outcome (or vice versa).
+       */
+      deletePendingRequestId?: string
     }
   | { kind: 'replace_messages'; sessionId: string; messages: MessageRow[] }
   | {

@@ -1837,6 +1837,17 @@ describe('turn counter after a cold load', () => {
       .all() as Array<{ role: string; content: string; turn_number: number }>
     return rows.map(row => [row.role, row.content, row.turn_number])
   }
+  const pendingRows = async (handle: Handle) => {
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    return handle.worker.db.prepare('SELECT request_id FROM pending_approvals').all()
+  }
+  const sessionState = async (handle: Handle) => {
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    const row = handle.worker.db
+      .prepare('SELECT state FROM sessions WHERE session_key = ?')
+      .get(SESSION_KEY) as { state: string }
+    return row.state
+  }
   // Stored histories can skip a turn number: move every row from `from` on up by one.
   const skipTurnNumber = (handle: Handle, sessionId: string, from: number) =>
     handle.worker.db
@@ -2254,6 +2265,31 @@ describe('turn counter after a cold load', () => {
         '[Task cancelled by user before completion]',
         2,
       ])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('cancelling a turn that waits for approval deletes its stored approval', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(await pendingRows(handle)).toEqual([{ request_id: 'req-open' }])
+
+      manager.cancelTurn(conv, 'task-2')
+
+      expect((await readRows(handle)).at(-1)).toEqual([
+        'assistant',
+        '[Task cancelled by user before completion]',
+        2,
+      ])
+      expect(await pendingRows(handle)).toEqual([])
+      expect(await sessionState(handle)).toBe('idle')
+      dropFromRam(handle)
+      const reloaded = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(reloaded.pending_approval).toBeUndefined()
+      expect(reloaded.state).toBe(ConversationState.Idle)
     } finally {
       await handle.shutdown()
     }

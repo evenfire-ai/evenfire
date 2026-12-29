@@ -2400,12 +2400,16 @@ export class AgentStateMachine extends EventEmitter {
           const sessionKey =
             executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
           this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
-          // T2.1: clearPendingApproval is async (IronClaw write-through for
-          // the cancel-during-approval path). B5 — wrapped in a bounded
-          // retry queue so transient SQLite failures don't leave an orphan
-          // pending_approval row. `tryClearPendingApproval` is fire-and-
-          // forget by design (the lifecycle subscriber is sync); the retry
-          // timer drains pending failures.
+          // cancelTurnBySessionKey deletes the approval's stored row in the
+          // same write as the cancel message. On that path clearPendingApproval
+          // below finds no approval in memory and does not reach the store.
+          // It reaches the store only when the cancel found no open turn of
+          // this task while the conversation still held a stale approval: for
+          // example, a linked-channel cancel before startTurn, on a
+          // conversation where a cold load re-attached an old approval. There
+          // B5's bounded retry queue covers a transient SQLite failure;
+          // `tryClearPendingApproval` is fire-and-forget by design (the
+          // lifecycle subscriber is sync) and the retry timer drains failures.
           this.tryClearPendingApproval(sessionKey)
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // defensive; no-op while suspended

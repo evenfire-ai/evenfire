@@ -117,9 +117,10 @@ const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
  * - '' in `active_task_id` travels as null for the same reason.
  * - `pendingConnect` comes from the FIRST pending approval of the session's
  *   active task, in the order the live session view presents it. A row of an
- *   older task is an orphan (a cancellation whose delete failed): no executor
- *   resumes it and the boot reaper prunes it, so the catalog must not point the
- *   desktop at it even though the cold list view still shows it until then.
+ *   older task is an orphan (a cancel write that failed, followed by a later
+ *   turn that moved the session on): no executor resumes it and the boot reaper
+ *   prunes it, so the catalog must not point the desktop at it even though the
+ *   cold list view still shows it until then.
  *   A later `connect_required` row behind an ordinary approval stays hidden
  *   until the first one resolves. The length bounds are the contract's, so an
  *   ordinary row never reaches the validator as invalid; no pattern is applied
@@ -268,9 +269,10 @@ export function prepareStatements(db: Database): PreparedStatements {
        LIMIT @limit
     `),
     // A pending approval is rehydratable only while its parent session is still
-    // awaiting that exact task. Cancellation persistence can fail after the
-    // session has already returned to idle; keeping that inverse orphan would
-    // make cold-start executor reconstruction fail for up to the approval TTL.
+    // awaiting that exact task. A cancel write that failed, followed by a later
+    // turn that moved the session on, leaves the row behind; keeping that inverse
+    // orphan would make cold-start executor reconstruction fail for up to the
+    // approval TTL.
     // `session_state` is read before the row goes: the catalog projection only
     // depends on pending rows while the session awaits, so only those sessions
     // need a re-emission.

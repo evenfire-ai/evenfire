@@ -1,5 +1,6 @@
 /**
- * A cancel ends only the open turn of the task that was cancelled.
+ * A cancel ends only the open turn of the task that was cancelled, and a
+ * cancel of a waiting approval deletes its stored approval.
  *
  * Runs the real AgentStateMachine, TaskExecutor, ConversationManager and
  * SQLite conversation store (in-process worker). Only the tool-use loop is
@@ -93,6 +94,18 @@ async function storedRows() {
     .map(row => [row.role, row.content, row.turn_number])
 }
 
+async function pendingRows() {
+  await handle.persistQueue.drainSessionKey(SESSION_KEY)
+  return handle.worker.db.prepare('SELECT request_id FROM pending_approvals').all()
+}
+
+async function sessionRow() {
+  await handle.persistQueue.drainSessionKey(SESSION_KEY)
+  return handle.worker.db
+    .prepare('SELECT state, active_task_id FROM sessions WHERE session_key = ?')
+    .get(SESSION_KEY)
+}
+
 // Turn 1 completes; turn 2 suspends on the approval `req-2`.
 async function suspendSecondTurn(): Promise<{ t2: Task; e2: TaskExecutor }> {
   respond('first reply')
@@ -107,36 +120,36 @@ async function suspendSecondTurn(): Promise<{ t2: Task; e2: TaskExecutor }> {
   return { t2, e2: e2! }
 }
 
+beforeEach(() => {
+  // clearAllMocks keeps unconsumed once-values, which would shift the replies.
+  loop.mockReset()
+  handle = makeSqliteStore()
+  const queue = new MessageQueue()
+  lifecycle = new TaskLifecycle()
+  queue.setLifecycle(lifecycle)
+  agent = new AgentStateMachine(queue, lifecycle, { autoStart: false, approvalTimeout: 60_000 })
+  agent.setConversationStore(handle.store)
+  agent.setLLMProvider({
+    completeSingleTurn: vi.fn(),
+    completeSingleTurnWithTools: vi.fn(),
+    getProviderType: () => 'openai' as const,
+  } as never)
+  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setApprovalConfig(
+    { defaultPolicy: 'channel_users', channels: {} } as never,
+    undefined,
+    false
+  )
+  agent.start()
+  cm = agent.getConversationManager()
+})
+
+afterEach(async () => {
+  await agent.stop()
+  await handle.shutdown()
+})
+
 describe('a cancel ends only the turn of the cancelled task', () => {
-  beforeEach(() => {
-    // clearAllMocks keeps unconsumed once-values, which would shift the replies.
-    loop.mockReset()
-    handle = makeSqliteStore()
-    const queue = new MessageQueue()
-    lifecycle = new TaskLifecycle()
-    queue.setLifecycle(lifecycle)
-    agent = new AgentStateMachine(queue, lifecycle, { autoStart: false, approvalTimeout: 60_000 })
-    agent.setConversationStore(handle.store)
-    agent.setLLMProvider({
-      completeSingleTurn: vi.fn(),
-      completeSingleTurnWithTools: vi.fn(),
-      getProviderType: () => 'openai' as const,
-    } as never)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
-    agent.setApprovalConfig(
-      { defaultPolicy: 'channel_users', channels: {} } as never,
-      undefined,
-      false
-    )
-    agent.start()
-    cm = agent.getConversationManager()
-  })
-
-  afterEach(async () => {
-    await agent.stop()
-    await handle.shutdown()
-  })
-
   it('approve then cancel in the same tick writes one cancel row, and the next turn keeps its number', async () => {
     const { t2, e2 } = await suspendSecondTurn()
 
@@ -236,5 +249,59 @@ describe('a cancel ends only the turn of the cancelled task', () => {
     const conv = cm.getSessionByKey(SESSION_KEY)!
     expect((await storedRows()).at(-1)).toEqual(['assistant', CANCEL_TEXT, 2])
     expect(conv.state).toBe(ConversationState.Idle)
+  })
+})
+
+describe('a cancel of a waiting approval deletes its stored approval', () => {
+  it('a user cancel of a waiting approval deletes its stored approval', async () => {
+    const { t2 } = await suspendSecondTurn()
+    expect(await pendingRows()).toEqual([{ request_id: 'req-2' }])
+
+    expect(lifecycle.transition(t2.id, 'cancelled', 'user_requested').kind).toBe('applied')
+
+    expect((await storedRows()).at(-1)).toEqual(['assistant', CANCEL_TEXT, 2])
+    expect(await pendingRows()).toEqual([])
+    expect(await sessionRow()).toMatchObject({ state: 'idle', active_task_id: null })
+  })
+
+  it('a cancel while the approval is being saved still leaves no stored approval', async () => {
+    respond('first reply')
+    await agent.executeTask(makeTask('t1', 'first'))
+    needApproval('req-2')
+    const t2 = makeTask('t2', 'second')
+    const enqueueSync = vi.spyOn(handle.persistQueue, 'enqueueSync')
+    // The cancel lands after the approval's insert is queued and before it commits.
+    const suspendForApproval = cm.suspendForApproval.bind(cm)
+    let cancel: ReturnType<TaskLifecycle['transition']> | undefined
+    vi.spyOn(cm, 'suspendForApproval').mockImplementationOnce((conv, approval) => {
+      const saved = suspendForApproval(conv, approval)
+      cancel = lifecycle.transition(t2.id, 'cancelled', 'user_requested')
+      return saved
+    })
+    await agent.executeTask(t2)
+
+    expect(cancel?.kind).toBe('applied')
+    const ops = enqueueSync.mock.calls.map(([op]) => op)
+    const insertAt = ops.findIndex(
+      op => op.kind === 'insert_pending_approval' && op.payload.request_id === 'req-2'
+    )
+    const cancelAt = ops.findIndex(
+      op => op.kind === 'persist_turn_boundary' && op.message.content === CANCEL_TEXT
+    )
+    expect(insertAt).toBeGreaterThanOrEqual(0)
+    expect(cancelAt).toBeGreaterThan(insertAt)
+    expect((await storedRows()).at(-1)).toEqual(['assistant', CANCEL_TEXT, 2])
+    expect(await pendingRows()).toEqual([])
+  })
+
+  it('stopping the agent while an approval waits deletes its stored approval', async () => {
+    await suspendSecondTurn()
+    expect(await pendingRows()).toEqual([{ request_id: 'req-2' }])
+
+    await agent.stop()
+
+    expect((await storedRows()).at(-1)).toEqual(['assistant', CANCEL_TEXT, 2])
+    expect(await pendingRows()).toEqual([])
+    expect(await sessionRow()).toMatchObject({ state: 'idle', active_task_id: null })
   })
 })

@@ -835,7 +835,7 @@ export class SqliteConversationStore implements ConversationStore {
     )
   }
 
-  async persistTurnCancel(conv: Conversation): Promise<void> {
+  async persistTurnCancel(conv: Conversation, pendingRequestId?: string): Promise<void> {
     const sessionKey = this.sessionKeyById.get(conv.id)
     if (!sessionKey) return
     this.reconcilePinning(sessionKey, conv)
@@ -849,12 +849,14 @@ export class SqliteConversationStore implements ConversationStore {
     state.nextTurnNumber += 1
     // Stamp the partial per-turn total accumulated before cancellation.
     const turn = conv.turns[conv.turns.length - 1]
-    // ATOMIC boundary (matches persistTurnComplete): the cancel message insert
-    // and the state='idle' + activeTaskId=null clear commit as ONE transaction.
-    // A torn write here (two separate async ops) could crash between them and
-    // leave active_task_id dirty on an 'idle' session that NO boot reaper
-    // matches — the D8 gate would then report activeWork forever and the Host
-    // would never suspend. One op = no torn state.
+    // ATOMIC boundary (matches persistTurnComplete): the cancel message insert,
+    // the state='idle' + activeTaskId=null clear and, when the turn waited for
+    // an approval, the deletion of its pending_approvals row commit as ONE
+    // transaction. A torn write here (two separate async ops) could crash
+    // between them and leave active_task_id dirty on an 'idle' session that NO
+    // boot reaper matches — the D8 gate would then report activeWork forever
+    // and the Host would never suspend — or leave the approval row on an idle
+    // session. One op = no torn state.
     await this.persistQueue.enqueueSync(
       {
         kind: 'persist_turn_boundary',
@@ -882,6 +884,7 @@ export class SqliteConversationStore implements ConversationStore {
         state: 'idle',
         activeTaskId: null, // D.1 — cancel clears the in-flight task
         activeTraceContext: null,
+        ...(pendingRequestId !== undefined ? { deletePendingRequestId: pendingRequestId } : {}),
       },
       sessionKey
     )

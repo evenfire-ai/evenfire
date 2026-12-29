@@ -329,8 +329,11 @@ export interface ConversationStore {
    *  caller MUST await before ACKing the client; the in-memory store stays a
    *  sync no-op. */
   persistTurnComplete(conv: Conversation, response: string): Promise<void> | void
-  /** Called when a turn is cancelled (synthetic response injected). */
-  persistTurnCancel(conv: Conversation): Promise<void> | void
+  /** Called when a turn is cancelled (synthetic response injected). Durable
+   *  stores delete the `pendingRequestId` approval row, when one is given, in
+   *  the same transaction as the cancel message and the state flip; the
+   *  in-memory store stays a sync no-op. */
+  persistTurnCancel(conv: Conversation, pendingRequestId?: string): Promise<void> | void
   /** Called when a turn fails (no response written). */
   persistTurnFail(conv: Conversation): Promise<void> | void
   /** Called when a tool call records a result. */
@@ -590,7 +593,7 @@ export class InMemoryConversationStore implements ConversationStore {
   persistTurnComplete(_conv: Conversation, _response: string): void {
     /* no-op */
   }
-  persistTurnCancel(_conv: Conversation): void {
+  persistTurnCancel(_conv: Conversation, _pendingRequestId?: string): void {
     /* no-op */
   }
   persistTurnFail(_conv: Conversation): void {
