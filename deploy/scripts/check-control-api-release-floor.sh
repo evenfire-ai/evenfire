@@ -55,6 +55,17 @@ finish() {
   esac
 }
 
+image_for() {
+  local entry
+  for entry in ${IMAGES[@]+"${IMAGES[@]}"}; do
+    if [ "${entry%%=*}" = "$1" ]; then
+      printf '%s' "${entry#*=}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 CONTEXT=""
 NAMESPACE=""
 TOOLING_DIR=""
@@ -70,6 +81,10 @@ while [ "$#" -gt 0 ]; do
         --namespace) NAMESPACE="$2" ;;
         --image)
           [[ "$2" =~ ^[a-z0-9-]+=.+$ ]] || usage
+          if image_for "${2%%=*}" >/dev/null; then
+            note "${2%%=*} was given twice"
+            usage
+          fi
           IMAGES+=("$2")
           ;;
         --tooling-dir) TOOLING_DIR="$2" ;;
@@ -85,6 +100,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$CONTEXT" ] && [ -n "$NAMESPACE" ] && [ -d "$TOOLING_DIR" ] || usage
+if [ "${#IMAGES[@]}" = 0 ]; then
+  note "no --image was given"
+  usage
+fi
 case "$LABEL_SOURCE" in registry | docker) ;; *) usage ;; esac
 DB_WAIT_SECONDS="${CONTROL_API_FLOOR_DB_WAIT_SECONDS:-120}"
 [[ "$DB_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]] || usage
@@ -205,17 +224,6 @@ tooling_capabilities() {
       names.is_a?(Array) && names.all? { |name| name.is_a?(String) }
     puts names
   ' "$file"
-}
-
-image_for() {
-  local entry
-  for entry in ${IMAGES[@]+"${IMAGES[@]}"}; do
-    if [ "${entry%%=*}" = "$1" ]; then
-      printf '%s' "${entry#*=}"
-      return 0
-    fi
-  done
-  return 1
 }
 
 # Returns 0 when the pins have every entry and 1 when one lacks. Ends the run

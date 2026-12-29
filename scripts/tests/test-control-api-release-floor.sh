@@ -380,16 +380,28 @@ pass "recording_keeps_unrelated_keys"
 
 usage_case() {
   RC=0
-  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" "$BASH" "$GUARD" "$@" >/dev/null 2>&1 || RC=$?
+  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" "$BASH" "$GUARD" "$@" >"$TMP/usage" 2>&1 || RC=$?
   [ "$RC" = 2 ] || fail "usage error expected for: $* (got $RC)"
 }
 reset_state
+A_PIN='--image control-api=example/control-api:old'
 usage_case
-usage_case --context c --namespace n
-usage_case --context c --namespace n --tooling-dir "$TMP/does-not-exist"
-usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" --image control-api
-usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" --label-source both
-usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" --unknown
+# shellcheck disable=SC2086
+{
+  usage_case --context c --namespace n $A_PIN
+  usage_case --context c --namespace n $A_PIN --tooling-dir "$TMP/does-not-exist"
+  usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" $A_PIN --image gfs-controller
+  usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" $A_PIN --label-source both
+  usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" $A_PIN --unknown
+}
+usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING"
+grep -q 'no --image was given' "$TMP/usage" || fail "a call without an image does not say what is wrong"
+# The second value of a repeated service must not be dropped in silence.
+usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+  --image control-api=example/control-api:new --image gfs-controller=example/gfs:new \
+  --image control-api=example/control-api:old
+grep -q 'control-api was given twice' "$TMP/usage" || fail "a repeated service does not say what is wrong"
+[ ! -s "$STATE/calls.log" ] || fail "a usage error reached the cluster or a registry"
 pass "usage errors exit 2"
 
 reset_state; database present; write_floor control-api:identity-foundation
