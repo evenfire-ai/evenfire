@@ -37,7 +37,7 @@ test.describe('optional QA recorder: Control UI plugin secret lifecycle', () => 
       await loginThroughUi(page, credentials)
 
       await page.getByRole('link', { name: 'Secrets', exact: true }).click()
-      await expect(page).toHaveURL(/\/secrets$/, { timeout: 20_000 })
+      await expect(page).toHaveURL(/\/secrets\/llm$/, { timeout: 20_000 })
       await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
       await expect(page).toHaveURL(/\/secrets\/recipe$/, { timeout: 20_000 })
       await page.getByRole('button', { name: 'Add plugin secret', exact: true }).click()

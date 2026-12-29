@@ -376,7 +376,7 @@ export function describeDiscoveryError(
  */
 function describeCrossSite(field: string | undefined): string {
   const why =
-    'It does not identify itself in OAuth responses (RFC 9207), so the connector only trusts endpoints on the issuer’s own domain, and this connector cannot be installed.'
+    'It does not identify itself in OAuth responses (RFC 9207), so only endpoints on the issuer’s own domain can be trusted, and this connector cannot be installed.'
   if (field === 'issuer') {
     return `The authorization server's issuer has no registrable domain of its own (it is a shared hosting suffix, an IP address, or carries credentials). ${why}`
   }

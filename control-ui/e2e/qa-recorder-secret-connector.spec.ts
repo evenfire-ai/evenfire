@@ -41,7 +41,7 @@ test.describe('optional QA recorder: Control UI connector secret lifecycle', () 
       await loginThroughUi(page, credentials)
 
       await page.getByRole('link', { name: 'Secrets', exact: true }).click()
-      await expect(page).toHaveURL(/\/secrets$/, { timeout: 20_000 })
+      await expect(page).toHaveURL(/\/secrets\/llm$/, { timeout: 20_000 })
       await page.getByRole('tab', { name: 'Connector', exact: true }).click()
       await expect(page).toHaveURL(/\/secrets\/connector$/, { timeout: 20_000 })
       await page.getByRole('button', { name: 'Add connector secret', exact: true }).click()

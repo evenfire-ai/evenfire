@@ -650,7 +650,7 @@ export function OAuthInstallForm({
               <Field
                 htmlFor="oauth-grant-scope"
                 label="Grant type"
-                description="Per user: each user authorizes their own account. Shared account: an agent's users share one."
+                description="Per user: each user authorizes their own account. Shared account: everyone who uses an agent shares one, authorized once per agent, or once for all agents that share one connector set."
               >
                 <SelectInput
                   id="oauth-grant-scope"

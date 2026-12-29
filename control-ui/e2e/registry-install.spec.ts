@@ -2030,7 +2030,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     expect(specText).toContain(manualPendingSecretName)
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
     await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
     await expect(page).toHaveURL(/\/secrets\/recipe$/)
     const recipeSecretRow = page.locator('tr', { hasText: manualPendingSecretName })
@@ -2252,7 +2252,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
     await page.getByRole('tab', { name: /^Connector$/ }).click()
     await expect(page).toHaveURL(/\/secrets\/connector$/)
     const secretRow = page.locator('tr', { hasText: expectedSecretName })
@@ -2398,7 +2398,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     ).toBe(deferredEnvSecretEntryName)
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
     await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
     await expect(page).toHaveURL(/\/secrets\/recipe$/)
     const recipeSecretRow = page.locator('tr', { hasText: deferredEnvSecretName })
@@ -2535,7 +2535,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     expect((recipe.spec as { ui?: { workloadRef?: string } }).ui?.workloadRef).toBe('web')
 
     await page.getByRole('link', { name: 'Secrets' }).click()
-    await expect(page).toHaveURL(/\/secrets$/)
+    await expect(page).toHaveURL(/\/secrets\/llm$/)
     await page.getByRole('tab', { name: 'Plugin', exact: true }).click()
     await expect(page).toHaveURL(/\/secrets\/recipe$/)
     const recipeSecretRow = page.locator('tr', { hasText: deferredSandboxUiSecretName })
