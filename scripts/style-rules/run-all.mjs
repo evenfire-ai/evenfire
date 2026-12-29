@@ -11,7 +11,7 @@
  */
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { checkFiles, reportAndExitCode, reportFailure, rulesWithoutTypescript } from './check.mjs'
+import { checkFiles, reportAndExitCode, reportFailure, rulesToSkip } from './check.mjs'
 import { compareWithHead, compareWithRef, gitPaths } from './comparison.mjs'
 
 function run() {
@@ -37,7 +37,7 @@ function run() {
   const result = checkFiles(
     gitPaths(['ls-files', '-z']),
     comparison,
-    rulesWithoutTypescript({ required: explicitBase })
+    rulesToSkip({ required: explicitBase })
   )
   return reportAndExitCode(result, {
     failOnWarn: values.strict,
