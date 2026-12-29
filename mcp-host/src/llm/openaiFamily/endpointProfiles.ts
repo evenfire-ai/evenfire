@@ -148,6 +148,16 @@ function classifyNativeProviderCode(err: unknown): ClassifiedError | null {
   return { code: mapped, retryable: false, message, httpStatus, providerCode }
 }
 
+function isPerplexityApiUrl(baseURL: string): boolean {
+  try {
+    const parsed = new URL(baseURL)
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'api.perplexity.ai'
+  } catch {
+    // An unparseable baseURL is not the Perplexity host; the SDK surfaces a bad URL at construction.
+    return false
+  }
+}
+
 /**
  * Third-party OpenAI-compatible endpoint built from a registry descriptor.
  *
@@ -161,14 +171,6 @@ function classifyNativeProviderCode(err: unknown): ClassifiedError | null {
  * Compatibility and a configured URL do not establish an official visual
  * delivery contract, so visual limits are always null.
  */
-function isPerplexityApiUrl(baseURL: string): boolean {
-  try {
-    return new URL(baseURL).hostname.toLowerCase() === 'api.perplexity.ai'
-  } catch {
-    return false
-  }
-}
-
 export function compatibleProfile(cfg: { id: string; baseURL: string }): EndpointProfile {
   const defaultHeaders = isPerplexityApiUrl(cfg.baseURL)
     ? { 'X-Pplx-Integration': 'evenfire' }
