@@ -2344,17 +2344,23 @@ export class AgentStateMachine extends EventEmitter {
    * loop exits at its next checkpoint, and run()'s finally block handles
    * activeExecutors.delete — do NOT delete here.
    *
-   * Waiting-approval branch: the conversation's pending approval is this
-   * task's. Its approvalMap entry names this task, or is not registered yet
-   * (the cancel landed while the approval was being saved). executor.run() has
-   * already returned (suspended), so run()'s finally will NOT re-fire. We must
-   * do ALL cleanup here.
+   * Waiting-approval branch: the conversation has a pending approval whose
+   * approvalMap entry names this task, or is gone. When it names this task,
+   * executor.run() has already returned (suspended), so run()'s finally will
+   * NOT re-fire: we must do ALL cleanup here. The entry is gone while the
+   * approval is still being saved, and after a decision consumed it while its
+   * resume starts. run() or the resume is then still in flight, and abort()
+   * unwinds it.
    *
    * The executor reads the pending approval from its conversation, which every
    * task on the session key shares. When the entry names another task (a task
    * stopped before its turn started, while a rehydrated approval waits on the
    * same chat), this task has not suspended on it: the processing branch runs,
-   * and that approval, its entry, its timer and its turn stay as they are.
+   * and that approval, its entry, its timer and its turn stay as they are. If
+   * that other task's entry is gone (its approval was just decided), this
+   * task still takes the waiting branch: cancelTurn skips, so the other task's
+   * turn is unharmed, but this task's session is released before its run
+   * unwinds (tracked in #2209).
    */
   private subscribeLifecycle(): void {
     this.lifecycle.on('transition', ev => {
@@ -2372,8 +2378,8 @@ export class AgentStateMachine extends EventEmitter {
         const pending = executor.pendingApproval
         const entry = pending ? this.approvalMap.get(pending.request_id) : undefined
         if (pending && (!entry || entry.taskId === ev.taskId)) {
-          // Waiting-approval branch: executor.run() has already returned (suspended).
-          // We must do ALL cleanup here — the finally block in run() will not re-fire.
+          // Waiting-approval branch (see the doc above): do ALL cleanup here —
+          // a suspended run()'s finally block will not re-fire.
           const reqId = pending.request_id
           if (entry?.timerId) clearTimeout(entry.timerId)
           this.approvalMap.delete(reqId)
@@ -2389,7 +2395,7 @@ export class AgentStateMachine extends EventEmitter {
           // turn. When another task owns it, cancelTurn skips and deletes
           // nothing.
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
-          executor.abort() // defensive; no-op while suspended
+          executor.abort() // no-op while suspended; unwinds a run or resume still in flight
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return
         }
