@@ -15,13 +15,16 @@ import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
 import { initDb } from '../src/db.js'
-import { resolveEffectiveUserAccessPolicy } from '../src/services/access/userAccessRuntimePolicy.js'
-import { issueExternalUserSession } from '../src/services/auth/externalSessionIssuance.js'
-import { setTeamAgents } from '../src/services/directory/agentAccess.js'
-import { addMemberToTeam, softDeleteMember } from '../src/services/directory/membership.js'
-import { createTeamForUser } from '../src/services/directory/teams.js'
+import { softDeleteMember } from '../src/services/directory/membership.js'
 import { signRpcAccessToken, verifyRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
-import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
+import { seedControlAdmin } from './fixtures/contextAllowlist.js'
+import {
+  ALL_UNION_HOSTS,
+  REACHED_UNION_HOSTS,
+  UNION_HOSTS,
+  issueV1Session,
+  seedTeamUnionUser,
+} from './fixtures/teamUnionUser.js'
 import { hostObject } from './helpers/fakeOperationalGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
@@ -58,17 +61,6 @@ function databaseUrl(baseUrl: string, database: string): string {
   return url.toString()
 }
 
-const HOSTS = {
-  direct: 'host-direct',
-  teamA: 'host-team-a',
-  teamB: 'host-team-b',
-  bothTeams: 'host-both-teams',
-  formerTeam: 'host-former-team',
-  none: 'host-none',
-} as const
-const ALL_HOSTS = Object.values(HOSTS)
-const REACHED = new Set<string>([HOSTS.direct, HOSTS.teamA, HOSTS.teamB, HOSTS.bothTeams])
-
 describeRealPostgres('Host access through any team (real Postgres)', () => {
   const database = `control_api_host_union_${randomUUID().replace(/-/g, '')}`
   const kube = new TemporaryKubernetesApi()
@@ -86,7 +78,7 @@ describeRealPostgres('Host access through any team (real Postgres)', () => {
     await initDb({ connect: () => dbPool.connect() })
     operator = await seedControlAdmin(db())
     await kube.start()
-    for (const name of ALL_HOSTS) kube.put('hosts', config.hostsNamespace, hostObject(name))
+    for (const name of ALL_UNION_HOSTS) kube.put('hosts', config.hostsNamespace, hostObject(name))
     app = createApp(gatewayTo(kube))
   }, 120_000)
 
@@ -110,26 +102,7 @@ describeRealPostgres('Host access through any team (real Postgres)', () => {
 
   const db = (): DbClient => ({ query: (text, values) => dbPool.query(text, values) })
 
-  /** A user active in teams A and B and removed from team C, with one direct grant. */
-  async function seedUser() {
-    const userId = await seedActiveMember(db(), { agents: [HOSTS.direct] })
-    const owner = await seedActiveMember(db(), {})
-    const team = async (hosts: string[]) => {
-      const { id } = await createTeamForUser(owner, `team-${randomUUID()}`)
-      await addMemberToTeam(id, userId, operator)
-      await setTeamAgents(id, hosts, operator)
-      return id
-    }
-    const teamA = await team([HOSTS.teamA, HOSTS.bothTeams])
-    const teamB = await team([HOSTS.teamB, HOSTS.bothTeams])
-    const teamC = await team([HOSTS.formerTeam])
-    await softDeleteMember(teamC, userId, operator)
-    const { rows } = await dbPool.query<{ email: string }>(
-      'SELECT email FROM users WHERE id = $1',
-      [userId]
-    )
-    return { userId, email: rows[0]!.email, teamA, teamB, teamC }
-  }
+  const seedUser = () => seedTeamUnionUser(db(), operator)
 
   /** The RPC token `POST /external/rpc/token` issues to a V1 session of `teamId`. */
   async function mintAs(
@@ -137,17 +110,7 @@ describeRealPostgres('Host access through any team (real Postgres)', () => {
     teamId: string | null,
     hostRef: string
   ): Promise<string> {
-    const { token: session } = await issueExternalUserSession(
-      {
-        contract: 'v1',
-        userId: user.userId,
-        email: user.email,
-        teamId,
-        role: 'member',
-        authenticationMethods: ['pwd'],
-      },
-      { policy: await resolveEffectiveUserAccessPolicy() }
-    )
+    const session = await issueV1Session(user, teamId)
     const response = await request(app)
       .post('/api/v1/external/rpc/token')
       .set({
@@ -184,8 +147,8 @@ describeRealPostgres('Host access through any team (real Postgres)', () => {
     '%s keeps a Host of two teams when the user leaves the team of their session, and denies it when they leave both',
     async method => {
       const user = await seedUser()
-      const rpcToken = await mintAs(user, user.teamA, HOSTS.bothTeams)
-      const answer = () => resolve(method, user.userId, HOSTS.bothTeams, rpcToken)
+      const rpcToken = await mintAs(user, user.teamA, UNION_HOSTS.bothTeams)
+      const answer = () => resolve(method, user.userId, UNION_HOSTS.bothTeams, rpcToken)
 
       expect(await answer()).toEqual({ status: 200, reason: undefined })
       await softDeleteMember(user.teamA, user.userId, operator)
@@ -198,10 +161,10 @@ describeRealPostgres('Host access through any team (real Postgres)', () => {
   it('authorizes every Host a V1 session can get a token for', async () => {
     const user = await seedUser()
     for (const [teamId, hostRef] of [
-      [user.teamA, HOSTS.teamA],
-      [user.teamA, HOSTS.direct],
-      [user.teamB, HOSTS.teamB],
-      [null, HOSTS.direct],
+      [user.teamA, UNION_HOSTS.teamA],
+      [user.teamA, UNION_HOSTS.direct],
+      [user.teamB, UNION_HOSTS.teamB],
+      [null, UNION_HOSTS.direct],
     ] as const) {
       const rpcToken = await mintAs(user, teamId, hostRef)
       expect(await resolve('GET', user.userId, hostRef, rpcToken)).toEqual({
@@ -222,18 +185,18 @@ describeRealPostgres('Host access through any team (real Postgres)', () => {
         accessScope: tokenTeam ? 'team' : 'user',
         teamId: tokenTeam ? user[tokenTeam] : null,
         scopes: ['host:message:invoke'],
-        hostRefs: ALL_HOSTS,
+        hostRefs: ALL_UNION_HOSTS,
         jti: randomUUID(),
       })
       const answers: Record<string, unknown> = {}
-      for (const hostRef of ALL_HOSTS) {
+      for (const hostRef of ALL_UNION_HOSTS) {
         answers[hostRef] = await resolve('GET', user.userId, hostRef, rpcToken)
       }
       expect(answers).toEqual(
         Object.fromEntries(
-          ALL_HOSTS.map(hostRef => [
+          ALL_UNION_HOSTS.map(hostRef => [
             hostRef,
-            REACHED.has(hostRef)
+            REACHED_UNION_HOSTS.includes(hostRef)
               ? { status: 200, reason: undefined }
               : { status: 403, reason: 'directory_grant_missing' },
           ])

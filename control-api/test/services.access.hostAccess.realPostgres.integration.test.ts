@@ -1,11 +1,10 @@
 /**
  * The Host access query against a real Postgres: the reference model's cases
  * and generated states, and the equivalence of its `allowed` with the query
- * the OAuth broker used before it.
+ * the OAuth broker used before it. And the query that lists every Host of a
+ * user, against both the model and the per-Host answer.
  *
- * States are written in a transaction that is always rolled back. Memberships
- * are inserted with an explicit `created_at`, which no production writer
- * accepts; users are retired by the production writer.
+ * States are written in a transaction that is always rolled back.
  *
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \
  *     test/services.access.hostAccess.realPostgres.integration.test.ts
@@ -17,20 +16,23 @@ import { Pool } from 'pg'
 import type { DbClient } from '../src/db.js'
 import { initDb } from '../src/db.js'
 import {
+  HOSTS_OF_USER_SQL,
   HOST_ACCESS_SQL,
   isHostAccessAllowed,
   resolveHostAccess,
 } from '../src/services/access/hostAccess.js'
-import { retireDesktopUserInTransaction } from '../src/services/directory/users.js'
 import { seedControlAdmin } from './fixtures/contextAllowlist.js'
 import {
+  HOSTS,
   HOST_ACCESS_CASES,
   type HostAccessState,
   hostAccessQueryResult,
   hostAccessQuestions,
   hostAccessStateArb,
   referenceHostAccess,
+  referenceHostsOf,
 } from './fixtures/hostAccessModel.js'
+import { writeHostAccessState } from './helpers/hostAccessRows.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -106,48 +108,6 @@ describeRealPostgres('Host access query (real Postgres)', () => {
     }
   })
 
-  async function write(db: DbClient, state: HostAccessState): Promise<void> {
-    for (const user of state.users) {
-      await db.query('INSERT INTO users (id, email) VALUES ($1, $2)', [
-        user.id,
-        `${user.id}@example.test`,
-      ])
-    }
-    for (const teamId of state.teams) {
-      await db.query('INSERT INTO teams (id, name) VALUES ($1, $2)', [teamId, teamId])
-    }
-    for (const m of state.memberships) {
-      await db.query(
-        `INSERT INTO team_members (team_id, user_id, role, status, created_at)
-         VALUES ($1, $2, 'member', $3,
-                 TIMESTAMPTZ '2026-01-01T00:00:00Z' + $4::bigint * INTERVAL '1 microsecond')`,
-        [m.teamId, m.userId, m.status, m.joinedAtUs]
-      )
-    }
-    for (const grant of state.userAgents) {
-      await db.query('INSERT INTO user_agents (user_id, agent_name) VALUES ($1, $2)', [
-        grant.userId,
-        grant.agentName,
-      ])
-    }
-    for (const grant of state.teamAgents) {
-      await db.query('INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)', [
-        grant.teamId,
-        grant.agentName,
-      ])
-    }
-    for (const user of state.users.filter(u => u.lifecycle === 'retired')) {
-      await retireDesktopUserInTransaction(db, {
-        actor: { kind: 'control_admin', controlAdminId: operator },
-        userId: user.id,
-        reason: 'host access real-pg',
-        idempotencyKey: `retire-${user.id}`,
-        requestId: null,
-        retainWithoutLinkHistory: true,
-      })
-    }
-  }
-
   async function withState(
     state: HostAccessState,
     work: (db: DbClient) => Promise<void>
@@ -161,7 +121,7 @@ describeRealPostgres('Host access query (real Postgres)', () => {
         'SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = off'
       )
       const db: DbClient = { query: (text, values) => client.query(text, values) }
-      await write(db, state)
+      await writeHostAccessState(db, state, operator)
       await work(db)
     } finally {
       await client.query('ROLLBACK')
@@ -191,6 +151,36 @@ describeRealPostgres('Host access query (real Postgres)', () => {
       }),
       { numRuns: 200 }
     )
+  }, 120_000)
+
+  it('lists exactly the Hosts that the per-Host access allows', async () => {
+    let listed = 0
+    let omitted = 0
+    await fc.assert(
+      fc.asyncProperty(hostAccessStateArb, async state => {
+        await withState(state, async db => {
+          const userIds = new Set(hostAccessQuestions(state).map(({ userId }) => userId))
+          for (const userId of [...userIds].flatMap(id => [id, id.toUpperCase()])) {
+            const result = await db.query(HOSTS_OF_USER_SQL, [userId])
+            const hosts = result.rows.map(row => (row as { agent_name: string }).agent_name).sort()
+            expect(hosts).toEqual([...referenceHostsOf(state, userId)].sort())
+
+            const allowed: string[] = []
+            for (const hostRef of HOSTS) {
+              if (isHostAccessAllowed(await resolveHostAccess(db, userId, hostRef))) {
+                allowed.push(hostRef)
+              }
+            }
+            expect(hosts).toEqual(allowed.sort())
+            listed += hosts.length
+            omitted += HOSTS.length - hosts.length
+          }
+        })
+      }),
+      { numRuns: 200 }
+    )
+    expect(listed).toBeGreaterThan(0)
+    expect(omitted).toBeGreaterThan(0)
   }, 120_000)
 
   it('allows exactly whom the former broker query allowed', async () => {

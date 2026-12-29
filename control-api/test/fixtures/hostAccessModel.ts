@@ -74,6 +74,17 @@ export function referenceHostAccess(
   }
 }
 
+/** Every Host of `state` that `userId` enters. */
+export function referenceHostsOf(state: HostAccessState, userId: string): Set<string> {
+  const granted = [...state.userAgents, ...state.teamAgents].map(grant => grant.agentName)
+  return new Set(
+    granted.filter(hostRef => {
+      const access = referenceHostAccess(state, userId, hostRef)
+      return access.direct || access.teams.length > 0
+    })
+  )
+}
+
 /** What the Host access query returns over `state`, as the driver delivers it. */
 export function hostAccessQueryResult(
   state: HostAccessState,
