@@ -1,34 +1,19 @@
 import { NextRequest } from 'next/server'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { verifyControlAdminInvitationCsrfToken } from '@lib/controlAdminCsrf'
+import { invitationRefusal } from '@lib/controlAdminInvitationErrors'
+import type { InvitationFieldName } from '@lib/controlAdminInvitationErrors.types'
 import { completeControlAdminInvitationServer } from '@lib/controlAdminPublicServerApi'
 import { sameOriginRedirect } from '@lib/sameOriginRedirect'
 
 type InvitationErrorOptions = {
-  field?: string
+  field?: InvitationFieldName | null
   separateDesktopPassword?: boolean
   username?: string
 }
 
-function fieldForErrorMessage(message: string): string | undefined {
-  const normalizedMessage = message.toLowerCase()
-  if (normalizedMessage.includes('username')) return 'username'
-  if (normalizedMessage.includes('desktop app password and confirmation')) {
-    return 'confirmMemberPassword'
-  }
-  if (normalizedMessage.includes('desktop app password')) return 'memberPassword'
-  if (normalizedMessage.includes('password and confirmation')) return 'confirmPassword'
-  if (normalizedMessage.includes('confirm your password')) return 'confirmPassword'
-  if (normalizedMessage.includes('password must')) return 'password'
-  return undefined
-}
-
-function invitationPath(
-  token: string,
-  error: string,
-  options: InvitationErrorOptions = {}
-): string {
-  const searchParams = new URLSearchParams({ error })
+function invitationPath(token: string, code: string, options: InvitationErrorOptions = {}): string {
+  const searchParams = new URLSearchParams({ error: code })
   if (options.field) searchParams.set('field', options.field)
   if (options.username) searchParams.set('username', options.username)
   if (options.separateDesktopPassword) searchParams.set('separateDesktopPassword', 'true')
@@ -58,48 +43,38 @@ export async function POST(req: NextRequest, context: { params: Promise<{ token?
   const useSameMemberPassword =
     requestedSameMemberPassword || (!memberPassword && !confirmMemberPassword)
   const csrfToken = String(formData.get('csrfToken') || '')
-  const formErrorPath = (message: string, field?: string) =>
-    invitationPath(token, message, {
-      field: field || fieldForErrorMessage(message),
+  const formErrorPath = (code: string, field?: InvitationFieldName | null) =>
+    invitationPath(token, code, {
+      field,
       separateDesktopPassword: !useSameMemberPassword,
       username,
     })
 
   if (!token) {
-    return sameOriginRedirect(invitationPath(token, 'Invitation token is missing.'))
+    return sameOriginRedirect(invitationPath(token, 'token_missing'))
   }
   if (!verifyControlAdminInvitationCsrfToken(token, csrfToken)) {
-    return sameOriginRedirect(
-      invitationPath(token, 'Invitation form expired. Reopen the invitation link.')
-    )
+    return sameOriginRedirect(invitationPath(token, 'form_expired'))
   }
   if (!email || !username || !password || !confirmPassword) {
-    if (!username) return sameOriginRedirect(formErrorPath('Username is required.', 'username'))
-    if (!password) return sameOriginRedirect(formErrorPath('Password is required.', 'password'))
+    if (!username) return sameOriginRedirect(formErrorPath('username_required', 'username'))
+    if (!password) return sameOriginRedirect(formErrorPath('password_required', 'password'))
     if (!confirmPassword) {
-      return sameOriginRedirect(formErrorPath('Confirm your password.', 'confirmPassword'))
+      return sameOriginRedirect(formErrorPath('password_confirmation_required', 'confirmPassword'))
     }
-    return sameOriginRedirect(formErrorPath('All fields are required.'))
+    return sameOriginRedirect(formErrorPath('fields_required'))
   }
   if (password.length < 8 || password.length > 256) {
-    return sameOriginRedirect(
-      formErrorPath('Password must be between 8 and 256 characters.', 'password')
-    )
+    return sameOriginRedirect(formErrorPath('invalid_password', 'password'))
   }
   if (password !== confirmPassword) {
-    return sameOriginRedirect(
-      formErrorPath('Password and confirmation must match.', 'confirmPassword')
-    )
+    return sameOriginRedirect(formErrorPath('password_mismatch', 'confirmPassword'))
   }
   if (!useSameMemberPassword && (memberPassword.length < 8 || memberPassword.length > 256)) {
-    return sameOriginRedirect(
-      formErrorPath('Desktop App password must be between 8 and 256 characters.', 'memberPassword')
-    )
+    return sameOriginRedirect(formErrorPath('invalid_member_password', 'memberPassword'))
   }
   if (!useSameMemberPassword && memberPassword !== confirmMemberPassword) {
-    return sameOriginRedirect(
-      formErrorPath('Desktop App password and confirmation must match.', 'confirmMemberPassword')
-    )
+    return sameOriginRedirect(formErrorPath('member_password_mismatch', 'confirmMemberPassword'))
   }
 
   try {
@@ -113,7 +88,7 @@ export async function POST(req: NextRequest, context: { params: Promise<{ token?
     })
     return sameOriginRedirect(setupCompletePath(response.login.username))
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Failed to complete admin setup'
-    return sameOriginRedirect(formErrorPath(message))
+    const { code, field } = invitationRefusal(error)
+    return sameOriginRedirect(formErrorPath(code, field))
   }
 }
