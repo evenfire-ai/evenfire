@@ -17,15 +17,12 @@ import type { DbClient } from '../src/db.js'
 import { initDb, withTransaction } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createRpcAccessUsersRouter } from '../src/routes/rpc-access/users.js'
-import {
-  getTeamAgents,
-  getUserAgents,
-  setTeamAgents,
-} from '../src/services/directory/agentAccess.js'
-import { createTeamForUser, getCurrentTeam } from '../src/services/directory/teams.js'
+import { setTeamAgents } from '../src/services/directory/agentAccess.js'
+import { createTeamForUser } from '../src/services/directory/teams.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const testDb = vi.hoisted(() => ({ pool: undefined as import('pg').Pool | undefined }))
@@ -85,18 +82,12 @@ describeRealPostgres('direct-run binding of a team session (real Postgres)', () 
       teamIds.push(team.id)
     }
 
-    const gateway = {
-      listResource: async () => [{ metadata: { name: HOST }, spec: { enabled: true } }],
-    } as unknown as K8sGateway
+    const { gateway } = createFakeOperationalGateway({ objects: { hosts: [hostObject(HOST)] } })
     app = express()
     app.use(
-      createRpcAccessUsersRouter(gateway, {
+      createRpcAccessUsersRouter(gateway as unknown as K8sGateway, {
         bindingService: new DirectRunAttributionBindingService(withTransaction),
-        directory: {
-          getUserAgents: id => getUserAgents(id, db),
-          getCurrentTeam: (id, teamId) => getCurrentTeam(id, teamId, db),
-          getTeamAgents: teamId => getTeamAgents(teamId, db),
-        },
+        db,
         // Only a guard against a hung database: the default is a production latency budget.
         bindingBudgetMs: 20_000,
       })

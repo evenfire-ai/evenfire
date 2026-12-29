@@ -36,7 +36,7 @@ import type { RpcAccessClaims } from '../types.js'
 // margin (`upstreamTimeoutMs` plus 2 s), so each retry re-resolves; `jti` makes
 // every issued assertion distinct.
 
-const USER_ID = 'user-uuid-123'
+const USER_ID = '00000000-0000-4000-8000-000000000123'
 const HOST_URL = 'http://chatllm.mcp-host.svc.cluster.local:8080'
 const REQUESTS = ['req-a', 'req-b'] as const
 const EDGE_KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 })

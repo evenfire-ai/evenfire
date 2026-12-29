@@ -46,6 +46,8 @@ export class TemporaryKubernetesApi {
   private kubeconfigPath: string | null = null
   private origin: string | null = null
   readonly requests: RecordedRequest[] = []
+  /** When set, answers every read instead of the stored objects; it may never answer. */
+  answerReads: ((response: ServerResponse) => void) | null = null
 
   constructor() {
     this.server = createServer((request, response) => {
@@ -178,6 +180,10 @@ current-context: temporary
         continueToken: requestUrl.searchParams.get('continue'),
       })
     )
+    if (this.answerReads) {
+      this.answerReads(response)
+      return
+    }
     if (name) {
       const object = this.objects.get(`${namespace}/${plural}/${name}`)
       if (!object) {

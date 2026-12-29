@@ -4,7 +4,7 @@ import request from 'supertest'
 import { installControlApiJwtTestKeys } from '../../../scripts/testing/controlApiJwtTestKeys.js'
 import type { K8sGateway } from '../../src/k8s.js'
 import type { RpcAccessScope, RpcScope } from '../../src/profileTypes.js'
-import type { RpcHostAccessDirectory } from '../../src/services/access/rpcHostAccessAuthorizer.js'
+import { memberState } from './hostAccessModel.js'
 
 type FixtureInput = Readonly<{
   userId: string
@@ -26,33 +26,28 @@ function unexpectedCall(name: string): never {
 async function main(): Promise<void> {
   installControlApiJwtTestKeys()
   // Imported after the keys are installed: control-api reads its config when it loads.
-  const [{ createRpcAccessUsersRouter }, { signRpcAccessToken }] = await Promise.all([
+  const [
+    { createRpcAccessUsersRouter },
+    { signRpcAccessToken },
+    { hostAccessDb },
+    { createFakeOperationalGateway, hostObject },
+  ] = await Promise.all([
     import('../../src/routes/rpc-access/users.js'),
     import('../../src/utils/auth/rpcAuthToken.js'),
+    import('../helpers/hostAccessDb.js'),
+    import('../helpers/fakeOperationalGateway.js'),
   ])
   const input = JSON.parse(process.argv[2] ?? '') as FixtureInput
 
-  // The user holds a direct directory grant for the Host, so the team lookups are never reached.
-  const directory: RpcHostAccessDirectory = {
-    getUserAgents: async userId => {
-      if (userId !== input.userId) unexpectedCall(`getUserAgents(${userId})`)
-      return { userId, agentNames: [input.hostRef] }
-    },
-    getCurrentTeam: async () => unexpectedCall('getCurrentTeam'),
-    getTeamAgents: async () => unexpectedCall('getTeamAgents'),
-  }
-  const gateway = {
-    listResource: async () => [{ metadata: { name: input.hostRef }, spec: { enabled: true } }],
-    getResource: async () => unexpectedCall('getResource'),
-    createResource: async () => unexpectedCall('createResource'),
-    updateResource: async () => unexpectedCall('updateResource'),
-    deleteResource: async () => unexpectedCall('deleteResource'),
-  }
+  const db = hostAccessDb(memberState(input.userId, { direct: [input.hostRef] }))
+  const { gateway } = createFakeOperationalGateway({
+    objects: { hosts: [hostObject(input.hostRef)] },
+  })
   const app = express()
   app.use(
     createRpcAccessUsersRouter(gateway as unknown as K8sGateway, {
       bindingService: { bind: async () => unexpectedCall('bindingService.bind') },
-      directory,
+      db,
     })
   )
 

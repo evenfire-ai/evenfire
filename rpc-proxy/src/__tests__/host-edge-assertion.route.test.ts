@@ -44,7 +44,7 @@ import { refreshV1HostConnection } from '../services/mcpProxyService.js'
 const authTokenMock = vi.hoisted(() => ({ verifyRpcToken: vi.fn() }))
 vi.mock('../authToken.js', () => authTokenMock)
 
-const USER_ID = 'user-uuid-123'
+const USER_ID = '00000000-0000-4000-8000-000000000123'
 // The assertion the default control-api answer carries, signed per test with
 // `exp` far from now (see `signEdgeAssertion`), so a wake-and-hold retry reuses
 // it without a re-resolve.
@@ -844,12 +844,10 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
   ]
   // Run on REFRESH_ROWS: the other denials the shared re-resolve code maps.
   const SHARED_DENIAL_CASES: DenialCase[] = [
-    // Not written by the route, but reachable through the error handler: the
-    // `app.ts:304` fallthrough under version skew, or a Kubernetes 404 that
-    // `http/errorHandler.ts:46-67,217-248` forwards.
+    // Not written by the route: the `app.ts` 404 fallthrough under version skew.
     { label: 'control-api 404', answer: () => jsonResponse(404, { error: 'not found' }) },
     // Hardening: the authorizer returns the request's own userId
-    // (`rpcHostAccessAuthorizer.ts:43-44,80`).
+    // (`rpcHostAccessAuthorizer.ts`).
     {
       label: 'a userId mismatch',
       answer: () =>
@@ -892,7 +890,7 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
   })
 
   // Hardening within one deployment: the url comes from the hostRef and config
-  // (`rpcHostAccessAuthorizer.ts:82`).
+  // (`rpcHostAccessAuthorizer.ts`).
   it.each(REFRESH_ROWS)('$label: a re-resolve that moves the Host URL answers 502', async row => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
     controlApiHostAccessAnswer = firstResolveThen(() =>
@@ -1312,30 +1310,29 @@ function withoutKey(key: string): Record<string, unknown> {
 // Which of these answers control-api's host-access route can send (paths under
 // `control-api/src/`):
 // - Written by the route or its gates: a 401 without the service gate's mark
-//   from the caller-token checks (`middleware/rpcAccessAuth.ts:24,30,47,53`,
-//   `routes/rpc-access/users.ts:98`); the service gate's 401
+//   from the caller-token checks (`middleware/rpcAccessAuth.ts`,
+//   `issueV1HostEdgeAssertion` in `routes/rpc-access/users.ts`); the service gate's 401
 //   (`middleware/internalServiceAuth.ts`), which carries the
 //   `x-internal-service-auth-refusal` mark and is an unavailable authority (the
 //   two control-api producer stubs answer both 401s); the 403 with a reason
-//   (`users.ts:64-75`: `denyHostAccess` always sets
+//   (`denyHostAccess` in `users.ts` always sets
 //   `x-host-access-denial-reason`); the 403 without a reason
-//   (`rpcAccessAuth.ts:34,57`); 409 and 400 on POST only (`users.ts:312`,
-//   `:272`); 200 without an edge assertion, only from a control-api older than
-//   it.
+//   (`rpcAccessAuth.ts`); 409 and 400 on POST only (`users.ts`);
+//   200 without an edge assertion, only from a control-api older than it.
 // - Not written by the route, but reachable through the error handler, an
-//   intermediary or the transport: 500 (`next(error)` at `users.ts:252,329`);
-//   404 (the `app.ts:304` fallthrough under version skew, or a Kubernetes 404
-//   that `http/errorHandler.ts:46-67,217-248` forwards); a 401 without the mark
+//   intermediary or the transport: 500 (`next(error)` in `users.ts`);
+//   404 (the `app.ts` fallthrough under version skew; a Kubernetes 404 is the
+//   route's `host_missing`); a 401 without the mark
 //   as a forwarded Kubernetes 401; a 403 without a reason also as a forwarded
 //   Kubernetes RBAC 403; 429 as a forwarded Kubernetes 429;
 //   503 only from an intermediary, never from control-api on this path; timeout
-//   and network failure. See `app.ts:100-146`, `:174-289` and
-//   `errorHandler.ts:157-300`.
+//   and network failure. See `app.ts` and
+//   `clerumErrorHandler` in `http/errorHandler.ts`.
 // - Hardening, the route never writes it: GET 409, GET 400, 200 text/html,
-//   200 JSON null, 200 JSON [], 204, an invalid bindingStatus (`users.ts:306,325`
+//   200 JSON null, 200 JSON [], 204, an invalid bindingStatus (`users.ts`
 //   write only `recorded` and `unavailable`), and 200 for another user, without
-//   a url or for another hostRef (`services/access/rpcHostAccessAuthorizer.ts:
-//   44-46,77-84` returns the request's own userId and hostRef and always builds
+//   a url or for another hostRef (`services/access/rpcHostAccessAuthorizer.ts`
+//   returns the request's own userId and hostRef and always builds
 //   the url).
 const FAILURE_STUBS: FailureStub[] = [
   // 401 without the gate's mark: the caller-token checks or a forwarded
@@ -1376,28 +1373,28 @@ const FAILURE_STUBS: FailureStub[] = [
     POST: { kind: 'refusal', status: 401, body: { error: 'Unauthorized' } },
   },
   {
-    // Route-written (`users.ts:64-75`).
-    failure: '403 with the reason team_membership_missing',
+    // Route-written (`denyHostAccess` in `users.ts`).
+    failure: '403 with the reason directory_grant_missing',
     answer: () =>
       new Response(JSON.stringify({ error: 'Forbidden' }), {
         status: 403,
         headers: {
           'content-type': 'application/json',
-          'x-host-access-denial-reason': 'team_membership_missing',
+          'x-host-access-denial-reason': 'directory_grant_missing',
         },
       }),
     GET: { kind: 'denied', code: 'host_access_revoked' },
     POST: { kind: 'denied', code: 'host_access_revoked' },
   },
   {
-    // Route-written (`rpcAccessAuth.ts:34,57`), or a forwarded Kubernetes RBAC 403.
+    // Route-written (`rpcAccessAuth.ts`), or a forwarded Kubernetes RBAC 403.
     failure: '403 without a reason',
     answer: () => jsonResponse(403, { error: 'Forbidden' }),
     GET: DENIED,
     POST: DENIED,
   },
   {
-    // Not route-written: the `app.ts:304` fallthrough under skew, or a forwarded Kubernetes 404.
+    // Not route-written: the `app.ts` fallthrough under skew.
     failure: '404',
     answer: () => jsonResponse(404, { error: 'not found' }),
     GET: DENIED,

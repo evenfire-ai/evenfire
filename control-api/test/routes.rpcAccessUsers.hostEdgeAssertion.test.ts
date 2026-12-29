@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import jwt from 'jsonwebtoken'
 import request from 'supertest'
@@ -14,6 +14,9 @@ import type { K8sGateway } from '../src/k8s.js'
 import { createRpcAccessUsersRouter } from '../src/routes/rpc-access/users.js'
 import { DirectRunBindingConflictError } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { signRpcAccessToken, verifyRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import { type HostAccessState, memberState } from './fixtures/hostAccessModel.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
+import { hostAccessDb } from './helpers/hostAccessDb.js'
 
 /**
  * Host edge assertion issuance on the V1 Host access route. Every request goes through the
@@ -21,15 +24,6 @@ import { signRpcAccessToken, verifyRpcAccessToken } from '../src/utils/auth/rpcA
  * decoded the way the Host verifies it: the RPC public key, RS256 only, the edge audience and
  * the RPC issuer, plus the JWS header type, then the shared claim validator.
  */
-
-const directory = vi.hoisted(() => ({
-  getUserAgents: vi.fn(),
-  getUserContexts: vi.fn(),
-  getCurrentTeam: vi.fn(),
-  getTeamAgents: vi.fn(),
-}))
-
-vi.mock('../src/services/directory/index.js', () => directory)
 
 type SigningClaims = Parameters<typeof signRpcAccessToken>[0]
 
@@ -60,14 +54,13 @@ function token(claims: Partial<SigningClaims> = {}, ttlSeconds?: number): string
   )
 }
 
-function buildApp() {
-  const gateway = {
-    listResource: vi.fn(async () => [{ metadata: { name: HOST_REF }, spec: { enabled: true } }]),
-    getResource: vi.fn(),
-    createResource: vi.fn(),
-    updateResource: vi.fn(),
-    deleteResource: vi.fn(),
-  }
+const ENTITLED = memberState(USER_ID, { direct: [HOST_REF], teams: { [TEAM_ID]: [HOST_REF] } })
+
+function buildApp(access: HostAccessState = ENTITLED) {
+  const { gateway, calls: gatewayCalls } = createFakeOperationalGateway({
+    objects: { hosts: [hostObject(HOST_REF)] },
+  })
+  const db = { query: vi.fn(hostAccessDb(access).query) }
   const bindingService = {
     bind: vi.fn(async (input: { runId: string }) => ({
       runId: input.runId,
@@ -76,8 +69,8 @@ function buildApp() {
     })),
   }
   const app = express()
-  app.use(createRpcAccessUsersRouter(gateway as unknown as K8sGateway, { bindingService }))
-  return { app, gateway, bindingService }
+  app.use(createRpcAccessUsersRouter(gateway as unknown as K8sGateway, { bindingService, db }))
+  return { app, db, gatewayCalls, bindingService }
 }
 
 function hostPath(userId = USER_ID, hostRef = HOST_REF) {
@@ -95,30 +88,13 @@ function verifyAsHost(assertion: string): jwt.JwtPayload {
   }) as jwt.JwtPayload
 }
 
-beforeEach(() => {
-  vi.clearAllMocks()
-  directory.getUserAgents.mockImplementation(async (userId: string) => ({
-    userId,
-    agentNames: [HOST_REF],
-  }))
-  directory.getCurrentTeam.mockImplementation(async (_userId: string, teamId: string) => ({
-    id: teamId,
-    name: 'Team',
-    role: 'member',
-  }))
-  directory.getTeamAgents.mockImplementation(async (teamId: string) => ({
-    teamId,
-    agentNames: [HOST_REF],
-  }))
-})
-
 afterEach(() => {
   vi.useRealTimers()
 })
 
 describe('V1 Host access route issues a Host edge assertion', () => {
   it('returns the connection and an assertion whose claims come from the verified token and the authorized Host, without the team of the token', async () => {
-    const { app, gateway } = buildApp()
+    const { app, db, gatewayCalls } = buildApp()
     const rpcToken = token()
     const verified = verifyRpcAccessToken(rpcToken)!
 
@@ -150,12 +126,12 @@ describe('V1 Host access route issues a Host edge assertion', () => {
     })
     // Witnesses: the token named a team, and the route authorized the request once.
     expect(verified.teamId).toBe(TEAM_ID)
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
-    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
+    expect(gatewayCalls).toHaveLength(1)
   })
 
   it('round-trips a route-issued assertion through the Host verifier and the shared validator', async () => {
-    const { app } = buildApp()
+    const { app, db } = buildApp()
     const response = await request(app)
       .get(hostPath())
       .set('x-rpc-access-token', token())
@@ -176,7 +152,7 @@ describe('V1 Host access route issues a Host edge assertion', () => {
         Math.floor(Date.now() / 1000)
       )
     ).toEqual({ ok: true })
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
   })
 
   it('refuses a route-issued assertion on a Host clock more than 5 seconds behind the issuer', async () => {
@@ -204,7 +180,7 @@ describe('V1 Host access route issues a Host edge assertion', () => {
   })
 
   it('bounds the lifetime by the RPC token expiry and otherwise by 300 seconds', async () => {
-    const { app } = buildApp()
+    const { app, db } = buildApp()
     const shortToken = token({}, 60)
     const short = await request(app)
       .get(hostPath())
@@ -220,21 +196,21 @@ describe('V1 Host access route issues a Host edge assertion', () => {
       .expect(200)
     const longPayload = verifyAsHost(long.body.edgeAssertion)
     expect(longPayload.exp! - longPayload.iat!).toBe(300)
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(2)
+    expect(db.query).toHaveBeenCalledTimes(2)
   })
 
   it('carries a null team for a user-scoped token', async () => {
-    const { app } = buildApp()
+    const { app, db } = buildApp()
     const response = await request(app)
       .get(hostPath())
       .set('x-rpc-access-token', token({ accessScope: 'user', teamId: null }))
       .expect(200)
     expect(verifyAsHost(response.body.edgeAssertion).teamId).toBeNull()
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
   })
 
   it('copies only the verified token scopes, in token order', async () => {
-    const { app } = buildApp()
+    const { app, db } = buildApp()
     const rpcToken = token({
       scopes: ['host:session:read', 'not-a-scope', 'host:status:read'] as never,
     })
@@ -246,11 +222,11 @@ describe('V1 Host access route issues a Host edge assertion', () => {
       'host:session:read',
       'host:status:read',
     ])
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
   })
 
   it('takes no claim from request input that authorization did not check', async () => {
-    const { app } = buildApp()
+    const { app, db } = buildApp()
     const response = await request(app)
       .get(`${hostPath()}?sub=${OTHER_USER_ID}&teamId=other-team&scopes=host:model:write`)
       .set('x-rpc-access-token', token({ scopes: ['host:status:read'] }))
@@ -264,7 +240,7 @@ describe('V1 Host access route issues a Host edge assertion', () => {
       scopes: ['host:status:read'],
       host: `${config.hostsNamespace}/${HOST_REF}`,
     })
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
   })
 
   it.each([
@@ -288,14 +264,12 @@ describe('V1 Host access route issues a Host edge assertion', () => {
   })
 
   it('issues no assertion when the directory grant is missing', async () => {
-    directory.getUserAgents.mockResolvedValue({ userId: USER_ID, agentNames: [] })
-    directory.getTeamAgents.mockResolvedValue({ teamId: TEAM_ID, agentNames: [] })
-    const { app } = buildApp()
+    const { app, db } = buildApp(memberState(USER_ID, { teams: { [TEAM_ID]: [] } }))
     const denied = await request(app).get(hostPath()).set('x-rpc-access-token', token()).expect(403)
     expect(denied.body).toEqual({ error: 'Forbidden' })
     expect(denied.body).not.toHaveProperty('edgeAssertion')
     expect(denied.headers['x-host-access-denial-reason']).toBe('directory_grant_missing')
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -353,36 +327,37 @@ describe('V1 Host access route (POST, direct-run binding) issues a Host edge ass
 describe('V1 Host access route refuses to sign when the RPC token ends in the second of issue', () => {
   // The middleware verifies the token while it is still valid; the clock then reaches its
   // expiry during authorization, so no lifetime remains for the assertion.
-  function expireDuringAuthorization(rpcToken: string) {
+  function expireDuringAuthorization(db: ReturnType<typeof buildApp>['db'], rpcToken: string) {
     const exp = verifyRpcAccessToken(rpcToken)!.exp
-    directory.getUserAgents.mockImplementation(async (userId: string) => {
+    const answer = hostAccessDb(ENTITLED).query
+    db.query.mockImplementation(async (text, values) => {
       vi.setSystemTime(exp * 1000)
-      return { userId, agentNames: [HOST_REF] }
+      return answer(text, values)
     })
   }
 
   it('answers GET with 401 Unauthorized', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(Date.UTC(2026, 10, 21, 12, 0, 0, 0))
-    const { app, gateway } = buildApp()
+    const { app, db, gatewayCalls } = buildApp()
     const rpcToken = token({}, 1)
-    expireDuringAuthorization(rpcToken)
+    expireDuringAuthorization(db, rpcToken)
 
     const response = await request(app).get(hostPath()).set('x-rpc-access-token', rpcToken)
 
     expect(response.status).toBe(401)
     expect(response.body).toEqual({ error: 'Unauthorized' })
     // Witness: authorization ran to the end before the refusal.
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
-    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
+    expect(gatewayCalls).toHaveLength(1)
   })
 
   it('answers POST with 401 Unauthorized and records no binding', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(Date.UTC(2026, 10, 21, 12, 0, 0, 0))
-    const { app, gateway, bindingService } = buildApp()
+    const { app, db, gatewayCalls, bindingService } = buildApp()
     const rpcToken = token({}, 1)
-    expireDuringAuthorization(rpcToken)
+    expireDuringAuthorization(db, rpcToken)
 
     const response = await request(app)
       .post(hostPath())
@@ -391,8 +366,8 @@ describe('V1 Host access route refuses to sign when the RPC token ends in the se
 
     expect(response.status).toBe(401)
     expect(response.body).toEqual({ error: 'Unauthorized' })
-    expect(directory.getUserAgents).toHaveBeenCalledTimes(1)
-    expect(gateway.listResource).toHaveBeenCalledTimes(1)
+    expect(db.query).toHaveBeenCalledTimes(1)
+    expect(gatewayCalls).toHaveLength(1)
     expect(bindingService.bind).not.toHaveBeenCalled()
   })
 })

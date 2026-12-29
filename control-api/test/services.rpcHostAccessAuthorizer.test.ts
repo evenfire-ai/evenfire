@@ -1,204 +1,182 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import fc from 'fast-check'
+import { config } from '../src/config.js'
+import type { DbClient } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import type { RpcAccessClaims } from '../src/profileTypes.js'
+import { isHostAccessAllowed } from '../src/services/access/hostAccess.js'
 import { authorizeRpcHostAccess } from '../src/services/access/rpcHostAccessAuthorizer.js'
 import { signRpcAccessToken, verifyRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import {
+  HOSTS,
+  hostAccessQuestions,
+  hostAccessStateArb,
+  memberState,
+  referenceHostAccess,
+} from './fixtures/hostAccessModel.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
+import { hostAccessDb } from './helpers/hostAccessDb.js'
+import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
+import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
 
-const CLAIMS: RpcAccessClaims = {
-  sub: 'user-1',
-  typ: 'user',
-  accessScope: 'team',
-  teamId: 'team-1',
-  scopes: ['host:message:invoke'],
-  hostRefs: ['host-a'],
-  jti: 'jti-1',
-  iat: 1,
-  exp: 9999999999,
-  role: 'member',
+const USER = '00000000-0000-4000-8000-000000000001'
+const OTHER_USER = '00000000-0000-4000-8000-000000000009'
+const TEAM = '00000000-0000-4000-8000-000000000002'
+
+/** The claims control-api reads back from a token it signed. */
+function issuedClaims(
+  hostRefs: string[],
+  { sub = USER, teamId = TEAM }: { sub?: string; teamId?: string | null } = {}
+): RpcAccessClaims {
+  const claims = verifyRpcAccessToken(
+    signRpcAccessToken({
+      sub,
+      typ: 'user',
+      accessScope: teamId ? 'team' : 'user',
+      teamId,
+      scopes: ['host:message:invoke'],
+      hostRefs,
+      jti: 'rpc-token-jti',
+    })
+  )
+  if (!claims) throw new Error('Control API rejected its own signed RPC token')
+  return claims
 }
 
-function dependencies(
-  options: {
-    userAgents?: string[]
-    teamAgents?: string[]
-    activeTeam?: boolean
-    hosts?: Array<{ metadata: { name: string }; spec?: { enabled?: boolean } }>
-  } = {}
-) {
-  const gateway = {
-    listResource: vi.fn(async () =>
-      options.hosts === undefined
-        ? [{ metadata: { name: 'host-a' }, spec: { enabled: true } }]
-        : options.hosts
-    ),
-  } as unknown as K8sGateway
-  const directory = {
-    getUserAgents: vi.fn(async (userId: string) => ({
-      userId,
-      agentNames: options.userAgents ?? ['host-a'],
-    })),
-    getCurrentTeam: vi.fn(async (userId: string, teamId: string) =>
-      options.activeTeam === false ? null : { id: teamId, name: 'Team', role: 'member', userId }
-    ),
-    getTeamAgents: vi.fn(async (teamId: string) => ({
-      teamId,
-      agentNames: options.teamAgents ?? [],
-    })),
-  }
-  return { gateway, directory }
+function countingDb(state: Parameters<typeof hostAccessDb>[0]) {
+  return { query: vi.fn(hostAccessDb(state).query) }
 }
 
 describe('authorizeRpcHostAccess', () => {
-  function issuedClaims(hostRefs: string[]): RpcAccessClaims {
-    const token = signRpcAccessToken({
-      sub: CLAIMS.sub,
-      typ: CLAIMS.typ,
-      teamId: CLAIMS.teamId,
-      role: CLAIMS.role,
-      scopes: CLAIMS.scopes,
-      hostRefs,
-      jti: `issued-${hostRefs.join('-') || 'empty'}`,
+  const kube = new TemporaryKubernetesApi()
+  let gateway: K8sGateway
+
+  beforeAll(async () => {
+    await kube.start()
+    kube.put('hosts', config.hostsNamespace, hostObject('host-a'))
+    kube.put('hosts', config.hostsNamespace, hostObject('host-b'))
+    kube.put('hosts', config.hostsNamespace, hostObject('host-off', { enabled: false }))
+    kube.put('hosts', config.hostsNamespace, {
+      ...hostObject('host-unset'),
+      spec: {},
     })
-    const verified = verifyRpcAccessToken(token)
-    if (!verified) throw new Error('Control API rejected its own signed RPC token')
-    return verified
-  }
+    gateway = gatewayTo(kube)
+  })
 
-  it('intersects signed Host refs with live direct grants across grants and revocation', async () => {
-    const hosts = [
-      { metadata: { name: 'host-a' }, spec: { enabled: true } },
-      { metadata: { name: 'host-b' }, spec: { enabled: true } },
-    ]
-    const tokenA = issuedClaims(['host-a'])
-    const liveBoth = dependencies({ userAgents: ['host-a', 'host-b'], hosts })
-    await expect(
-      authorizeRpcHostAccess(liveBoth.gateway, tokenA, 'user-1', 'host-a', liveBoth.directory)
-    ).resolves.toMatchObject({ authorized: true })
-    await expect(
-      authorizeRpcHostAccess(liveBoth.gateway, tokenA, 'user-1', 'host-b', liveBoth.directory)
-    ).resolves.toEqual({ authorized: false, reason: 'host_claim_missing' })
+  afterAll(() => kube.close())
 
+  beforeEach(() => {
+    kube.requests.length = 0
+  })
+
+  const authorize = (
+    claims: RpcAccessClaims,
+    hostRef: string,
+    db: Pick<DbClient, 'query'>,
+    userId = USER
+  ) => authorizeRpcHostAccess(gateway, claims, userId, hostRef, db)
+
+  it('authorizes exactly the Hosts the user enters, whatever team the token names', async () => {
+    const { gateway: hosts } = createFakeOperationalGateway({
+      objects: { hosts: HOSTS.map(name => hostObject(name)) },
+    })
+    // Signed once: a signature per question would dominate the run.
+    const verified = issuedClaims([...HOSTS])
+    const seen = new Set<boolean>()
+    await fc.assert(
+      fc.asyncProperty(hostAccessStateArb, async state => {
+        const db = hostAccessDb(state)
+        for (const { userId, hostRef } of hostAccessQuestions(state)) {
+          const allowed = isHostAccessAllowed(referenceHostAccess(state, userId, hostRef))
+          seen.add(allowed)
+          for (const teamId of [null, ...state.teams]) {
+            const claims = { ...verified, sub: userId, teamId }
+            const result = await authorizeRpcHostAccess(hosts, claims, userId, hostRef, db)
+            expect(result).toEqual(
+              allowed
+                ? { authorized: true, connection: expect.objectContaining({ userId, hostRef }) }
+                : { authorized: false, reason: 'directory_grant_missing' }
+            )
+          }
+        }
+      }),
+      { numRuns: 200 }
+    )
+    expect(seen).toEqual(new Set([true, false]))
+  })
+
+  it('limits live grants to the Hosts the token names', async () => {
+    const both = hostAccessDb(
+      memberState(USER, { direct: ['host-a'], teams: { [TEAM]: ['host-b'] } })
+    )
+    const onlyA = hostAccessDb(memberState(USER, { direct: ['host-a'] }))
+
+    expect(await authorize(issuedClaims(['host-a']), 'host-b', both)).toEqual({
+      authorized: false,
+      reason: 'host_claim_missing',
+    })
     const reminted = issuedClaims(['host-a', 'host-b'])
-    await expect(
-      authorizeRpcHostAccess(liveBoth.gateway, reminted, 'user-1', 'host-b', liveBoth.directory)
-    ).resolves.toMatchObject({ authorized: true })
-    const revokedB = dependencies({ userAgents: ['host-a'], hosts })
-    await expect(
-      authorizeRpcHostAccess(revokedB.gateway, reminted, 'user-1', 'host-b', revokedB.directory)
-    ).resolves.toEqual({ authorized: false, reason: 'directory_grant_missing' })
-    await expect(
-      authorizeRpcHostAccess(revokedB.gateway, reminted, 'user-1', 'host-a', revokedB.directory)
-    ).resolves.toMatchObject({ authorized: true })
-  })
-
-  it('applies the signed ceiling to team grants and rejects subject substitution', async () => {
-    const claims = issuedClaims(['host-a', 'host-b'])
-    const liveTeam = dependencies({
-      userAgents: [],
-      teamAgents: ['host-b'],
-      hosts: [{ metadata: { name: 'host-b' }, spec: { enabled: true } }],
+    expect(await authorize(reminted, 'host-b', both)).toMatchObject({ authorized: true })
+    expect(await authorize(reminted, 'host-b', onlyA)).toEqual({
+      authorized: false,
+      reason: 'directory_grant_missing',
     })
-    await expect(
-      authorizeRpcHostAccess(liveTeam.gateway, claims, 'user-1', 'host-b', liveTeam.directory)
-    ).resolves.toMatchObject({ authorized: true })
-    await expect(
-      authorizeRpcHostAccess(
-        liveTeam.gateway,
-        claims,
-        'different-user',
-        'host-b',
-        liveTeam.directory
-      )
-    ).resolves.toEqual({ authorized: false, reason: 'subject_mismatch' })
-    expect(
-      verifyRpcAccessToken(
-        signRpcAccessToken({
-          sub: CLAIMS.sub,
-          typ: CLAIMS.typ,
-          teamId: CLAIMS.teamId,
-          role: CLAIMS.role,
-          scopes: CLAIMS.scopes,
-          hostRefs: [],
-          jti: 'issued-empty',
-        })
-      )
-    ).toBeNull()
-  })
-  it('returns a typed subject mismatch before directory or Kubernetes access', async () => {
-    const { gateway, directory } = dependencies()
-    await expect(
-      authorizeRpcHostAccess(gateway, CLAIMS, 'different-user', 'host-a', directory)
-    ).resolves.toEqual({ authorized: false, reason: 'subject_mismatch' })
-    expect(directory.getUserAgents).not.toHaveBeenCalled()
-    expect(gateway.listResource).not.toHaveBeenCalled()
+    expect(await authorize(reminted, 'host-a', onlyA)).toMatchObject({ authorized: true })
   })
 
-  it('returns a typed missing-claim reason before directory access', async () => {
-    const { gateway, directory } = dependencies()
-    await expect(
-      authorizeRpcHostAccess(gateway, { ...CLAIMS, hostRefs: [] }, 'user-1', 'host-a', directory)
-    ).resolves.toEqual({ authorized: false, reason: 'host_claim_missing' })
-    expect(directory.getUserAgents).not.toHaveBeenCalled()
-  })
-
-  it('returns a typed directory denial and skips Kubernetes', async () => {
-    const { gateway, directory } = dependencies({ userAgents: [], teamAgents: [] })
-    await expect(
-      authorizeRpcHostAccess(gateway, CLAIMS, 'user-1', 'host-a', directory)
-    ).resolves.toEqual({ authorized: false, reason: 'directory_grant_missing' })
-    expect(gateway.listResource).not.toHaveBeenCalled()
-  })
-
-  it('rejects a stale team claim when the user is no longer an active member', async () => {
-    const { gateway, directory } = dependencies({
-      userAgents: [],
-      teamAgents: ['host-a'],
-      activeTeam: false,
+  it('checks the subject, then the token Hosts, then the grant, then the Host resource', async () => {
+    const entitled = countingDb(memberState(USER, { direct: ['host-a', 'host-missing'] }))
+    // Each request also fails every later check.
+    expect(await authorize(issuedClaims(['host-b']), 'host-missing', entitled, OTHER_USER)).toEqual(
+      {
+        authorized: false,
+        reason: 'subject_mismatch',
+      }
+    )
+    expect(await authorize(issuedClaims(['host-b']), 'host-missing', entitled)).toEqual({
+      authorized: false,
+      reason: 'host_claim_missing',
     })
-    await expect(
-      authorizeRpcHostAccess(gateway, CLAIMS, 'user-1', 'host-a', directory)
-    ).resolves.toEqual({ authorized: false, reason: 'team_membership_missing' })
-    expect(directory.getTeamAgents).not.toHaveBeenCalled()
-    expect(gateway.listResource).not.toHaveBeenCalled()
+    expect(entitled.query).not.toHaveBeenCalled()
+
+    const ungranted = countingDb(memberState(USER, {}))
+    expect(await authorize(issuedClaims(['host-missing']), 'host-missing', ungranted)).toEqual({
+      authorized: false,
+      reason: 'directory_grant_missing',
+    })
+    expect(ungranted.query).toHaveBeenCalledOnce()
+    expect(kube.requests).toEqual([])
+
+    expect(await authorize(issuedClaims(['host-missing']), 'host-missing', entitled)).toEqual({
+      authorized: false,
+      reason: 'host_missing',
+    })
+    expect(kube.requests).toHaveLength(1)
   })
 
   it.each([
-    [[], 'host_missing'],
-    [[{ metadata: { name: 'host-a' }, spec: { enabled: false } }], 'host_disabled'],
-  ] as const)('returns a typed Host denial for %s', async (hosts, reason) => {
-    const { gateway, directory } = dependencies({ hosts: [...hosts] })
-    await expect(
-      authorizeRpcHostAccess(gateway, CLAIMS, 'user-1', 'host-a', directory)
-    ).resolves.toEqual({ authorized: false, reason })
-  })
-
-  it('propagates a Kubernetes 404 from the Host listing', async () => {
-    const notFound = Object.assign(new Error('namespaces "mcp-host" not found'), {
-      code: 404,
-      body: { kind: 'Status', status: 'Failure', reason: 'NotFound' },
-    })
-    const listResource = vi
-      .fn()
-      .mockRejectedValueOnce(notFound)
-      .mockResolvedValue([{ metadata: { name: 'host-a' }, spec: { enabled: true } }])
-    const gateway = { listResource } as unknown as K8sGateway
-    const { directory } = dependencies()
-
-    const rejection = authorizeRpcHostAccess(gateway, CLAIMS, 'user-1', 'host-a', directory)
-    await expect(rejection).rejects.toBe(notFound)
-
-    // Positive control in the same test: the same dependency path and Host
-    // resolution work normally once the listing answers.
-    await expect(
-      authorizeRpcHostAccess(gateway, CLAIMS, 'user-1', 'host-a', directory)
-    ).resolves.toEqual({
-      authorized: true,
-      connection: {
-        userId: 'user-1',
-        hostRef: 'host-a',
-        url: 'http://host-a.mcp-host.svc.cluster.local:8080',
-      },
-    })
-    expect(listResource).toHaveBeenCalledTimes(2)
+    { hostRef: 'host-a', outcome: 'authorized' },
+    { hostRef: 'host-unset', outcome: 'authorized' },
+    { hostRef: 'host-off', outcome: 'host_disabled' },
+    { hostRef: 'host-missing', outcome: 'host_missing' },
+  ])('answers $outcome for $hostRef with one access query and one exact read', async c => {
+    const db = countingDb(memberState(USER, { direct: [c.hostRef] }))
+    expect(await authorize(issuedClaims([c.hostRef]), c.hostRef, db)).toEqual(
+      c.outcome === 'authorized'
+        ? {
+            authorized: true,
+            connection: {
+              userId: USER,
+              hostRef: c.hostRef,
+              url: `http://${c.hostRef}.${config.hostsNamespace}.svc.cluster.local:8080`,
+            },
+          }
+        : { authorized: false, reason: c.outcome }
+    )
+    expect(db.query).toHaveBeenCalledOnce()
+    // A LIST is recorded with a null name.
+    expect(
+      kube.requests.map(({ plural, namespace, name }) => ({ plural, namespace, name }))
+    ).toEqual([{ plural: 'hosts', namespace: config.hostsNamespace, name: c.hostRef }])
   })
 })

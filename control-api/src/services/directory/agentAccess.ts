@@ -80,8 +80,8 @@ export async function setAgentUsers(agentName: string, userIds: string[], operat
   return { agentName, userIds: result.items }
 }
 
-export async function getUserAgents(userId: string, db: Pick<DbClient, 'query'> = pool) {
-  const result = await db.query(
+export async function getUserAgents(userId: string) {
+  const result = await pool.query(
     `SELECT agent_name
        FROM user_agents ua
        JOIN users u ON u.id = ua.user_id
@@ -248,8 +248,8 @@ export async function setAgentTeams(agentName: string, teamIds: string[], operat
   return { agentName, teamIds: result.items }
 }
 
-export async function getTeamAgents(teamId: string, db: Pick<DbClient, 'query'> = pool) {
-  const result = await db.query(
+export async function getTeamAgents(teamId: string) {
+  const result = await pool.query(
     `SELECT agent_name
        FROM team_agents
       WHERE team_id = $1

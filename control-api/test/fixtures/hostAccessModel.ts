@@ -27,6 +27,26 @@ export const EMPTY_HOST_ACCESS_STATE: HostAccessState = {
   teamAgents: [],
 }
 
+/** One active user, with the Hosts granted directly and those of each team they are active in. */
+export function memberState(
+  userId: string,
+  grants: { direct?: string[]; teams?: Record<string, string[]> }
+): HostAccessState {
+  const teams = Object.entries(grants.teams ?? {})
+  return {
+    users: [{ id: userId, lifecycle: 'active' }],
+    teams: teams.map(([teamId]) => teamId),
+    memberships: teams.map(([teamId], index) => ({
+      teamId,
+      userId,
+      status: 'active',
+      joinedAtUs: index,
+    })),
+    userAgents: (grants.direct ?? []).map(agentName => ({ userId, agentName })),
+    teamAgents: teams.flatMap(([teamId, hosts]) => hosts.map(agentName => ({ teamId, agentName }))),
+  }
+}
+
 const UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const K8S_LABEL_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/
 

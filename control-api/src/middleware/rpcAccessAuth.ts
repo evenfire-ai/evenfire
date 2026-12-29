@@ -83,18 +83,6 @@ export function requireRpcTokenUserMatch(
   }
 }
 
-export function requireRpcTokenTeamMatch(paramName = 'teamId') {
-  return (req: RpcAuthedRequest, res: Response, next: NextFunction): void => {
-    const claims = req.rpcAuth
-    const teamId = String(req.params?.[paramName] || '').trim()
-    if (!claims || claims.accessScope !== 'team' || !teamId || claims.teamId !== teamId) {
-      res.status(403).json({ error: 'Forbidden' })
-      return
-    }
-    next()
-  }
-}
-
 export function requireRpcTokenHostMatch(
   paramName = 'hostRef',
   onFailure?: RpcTokenMatchFailureHandler
