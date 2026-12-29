@@ -302,6 +302,78 @@ describeRealPostgres('V2 user session scenarios', () => {
     expect(await reason(s.u, s.sid)).toBe('session_limit')
   })
 
+  it('agrees with the observer in the last second of the overlap, and names the token presented', async () => {
+    const { observeExternalSessionCurrentness } =
+      await import('../src/services/auth/externalSessionCurrentnessObserver.js')
+    const { authenticateExternalUserSession } =
+      await import('../src/services/auth/externalSessionAuthentication.js')
+    let s = await session()
+    for (;;) {
+      expect((await ask('renew', s.a)).status).toBe(200)
+      const auth = await authenticateExternalUserSession(s.a, { purpose: 'protected' })
+      if (auth.status !== 'authenticated') throw new Error('the prior token did not authenticate')
+      expect(auth.claims.jti).toBe(w.claimsOf(s.a).jti)
+      const at = await w.side.query(
+        `UPDATE external_user_sessions SET prior_jti_expires_at = date_trunc('second', clock_timestamp())
+          WHERE sid = $1 RETURNING prior_jti_expires_at::text AS t`,
+        [s.sid]
+      )
+      await sleep(20)
+      const seen = await observeExternalSessionCurrentness(auth)
+      const accepted = await w.sessions.validateUserSessionClaims(w.claimsOf(s.a))
+      const same = await w.side.query(
+        `SELECT date_trunc('second', clock_timestamp()) = $1::timestamptz AS same`,
+        [at.rows[0].t]
+      )
+      // Both answers count only if the database clock is still in that second.
+      if (!same.rows[0].same) {
+        s = await session()
+        continue
+      }
+      expect([accepted.status, seen.status]).toEqual(['valid', 'current'])
+      break
+    }
+  })
+
+  it('keeps the session live for authorization through the last second of the overlap', async () => {
+    const { AccessExecutionBudget } =
+      await import('../src/services/access/accessExecutionBudget.js')
+    const { loadPrincipalAuthoritySnapshot } =
+      await import('../src/services/access/principalAuthoritySnapshot.js')
+    const s = await session()
+    expect((await ask('renew', s.a)).status).toBe(200)
+    const { sid, jti, sv } = w.claimsOf(s.a)
+    const client = await w.side.connect()
+    /** With the prior token, `after` whole seconds past the second its overlap ends in. */
+    const live = async (after: number) => {
+      await client.query(
+        `UPDATE external_user_sessions
+            SET prior_jti_expires_at = date_trunc('second', NOW()) - make_interval(secs => $2)
+          WHERE sid = $1`,
+        [sid, after]
+      )
+      const budget = AccessExecutionBudget.create('action')
+      try {
+        const snapshot = await loadPrincipalAuthoritySnapshot({
+          db: client,
+          budget,
+          session: { contract: 'v2', userId: s.u.userId, sid, jti, sessionVersion: sv },
+        })
+        return snapshot!.sessionLive
+      } finally {
+        budget.close()
+      }
+    }
+    try {
+      // NOW() does not move inside a transaction, so the answers do not depend on when this runs.
+      await client.query('BEGIN')
+      expect([await live(0), await live(1), await live(2)]).toEqual([true, false, false])
+    } finally {
+      await client.query('ROLLBACK')
+      client.release()
+    }
+  })
+
   describe('an expired token anywhere but the renewal and the logout', () => {
     type Presented = { token: string; user: SessionUser; teamId: string }
     /** Whether each request that authenticates for a purpose accepted the session presented. */

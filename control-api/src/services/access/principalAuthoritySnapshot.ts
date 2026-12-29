@@ -48,6 +48,9 @@ export async function loadPrincipalAuthoritySnapshot(input: {
   budget: AccessExecutionBudget
   session: AccessAuthoritySession
 }): Promise<PrincipalAuthoritySnapshot | null> {
+  // The prior token is judged in whole seconds, as the session validator does: a finer clock would
+  // end its overlap up to a second earlier. NOW() stays: it starts after the request authenticated,
+  // and one instant for the whole transaction keeps repeated reads of the snapshot consistent.
   const result = await query(
     input.db,
     input.budget,
@@ -74,7 +77,7 @@ export async function loadPrincipalAuthoritySnapshot(input: {
                      OR s.current_jti::text = $4
                      OR (
                        s.prior_jti::text = $4
-                       AND s.prior_jti_expires_at >= NOW()
+                       AND s.prior_jti_expires_at >= date_trunc('second', NOW())
                      )
                    )
               )

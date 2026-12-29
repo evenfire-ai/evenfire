@@ -167,6 +167,26 @@ describe('external user-session authentication boundary', () => {
     ).resolves.toEqual({ status: 'invalid', reason: 'session_contract_not_accepted' })
   })
 
+  it('names the token presented, not the current one, while a rotation overlaps', async () => {
+    const identity = validIdentity()
+    const presented = validIdentity({ sid: identity.sid })
+    // The session row holds the successor; the request still carries the prior token.
+    sessionMocks.validateUserSessionClaims.mockResolvedValue({ status: 'valid', identity })
+
+    const authentication = await authenticateExternalUserSession(v2Token(presented), {
+      purpose: 'verify',
+      policy: policy(),
+    })
+
+    expect(presented.jti).not.toBe(identity.jti)
+    expect(authentication).toMatchObject({
+      status: 'authenticated',
+      claims: { sid: identity.sid, jti: presented.jti },
+      authorityContext: { jti: presented.jti },
+      tokenClaims: { jti: presented.jti },
+    })
+  })
+
   it('allows v2 self-cleanup during acceptance rollback but no protected work', async () => {
     const identity = validIdentity()
     sessionMocks.validateUserSessionClaims.mockResolvedValue({ status: 'valid', identity })

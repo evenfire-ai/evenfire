@@ -124,7 +124,6 @@ function normalizedV2Claims(
     userId: string
     email: string
     sid: string
-    jti: string
     sessionVersion: number
   }
 ): AuthClaims {
@@ -137,7 +136,7 @@ function normalizedV2Claims(
     iat: claims.iat,
     sessionContract: 'v2',
     sid: identity.sid,
-    jti: identity.jti,
+    jti: claims.jti,
     sv: identity.sessionVersion,
     ver: 2,
     authTime: claims.auth_time,
