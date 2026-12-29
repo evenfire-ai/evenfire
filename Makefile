@@ -438,6 +438,13 @@ minikube-deploy-all-body:
 	@# patch; write it for THIS profile before image-mode.sh copies deploy/.
 	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
 		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
+	@# Refuse an older release before anything is applied, the GFS writer
+	@# Secret below included. The render dir is the one the overlay apply
+	@# further down resolves again.
+	@render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
+	image_source="$$(bash scripts/minikube/image-mode.sh --image-source)" && \
+	bash scripts/minikube/check-release-floor-before-apply.sh \
+		--context $(MINIKUBE_PROFILE) --overlay "$$render_dir" --image-source "$$image_source"
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
 	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
 	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \

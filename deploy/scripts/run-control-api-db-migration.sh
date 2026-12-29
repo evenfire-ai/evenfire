@@ -28,11 +28,16 @@ usage() {
   cat <<'EOF'
 Usage:
   deploy/scripts/run-control-api-db-migration.sh --overlay <path> [--job-name <name>] [--timeout <duration>]
+  deploy/scripts/run-control-api-db-migration.sh --check-release-floor --overlay <path>
 
 Options:
   --overlay    Kustomize overlay directory (required)
   --job-name   Kubernetes Job name (default: control-api-db-migrate)
   --timeout    kubectl wait timeout (default: canonical 360s; may only be increased)
+  --check-release-floor
+               Only check the overlay's images against the target's release
+               floor: apply nothing and create no Job. Prints the reason code
+               and exits 0 (may apply) or 3 (refused).
 
 Environment:
   CONTEXT      Required target kubectl context
@@ -396,6 +401,7 @@ delete_terminal_job_by_uid() {
 }
 
 OVERLAY=""
+CHECK_RELEASE_FLOOR_ONLY=false
 load_migration_policy
 
 JOB_NAME="${JOB_NAME:-control-api-db-migrate}"
@@ -418,6 +424,10 @@ while [ $# -gt 0 ]; do
     --timeout)
       TIMEOUT="${2:-}"
       shift 2
+      ;;
+    --check-release-floor)
+      CHECK_RELEASE_FLOOR_ONLY=true
+      shift
       ;;
     -h|--help)
       usage
@@ -609,13 +619,17 @@ extract_optional_image() {
   ' "$RENDERED_MANIFEST_FILE" "$1"
 }
 
+run_release_floor_guard() {
+  bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
+    --context "$CONTEXT" --namespace control-plane --tooling-dir "$SCRIPT_DIR" \
+    --label-source "${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" \
+    "${RELEASE_IMAGE_ARGS[@]}" "$@"
+}
+
 # Refuses a release that lacks a capability the target already requires.
 check_release_floor() {
   local reason
-  if ! reason="$(bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
-    --context "$CONTEXT" --namespace control-plane --tooling-dir "$SCRIPT_DIR" \
-    --label-source "${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" \
-    "${RELEASE_IMAGE_ARGS[@]}" "$@")"; then
+  if ! reason="$(run_release_floor_guard "$@")"; then
     die "release floor check refused this release: ${reason:-no reason reported}"
   fi
   log "Release floor: $reason"
@@ -1543,6 +1557,11 @@ for service in workflow-recipes gfs-controller; do
     log "The rendered overlay names no $service image; leaving it out of the release floor check"
   fi
 done
+if [ "$CHECK_RELEASE_FLOOR_ONLY" = true ]; then
+  floor_status=0
+  run_release_floor_guard || floor_status=$?
+  exit "$floor_status"
+fi
 check_release_floor
 log "Applying migration prerequisites from $OVERLAY"
 ensure_postgres_pvc

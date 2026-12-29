@@ -42,6 +42,10 @@ note() {
   printf '[release-floor] %s\n' "$*" >&2
 }
 
+note_database_not_answering() {
+  note "control-postgres is deployed but not answering in namespace ${NAMESPACE}: bring it back first, then run this again"
+}
+
 finish() {
   printf '%s\n' "$1"
   case "$1" in
@@ -121,6 +125,7 @@ database_state() {
   # A database that is still starting is not unreadable yet.
   if ! kctl rollout status deployment/control-postgres -n "$NAMESPACE" \
     --timeout="${DB_WAIT_SECONDS}s" >&2; then
+    note_database_not_answering
     echo unreadable
     return 0
   fi
@@ -128,6 +133,7 @@ database_state() {
       to_regclass('public.identity_migration_journal') IS NOT NULL,
       to_regclass('public.schema_migrations') IS NOT NULL;")" ||
     ! [[ "$tables" =~ ^[tf]\|[tf]\|[tf]$ ]]; then
+    note_database_not_answering
     echo unreadable
     return 0
   fi
@@ -137,6 +143,7 @@ database_state() {
     if ! recorded="$(database_query "SELECT EXISTS (SELECT 1 FROM public.schema_migrations
         WHERE version ~ '_identity_migration_foundation\$');")" ||
       ! [[ "$recorded" =~ ^[tf]$ ]]; then
+      note_database_not_answering
       echo unreadable
       return 0
     fi

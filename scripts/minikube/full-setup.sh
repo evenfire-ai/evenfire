@@ -1864,6 +1864,10 @@ if [ "$RESET_DB" = true ]; then
 elif [ "$WRITER_RECOVERY" = true ]; then
   log "Deferring the full kustomize overlay until control-api/runtime roles converge"
 else
+  # The reset and writer-recovery paths run the migration script, and so its
+  # release-floor check, before their full apply. This path does not.
+  bash "${SCRIPT_DIR}/check-release-floor-before-apply.sh" \
+    --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE"
   check_profile_ui_origin_patch
   $KC kustomize "$ACTIVE_MINIKUBE_RENDER_DIR" | $KC apply -f -
   write_external_rest_api_origin

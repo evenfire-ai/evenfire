@@ -522,4 +522,148 @@ grep -q 'Release floor: eligible' "$TMP/stderr" || fail "second run is not eligi
 ! grep -q '^crane' "$STATE/calls.log" || fail "a local build was read from a registry"
 pass "first_minikube_run_then_second_run_both_pass"
 
+# ---- check-only mode and the pre-apply check of the minikube paths ----
+
+# check_only <scripts dir>; sets RC and REASON.
+check_only() {
+  RC=0
+  REASON="$(FLOOR_STATE="$STATE" PATH="$BIN:$PATH" CONTEXT=fake-context ALLOWED_CONTEXTS=fake-context \
+    "$BASH" "$1/run-control-api-db-migration.sh" --check-release-floor --overlay "$TMP/overlay" \
+    2>"$TMP/stderr")" || RC=$?
+}
+applies_nothing() {
+  ! grep -Eq '^(job-created|floor-written|kubectl (apply|create|replace|delete|scale))' "$STATE/calls.log" \
+    || fail "$1 changed the cluster"
+}
+
+reset_state; database present; write_floor control-api:identity-foundation
+render example/control-api:new
+check_only "$CAPABLE_TOOLING"
+expect eligible 0 "check-only pass"
+applies_nothing "a passing check-only run"
+render example/control-api:old
+check_only "$OLD_TOOLING"
+expect release_below_floor 3 "check-only refusal"
+applies_nothing "a refused check-only run"
+reset_state; database present; render example/control-api:new
+check_only "$CAPABLE_TOOLING"
+expect floor_missing 0 "check-only never records"
+applies_nothing "check-only with the schema and no floor"
+RC=0
+FLOOR_STATE="$STATE" PATH="$BIN:$PATH" CONTEXT=other-context ALLOWED_CONTEXTS=fake-context \
+  "$BASH" "$CAPABLE_TOOLING/run-control-api-db-migration.sh" --check-release-floor \
+  --overlay "$TMP/overlay" >"$TMP/stderr" 2>&1 || RC=$?
+[ "$RC" != 0 ] && grep -q 'is not in ALLOWED_CONTEXTS' "$TMP/stderr" \
+  || fail "check-only ignores the context allowlist"
+pass "check_only_applies_nothing_and_returns_the_guard_code"
+
+reset_state; database present; : >"$STATE/rollout-error"
+guard_new
+expect target_unreadable 3 "unready database"
+grep -q 'bring it back first' "$TMP/stderr" || fail "no hint for a database that is not answering"
+reset_state; database unreadable
+guard_new
+grep -q 'bring it back first' "$TMP/stderr" || fail "no hint for a query that fails"
+reset_state; database present; : >"$STATE/floor-error"
+guard_new
+expect target_unreadable 3 "unreadable floor"
+! grep -q 'bring it back first' "$TMP/stderr" || fail "database hint printed for an unreadable floor"
+reset_state; database present; : >"$STATE/deployment-error"
+guard_new
+! grep -q 'is deployed but not answering' "$TMP/stderr" \
+  || fail "claimed a deployment it could not look up"
+pass "an_unready_database_says_what_to_do"
+
+# A copy of the repository whose other deploy steps do nothing, so that the two
+# minikube apply paths can run for real against the stubs.
+REPO="$TMP/repo"
+mkdir -p "$REPO"
+cp -R "$ROOT/deploy" "$ROOT/scripts" "$ROOT/Makefile" "$REPO/"
+for stubbed in require-t2-mutation-lock.sh render-profile-ui-origin-patch.sh \
+  sync-external-rest-api-cors-origin.sh sync-auth-key.sh assert-rpc-proxy-edge-apply-safe.rb; do
+  : >"$REPO/scripts/minikube/$stubbed"
+done
+: >"$REPO/deploy/scripts/apply-inter-service-tokens.sh"
+PINNED_TAG="$(sed -n 's/^[[:space:]]*newTag:[[:space:]]*//p' \
+  "$ROOT/deploy/components/ghcr-images/kustomization.yaml" | head -1)"
+
+# The overlay-apply block of full-setup.sh, run as written.
+FULL_SETUP_APPLY="$TMP/full-setup-apply.sh"
+{
+  echo 'set -euo pipefail'
+  echo 'log() { :; }; ok() { :; }; check_profile_ui_origin_patch() { :; }; write_external_rest_api_origin() { :; }'
+  sed -n '/^log "Applying kustomize overlay/,/^ok "Kustomize overlay applied or safely deferred"/p' \
+    "$ROOT/scripts/minikube/full-setup.sh"
+} >"$FULL_SETUP_APPLY"
+
+# apply_path <full-setup|deploy-all> <local|ghcr>; sets RC.
+apply_path() {
+  RC=0
+  : >"$STATE/calls.log"
+  if [ "$1" = full-setup ]; then
+    FLOOR_STATE="$STATE" PATH="$BIN:$PATH" PROFILE=test-context SCRIPT_DIR="$REPO/scripts/minikube" \
+      IMAGE_SOURCE="$2" RESET_DB=false WRITER_RECOVERY=false \
+      KC='kubectl --context=test-context' ACTIVE_MINIKUBE_RENDER_DIR="$TMP/overlay" \
+      "$BASH" "$FULL_SETUP_APPLY" >"$TMP/stderr" 2>&1 || RC=$?
+  else
+    mkdir -p "$REPO/deploy/minikube"
+    printf '{"generated":"g1","imageSource":"%s","imageTag":"%s","images":{}}\n' "$2" "$PINNED_TAG" \
+      >"$REPO/deploy/minikube/.image-manifest.json"
+    FLOOR_STATE="$STATE" PATH="$BIN:$PATH" \
+      make -C "$REPO" MAKE=: MINIKUBE_PROFILE=test-context MINIKUBE_GFS_MUTATION=false \
+      MINIKUBE_REAPPLY_INSTANCES=false minikube-deploy-all-body >"$TMP/stderr" 2>&1 || RC=$?
+  fi
+}
+overlay_applied() { grep -q '^kubectl apply -f' "$STATE/calls.log"; }
+
+for path in full-setup deploy-all; do
+  for mode in local ghcr; do
+    name="$path in $mode mode"
+    reset_state; database present; write_floor control-api:identity-foundation
+    publish daemon example/control-api:old
+    render example/control-api:old
+    apply_path "$path" "$mode"
+    [ "$RC" != 0 ] || fail "$name accepted an older release"
+    grep -q 'release_below_floor' "$TMP/stderr" || fail "$name does not name the refusal"
+    ! grep -Eq '^(job-created|floor-written|kubectl (apply|create|replace|delete|scale))' \
+      "$STATE/calls.log" || fail "$name applied something before refusing"
+    if [ "$mode" = local ]; then
+      grep -q '^docker\[minikube-daemon\] image inspect' "$STATE/calls.log" \
+        && ! grep -q '^crane' "$STATE/calls.log" || fail "$name did not read docker labels"
+    else
+      grep -q '^crane config' "$STATE/calls.log" \
+        && ! grep -q '^docker' "$STATE/calls.log" || fail "$name did not read registry labels"
+    fi
+
+    reset_state; database absent; render example/control-api:old
+    apply_path "$path" "$mode"
+    overlay_applied || fail "$name did not apply a release that passes"
+    check_line="$(line_of '^kubectl get configmap control-api-release-floor')"
+    apply_line="$(line_of '^kubectl apply -f')"
+    [ -n "$check_line" ] && [ "$check_line" -lt "$apply_line" ] || fail "$name checks after the apply"
+
+    reset_state; database present; : >"$STATE/rollout-error"; render example/control-api:old
+    apply_path "$path" "$mode"
+    overlay_applied || fail "$name did not continue over an unready database"
+    grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "$name continues without a warning"
+    grep -q -- '--timeout=30s' "$STATE/calls.log" || fail "$name does not use the short database wait"
+
+    reset_state; database present; write_floor control-api:identity-foundation
+    render example/control-api:unpublished
+    apply_path "$path" "$mode"
+    [ "$RC" != 0 ] && ! overlay_applied || fail "$name continued past pin_unreadable"
+    grep -q 'pin_unreadable' "$TMP/stderr" || fail "$name: expected pin_unreadable"
+  done
+done
+pass "full_setup_and_deploy_all_check_before_their_overlay_apply"
+
+reset_state; database present; : >"$STATE/rollout-error"; render example/control-api:new
+migrate "$CAPABLE_TOOLING"
+[ "$RC" != 0 ] && grep -q 'target_unreadable' "$TMP/stderr" \
+  || fail "the migration run continued over an unreadable database"
+applies_nothing "a migration run over an unreadable database"
+check_only "$CAPABLE_TOOLING"
+expect target_unreadable 3 "check-only keeps the refusal"
+pass "only_the_pre_apply_check_continues_over_target_unreadable"
+
 printf 'PASS: control-api release floor guard\n'
