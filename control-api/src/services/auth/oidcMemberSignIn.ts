@@ -400,7 +400,9 @@ export async function signInOidcMember(
     } catch (error) {
       // The invitation that was creating the account no longer qualifies, and
       // the transaction has rolled back. That is the refusal the unlocked read
-      // would have given, not a failure; a rerun would refuse the same way.
+      // would have given, not a failure. From the link, a rerun would refuse
+      // the same way. A plain sign-in's rerun might find an older qualifying
+      // invitation; the refusal stands, and the person signs in again.
       if (error instanceof OidcInvitationWithdrawnError) return WITHDRAWN_INVITATION
       throw error
     }

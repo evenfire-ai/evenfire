@@ -145,6 +145,20 @@ export function evaluateOidcEligibility(
 }
 
 /**
+ * Whether the provider proves the person receives mail at the address:
+ * `email_verified` is present and exactly `true`. Entra's `xms_edov` attests
+ * only the email's domain, so it never counts here, although `oidcEmailState`
+ * accepts it as a verified email. A plain sign-in (no invitation link) needs
+ * this proof before it may use a pending invitation to create the account
+ * while account creation is off: the invitation link proves the mailbox by
+ * itself, a plain sign-in has nothing else that does.
+ */
+export function oidcMailboxProof(proof: VerifiedOidcIdentityProof): boolean {
+  const claim = observe(proof, 'email_verified')
+  return claim.status === 'present' && claim.value === true
+}
+
+/**
  * Whether the claim's email may find or create an account.
  *
  * Entra does not send `email_verified` for members, so for an Entra connection

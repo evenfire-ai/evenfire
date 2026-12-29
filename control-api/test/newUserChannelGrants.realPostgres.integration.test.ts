@@ -726,6 +726,41 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(gateway.listResource).not.toHaveBeenCalled()
   })
 
+  it('OIDC sign-in gives an account a plain sign-in created the agents it gives one created from the link', async () => {
+    const linkEmail = `link-${email}`
+    const linkInvitation = await invite(linkEmail)
+    const fromLink = await signInWithOidc(
+      oneOpenChannel(),
+      invitationOnlyProvider,
+      linkEmail,
+      String(linkInvitation.id)
+    )
+    await invite(email)
+    const plain = await signInWithOidc(oneOpenChannel(), invitationOnlyProvider, email)
+
+    if (fromLink.status === 'refused' || plain.status === 'refused') {
+      throw new Error('a sign-in was refused')
+    }
+    expect(fromLink.created).toStrictEqual({ account: true, link: true, byInvitation: true })
+    expect(plain.created).toStrictEqual({
+      account: true,
+      link: true,
+      byInvitation: true,
+      plainSignIn: true,
+    })
+    expect(await agentsOf(fromLink.userId)).toEqual([agent])
+    expect(await agentsOf(plain.userId)).toEqual(await agentsOf(fromLink.userId))
+    // The grant events too: each is the new user's own, on the same targets.
+    const grants = async (userId: string) =>
+      (await grantEvents(userId)).map(event => ({
+        target: event.target_ref,
+        detail: event.detail_ref,
+        byTheNewUser: event.operator_sub === userId,
+      }))
+    expect(await grants(fromLink.userId)).not.toEqual([])
+    expect(await grants(plain.userId)).toEqual(await grants(fromLink.userId))
+  })
+
   it('commits nothing of a hand-over when the channels cannot be listed, and the repeated request completes', async () => {
     const handOver = await handOverTo(email)
     const before = await handOver.state()
