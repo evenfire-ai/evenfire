@@ -784,6 +784,19 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    command clears it, and a restored backup from before the floor still needs
    the newer release.
 
+   **A damaged floor** refuses every release with `target_unreadable`, the right one
+   too: its `requiredCapabilities` is empty or malformed. Put the recorded value
+   back, for example the one you [kept next to your
+   backup](control-database-backup.md#what-the-backup-does-not-cover). The scripts
+   of this release know one value, `control-api:identity-foundation`; a later
+   release can record more. A release that does not have it is then refused with
+   `release_below_floor`:
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" -n control-plane patch configmap control-api-release-floor \
+     --type merge -p '{"data":{"requiredCapabilities":"control-api:identity-foundation"}}'
+   ```
+
 5. **Database migrations and roles.** Run
    [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
    `--overlay <your-overlay>`, then

@@ -93,7 +93,8 @@ Use one directory per tenant and per run.
     --ignore-not-found -o jsonpath='{.data.requiredCapabilities}'
   ```
 
-  In the new cluster, create it before the first deploy:
+  If it printed a value, create the floor in the new cluster before the first
+  deploy. An empty value would refuse every release:
 
   ```bash
   kubectl --context <new-context> -n control-plane create configmap control-api-release-floor \
