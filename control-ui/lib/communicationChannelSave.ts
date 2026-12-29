@@ -161,29 +161,16 @@ export function asSentence(text: string): string {
 }
 
 /**
- * The 400 of a channel write that needs a credential the channel does not have.
- * control-api sends no `code` with it, only one of these two sentences
- * (`resources.ts`: a create or an email permission check, and an edit that
- * enables a provider).
+ * The message for each field of a 422 `{ errors }`, or `null` for another body.
+ * control-api names `spec.hostRef` only when the agent does not exist.
  */
-const MISSING_CREDENTIAL =
-  /^credentials\["([a-z-]+)"\] is required (?:for this CommunicationChannel provider|to enable the [a-z]+ provider on this CommunicationChannel)$/
-
-/**
- * The 404 of a channel that was deleted: the sentence of `K8sNotFoundError`, or
- * the one of the Kubernetes API when it was deleted during the write. Any other
- * 404, such as a Secret, is not about the channel.
- */
-const CHANNEL_NOT_FOUND = /^communicationchannels[./].* not found\b/
-
-/** The message for each field of a 422 `{ errors }`, or `null` for another body. */
 function fieldErrorsText(errors: unknown): string | null {
   if (!Array.isArray(errors)) return null
   const messages = errors.flatMap((entry: unknown) => {
     const { field, message } = (entry ?? {}) as { field?: unknown; message?: unknown }
     if (typeof message !== 'string' || !message) return []
     const sentence = asSentence(message[0]!.toUpperCase() + message.slice(1))
-    return field === 'spec.hostRef' && message.endsWith(' does not exist')
+    return field === 'spec.hostRef'
       ? [`${sentence} Choose another agent and save again.`]
       : [sentence]
   })
@@ -192,13 +179,11 @@ function fieldErrorsText(errors: unknown): string | null {
 
 /**
  * The text of a create refused because the name is in use, or `null` for any
- * other error. The Kubernetes API sends this 409, without a code, for the
- * channel or for its credentials Secret, whose name comes from the channel's.
+ * other error. The name can be taken by a channel or by the credentials Secret
+ * that is named after it.
  */
 export function channelNameRefusalText(error: unknown, name: string): string | null {
-  const { status, body } = apiFailure(error)
-  const sentence = (body as { error?: unknown } | undefined)?.error
-  return status === 409 && typeof sentence === 'string' && sentence.endsWith(' already exists')
+  return apiFailure(error).code === 'communication_channel_name_taken'
     ? channelNameTakenText(name)
     : null
 }
@@ -234,13 +219,12 @@ export function channelRefusalText(
   if (status === 503 && code === 'slack_email_permission_check_unavailable') {
     return `Evenfire could not check whether this channel's Slack app has the ${SLACK_EMAIL_SCOPE} permission. Try again in a moment.`
   }
-  if (typeof body.error !== 'string') return null
-  if (status === 404 && CHANNEL_NOT_FOUND.test(body.error)) return CHANNEL_GONE
-  if (status !== 400) return null
-  if (code === 'slack_bot_token_rejected') {
+  if (code === 'communication_channel_not_found') return CHANNEL_GONE
+  if (status === 400 && code === 'slack_bot_token_rejected' && typeof body.error === 'string') {
     return `${asSentence(body.error)} Enter a valid bot token in the Provider step and save again.`
   }
-  const key = MISSING_CREDENTIAL.exec(body.error)?.[1]
+  if (code !== 'channel_credential_required') return null
+  const { key } = (body.params ?? {}) as { key?: unknown }
   const field = CHANNEL_CREDENTIAL_FIELDS.find(entry => entry.key === key)
   return field ? `Enter the ${field.label} in the Provider step and save again.` : null
 }

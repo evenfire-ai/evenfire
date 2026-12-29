@@ -9,7 +9,11 @@ import type {
 import type { ContextResource, ContextSpec, HostResource, McpServerResource } from './api'
 import { getAgentTeams, getAgentUsers, updateContext } from './api'
 import { mergeAccessSummaries, sortAccessPrincipals } from './connectorAccess'
-import { buildContextUpdatePayload, contextMutationError } from './contextMutation'
+import {
+  buildContextUpdatePayload,
+  contextMutationError,
+  isContextVersionUnavailable,
+} from './contextMutation'
 
 export type ConnectorAccessState = {
   contexts: ContextResource[]
@@ -239,7 +243,7 @@ export function connectorAccessMutationError(error: unknown, fallback: string): 
   if ((error as { status?: unknown } | null)?.status === 409) {
     return 'This connector’s access changed since it was loaded. Reload the page and try again.'
   }
-  if (error instanceof Error && /required version is unavailable/i.test(error.message)) {
+  if (isContextVersionUnavailable(error)) {
     return 'This connector’s access is missing a server version. Reload the page and try again.'
   }
   return contextMutationError(error, fallback)

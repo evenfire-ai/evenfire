@@ -15,6 +15,8 @@ import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { ToastProvider } from '@components/Toast'
 import CreateCommunicationChannelPage from '../../app/communication-channels/new/page'
 import * as api from '../../lib/api'
@@ -1564,6 +1566,71 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     })
   })
 
+  it('looks for the copy source in the list when its own read answers 404', async () => {
+    mockSearchParams.set('copyFrom', 'source-channel')
+    mockSearchParams.set('provider', 'telegram')
+    const { apiGet: realApiGet } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'communicationchannels/source-channel not found in namespace channels',
+              correlationId: 'c1',
+            }),
+            { status: 404, statusText: 'Not Found' }
+          )
+      )
+    )
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/source-channel'
+        ? realApiGet(path)
+        : { items: [] }
+    )
+    try {
+      renderPage()
+      expect(
+        await screen.findByText('Communication channel source-channel was not found.')
+      ).toBeVisible()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('shows a refused read of the copy source instead of searching the list', async () => {
+    mockSearchParams.set('copyFrom', 'source-channel')
+    mockSearchParams.set('provider', 'telegram')
+    const { apiGet: realApiGet } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'communicationchannels.clerum.io "source-channel" is forbidden',
+              correlationId: 'c1',
+            }),
+            { status: 403, statusText: 'Forbidden' }
+          )
+      )
+    )
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/source-channel'
+        ? realApiGet(path)
+        : { items: [] }
+    )
+    try {
+      renderPage()
+      expect(await screen.findByText('403 Forbidden')).toBeVisible()
+      expect(api.apiGet).not.toHaveBeenCalledWith('/api/v1/admin/communication-channels')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('never creates an email channel, also when a copy link names one', async () => {
     mockSearchParams.set('copyFrom', 'inbox')
     mockSearchParams.set('provider', 'email')
@@ -1595,6 +1662,15 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
 
   const MAY_BE_CREATED =
     'Check the External Channels list in another tab before you create it again. Do not leave or reload this page: that clears the form.'
+  /** control-api's contract test gets the same answer from the route. */
+  const nameTaken = (
+    JSON.parse(
+      readFileSync(
+        resolve(__dirname, '../../../tests/contracts/control-ui-error-codes.json'),
+        'utf8'
+      )
+    ) as { communicationChannel: Record<string, { status: number; body: Record<string, unknown> }> }
+  ).communicationChannel.name_taken_by_secret!
   const apiError = (status: number, body: Record<string, unknown>) =>
     api.formatApiError(new Response(null, { status }), JSON.stringify(body))
 
@@ -1618,7 +1694,7 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     ],
     [
       'names a channel name that is in use',
-      () => apiError(409, { error: 'secrets "cc-ops-bot-credentials" already exists' }),
+      () => apiError(nameTaken.status, { ...nameTaken.body, correlationId: 'c1' }),
       'The channel was not saved',
       'A channel named "my-channel" already exists. Choose another name in the Channel step.',
     ],

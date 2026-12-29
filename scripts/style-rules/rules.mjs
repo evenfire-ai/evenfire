@@ -1,16 +1,21 @@
 /**
- * Style enforcement rules for Clerum frontend apps.
+ * Repo-local style rules: frontend conventions plus `no-text-decision`, which covers
+ * every service.
  *
  * Each rule has:
  *   - id: stable identifier (used in error messages and ignore comments)
- *   - severity: 'error' (fails commit/CI) or 'warn' (lists, does not fail)
+ *   - severity: 'error' (fails commit/CI), 'warn' (lists, does not fail) or
+ *     'note' (lists, does not fail even with --strict)
  *   - applies(file): predicate — does this rule apply to this file path?
  *   - check({ file, content, lines }): returns array of { line, message }
+ *   - onlyNew(file): predicate — report only what the change adds to this file? Its
+ *     check() also returns a `key` that identifies each problem wherever it moves.
  *
  * Rules are intentionally kept narrow and project-scoped. Provider-neutral
  * shared and application guidance lives under `docs/agents/`; Desktop visual
  * patterns live in `desktop-app/ui/docs/STYLE_STANDARDIZATION.md`.
  */
+import { noTextDecision } from './no-text-decision.mjs'
 
 const HEX_LITERAL = /#[0-9a-fA-F]{3,8}\b/
 const FONT_SIZE_RAW = /^[^/*]*\bfont-size\s*:\s*(?:0|\d*\.?\d+(?:px|rem|em))/
@@ -420,6 +425,7 @@ export const rules = [
       return violations
     },
   },
+  noTextDecision,
 ]
 
 /**

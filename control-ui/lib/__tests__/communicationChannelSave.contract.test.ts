@@ -62,6 +62,16 @@ const visit = JSON.parse(
   deleted: ConversationRemoval
   deletion: { body: unknown }
 }
+const codes = (
+  JSON.parse(
+    readFileSync(resolve(__dirname, '../../../tests/contracts/control-ui-error-codes.json'), 'utf8')
+  ) as { communicationChannel: Record<string, Answer> }
+).communicationChannel
+/** The same answer with another sentence: what the page says must not change. */
+const reworded = (answer: Answer): Answer => ({
+  ...answer,
+  body: { ...answer.body, error: 'otra frase' },
+})
 
 const UNKNOWN_OUTCOME = 'Reload the page.'
 
@@ -178,45 +188,53 @@ describe('what the page makes of the answers of a channel access save', () => {
     ).toBe(text)
   })
 
-  // The sentences of control-api/src/routes/admin/resources.ts, which carry no code.
   it.each([
-    ['slack-bot-token', 'Slack Bot User OAuth Token'],
-    ['slack-signing-secret', 'Slack Signing Secret'],
-    ['telegram-bot-token', 'Telegram bot token'],
-    ['teams-app-password', 'CLIENT_SECRET'],
-  ])('names the field of a missing credential %s', (key, label) => {
+    ['credential_required_on_create', 'Slack Signing Secret'],
+    ['credential_required_on_edit', 'Slack Bot User OAuth Token'],
+    ['credential_required_in_envelope', 'Slack Signing Secret'],
+    ['bot_token_required_to_open', 'Slack Bot User OAuth Token'],
+  ])('names the field of a missing credential: %s', (name, label) => {
     const text = `Enter the ${label} in the Provider step and save again.`
-    const required = `credentials["${key}"] is required`
-    for (const sentence of [
-      `${required} for this CommunicationChannel provider`,
-      `${required} to enable the slack provider on this CommunicationChannel`,
-    ]) {
-      expect(channelRefusalText(caught({ status: 400, body: { error: sentence } }), false)).toBe(
-        text
-      )
-    }
-    // Another 400 about the same field keeps the server's sentence.
-    const invalid = caught({
-      status: 400,
-      body: { error: `credentials["${key}"] must be a string` },
-    })
-    expect(channelRefusalText(invalid, false)).toBeNull()
+    const answer = codes[name]!
+    expect(channelRefusalText(caught(answer), false)).toBe(text)
+    expect(channelRefusalText(caught(reworded(answer)), false)).toBe(text)
   })
 
   it.each([
-    // `K8sNotFoundError`, control-api/src/services/resourceService.ts.
-    'communicationchannels/sales not found in namespace channels',
-    // The Kubernetes API, when the channel is deleted during the write.
-    'communicationchannels.clerum.io "sales" not found',
-  ])('says that the channel is gone: %s', error => {
-    expect(channelRefusalText(caught({ status: 404, body: { error } }), false)).toBe(CHANNEL_GONE)
+    ['telegram-bot-token', 'Telegram bot token'],
+    ['teams-app-password', 'CLIENT_SECRET'],
+  ])('names the field of the credential %s', (key, label) => {
+    const { status, body } = codes.credential_required_on_edit!
+    const answer = { status, body: { ...body, params: { key } } }
+    expect(channelRefusalText(caught(answer), false)).toBe(
+      `Enter the ${label} in the Provider step and save again.`
+    )
   })
+
+  it('keeps the sentence of the server for a credential it does not know', () => {
+    const { status, body } = codes.credential_required_on_edit!
+    for (const params of [{ key: 'new-provider-token' }, undefined]) {
+      expect(channelRefusalText(caught({ status, body: { ...body, params } }), false)).toBeNull()
+    }
+    // Another 400 about the same field.
+    const invalid = { status: 400, body: { error: 'credentials["slack-bot-token"] is required' } }
+    expect(channelRefusalText(caught(invalid), false)).toBeNull()
+  })
+
+  it.each(['not_found_on_read', 'not_found_on_write'])(
+    'says that the channel is gone: %s',
+    name => {
+      const answer = codes[name]!
+      expect(channelRefusalText(caught(answer), false)).toBe(CHANNEL_GONE)
+      expect(channelRefusalText(caught(reworded(answer)), false)).toBe(CHANNEL_GONE)
+    }
+  )
 
   it('does not say that the channel is gone for the 404 of something else', () => {
     for (const error of [
       'credentials_secret_not_found',
       'secrets "cc-sales-credentials" not found',
-      'namespaces "channels" not found',
+      'communicationchannels/sales not found in namespace channels',
     ]) {
       expect(channelRefusalText(caught({ status: 404, body: { error } }), false)).toBeNull()
     }
@@ -227,6 +245,11 @@ describe('what the page makes of the answers of a channel access save', () => {
       'an agent that is gone',
       [{ field: 'spec.hostRef', message: 'agent "agent-a" does not exist' }],
       'Agent "agent-a" does not exist. Choose another agent and save again.',
+    ],
+    [
+      'an agent that is gone, in other words',
+      [{ field: 'spec.hostRef', message: 'that agent was deleted' }],
+      'That agent was deleted. Choose another agent and save again.',
     ],
     [
       'several fields',
@@ -245,18 +268,20 @@ describe('what the page makes of the answers of a channel access save', () => {
     )
   })
 
-  it.each(['secrets "cc-sales-credentials"', 'communicationchannels.clerum.io "sales"'])(
+  it.each(['name_taken_by_channel', 'name_taken_by_secret'])(
     'reads that the name of a new channel is in use: %s',
-    resource => {
-      const taken = caught({ status: 409, body: { error: `${resource} already exists` } })
-      expect(channelNameRefusalText(taken, 'sales')).toBe(
+    name => {
+      const text =
         'A channel named "sales" already exists. Choose another name in the Channel step.'
-      )
+      const answer = codes[name]!
+      expect(channelNameRefusalText(caught(answer), 'sales')).toBe(text)
+      expect(channelNameRefusalText(caught(reworded(answer)), 'sales')).toBe(text)
     }
   )
 
   it('does not read another refusal as a name in use', () => {
-    for (const answer of Object.values(contract.refusals)) {
+    const conflict = { status: 409, body: { error: 'secrets "x" already exists' } }
+    for (const answer of [...Object.values(contract.refusals), conflict]) {
       expect(channelNameRefusalText(caught(answer), 'sales')).toBeNull()
     }
   })

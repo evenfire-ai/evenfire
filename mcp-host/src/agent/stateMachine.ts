@@ -334,15 +334,6 @@ export class AgentStateMachine extends EventEmitter {
   // they don't race on shared `Conversation` state (compactionState, daily
   // log writes) across the LLM await.
   private compactionsInFlight = new Set<string>()
-  // B5 — durable `clearPendingApproval` retry queue. The cancel-during-approval
-  // path used to fire-and-forget the SQLite delete; a transient worker
-  // failure left an orphan pending_approval row that cold-start would
-  // resurrect with no source task. The retry queue + bounded backoff makes
-  // the durable write best-effort with eventual consistency. Layer 2 (the
-  // B7 TTL filter in `SqliteColdStartLoader`) is the safety net for rows
-  // we ultimately give up on.
-  private clearPendingApprovalRetries = new Map<string, { attempts: number; nextTry: number }>()
-  private clearRetryTimer: ReturnType<typeof setInterval> | null = null
   private isRunning: boolean = false
 
   // Core infrastructure
@@ -1909,15 +1900,6 @@ export class AgentStateMachine extends EventEmitter {
 
     logger.info({ component: 'Agent' }, 'Starting agent')
     this.isRunning = true
-    // B5 — start the clear-pending-approval retry drain. Every 30s we try
-    // every entry whose `nextTry` has passed. The interval is `.unref()`'d
-    // so it doesn't keep the process alive on its own.
-    if (this.clearRetryTimer === null) {
-      this.clearRetryTimer = setInterval(() => {
-        this.drainClearPendingApprovalRetries()
-      }, 30_000)
-      this.clearRetryTimer.unref()
-    }
     this.setState('idle')
   }
 
@@ -1927,14 +1909,6 @@ export class AgentStateMachine extends EventEmitter {
   async stop(): Promise<void> {
     logger.info({ component: 'Agent' }, 'Stopping agent')
     this.isRunning = false
-
-    // B5 — stop the clear-pending-approval retry drain. Anything still in
-    // the map will be re-loaded on next boot by `loadAllPendingApprovals`
-    // (and filtered by the B7 TTL guard if too old).
-    if (this.clearRetryTimer !== null) {
-      clearInterval(this.clearRetryTimer)
-      this.clearRetryTimer = null
-    }
 
     // Shutdown drain — transition every non-terminal task to cancelled with
     // reason='system_shutdown' (spec §5.7). This fires the same subscribers
@@ -2370,15 +2344,30 @@ export class AgentStateMachine extends EventEmitter {
    * loop exits at its next checkpoint, and run()'s finally block handles
    * activeExecutors.delete — do NOT delete here.
    *
-   * Waiting-approval branch: executor.run() has already returned (suspended), so
-   * run()'s finally will NOT re-fire. We must do ALL cleanup here.
+   * Waiting-approval branch: the conversation has a pending approval that this
+   * task owns. Its approvalMap entry names the owner; when the entry is gone,
+   * the owner of the conversation's open turn does, since only the task that
+   * started the turn can suspend it. When the entry names this task,
+   * executor.run() has already returned (suspended), so run()'s finally will
+   * NOT re-fire: we must do ALL cleanup here. This task's entry is gone while
+   * its approval is still being saved, and after a decision consumed it while
+   * its resume starts. run() or the resume is then still in flight, and
+   * abort() unwinds it.
+   *
+   * The executor reads the pending approval from its conversation, which every
+   * task on the session key shares. A task stopped before its turn started,
+   * while another task's approval waits on the same chat, is being saved, or
+   * was just decided, has not suspended on it: the entry, or the open turn
+   * when the entry is gone, names the other task. The processing branch runs,
+   * and that approval, its entry, its timer, its turn and its resume stay as
+   * they are.
    */
   private subscribeLifecycle(): void {
     this.lifecycle.on('transition', ev => {
       if (ev.to !== 'cancelled') return
       // Issue #1640 (X11/R85): identity revocation/relink reconciliation owns
       // its own unwind + `endObsoleteApprovalSession` boundary; do not run the
-      // generic `cancelTurnBySessionKey` / `clearPendingApproval` subscriber.
+      // generic `cancelTurnBySessionKey` subscriber.
       if (ev.reason === 'identity_revoked' || ev.reason === 'identity_changed') {
         return
       }
@@ -2386,11 +2375,13 @@ export class AgentStateMachine extends EventEmitter {
       if (!executor) return
 
       try {
-        if (executor.pendingApproval) {
-          // Waiting-approval branch: executor.run() has already returned (suspended).
-          // We must do ALL cleanup here — the finally block in run() will not re-fire.
-          const reqId = executor.pendingApproval.request_id
-          const entry = this.approvalMap.get(reqId)
+        const pending = executor.pendingApproval
+        const entry = pending ? this.approvalMap.get(pending.request_id) : undefined
+        const ownsWait = entry ? entry.taskId === ev.taskId : executor.turnOwnerTaskId === ev.taskId
+        if (pending && ownsWait) {
+          // Waiting-approval branch (see the doc above): do ALL cleanup here —
+          // a suspended run()'s finally block will not re-fire.
+          const reqId = pending.request_id
           if (entry?.timerId) clearTimeout(entry.timerId)
           this.approvalMap.delete(reqId)
 
@@ -2399,22 +2390,19 @@ export class AgentStateMachine extends EventEmitter {
           // origin-less cron task).
           const sessionKey =
             executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
-          this.conversationManager.cancelTurnBySessionKey(sessionKey)
-          // T2.1: clearPendingApproval is async (IronClaw write-through for
-          // the cancel-during-approval path). B5 — wrapped in a bounded
-          // retry queue so transient SQLite failures don't leave an orphan
-          // pending_approval row. `tryClearPendingApproval` is fire-and-
-          // forget by design (the lifecycle subscriber is sync); the retry
-          // timer drains pending failures.
-          this.tryClearPendingApproval(sessionKey)
+          this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
+          // This task owns the open turn here, so cancelTurnBySessionKey
+          // deletes the approval's stored row in the same write as the cancel
+          // message.
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
-          executor.abort() // defensive; no-op while suspended
+          executor.abort() // no-op while suspended; unwinds a run or resume still in flight
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
           return
         }
 
-        // Processing branch: executor is in the tool-use loop.
-        // run()'s finally block handles activeExecutors.delete after the loop exits.
+        // Processing branch: executor's run() is in flight (in the tool-use
+        // loop, or before its turn starts). run()'s finally block handles
+        // activeExecutors.delete once it settles.
         // The turn's helper cards are withdrawn first, with no next card.
         this.helperApprovalBroker.withdrawTurn(ev.taskId, 'cancel')
         executor.abort()
@@ -2423,74 +2411,6 @@ export class AgentStateMachine extends EventEmitter {
         // Invariant I11: do NOT re-throw; SseProgressReporter must still fire
       }
     })
-  }
-
-  // ─── B5 — clear-pending-approval retry queue ────────────────────────────
-
-  /** Max number of attempts before we drop a clearPendingApproval entry
-   *  and rely on the cold-start TTL filter (B7) as last-resort cleanup. */
-  private static readonly CLEAR_RETRY_MAX_ATTEMPTS = 10
-  /** Base backoff (ms). Each retry waits `base * 2^(attempt-1)`, capped at 1h. */
-  private static readonly CLEAR_RETRY_BASE_MS = 5_000
-  private static readonly CLEAR_RETRY_CAP_MS = 3_600_000
-
-  /**
-   * Attempt to clear a pending approval and enqueue a retry on failure.
-   * Replaces the legacy fire-and-forget `.catch(log)` pattern so transient
-   * SQLite errors don't silently leak orphan `pending_approval` rows that
-   * cold-start would later resurrect.
-   */
-  private tryClearPendingApproval(sessionKey: string): void {
-    this.conversationManager
-      .clearPendingApproval(sessionKey)
-      .then(() => {
-        // Success — drop any prior retry bookkeeping.
-        this.clearPendingApprovalRetries.delete(sessionKey)
-      })
-      .catch(err => {
-        this.scheduleClearRetry(sessionKey, err)
-      })
-  }
-
-  private scheduleClearRetry(sessionKey: string, lastErr: unknown): void {
-    const prior = this.clearPendingApprovalRetries.get(sessionKey)
-    const attempts = (prior?.attempts ?? 0) + 1
-    if (attempts > AgentStateMachine.CLEAR_RETRY_MAX_ATTEMPTS) {
-      logger.error(
-        {
-          attempts: attempts - 1,
-          err: lastErr instanceof Error ? lastErr : new Error('Non-error persistence failure'),
-        },
-        'Approval cleanup exhausted retries; awaiting cold-start recovery'
-      )
-      this.clearPendingApprovalRetries.delete(sessionKey)
-      return
-    }
-    const backoff = Math.min(
-      AgentStateMachine.CLEAR_RETRY_BASE_MS * 2 ** (attempts - 1),
-      AgentStateMachine.CLEAR_RETRY_CAP_MS
-    )
-    const nextTry = Date.now() + backoff
-    this.clearPendingApprovalRetries.set(sessionKey, { attempts, nextTry })
-    logger.warn(
-      {
-        attempts,
-        backoffMs: backoff,
-        err: lastErr instanceof Error ? lastErr : new Error('Non-error persistence failure'),
-      },
-      'Approval cleanup failed; retry scheduled'
-    )
-  }
-
-  private drainClearPendingApprovalRetries(): void {
-    if (this.clearPendingApprovalRetries.size === 0) return
-    const now = Date.now()
-    for (const [sessionKey, entry] of this.clearPendingApprovalRetries) {
-      if (entry.nextTry > now) continue
-      // Re-attempt. `tryClearPendingApproval` either deletes the entry on
-      // success or re-schedules via `scheduleClearRetry`.
-      this.tryClearPendingApproval(sessionKey)
-    }
   }
 
   /**

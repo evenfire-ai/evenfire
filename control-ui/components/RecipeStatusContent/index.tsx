@@ -23,7 +23,6 @@ import type {
   WorkflowRecipeResource,
 } from '@lib/api'
 import type {
-  FailureAnalysis,
   GrantsReadonlyPanelProps,
   RecipeStatusContentProps,
   StepStatus,
@@ -726,113 +725,24 @@ function formatElapsed(startedAt?: string): string {
   return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`
 }
 
-function analyzeFailure(
-  recipeName: string,
-  message?: string,
-  steps?: StepStatus[],
-  childRecipeName?: string | null
-): FailureAnalysis | null {
-  const failedStep = steps?.find(s => s.phase === 'failed')
-  const errorText = [message, failedStep?.error, failedStep?.output]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-
-  if (!errorText) return null
-  const targetRecipeName = childRecipeName || recipeName
-
-  if (
-    (errorText.includes('spec.workloads') && errorText.includes('unresolved template reference')) ||
-    errorText.includes('template injection') ||
-    errorText.includes('blocked template key')
-  ) {
-    return {
-      type: 'validation',
-      title: 'WorkflowRecipe Template Resolution Failed',
-      suggestion:
-        'WRC rejected the WorkflowRecipe before runtime workloads executed. Review the field path in the status message and the child recipe spec.',
-      debugHint: `kubectl get workflowrecipe -n sandbox-recipes ${targetRecipeName} -o yaml\nkubectl get events -n sandbox-recipes --sort-by=.lastTimestamp\nkubectl get pods -n sandbox-recipes -l clerum.io/parent-recipe=${recipeName}`,
-    }
-  }
-
-  if (
-    errorText.includes('fetch failed') ||
-    errorText.includes('econnrefused') ||
-    errorText.includes('connection refused')
-  ) {
-    return {
-      type: 'infra',
-      title: 'Network / Infrastructure Error',
-      suggestion:
-        'The coordinator could not reach the mcp-host pod. Usually a pod startup race condition or DNS issue inside the cluster. The readiness gate should handle this automatically — check coordinator logs.',
-      debugHint: `kubectl --context=<context> logs -n sandbox-recipes -l recipe=${recipeName} -c coordinator --tail=60\nkubectl --context=<context> get pods -n sandbox-recipes`,
-    }
-  }
-
-  if (
-    errorText.includes('model-config-failed') ||
-    errorText.includes('configure-model') ||
-    (errorText.includes('model') && errorText.includes('failed'))
-  ) {
-    return {
-      type: 'config',
-      title: 'Model Configuration Error',
-      suggestion:
-        'The agent model/provider configuration failed. Verify spec.agent.provider and spec.agent.model are correct, and that the API key secret exists in the cluster.',
-      debugHint: `kubectl --context=<context> get secret chatllm-api-keys -n mcp-host\nkubectl --context=<context> get configmap clerum-model-secret-mapping -n mcp-host\nkubectl --context=<context> logs -n sandbox-recipes -l recipe=${recipeName} --tail=40`,
-    }
-  }
-
-  if (errorText.includes('timeout') || errorText.includes('step-timeout')) {
-    return {
-      type: 'timeout',
-      title: 'Step Timeout',
-      suggestion:
-        'A step exceeded its timeout (default 300s). Increase spec.steps[].timeoutSeconds or check if the mcp-host is stuck waiting for an LLM response.',
-      debugHint: `kubectl --context=<context> logs -n mcp-host deploy/mcp-host --tail=60`,
-    }
-  }
-
-  if (errorText.includes('cyclic') || errorText.includes('circular')) {
-    return {
-      type: 'dependency',
-      title: 'Circular Step Dependency',
-      suggestion:
-        'Steps have a circular dependsOn chain. Review spec.steps[].dependsOn — the dependency graph must be a DAG (no cycles).',
-    }
-  }
-
-  if (
-    errorText.includes('401') ||
-    errorText.includes('403') ||
-    errorText.includes('unauthorized') ||
-    (errorText.includes('token') && errorText.includes('invalid'))
-  ) {
-    return {
-      type: 'auth',
-      title: 'Authentication Error',
-      suggestion:
-        'The coordinator JWT was rejected. This may be a key rotation issue. Re-deploy the recipe or run make minikube-gen-keys to rotate keys.',
-      debugHint: `kubectl --context=<context> get configmap clerum-wrc-public-key -n sandbox-recipes`,
-    }
-  }
-
-  if (errorText.includes('404') || errorText.includes('not found')) {
-    return {
-      type: 'infra',
-      title: 'Resource Not Found (404)',
-      suggestion:
-        'WRC returned 404 when the coordinator tried to report status. WorkflowRecipe CRDs must be in the "sandbox-recipes" namespace; mcp-server is only for rendered MCP transport children.',
-      debugHint: `kubectl --context=<context> get workflowrecipes -n sandbox-recipes`,
-    }
-  }
-
-  return {
-    type: 'unknown',
-    title: 'Workflow Execution Failed',
-    suggestion: 'Check the coordinator and mcp-host logs for the full error trace.',
-    debugHint: `kubectl --context=<context> logs -n sandbox-recipes -l recipe=${recipeName} --tail=100\nkubectl --context=<context> describe pod -n sandbox-recipes -l recipe=${recipeName}`,
-  }
+/**
+ * Pods carry the name of the recipe created for the run, not of its parent.
+ * Without a run, `/status` answers for the latest one but does not name it, so
+ * the commands list the runs and leave a placeholder.
+ */
+function failureDebugCommands(recipeName: string, runRecipeName: string | null): string {
+  const kubectl = (command: string) => `kubectl --context=<context> -n sandbox-recipes ${command}`
+  const target = runRecipeName ?? '<run-recipe>'
+  const inspectTarget = [
+    kubectl(`get workflowrecipe ${target} -o yaml`),
+    kubectl(`logs -l clerum.io/recipe=${target} --tail=100`),
+    kubectl(`describe pod -l clerum.io/recipe=${target}`),
+  ]
+  if (runRecipeName) return inspectTarget.join('\n')
+  const listRuns = kubectl(
+    `get workflowrecipe -l clerum.io/parent-recipe=${recipeName} --sort-by=.metadata.creationTimestamp`
+  )
+  return [listRuns, ...inspectTarget].join('\n')
 }
 
 function formatDuration(startedAt?: string, completedAt?: string): string | null {
@@ -1036,7 +946,9 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
       ? runtimeSteps
       : undefined
   const hasFailed = wfExecution?.phase === 'failed' || phase?.trim().toLowerCase() === 'failed'
-  const failureAnalysis = hasFailed ? analyzeFailure(name, message, steps, childName) : null
+  const failedStep = steps?.find(step => step.phase === 'failed')
+  const hasFailureDetail = Boolean(message || failedStep?.error || failedStep?.output)
+  const debugCommands = hasFailed && hasFailureDetail ? failureDebugCommands(name, childName) : null
   const crdArtifacts = status?.artifacts as ArtifactInfo[] | undefined
   const artifacts = crdArtifacts ?? extractArtifactsFromSteps(steps)
 
@@ -1101,14 +1013,13 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
       })
       .catch(e => {
         if (cancelled) return
-        const msg = e instanceof Error ? e.message : 'Failed to load status'
         // 404 on the runId path means the child WorkflowRecipe doesn't
         // exist (yet, or anymore). Surface a friendly state instead of
         // the raw "404 Not Found" error banner.
-        if (childName && msg.startsWith('404 ')) {
+        if (childName && (e as { status?: unknown } | null)?.status === 404) {
           setRunMissing(true)
         } else {
-          setError(msg)
+          setError(e instanceof Error ? e.message : 'Failed to load status')
         }
       })
       .finally(() => {
@@ -1572,7 +1483,7 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
               </div>
             )}
 
-            {failureAnalysis && (
+            {debugCommands && (
               <div
                 style={{
                   border: '1px solid #5a1a1a',
@@ -1583,65 +1494,50 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
                   gap: 8,
                 }}
               >
-                <div
-                  style={{
-                    color: '#f87171',
-                    fontWeight: 700,
-                    fontSize: '0.9rem',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <span
-                    style={{
-                      padding: '1px 6px',
-                      borderRadius: 3,
-                      background: '#3a1a1a',
-                      fontSize: '0.72rem',
-                      fontFamily: 'monospace',
-                    }}
-                  >
-                    {failureAnalysis.type.toUpperCase()}
-                  </span>
-                  {failureAnalysis.title}
+                <div style={{ color: '#f87171', fontWeight: 700, fontSize: '0.9rem' }}>
+                  Workflow Execution Failed
                 </div>
                 <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
-                  {failureAnalysis.suggestion}
+                  Start with the error above and the recipe spec. If the run started, check the
+                  coordinator and mcp-host logs.
                 </p>
-                {failureAnalysis.debugHint && (
-                  <div>
-                    <div
+                {!childName && (
+                  <p style={{ margin: 0, color: 'var(--cu-text-soft)', fontSize: '0.85rem' }}>
+                    Replace &lt;run-recipe&gt; with the last recipe the first command lists, or with{' '}
+                    {name} if it lists none.
+                  </p>
+                )}
+                <div>
+                  <div
+                    style={{
+                      color: 'var(--cu-text-muted)',
+                      fontSize: '0.78rem',
+                      fontWeight: 600,
+                      marginBottom: 4,
+                    }}
+                  >
+                    Debug commands:
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                    <pre
                       style={{
-                        color: 'var(--cu-text-muted)',
-                        fontSize: '0.78rem',
-                        fontWeight: 600,
-                        marginBottom: 4,
+                        margin: 0,
+                        padding: '8px 10px',
+                        background: 'var(--cu-bg-elevated)',
+                        borderRadius: 6,
+                        color: 'var(--cu-text-soft)',
+                        fontSize: '0.75rem',
+                        fontFamily: 'monospace',
+                        flexGrow: 1,
+                        overflow: 'auto',
+                        whiteSpace: 'pre-wrap',
                       }}
                     >
-                      Debug commands:
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
-                      <pre
-                        style={{
-                          margin: 0,
-                          padding: '8px 10px',
-                          background: 'var(--cu-bg-elevated)',
-                          borderRadius: 6,
-                          color: 'var(--cu-text-soft)',
-                          fontSize: '0.75rem',
-                          fontFamily: 'monospace',
-                          flexGrow: 1,
-                          overflow: 'auto',
-                          whiteSpace: 'pre-wrap',
-                        }}
-                      >
-                        {failureAnalysis.debugHint}
-                      </pre>
-                      <CopyButton text={failureAnalysis.debugHint} label="Copy" />
-                    </div>
+                      {debugCommands}
+                    </pre>
+                    <CopyButton text={debugCommands} label="Copy" />
                   </div>
-                )}
+                </div>
               </div>
             )}
 
