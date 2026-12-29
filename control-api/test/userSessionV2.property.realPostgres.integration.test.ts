@@ -62,7 +62,7 @@ const DAY = 86_400
 const TOKEN_LIFE = 3_605
 type Kind = 'renew' | 'logout' | 'use' | 'login' | 'revokeAll' | 'retire' | 'elapse'
 /** The requests that judge the session whatever the age of the token. Any other refuses it. */
-const JUDGES_EXPIRED: readonly Kind[] = ['renew']
+const JUDGES_EXPIRED: readonly Kind[] = ['renew', 'logout']
 type Carrier = 'current' | 'prior' | 'old' | 'otherSv'
 
 type Op = {
@@ -328,6 +328,10 @@ describeRealPostgres('V2 user session model', () => {
       if (refusedByAge(o) && (status !== 401 || txs.length > 0)) {
         v.push(`expired token: ${o.label} answered ${status} with ${txs.length} transactions`)
       }
+      // Without a transaction there is no step for the model to judge.
+      if (!refusedByAge(o) && txs.length === 0) {
+        v.push(`${o.label} answered ${status} without looking at the session`)
+      }
       if (
         o.worth === 'superseded' &&
         !refusedByAge(o) &&
@@ -363,6 +367,8 @@ describeRealPostgres('V2 user session model', () => {
         }
       }
       if (o.kind === 'logout') {
+        const uses = txs.flatMap(t => t.writes).filter(x => /SET\s+last_used_at/.test(x))
+        if (uses.length > 0) v.push(`${o.label} counted as a use`)
         if (txs.length > 2) v.push(`${o.label} took ${txs.length} transactions`)
       }
       if (o.kind === 'renew' && status === 200 && !elapsed) {
@@ -816,18 +822,18 @@ describeRealPostgres('V2 user session model', () => {
       calm,
     ],
     // A rotation and the end of its overlap between the two transactions of a logout.
-    [logout('current'), new StepCmd(1), renew('current'), new StepCmd(2), at(13), calm],
+    [logout('current', true), new StepCmd(1), renew('current'), new StepCmd(2), at(13), calm],
     [
       renew('current'),
       calm,
-      logout('prior'),
+      logout('prior', true),
       calm,
       new LoginCmd(),
       calm,
       renew('current'),
       calm,
       at(13),
-      logout('prior'),
+      logout('prior', true),
       calm,
     ],
     [
@@ -835,8 +841,6 @@ describeRealPostgres('V2 user session model', () => {
       calm,
       at(13),
       use('prior', true),
-      calm,
-      logout('prior', true),
       calm,
       use('prior'),
       calm,
@@ -852,9 +856,9 @@ describeRealPostgres('V2 user session model', () => {
       calm,
       renew('prior'),
       calm,
-      logout('current', false, 'fail'),
+      logout('current', true, 'fail'),
       calm,
-      logout('current', false, 'cut'),
+      logout('current', true, 'cut'),
       calm,
     ],
     [
@@ -913,6 +917,12 @@ describeRealPostgres('V2 user session model', () => {
       new LoginCmd(),
       calm,
       logout('current'),
+      calm,
+      new LoginCmd(),
+      calm,
+      renew('current'),
+      calm,
+      logout('prior'),
       calm,
     ],
   ]
@@ -973,12 +983,14 @@ describeRealPostgres('V2 user session model', () => {
     'revokeAll: waited for the row',
     'reuse: renew with a expired superseded token',
     'reuse: logout with a valid superseded token',
+    'reuse: logout with a expired superseded token',
     'reuse: use with a valid superseded token',
     'reuse: the overlap ended while waiting for the row',
     'refused: revoked while waiting for the row',
     'logout 200: valid current',
     'logout 200: valid prior',
-    'refused: logout with an expired token',
+    'logout 200: expired current',
+    'logout 200: expired prior',
     'refused: use with an expired token',
     'logout: another operation between its transactions',
     'cut commit: renew',

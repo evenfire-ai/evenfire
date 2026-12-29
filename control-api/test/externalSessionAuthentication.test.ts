@@ -181,6 +181,47 @@ describe('external user-session authentication boundary', () => {
     ).resolves.toEqual({ status: 'invalid', reason: 'session_contract_not_accepted' })
   })
 
+  it('takes an expired token for a logout only, and only a v2 one', async () => {
+    const identity = validIdentity()
+    sessionMocks.validateUserSessionClaims.mockResolvedValue({ status: 'valid', identity })
+    const refused = { status: 'invalid', reason: 'invalid_representation' }
+    const expiredAt = nowSeconds - 7200
+    const expiredV2 = signUserSessionV2Token(
+      {
+        sub: identity.userId,
+        sid: identity.sid,
+        jti: identity.jti,
+        sv: identity.sessionVersion,
+        auth_time: expiredAt,
+        amr: ['pwd'],
+      },
+      expiredAt
+    )
+    const { exp: _exp, iat: _iat, ...v1Claims } = jwt.decode(v1Token()) as jwt.JwtPayload
+    const v1 = (iat: number) =>
+      jwt.sign({ ...v1Claims, iat, exp: iat + 3600 }, config.sessionJwtPrivateKey, {
+        algorithm: 'RS256',
+      })
+
+    const as = (token: string, purpose: 'revoke_cleanup' | 'protected') =>
+      authenticateExternalUserSession(token, { purpose, policy: policy() })
+    await expect(as(expiredV2, 'protected')).resolves.toEqual(refused)
+    expect(sessionMocks.validateUserSessionClaims).not.toHaveBeenCalled()
+    await expect(as(expiredV2, 'revoke_cleanup')).resolves.toMatchObject({
+      status: 'authenticated',
+      contract: 'v2',
+    })
+
+    sessionMocks.validateLegacyUserSession.mockResolvedValue({
+      status: 'valid',
+      identity: validIdentity({ sid: '', sessionVersion: 0 }),
+    })
+    await expect(as(v1(expiredAt), 'revoke_cleanup')).resolves.toEqual(refused)
+    expect(sessionMocks.validateLegacyUserSession).not.toHaveBeenCalled()
+    // The same token, unexpired, gets in: the expiry is what refused it.
+    await expect(as(v1(nowSeconds), 'revoke_cleanup')).resolves.toMatchObject({ contract: 'v1' })
+  })
+
   it('enforces minimum client before live authority work', async () => {
     const token = v1Token()
     const minimum = policy({

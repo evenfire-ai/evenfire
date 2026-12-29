@@ -214,6 +214,16 @@ describeRealPostgres('V2 user session scenarios', () => {
     expect((await ask('renew', current)).status).toBe(200)
   })
 
+  it('does not lengthen the session with a logout whose second transaction fails', async () => {
+    const s = await session()
+    await w.age(w.side, s.u.userId, 13 * DAY)
+    const before = await stored(s.sid)
+    const r = await ask('logout', expired(s.a), { failTx: 1 })
+    expect(r.status).toBe(503)
+    expect(await stored(s.sid)).toEqual(before)
+    expect((await row(s.u, s.sid))!.revoked).toBe(false)
+  })
+
   it('judges the token of a logout again in its second transaction', async () => {
     const s = await session()
     expect((await ask('renew', s.a)).status).toBe(200)
@@ -292,7 +302,7 @@ describeRealPostgres('V2 user session scenarios', () => {
     expect(await reason(s.u, s.sid)).toBe('session_limit')
   })
 
-  describe('an expired token anywhere but the renewal', () => {
+  describe('an expired token anywhere but the renewal and the logout', () => {
     type Presented = { token: string; user: SessionUser; teamId: string }
     /** Whether each request that authenticates for a purpose accepted the session presented. */
     const REQUESTS: Record<string, Record<string, (p: Presented) => Promise<boolean>>> = {
@@ -309,7 +319,6 @@ describeRealPostgres('V2 user session scenarios', () => {
         'POST /external/rpc/token': p =>
           accepted('rpcToken', p, { sessionToken: p.token, scopes: [], hostRefs: ['none'] }),
       },
-      revoke_cleanup: { 'POST /external/auth/session/logout': p => accepted('logout', p) },
       // No route asks for it today.
       workflow_user: {
         'the authentication boundary': async p => {
@@ -320,7 +329,7 @@ describeRealPostgres('V2 user session scenarios', () => {
         },
       },
     }
-    const purposes = externalSessionPurposes().filter(p => p !== 'renew')
+    const purposes = externalSessionPurposes().filter(p => p !== 'revoke_cleanup')
 
     async function accepted(
       route: Parameters<UserSessionV2World['send']>[0],

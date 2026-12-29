@@ -134,12 +134,12 @@ export const renewStep =
       )
     })
 
-/** The first transaction of a logout authenticates it like any request, and so counts as a use. */
+/** The first transaction of a logout only judges: a logout is not a use. */
 export const logoutJudge =
   (p: Presented): Step['run'] =>
   (st, local, t) =>
     judge(st, p, t, local.active!).map(v => ({
-      st: v.as ? put(v.st, p.sid, { used: t }) : v.st,
+      st: v.st,
       local,
       ...(v.as ? {} : { reply: { status: 401 } }),
     }))
