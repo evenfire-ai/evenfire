@@ -706,6 +706,9 @@ describe('RecipeStatusContent — runId child resolution', () => {
     await waitFor(() =>
       expect(screen.getByText(/This run isn.t in the cluster/i)).toBeInTheDocument()
     )
+    expect(
+      screen.getByText(/The Kubernetes WorkflowRecipe resource for this run/)
+    ).toBeInTheDocument()
     expect(screen.queryByText('Reworded')).not.toBeInTheDocument()
   })
 

@@ -1112,9 +1112,9 @@ export function RecipeStatusContent({ name, namespace, runId }: RecipeStatusCont
             }}
             role="status"
           >
-            This run isn&apos;t in the cluster. The Kubernetes resource for this run is either still
-            being created (queued runs) or has been cleaned up. If the run is in flight it will
-            appear here once the controller picks it up.
+            This run isn&apos;t in the cluster. The Kubernetes WorkflowRecipe resource for this run
+            is either still being created (queued runs) or has been cleaned up. If the run is in
+            flight it will appear here once the controller picks it up.
           </p>
         )}
         {error && (
