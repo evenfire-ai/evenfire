@@ -93,14 +93,17 @@ const MISSING_CREDENTIAL =
  */
 const CHANNEL_NOT_FOUND = /^communicationchannels[./].* not found\b/
 
-/** The message for each field of a 422 `{ errors }`, or `null` for another body. */
+/**
+ * The message for each field of a 422 `{ errors }`, or `null` for another body.
+ * control-api names `spec.hostRef` only when the agent does not exist.
+ */
 function fieldErrorsText(errors: unknown): string | null {
   if (!Array.isArray(errors)) return null
   const messages = errors.flatMap((entry: unknown) => {
     const { field, message } = (entry ?? {}) as { field?: unknown; message?: unknown }
     if (typeof message !== 'string' || !message) return []
     const sentence = asSentence(message[0]!.toUpperCase() + message.slice(1))
-    return field === 'spec.hostRef' && message.endsWith(' does not exist')
+    return field === 'spec.hostRef'
       ? [`${sentence} Choose another agent and save again.`]
       : [sentence]
   })

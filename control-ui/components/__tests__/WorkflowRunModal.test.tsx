@@ -191,27 +191,18 @@ describe('WorkflowRunModal — error handling', () => {
     expect(onStarted).not.toHaveBeenCalled()
   })
 
-  it('test_workflowRunModal_oldControlApiRequiresUserSessionError_mapsToOperatorMessage', async () => {
-    vi.mocked(api.triggerWorkflow).mockRejectedValue(
-      new Error('403 Forbidden - {"error":"on_demand_approval_requires_user_session"}')
-    )
-
-    render(
-      <WorkflowRunModal name={NAME} namespace={NAMESPACE} onClose={vi.fn()} onStarted={vi.fn()} />
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: /^run as operator$/i }))
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        'This cluster is still running an older Control API that blocks operator runs for approval-gated workflows. Redeploy control-api and retry.'
-      )
-    })
-  })
-
   it('test_workflowRunModal_runtimeNotReadyError_mapsToRetryMessage', async () => {
+    const { formatApiError } = await vi.importActual<typeof api>('../../lib/api')
     vi.mocked(api.triggerWorkflow).mockRejectedValue(
-      new Error('409 Conflict - {"error":"workflow_runtime_not_ready"}')
+      formatApiError(
+        new Response(null, { status: 409, statusText: 'Conflict' }),
+        JSON.stringify({
+          error: 'workflow_runtime_not_ready',
+          reason: 'mcpserver_not_ready',
+          message:
+            'Workflow runtime MCP server "report-web-search" is not ready yet. Retry when the workflow infrastructure is ready.',
+        })
+      )
     )
 
     render(

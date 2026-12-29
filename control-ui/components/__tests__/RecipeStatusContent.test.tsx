@@ -384,101 +384,28 @@ describe('RecipeStatusContent — auto-refresh', () => {
 
 // ─── Failure analysis ─────────────────────────────────────────────────────────
 describe('RecipeStatusContent — failure analysis', () => {
-  it('shows INFRA failure analysis for fetch failed', async () => {
+  it.each([
+    'spec.workloads[1].env[DB_MODE].value: Unresolved template reference: "computed.db_mode"',
+    'fetch failed: ECONNREFUSED',
+    'provider zai returned 401: model request failed',
+    'Step "research" failed: 404 page not found',
+    'something went wrong',
+  ])('shows the original message with the same general advice: %s', async message => {
     mockGetStatus.mockResolvedValue({
       phase: 'failed',
-      workflowExecution: { phase: 'failed' },
-      message: 'fetch failed: ECONNREFUSED',
-      steps: [],
-    })
-    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() =>
-      expect(screen.getByText('Network / Infrastructure Error')).toBeInTheDocument()
-    )
-    expect(screen.getByText('Debug commands:')).toBeInTheDocument()
-  })
-
-  it('shows CONFIG failure analysis for model-config-failed', async () => {
-    mockGetStatus.mockResolvedValue({
-      phase: 'failed',
-      workflowExecution: { phase: 'failed' },
-      message: 'model-config-failed: provider zai returned 401',
-      steps: [],
-    })
-    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Model Configuration Error')).toBeInTheDocument())
-  })
-
-  it('shows TIMEOUT failure analysis for step-timeout', async () => {
-    mockGetStatus.mockResolvedValue({
-      phase: 'failed',
-      workflowExecution: { phase: 'failed' },
-      message: 'step-timeout after 300s',
-      steps: [],
-    })
-    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Step Timeout')).toBeInTheDocument())
-  })
-
-  it('shows AUTH failure analysis for 401', async () => {
-    mockGetStatus.mockResolvedValue({
-      phase: 'active',
-      workflowExecution: { phase: 'failed' },
-      message: 'WRC rejected token: 401 unauthorized',
-      steps: [],
-    })
-    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Authentication Error')).toBeInTheDocument())
-  })
-
-  it('shows INFRA 404 failure for not found', async () => {
-    mockGetStatus.mockResolvedValue({
-      phase: 'active',
-      workflowExecution: { phase: 'failed' },
-      message: 'WRC returned 404 on GET status',
-      steps: [],
-    })
-    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Resource Not Found (404)')).toBeInTheDocument())
-  })
-
-  it('shows template-resolution analysis before coordinator runtime debugging', async () => {
-    mockGetStatus.mockResolvedValue({
-      phase: 'failed',
-      workflowExecution: { phase: 'failed' },
-      message:
-        'spec.workloads[1].env[DB_MODE].value: Unresolved template reference: "computed.db_mode"',
+      workflowExecution: { phase: 'failed', message },
       steps: [],
     })
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
 
-    await waitFor(() =>
-      expect(screen.getByText('WorkflowRecipe Template Resolution Failed')).toBeInTheDocument()
-    )
-    expect(screen.getByText(/WRC rejected the WorkflowRecipe/)).toBeInTheDocument()
+    expect(await screen.findByText('Workflow Execution Failed')).toBeInTheDocument()
+    expect(screen.getByText(message)).toBeInTheDocument()
     expect(
-      screen.getByText((content, element) => {
-        return (
-          element?.tagName.toLowerCase() === 'pre' &&
-          content.includes('kubectl get workflowrecipe -n sandbox-recipes test-recipe -o yaml') &&
-          content.includes('clerum.io/parent-recipe=test-recipe') &&
-          !content.includes('clerum-test')
-        )
-      })
+      screen.getByText('Check the coordinator and mcp-host logs for the full error trace.')
     ).toBeInTheDocument()
-    expect(screen.queryByText('Workflow Execution Failed')).not.toBeInTheDocument()
-    expect(screen.queryByText(/coordinator and mcp-host logs/)).not.toBeInTheDocument()
-  })
-
-  it('shows generic failure analysis for unknown error', async () => {
-    mockGetStatus.mockResolvedValue({
-      phase: 'failed',
-      workflowExecution: { phase: 'failed' },
-      message: 'something went wrong',
-      steps: [],
-    })
-    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText('Workflow Execution Failed')).toBeInTheDocument())
+    expect(
+      screen.getByText(/describe pod -n sandbox-recipes -l recipe=test-recipe/)
+    ).toBeInTheDocument()
   })
 
   it('shows failure analysis with copy button for debug commands', async () => {
@@ -700,13 +627,22 @@ describe('RecipeStatusContent — runId child resolution', () => {
     // First call: spec one-shot — child fetch fails with 404.
     // Second call: spec one-shot fallback to parent — also empty (best-effort).
     // Third call: runtime status fetcher with childName — also 404.
-    mockGetRecipe.mockRejectedValue(new Error('404 Not Found'))
+    const { formatApiError } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    const missing = formatApiError(
+      new Response(null, { status: 404, statusText: 'Not Found' }),
+      JSON.stringify({
+        error: 'workflowrecipes/test-recipe-abcd1234 not found in namespace sandbox-recipes',
+        correlationId: 'c1',
+      })
+    )
+    missing.message = 'Reworded'
+    mockGetRecipe.mockRejectedValue(missing)
     render(<RecipeStatusContent {...DEFAULT_PROPS} runId="ABCD1234-aaaa-bbbb-cccc-dddddddddddd" />)
     await waitFor(() =>
       expect(screen.getByText(/This run isn.t in the cluster/i)).toBeInTheDocument()
     )
-    // The raw "404 Not Found" must NOT bubble up as the error banner.
-    expect(screen.queryByText('404 Not Found')).not.toBeInTheDocument()
+    expect(screen.queryByText('Reworded')).not.toBeInTheDocument()
   })
 
   it('downloads artifacts through the run-scoped admin URL when runId is provided', async () => {

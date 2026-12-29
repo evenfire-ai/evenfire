@@ -1562,6 +1562,47 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     })
   })
 
+  it('looks for the copy source in the list when its own read answers 404', async () => {
+    mockSearchParams.set('copyFrom', 'source-channel')
+    mockSearchParams.set('provider', 'telegram')
+    vi.mocked(api.apiGet).mockImplementation(async path => {
+      if (path === '/api/v1/admin/communication-channels/source-channel') {
+        throw api.formatApiError(
+          new Response(null, { status: 404, statusText: 'Not Found' }),
+          JSON.stringify({
+            error: 'communicationchannels/source-channel not found in namespace channels',
+            correlationId: 'c1',
+          })
+        )
+      }
+      return { items: [] }
+    })
+    renderPage()
+    expect(
+      await screen.findByText('Communication channel source-channel was not found.')
+    ).toBeVisible()
+  })
+
+  it('shows a refused copy read whose text contains 404 instead of searching the list', async () => {
+    mockSearchParams.set('copyFrom', 'sales-404')
+    mockSearchParams.set('provider', 'telegram')
+    vi.mocked(api.apiGet).mockImplementation(async path => {
+      if (path === '/api/v1/admin/communication-channels/sales-404') {
+        throw api.formatApiError(
+          new Response(null, { status: 403, statusText: 'Forbidden' }),
+          JSON.stringify({
+            error: 'communicationchannels.clerum.io "sales-404" is forbidden',
+            correlationId: 'c1',
+          })
+        )
+      }
+      return { items: [] }
+    })
+    renderPage()
+    expect(await screen.findByText(/"sales-404" is forbidden/)).toBeVisible()
+    expect(api.apiGet).not.toHaveBeenCalledWith('/api/v1/admin/communication-channels')
+  })
+
   it('never creates an email channel, also when a copy link names one', async () => {
     mockSearchParams.set('copyFrom', 'inbox')
     mockSearchParams.set('provider', 'email')

@@ -24,15 +24,10 @@ function generateIdempotencyKey(): string {
 }
 
 function operatorRunErrorMessage(err: unknown): string {
-  const message = err instanceof Error ? err.message : 'Failed to trigger run'
-  if (message.includes('on_demand_approval_requires_user_session')) {
-    // Compatibility for clusters still rolling from the pre-operator-run Control API.
-    return 'This cluster is still running an older Control API that blocks operator runs for approval-gated workflows. Redeploy control-api and retry.'
-  }
-  if (message.includes('workflow_runtime_not_ready')) {
+  if ((err as { code?: unknown } | null)?.code === 'workflow_runtime_not_ready') {
     return 'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.'
   }
-  return message
+  return err instanceof Error ? err.message : 'Failed to trigger run'
 }
 
 export function WorkflowRunModal({

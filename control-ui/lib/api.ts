@@ -5,6 +5,7 @@ import {
   METADATA_READ_CACHE_MAX_ENTRIES,
   METADATA_READ_TTL_MS,
 } from '@constants/readRequests'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
 import type {
   ApiRequestError,
   ApiRequestOptions,
@@ -415,7 +416,7 @@ async function fetchWithTimeout(
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       if (init.signal?.aborted) throw error
-      throw new Error(REQUEST_TIMED_OUT_MESSAGE)
+      throw Object.assign(new Error(REQUEST_TIMED_OUT_MESSAGE), { code: REQUEST_TIMED_OUT_CODE })
     }
     throw error
   } finally {

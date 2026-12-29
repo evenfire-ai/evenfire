@@ -189,6 +189,11 @@ describe('what the page makes of the answers of a channel access save', () => {
       'Agent "agent-a" does not exist. Choose another agent and save again.',
     ],
     [
+      'an agent that is gone, in other words',
+      [{ field: 'spec.hostRef', message: 'that agent was deleted' }],
+      'That agent was deleted. Choose another agent and save again.',
+    ],
+    [
       'several fields',
       [
         { field: 'spec.a', message: 'first is required' },

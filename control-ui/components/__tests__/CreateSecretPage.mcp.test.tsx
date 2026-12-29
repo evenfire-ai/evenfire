@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
 import { ToastProvider } from '@components/Toast'
-import { createMcpSecret, listMcpSecrets } from '@lib/api'
+import { createMcpSecret, formatApiError, listMcpSecrets } from '@lib/api'
 import CreateSecretPage from '../../app/secrets/new/page'
 
 const mockPush = vi.fn()
@@ -105,4 +105,24 @@ describe('Create connector secret flow — name availability', () => {
     })
     expect(mockCreateMcpSecret).not.toHaveBeenCalled()
   })
+
+  // control-api forwards the Kubernetes sentence, or the bare status text when there is none.
+  it.each(['secrets "dfg" already exists', 'Conflict'])(
+    'offers rotation when the create itself is refused because the name is taken: %s',
+    async error => {
+      const body = JSON.stringify({ error, correlationId: 'c1' })
+      mockCreateMcpSecret.mockRejectedValue(
+        formatApiError(new Response(body, { status: 409, statusText: 'Conflict' }), body)
+      )
+      render(<CreateSecretPage />)
+
+      fireEvent.change(secretNameInput(), { target: { value: 'dfg' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+      fireEvent.change(screen.getByPlaceholderText('API_KEY'), { target: { value: 'api-key' } })
+      fireEvent.change(screen.getByPlaceholderText('secret value'), { target: { value: 'tok' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Create secret' }))
+
+      expect(await screen.findByText(/already exists\. Rotate its values/i)).toBeInTheDocument()
+    }
+  )
 })
