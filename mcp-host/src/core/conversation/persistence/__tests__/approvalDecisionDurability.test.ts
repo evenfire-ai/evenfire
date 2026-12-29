@@ -355,5 +355,53 @@ describe('approval decisions across a restart', () => {
       expect(reaped.map(session => session.sessionKey)).toEqual([SESSION_KEY])
       expect(sessionRow(podB)).toEqual({ state: 'idle', active_task_id: null })
     })
+
+    it("logs a failed delete of the stopped approval and keeps the cancel write's error", async () => {
+      const podA = pod()
+      const manager = new ConversationManager(podA.store)
+      const conv = await suspendOn(manager, 'req-1', 'shell_exec')
+      expect(pendingRows(podA)).toBe(1)
+      failCancelBoundary(podA)
+      // Fails a delete of the stopped approval's row. The cancel boundary also
+      // deletes it, but its message insert aborts that transaction first.
+      podA.worker.db.exec(`CREATE TRIGGER fail_stopped_delete BEFORE DELETE ON pending_approvals
+        WHEN OLD.request_id = 'req-1'
+        BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END`)
+      const save = vi.spyOn(podA.store, 'persistTurnCancel')
+      const errors = vi.spyOn(logger, 'error')
+
+      manager.cancelTurn(conv, 'task-req-1')
+
+      expect(save).toHaveBeenCalledWith(conv, 'req-1')
+      const cancelOutcome = Promise.resolve(save.mock.results[0].value).then(
+        () => 'saved',
+        (err: Error) => err.message
+      )
+      const followUp = manager.startTurn(conv, 'next', 'task-next')
+      expect(await cancelOutcome).toBe('injected cancel failure')
+      await followUp
+
+      const deleteFailures = errors.mock.calls.filter(
+        ([, message]) =>
+          message === 'Failed to delete a stopped approval after its cancel write failed'
+      )
+      expect(deleteFailures).toEqual([
+        [
+          expect.objectContaining({
+            err: expect.objectContaining({ message: 'injected delete failure' }),
+            requestId: 'req-1',
+            sessionId: conv.id,
+          }),
+          'Failed to delete a stopped approval after its cancel write failed',
+        ],
+      ])
+      // Witness: the delete failed, so the stopped approval's row is still
+      // stored; the cancel boundary did not land either.
+      expect(pendingRequestIds(podA)).toEqual(['req-1'])
+      expect(cancelMessages(podA)).toBe(0)
+      // The follow-up's start write landed with its task id.
+      expect(sessionRow(podA)).toEqual({ state: 'processing', active_task_id: 'task-next' })
+      errors.mockRestore()
+    })
   })
 })
