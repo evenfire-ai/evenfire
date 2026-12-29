@@ -96,6 +96,8 @@ each `case` counts on its own. There is no baseline file:
   because what the incoming branch brings would look new, and leaves it to CI.
   Without `typescript` it skips it too; run `npm ci` in the repository root to
   install it. In both cases it says so and runs the other rules.
+  `git merge --squash` and a cherry-pick with conflicts do not count as a merge:
+  there the hook can report cases that come from the other branch.
 
 ## Exceptions
 
