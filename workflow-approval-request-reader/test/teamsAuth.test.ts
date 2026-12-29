@@ -12,17 +12,18 @@ function base64UrlJson(value: Record<string, unknown>): string {
 function signedTeamsToken(params: {
   privateKey: KeyObject
   kid: string
-  serviceUrl: string
+  serviceUrl: string | null
 }): string {
   const header = base64UrlJson({ alg: 'RS256', kid: params.kid, typ: 'JWT' })
   const now = Math.floor(Date.now() / 1000)
-  const payload = base64UrlJson({
+  const claims: Record<string, unknown> = {
     aud: APP_ID,
     iss: ISSUER,
     exp: now + 300,
     nbf: now - 10,
-    serviceurl: params.serviceUrl,
-  })
+  }
+  if (params.serviceUrl !== null) claims.serviceurl = params.serviceUrl
+  const payload = base64UrlJson(claims)
   const signer = createSign('RSA-SHA256')
   signer.update(`${header}.${payload}`)
   signer.end()
@@ -35,7 +36,7 @@ describe('verifyTeamsAuthorization', () => {
     vi.resetModules()
   })
 
-  it('accepts matching activity and JWT serviceUrl values', async () => {
+  it('accepts matching activity and JWT serviceUrl values on the Teams service host', async () => {
     const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
     const jwk = publicKey.export({ format: 'jwk' }) as JsonWebKey & {
       alg?: string
@@ -129,7 +130,7 @@ describe('verifyTeamsAuthorization service URL comparison', () => {
     vi.resetModules()
   })
 
-  async function verifyServiceUrls(claim: string, activity: string) {
+  async function verifyServiceUrls(claim: string | null, activity: string | null) {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: string | URL | Request) => {
@@ -160,7 +161,6 @@ describe('verifyTeamsAuthorization service URL comparison', () => {
     ['https://smba.trafficmanager.net/amer/', 'https://SMBA.trafficmanager.net/amer/'],
     ['https://smba.trafficmanager.net/amer/', 'https://smba.trafficmanager.net/amer/?x=1'],
     ['https://smba.trafficmanager.net/amer/', 'https://smba.trafficmanager.net/amer/#f'],
-    ['smba.trafficmanager.net/amer/', 'smba.trafficmanager.net/amer'],
   ])('accepts the claim %s for the activity service URL %s', async (claim, activity) => {
     const { result } = await verifyServiceUrls(claim, activity)
     expect(result).toEqual({ ok: true })
@@ -172,9 +172,125 @@ describe('verifyTeamsAuthorization service URL comparison', () => {
     ['https://smba.trafficmanager.net/amer/', 'http://smba.trafficmanager.net/amer/'],
     ['https://smba.trafficmanager.net/amer/', 'https://smba.trafficmanager.net.evil.example/amer/'],
     ['https://smba.trafficmanager.net/amer/x', 'https://smba.trafficmanager.net/amer///x'],
+    ['https://directline.botframework.com/', 'https://smba.trafficmanager.net/amer/'],
   ])('refuses the claim %s for the activity service URL %s', async (claim, activity) => {
     const { result } = await verifyServiceUrls(claim, activity)
     expect(result).toEqual({ ok: false, error: 'teams_service_url_mismatch' })
+  })
+
+  it.each([
+    'https://directline.botframework.com/',
+    'https://webchat.botframework.com/',
+    'https://evilsmba.trafficmanager.net/amer/',
+    'https://smba.trafficmanager.net.evil.example/amer/',
+    'https://smba.trafficmanager.net./amer/',
+    'https://evil.example/smba.trafficmanager.net/',
+    'https://smba.infra.gcc.teams.microsoft.com/gcc/',
+  ])('refuses the service URL %s outside the Teams service host', async serviceUrl => {
+    const { result } = await verifyServiceUrls(serviceUrl, serviceUrl)
+    expect(result).toEqual({ ok: false, error: 'teams_service_url_not_allowed' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
+  })
+
+  it('refuses an http Teams service URL', async () => {
+    const serviceUrl = 'http://smba.trafficmanager.net/amer/'
+    const { result } = await verifyServiceUrls(serviceUrl, serviceUrl)
+    expect(result).toEqual({ ok: false, error: 'teams_service_url_not_allowed' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
+  })
+
+  it('refuses a Teams service URL carrying a port', async () => {
+    const serviceUrl = 'https://smba.trafficmanager.net:8443/amer/'
+    const { result } = await verifyServiceUrls(serviceUrl, serviceUrl)
+    expect(result).toEqual({ ok: false, error: 'teams_service_url_not_allowed' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
+  })
+
+  it.each([
+    {
+      field: 'username',
+      setCredential: (url: URL) => {
+        url.username = 'fixture-user'
+      },
+    },
+    {
+      field: 'password',
+      setCredential: (url: URL) => {
+        url.password = 'pw'
+      },
+    },
+  ])('refuses a Teams service URL carrying a $field', async ({ setCredential }) => {
+    const u = new URL('https://smba.trafficmanager.net/amer/')
+    setCredential(u)
+    const { result } = await verifyServiceUrls(u.toString(), u.toString())
+    expect(result).toEqual({ ok: false, error: 'teams_service_url_not_allowed' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
+  })
+
+  it('refuses a scheme-less Teams service URL whose normalized value matches the activity URL', async () => {
+    const { result } = await verifyServiceUrls(
+      'smba.trafficmanager.net/amer/',
+      'smba.trafficmanager.net/amer'
+    )
+    expect(result).toEqual({ ok: false, error: 'teams_service_url_not_allowed' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
+  })
+
+  it.each([
+    {
+      scenario: 'Teams claim with null activity',
+      claim: 'https://smba.trafficmanager.net/amer/',
+      activity: null,
+    },
+    {
+      scenario: 'Teams claim with empty activity',
+      claim: 'https://smba.trafficmanager.net/amer/',
+      activity: '',
+    },
+    { scenario: 'no claim with null activity', claim: null, activity: null },
+    {
+      scenario: 'claim outside the Teams host with null activity',
+      claim: 'https://directline.botframework.com/',
+      activity: null,
+    },
+  ])('refuses a missing activity service URL for $scenario', async ({ claim, activity }) => {
+    const { result } = await verifyServiceUrls(claim, activity)
+    expect(result).toEqual({ ok: false, error: 'teams_activity_service_url_missing' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
+  })
+
+  it('refuses a missing signed service URL claim when the activity has a Teams service URL', async () => {
+    const { result } = await verifyServiceUrls(null, 'https://smba.trafficmanager.net/amer/')
+    expect(result).toEqual({ ok: false, error: 'teams_service_url_claim_missing' })
+    const { result: accepted } = await verifyServiceUrls(
+      'https://smba.trafficmanager.net/amer/',
+      'https://smba.trafficmanager.net/amer/'
+    )
+    expect(accepted).toEqual({ ok: true })
   })
 
   it.each([

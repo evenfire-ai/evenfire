@@ -5,7 +5,8 @@
   "t1Packages": [
     "packages/workflow-runtime-core",
     "control-api",
-    "external-rest-api"
+    "external-rest-api",
+    "workflow-recipes"
   ],
   "localT1ExtraPackages": [
     "gfs-controller"
@@ -14,7 +15,8 @@
     "control-api": [
       "packages/workflow-runtime-core",
       "rpc-proxy",
-      "external-rest-api"
+      "external-rest-api",
+      "workflow-recipes"
     ],
     "external-rest-api": [
       "control-api"
@@ -32,6 +34,9 @@
     ],
     "workflow-recipes": [
       "packages/workflow-runtime-core"
+    ],
+    "workflow-approval-request-reader": [
+      "channel-reader"
     ],
     "packages/workflow-sdk": [
       "packages/workflow-runtime-core"

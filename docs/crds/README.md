@@ -19,7 +19,7 @@ kubectl apply -f ./charts/clerum-crds/crds/
 | Context              | `Context`              | Namespaced | MCP server allowlist (and related scope) for Hosts; Control UI auto-creates one per agent | [context.md](context.md)                           |
 | McpServer            | `McpServer`            | Namespaced | Connector deployment (image, transport, auth incl. OAuth, env, egress)                    | [mcpserver.md](mcpserver.md)                       |
 | LlmHook              | `LlmHook`              | Namespaced | Installed guardrail hook called by mcp-host around LLM/tool calls                         | [llmhook.md](llmhook.md)                           |
-| CommunicationChannel | `CommunicationChannel` | Namespaced | Telegram / Email / Slack / Microsoft Teams config + authorized users                      | [communicationchannel.md](communicationchannel.md) |
+| CommunicationChannel | `CommunicationChannel` | Namespaced | Telegram / Email / Slack / Microsoft Teams config + who can talk to the agent             | [communicationchannel.md](communicationchannel.md) |
 | WorkflowRecipe       | `WorkflowRecipe`       | Namespaced | Multi-workload composition with MCP registration                                          | [workflowrecipe.md](workflowrecipe.md)             |
 | WorkflowRecipePolicy | `WorkflowRecipePolicy` | Namespaced | Governance policy for WorkflowRecipes                                                     | [workflowrecipepolicy.md](workflowrecipepolicy.md) |
 | SharedFileSystem     | `SharedFileSystem`     | Namespaced | Per-team shared workspace (read-only to agents)                                           | [sharedfilesystem.md](sharedfilesystem.md)         |

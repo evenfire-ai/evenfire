@@ -1,10 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { RPCClient, SLACK_LINK_SESSION_REFUSAL_CODES } from '../rpcClient'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import {
+  RPCClient,
+  SLACK_LINK_SESSION_REFUSAL_CODES,
+  TEAMS_LINK_SESSION_REFUSAL_CODES,
+} from '../rpcClient'
 import type { Message } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
+
+// The codes control-api refuses a link-session confirm with; its own
+// linkSessionRefusalCodes.contract.test.ts compares them with its source.
+const refusalContract = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../tests/contracts/link-session-refusal-codes.json'),
+    'utf8'
+  )
+) as { slack: string[]; teams: string[] }
 
 function telegramMessage(): Message {
   return {
@@ -169,36 +184,19 @@ describe('RPCClient Slack link-session confirm', () => {
   })
 
   // The eighteen codes the confirm chain returns for medium 'slack' before the
-  // nonce is consumed: control-api's confirmMediumLinkSessionFromReader
-  // (workflowApprovalMediumLinkSessionService.ts), the validateSession closure
-  // of user-approval-requests.routes.ts, and that route's own checks before the
-  // session is read (the channel's owner Host and the limits of the link codes).
-  // 'Too Many Requests' is the answer of the Host's shared request limit
-  // (medium-resolve:<caller>).
-  const refusalCodes = [
-    'slack_workspace_id_required',
-    'provider_channel_id_required',
-    'communication_channel_ref_required',
-    'invalid_nonce',
-    'link_session_not_found',
-    'link_session_consumed',
-    'link_session_expired',
-    'link_session_workspace_mismatch',
-    'link_session_channel_mismatch',
-    'medium_identity_already_bound',
-    'invalid_communication_channel_ref',
-    'slack_target_not_ready',
-    'slack_target_not_found',
-    'communication_channel_not_found',
-    'channel_host_not_allowed',
-    'link_session_rate_limited',
-    'rate_limit_unavailable',
-    'Too Many Requests',
-  ]
+  // nonce is consumed. Sixteen are {ok:false, error} answers of control-api:
+  // confirmMediumLinkSessionFromReader (workflowApprovalMediumLinkSessionService.ts),
+  // the validateSession closure of user-approval-requests.routes.ts, and that
+  // route's own checks before the session is read. Two, 'rate_limit_unavailable'
+  // and 'Too Many Requests', are bodies of control-api's rate limit middleware
+  // that carry no ok field; mcp-host's enrollment client keeps body.error
+  // whenever body.ok is not true, so they reach channel-reader as codes too.
+  const refusalCodes = refusalContract.slack
 
-  // Each body is the one the producer trace gives: control-api answers
-  // {ok:false, error} by code, mcp-host's enrollment client keeps body.error
-  // (else its own text), and mcp-host's route answers 409 for every non-ok
+  // Each body is the one the producer trace gives: control-api answers with an
+  // error by code ({ok:false, error}, or a rate limit middleware body without
+  // ok), mcp-host's enrollment client keeps body.error whenever body.ok is not
+  // true (else its own text), and mcp-host's route answers 409 for every non-ok
   // result and 500 when the confirm throws.
   const unknownOutcomes: Array<[string, number, unknown]> = [
     [
@@ -275,6 +273,63 @@ describe('RPCClient Slack link-session confirm', () => {
       calls += 1
       expect(fetchMock).toHaveBeenCalledTimes(calls)
     }
+  })
+})
+
+describe('RPCClient Teams link-session confirm', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    fetchMock.mockReset()
+  })
+
+  // The codes the confirm chain names for medium 'teams' before the nonce is
+  // consumed, from the same producers as the Slack ones above.
+  const refusalCodes = refusalContract.teams
+
+  async function confirm(status: number, body: unknown) {
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(body), { status }))
+    vi.stubGlobal('fetch', fetchMock)
+    return new RPCClient('http://mcp-host.test').confirmTeamsLinkSession({
+      nonce: '123456',
+      providerUserId: '29:user-fixture',
+      providerDirectoryUserId: '11111111-2222-4333-8444-555555555555',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-a',
+      },
+    })
+  }
+
+  it('every refusal code of the Teams confirm is a refusal', async () => {
+    expect([...TEAMS_LINK_SESSION_REFUSAL_CODES].sort()).toEqual([...refusalCodes].sort())
+    for (const [index, error] of refusalCodes.entries()) {
+      await expect(confirm(409, { ok: false, error }), error).resolves.toEqual({
+        ok: false,
+        error,
+        refused: true,
+      })
+      // Witness: each row reached mcp-host once.
+      expect(fetchMock).toHaveBeenCalledTimes(index + 1)
+    }
+  })
+
+  it.each([
+    ['a 409 with a code of the Slack confirm', 409, 'slack_target_not_ready'],
+    ['a 409 with an unknown code', 409, 'unknown_error'],
+    ['a 409 with a control-api 5xx text', 409, 'Internal Server Error'],
+    ['a refusal code without the 409', 500, 'link_session_expired'],
+  ])('%s is not a refusal', async (_name, status, error) => {
+    await expect(confirm(status, { ok: false, error })).resolves.toEqual({
+      ok: false,
+      error,
+      refused: false,
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
 

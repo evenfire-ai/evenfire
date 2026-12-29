@@ -1,3 +1,4 @@
+import { TeamsAdapter } from './channels/teams'
 import { config } from './config'
 import {
   type NotificationDelivery,
@@ -220,11 +221,13 @@ export class WorkflowApprovalCoordinator {
         communicationChannelRef: `${channelRef.namespace}/${channelRef.name}`,
       })
       const teamsThreadTarget = this.teamsThreadTarget(delivery, channelRef)
+      const sendChannelId = teamsThreadTarget?.conversationId ?? delivery.providerChannelId
+      this.rememberTeamsServiceUrl(adapter, delivery, sendChannelId)
       // The delivery id as runId makes the Slack and Telegram adapters throw on
       // a send that did not happen (a disconnected bot or client), so the
       // catch below records fail() instead of acknowledging it.
       await adapter.sendMessage(
-        teamsThreadTarget?.conversationId ?? delivery.providerChannelId,
+        sendChannelId,
         message.content,
         teamsThreadTarget?.replyToMessageId,
         undefined,
@@ -258,6 +261,31 @@ export class WorkflowApprovalCoordinator {
         })
       }
     }
+  }
+
+  /**
+   * Remember the Teams address a claim or a run-completed payload carries
+   * before its post. A delivery without one keeps the address map as it
+   * was; the post then fails `teams_service_url_missing` as before.
+   */
+  private rememberTeamsServiceUrl(
+    adapter: ChannelAdapter,
+    delivery: NotificationDelivery,
+    channelId: string
+  ): void {
+    if (delivery.medium !== 'teams' || !(adapter instanceof TeamsAdapter)) return
+    const claimed =
+      typeof delivery.serviceUrl === 'string' && delivery.serviceUrl.trim()
+        ? delivery.serviceUrl
+        : null
+    const payloadUrl =
+      delivery.eventType === 'workflow.run.completed' &&
+      typeof delivery.payload.serviceUrl === 'string' &&
+      delivery.payload.serviceUrl.trim()
+        ? delivery.payload.serviceUrl
+        : null
+    const serviceUrl = claimed ?? payloadUrl
+    if (serviceUrl) adapter.rememberConversation(channelId, serviceUrl)
   }
 
   private teamsThreadTarget(

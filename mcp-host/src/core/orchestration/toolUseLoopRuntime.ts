@@ -52,6 +52,7 @@ export async function manageMessagesForIteration(
   const managed = await config.contextManager.manage(messages, config.conversation, {
     tools,
     systemPrompt: config.systemPromptFor?.(tools),
+    modelOnlyText: config.modelOnlyContext,
   })
   if (managed.length < beforeCount) {
     if (logCompaction) {

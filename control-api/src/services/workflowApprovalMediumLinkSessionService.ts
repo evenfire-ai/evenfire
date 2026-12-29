@@ -1,23 +1,38 @@
 import { createHash, randomInt } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { rootLogger } from '../observability/logger.js'
 import {
-  type SlackIdentityKey,
+  isExcludedFrom,
+  readActiveExclusions,
+  readKeyLinkState,
+} from './externalChannelExclusions.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
+import {
   deleteUnmatchedSendersOfKey,
   insertIdentity,
   selectIdentitiesOfKeyForUpdate,
 } from './externalChannelIdentityService.js'
+import type {
+  ExternalChannelIdentityKey,
+  ExternalChannelMedium,
+  ExternalChannelMediumAdapter,
+} from './externalChannelMediumAdapters.js'
 import {
   type MediumIdentityInput,
   type VerifiedMediumAccount,
   normalizeMediumIdentity,
 } from './workflowApprovalMediumIdentityService.js'
 
+const log = rootLogger.child({ module: 'medium-link-session' })
+
 const LINK_SESSION_PROVIDER_USER_ID = '__reader_link__'
 const LINK_SESSION_HASH_PREFIX = 'reader-link-sha256'
 const LINK_SESSION_TTL_SECONDS = 2 * 60
 const LINK_SESSION_CODE_ATTEMPTS = 5
+export const LINK_SESSION_CODE_UNAVAILABLE = 'link_session_code_unavailable'
 /** How long after its expiry a Slack or Teams link session row is kept. */
 const LINK_SESSION_RETENTION_HOURS = 24
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export type WorkflowApprovalLinkSession = {
   id: string
@@ -105,7 +120,7 @@ export async function createMediumLinkSession(params: {
     const row = result.rows[0] as { id: string; expiresAt: string } | undefined
     if (row) return { id: row.id, nonce, expiresAt: row.expiresAt, deepLinkUrl: null }
   }
-  throw new Error('link_session_code_unavailable')
+  throw new Error(LINK_SESSION_CODE_UNAVAILABLE)
 }
 
 /** A reader confirm request that passed `parseLinkSessionConfirmRequest`. */
@@ -140,13 +155,24 @@ export function parseLinkSessionConfirmRequest(params: {
   if (identity.medium === 'telegram') {
     return { ok: false, error: 'telegram_target_required' }
   }
-  const { providerWorkspaceId, providerChannelId, communicationChannelRef } = identity
+  const {
+    providerWorkspaceId,
+    providerDirectoryUserId,
+    providerChannelId,
+    communicationChannelRef,
+  } = identity
   if (!providerWorkspaceId) {
     return {
       ok: false,
       error:
         identity.medium === 'slack' ? 'slack_workspace_id_required' : 'teams_tenant_id_required',
     }
+  }
+  if (providerDirectoryUserId !== null && !UUID_RE.test(providerDirectoryUserId)) {
+    return { ok: false, error: 'invalid_provider_directory_user_id' }
+  }
+  if (identity.medium === 'teams' && !providerDirectoryUserId) {
+    return { ok: false, error: 'teams_directory_id_missing' }
   }
   if (!providerChannelId) {
     return { ok: false, error: 'provider_channel_id_required' }
@@ -173,18 +199,20 @@ export function parseLinkSessionConfirmRequest(params: {
 }
 
 /**
- * The limiter key of one sender's confirm attempts in one channel. The sender
- * id is last because Teams ids contain `:`.
+ * The limiter key of one sender's confirm attempts in one channel through one
+ * caller. The sender id is last because Teams ids contain `:`.
  */
 export function linkSessionConfirmSenderKey(
+  callerKey: string,
   identity: LinkSessionConfirmRequest['identity']
 ): string {
-  return `link-session-confirm:${identity.medium}:${identity.communicationChannelRef}:${identity.providerUserId}`
+  return `link-session-confirm:${callerKey}:${identity.medium}:${identity.communicationChannelRef}:${identity.providerUserId}`
 }
 
 export async function confirmMediumLinkSessionFromReader(params: {
   nonce: string
   identity: MediumIdentityInput
+  adapter: ExternalChannelMediumAdapter | null
   validateSession?: (
     userId: string,
     identity: ReturnType<typeof normalizeMediumIdentity>
@@ -193,10 +221,14 @@ export async function confirmMediumLinkSessionFromReader(params: {
   const parsed = parseLinkSessionConfirmRequest(params)
   if (!parsed.ok) return parsed
   const { nonce, identity } = parsed.request
+  if (!params.adapter || params.adapter.medium !== identity.medium) {
+    throw new Error('external_channel_medium_adapter_mismatch')
+  }
+  const adapter = params.adapter
 
   try {
     return await withTransaction(async db =>
-      confirmMediumLinkSessionInTransaction(db, nonce, identity, params.validateSession)
+      confirmMediumLinkSessionInTransaction(db, nonce, identity, adapter, params.validateSession)
     )
   } catch (err) {
     if (err instanceof ConfirmRolledBack) return err.result
@@ -219,15 +251,17 @@ async function confirmMediumLinkSessionInTransaction(
   db: DbClient,
   nonce: string,
   identity: LinkSessionConfirmRequest['identity'],
+  adapter: ExternalChannelMediumAdapter,
   validateSession?: (
     userId: string,
     identity: ReturnType<typeof normalizeMediumIdentity>
   ) => Promise<{ ok: true } | { ok: false; error: string }>
 ): Promise<{ ok: true; account: VerifiedMediumAccount } | { ok: false; error: string }> {
-  // Lock order shared with the retire and the email match: the session's
-  // user `FOR SHARE` before the session `FOR UPDATE`. Old sessions keep their
-  // code, so the peek chooses the unconsumed session that holds the code, else
-  // the newest one, and the session lock takes that row by `id`.
+  // Lock order shared with every writer of an identity key: the session's user
+  // `FOR SHARE`, the key lock, the session `FOR UPDATE`, the key's identities,
+  // the account row, the remembered senders. Old sessions keep their code, so
+  // the peek chooses the unconsumed session that holds the code, else the
+  // newest one, and the session lock takes that row by `id`.
   const peek = await db.query(
     `SELECT id, user_id AS "userId"
        FROM workflow_approval_medium_challenges
@@ -245,6 +279,13 @@ async function confirmMediumLinkSessionInTransaction(
     [peeked.userId]
   )
   if ((activeUser.rowCount ?? 0) === 0) return { ok: false, error: 'link_session_not_found' }
+  const key = adapter.identityKey({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
+  if (!key) throw new Error('external_channel_identity_key_missing')
+  await lockExternalChannelIdentityKey(db, adapter.medium, key)
   const session = await db.query(
     `SELECT id,
             user_id AS "userId",
@@ -285,20 +326,15 @@ async function confirmMediumLinkSessionInTransaction(
     const validation = await validateSession(row.userId, identity)
     if (!validation.ok) return validation
   }
-  let identityWritten = false
-  if (identity.medium === 'slack' && identity.providerWorkspaceId) {
-    const identityResult = await writeCodeIdentity(db, row.userId, {
-      providerScopeId: identity.providerWorkspaceId,
-      providerAccountId: identity.providerUserId,
-    })
-    if (!identityResult.ok) return identityResult
-    identityWritten = identityResult.written
-  }
-  const accountResult = await upsertVerifiedMediumAccount(db, row.userId, identity)
+  const identityResult = await writeCodeIdentity(db, adapter, row.userId, key)
+  if (!identityResult.ok) return identityResult
+  const identityWritten = identityResult.written
+  const accountResult = await upsertVerifiedMediumAccount(db, row.userId, identity, adapter)
   if (!accountResult.ok) {
     if (identityWritten) throw new ConfirmRolledBack(accountResult)
     return accountResult
   }
+  if (identityWritten) await deleteUnmatchedSendersOfKey(db, adapter, key)
   await db.query(
     `UPDATE workflow_approval_medium_challenges
         SET consumed_at = NOW()
@@ -309,22 +345,58 @@ async function confirmMediumLinkSessionInTransaction(
 }
 
 /**
- * The Slack key's identity for a code confirm, before the account write.
- * Another user's active identity refuses the confirm; this user's is kept;
- * this user's `user_unlink` row is re-activated with `origin = 'code'`;
- * otherwise a new `origin = 'code'` identity is inserted. A write deletes the
- * key's unmatched rows in every channel.
+ * The key's identity for a code confirm, before the account write; the caller
+ * holds the user row `FOR SHARE` and the key lock, so an exclusion of this user
+ * is either seen here or waits for the confirm. A user excluded from the key's
+ * workspace or tenant is refused whatever the key holds. Another user's active
+ * identity refuses the confirm; this user's email link becomes a code link in
+ * place and keeps its date, and a code link is kept. With no active identity,
+ * the key of an excluded or removed person is refused for everyone. Both of
+ * these refusals answer as for a person without access to the channel. Otherwise
+ * this user's `user_unlink` row is re-activated with `origin = 'code'` and, as a
+ * new link, with `created_at` set to now, or a new `origin = 'code'` identity is
+ * inserted. `written` tells the caller that a row changed: a refused account
+ * write then rolls the confirm back, and an
+ * accepted one is followed by the delete of the key's unmatched rows in every
+ * channel.
  */
 async function writeCodeIdentity(
   db: DbClient,
+  adapter: ExternalChannelMediumAdapter,
   userId: string,
-  key: SlackIdentityKey
-): Promise<{ ok: true; written: boolean } | { ok: false; error: 'medium_identity_already_bound' }> {
-  const rows = await selectIdentitiesOfKeyForUpdate(db, key)
+  key: ExternalChannelIdentityKey
+): Promise<
+  | { ok: true; written: boolean }
+  | {
+      ok: false
+      error: 'medium_identity_already_bound' | `${ExternalChannelMedium}_target_not_found`
+    }
+> {
+  const excluded = { ok: false, error: `${adapter.medium}_target_not_found` } as const
+  const receiving = { medium: adapter.medium, providerScopeId: key.providerScopeId }
+  if (isExcludedFrom(await readActiveExclusions(db, userId), receiving)) return excluded
+  const rows = await selectIdentitiesOfKeyForUpdate(db, adapter, key)
   const active = rows.find(candidate => candidate.disabledAt === null)
   if (active) {
     if (active.userId !== userId) return { ok: false, error: 'medium_identity_already_bound' }
-    return { ok: true, written: false }
+    const confirmed = await db.query(
+      `UPDATE external_channel_identities
+          SET origin = 'code'
+        WHERE id = $1 AND origin = 'email'`,
+      [active.id]
+    )
+    return { ok: true, written: confirmed.rowCount === 1 }
+  }
+  const linkState = await readKeyLinkState(db, { medium: adapter.medium, ...key })
+  if (linkState.excluded) {
+    // The key has ended identities only: it is refused because of the last one.
+    const endedAt = (row: (typeof rows)[number]) => new Date(row.disabledAt!).getTime()
+    const last = rows.reduce((latest, row) => (endedAt(row) > endedAt(latest) ? row : latest))
+    log.info(
+      { medium: adapter.medium, userId, lastHolderUserId: last.userId },
+      'link code refused: the last member linked to the account is excluded or was removed'
+    )
+    return excluded
   }
   const unlinked = rows.find(
     candidate => candidate.userId === userId && candidate.disabledReason === 'user_unlink'
@@ -332,38 +404,57 @@ async function writeCodeIdentity(
   if (unlinked) {
     await db.query(
       `UPDATE external_channel_identities
-          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code'
+          SET disabled_at = NULL, disabled_reason = NULL, origin = 'code', created_at = now()
         WHERE id = $1`,
       [unlinked.id]
     )
   } else {
-    const { holder } = await insertIdentity(db, key, userId, 'code')
+    const { holder } = await insertIdentity(db, adapter, key, userId, 'code')
     if (holder !== userId) return { ok: false, error: 'medium_identity_already_bound' }
   }
-  await deleteUnmatchedSendersOfKey(db, key)
   return { ok: true, written: true }
+}
+
+function directoryUserIdForAccount(
+  adapter: ExternalChannelMediumAdapter,
+  identity: ReturnType<typeof normalizeMediumIdentity>
+): string | null {
+  if (adapter.accountRowKey.column !== 'provider_directory_user_id') return null
+  return adapter.accountRowKey.value({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
 }
 
 async function upsertVerifiedMediumAccount(
   db: DbClient,
   userId: string,
-  identity: ReturnType<typeof normalizeMediumIdentity>
+  identity: ReturnType<typeof normalizeMediumIdentity>,
+  adapter: ExternalChannelMediumAdapter
 ): Promise<
   | { ok: true; account: VerifiedMediumAccount }
   | { ok: false; error: 'medium_identity_already_bound' }
 > {
+  const directoryUserId = directoryUserIdForAccount(adapter, identity)
   const existing = await selectExistingVerifiedMediumAccount(db, identity)
 
   const row = existing.rows[0] as VerifiedMediumAccount | undefined
   if (row) {
-    return refreshExistingVerifiedMediumAccount(db, userId, row, identity.communicationChannelRef)
+    return refreshExistingVerifiedMediumAccount(
+      db,
+      userId,
+      row,
+      identity.communicationChannelRef,
+      directoryUserId
+    )
   }
 
   try {
     const account = await db.query(
       `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at, projected)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW(), false)
+         (user_id, medium, provider_user_id, provider_directory_user_id, provider_workspace_id, provider_channel_id, communication_channel_ref, verified_at, projected)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), false)
        RETURNING id,
                  user_id AS "userId",
                  medium,
@@ -377,6 +468,7 @@ async function upsertVerifiedMediumAccount(
         userId,
         identity.medium,
         identity.providerUserId,
+        directoryUserId,
         identity.providerWorkspaceId,
         identity.providerChannelId,
         identity.communicationChannelRef,
@@ -392,13 +484,14 @@ async function upsertVerifiedMediumAccount(
       db,
       userId,
       conflictRow,
-      identity.communicationChannelRef
+      identity.communicationChannelRef,
+      directoryUserId
     )
   }
 }
 
-// Slack rows are unique per External channel; every other medium per
-// conversation.
+// Slack and Teams rows are unique per External channel; every other medium
+// per conversation.
 function isActiveProviderIdentityConflict(err: unknown): boolean {
   const pgErr = err as { code?: string; constraint?: string }
   return (
@@ -427,7 +520,7 @@ async function selectExistingVerifiedMediumAccount(
         AND provider_user_id = $2
         AND COALESCE(provider_workspace_id, '') = COALESCE($3, '')
         AND COALESCE(provider_channel_id, '') = COALESCE($4, '')
-        AND (medium <> 'slack' OR COALESCE(communication_channel_ref, '') = COALESCE($5, ''))
+        AND COALESCE(communication_channel_ref, '') = COALESCE($5, '')
         AND disabled_at IS NULL
       FOR UPDATE`,
     [
@@ -444,7 +537,8 @@ async function refreshExistingVerifiedMediumAccount(
   db: DbClient,
   userId: string,
   row: VerifiedMediumAccount,
-  communicationChannelRef: string | null
+  communicationChannelRef: string | null,
+  providerDirectoryUserId: string | null
 ): Promise<
   | { ok: true; account: VerifiedMediumAccount }
   | { ok: false; error: 'medium_identity_already_bound' }
@@ -454,6 +548,7 @@ async function refreshExistingVerifiedMediumAccount(
     `UPDATE workflow_approval_medium_accounts
         SET verified_at = NOW(),
             communication_channel_ref = $2,
+            provider_directory_user_id = $3,
             projected = false,
             updated_at = NOW()
       WHERE id = $1
@@ -466,7 +561,7 @@ async function refreshExistingVerifiedMediumAccount(
                communication_channel_ref AS "communicationChannelRef",
                display_name AS "displayName",
                disabled_at AS "disabledAt"`,
-    [row.id, communicationChannelRef]
+    [row.id, communicationChannelRef, providerDirectoryUserId]
   )
   return { ok: true, account: account.rows[0] as VerifiedMediumAccount }
 }

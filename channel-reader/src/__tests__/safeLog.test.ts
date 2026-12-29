@@ -83,6 +83,18 @@ describe('logCaughtError', () => {
       expect(line.cause).toBe(code)
     })
 
+    it('logs the network code when the fetch failure is itself wrapped', async () => {
+      const port = await closedPort()
+      const failure = await fetch(`http://127.0.0.1:${port}/`).catch((caught: unknown) => caught)
+      const code = (failure as { cause?: { code?: unknown } }).cause?.code
+      // Witness: the real fetch failure wraps a network error with a code.
+      expect(typeof code).toBe('string')
+
+      const { line } = logged(new Error('the provider request failed', { cause: failure }))
+
+      expect(line.cause).toBe(code)
+    })
+
     it('logs the code behind a grammY HttpError and never its message', async () => {
       const port = await closedPort()
       const api = new Api(TELEGRAM_TOKEN, { apiRoot: `http://127.0.0.1:${port}` })

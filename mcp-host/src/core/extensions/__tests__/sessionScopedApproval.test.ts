@@ -26,6 +26,7 @@ async function harness(sessionKey: string) {
     const decision = controller.beforeTool(toolName, {})
     if (decision === 'skip') throw new Error(`Unexpected skip for ${toolName}`)
     if (decision === 'proceed') return 'proceed'
+    if (decision.type === 'refuse') throw new Error(`Unexpected refusal for ${toolName}`)
     callCount += 1
     await manager.suspendForApproval(conversation, {
       ...decision.approval,

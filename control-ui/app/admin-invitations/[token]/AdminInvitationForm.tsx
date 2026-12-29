@@ -6,6 +6,8 @@ import { IconInfoCircle } from '@components/icons'
 import { CheckboxField } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { completeControlAdminInvitation } from '@lib/api'
+import { invitationFieldName, invitationRefusal } from '@lib/controlAdminInvitationErrors'
+import type { InvitationFieldName } from '@lib/controlAdminInvitationErrors.types'
 import { deriveUsernameFromEmail } from '@lib/string'
 
 type DesktopAccessTeam = {
@@ -13,38 +15,7 @@ type DesktopAccessTeam = {
   name: string
 }
 
-type FormFieldName =
-  | 'username'
-  | 'password'
-  | 'confirmPassword'
-  | 'memberPassword'
-  | 'confirmMemberPassword'
-
-type FieldErrors = Partial<Record<FormFieldName, string>>
-
-function fieldNameFromServer(field: string, message: string): FormFieldName | null {
-  const normalizedField = field.trim()
-  if (
-    normalizedField === 'username' ||
-    normalizedField === 'password' ||
-    normalizedField === 'confirmPassword' ||
-    normalizedField === 'memberPassword' ||
-    normalizedField === 'confirmMemberPassword'
-  ) {
-    return normalizedField
-  }
-
-  const normalizedMessage = message.toLowerCase()
-  if (normalizedMessage.includes('username')) return 'username'
-  if (normalizedMessage.includes('desktop app password and confirmation')) {
-    return 'confirmMemberPassword'
-  }
-  if (normalizedMessage.includes('desktop app password')) return 'memberPassword'
-  if (normalizedMessage.includes('password and confirmation')) return 'confirmPassword'
-  if (normalizedMessage.includes('confirm your password')) return 'confirmPassword'
-  if (normalizedMessage.includes('password must')) return 'password'
-  return null
-}
+type FieldErrors = Partial<Record<InvitationFieldName, string>>
 
 interface AdminInvitationFormProps {
   csrfToken: string
@@ -77,11 +48,11 @@ export function AdminInvitationForm({
   const [memberPassword, setMemberPassword] = useState('')
   const [confirmMemberPassword, setConfirmMemberPassword] = useState('')
   const [error, setError] = useState(() =>
-    initialError && !fieldNameFromServer(initialErrorField, initialError) ? initialError : ''
+    invitationFieldName(initialErrorField) ? '' : initialError
   )
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>(() => {
-    const fieldName = fieldNameFromServer(initialErrorField, initialError)
-    return fieldName ? { [fieldName]: initialError } : {}
+    const fieldName = invitationFieldName(initialErrorField)
+    return fieldName && initialError ? { [fieldName]: initialError } : {}
   })
   const [saving, setSaving] = useState(false)
 
@@ -90,15 +61,16 @@ export function AdminInvitationForm({
     return value.message.replace(/^\d{3}\s+[A-Za-z ]+\s+-\s+/, '')
   }
 
-  function setSingleFieldError(field: FormFieldName, message: string) {
+  function setSingleFieldError(field: InvitationFieldName, message: string) {
     setFieldErrors({ [field]: message })
     setError('')
   }
 
-  function setSubmitError(message: string) {
-    const fieldName = fieldNameFromServer('', message)
-    if (fieldName) {
-      setSingleFieldError(fieldName, message)
+  function setSubmitError(submitError: unknown) {
+    const message = friendlyError(submitError)
+    const { field } = invitationRefusal(submitError)
+    if (field) {
+      setSingleFieldError(field, message)
       return
     }
     setFieldErrors({})
@@ -165,7 +137,7 @@ export function AdminInvitationForm({
       const searchParams = new URLSearchParams({ login: response.login.username })
       router.push(CONTROL_ROUTES.adminInvitations.setupComplete(Object.fromEntries(searchParams)))
     } catch (submitError) {
-      setSubmitError(friendlyError(submitError))
+      setSubmitError(submitError)
     } finally {
       setSaving(false)
     }

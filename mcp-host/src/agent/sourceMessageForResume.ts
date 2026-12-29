@@ -12,7 +12,11 @@ import { allowlistProviderIdentity, isExternalChannelType } from '../workflow/ch
  * - `replyThreadId` (`null` included): the workflow caller context's reply
  *   thread, rebuilt on a cold resume (#1640 R1-M3).
  * - `metadata.teamId`: rpc team scope and budget attribution.
- * - `content`: the provider-workflow access gate and the tool registry.
+ * - `content`: the provider-workflow access gate, the tool registry and the
+ *   workflow intent checks.
+ * - `senderName`, `readableContent`: the sender shown to the model, and the names
+ *   the workflow intent checks take out of the saved text.
+ * - `mentions`: what the mentions of that text are, shown to the model again.
  * - `hostRef`, `messageId`, `timestamp`: Host attribution and the pins' identity.
  * - `imageModel`: the visual model the turn was pinned to.
  * - `authorityV2`: the non-bearer binding needed to revalidate a resumed v2 action.
@@ -65,6 +69,9 @@ export function sourceMessageForResume(
     channelType: message.channelType,
     channelId: message.channelId,
     sender: message.sender,
+    ...(message.senderName !== undefined ? { senderName: message.senderName } : {}),
+    ...(message.readableContent !== undefined ? { readableContent: message.readableContent } : {}),
+    ...(message.mentions !== undefined ? { mentions: message.mentions } : {}),
     timestamp: message.timestamp,
     messageId: message.messageId,
     hostRef: message.hostRef,

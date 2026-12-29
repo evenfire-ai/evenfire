@@ -26,6 +26,7 @@ import { useSubscriptionCapabilities } from '@lib/hooks/useSubscriptionCapabilit
 import { HostAccessTab } from '../../../components/HostAccessTab'
 import { HostAdvancedTab } from '../../../components/HostAdvancedTab'
 import { HostApprovalsTab } from '../../../components/HostApprovalsTab'
+import { HostChannelsTab } from '../../../components/HostChannelsTab'
 import type { HostGuardrails } from '../../../components/HostGuardrailsSection/types'
 import { HostIdentityTab } from '../../../components/HostIdentityTab'
 import { HostOverviewTab } from '../../../components/HostOverviewTab'
@@ -52,7 +53,11 @@ import {
   listCodexSubscriptionConnections,
 } from '../../../lib/codexSubscription'
 import { isDisabledCapabilityError } from '../../../lib/codexSubscriptionFeature'
-import { buildContextUpdatePayload, contextMutationError } from '../../../lib/contextMutation'
+import {
+  buildContextUpdatePayload,
+  contextMutationError,
+  isContextVersionUnavailable,
+} from '../../../lib/contextMutation'
 import {
   type GrokSubscriptionConnectionView,
   isAssignableGrokGrant,
@@ -95,6 +100,7 @@ const TAB_LABELS: Record<HostTab, string> = {
   approvals: 'Approvals',
   advanced: 'Advanced',
   connectors: 'Connectors',
+  channels: 'Channels',
   access: 'Access',
   identity: 'Identity',
 }
@@ -105,6 +111,7 @@ const TAB_SLUGS: Record<HostTab, string> = {
   approvals: 'approval-settings',
   advanced: 'advanced',
   connectors: 'connectors',
+  channels: 'channels',
   access: 'access',
   identity: 'identity',
 }
@@ -133,7 +140,7 @@ function agentConnectorMutationError(error: unknown): string {
   if ((error as { status?: unknown } | null)?.status === 409) {
     return 'This agent’s connectors changed since they were loaded. Reload the agent and try again.'
   }
-  if (error instanceof Error && /required version is unavailable/i.test(error.message)) {
+  if (isContextVersionUnavailable(error)) {
     return 'This agent’s connector settings are missing a server version. Reload the agent and try again.'
   }
   return contextMutationError(error, 'Failed to update connectors for this agent.')
@@ -1790,6 +1797,10 @@ export default function HostDetailsPage() {
           pending={busy}
           error={error}
         />
+
+        {activeTab === 'channels' && (
+          <HostChannelsTab hostName={routeName} onActionsChange={handleSectionActionsChange} />
+        )}
 
         {activeTab === 'identity' && (
           <HostIdentityTab hostName={routeName} onActionsChange={handleSectionActionsChange} />

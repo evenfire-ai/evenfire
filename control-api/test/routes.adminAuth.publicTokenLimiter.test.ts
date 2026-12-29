@@ -3,6 +3,7 @@ import express from 'express'
 import { createHash } from 'node:crypto'
 import request from 'supertest'
 import { config } from '../src/config.js'
+import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex')
 
@@ -107,7 +108,7 @@ function buildApp() {
     ;(req as unknown as { log: { warn: typeof warn } }).log = { warn }
     next()
   })
-  app.use(createAdminAuthRouter())
+  app.use(createAdminAuthRouter(fakeChannelGateway({ channels: [] })))
   return { app, warn }
 }
 

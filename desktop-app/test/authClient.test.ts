@@ -46,21 +46,6 @@ describe('AuthClient — health()', () => {
   })
 })
 
-describe('AuthClient — googleLogin()', () => {
-  it('posts idToken to /api/v1/auth/google', async () => {
-    mockRequestJson.mockResolvedValueOnce({ token: 'session-xyz' })
-
-    const client = new AuthClient()
-    await client.googleLogin('google-id-token-123')
-
-    expect(mockRequestJson).toHaveBeenCalledWith(
-      'POST',
-      'http://localhost:8091/api/v1/auth/google',
-      expect.objectContaining({ body: { idToken: 'google-id-token-123' } })
-    )
-  })
-})
-
 describe('AuthClient — passwordLogin()', () => {
   it('posts to /api/v1/auth/password-login with email and password', async () => {
     mockRequestJson.mockResolvedValueOnce({ token: 'session-pw' })

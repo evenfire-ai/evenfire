@@ -55,6 +55,23 @@ vi.mock('../../lib/api', () => ({
   updateContext: vi.fn(),
 }))
 
+// The real error, reworded: the page must recognise it by its code.
+vi.mock('../../lib/contextMutation', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../lib/contextMutation')>()
+  return {
+    ...actual,
+    buildContextUpdatePayload: (
+      ...args: Parameters<typeof actual.buildContextUpdatePayload>
+    ): ReturnType<typeof actual.buildContextUpdatePayload> => {
+      try {
+        return actual.buildContextUpdatePayload(...args)
+      } catch (error) {
+        throw Object.assign(error as Error, { message: 'Reworded' })
+      }
+    },
+  }
+})
+
 const contextName = 'foo-12345'
 const baseContext = buildContextResource({
   metadata: { name: contextName, resourceVersion: 'rv-context-1' },
@@ -412,6 +429,30 @@ describe('HostDetailsPage connectors', () => {
     const aliasedOther = buildContextResource({
       metadata: { name: 'other-context', resourceVersion: 'rv-other' },
       spec: { contextId: contextName, mcpServers: ['mcp-other'] },
+    })
+
+    it('explains a Context without a version instead of sending the update', async () => {
+      mockHostWithContexts([
+        buildContextResource({
+          metadata: { name: contextName, resourceVersion: '' },
+          spec: { contextId: contextName, mcpServers: ['mcp-existing'] },
+        }),
+      ])
+      renderPage()
+
+      expect(await screen.findByText('mcp-existing')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Add connector' }))
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'mcp-new' }))
+      fireEvent.click(
+        within(screen.getByRole('dialog')).getByRole('button', { name: 'Add connector' })
+      )
+
+      expect(
+        await screen.findAllByText(
+          'This agent’s connector settings are missing a server version. Reload the agent and try again.'
+        )
+      ).not.toHaveLength(0)
+      expect(api.updateContext).not.toHaveBeenCalled()
     })
 
     it('adds connectors to the Context named by the Host, not to one aliased to it', async () => {

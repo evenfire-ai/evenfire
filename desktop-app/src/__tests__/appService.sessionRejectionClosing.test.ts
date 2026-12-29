@@ -24,8 +24,6 @@ vi.mock('../chatStoreBinding.js', () => ({
   unbindChatStore: vi.fn(),
 }))
 
-type LoginKind = 'google' | 'password'
-
 // The only /me answer that ends a session: the edge's invalid_session envelope.
 const sessionEnded = () =>
   new ApiError(
@@ -68,12 +66,12 @@ function createService() {
 }
 
 /**
- * Session A is committed. Each login in `kinds` is reserved and its request is
+ * Session A is committed. `count` password logins are reserved and their requests
  * dispatched; then `/me` rejects A. Returns the pending logins and their
  * settle functions, after checking that the rejection reached the close
  * decision and was deferred (A still committed, no notice yet).
  */
-async function rejectSessionDuringLogins(kinds: LoginKind[]) {
+async function rejectSessionDuringLogins(count: number) {
   const built = createService()
   const { service, onSessionCleared } = built
   const endRejected = vi.spyOn(service, 'endSessionRejectedByMe')
@@ -86,16 +84,12 @@ async function rejectSessionDuringLogins(kinds: LoginKind[]) {
     })
   service.authClient = {
     getMe: vi.fn(() => new Promise((_, reject) => (rejectMe = reject))),
-    googleLogin: vi.fn(pendingLogin),
     passwordLogin: vi.fn(pendingLogin),
   }
   const check = service.confirmCommittedSessionWithMe()
   const logins: Array<Promise<unknown>> = []
-  for (const kind of kinds) {
-    const login =
-      kind === 'google'
-        ? service.googleLogin('id-token')
-        : service.passwordLogin('user-b@example.test', 'password')
+  while (logins.length < count) {
+    const login = service.passwordLogin('user-b@example.test', 'password')
     // Observe the outcome so an early rejection is not reported as unhandled.
     login.catch(() => undefined)
     logins.push(login)
@@ -131,47 +125,41 @@ function expectSessionAEnded(
 }
 
 describe('AppService session rejected by /me while a login is reserved (K4d-C01)', () => {
-  it.each<LoginKind>(['google', 'password'])(
-    'ends the rejected session once a failed %s login settles',
-    async kind => {
-      const { service, tokenStore, onSessionCleared, endRejected, logins, settlers } =
-        await rejectSessionDuringLogins([kind])
-      const loginFailure = new Error(`${kind} login failed`)
+  it('ends the rejected session once a failed password login settles', async () => {
+    const { service, tokenStore, onSessionCleared, endRejected, logins, settlers } =
+      await rejectSessionDuringLogins(1)
+    const loginFailure = new Error('password login failed')
 
-      settlers[0].reject(loginFailure)
-      await expect(logins[0]).rejects.toBe(loginFailure)
+    settlers[0].reject(loginFailure)
+    await expect(logins[0]).rejects.toBe(loginFailure)
 
-      expectSessionAEnded(service, tokenStore, onSessionCleared)
-      // It was the kept rejection, evaluated again when the login settled.
-      expect(endRejected).toHaveBeenCalledTimes(2)
-      expect(endRejected).toHaveBeenLastCalledWith('token-a')
-      expect(service.interactiveLoginAttempts).toBe(0)
-    }
-  )
+    expectSessionAEnded(service, tokenStore, onSessionCleared)
+    // It was the kept rejection, evaluated again when the login settled.
+    expect(endRejected).toHaveBeenCalledTimes(2)
+    expect(endRejected).toHaveBeenLastCalledWith('token-a')
+    expect(service.interactiveLoginAttempts).toBe(0)
+  })
 
-  it.each<LoginKind>(['google', 'password'])(
-    'leaves the session installed by a successful %s login',
-    async kind => {
-      const { service, tokenStore, onSessionCleared, endRejected, logins, settlers } =
-        await rejectSessionDuringLogins([kind])
+  it('leaves the session installed by a successful password login', async () => {
+    const { service, tokenStore, onSessionCleared, endRejected, logins, settlers } =
+      await rejectSessionDuringLogins(1)
 
-      settlers[0].resolve({ token: 'token-b', me: sessionMe('user-b', 'team-b') })
-      await expect(logins[0]).resolves.toMatchObject({ authenticated: true, me: { id: 'user-b' } })
+    settlers[0].resolve({ token: 'token-b', me: sessionMe('user-b', 'team-b') })
+    await expect(logins[0]).resolves.toMatchObject({ authenticated: true, me: { id: 'user-b' } })
 
-      // Liveness: the kept rejection was evaluated and found A replaced.
-      expect(endRejected).toHaveBeenCalledTimes(2)
-      expect(endRejected).toHaveBeenLastCalledWith('token-a')
-      expect(service.sessionToken).toBe('token-b')
-      expect(service.me).toMatchObject({ id: 'user-b' })
-      expect(tokenStore.setSessionToken).toHaveBeenCalledWith('token-b', expect.any(String))
-      expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
-      expect(onSessionCleared).not.toHaveBeenCalled()
-    }
-  )
+    // Liveness: the kept rejection was evaluated and found A replaced.
+    expect(endRejected).toHaveBeenCalledTimes(2)
+    expect(endRejected).toHaveBeenLastCalledWith('token-a')
+    expect(service.sessionToken).toBe('token-b')
+    expect(service.me).toMatchObject({ id: 'user-b' })
+    expect(tokenStore.setSessionToken).toHaveBeenCalledWith('token-b', expect.any(String))
+    expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
+    expect(onSessionCleared).not.toHaveBeenCalled()
+  })
 
   it('leaves a logout made during the login as the only sign-out', async () => {
     const { service, tokenStore, onSessionCleared, endRejected, logins, settlers } =
-      await rejectSessionDuringLogins(['google'])
+      await rejectSessionDuringLogins(1)
 
     await service.logout()
     expect(service.sessionToken).toBeNull()
@@ -195,17 +183,17 @@ describe('AppService session rejected by /me while a login is reserved (K4d-C01)
 
   it('keeps the rejection until the last of two failed logins settles', async () => {
     const { service, tokenStore, onSessionCleared, endRejected, logins, settlers } =
-      await rejectSessionDuringLogins(['google', 'password'])
+      await rejectSessionDuringLogins(2)
 
-    settlers[0].reject(new Error('google login failed'))
-    await expect(logins[0]).rejects.toThrow('google login failed')
+    settlers[0].reject(new Error('first login failed'))
+    await expect(logins[0]).rejects.toThrow('first login failed')
     // Liveness: the first login settled; the second still holds a reservation.
     expect(service.interactiveLoginAttempts).toBe(1)
     expect(service.sessionToken).toBe('token-a')
     expect(onSessionCleared).not.toHaveBeenCalled()
 
-    settlers[1].reject(new Error('password login failed'))
-    await expect(logins[1]).rejects.toThrow('password login failed')
+    settlers[1].reject(new Error('second login failed'))
+    await expect(logins[1]).rejects.toThrow('second login failed')
     expectSessionAEnded(service, tokenStore, onSessionCleared)
     expect(endRejected).toHaveBeenLastCalledWith('token-a')
   })
@@ -229,13 +217,13 @@ describe('AppService workflow listing fallback when the session is replaced (K4d
     service.authClient = {
       listTeams: vi.fn(),
       listWorkflows: vi.fn(),
-      googleLogin: vi
+      passwordLogin: vi
         .fn()
         .mockResolvedValue({ token: 'token-b', me: sessionMe('user-b', 'team-c') }),
     }
     // A login replaces A, and B's own listing publishes B's map.
     const replaceWithSessionB = async () => {
-      await service.googleLogin('id-token')
+      await service.passwordLogin('user-a@example.test', 'synthetic-password')
       expect(service.sessionToken).toBe('token-b')
       service.workflowTeamByKey.set('sandbox-recipes/b-own', 'team-c')
     }

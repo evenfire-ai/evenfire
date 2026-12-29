@@ -15,6 +15,7 @@ import {
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
+import { noSlackNames } from './fixtures/noSlackNames'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -199,7 +200,11 @@ async function harness(options: { withAdapter?: boolean } = {}) {
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     canDeliver: () => true,
+    lookUpNames: noSlackNames,
     fetchMessages: vi.fn(async () => []),
+    // The Slack context read (PR11) of a mention finds an empty conversation.
+    readHistory: vi.fn(async () => []),
+    readThread: vi.fn(async () => undefined),
     sendMessage: vi.fn(async (channelId: string, content: string, replyTo?: string) => {
       sent.push({ channelId, content, replyTo })
       return `sent-${sent.length}`
@@ -207,9 +212,11 @@ async function harness(options: { withAdapter?: boolean } = {}) {
     editMessage: vi.fn(async (_channelId: string, messageId: string, content: string) => {
       edits.push({ messageId, content })
     }),
-    sendEphemeral: vi.fn(async (channelId: string, userId: string, content: string) => {
-      ephemeral.push({ channelId, userId, content })
-    }),
+    sendEphemeral: vi.fn(
+      async (channelId: string, userId: string, content: string, _threadTs: string | null) => {
+        ephemeral.push({ channelId, userId, content })
+      }
+    ),
   }
   /**
    * What the user sees: every posted message with its last edit applied. An
@@ -304,6 +311,8 @@ function fakeAdapter(channelType: 'teams' | 'telegram'): ChannelAdapter {
     canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => `${channelType}-sent`),
+    // As the real adapters: Teams can post a message one person sees, Telegram cannot.
+    ...(channelType === 'teams' ? { sendEphemeral: vi.fn(async () => undefined) } : {}),
     editMessage: vi.fn(async () => undefined),
   }
 }
@@ -580,10 +589,14 @@ describe('authorization outcomes inside the job', () => {
         await t.reader.flushConversationQueues()
         return answer
       },
-      replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+      replies: () => [
+        ...vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+        ...vi.mocked(t.adapter.sendEphemeral!).mock.calls.map(call => String(call[2])),
+      ],
       unresolvedNotice:
-        "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+        "I can't accept messages from this Teams account. Teams can recognize an already linked " +
+        'organization account automatically; if it is not linked, open the profile UI, go to ' +
+        'Social channels > Teams and choose Connect Teams. ' +
         'If you think you should already have access, contact your admin.',
       marks: () => t.entries.size,
       acceptMarks: 0,
@@ -679,9 +692,9 @@ describe('authorization outcomes inside the job', () => {
   )
 
   // S202 (R110), the table's last row: an unresolved sender is a decision. The
-  // event gets a job mark and the notice is sent once (Slack sends it as an
-  // ephemeral message, Teams and Telegram with sendMessage). A Slack event also
-  // holds its accept mark, so its repeat is refused before the queue.
+  // event gets a job mark and the notice is sent once (Slack and a Teams channel
+  // show it to the sender alone, Telegram sends it with sendMessage). A Slack event
+  // also holds its accept mark, so its repeat is refused before the queue.
   it.each(columns)(
     'an unresolved sender ends the job with a job mark and one unresolved-sender notice (%s)',
     async (_column, build) => {
@@ -1452,6 +1465,8 @@ describe('Slack hand-offs that report their own failures', () => {
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       fetchMessages: vi.fn(async () => []),
+      readHistory: vi.fn(async () => []),
+      readThread: vi.fn(async () => undefined),
       sendMessage: vi.fn(async (_channelId: string, content: string) => {
         sentBy[name]!.push(content)
         return 'sent'
@@ -1658,6 +1673,62 @@ describe('Slack tool-approval clicks', () => {
     // Neither case gets the neutral copy.
     expect([...notPending.sent, ...notSaved.sent].map(reply => reply.content)).not.toContain(
       TOOL_APPROVAL_UNCONFIRMED
+    )
+  })
+})
+
+describe('Teams enrollment refusal texts', () => {
+  const enrollmentHandoff = {
+    kind: 'teams.enrollment' as const,
+    nonce: '123456',
+    providerUserId: 'teams-user-1',
+    providerDirectoryUserId: '11111111-2222-4333-8444-555555555555',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-message-1',
+    providerReplyToMessageId: 'root-message-1',
+    providerChannelType: 'personal',
+    providerEventId: 'teams:tenant-1:enrollment-activity-1',
+    providerMessageId: 'activity-1',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-a',
+    },
+  }
+  const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+
+  it('answers a 409 teams_directory_id_missing with the exact directory-id refusal text', async () => {
+    quietLogs()
+    const host = new FakeMcpHost()
+    host.confirm = async () => json(409, { ok: false, error: 'teams_directory_id_missing' })
+    const t = await teamsReader(host)
+
+    await expect(t.reader.handleTeamsHandoff(enrollmentHandoff)).resolves.toEqual({ ok: true })
+
+    expect(host.count(confirmPath)).toBe(1)
+    expect(t.adapter.sendMessage).toHaveBeenCalledTimes(1)
+    const text = String(vi.mocked(t.adapter.sendMessage).mock.calls[0]?.[1])
+    expect(text).toBe(
+      'Teams did not send a directory ID for your account, so this code cannot link it. ' +
+        'Sign in to Teams with your organization account and send the code again.'
+    )
+    expect(text).not.toContain('Check that the code is active')
+  })
+
+  it('keeps the generic verification-failed text for another refusal (positive witness of the refusal path)', async () => {
+    quietLogs()
+    const host = new FakeMcpHost()
+    host.confirm = async () => json(409, { ok: false, error: 'link_session_expired' })
+    const t = await teamsReader(host)
+
+    await expect(t.reader.handleTeamsHandoff(enrollmentHandoff)).resolves.toEqual({ ok: true })
+
+    expect(host.count(confirmPath)).toBe(1)
+    expect(t.adapter.sendMessage).toHaveBeenCalledTimes(1)
+    expect(String(vi.mocked(t.adapter.sendMessage).mock.calls[0]?.[1])).toBe(
+      'Teams verification failed. Check that the code is active and try again.'
     )
   })
 })

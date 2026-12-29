@@ -28,7 +28,11 @@ export function caughtErrorSummary(err: unknown): CaughtErrorSummary {
   // it in `cause.code`, a grammY HttpError in `error.code`. Only the code is
   // read: the wrapped message of a grammY error holds the request URL with the
   // bot token.
-  const wrappedCode = nestedCode(record?.cause) || nestedCode(record?.error)
+  // An error that wraps the `fetch failed` one keeps the code one level deeper.
+  const cause = record?.cause
+  const deeperCause =
+    cause && typeof cause === 'object' ? (cause as { cause?: unknown }).cause : undefined
+  const wrappedCode = nestedCode(cause) || nestedCode(deeperCause) || nestedCode(record?.error)
   return {
     name,
     code: slackCode || code || name,

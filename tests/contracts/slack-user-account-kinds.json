@@ -1,0 +1,327 @@
+{
+  "description": "Slack users.info user objects and whether each is a full member of the bot workspace. Read by channel-reader's slackUserAccountKinds.contract.test.ts (isFullWorkspaceMember) and control-api's slackUserAccountKinds.contract.realPostgres.integration.test.ts (the email link of resolveExternalChannelSender), so both services give the same verdict on every row.",
+  "rows": [
+    {
+      "name": "full member with four false flags",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0001",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": false,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": true
+    },
+    {
+      "name": "full member with no flag",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0002",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": true
+    },
+    {
+      "name": "full member with deleted false only",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0003",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": true
+    },
+    {
+      "name": "multi-channel guest",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0004",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": true,
+        "is_ultra_restricted": false,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "single-channel guest",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0005",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": true,
+        "is_ultra_restricted": true,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "is_ultra_restricted alone",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0006",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": true,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "bot",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0007",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": false,
+        "is_bot": true,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "deactivated",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0008",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": true,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": false,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "deactivated bot",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0009",
+        "team_id": "T0CONTRACT1",
+        "name": "spengler",
+        "deleted": true,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": false,
+        "is_bot": true,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "another team",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0010",
+        "team_id": "T0OTHERTEAM",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0OTHERTEAM"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": false,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    },
+    {
+      "name": "no team_id",
+      "botWorkspaceId": "T0CONTRACT1",
+      "user": {
+        "id": "U0KIND0011",
+        "name": "spengler",
+        "deleted": false,
+        "color": "9f69e7",
+        "real_name": "Egon Spengler",
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Daylight Time",
+        "tz_offset": -25200,
+        "profile": {
+          "real_name": "Egon Spengler",
+          "display_name": "spengler",
+          "team": "T0CONTRACT1"
+        },
+        "is_admin": false,
+        "is_owner": false,
+        "is_primary_owner": false,
+        "is_restricted": false,
+        "is_ultra_restricted": false,
+        "is_bot": false,
+        "updated": 1502138686,
+        "is_app_user": false,
+        "has_2fa": false
+      },
+      "fullMember": false
+    }
+  ]
+}

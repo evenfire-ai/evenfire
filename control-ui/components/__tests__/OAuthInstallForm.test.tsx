@@ -6,6 +6,7 @@ import type { InstallFromRegistryResponse } from '../../lib/api'
 import type { CatalogOAuthBlock } from '../../lib/oauthInstall.types'
 import { NOTION_GENERIC_PREFILL } from '../../test/fixtures/genericDiscoveryPrefill'
 import { OAuthInstallForm } from '../OAuthInstallForm'
+import { GENERIC_STEPS, STEPS } from '../OAuthInstallForm/constants'
 import { ToastProvider } from '../Toast'
 
 // The credential manifest fixture is the exact shape control-api's
@@ -216,6 +217,54 @@ describe('OAuthInstallForm — manifest load failure blocks the managed gate', (
     expect(screen.queryByLabelText('Client ID', { exact: false })).toBeNull()
     // …so the empty manifest must NOT vacuously satisfy the managed gate.
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
+  })
+})
+
+describe('OAuthInstallForm — step gates do not depend on the step labels', () => {
+  const allSteps = [...new Set([...STEPS, ...GENERIC_STEPS])]
+  const englishLabels = allSteps.map(({ label }) => label)
+
+  beforeEach(() => {
+    allSteps.forEach((step, index) => {
+      step.label = `Paso ${index}`
+    })
+  })
+
+  afterEach(() => {
+    allSteps.forEach((step, index) => {
+      step.label = englishLabels[index]
+    })
+  })
+
+  const continueButton = () => screen.getByRole('button', { name: 'Continue' })
+
+  it('blocks the baked wizard until the name and the credentials are complete', async () => {
+    renderForm({ provider: 'google', grantScope: 'user', scopes: ['a.read'] })
+    await waitForLoaded()
+    const name = screen.getByLabelText(/Connector name/i)
+    fireEvent.change(name, { target: { value: '' } })
+    expect(continueButton()).toBeDisabled()
+    fireEvent.change(name, { target: { value: 'acme' } })
+
+    fireEvent.click(continueButton())
+    fireEvent.change(await screen.findByLabelText('Client ID', { exact: false }), {
+      target: { value: 'cid' },
+    })
+    expect(continueButton()).toBeDisabled()
+    expect(screen.getByRole('button', { name: /Scopes and install/ })).toBeDisabled()
+
+    fireEvent.change(screen.getByLabelText('Client Secret', { exact: false }), {
+      target: { value: 'csecret' },
+    })
+    expect(continueButton()).toBeEnabled()
+  })
+
+  it('blocks the generic wizard until the endpoints are complete', async () => {
+    renderForm({ provider: 'generic', grantScope: 'user', scopes: ['openid'] })
+    await waitForLoaded()
+    fireEvent.click(continueButton())
+    expect(screen.getByText('Authorization server endpoints')).toBeInTheDocument()
+    expect(continueButton()).toBeDisabled()
   })
 })
 

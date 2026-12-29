@@ -130,8 +130,9 @@ describe('AgentStateMachine cancel subscriber', () => {
 
     // approvalMap entry removed
     expect((agent as any).approvalMap.has('r2')).toBe(false)
-    // conversationManager.cancelTurnBySessionKey called (BUG-9: was clearPendingApproval)
-    expect(cancelSpy).toHaveBeenCalled()
+    // conversationManager.cancelTurnBySessionKey called with the cancelled task's id,
+    // so it ends only that task's turn (BUG-9: was clearPendingApproval)
+    expect(cancelSpy).toHaveBeenCalledWith(expect.any(String), 't2')
     // session released
     expect(releaseSpy).toHaveBeenCalled()
     // abort called
