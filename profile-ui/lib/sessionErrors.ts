@@ -28,6 +28,16 @@ export class NoAnswerError extends Error {
   }
 }
 
+/** The invitation is for one person and another one is signed in. */
+export class OtherAccountError extends Error {
+  constructor(signedIn: string, invited: string) {
+    super(
+      `You're signed in as ${signedIn}, but this invitation is for ${invited}. Log out to continue.`
+    )
+    this.name = 'OtherAccountError'
+  }
+}
+
 /** The page is about to load again: nothing on it should change, not even to show a failure. */
 export function isReloading(error: unknown): boolean {
   return error instanceof RequestDroppedError && error.reloading

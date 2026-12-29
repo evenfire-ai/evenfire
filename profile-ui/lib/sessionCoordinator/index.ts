@@ -359,6 +359,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
         const user = me.status === 200 ? userIn(me.body) : null
         if (user && someoneElse(user)) return { kind: 'other-account', email: user.email }
       }
+      if (reply.status === 200 && !reply.body) return unreadable()
       if (reply.status === 200) forgetIdentity()
       return responded(reply)
     })
@@ -438,9 +439,6 @@ export function createSessionCoordinator(deps: SessionDeps) {
     setInvitationPassword,
     changePassword,
     logout,
-    forgetIdentity,
-    endSession,
-    hasUnconfirmedLogout: fence.isUp,
     clearUnconfirmedLogout: fence.lower,
     identity: () => identity,
     isReloading: () => reloading,

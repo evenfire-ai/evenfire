@@ -19,6 +19,8 @@ type ContractEntry = {
    * another one, or none.
    */
   session: 'page' | 'expired' | 'other' | 'none'
+  /** What control-api answers first, when the edge looks up the link of an invitation. */
+  link?: ControlApiAnswer
   /** Each answer must lead to the same response. Empty: the edge must not call control-api. */
   controlApi: ControlApiAnswer[]
   status: number
@@ -86,8 +88,9 @@ beforeEach(() => {
   controlApi.mockReset()
 })
 
-function answerWith(answer: ControlApiAnswer) {
+function answerWith(...answers: ControlApiAnswer[]) {
   controlApi.mockImplementation(async () => {
+    const answer = answers.length > 1 ? answers.shift()! : answers[0]
     if (answer === 'unreachable') throw new TypeError('fetch failed')
     return new Response(JSON.stringify(answer.body), {
       status: answer.status,
@@ -96,12 +99,16 @@ function answerWith(answer: ControlApiAnswer) {
   })
 }
 
+let senders = 0
+
 /** The request as the browser sends it from Profile UI: the session travels in the cookie. */
 function send({ request: { method, path, body }, session }: ContractEntry, version: 'v1' | 'v2') {
   const call = request(createApp())
     [({ GET: 'get', PUT: 'put', POST: 'post' } as const)[method]](`/api/v1${path}`)
     .set('origin', ORIGIN)
     .set('x-correlation-id', 'contract-correlation')
+    // The edge limits the invitation routes by address, and here every request is of another case.
+    .set('x-forwarded-for', `198.51.100.${++senders}`)
   if (session !== 'none') {
     call.set('cookie', `${PROFILE_SESSION_COOKIE}=${sessions[session][version]}`)
   }
@@ -116,13 +123,14 @@ describe('the edge answers Profile UI as the shared contract says', () => {
   it.each(cases)('%s with a %s session', async (_name, version, entry) => {
     for (const answer of entry.controlApi.length > 0 ? entry.controlApi : [null]) {
       controlApi.mockReset()
-      if (answer) answerWith(answer)
+      const answers = [entry.link, answer].filter(step => step != null)
+      if (answers.length > 0) answerWith(...answers)
 
       const response = await send(entry, version)
 
       expect(response.status).toBe(entry.status)
       expect(response.body).toEqual(entry.body)
-      expect(controlApi).toHaveBeenCalledTimes(answer ? 1 : 0)
+      expect(controlApi).toHaveBeenCalledTimes(answers.length)
     }
   })
 

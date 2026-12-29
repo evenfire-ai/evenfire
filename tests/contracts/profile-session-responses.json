@@ -494,5 +494,423 @@
       "error": "session_backend_unavailable",
       "retryAfterSeconds": 2
     }
+  },
+  "invitedPasswordSaved": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "page",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": true,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [
+      {
+        "status": 200,
+        "body": {
+          "passwordUpdated": true,
+          "id": "44444444-4444-4444-8444-444444444444",
+          "teamId": "33333333-3333-4333-8333-333333333333",
+          "teamName": "Team A",
+          "teams": [
+            {
+              "id": "33333333-3333-4333-8333-333333333333",
+              "name": "Team A",
+              "role": "member"
+            }
+          ],
+          "email": "member@example.test",
+          "role": "member",
+          "purpose": "member_invitation",
+          "status": "accepted",
+          "expiresAt": "2099-01-01T00:00:00.000Z",
+          "acceptedAt": "2026-12-29T00:00:00.000Z",
+          "userId": "11111111-1111-4111-8111-111111111111",
+          "passwordPending": false,
+          "authGeneration": 1,
+          "lifecycleState": "active"
+        }
+      }
+    ],
+    "status": 200,
+    "body": {
+      "passwordUpdated": true,
+      "id": "44444444-4444-4444-8444-444444444444",
+      "teamId": "33333333-3333-4333-8333-333333333333",
+      "teamName": "Team A",
+      "teams": [
+        {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "name": "Team A",
+          "role": "member"
+        }
+      ],
+      "email": "member@example.test",
+      "role": "member",
+      "purpose": "member_invitation",
+      "status": "accepted",
+      "expiresAt": "2099-01-01T00:00:00.000Z",
+      "acceptedAt": "2026-12-29T00:00:00.000Z",
+      "userId": "11111111-1111-4111-8111-111111111111",
+      "passwordPending": false,
+      "authGeneration": 1,
+      "lifecycleState": "active",
+      "reauthenticationRequired": true
+    }
+  },
+  "invitedPasswordExpiredSession": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "expired",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": true,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [],
+    "status": 401,
+    "body": {
+      "error": "Unauthorized"
+    }
+  },
+  "invitedPasswordSessionEnded": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "page",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": true,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [
+      {
+        "status": 401,
+        "body": {
+          "error": "Unauthorized"
+        }
+      },
+      {
+        "status": 503,
+        "body": {
+          "error": "session_backend_unavailable",
+          "retryAfterSeconds": 2
+        }
+      },
+      "unreachable"
+    ],
+    "status": 503,
+    "body": {
+      "error": "authority_unavailable",
+      "retryAfterSeconds": 2
+    }
+  },
+  "invitedPasswordOfAnotherAccount": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "other",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": true,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [
+      {
+        "status": 403,
+        "body": {
+          "error": "forbidden"
+        }
+      }
+    ],
+    "status": 403,
+    "body": {
+      "error": "Invitation is invalid or unavailable"
+    }
+  },
+  "invitedPasswordAlreadySet": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "page",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": false,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [
+      {
+        "status": 409,
+        "body": {
+          "error": "password_already_set"
+        }
+      }
+    ],
+    "status": 409,
+    "body": {
+      "error": "This account already has a password",
+      "code": "password_already_set"
+    }
+  },
+  "invitedPasswordLinkUsed": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "none",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": true,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [
+      {
+        "status": 200,
+        "body": {
+          "accepted": true,
+          "id": "44444444-4444-4444-8444-444444444444",
+          "teamId": "33333333-3333-4333-8333-333333333333",
+          "teamName": "Team A",
+          "teams": [
+            {
+              "id": "33333333-3333-4333-8333-333333333333",
+              "name": "Team A",
+              "role": "member"
+            }
+          ],
+          "email": "member@example.test",
+          "role": "member",
+          "purpose": "member_invitation",
+          "status": "accepted",
+          "expiresAt": "2099-01-01T00:00:00.000Z",
+          "acceptedAt": "2026-12-29T00:00:00.000Z",
+          "userId": "11111111-1111-4111-8111-111111111111",
+          "passwordPending": true,
+          "authGeneration": 1,
+          "lifecycleState": "active",
+          "replay": true
+        }
+      }
+    ],
+    "status": 400,
+    "body": {
+      "error": "Invitation is not pending",
+      "code": "invitation_not_pending"
+    }
+  },
+  "invitedPasswordUnavailableWithoutSession": {
+    "request": {
+      "method": "POST",
+      "path": "/invitations/password",
+      "body": {
+        "token": "fixture-invitation-link",
+        "email": "member@example.test",
+        "invitationId": "44444444-4444-4444-8444-444444444444",
+        "password": "fixture-next-password"
+      }
+    },
+    "session": "none",
+    "link": {
+      "status": 200,
+      "body": {
+        "id": "44444444-4444-4444-8444-444444444444",
+        "teamId": "33333333-3333-4333-8333-333333333333",
+        "teamName": "Team A",
+        "teams": [
+          {
+            "id": "33333333-3333-4333-8333-333333333333",
+            "name": "Team A",
+            "role": "member"
+          }
+        ],
+        "email": "member@example.test",
+        "role": "member",
+        "purpose": "member_invitation",
+        "status": "accepted",
+        "expiresAt": "2099-01-01T00:00:00.000Z",
+        "acceptedAt": "2026-12-29T00:00:00.000Z",
+        "userId": "11111111-1111-4111-8111-111111111111",
+        "passwordPending": true,
+        "authGeneration": 1,
+        "lifecycleState": "active"
+      }
+    },
+    "controlApi": [
+      {
+        "status": 503,
+        "body": {
+          "error": "member_registration_unavailable",
+          "correlationId": "contract-correlation"
+        }
+      }
+    ],
+    "status": 503,
+    "body": {
+      "error": "authority_unavailable",
+      "retryAfterSeconds": 2
+    }
   }
 }

@@ -130,6 +130,8 @@ describe('R6 recovery outcome and guided reauthentication', () => {
     ).toBeInTheDocument()
     expect(screen.queryByLabelText('Password')).toBeNull()
     expect(screen.getByRole('link', { name: 'Try signing in' })).toBeInTheDocument()
+    expect(screen.getByText('Sign in to continue with your account.')).toBeInTheDocument()
+    expect(screen.queryByText('Set a new password for your Evenfire account.')).toBeNull()
     expect(mocks.setupInvitationPasswordWithToken).toHaveBeenCalledOnce()
   })
 

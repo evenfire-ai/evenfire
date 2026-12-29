@@ -97,7 +97,7 @@ export type PasswordOutcome =
 
 export type InvitationOutcome =
   | RequestOutcome
-  /** The invitation is for one person and the cookie belongs to another. Nothing was changed. */
+  /** The invitation is for one person and the cookie belongs to another, which is left alone. */
   | { kind: 'other-account'; email: string }
 
 export type LogoutResult = {

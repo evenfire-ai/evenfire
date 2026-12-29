@@ -213,12 +213,20 @@ describe('the session of a page', () => {
     expect(ended).not.toHaveBeenCalled()
   })
 
-  it('is over for the page when the invited password is refused, without renewing', async () => {
-    answers['POST /invitations/password'] = v1['POST /members/invite']!
+  it('is over for the page when the invited password finds it so, after deleting its cookie', async () => {
+    answers = { ...v1, 'POST /invitations/password': v1['POST /members/invite']! }
+    answers['POST /auth/logout'] = () =>
+      toResponse({ status: 200, body: { ok: true, sessionPresented: true } })
     await expect(
       setupAcceptedInvitationPasswordWithToken('synthetic-link', 'a@example.test', 'i', 'fixture')
     ).rejects.toBeInstanceOf(AuthExpiredError)
-    expect(sent).toEqual(['POST /invitations/password'])
+    expect(sent).toEqual([
+      'POST /invitations/password',
+      'GET /me',
+      'POST /auth/session/renew',
+      'GET /me',
+      'POST /auth/logout',
+    ])
     expect(ended).toHaveBeenCalledTimes(1)
   })
 

@@ -7,6 +7,7 @@ import {
   loginWithPassword,
   logoutProfileUI,
   setGlobalAuthErrorHandler,
+  setupAcceptedInvitationPasswordWithToken,
   setupInvitationPasswordWithToken,
 } from '@lib/api'
 import { createSessionCoordinator } from '@lib/sessionCoordinator'
@@ -34,15 +35,21 @@ const accept = () => acceptInvitation('synthetic-link', 'invitee@example.test')
 const reset = () =>
   setupInvitationPasswordWithToken('synthetic-link', 'a@example.test', 'i', 'fixture-password')
 
+const invitedPassword = () =>
+  setupAcceptedInvitationPasswordWithToken('link', 'a@example.test', 'i', 'fixture-password')
+
 const LOGIN = 'POST /auth/password-login'
 const ACCEPT = 'POST /invitations/accept'
 const RESET = 'POST /invitations/password-reset'
+const INVITED = 'POST /invitations/password'
 const LOGOUT = 'POST /auth/logout'
 const forms: Array<[string, string, () => Promise<unknown>]> = [
   ['a sign-in', LOGIN, login],
   ['accepting an invitation', ACCEPT, accept],
   ['recovering a password', RESET, reset],
 ]
+/** The last one needs the session of the cookie, so an unconfirmed sign-out blocks it. */
+const allForms: typeof forms = [...forms, ['setting an invited password', INVITED, invitedPassword]]
 
 let sent: string[]
 /** What waits for the test to answer it, by route. */
@@ -61,6 +68,7 @@ beforeEach(async () => {
     [LOGIN]: loginAnswer(PAGE_USER),
     [ACCEPT]: { status: 200, body: { status: 'accepted' } },
     [RESET]: { status: 200, body: { passwordUpdated: true } },
+    [INVITED]: { status: 200, body: { passwordUpdated: true } },
     [LOGOUT]: signedOut,
   }
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
@@ -84,7 +92,7 @@ afterEach(() => {
 })
 
 describe('a form that changes the session', () => {
-  it.each(forms)('%s waits while another tab has its turn', async (_name, route, submit) => {
+  it.each(allForms)('%s waits while another tab has its turn', async (_name, route, submit) => {
     const release = await locks.holdElsewhere()
     const done = submit()
     await rest()
@@ -94,7 +102,7 @@ describe('a form that changes the session', () => {
     expect(sent[0]).toBe(route)
   })
 
-  it.each(forms)(
+  it.each(allForms)(
     '%s leaves after the answer of the logout of its page',
     async (_n, route, send) => {
       // Without the lock, which would hide it: the logout keeps it when it can.
@@ -112,21 +120,24 @@ describe('a form that changes the session', () => {
     }
   )
 
-  it.each(forms)('%s that waited more than a minute is not sent', async (_name, _route, submit) => {
-    const now = Date.now()
-    const release = await locks.holdElsewhere()
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
-    const done = submit().catch((error: unknown) => error)
-    await rest()
-    clock.mockReturnValue(now + 60_001)
-    release()
-    expect(await done).toMatchObject({
-      message: 'Your request waited too long and was not sent. Try again.',
-    })
-    expect(sent).toEqual([])
-  })
+  it.each(allForms)(
+    '%s that waited more than a minute is not sent',
+    async (_name, _route, submit) => {
+      const now = Date.now()
+      const release = await locks.holdElsewhere()
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+      const done = submit().catch((error: unknown) => error)
+      await rest()
+      clock.mockReturnValue(now + 60_001)
+      release()
+      expect(await done).toMatchObject({
+        message: 'Your request waited too long and was not sent. Try again.',
+      })
+      expect(sent).toEqual([])
+    }
+  )
 
-  it.each(forms)('%s is given up after 10 s, when it may be done', async (_n, route, submit) => {
+  it.each(allForms)('%s is given up after 10 s, when it may be done', async (_n, route, submit) => {
     vi.useFakeTimers()
     answers[route] = 'wait'
     let end: unknown

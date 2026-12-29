@@ -335,7 +335,7 @@ describe('InvitationClient guided password reauthentication', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Set password and continue' }))
 
     expect(await screen.findByText('Sign in to continue with your account.')).toBeInTheDocument()
-    expect(screen.getByRole('alert')).toHaveTextContent('Session expired')
+    expect(screen.queryByRole('alert')).toBeNull()
     expect(screen.queryByLabelText('Password')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Set password and continue' })).toBeNull()
     expect(screen.queryByRole('heading', { name: 'Password updated' })).toBeNull()

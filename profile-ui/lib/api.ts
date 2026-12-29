@@ -30,7 +30,7 @@ import type {
 import { type SessionCoordinator, createSessionCoordinator } from './sessionCoordinator'
 import { browserSessionDeps } from './sessionCoordinator/browser'
 import type { Reply, RequestOptions, RequestOutcome, SessionUser } from './sessionCoordinator/types'
-import { RequestDroppedError, RequestNotCompletedError } from './sessionErrors'
+import { OtherAccountError, RequestDroppedError, RequestNotCompletedError } from './sessionErrors'
 
 export type { InvitationPreview } from '../app/types/api'
 
@@ -216,27 +216,6 @@ export async function apiSend(
   return bodyOf(answerOf(outcome))
 }
 
-/**
- * The password of an invitation already accepted. The edge takes the session cookie as proof, so an
- * unconfirmed logout blocks it. It does not renew: a 401 ends the session of the page.
- */
-async function sendInvitationPassword(body: unknown) {
-  if (session().hasUnconfirmedLogout()) return endSession()
-  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/invitations/password`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify(body),
-  })
-  if (res.status === 401) return endSession()
-  return bodyOf({ status: res.status, statusText: res.statusText, text: await res.text() })
-}
-
-function endSession(): never {
-  session().endSession()
-  throw new AuthExpiredError()
-}
-
 function bodyOf({ status, statusText, text }: Omit<Reply, 'body'>): unknown {
   if (!isOk({ status })) {
     const publicError = publicErrorFields(text)
@@ -371,18 +350,6 @@ export async function acceptInvitation(
   return response
 }
 
-export async function setupInvitationPassword(
-  invitationId: string,
-  password: string
-): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await sendInvitationPassword({
-    invitationId,
-    password,
-  })) as InvitationPreview & { passwordUpdated: boolean }
-  session().forgetIdentity()
-  return response
-}
-
 export async function setupInvitationPasswordWithToken(
   invitationUrlId: string,
   email: string,
@@ -406,14 +373,15 @@ export async function setupAcceptedInvitationPasswordWithToken(
   invitationId: string,
   password: string
 ): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await sendInvitationPassword({
+  const outcome = await session().setInvitationPassword(email, {
     token: invitationUrlId,
     email,
     invitationId,
     password,
-  })) as InvitationPreview & { passwordUpdated: boolean }
+  })
+  if (outcome.kind === 'other-account') throw new OtherAccountError(outcome.email, email)
+  const response = bodyOf(answerOf(outcome)) as InvitationPreview & { passwordUpdated: boolean }
   clearToken()
-  session().forgetIdentity()
   return response
 }
 
