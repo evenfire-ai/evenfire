@@ -359,8 +359,8 @@ export type WorkerOp =
        */
       title?: string
       /**
-       * Consume this pending approval in the SAME transaction, so a resolved
-       * decision never commits without its session/denial outcome (or vice versa).
+       * Delete this pending approval row in the SAME transaction as the boundary
+       * message and state change: a cancel ends the approval its turn waited on.
        */
       deletePendingRequestId?: string
     }
