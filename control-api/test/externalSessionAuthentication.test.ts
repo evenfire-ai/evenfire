@@ -217,6 +217,33 @@ describe('external user-session authentication boundary', () => {
       })
     ).resolves.toMatchObject({ status: 'renewed', session: { token: 'synthetic-successor' } })
   })
+
+  it('refuses to renew for a client below the minimum version, before any session work', async () => {
+    const token = v2Token()
+    const minimum = policy({
+      issueV2: true,
+      renewV2: true,
+      minimumClientVersion: '2.3.0',
+      enforceMinimumClient: true,
+    })
+    sessionMocks.renewUserSession.mockResolvedValue({
+      token: 'synthetic-successor',
+      expiresInSeconds: 3600,
+      identity: validIdentity(),
+    })
+
+    for (const client of [{ version: '2.2.9' }, {}, undefined]) {
+      await expect(renewExternalUserSession(token, { policy: minimum, client })).resolves.toEqual({
+        status: 'upgrade_required',
+        reason: 'minimum_client_version',
+      })
+    }
+    expect(sessionMocks.renewUserSession).not.toHaveBeenCalled()
+
+    await expect(
+      renewExternalUserSession(token, { policy: minimum, client: { version: '2.3.0' } })
+    ).resolves.toMatchObject({ status: 'renewed' })
+  })
 })
 
 describe('externalSessionUserIdForRateLimit', () => {

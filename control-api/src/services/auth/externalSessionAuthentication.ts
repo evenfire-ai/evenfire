@@ -3,6 +3,7 @@ import { verifyExternalSessionToken } from '../../utils/auth/externalSessionAuth
 import {
   type UserSessionV2Claims,
   verifyUserSessionV2Token,
+  verifyUserSessionV2TokenIgnoringExpiry,
 } from '../../utils/auth/userSessionV2Token.js'
 import {
   type EffectiveUserAccessPolicy,
@@ -150,8 +151,7 @@ function normalizedV2Claims(
 /**
  * The identity stage of the sole external-user authentication boundary. It
  * validates the presented session and, for a V2 session, records its use (the
- * idle-lifetime touch) unless the caller's own operation records it, as session
- * renewal does when it rotates the session. It performs no effective-policy,
+ * idle-lifetime touch) unless `touch` is false. It performs no effective-policy,
  * rollout, or readiness lookup; authenticateExternalUserSession adds those.
  */
 async function authenticateExternalUserSessionIdentity(
@@ -224,8 +224,8 @@ export async function authenticateExternalUserSession(
     return { status: 'upgrade_required', reason: 'minimum_client_version' }
   }
 
-  // Renewal records the session's use itself when it rotates the session, so
-  // one accepted request is one touch.
+  // One accepted request is one touch. The renewal route does not authenticate
+  // here: renewExternalUserSession judges the session and records its use.
   const authenticatedIdentity = await authenticateExternalUserSessionIdentity(token, {
     now: options.now,
     touch: options.purpose !== 'renew',
@@ -242,6 +242,10 @@ export async function authenticateExternalUserSession(
   return { ...authenticatedIdentity, policy }
 }
 
+/**
+ * The renewal stage of the same boundary. The session row decides, not the age of the token, so an
+ * expired token is judged like any other: it renews a live session, and a superseded one ends it.
+ */
 export async function renewExternalUserSession(
   token: string,
   options: Omit<AuthenticationOptions, 'purpose'> & {
@@ -255,16 +259,11 @@ export async function renewExternalUserSession(
   if (!policy.acceptV2 || !policy.issueV2 || !policy.renewV2) {
     return { status: 'invalid', reason: 'session_renewal_unavailable' }
   }
-  const claims = verifyUserSessionV2Token(token)
+  const claims = verifyUserSessionV2TokenIgnoringExpiry(token)
   if (!claims) return { status: 'invalid', reason: 'invalid_representation' }
   const result = await renewUserSession(claims, {
     onDatabaseFailure: options.onDatabaseFailure,
   })
-  if (!('token' in result)) {
-    if (result.status === 'valid') {
-      return { status: 'invalid', reason: 'session_renewal_failed' }
-    }
-    return result
-  }
+  if (!('token' in result)) return result
   return { status: 'renewed', session: result }
 }

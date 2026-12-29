@@ -370,48 +370,35 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
     }
   )
 
-  router.post(
-    '/external/auth/session/renew',
-    requireExternalSessionRateLimitContext({ purpose: 'renew', client: externalSessionClient }),
-    requireAuthenticatedExternalUserRateLimitContext,
-    async (req: ExternalAuthedRequest, res, next) => {
-      try {
-        const token = extractRouteSessionToken(req)
-        if (!token || token.length > 4096) {
-          sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
-          return
-        }
-        const authentication = req.externalSessionAuthentication!
-        const renewal = await renewExternalUserSession(token, {
-          client: externalSessionClient(req),
-          policy: authentication.policy,
-          onDatabaseFailure: externalSessionDatabaseFailure,
-        })
-        if (renewal.status === 'upgrade_required') {
-          sendPublicApiError(req, res, 426, 'upgrade_required', 'A newer client is required.')
-          return
-        }
-        if (renewal.status !== 'renewed') {
-          sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
-          return
-        }
-        return res.status(200).json({
-          token: renewal.session.token,
-          sessionContract: 'v2',
-          expiresInSeconds: renewal.session.expiresInSeconds,
-          absoluteExpiresAt: renewal.session.identity.absoluteExpiresAt.toISOString(),
-        })
-      } catch (error) {
-        handleExternalAuthorityUnavailable(
-          error,
-          req,
-          res,
-          next,
-          'Session authority is temporarily unavailable.'
-        )
+  router.post('/external/auth/session/renew', async (req: ExternalAuthedRequest, res, next) => {
+    try {
+      const token = extractRouteSessionToken(req)
+      if (!token || token.length > 4096) {
+        sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
+        return
       }
+      const renewal = await renewExternalUserSession(token, {
+        client: externalSessionClient(req),
+        onDatabaseFailure: externalSessionDatabaseFailure,
+      })
+      if (renewal.status === 'upgrade_required') {
+        sendPublicApiError(req, res, 426, 'upgrade_required', 'A newer client is required.')
+        return
+      }
+      if (renewal.status !== 'renewed') {
+        sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
+        return
+      }
+      return res.status(200).json({
+        token: renewal.session.token,
+        sessionContract: 'v2',
+        expiresInSeconds: renewal.session.expiresInSeconds,
+        absoluteExpiresAt: renewal.session.identity.absoluteExpiresAt.toISOString(),
+      })
+    } catch (error) {
+      handleExternalSessionBackendFailure(error, req, res, next)
     }
-  )
+  })
 
   router.post(
     '/external/auth/session/logout',
