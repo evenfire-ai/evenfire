@@ -357,6 +357,11 @@ describe('InvitationClient guided password reauthentication', () => {
   })
 
   it('keeps the logout fence on every preview and clears it only after the reset is accepted', async () => {
+    const actual = await vi.importActual<typeof import('@lib/api')>('@lib/api')
+    mocks.setupInvitationPasswordWithToken.mockImplementation(
+      actual.setupInvitationPasswordWithToken
+    )
+    stubEdgeResponse(200, { status: 'accepted' })
     window.localStorage.setItem('profile_logout_unconfirmed', 'true')
 
     const { rerender } = render(

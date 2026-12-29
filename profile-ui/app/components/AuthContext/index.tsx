@@ -13,7 +13,6 @@ import { useToast } from '@components/Toast'
 import {
   checkSession,
   clearToken,
-  getMeAfterLogin,
   isSilentApiError,
   loginWithPassword,
   logoutProfileUI,
@@ -22,8 +21,7 @@ import {
 } from '@lib/api'
 import { resetProfileAccessCache } from '@lib/profileAccess'
 import { isReloading } from '@lib/sessionErrors'
-import type { PasswordLoginResponse } from '@/app/types/api'
-import type { Me } from '@/app/types/profile'
+import { pendingSessionForm } from '@lib/sessionForms'
 import type { AuthCheckResult, AuthContextValue, AuthState } from './types'
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
@@ -33,26 +31,6 @@ const UNCONFIRMED_REVOCATION_MESSAGE =
 
 const accountSwitchedMessage = (email: string) =>
   `Another account signed in from a different tab. This page now shows ${email}. Unsaved changes were discarded.`
-
-function meFromPasswordLoginResponse(me: PasswordLoginResponse['me']): Me {
-  return {
-    id: me.id,
-    email: me.email,
-    name: me.name || undefined,
-    picture: me.picture || undefined,
-    profile: {
-      displayName: me.name || me.email,
-      channels: {
-        emails: [],
-        telegramHandles: [],
-        slackUserNames: [],
-        telegramIds: [],
-        discordUserNames: [],
-        whatsappNumbers: [],
-      },
-    },
-  }
-}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const { showToast } = useToast()
@@ -76,6 +54,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const checkAuth = useCallback(async (): Promise<AuthCheckResult> => {
+    // Its answer would replace the form with a page of the session that the sign-in is replacing.
+    if (pendingSessionForm() === 'sign-in') return { status: 'superseded' }
     const sequence = ++authCheckSequenceRef.current
     try {
       const me = await checkSession()
@@ -119,21 +99,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (email: string, password: string) => {
     authCheckSequenceRef.current += 1
     try {
-      const result = await loginWithPassword(email, password)
+      const me = await loginWithPassword(email, password)
       pendingRevocationRef.current = null
       setSignOutPending(false)
       resetProfileAccessCache()
-      const current = await getMeAfterLogin().catch(() => {
-        return meFromPasswordLoginResponse(result.me)
-      })
       sessionExpiredHandledRef.current = false
       setSignOutIncomplete(false)
-      setAuthState({
-        isLoggedIn: true,
-        isLoading: false,
-        me: current,
-      })
-      return result
+      setAuthState({ isLoggedIn: true, isLoading: false, me })
     } catch (error) {
       clearToken()
       setAuthState({ isLoggedIn: false, isLoading: false, me: null })
@@ -177,8 +149,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [showToast])
 
   const retrySignOut = useCallback(() => {
-    // One sign-out request at a time: two requests could answer in either order.
-    if (pendingRevocationRef.current) return
+    // One sign-out request at a time: two requests could answer in either order. And none while a
+    // form is sending: it would delete the cookie that the form has just got.
+    if (pendingRevocationRef.current || pendingSessionForm()) return
     requestRevocation()
   }, [requestRevocation])
 

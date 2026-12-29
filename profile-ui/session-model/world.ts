@@ -189,8 +189,8 @@ export type Seen = { seq: number } & (
 
 /** The answers that prove that the session behind the fence is gone or replaced. */
 function liftsFence(path: string, body: any): boolean {
-  if (path === '/invitations/password-reset') return true
   if (!body) return false
+  if (path === '/invitations/password-reset') return true
   if (path === '/auth/logout') return body.sessionPresented === true
   if (path === '/invitations/accept') return !body.replay
   return path === '/auth/password-login'

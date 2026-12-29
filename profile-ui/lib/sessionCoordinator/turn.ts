@@ -1,3 +1,4 @@
+import { NoAnswerError } from '../sessionErrors'
 import { SESSION_LOCK, TURN_MS, WAIT_MS } from './constants'
 import type { Answer, SessionDeps } from './types'
 
@@ -81,12 +82,16 @@ export function createTurns({
         const ms = Math.min(limitMs, left())
         if (ms <= 0) return { status: 0, body: null, error: new Error('The turn ran out of time') }
         const deadline = new AbortController()
-        const cancel = clock.after(ms, () => deadline.abort())
+        let late = false
+        const cancel = clock.after(ms, () => {
+          late = true
+          deadline.abort()
+        })
         const headers = ISSUES_SESSION.has(path) ? issuanceHeaders : {}
         const init = { ...requestInit(method, body, headers), signal: deadline.signal }
         const answer = await send(path, init)
         cancel()
-        return answer
+        return late && 'error' in answer ? { ...answer, error: new NoAnswerError() } : answer
       },
     }
   }

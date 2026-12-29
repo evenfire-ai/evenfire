@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, screen, within } from '@testing-library/react'
-import { getDesktopRelease, getMe, resetSession } from '@lib/api'
+import { getDesktopRelease, getMe } from '@lib/api'
 import InviteMemberPage from '../../members/invite/page'
 import { ApprovalChannelsContent } from '../../settings/ApprovalChannelsContent'
 import { SettingsContent } from '../../settings/SettingsContent'
@@ -17,6 +17,7 @@ import {
   network,
   openApp,
   resetBrowser,
+  resetPage,
   sentTo,
   settle,
 } from './__fixtures__/profileSessionRig'
@@ -75,7 +76,7 @@ async function open(routes: Record<string, Step[]>) {
 /** What the browser does when the page asks to be reloaded. */
 async function load(routes: Record<string, Step[]>) {
   cleanup()
-  resetSession()
+  resetPage()
   await open(routes)
 }
 

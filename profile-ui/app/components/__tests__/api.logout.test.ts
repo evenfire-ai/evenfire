@@ -196,15 +196,11 @@ describe('Profile logout client boundary', () => {
           headers: { 'content-type': 'application/json' },
         })
       )
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify(member), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
-      )
+      .mockImplementation(async () => new Response(JSON.stringify(member), { status: 200 }))
 
     await logoutProfileUI()
-    await loginWithPassword('user@example.invalid', 'new-password')
+    await expect(apiGet('/api/v1/me')).rejects.toBeInstanceOf(AuthExpiredError)
+    await expect(loginWithPassword('user@example.invalid', 'new-password')).resolves.toEqual(member)
     await expect(apiGet('/api/v1/me')).resolves.toEqual(member)
 
     expect(vi.mocked(fetch).mock.calls[2]?.[1]?.credentials).toBe('include')
@@ -267,7 +263,7 @@ describe('Profile logout client boundary', () => {
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
-  it('sends a recovery submission through the fence without releasing it locally', async () => {
+  it('sends a recovery submission through the fence, and releases it when it is accepted', async () => {
     vi.mocked(fetch)
       .mockResolvedValueOnce(new Response('', { status: 503 }))
       .mockResolvedValueOnce(
@@ -298,9 +294,7 @@ describe('Profile logout client boundary', () => {
     )
     expect(vi.mocked(fetch).mock.calls[1]?.[1]?.method).toBe('POST')
     expect(vi.mocked(fetch).mock.calls[1]?.[1]?.credentials).toBe('include')
-    // The API boundary proves the request reached the server. Releasing the
-    // fence is the screen's decision after this authoritative response.
-    expect(window.localStorage.getItem('profile_logout_unconfirmed')).toBe('true')
+    expect(window.localStorage.getItem('profile_logout_unconfirmed')).toBeNull()
   })
 
   it('keeps the fence when the server rejects the recovery submission', async () => {

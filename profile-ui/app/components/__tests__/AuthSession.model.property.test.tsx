@@ -6,13 +6,7 @@ import fc from 'fast-check'
 import { AuthProvider, useAuth } from '@components/AuthContext'
 import { AuthGate } from '@components/AuthGate'
 import { ToastProvider } from '@components/Toast'
-import {
-  ProfileApiError,
-  getManagedMembers,
-  resetSession,
-  updatePassword,
-  updateProfile,
-} from '@lib/api'
+import { ProfileApiError, getManagedMembers, updatePassword, updateProfile } from '@lib/api'
 import {
   type Answer,
   NO_SIGN_IN_PROVIDER,
@@ -24,6 +18,7 @@ import {
   meOfOther,
   requestOf,
   resetBrowser,
+  resetPage,
   toResponse,
 } from './__fixtures__/profileSessionRig'
 
@@ -41,6 +36,8 @@ import {
  *
  *   6. a `/me` that names another account changes nothing on the screen: the page loads again, sends
  *      nothing meanwhile, and then says why, once.
+ *   7. a login leaves after the answer of the logout of its page, and until the login ends nobody
+ *      checks the session.
  *
  * One behaviour the model takes as it is: the `/me` that follows an accepted login never signs the
  * user out.
@@ -208,6 +205,8 @@ class Model {
   session = 1
   /** Whose requests may be sent again. */
   user: string | null = null
+  /** Pressed, and waiting for the logout of this page. */
+  loginWaits = false
   /** The page that is opening was reloaded because of another account, and has not said so yet. */
   marked = false
   /** Whose account the notice on the screen names. */
@@ -244,6 +243,7 @@ class Model {
   }
 
   private check(asks: 'check' | 'password') {
+    if (this.signingIn()) return
     this.order += 1
     // An unconfirmed logout answers for the server: nothing is sent.
     if (this.fenced) this.endSession()
@@ -273,6 +273,11 @@ class Model {
     return [...this.pending.values(), ...waiting].some(request => request.asks === 'check')
   }
 
+  private signingIn() {
+    const asksForIt = [...this.pending.values()].some(request => request.asks === 'login')
+    return this.loginWaits || this.waits('login') || asksForIt
+  }
+
   /** The answers that take the renewal of this page one step further. */
   renewing(): string[] {
     return [...this.pending]
@@ -292,12 +297,7 @@ class Model {
     // A second logout while the first is unanswered releases its fence too early; not under test.
     const canLogOut = typeof this.verdict === 'object' || this.verdict === 'unavailable'
     if (canLogOut && !this.waits('logout')) steps.push('logout')
-    const signingIn =
-      this.waits('login') || [...this.pending.values()].some(request => request.asks === 'login')
-    // A save left behind by the previous session has its own fixed sequence.
-    if (this.verdict === 'out' && !signingIn && !this.waits('save') && !this.checking()) {
-      steps.push('login')
-    }
+    if (this.verdict === 'out' && !this.signingIn()) steps.push('login')
     for (const [id, request] of this.pending) {
       for (const outcome of Object.keys(ANSWERS[request.kind])) {
         const needsSession =
@@ -321,6 +321,7 @@ class Model {
   private act(action: string) {
     if (action === 'reload') {
       this.pending.clear()
+      this.loginWaits = false
       this.renewals.length = 0
       this.verdict = 'loading'
       this.notice = null
@@ -336,7 +337,8 @@ class Model {
       this.send('logout')
     } else if (action === 'login') {
       this.order += 1
-      this.send('login')
+      if (this.waits('logout')) this.loginWaits = true
+      else this.send('login')
     } else {
       this.send(action as Kind)
     }
@@ -354,11 +356,18 @@ class Model {
       this.user = PAGE_USER.email
       this.send('me', { asks: 'login' })
     } else if (kind === 'logout') {
-      if (outcome !== 'ok') return
-      this.fenced = false
-      this.endedSessions.add(request.session)
+      if (outcome === 'ok') {
+        this.fenced = false
+        this.endedSessions.add(request.session)
+      }
+      if (!this.loginWaits) return
+      this.reached.add('login after its logout')
+      this.loginWaits = false
+      this.send('login')
     } else if (asks === 'login') {
-      this.enter(EMAIL[outcome] ?? PAGE_USER.email)
+      const email = EMAIL[outcome] ?? PAGE_USER.email
+      this.user = email
+      this.enter(email)
     } else if (outcome === 'ended') {
       if (request.epoch !== this.epoch) this.reached.add('late refusal')
       // Refused again after renewing, it is an error of the request.
@@ -476,7 +485,7 @@ async function open() {
 function load() {
   cleanup()
   requests.clear()
-  resetSession()
+  resetPage()
   return open()
 }
 
@@ -607,6 +616,7 @@ describe('the session follows its reference model', () => {
       'in',
       'late refusal',
       'loading',
+      'login after its logout',
       'out',
       'said why',
       'sent again',
@@ -673,6 +683,13 @@ describe('the session follows its reference model', () => {
       ['me#1 ok', 'save', 'save#1 ok', 'me#2 other', 'me#3 ended', ...over(4, 1)]
         .concat('login', 'login#1 ok', 'me#6 ok')
         .concat('save', 'save#2 ok', 'me#7 ok'),
+      `page of ${PAGE_USER.email}, mount 2`,
+    ],
+    [
+      'a save answered during a login does not check the session that the login replaces',
+      ['me#1 ok', 'save', 'list', 'list#1 ended', ...over(2, 1)]
+        .concat('login', 'save#1 ok')
+        .concat('login#1 ok', 'me#4 ok'),
       `page of ${PAGE_USER.email}, mount 2`,
     ],
     [

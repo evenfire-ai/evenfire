@@ -62,11 +62,10 @@ export function resetSession(): void {
 }
 
 /**
- * Clears the logout fence. The fence is released only after a successful
- * password login (parsed response), a confirmed logout, an accepted recovery submission, a
- * non-replay invitation acceptance that set a new session cookie, or an OIDC callback that
- * just set a new session (it leaves a short-lived marker cookie that `/oidc/signed-in` checks).
- * A recovery page view never releases it, and neither does opening `/oidc/signed-in` by hand.
+ * Clears the logout fence for an OIDC callback that just set a new session (it leaves a
+ * short-lived marker cookie that `/oidc/signed-in` checks; opening that page by hand never clears
+ * it). The other sign-ins, a confirmed logout and an accepted recovery clear it by themselves in
+ * the coordinator. A recovery page view never does.
  */
 export function clearUnconfirmedLogout(): void {
   session().clearUnconfirmedLogout()
@@ -215,20 +214,12 @@ export async function apiSend(
 }
 
 /**
- * The invitation routes take the link as proof, and their answer may replace or delete the session
- * cookie. They do not renew: a 401 ends the session of the page.
- *
- * `passesFence` lets a request through an unconfirmed logout. Two token-plus-email proofs use it,
- * and neither reads the surviving cookie:
- * - a password-reset submission clears that cookie server-side, so the screen
- *   releases the fence after the server accepts the recovery action;
- * - an invitation acceptance that is not a replay sets a new session cookie
- *   for the invitee, which replaces the fenced cookie, so `acceptInvitation`
- *   releases the fence; a replay sets no cookie and keeps it.
+ * The password of an invitation already accepted. The edge takes the session cookie as proof, so an
+ * unconfirmed logout blocks it. It does not renew: a 401 ends the session of the page.
  */
-async function sendInvitation(path: string, body: unknown, { passesFence = false } = {}) {
-  if (session().hasUnconfirmedLogout() && !passesFence) return endSession()
-  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}${path}`, {
+async function sendInvitationPassword(body: unknown) {
+  if (session().hasUnconfirmedLogout()) return endSession()
+  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/invitations/password`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
@@ -293,25 +284,32 @@ function bodyOf({ status, statusText, text }: Omit<Reply, 'body'>): unknown {
   return parseJson(text)
 }
 
-export async function loginWithPassword(
-  email: string,
-  password: string
-): Promise<PasswordLoginResponse> {
-  const res = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/auth/password-login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({ email, password }),
-  })
-  if (!res.ok) {
-    const text = await res.text()
-    const detail = publicErrorFields(text).detail || res.statusText
-    throw new Error(`${res.status} ${res.statusText} - ${detail}`)
+function meFromPasswordLoginResponse(me: PasswordLoginResponse['me']): Me {
+  return {
+    id: me.id,
+    email: me.email,
+    name: me.name || undefined,
+    picture: me.picture || undefined,
+    profile: {
+      displayName: me.name || me.email,
+      channels: {
+        emails: [],
+        telegramHandles: [],
+        slackUserNames: [],
+        telegramIds: [],
+        discordUserNames: [],
+        whatsappNumbers: [],
+      },
+    },
   }
-  const body = (await res.json()) as PasswordLoginResponse
+}
+
+/** Returns who signed in, even if `/me` could not be read right after. */
+export async function loginWithPassword(email: string, password: string): Promise<Me> {
+  const outcome = await session().login(email, password)
+  const body = bodyOf(answerOf(outcome)) as PasswordLoginResponse
   clearToken()
-  session().signedIn(body.me)
-  return body
+  return (outcome.me as Me | null | undefined) ?? meFromPasswordLoginResponse(body.me)
 }
 
 // Plain fetch on purpose: the login panel runs while signed out, so this call must not trip the
@@ -336,30 +334,10 @@ export async function logoutProfileUI(): Promise<{
   fencePersisted: boolean
   sessionAbsent: boolean
 }> {
-  const fencePersisted = session().signedOut()
-  let revocationConfirmed = false
-  let sessionAbsent = false
-  try {
-    const response = await fetch(`${EXTERNAL_REST_API_BASE_URL}/api/v1/auth/logout`, {
-      method: 'POST',
-      credentials: 'include',
-    })
-    if (response.ok) {
-      // The edge also answers 200 when the request carried no session, for example after
-      // an earlier failed logout expired the cookie. Only an answer for a presented
-      // session confirms revocation; a missing field confirms nothing.
-      const body = (await response.json()) as { sessionPresented?: unknown }
-      revocationConfirmed = body.sessionPresented === true
-      sessionAbsent = body.sessionPresented === false
-    }
-  } catch {
-    // The browser cannot expire an HttpOnly cookie without a server response.
-    // The local marker prevents that cookie from restoring or authorizing Profile state.
-  } finally {
-    clearToken()
-  }
-  if (revocationConfirmed) clearUnconfirmedLogout()
-  return { revocationConfirmed, fencePersisted, sessionAbsent }
+  const answered = session().logout()
+  clearToken()
+  const { confirmed, fencePersisted, sessionAbsent } = await answered
+  return { revocationConfirmed: confirmed, fencePersisted, sessionAbsent }
 }
 
 export async function requestPasswordReset(email: string): Promise<{ requested: true }> {
@@ -384,18 +362,9 @@ export async function acceptInvitation(
   invitationUrlId: string,
   email: string
 ): Promise<AcceptInvitationResponse> {
-  const response = (await sendInvitation(
-    '/api/v1/invitations/accept',
-    { token: invitationUrlId, email },
-    { passesFence: true }
-  )) as AcceptInvitationResponse
+  const outcome = await session().acceptInvitation(invitationUrlId, email)
+  const response = bodyOf(answerOf(outcome)) as AcceptInvitationResponse
   clearToken()
-  // A non-replay accept set a new session cookie for the invitee, replacing the
-  // cookie the fence protected. A replay sets no cookie, so the fence stays.
-  if (!response.replay) {
-    clearUnconfirmedLogout()
-    session().forgetIdentity()
-  }
   return response
 }
 
@@ -403,7 +372,7 @@ export async function setupInvitationPassword(
   invitationId: string,
   password: string
 ): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await sendInvitation('/api/v1/invitations/password', {
+  const response = (await sendInvitationPassword({
     invitationId,
     password,
   })) as InvitationPreview & { passwordUpdated: boolean }
@@ -417,18 +386,14 @@ export async function setupInvitationPasswordWithToken(
   invitationId: string,
   password: string
 ): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await sendInvitation(
-    '/api/v1/invitations/password-reset',
-    {
-      token: invitationUrlId,
-      email,
-      invitationId,
-      password,
-    },
-    { passesFence: true }
-  )) as InvitationPreview & { passwordUpdated: boolean }
+  const outcome = await session().resetPassword({
+    token: invitationUrlId,
+    email,
+    invitationId,
+    password,
+  })
+  const response = bodyOf(answerOf(outcome)) as InvitationPreview & { passwordUpdated: boolean }
   clearToken()
-  session().forgetIdentity()
   return response
 }
 
@@ -438,7 +403,7 @@ export async function setupAcceptedInvitationPasswordWithToken(
   invitationId: string,
   password: string
 ): Promise<InvitationPreview & { passwordUpdated: boolean }> {
-  const response = (await sendInvitation('/api/v1/invitations/password', {
+  const response = (await sendInvitationPassword({
     token: invitationUrlId,
     email,
     invitationId,
@@ -456,14 +421,6 @@ export async function getMe(): Promise<Me> {
 /** Who the page belongs to. Renews the session if its token expired. */
 export async function checkSession(): Promise<Me> {
   return answerOf(await session().checkSession()).body as Me
-}
-
-/**
- * The profile of who has just signed in. It does not renew: the server issued the session a moment
- * ago, so a refusal says nothing about it.
- */
-export async function getMeAfterLogin(): Promise<Me> {
-  return bodyOf(answerOf(await session().sendOnce('GET', '/api/v1/me'))) as Me
 }
 
 /**

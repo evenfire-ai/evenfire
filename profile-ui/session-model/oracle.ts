@@ -1163,7 +1163,7 @@ export function tally(w: World): void {
       r =>
         r.path === '/invitations/password-reset' &&
         r.fenced &&
-        r.status !== 200 &&
+        (r.status !== 200 || r.garbled) &&
         w.options.storage === 'ok'
     )
   )

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { AuthProvider, useAuth } from '@components/AuthContext'
 import { ToastProvider } from '@components/Toast'
+import { submitSessionForm } from '@lib/sessionForms'
 
 const mocks = vi.hoisted(() => ({
   clearToken: vi.fn(),
@@ -18,7 +19,6 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@lib/api', () => ({
   checkSession: mocks.getMe,
   clearToken: mocks.clearToken,
-  getMeAfterLogin: mocks.getMe,
   isSilentApiError: mocks.isSilentApiError,
   loginWithPassword: mocks.loginWithPassword,
   logoutProfileUI: mocks.logoutProfileUI,
@@ -254,13 +254,27 @@ describe('Profile logout consumer', () => {
     expect(mocks.logoutProfileUI).toHaveBeenCalledTimes(2)
   })
 
+  it('sends no retry while a form that changes the session waits for its answer', async () => {
+    const form = deferred<void>()
+    mocks.logoutProfileUI.mockResolvedValue(unsavedFailure)
+    renderSignedIn()
+    await logOutWithUnsavedFence()
+    await screen.findByText('sign-out-idle')
+
+    const sending = submitSessionForm('accept', () => form.promise)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry sign-out' }))
+    expect(mocks.logoutProfileUI).toHaveBeenCalledTimes(2)
+    form.resolve()
+    await sending
+    fireEvent.click(screen.getByRole('button', { name: 'Retry sign-out' }))
+    expect(mocks.logoutProfileUI).toHaveBeenCalledTimes(3)
+    await screen.findByText('sign-out-idle')
+  })
+
   it('ignores a sign-out answer that arrives after a new login', async () => {
     const retry = deferred<LogoutResult>()
     mocks.logoutProfileUI.mockResolvedValueOnce(unsavedFailure).mockReturnValueOnce(retry.promise)
-    mocks.loginWithPassword.mockResolvedValueOnce({
-      token: 'test-token',
-      me: { id: 'user-1', email: 'user@example.invalid' },
-    })
+    mocks.loginWithPassword.mockResolvedValueOnce({ id: 'user-1', email: 'user@example.invalid' })
     renderSignedIn()
 
     await logOutWithUnsavedFence()
@@ -335,10 +349,7 @@ describe('Profile logout consumer', () => {
       fencePersisted: false,
       sessionAbsent: false,
     })
-    mocks.loginWithPassword.mockResolvedValueOnce({
-      token: 'test-token',
-      me: { id: 'user-1', email: 'user@example.invalid' },
-    })
+    mocks.loginWithPassword.mockResolvedValueOnce({ id: 'user-1', email: 'user@example.invalid' })
     render(
       <ToastProvider>
         <AuthProvider>

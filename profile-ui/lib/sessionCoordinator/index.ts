@@ -1,3 +1,4 @@
+import { NoAnswerError } from '../sessionErrors'
 import { ACCOUNT_SWITCHED, CLICK_AGE_MS, CREDENTIAL_MS, SESSION_LOCK, STEP_MS } from './constants'
 import { createLogoutFence } from './fence'
 import { resolveSession, userIn } from './resolveSession'
@@ -5,6 +6,7 @@ import { type Method, type Turn, createTurns, requestInit } from './turn'
 import type {
   Answer,
   InvitationOutcome,
+  LoginOutcome,
   LogoutResult,
   PasswordOutcome,
   RequestOptions,
@@ -253,24 +255,22 @@ export function createSessionCoordinator(deps: SessionDeps) {
   }
 
   /** A 200 that nobody can read: it may have had its effect. */
-  const unreadable = (what: string): RequestOutcome => ({
-    kind: 'no-answer',
-    error: new Error(`The answer to the ${what} could not be read`),
-  })
+  const unreadable = (): RequestOutcome => ({ kind: 'no-answer', error: new NoAnswerError() })
 
-  async function login(email: string, password: string): Promise<RequestOutcome> {
-    return inSignInTurn(async turn => {
+  async function login(email: string, password: string): Promise<LoginOutcome> {
+    return inSignInTurn<LoginOutcome>(async turn => {
       const reply = await turn.ask('POST', '/api/v1/auth/password-login', CREDENTIAL_MS, {
         email,
         password,
       })
       if (reply.status !== 200) return responded(reply)
       const user = userIn((reply.body as { me?: unknown } | null)?.me)
-      if (!user) return unreadable('sign-in')
+      if (!user) return unreadable()
       signedIn(user)
-      const me = await turn.ask('GET', '/api/v1/me', STEP_MS)
-      if (me.status === 200) identity = userIn(me.body) ?? user
-      return responded(reply)
+      const answer = await turn.ask('GET', '/api/v1/me', STEP_MS)
+      const me = answer.status === 200 ? userIn(answer.body) : null
+      if (me) identity = me
+      return { ...responded(reply), me }
     })
   }
 
@@ -281,7 +281,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
         email,
       })
       const answer = reply.body as { replay?: boolean } | null
-      if (reply.status === 200 && !answer) return unreadable('acceptance')
+      if (reply.status === 200 && !answer) return unreadable()
       // Accepted before: no session was issued, and the page keeps the one it had.
       if (reply.status === 200 && !answer?.replay) {
         fence.lower()
@@ -301,6 +301,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
     return inSignInTurn(async turn => {
       const path = '/api/v1/invitations/password-reset'
       const reply = await turn.ask('POST', path, CREDENTIAL_MS, body)
+      if (reply.status === 200 && !reply.body) return unreadable()
       if (reply.status === 200) {
         fence.lower()
         forgetIdentity()
@@ -421,6 +422,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
     const answered = newTurn()
       .ask('POST', '/api/v1/auth/logout', CREDENTIAL_MS)
       .then(reply => {
+        // The edge also answers 200 when the request carried no session, and that revokes nothing.
         const presented = (reply.body as { sessionPresented?: unknown } | null)?.sessionPresented
         const confirmed = reply.status === 200 && presented === true
         if (confirmed) fence.lower()
@@ -446,8 +448,6 @@ export function createSessionCoordinator(deps: SessionDeps) {
     setInvitationPassword,
     changePassword,
     logout,
-    signedIn,
-    signedOut,
     forgetIdentity,
     endSession,
     hasUnconfirmedLogout: fence.isUp,

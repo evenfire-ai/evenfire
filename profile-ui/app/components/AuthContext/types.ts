@@ -1,4 +1,3 @@
-import type { PasswordLoginResponse } from '@/app/types/api'
 import type { Me } from '@/app/types/profile'
 
 export type AuthCheckResult = {
@@ -18,7 +17,7 @@ export type AuthState = {
 
 export type AuthContextValue = {
   authState: AuthState
-  login: (email: string, password: string) => Promise<PasswordLoginResponse>
+  login: (email: string, password: string) => Promise<void>
   logout: () => void
   checkAuth: () => Promise<AuthCheckResult>
   signOutIncomplete: boolean

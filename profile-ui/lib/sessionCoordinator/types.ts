@@ -87,6 +87,9 @@ export type RequestOutcome =
   /** The request left and nobody answered: it may have had its effect. */
   | { kind: 'no-answer'; error: unknown }
 
+/** `me`: what `/me` says of the new session. The answer to the sign-in only sums it up. */
+export type LoginOutcome = RequestOutcome & { me?: SessionUser | null }
+
 export type PasswordOutcome =
   | RequestOutcome
   | { kind: 'wrong-password' }

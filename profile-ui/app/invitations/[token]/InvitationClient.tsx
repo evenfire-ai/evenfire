@@ -6,7 +6,6 @@ import {
   type PointerEvent,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from 'react'
 import { Button } from '@components/Button'
@@ -16,7 +15,6 @@ import {
   AuthExpiredError,
   ProfileApiError,
   acceptInvitation,
-  clearUnconfirmedLogout,
   getEvenfireDownloadUrl,
   getOidcSignInMethod,
   setupAcceptedInvitationPasswordWithToken,
@@ -28,6 +26,8 @@ import {
   buildInvitationTeamsLabel,
   formatRemaining,
 } from '@lib/invitations'
+import { NoAnswerError, RequestNotCompletedError } from '@lib/sessionErrors'
+import { submitSessionForm, usePendingSessionForm } from '@lib/sessionForms'
 import { formatTeamRole } from '@lib/teamRoles'
 import type { InvitationPreview, OidcSignInMethod } from '@/app/types/api'
 import { InvitationActionPanel } from './InvitationActionPanel'
@@ -96,6 +96,7 @@ function statusForInvitation(invitation: InvitationPreview): string {
 
 function isAmbiguousRecoveryOutcome(value: unknown): boolean {
   if (!(value instanceof Error)) return true
+  if (value instanceof NoAnswerError) return true
   if (value instanceof TypeError || value.name === 'SyntaxError') return true
   if (!(value instanceof ProfileApiError)) return false
   if (value.code === 'recovery_outcome_unknown') return true
@@ -118,10 +119,10 @@ export function InvitationClient({
   const [now, setNow] = useState(() => Date.now())
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const [submitting, setSubmitting] = useState<'accept' | 'password' | null>(null)
+  const pendingForm = usePendingSessionForm()
+  const submitting = pendingForm === 'sign-in' ? null : pendingForm
   const [passwordPhase, setPasswordPhase] = useState<PasswordPhase>('editing')
   const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>(null)
-  const actionInFlightRef = useRef(false)
 
   useEffect(() => {
     const intervalId = window.setInterval(() => setNow(Date.now()), 60_000)
@@ -168,7 +169,7 @@ export function InvitationClient({
   const forgotPasswordHref = PROFILE_ROUTES.forgotPassword({
     email: invitation?.email.trim().toLowerCase(),
   })
-  const busy = submitting !== null
+  const busy = pendingForm !== null
   const passwordUpdated = passwordPhase === 'updated'
   const recoveryOutcomeUnknown = isPasswordReset && passwordPhase === 'outcome_unknown'
   const passwordTerminal = passwordPhase === 'terminal'
@@ -232,6 +233,7 @@ export function InvitationClient({
 
   function friendlyInvitationError(value: unknown, isRecovery = false): string {
     if (!(value instanceof Error)) return 'Failed to update invitation.'
+    if (value instanceof RequestNotCompletedError) return value.message
     if (isRecovery) {
       if (!(value instanceof ProfileApiError)) {
         return 'We could not update your password. Please try again.'
@@ -303,10 +305,8 @@ export function InvitationClient({
   }
 
   async function handleAccept() {
-    if (!invitation || busy || actionInFlightRef.current) return
+    if (!invitation) return
     const previousInvitation = invitation
-    actionInFlightRef.current = true
-    setSubmitting('accept')
     setError('')
     applyInvitationUpdate({
       ...invitation,
@@ -325,9 +325,6 @@ export function InvitationClient({
     } catch (nextError) {
       applyInvitationUpdate(previousInvitation)
       setError(friendlyInvitationError(nextError))
-    } finally {
-      actionInFlightRef.current = false
-      setSubmitting(null)
     }
   }
 
@@ -336,17 +333,11 @@ export function InvitationClient({
   ) {
     event.preventDefault()
     event.stopPropagation()
-    void handleAccept()
+    void submitSessionForm('accept', handleAccept)
   }
 
-  async function handlePasswordSubmit() {
-    if (
-      !invitation ||
-      busy ||
-      actionInFlightRef.current ||
-      passwordPhase === 'updated' ||
-      passwordPhase === 'outcome_unknown'
-    ) {
+  function handlePasswordSubmit() {
+    if (!invitation || passwordPhase === 'updated' || passwordPhase === 'outcome_unknown') {
       return
     }
     setError('')
@@ -359,18 +350,16 @@ export function InvitationClient({
       setError('Passwords do not match.')
       return
     }
-    actionInFlightRef.current = true
-    setSubmitting('password')
+    void submitSessionForm('password', () => sendPassword(invitation))
+  }
+
+  async function sendPassword({ email, id }: InvitationPreview) {
     setPasswordPhase('submitting')
     try {
       const setupPassword = isPasswordReset
         ? setupInvitationPasswordWithToken
         : setupAcceptedInvitationPasswordWithToken
-      await setupPassword(invitationToken, invitation.email, invitation.id, password)
-      // The server accepted the recovery proof. Only that authoritative result
-      // releases the logout fence: a page view or a client-clock expiry is not
-      // proof that the surviving session can be discarded safely.
-      if (isPasswordReset) clearUnconfirmedLogout()
+      await setupPassword(invitationToken, email, id, password)
       // The backend issues no session from password setup. The screen must send
       // the person to the ordinary login instead of hydrating a recovery session.
       setPasswordPhase('updated')
@@ -405,9 +394,6 @@ export function InvitationClient({
         setPasswordPhase('editing')
         setError(friendlyInvitationError(nextError, isPasswordReset))
       }
-    } finally {
-      actionInFlightRef.current = false
-      setSubmitting(null)
     }
   }
 
@@ -416,13 +402,13 @@ export function InvitationClient({
   ) {
     event.preventDefault()
     event.stopPropagation()
-    void handlePasswordSubmit()
+    handlePasswordSubmit()
   }
 
   function handlePasswordKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key !== 'Enter') return
     event.preventDefault()
-    void handlePasswordSubmit()
+    handlePasswordSubmit()
   }
 
   return (
@@ -478,7 +464,7 @@ export function InvitationClient({
         {oidcMethod && providerSignInOffered ? (
           <form method="post" action={PROFILE_ROUTES.oidcStart}>
             <input type="hidden" name="invitationToken" value={invitationToken} />
-            <Button type="submit" className="cu-btn--block cu-oidc-button">
+            <Button type="submit" className="cu-btn--block cu-oidc-button" disabled={busy}>
               <OidcButtonContent label={oidcMethod.label} />
             </Button>
           </form>

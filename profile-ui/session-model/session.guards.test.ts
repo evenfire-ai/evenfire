@@ -784,6 +784,12 @@ describe('guards of the session coordinator', () => {
   it.each([
     ['a refused reset', '/invitations/password-reset', '503' as const, () => act.reset(0, 'ana')],
     [
+      'an unreadable reset',
+      '/invitations/password-reset',
+      'garbled' as const,
+      () => act.reset(0, 'ana'),
+    ],
+    [
       'an unreadable sign-in',
       '/auth/password-login',
       'garbled' as const,
@@ -860,6 +866,7 @@ describe('guards of the session coordinator', () => {
   it.each([
     ['login', '/auth/password-login', () => act.login(0, 'luis')],
     ['accept', '/invitations/accept', () => act.accept(0)],
+    ['reset', '/invitations/password-reset', () => act.reset(0, 'ana')],
   ])('an unreadable answer of %s may have had its effect', async (kind, path, click) => {
     await open({ tabs: 1, cookie: 'none' })
     await b.run(act.fault(path, 'garbled'), click(), act.rest())

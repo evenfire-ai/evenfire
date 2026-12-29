@@ -20,6 +20,14 @@ export class RequestNotCompletedError extends Error {
   }
 }
 
+/** Nobody answered in time, or nobody can read the answer: the request may have had its effect. */
+export class NoAnswerError extends Error {
+  constructor() {
+    super('The server took too long to respond. Try again.')
+    this.name = 'NoAnswerError'
+  }
+}
+
 /** The page is about to load again: nothing on it should change, not even to show a failure. */
 export function isReloading(error: unknown): boolean {
   return error instanceof RequestDroppedError && error.reloading

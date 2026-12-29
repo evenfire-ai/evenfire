@@ -18,7 +18,6 @@ const apiMocks = vi.hoisted(() => ({
 vi.mock('@lib/api', () => ({
   ...apiMocks,
   checkSession: apiMocks.getMe,
-  getMeAfterLogin: apiMocks.getMe,
 }))
 vi.mock('@lib/profileAccess', () => ({ resetProfileAccessCache: vi.fn() }))
 

@@ -16,6 +16,7 @@ import { ToastProvider } from '@components/Toast'
 import { clearUnconfirmedLogout, resetSession } from '@lib/api'
 import { resetProfileAccessCache } from '@lib/profileAccess'
 import { resetReleaseIdentityCache } from '@lib/releaseIdentity'
+import { resetSessionForms } from '@lib/sessionForms'
 import type { Me } from '@/app/types/profile'
 
 export type Answer = { status: number; body: unknown }
@@ -158,11 +159,17 @@ export function network(routes: Record<string, Step[]>) {
   }) as typeof fetch
 }
 
+/** Loading the page again: what it knew is gone, and what the browser keeps stays. */
+export function resetPage() {
+  resetSession()
+  resetSessionForms()
+}
+
 export function resetBrowser() {
   sent.length = 0
   window.sessionStorage.clear()
   clearUnconfirmedLogout()
-  resetSession()
+  resetPage()
   resetProfileAccessCache()
   resetReleaseIdentityCache()
 }
