@@ -2,10 +2,12 @@ import type { Mock } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { config } from '../../src/config.js'
 import type { DbClient } from '../../src/db.js'
+import { HOST_ACCESS_SQL } from '../../src/services/access/hostAccess.js'
 import { attachServerToContext } from '../../src/services/contextAllowlist.js'
 import { setUserAgents } from '../../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../../src/services/directory/contextAccess.js'
 import type { MockGateway } from '../mockGateway.js'
+import { EMPTY_HOST_ACCESS_STATE, hostAccessQueryResult } from './hostAccessModel.js'
 
 /**
  * Seed a Context CR (CRD-required fields only) and write its allowlist through
@@ -52,7 +54,8 @@ export async function seedAgentHost(
 /**
  * Who belongs to what, keyed by user id. `contexts` answers the
  * `getUserContexts` read (`FROM user_contexts`), `agents` the `getUserAgents`
- * read (`FROM user_agents`). A user not listed has no rows.
+ * read (`FROM user_agents`) and the direct entry of the Host access query. A
+ * user not listed has no rows.
  */
 export interface Membership {
   contexts?: Record<string, string[]>
@@ -62,14 +65,16 @@ export interface Membership {
 type QueryResult = { rows: unknown[]; rowCount: number }
 
 /**
- * Unit stand-in for the two membership reads: answers by the queried user id
+ * Unit stand-in for the membership reads: answers by the queried user id
  * (`values[0]`), so a reader that asks for the wrong user gets that user's
  * (usually empty) rows instead of the intended ones. Returns `null` for any
  * other SQL so a suite with its own pool fake can delegate the rest.
  *
- * Hand-written by necessity (the readers' SQL runs, the table does not); the
- * real-table contract (`lifecycle_state`, team tables not counting) belongs
- * to suites that run against a real Postgres.
+ * The `user_contexts` and `getUserAgents` rows are hand-written by necessity
+ * (the readers' SQL runs, the table does not); their real-table contract
+ * belongs to suites that run against a real Postgres. The Host access query is
+ * answered by its reference model, which a real-Postgres suite holds equal to
+ * the rows the query returns.
  */
 export function membershipResult(
   sql: unknown,
@@ -78,13 +83,19 @@ export function membershipResult(
 ): QueryResult | null {
   const text = typeof sql === 'string' ? sql : ''
   const userId = Array.isArray(values) ? String(values[0]) : ''
-  // The broker's Host-entry read (`hostAccessForUser`) also names user_agents in
-  // a subquery, so it is matched first. Unit stand-in: direct agent rows only;
-  // lifecycle_state and team membership are covered against real Postgres.
-  if (text.includes('lifecycle_state') && text.includes('team_agents')) {
-    const hostName = Array.isArray(values) ? String(values[1]) : ''
-    const allowed = (membership.agents?.[userId] ?? []).includes(hostName)
-    return allowed ? { rows: [{ allowed: 1 }], rowCount: 1 } : { rows: [], rowCount: 0 }
+  // Matched before the reads below: the Host access query also names user_agents.
+  if (text === HOST_ACCESS_SQL) {
+    const agents = Object.entries(membership.agents ?? {})
+    return hostAccessQueryResult(
+      {
+        ...EMPTY_HOST_ACCESS_STATE,
+        users: agents.map(([id]) => ({ id, lifecycle: 'active' as const })),
+        userAgents: agents.flatMap(([id, names]) =>
+          names.map(agentName => ({ userId: id, agentName }))
+        ),
+      },
+      values
+    )
   }
   if (text.includes('FROM user_contexts')) {
     const ids = membership.contexts?.[userId] ?? []
