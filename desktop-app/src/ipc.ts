@@ -2698,37 +2698,6 @@ export function registerIpcHandlers(
     await shell.openExternal(target)
   })
 
-  ipcMain.handle('desktop:openWindow', async (event, { hostRef }: { hostRef: string }) => {
-    assertTrustedSender(event)
-    if (!hostRef || typeof hostRef !== 'string') {
-      throw new Error('hostRef is required')
-    }
-    await service.openDesktop(hostRef, closedHostRef => {
-      const { BrowserWindow } = require('electron') as typeof import('electron')
-      for (const w of BrowserWindow.getAllWindows()) {
-        if (!w.isDestroyed()) {
-          w.webContents.send('desktop:windowClosed', { hostRef: closedHostRef })
-        }
-      }
-    })
-  })
-
-  ipcMain.handle('desktop:closeWindow', async (event, { hostRef }: { hostRef: string }) => {
-    assertTrustedSender(event)
-    if (!hostRef || typeof hostRef !== 'string') {
-      throw new Error('hostRef is required')
-    }
-    await service.closeDesktop(hostRef)
-  })
-
-  ipcMain.handle('desktop:getStatus', async (event, { hostRef }: { hostRef: string }) => {
-    assertTrustedSender(event)
-    if (!hostRef || typeof hostRef !== 'string') {
-      throw new Error('hostRef is required')
-    }
-    return service.getDesktopStatus(hostRef)
-  })
-
   // ─── Sandbox UI ─────────────────────────────────────────────────
 
   ipcMain.handle('sandboxUi:listApps', async event => {

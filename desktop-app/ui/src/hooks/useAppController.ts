@@ -66,7 +66,6 @@ import { useAuthController } from './domain/useAuthController'
 import { useChannelNotificationPreferencesController } from './domain/useChannelNotificationPreferencesController'
 import { useConnectorsController } from './domain/useConnectorsController'
 import { useContextsDataController } from './domain/useContextsDataController'
-import { useDesktopController } from './domain/useDesktopController'
 import { useMcpServerController } from './domain/useMcpServerController'
 import { useMcpServersDataController } from './domain/useMcpServersDataController'
 import { useNavigationController } from './domain/useNavigationController'
@@ -775,12 +774,6 @@ export function useAppController() {
     navItem: nav.navItem,
     isAuthenticated: auth.isAuthenticated,
     agentProviderByName: agentsData.agentProviderByName,
-  })
-
-  // ─── Desktop ───
-  const desktop = useDesktopController({
-    selectedAgent: nav.selectedAgent,
-    pushToast,
   })
 
   // ─── Activity ───
@@ -2149,12 +2142,6 @@ export function useAppController() {
     activeLlmProvider: mcpServer.activeLlmProvider,
     mcpHealthRefreshing: mcpServer.mcpHealthRefreshing,
     handleRefreshMcpHealth,
-
-    // Desktop
-    desktopStatus: desktop.desktopStatus,
-    desktopError: desktop.desktopError,
-    desktopAvailable: desktop.desktopAvailable,
-    handleOpenDesktop: desktop.handleOpenDesktop,
 
     // Activity
     agentLastActiveByAgent: activity.agentLastActiveByAgent,
