@@ -30,7 +30,12 @@ import type {
   CatalogPublication,
 } from './catalogFeeds.types'
 import { type HiddenSessionsSync, createHiddenSessionsSync } from './hiddenSessionsSync'
-import { type SessionFsmEvent, type SessionFsmStore, seedCatalogSnapshots } from './sessionFsm'
+import {
+  type SessionFsmEffect,
+  type SessionFsmEvent,
+  type SessionFsmStore,
+  seedCatalogSnapshots,
+} from './sessionFsm'
 import { type SessionRenames, createSessionRenames } from './sessionRenames'
 import type { PendingRenameEntry } from './sessionRenames.types'
 import { useMountedCatalogFeeds } from './useMountedCatalogFeeds'
@@ -131,6 +136,8 @@ export interface ChatListControllerHost {
   clearActiveChat: () => void
   scrollChatToBottom: () => void
   dispatchSession: (chatKey: string, event: SessionFsmEvent) => void
+  /** Runs the effects a catalog row's dispatch returned (a live-session read). */
+  runSessionEffects: (chatKey: string, effects: SessionFsmEffect[]) => void
   discardComposerDraft: (agentRef: string, chatId: string) => void
   getActiveChatId: () => string | null
   /**
@@ -419,8 +426,11 @@ export function useChatListController({
     raiseSnapshotFloor: () => fsmRef.current.raiseCatalogSequenceFloor(currentCatalogSequence()),
     onPublish: (publication: CatalogPublication) => {
       // Only rows the feed published: a lagging page that still lists a deleted
-      // chat must not recreate its state machine entry.
-      seedCatalogSnapshots(fsmRef.current, publication.items, publication)
+      // chat must not recreate its state machine entry. A row that asks for a
+      // live-session read before dropping a card gets it through the host.
+      seedCatalogSnapshots(fsmRef.current, publication.items, publication, (chatKey, effects) =>
+        host.current?.runSessionEffects(chatKey, effects)
+      )
       for (const item of publication.items) {
         const itemKey = `${item.agent}:${item.chatId}`
         // Feeds publish in any order; a page requested earlier does not

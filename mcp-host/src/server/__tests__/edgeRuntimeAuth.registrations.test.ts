@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { HOST_EDGE_RPC_PROXY_ROUTE_SCOPES } from '@clerum/action-context-contracts'
+import { READER_ROUTES } from './readerRoutes'
 
 // Every runtimeEdgeGuard call made while the Host modules load and the server
 // registers its routes, with the middleware each call returned.
@@ -72,5 +73,32 @@ describe('runtime route registrations that admit caller rpc-proxy', () => {
       'function'
     )
     expect(typeof runtimeEdgeGuard(['channel-reader'])).toBe('function')
+  })
+})
+
+describe('runtime route registrations that admit a caller other than rpc-proxy', () => {
+  it('guard: every route whose guard admits a caller other than rpc-proxy is listed in READER_ROUTES with its callers', async () => {
+    const { RPCServer } = await import('../../server')
+    // Only the guards this server registers: an earlier test may have built another.
+    const first = guardCalls.length
+    const server = new RPCServer(0)
+    const stack = (server as unknown as { app: { router: { stack: RouteLayer[] } } }).app.router
+      .stack
+
+    const nonRpcProxyRoutes: Record<string, string[]> = {}
+    for (const call of guardCalls.slice(first)) {
+      if (call.callers.every(caller => caller === 'rpc-proxy')) continue
+      const keys = routeKeysUsing(stack, call.middleware)
+      expect(keys).toHaveLength(1)
+      expect(nonRpcProxyRoutes[keys[0]!]).toBeUndefined()
+      nonRpcProxyRoutes[keys[0]!] = call.callers
+    }
+
+    // A new route that admits a reader caller fails here until READER_ROUTES
+    // lists it with its callers and kind. main.readerChannel.test.ts sends
+    // each listed route a request and pins the kind to the route's answer.
+    expect(nonRpcProxyRoutes).toEqual(
+      Object.fromEntries(Object.entries(READER_ROUTES).map(([key, route]) => [key, route.callers]))
+    )
   })
 })

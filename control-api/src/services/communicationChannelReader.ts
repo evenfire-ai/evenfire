@@ -6,12 +6,14 @@ export async function readCommunicationChannelOrNull<T extends object>(params: {
   gateway: K8sGateway
   channelName: string
   channelNamespace: string
+  signal?: AbortSignal
 }): Promise<T | null> {
   try {
     return (await params.gateway.getResource(
       'communicationchannels',
       params.channelName,
-      params.channelNamespace
+      params.channelNamespace,
+      ...(params.signal ? ([params.signal] as const) : [])
     )) as T
   } catch (err) {
     if (extractK8sStatus(err) === 404) return null
@@ -27,27 +29,43 @@ export type CommunicationChannelOwnerReadOutcome =
   | { kind: 'not_found' }
   /** The CommunicationChannel exists and its `spec.hostRef` is missing, not a string or blank. */
   | { kind: 'no_owner' }
-  /** The trimmed `spec.hostRef`. */
-  | { kind: 'owner'; owner: string }
+  /** The trimmed `spec.hostRef`, and the `metadata.uid` of the same read. */
+  | { kind: 'owner'; owner: string; uid: string | undefined }
+
+/**
+ * Whether a CommunicationChannel ref is exactly `namespace/name` without
+ * whitespace in either half.
+ */
+export function isCommunicationChannelRefWellFormed(communicationChannelRef: string): boolean {
+  const parts = communicationChannelRef.split('/')
+  // A half with whitespace names no CommunicationChannel: the gateway would trim
+  // the namespace and read another object than the string names.
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return false
+  return !/\s/.test(parts[0]) && !/\s/.test(parts[1])
+}
 
 /** Reads the owner Host of the CommunicationChannel `ns/name`. Every read error other than a 404 propagates. */
 export async function readCommunicationChannelOwner(params: {
   gateway: K8sGateway
   communicationChannelRef: string
+  signal?: AbortSignal
 }): Promise<CommunicationChannelOwnerReadOutcome> {
-  const parts = params.communicationChannelRef.split('/')
-  // A half with whitespace names no CommunicationChannel: the gateway would trim
-  // the namespace and read another object than the string names.
-  if (parts.length !== 2 || !parts[0] || !parts[1] || /\s/.test(parts[0]) || /\s/.test(parts[1]))
+  if (!isCommunicationChannelRefWellFormed(params.communicationChannelRef)) {
     return { kind: 'malformed' }
-  const channel = await readCommunicationChannelOrNull<{ spec?: { hostRef?: unknown } }>({
+  }
+  const parts = params.communicationChannelRef.split('/')
+  const channel = await readCommunicationChannelOrNull<{
+    metadata?: { uid?: string }
+    spec?: { hostRef?: unknown }
+  }>({
     gateway: params.gateway,
     channelName: parts[1],
     channelNamespace: parts[0],
+    signal: params.signal,
   })
   if (channel === null) return { kind: 'not_found' }
   const owner = typeof channel.spec?.hostRef === 'string' ? channel.spec.hostRef.trim() : ''
-  return owner === '' ? { kind: 'no_owner' } : { kind: 'owner', owner }
+  return owner === '' ? { kind: 'no_owner' } : { kind: 'owner', owner, uid: channel.metadata?.uid }
 }
 
 /** Whether the CommunicationChannel `ns/name` exists and its `spec.hostRef` is `hostRef`, read live. */

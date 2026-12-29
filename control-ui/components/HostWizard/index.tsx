@@ -12,6 +12,7 @@ import { SelectionDropdown } from '@/components/SelectionDropdown'
 import { useToast } from '@/components/Toast'
 import { IconAlertTriangle, IconCheck, IconX } from '@/components/icons'
 import { Button, CheckboxField, Field, TextInput } from '@/components/ui'
+import { channelFailureOfAgentGrant } from '@/lib/agentAccessCompatibility'
 import {
   apiSend,
   getAdminTeams,
@@ -911,9 +912,18 @@ export function HostWizard({
       // that run AFTER the Host — the grant calls (409
       // `deleted_agent_history_limit_exceeded`) — whose messages formatApiError
       // already produced; masking them as "already in use" told the operator a
-      // collision that never happened. Preserve e.message verbatim.
+      // collision that never happened. Preserve e.message verbatim, except for a
+      // grant refused because of the agent's channels: only the grant calls
+      // answer that, so the agent exists and the text says where to go on.
       if (mountedRef.current) {
-        setError(e instanceof Error ? e.message : 'Failed to create agent resources')
+        const channelFailure = channelFailureOfAgentGrant(e)
+        if (channelFailure) {
+          setError(
+            `The agent was created, but not everyone you selected has access: ${channelFailure}. Give access in the agent's Access tab.`
+          )
+        } else {
+          setError(e instanceof Error ? e.message : 'Failed to create agent resources')
+        }
       }
     } finally {
       if (mountedRef.current) setBusy(false)

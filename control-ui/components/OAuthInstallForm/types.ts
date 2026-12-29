@@ -1,3 +1,4 @@
+import type { CreateStepFlowStep } from '@components/CreateStepFlow/types'
 import type { RegistryEntry } from '@lib/api'
 import type {
   GenericDiscoveryPrefill,
@@ -5,6 +6,11 @@ import type {
   GenericFormState,
 } from '@lib/oauthGeneric.types'
 import type { CatalogOAuthBlock } from '@lib/oauthInstall.types'
+
+export type OAuthInstallStep = CreateStepFlowStep & {
+  id: 'provider' | 'endpoints' | 'credentials' | 'install'
+  label: string
+}
 
 export type OAuthInstallFormProps = {
   entry: RegistryEntry

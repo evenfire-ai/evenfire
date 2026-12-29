@@ -141,12 +141,32 @@ export interface LoopConfig {
   skipContextManager?: boolean
 
   /**
+   * Model-only input (the rendered Slack channel context block, or the text
+   * about names and mentions on a Slack turn without one). On every
+   * iteration the loop projects it onto a copy of one user message in the
+   * messages it hands to the reasoning call; the loop's own `messages`, the
+   * saved approval context and stored history never carry it. The context
+   * manager counts it with the system prompt. Helper loops never inherit it.
+   */
+  modelOnlyContext?: string
+
+  /**
+   * The text the workflow intent checks read instead of the latest user text.
+   * Set when that text shows names people chose, with the names taken out, so
+   * a name cannot read as a request to run a workflow. Helper loops never
+   * inherit it.
+   */
+  workflowIntentText?: string
+
+  /**
    * T1.5 — Tool-result spillover. When set, `executeSingleTool` calls
    * `spilloverStorage.maybePersist(...)` on every non-error output of a tool
    * that does not declare `spilloverExempt()` (`clerum__spillover_read` and
    * `clerum__attachment_read` do). Outputs over the threshold are persisted
    * out-of-band and the `tool` message ships a `SpilloverSummary` in
-   * `content` plus the URI on the lateral `spillover_ref` field.
+   * `content` plus the URI on the lateral `spillover_ref` field. A result
+   * that goes through a post_tool_use hook keeps the summary the hook
+   * returned and no URI.
    *
    * When undefined, `executeSingleTool` returns inline content as before
    * (1:1 with the pre-T1.5 behavior).

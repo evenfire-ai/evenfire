@@ -19,6 +19,7 @@ import { CONTROL_ROUTES } from '@constants/routes'
 import { partitionVisibleAccess } from '@lib/accessVisibility'
 import {
   applyAgentAccessCompatibilityUpdate,
+  describeAgentSaveError,
   effectiveAgentNamesForAccess,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
@@ -508,7 +509,13 @@ export default function TeamDetailsPage() {
     }
   }
 
-  async function saveAgents(next: string[], message: string): Promise<boolean> {
+  // `next` holds direct grants only. An Agent shown because of a Context is not
+  // one: sending it would grant it, and add its holder to the Agent's channels.
+  async function saveAgents(
+    next: string[],
+    removedAgentNames: string[],
+    message: string
+  ): Promise<boolean> {
     if (isNew) return false
     setBusy(true)
     setError('')
@@ -522,6 +529,7 @@ export default function TeamDetailsPage() {
           return Array.isArray(current.contextIds) ? current.contextIds : []
         },
         nextGrantedAgentNames: normalized,
+        removedAgentNames,
         updateAgents: agentNames => updateAdminTeamAgents(teamId, agentNames, observedAgentNames),
         updateContexts: contextIds => updateAdminTeamContexts(teamId, contextIds),
       })
@@ -546,7 +554,7 @@ export default function TeamDetailsPage() {
       showToast(message, { tone: 'success' })
       return true
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to update team agents'
+      const message = describeAgentSaveError(e, 'Failed to update team agents')
       setError(message)
       setAgentAccessDialogError(message)
       return false
@@ -565,7 +573,8 @@ export default function TeamDetailsPage() {
     if (!shouldRevoke) return
 
     await saveAgents(
-      effectiveAgentNames.filter(name => name !== agentName),
+      assignedAgentNames.filter(name => name !== agentName),
+      [agentName],
       'Team agent access updated.'
     )
   }
@@ -1252,7 +1261,8 @@ export default function TeamDetailsPage() {
               disabled={busy || selectedAgentNamesToAdd.length === 0}
               onClick={async () => {
                 const saved = await saveAgents(
-                  [...effectiveAgentNames, ...selectedAgentNamesToAdd],
+                  [...assignedAgentNames, ...selectedAgentNamesToAdd],
+                  [],
                   selectedAgentNamesToAdd.length === 1
                     ? 'Team agent access updated.'
                     : 'Team agents access updated.'

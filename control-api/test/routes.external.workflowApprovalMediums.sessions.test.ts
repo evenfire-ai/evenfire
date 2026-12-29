@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/external/workflow-approval-mediums.routes.js'
+import { LINK_SESSION_CODE_UNAVAILABLE } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 
 const identityServiceMock = vi.hoisted(() => ({
   confirmMediumChallenge: vi.fn(),
@@ -38,6 +39,7 @@ const teamsTargetMock = vi.hoisted(() => ({
 }))
 
 const linkSessionMock = vi.hoisted(() => ({
+  LINK_SESSION_CODE_UNAVAILABLE: 'link_session_code_unavailable',
   createMediumLinkSession: vi.fn(),
 }))
 const rateLimitMock = vi.hoisted(() => ({ checkAndIncrement: vi.fn() }))
@@ -94,6 +96,14 @@ const slackTarget = {
   providerWorkspaceId: 'T123',
   channelNamespace: 'channels',
   channelName: 'slack-a',
+}
+
+const teamsTarget = {
+  id: 'teams:target',
+  medium: 'teams',
+  providerWorkspaceId: 'tenant-1',
+  channelNamespace: 'channels',
+  channelName: 'teams-a',
 }
 
 const createdSession = {
@@ -175,4 +185,30 @@ describe('external workflow approval medium link sessions', () => {
     expect(slackTargetMock.resolveSlackProviderEventTarget).toHaveBeenCalledTimes(1)
     expect(linkSessionMock.createMediumLinkSession).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['slack', slackTarget, slackTargetMock.resolveSlackProviderEventTarget],
+    ['teams', teamsTarget, teamsTargetMock.resolveTeamsProviderEventTarget],
+  ] as const)(
+    'answers 503 link_session_code_unavailable when no code can be issued for %s',
+    async (medium, target, resolveTarget) => {
+      resolveTarget.mockResolvedValueOnce(target)
+      linkSessionMock.createMediumLinkSession.mockRejectedValueOnce(
+        new Error(LINK_SESSION_CODE_UNAVAILABLE)
+      )
+
+      await request(makeApp())
+        .post('/external/workflow-approval-mediums/link-sessions')
+        .send({ medium, targetId: target.id })
+        .expect(503, { error: 'link_session_code_unavailable' })
+
+      expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledTimes(1)
+      expect(linkSessionMock.createMediumLinkSession).toHaveBeenCalledWith({
+        userId: 'user-1',
+        medium,
+        providerWorkspaceId: target.providerWorkspaceId,
+        communicationChannelRef: `${target.channelNamespace}/${target.channelName}`,
+      })
+    }
+  )
 })

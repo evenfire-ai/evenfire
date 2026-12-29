@@ -4,6 +4,9 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 
 export default defineConfig({
+  // Ordinary runs skip PostgreSQL files and replace their timings with zeros.
+  // Keep the durations used by the T1 progress reporter between runs.
+  cacheDir: process.env.CONTROL_API_REAL_PG_REQUIRED === '1' ? 'node_modules/.vite-t1' : undefined,
   resolve: {
     // The image authorization integration imports the real Host and proxy
     // sources. CI installs this package alone; resolve their shared runtime

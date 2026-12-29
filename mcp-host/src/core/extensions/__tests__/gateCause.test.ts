@@ -312,7 +312,9 @@ describe('live approval config on an executor built earlier', () => {
       const gfsBefore = live.loop.loopController.beforeTool('clerum__gfs_download', {
         drive: 'w',
       })
-      if (typeof gfsBefore === 'object') expect(gfsBefore.cause).not.toBe('live')
+      if (typeof gfsBefore === 'object' && gfsBefore.type === 'suspend') {
+        expect(gfsBefore.cause).not.toBe('live')
+      }
 
       const shellOn: ApprovalConfig = {
         ...baseApproval,

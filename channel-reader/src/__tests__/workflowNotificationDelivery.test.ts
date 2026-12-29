@@ -81,6 +81,9 @@ function coordinatorFor(params: {
                 },
               ]
             : [],
+        ...(params.medium === 'teams'
+          ? { teamsSettings: { tenantId: params.delivery.providerWorkspaceId || 'tenant-1' } }
+          : {}),
       },
     },
   ]
@@ -357,6 +360,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     expect(sendOptions?.slackBlocks).toEqual([
       {
         type: 'section',
+        block_id: 'evenfire_notice:approval_requested',
         text: {
           type: 'mrkdwn',
           text: 'Approve workflow due-diligence-package?',
@@ -849,6 +853,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
         slackBlocks: [
           {
             type: 'section',
+            block_id: 'evenfire_notice:workflow_run_completed',
             text: {
               type: 'mrkdwn',
               text: '<@U123> Workflow due-diligence-package completed. Results are ready for the verified user.',
@@ -990,7 +995,7 @@ describe('WorkflowApprovalCoordinator poll targets', () => {
       .filter((line): line is Record<string, unknown> => line !== null && line.msg === msg)
   }
 
-  it('Telegram and Teams claims are unchanged, and a failed fetch does not stop the next channel', async () => {
+  it('claims Telegram by chat list and Teams by channel ref and tenant, and a failed fetch does not stop the next channel', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     try {
       const telegram = adapter('telegram')
@@ -1001,7 +1006,8 @@ describe('WorkflowApprovalCoordinator poll targets', () => {
           namespace: 'channels',
           spec: {
             hostRef: 'agent-a',
-            teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' }],
+            teamsSettings: { tenantId: 'tenant-1' },
+            teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-9' }],
           },
         },
         {
@@ -1059,8 +1065,9 @@ describe('WorkflowApprovalCoordinator poll targets', () => {
         [
           {
             medium: 'teams',
-            providerChannelIds: ['19:room-1@thread.tacv2'],
+            providerChannelIds: [],
             providerWorkspaceId: 'tenant-1',
+            communicationChannelRef: 'channels/cc-teams',
             hostRef: 'agent-a',
             limit: expect.any(Number),
           },
@@ -1071,7 +1078,7 @@ describe('WorkflowApprovalCoordinator poll targets', () => {
     }
   })
 
-  it('a Teams group without a tenant is logged once per adapter initialization', async () => {
+  it('a Teams channel without spec.teamsSettings.tenantId gets no group and one log line', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
       const teams = adapter('teams')
@@ -1081,10 +1088,16 @@ describe('WorkflowApprovalCoordinator poll targets', () => {
           namespace: 'channels',
           spec: {
             hostRef: 'agent-a',
-            teams: [
-              { channelId: '19:no-tenant@thread.tacv2' },
-              { channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' },
-            ],
+            teamsSettings: { tenantId: 'tenant-1' },
+            teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-9' }],
+          },
+        },
+        {
+          name: 'cc-no-tenant',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'agent-a',
+            teams: [{ channelId: '19:no-tenant@thread.tacv2', tenantId: 'tenant-2' }],
           },
         },
       ]
@@ -1106,20 +1119,20 @@ describe('WorkflowApprovalCoordinator poll targets', () => {
       await coordinator.pollNotifications()
       await coordinator.pollNotifications()
 
-      // Witness: the Teams group with a tenant is claimed in both cycles.
+      // Witness: the Teams channel with a tenant is claimed in both cycles.
       expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(2)
       expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenNthCalledWith(2, {
         medium: 'teams',
-        providerChannelIds: ['19:room-1@thread.tacv2'],
+        providerChannelIds: [],
         providerWorkspaceId: 'tenant-1',
+        communicationChannelRef: 'channels/cc-teams',
         hostRef: 'agent-a',
         limit: expect.any(Number),
       })
       expect(structuredLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
         expect.objectContaining({
           medium: 'teams',
-          communicationChannel: 'channels/cc-teams',
-          providerChannelId: '19:no-tenant@thread.tacv2',
+          communicationChannel: 'channels/cc-no-tenant',
           message: 'tenant id is required for workflow approval delivery',
         }),
       ])

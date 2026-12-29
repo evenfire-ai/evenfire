@@ -119,12 +119,19 @@ describe('CreateMemberPage', () => {
     expect(mockPush).toHaveBeenCalledWith('/users-and-teams/users')
   })
 
-  it('shows a friendly duplicate email message without leaving the form', async () => {
+  it.each([
+    'A member with this email already exists. Open the existing member and add them to more teams instead.',
+    'Reworded by the server.',
+  ])('shows a friendly duplicate email message without leaving the form: %s', async message => {
     vi.mocked(getAdminTeams).mockResolvedValueOnce({ items: [] })
+    const body = JSON.stringify({
+      error: 'member_email_exists',
+      message,
+      memberId: 'user-1',
+      email: 'jane@example.com',
+    })
     vi.mocked(inviteAdminTeamMember).mockRejectedValueOnce(
-      new Error(
-        '409 Conflict - A member with this email already exists. Open the existing member and add them to more teams instead.'
-      )
+      formatApiError(new Response(body, { status: 409, statusText: 'Conflict' }), body)
     )
 
     render(<CreateMemberPage />)

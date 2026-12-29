@@ -31,6 +31,7 @@ import {
   GoogleGenerativeDriver,
 } from '../../llm/drivers/googleGenerative'
 import { logger } from '../../logger'
+import { getDisplayName } from '../../progress/intentExtraction'
 import { MessageQueue } from '../../queue'
 import { SUB_AGENTS_DISABLED } from '../../subAgents/config'
 import { HELPER_PROMPT_STATEMENTS } from '../../subAgents/helperPrompt'
@@ -1631,7 +1632,7 @@ describe('helper sub-agents stage 1', () => {
     await expectSeparateSpilloverRounds(harness, refs, rounds.readResult(), 'PARENT')
   }, 60_000)
 
-  it('[17] hostChange turns the flag on without restart; off → next spawn disabled while a running helper finishes; bad value → tool absent + error logged + normal turn completes; helperApprovalCards:true changes nothing in this PR', async () => {
+  it('[17] hostChange turns the flag on without restart; off → next spawn disabled while a running helper finishes; bad value → tool absent + error logged + normal turn completes; helperApprovalCards:true on a Desktop turn shows the helper call as a card', async () => {
     const error = vi.spyOn(logger, 'error')
     const hasSpawn = (call: ModelCall) => call.tools.some(t => t.name === 'clerum__spawn_agent')
     const parentFirsts: ModelCall[] = []
@@ -1674,7 +1675,7 @@ describe('helper sub-agents stage 1', () => {
           'HK-after': ['must not run'],
           'HK-cards': [
             [{ id: 'cards-jira', name: 'jira__search', arguments: { query: 'open' } }],
-            'withheld',
+            'cards answer',
           ],
         },
       },
@@ -1715,16 +1716,46 @@ describe('helper sub-agents stage 1', () => {
     expect(hasSpawn(parentFirsts[3])).toBe(false)
     expect(harness.replies.at(-1)).toBe('turn four')
 
+    // Turn 5: with helperApprovalCards on, the helper's call waits on a
+    // helper card on this Desktop turn, and the person decides it.
     harness.hostChange({ subAgents: { enabled: true, helperApprovalCards: true } })
-    await harness.runTurn()
+    const started = await harness.startTurn()
+    const card = await harness.waitForCard()
+    expect(card.taskId).toBe(started.taskId)
     expect(hasSpawn(parentFirsts[4])).toBe(true)
-    // Stage 1 still withholds: listed, not run, no card anywhere.
-    expect(harness.spawnResult(3).results[0].needs_approval).toEqual([
-      { tool: 'jira__search', arguments: { query: 'open' }, reason: 'approval_required' },
+    // The card names the helper and offers this call only.
+    const shown = harness.progressEvents.filter(
+      e => e.type === 'suspended' && e.data?.requestId === card.requestId
+    )
+    expect(shown.at(-1)?.data).toMatchObject({
+      taskId: started.taskId,
+      displayName: `Helper helper-1: ${getDisplayName('jira__search')}`,
+      alwaysApproveAllowed: false,
+    })
+    expect(shown.at(-1)?.data).not.toHaveProperty('shellCard')
+    expect(harness.agent.getPendingApprovals()).toEqual([
+      expect.objectContaining({
+        requestId: card.requestId,
+        toolName: 'jira__search',
+        alwaysApproveAllowed: false,
+      }),
     ])
     expect(harness.toolSpy('jira__search').count).toBe(0)
+    const decided = await harness.decide('approve', {
+      ...harness.channelOf(),
+      requestId: card.requestId,
+    })
+    expect(decided).toEqual({ success: true })
+    await started.settled
+    // The allowed call ran once, inside the helper; nothing is handed back.
+    expect(harness.toolSpy('jira__search').count).toBe(1)
+    expect(harness.spawnResult(3).results[0]).toMatchObject({
+      status: 'completed',
+      answer: 'cards answer',
+      needs_approval: [],
+      denied: [],
+    })
     expect(harness.agent.getPendingApprovals()).toEqual([])
-    expect(harness.progressEvents.some(e => e.type === 'suspended')).toBe(false)
     expect(harness.replies.at(-1)).toBe('turn five')
   }, 30_000)
 

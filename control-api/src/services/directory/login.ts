@@ -152,68 +152,6 @@ async function currentMemberMembership(
   return (membership.rows[0] as MembershipRow | undefined) || teamlessMemberMembership()
 }
 
-export async function googleLoginData(input: { email: string; name?: string; picture?: string }) {
-  return withTransaction(async db => {
-    const existing = await db.query(
-      `SELECT id, email, name, picture, lifecycle_state, lifecycle_version
-         FROM users
-        WHERE email = $1`,
-      [input.email]
-    )
-
-    const isNewUser = (existing.rowCount ?? 0) === 0
-    if (
-      !isNewUser &&
-      (existing.rows[0] as { lifecycle_state?: unknown }).lifecycle_state !== 'active'
-    ) {
-      return { error: 'user_retired' as const }
-    }
-    const userResult = isNewUser
-      ? await db.query(
-          `INSERT INTO users(email, name, picture)
-           VALUES($1, $2, $3)
-           RETURNING id, email, name, picture, lifecycle_version`,
-          [input.email, input.name || null, input.picture || null]
-        )
-      : await db.query(
-          `UPDATE users
-              SET name = COALESCE($2, name),
-                  picture = COALESCE($3, picture),
-                  updated_at = NOW()
-            WHERE email = $1
-          RETURNING id, email, name, picture, lifecycle_version`,
-          [input.email, input.name || null, input.picture || null]
-        )
-
-    const user = userResult.rows[0] as {
-      id: string
-      email: string
-      name: string | null
-      picture: string | null
-      lifecycle_version: number | string | null
-    }
-
-    await db.query(
-      `INSERT INTO profiles(user_id, display_name)
-       VALUES($1, $2)
-       ON CONFLICT (user_id) DO NOTHING`,
-      [user.id, input.name || null]
-    )
-
-    await healAcceptedInvitationsUnlessOidcLinked(db, user.id, input.email)
-
-    const membership = await findFirstActiveMembership(db, user.id)
-
-    return {
-      isNewUser,
-      authGeneration: Number(user.lifecycle_version || 0),
-      user,
-      membership: ((membership.rows[0] as MembershipRow | undefined) ||
-        teamlessMemberMembership()) as MembershipRow,
-    }
-  })
-}
-
 export async function passwordLoginData(input: { email: string; password: string }) {
   const user = await verifyMemberPassword(input.email, input.password, { publicLogin: true })
   if (!user) return null
