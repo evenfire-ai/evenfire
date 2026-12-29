@@ -171,6 +171,20 @@ describe('RegistryCatalog tabs and columns', () => {
     expect(screen.queryByText('private-search')).not.toBeInTheDocument()
   })
 
+  it('keeps the latest public version when a newer private version exists', async () => {
+    mockApiSuccess([
+      { ...MOCK_MCP_ENTRY, id: 'public-old', version: '1.0.0', visibility: 'public' },
+      { ...MOCK_MCP_ENTRY, id: 'public-latest', version: '1.5.0', visibility: 'public' },
+      { ...MOCK_MCP_ENTRY, id: 'private-newer', version: '2.0.0', visibility: 'private' },
+    ])
+    render(<RegistryCatalog />)
+
+    const name = await screen.findByText('brave-search')
+    expect(screen.getAllByText('brave-search')).toHaveLength(1)
+    fireEvent.click(name)
+    expect(navigation.push).toHaveBeenCalledWith('/marketplace/entries/brave-search/1.5.0')
+  })
+
   it('shows a single Connectors tab and hides the Plugins tab', async () => {
     mockApiSuccess()
     render(<RegistryCatalog />)
