@@ -2012,9 +2012,10 @@ export class TaskExecutor {
         }
         // Release the conversation turn lock AND scrub the cancelled user_input from
         // LLM history so it does not leak into the next turn (BUG-9).
-        // cancelTurn sets a synthetic assistant response on the current turn so that
-        // buildMessageHistory emits a clean user↔assistant alternation.
-        this.deps.conversationManager.cancelTurn(this.conversation!)
+        // cancelTurn sets a synthetic assistant response on this task's open turn so that
+        // buildMessageHistory emits a clean user↔assistant alternation. It skips the
+        // cancel when this task has no open turn (already cancelled, or never started).
+        this.deps.conversationManager.cancelTurn(this.conversation!, this.taskId)
         // NOTE: We do NOT write task.status or task.completedAt here — TaskLifecycle is the
         // single writer (Invariant I1). The cancel subscriber in AgentStateMachine already
         // transitioned the task to cancelled before the loop checkpoint fired executor.abort().

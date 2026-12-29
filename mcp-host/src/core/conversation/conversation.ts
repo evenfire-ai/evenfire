@@ -510,7 +510,19 @@ export class ConversationManager {
   }
 
   /**
-   * Mark the current turn as cancelled by the user.
+   * Mark the open turn of the cancelled task as cancelled by the user.
+   *
+   * Acts only on an open turn (Processing or AwaitingApproval) whose
+   * `activeTaskId` is `taskId`. Any other cancel is late or early for this
+   * conversation: it is skipped and logged, and changes nothing in RAM or in
+   * the store. Two such cancels happen:
+   *   - the second cancel after approve then Stop: the cancel subscriber
+   *     already cancelled the turn, and the resume started by the approval
+   *     then unwinds into its own cancel. By then the conversation is idle, or
+   *     a follow-up task owns a new turn.
+   *   - a cancel before a linked-channel turn starts: the task is cancelled
+   *     after the session is resolved but before `startTurn`, so the open
+   *     turn, if any, is not this task's.
    *
    * Unlike failTurn, this sets a synthetic assistant response on the turn
    * so that buildMessageHistory emits a clean user↔assistant alternation —
@@ -523,7 +535,14 @@ export class ConversationManager {
    *
    * Transitions: Processing | AwaitingApproval → Idle
    */
-  cancelTurn(conversation: Conversation): void {
+  cancelTurn(conversation: Conversation, taskId: string): void {
+    if (conversation.state === ConversationState.Idle || conversation.activeTaskId !== taskId) {
+      logger.info(
+        { taskId, ownerTaskId: conversation.activeTaskId ?? null, state: conversation.state },
+        'Cancel skipped: no open turn of this task'
+      )
+      return
+    }
     conversation.state = ConversationState.Idle
     conversation.pending_approval = undefined
     conversation.activeTaskId = undefined // D.1 — turn done, no task in flight
@@ -539,16 +558,17 @@ export class ConversationManager {
 
   /**
    * Session-key variant of cancelTurn, used by the AgentStateMachine cancel
-   * subscriber which only holds sessionKey (not Conversation).
+   * subscriber which only holds sessionKey (not Conversation). Forwards
+   * `taskId`, so it too ends only that task's open turn.
    * No-op for unknown session keys.
    *
    * Stays sync: the cancel subscriber is invoked synchronously by the
    * lifecycle EventEmitter and must not introduce async hops (see I11).
    */
-  cancelTurnBySessionKey(sessionKey: string): void {
+  cancelTurnBySessionKey(sessionKey: string, taskId: string): void {
     const conv = this.store.get(sessionKey)
     if (!conv) return
-    this.cancelTurn(conv)
+    this.cancelTurn(conv, taskId)
   }
 
   /**

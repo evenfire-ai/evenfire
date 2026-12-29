@@ -1012,7 +1012,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
         const manager = new ConversationManager(handle.store)
         const conv = await manager.getOrCreate(SESSION_KEY)
         await manager.startTurn(conv, 'hola', 'task-xyz')
-        if (variant === 'cancel') manager.cancelTurn(conv)
+        if (variant === 'cancel') manager.cancelTurn(conv, 'task-xyz')
         else await manager.failTurn(conv)
         await handle.persistQueue.drainSessionKey(SESSION_KEY)
 
@@ -1031,7 +1031,7 @@ describe('SqliteConversationStore — active_task_id (D.1)', () => {
       const conv = await manager.getOrCreate(SESSION_KEY)
 
       await manager.startTurn(conv, 'first', 'task-cancelled')
-      manager.cancelTurn(conv)
+      manager.cancelTurn(conv, 'task-cancelled')
       // Deliberately do not drain or await the fire-and-forget cancel write.
       await manager.startTurn(conv, 'second', 'task-next')
       await manager.completeTurn(conv, 'second response')
@@ -1959,7 +1959,7 @@ describe('turn counter after a cold load', () => {
       dropFromRam(handle)
 
       const conv = (await handle.store.getOrLoad(SESSION_KEY))!
-      manager.cancelTurn(conv)
+      manager.cancelTurn(conv, 'task-2')
       await manager.startTurn(conv, 'third', 'task-3')
 
       const rows = await readRows(handle)
@@ -2190,7 +2190,7 @@ describe('turn counter after a cold load', () => {
       const conv = (await handle.store.getOrLoad(SESSION_KEY))!
       const requestId = conv.pending_approval?.request_id
       expect(requestId).toBe('req-open')
-      manager.cancelTurn(conv)
+      manager.cancelTurn(conv, 'task-2')
       await handle.store.persistApprovalResolved(conv, requestId!, 'cancel')
       await manager.startTurn(conv, 'third', 'task-3')
 
@@ -2200,6 +2200,60 @@ describe('turn counter after a cold load', () => {
         ['user', 'third', 3],
       ])
       expect(conv.turns.map(t => t.number)).toEqual([1, 2, 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cancel with no open turn of its task leaves stored numbers and the failed turn intact', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = await awaitingSecondTurn(handle)
+      const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+      await manager.deny(conv, { userId: 'user-a' })
+      manager.cancelTurn(conv, 'task-3')
+      await manager.startTurn(conv, 'third-fails', 'task-4')
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'fourth', 'task-5')
+      await manager.completeTurn(conv, 'fourth reply')
+      await handle.persistQueue.drainSessionKey(SESSION_KEY)
+      dropFromRam(handle)
+
+      const reloaded = (await handle.store.getOrLoad(SESSION_KEY))!
+      expect(reloaded.turns.map(t => t.user_input)).toEqual([
+        'first',
+        'second',
+        'third-fails',
+        'fourth',
+      ])
+      expect(reloaded.turns.map(t => t.number)).toEqual(conv.turns.map(t => t.number))
+      expect(
+        (await readRows(handle)).filter(r => r[1] === '[Task cancelled by user before completion]')
+      ).toEqual([])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a cancel from another task leaves the open turn running, and its own task still cancels it', async () => {
+    const handle = await freshStore()
+    try {
+      const manager = new ConversationManager(handle.store)
+      const conv = await manager.getOrCreate(SESSION_KEY)
+      await manager.startTurn(conv, 'first', 'task-1')
+      await manager.completeTurn(conv, 'first reply')
+      await manager.startTurn(conv, 'second', 'task-2')
+
+      manager.cancelTurn(conv, 'task-other')
+      expect(conv.state).toBe(ConversationState.Processing)
+      expect(conv.activeTaskId).toBe('task-2')
+      manager.cancelTurn(conv, 'task-2')
+      expect(conv.state).toBe(ConversationState.Idle)
+      expect((await readRows(handle)).at(-1)).toEqual([
+        'assistant',
+        '[Task cancelled by user before completion]',
+        2,
+      ])
     } finally {
       await handle.shutdown()
     }

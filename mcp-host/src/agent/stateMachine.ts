@@ -2399,7 +2399,7 @@ export class AgentStateMachine extends EventEmitter {
           // origin-less cron task).
           const sessionKey =
             executor.sessionKey ?? resolveCanonicalSessionKey(executor.sourceTask.sourceMessage)
-          this.conversationManager.cancelTurnBySessionKey(sessionKey)
+          this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
           // T2.1: clearPendingApproval is async (IronClaw write-through for
           // the cancel-during-approval path). B5 — wrapped in a bounded
           // retry queue so transient SQLite failures don't leave an orphan

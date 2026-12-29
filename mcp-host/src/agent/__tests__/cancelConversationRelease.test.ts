@@ -228,7 +228,7 @@ describe('BUG-9 integration: buildMessageHistory clean after cancel + next turn'
     const conv = await cm.getOrCreate(sessionKey)
     await cm.startTurn(conv, 'essay please', 'test-task')
     // Simulate the fix: cancelled case calls cancelTurn (not failTurn)
-    cm.cancelTurn(conv)
+    cm.cancelTurn(conv, 'test-task')
     await cm.startTurn(conv, '12 - 32', 'test-task')
 
     const history = cm.buildMessageHistory(conv)

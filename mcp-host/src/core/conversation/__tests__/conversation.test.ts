@@ -646,7 +646,7 @@ describe('cancelTurn (BUG-9)', () => {
     const conv = await cm.getOrCreate('user-1')
 
     await cm.startTurn(conv, 'give me a 3000-word essay', 'test-task')
-    cm.cancelTurn(conv)
+    cm.cancelTurn(conv, 'test-task')
     await cm.startTurn(conv, 'how much is 12 - 32', 'test-task')
 
     const history = cm.buildMessageHistory(conv)
@@ -663,7 +663,7 @@ describe('cancelTurn (BUG-9)', () => {
     const cm = new ConversationManager()
     const conv = await cm.getOrCreate('user-1')
     await cm.startTurn(conv, 'anything', 'test-task')
-    cm.cancelTurn(conv)
+    cm.cancelTurn(conv, 'test-task')
 
     expect(conv.state).toBe(ConversationState.Idle)
     expect(conv.pending_approval).toBeUndefined()
@@ -682,7 +682,7 @@ describe('cancelTurn (BUG-9)', () => {
       context_snapshot: [],
     })
 
-    cm.cancelTurn(conv)
+    cm.cancelTurn(conv, 'test-task')
 
     expect(conv.state).toBe(ConversationState.Idle)
     expect(conv.pending_approval).toBeUndefined()
@@ -692,14 +692,14 @@ describe('cancelTurn (BUG-9)', () => {
 
   it('cancelTurnBySessionKey is no-op on unknown session key', () => {
     const cm = new ConversationManager()
-    expect(() => cm.cancelTurnBySessionKey('nonexistent')).not.toThrow()
+    expect(() => cm.cancelTurnBySessionKey('nonexistent', 'test-task')).not.toThrow()
   })
 
   it('cancelTurnBySessionKey resolves to cancelTurn for known key', async () => {
     const cm = new ConversationManager()
     const conv = await cm.getOrCreate('sess-1')
     await cm.startTurn(conv, 'hi', 'test-task')
-    cm.cancelTurnBySessionKey('sess-1')
+    cm.cancelTurnBySessionKey('sess-1', 'test-task')
     expect(conv.state).toBe(ConversationState.Idle)
     const last = conv.turns[conv.turns.length - 1]
     expect(last.response).toBe('[Task cancelled by user before completion]')
