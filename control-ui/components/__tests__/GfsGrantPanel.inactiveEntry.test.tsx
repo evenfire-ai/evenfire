@@ -18,6 +18,7 @@ import {
 import hostWire from '../../test/fixtures/wire/host-control-ui-edited.wire.json'
 import { GfsGrantPanel } from '../GfsGrantPanel'
 import { ToastProvider } from '../Toast'
+import { gfsAccessWording } from '../gfsAccessWording'
 
 vi.mock('@lib/api', () => ({
   apiGet: vi.fn(),
@@ -322,6 +323,60 @@ describe('GfsGrantPanel — entry that gives no access', () => {
       expectNoAccessClaim()
     })
 
+    it('reports a folder sharing entry that could not be revoked by its role', async () => {
+      serve([grant(FOLDER_GRANT, FOLDER_ID, inactive, EDITOR, true)], [share(FOLDER_ID, EDITOR)])
+      vi.mocked(deleteGfsShare).mockRejectedValue(new Error('500 failed'))
+      await chooseRole(await openRow(inactive), 'Read')
+      fireEvent.click(await screen.findByRole('button', { name: 'Update role' }))
+
+      expect(
+        await screen.findByText(
+          'Updated 1 of 1 folders — a sharing entry on team-docs could not be revoked, so its Editor role may remain.'
+        )
+      ).toBeInTheDocument()
+      expectNoAccessClaim()
+    })
+
+    describe('and set on the item too', () => {
+      beforeEach(() => {
+        serve([
+          grant(FOLDER_GRANT, FOLDER_ID, inactive, EDITOR, true),
+          grant(CONTEXT_GRANT, FILE_ID, inactive, EDITOR),
+        ])
+      })
+
+      it('reports that the entry of the item could not be removed', async () => {
+        vi.mocked(deleteGfsGrant).mockImplementation(async id => {
+          if (id === CONTEXT_GRANT) throw new Error('500 failed')
+        })
+        const dialog = await remove(await openRow(inactive), 'Remove entry')
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }))
+
+        expect(
+          await screen.findByText(
+            'Removed from 1 of 1 folders — the entry on report.md could not be removed.'
+          )
+        ).toBeInTheDocument()
+        expectNoAccessClaim()
+      })
+
+      it('reports that the entry of the item keeps its old role', async () => {
+        vi.mocked(putGfsGrant).mockImplementation(async ({ resourceId }) => {
+          if (resourceId === FILE_ID) throw new Error('500 failed')
+          return { ok: true, resourceId: FOLDER_ID, updated: [inactive], count: 1 }
+        })
+        await chooseRole(await openRow(inactive), 'Read')
+        fireEvent.click(await screen.findByRole('button', { name: 'Update role' }))
+
+        expect(
+          await screen.findByText(
+            'Updated 1 of 1 folders — the entry on report.md still shows the old role.'
+          )
+        ).toBeInTheDocument()
+        expectNoAccessClaim()
+      })
+    })
+
     it('explains why a role that comes only from sharing entries does not change', async () => {
       serve([], [share(FOLDER_ID, EDITOR)])
       await chooseRole(await openRow(inactive), 'Read')
@@ -332,5 +387,11 @@ describe('GfsGrantPanel — entry that gives no access', () => {
       expect(putGfsGrant).not.toHaveBeenCalled()
       expectNoAccessClaim()
     })
+  })
+
+  // The panel says this when it does not know the scope of a folder grant, which the responses of
+  // control-api always carry, so only the words can be tested.
+  it('says that an entry was kept, not that its access was', () => {
+    expect(gfsAccessWording(inactive, LABEL).existingKept).toBe('the existing entry was kept')
   })
 })
