@@ -59,7 +59,7 @@ export const SESSION_FILTERS: readonly TraceColumnFilterDefinition[] = [
   },
   {
     id: 'agent',
-    label: 'Agent',
+    label: 'Acting agent',
     fields: [
       {
         key: 'agentSub',
