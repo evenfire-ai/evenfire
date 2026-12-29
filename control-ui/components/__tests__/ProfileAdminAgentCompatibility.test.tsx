@@ -185,6 +185,16 @@ describe('profile-admin agent compatibility access', () => {
     )
   })
 
+  it('says what deleting a member account removes', async () => {
+    navigationState.params = { userId: 'user-1', tab: 'contact' }
+    render(<UserDetailsPage />)
+
+    const dangerZone = (await screen.findByText('Danger zone')).parentElement
+    expect(dangerZone).toHaveTextContent(
+      'Permanently delete this account with its access to agents and its social channels. Team memberships are removed before the account is deleted.'
+    )
+  })
+
   it('adds existing team members with the shared searchable chip picker and dialog', async () => {
     vi.mocked(api.getAdminTeamContexts).mockResolvedValue({ teamId: 'team-1', contextIds: [] })
     vi.mocked(api.getAdminTeamAgents).mockResolvedValue({

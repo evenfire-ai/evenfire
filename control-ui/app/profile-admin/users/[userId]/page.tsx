@@ -847,8 +847,8 @@ export default function UserDetailsPage() {
                 Danger zone
               </p>
               <p className="cu-muted" style={{ fontSize: '0.8125rem', marginBottom: '0.75rem' }}>
-                Permanently delete this account and personal access mappings. Team memberships are
-                removed before the account is deleted.
+                Permanently delete this account with its access to agents and its social channels.
+                Team memberships are removed before the account is deleted.
               </p>
               <button
                 type="button"
