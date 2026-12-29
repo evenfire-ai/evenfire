@@ -205,9 +205,10 @@ DESKTOP_TEST_SCHEDULER_STALL_MS=2 npx vitest run <file>
 ```
 
 The `Desktop scheduler stall` workflow runs the whole suite this way on pull
-requests that touch `desktop-app`
-(`.github/workflows/desktop-scheduler-stall.yml`). The stall itself is in
-`testSupport/schedulerStall.ts`.
+requests that touch `desktop-app` or the scripts the job runs
+(`.github/workflows/desktop-scheduler-stall.yml`). It fails if the stall was
+not on: `ui/src/__tests__/schedulerStall.test.tsx` must pass with no test
+skipped. The stall itself is in `testSupport/schedulerStall.ts`.
 
 When a test fails only with the stall, wait for the effect's result, not just
 the DOM:
