@@ -45,6 +45,12 @@ type ApiRequestOptions = {
    * Ordinary session requests must not bypass the fence.
    */
   allowUnconfirmedLogout?: boolean
+  /**
+   * For a route whose 401 can also refuse what the user typed: the 401 is thrown as a
+   * `ProfileApiError` and does not end the session. The caller must ask `/me` before
+   * concluding anything. A fenced request still ends the session here.
+   */
+  unauthorizedIsInconclusive?: boolean
 }
 
 const PROFILE_LOGOUT_UNCONFIRMED_KEY = 'profile_logout_unconfirmed'
@@ -240,7 +246,7 @@ export async function apiSend(
   })
   if (!res.ok) {
     const text = await res.text()
-    if (res.status === 401) handleUnauthorized()
+    if (res.status === 401 && !options.unauthorizedIsInconclusive) handleUnauthorized()
     const publicError = publicErrorFields(text)
     const detail = publicError.detail || res.statusText
     // profile-ui reaches control-api through external-rest-api, whose error handler
@@ -447,11 +453,17 @@ export async function getMe(options: ApiRequestOptions = {}): Promise<Me> {
   return apiGet('/api/v1/me', {}, options) as Promise<Me>
 }
 
+/**
+ * `userId` is the account whose profile was edited. The cookie may belong to another account by
+ * now (another tab signed in), and only with this field does the server refuse the write.
+ */
 export async function updateProfile(
+  userId: string,
   displayName: string,
   channels: Channels
 ): Promise<ProfileUpdateResponse> {
   return apiSend('PUT', '/api/v1/me/profile', {
+    userId,
     displayName,
     channels,
   }) as Promise<ProfileUpdateResponse>
@@ -461,10 +473,14 @@ export async function updatePassword(
   currentPassword: string,
   newPassword: string
 ): Promise<{ updated: true }> {
-  return apiSend('PUT', '/api/v1/me/password', {
-    currentPassword,
-    newPassword,
-  }) as Promise<{ updated: true }>
+  return apiSend(
+    'PUT',
+    '/api/v1/me/password',
+    { currentPassword, newPassword },
+    {},
+    {},
+    { unauthorizedIsInconclusive: true }
+  ) as Promise<{ updated: true }>
 }
 
 export async function getManageableTeams(): Promise<{ items?: ManageableTeam[] }> {

@@ -21,7 +21,7 @@ import {
 import { resetProfileAccessCache } from '@lib/profileAccess'
 import type { PasswordLoginResponse } from '@/app/types/api'
 import type { Me } from '@/app/types/profile'
-import type { AuthCheckResult, AuthContextValue, AuthState } from './types'
+import type { AuthCheckResult, AuthContextValue, AuthState, CheckAuthOptions } from './types'
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined)
 
@@ -67,13 +67,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // ignored. A failed login leaves it in place: the old cookie may still be valid.
   const pendingRevocationRef = useRef<object | null>(null)
 
-  const checkAuth = useCallback(async (): Promise<AuthCheckResult> => {
+  const checkAuth = useCallback(async (options?: CheckAuthOptions): Promise<AuthCheckResult> => {
     const sequence = ++authCheckSequenceRef.current
     try {
       const me = await getMe({ silentUnauthorized: true })
       if (sequence !== authCheckSequenceRef.current) return { status: 'superseded' }
       sessionExpiredHandledRef.current = false
-      setAuthState({ isLoggedIn: true, isLoading: false, me })
+      setAuthState(current =>
+        options?.keepUser && current.me && current.me.id !== me.id
+          ? current
+          : { isLoggedIn: true, isLoading: false, me }
+      )
       return { status: 'authenticated', me }
     } catch (error) {
       if (sequence !== authCheckSequenceRef.current) return { status: 'superseded' }

@@ -18,11 +18,16 @@ export type AuthState = {
   me: Me | null
 }
 
+export type CheckAuthOptions = {
+  /** Keeps the signed-in user when `/me` answers with another account. */
+  keepUser?: boolean
+}
+
 export type AuthContextValue = {
   authState: AuthState
   login: (email: string, password: string) => Promise<PasswordLoginResponse>
   logout: () => void
-  checkAuth: () => Promise<AuthCheckResult>
+  checkAuth: (options?: CheckAuthOptions) => Promise<AuthCheckResult>
   signOutIncomplete: boolean
   signOutPending: boolean
   retrySignOut: () => void

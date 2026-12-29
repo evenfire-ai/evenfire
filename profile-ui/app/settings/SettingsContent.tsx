@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useAuth } from '@components/AuthContext'
@@ -16,6 +16,7 @@ import { useToast } from '@components/Toast'
 import { IconCopy } from '@components/icons'
 import { PROFILE_ROUTES } from '@constants/routes'
 import {
+  ProfileApiError,
   getConfiguredExternalRestApiBaseUrl,
   getDesktopEnvironment,
   getMe,
@@ -54,10 +55,13 @@ import type {
 type LoadState = 'loading' | 'ready' | 'error'
 type EditScope = 'profile' | null
 
+const PASSWORD_NOT_CHANGED =
+  'Your password was not changed. Check your current password and try again.'
+
 export function SettingsContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
-  const { checkAuth, logout } = useAuth()
+  const { authState, checkAuth, logout } = useAuth()
   const { refreshApprovalTargets } = useProfileAccess()
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
@@ -70,6 +74,7 @@ export function SettingsContent() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [editScope, setEditScope] = useState<EditScope>(null)
+  const [editError, setEditError] = useState('')
   const [showPasswordModal, setShowPasswordModal] = useState(false)
   const [showDesktopSetupModal, setShowDesktopSetupModal] = useState(false)
   const [desktopEnvironment, setDesktopEnvironment] = useState<DesktopEnvironmentResponse | null>(
@@ -81,10 +86,18 @@ export function SettingsContent() {
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
+  const mountedRef = useRef(false)
   const formDisabled = busy || state === 'loading'
   const configuredExternalRestApiBaseUrl = useMemo(() => getConfiguredExternalRestApiBaseUrl(), [])
   const desktopSetupExternalRestApiBaseUrl =
     desktopEnvironment?.externalRestApiBaseUrl || configuredExternalRestApiBaseUrl
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (searchParams.get('action') === 'password') {
@@ -147,6 +160,7 @@ export function SettingsContent() {
 
   function closeEditModal() {
     resetDraftFromCurrentProfile()
+    setEditError('')
     setEditScope(null)
   }
 
@@ -159,10 +173,11 @@ export function SettingsContent() {
   }
 
   async function saveProfile() {
+    if (!me) return
     setBusy(true)
-    setError('')
+    setEditError('')
     try {
-      const updated = await updateProfile(displayName, draftToChannels(draft))
+      const updated = await updateProfile(me.id, displayName, draftToChannels(draft))
       const channels = normalizeProfileChannels(updated.channels)
       setMe(current =>
         current
@@ -176,16 +191,36 @@ export function SettingsContent() {
             }
           : current
       )
-      setDisplayName(updated.displayName || me?.email || '')
+      setDisplayName(updated.displayName || me.email)
       setDraft(channelsToDraft(channels))
+      setError('')
       await checkAuth()
       setEditScope(null)
       showToast('Profile settings saved.', { tone: 'success' })
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save profile settings')
+      if (err instanceof ProfileApiError && err.status === 403) {
+        setEditError(
+          'Your profile was not saved. Another account is signed in on this browser. Reload the page and try again.'
+        )
+        return
+      }
+      setEditError(err instanceof Error ? err.message : 'Failed to save profile settings')
     } finally {
       setBusy(false)
     }
+  }
+
+  // The server answers 401 both for a wrong current password and for an ended session, so only
+  // `/me` can tell them apart. The attempt itself is never sent again.
+  async function explainRefusedPassword() {
+    // The user who sent the form is gone: whoever is signed in now did not type this password.
+    if (!mountedRef.current) return
+    const pageUserId = me?.id ?? authState.me?.id
+    const session = await checkAuth({ keepUser: true })
+    if (session.status === 'unauthenticated') return
+    // A session of another account compared the password with that account's.
+    const comparedWithPageUser = session.status === 'authenticated' && session.me.id === pageUserId
+    setPasswordError(comparedWithPageUser ? 'Current password is incorrect.' : PASSWORD_NOT_CHANGED)
   }
 
   async function submitPasswordUpdate() {
@@ -207,7 +242,14 @@ export function SettingsContent() {
       logout()
       router.replace(PROFILE_ROUTES.login({ email: nextEmail }))
     } catch (err) {
-      setPasswordError(err instanceof Error ? err.message : 'Failed to update password')
+      const status = err instanceof ProfileApiError ? err.status : undefined
+      if (status === 401) {
+        await explainRefusedPassword()
+      } else if (status === 429) {
+        setPasswordError('Too many attempts. Wait a minute and try again.')
+      } else {
+        setPasswordError(err instanceof Error ? err.message : 'Failed to update password')
+      }
     } finally {
       setPasswordBusy(false)
     }
@@ -281,7 +323,7 @@ export function SettingsContent() {
                 >
                   Update password
                 </Button>
-                <Button onClick={() => setEditScope('profile')} disabled={formDisabled}>
+                <Button onClick={() => setEditScope('profile')} disabled={formDisabled || !me}>
                   Edit
                 </Button>
               </div>
@@ -301,6 +343,7 @@ export function SettingsContent() {
       {editScope ? (
         <SettingsEditModal
           busy={busy}
+          error={editError}
           title="Edit profile"
           onClose={closeEditModal}
           onSubmit={() => void saveProfile()}
@@ -383,7 +426,11 @@ export function SettingsContent() {
                   disabled={passwordBusy}
                 />
               </FormField>
-              {passwordError ? <div className="message message--error">{passwordError}</div> : null}
+              {passwordError ? (
+                <div className="message message--error" role="alert">
+                  {passwordError}
+                </div>
+              ) : null}
             </div>
             <div className="cu-modal-panel__foot">
               <Button variant="secondary" onClick={closePasswordModal} disabled={passwordBusy}>
@@ -538,12 +585,14 @@ function DesktopSetupModal({
 function SettingsEditModal({
   busy,
   children,
+  error,
   onClose,
   onSubmit,
   title,
 }: {
   busy: boolean
   children: React.ReactNode
+  error: string
   onClose: () => void
   onSubmit: () => void
   title: string
@@ -569,7 +618,14 @@ function SettingsEditModal({
           </h3>
           <ModalCloseButton onClose={onClose} disabled={busy} />
         </div>
-        <div className="cu-modal-panel__body">{children}</div>
+        <div className="cu-modal-panel__body">
+          {children}
+          {error ? (
+            <div className="message message--error" role="alert">
+              {error}
+            </div>
+          ) : null}
+        </div>
         <div className="cu-modal-panel__foot">
           <Button variant="secondary" onClick={onClose} disabled={busy}>
             Cancel

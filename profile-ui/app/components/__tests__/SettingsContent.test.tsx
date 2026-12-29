@@ -99,7 +99,8 @@ vi.mock('@components/Toast', () => ({
   useToast: () => ({ showToast: mocks.showToast }),
 }))
 
-vi.mock('@lib/api', () => ({
+vi.mock('@lib/api', async importOriginal => ({
+  ProfileApiError: (await importOriginal<typeof import('@lib/api')>()).ProfileApiError,
   getConfiguredExternalRestApiBaseUrl: mocks.getConfiguredExternalRestApiBaseUrl,
   getDesktopEnvironment: mocks.getDesktopEnvironment,
   getMe: mocks.getMe,
