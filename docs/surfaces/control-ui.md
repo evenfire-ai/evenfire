@@ -121,7 +121,7 @@ CRD (registry entries, publisher credentials, users/teams, secrets, outputs,
 cost records, global-file resources and grants, settings). See the
 [CRD reference](../crds/README.md) for the full schema of each resource. One
 caveat to the heading: the `GlobalFileSystem` CRD itself is applied out of band
-(kustomize), and the Global File System screen only manages the brokered gfs
+(kustomize), and the EvenDrive screen only manages the brokered gfs
 resources and grants inside it — it never writes that CR.
 
 | Sidebar label         | Route                                                                                          | CRD / control-api resource                                       |

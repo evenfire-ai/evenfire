@@ -843,7 +843,7 @@ test.describe.serial('Control UI operator workflow runs and Desktop approval bou
         new RegExp(`/traces/workflows/${WORKFLOW_RECIPE_NS}/${recipeName}/runs/${run.runId}$`),
         { timeout: 30_000 }
       )
-      await expect(page.getByText('Workflow run replay', { exact: true })).toBeVisible()
+      await expect(page.getByText('Plugin run replay', { exact: true })).toBeVisible()
       await expect(page.getByRole('list', { name: 'Ordered governed events' })).toContainText(
         'run_start'
       )

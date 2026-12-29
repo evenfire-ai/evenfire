@@ -428,7 +428,7 @@ test.describe('GFS Upload v2 — Control UI runtime product policy', () => {
       await expect(
         page
           .getByRole('status')
-          .filter({ hasText: `GFS writer permits files up to ${lowerMax / (1024 * 1024)} MiB` })
+          .filter({ hasText: `EvenDrive permits files up to ${lowerMax / (1024 * 1024)} MiB` })
       ).toBeVisible({ timeout: 30_000 })
       expect(
         await getGfsChildResourceSummary({
@@ -479,7 +479,7 @@ test.describe('GFS Upload v2 — approved negative Control UI journeys', () => {
       await dialog.getByRole('button', { name: 'Upload', exact: true }).click()
       await expect(
         page.getByRole('status').filter({
-          hasText: `GFS writer permits files up to ${E2E_GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES / (1024 * 1024)} MiB`,
+          hasText: `EvenDrive permits files up to ${E2E_GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES / (1024 * 1024)} MiB`,
         })
       ).toBeVisible({ timeout: 15_000 })
       await expect

@@ -29,7 +29,7 @@ export function WorkflowApprovalHistory({
           setError(
             readError instanceof Error
               ? readError.message
-              : 'Unable to load workflow approval metadata.'
+              : 'Unable to load plugin approval metadata.'
           )
         }
       })
@@ -53,8 +53,8 @@ export function WorkflowApprovalHistory({
     <section className="cu-trace-detail-section" aria-labelledby="workflow-approval-history">
       <div className="cu-trace-detail-section__head">
         <div>
-          <h2 id="workflow-approval-history">Workflow approval history</h2>
-          <p>Canonical control-api approval evidence for this workflow run.</p>
+          <h2 id="workflow-approval-history">Plugin approval history</h2>
+          <p>Canonical control-api approval evidence for this plugin run.</p>
         </div>
         <span>{run.phase}</span>
       </div>
@@ -64,7 +64,7 @@ export function WorkflowApprovalHistory({
           <dd className="cu-trace-monospace">{run.approvalRequestId}</dd>
         </div>
         <div>
-          <dt>Workflow run</dt>
+          <dt>Plugin run</dt>
           <dd className="cu-trace-monospace">{run.id}</dd>
         </div>
         <div>

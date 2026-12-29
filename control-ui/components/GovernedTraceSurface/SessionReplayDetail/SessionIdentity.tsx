@@ -33,7 +33,7 @@ export function SessionIdentity({ detail }: { detail: GovernedTraceSessionDetail
             <dd className="cu-trace-monospace">{summary.sessionId}</dd>
           </div>
           <div>
-            <dt>MCP host</dt>
+            <dt>Agent</dt>
             <dd>{summary.hostRef}</dd>
           </div>
           <div>

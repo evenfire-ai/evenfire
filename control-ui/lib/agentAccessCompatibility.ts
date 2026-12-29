@@ -110,6 +110,21 @@ export function agentNamesForContextAccess(
     .sort((left, right) => left.localeCompare(right))
 }
 
+/**
+ * What to show where a resource points at Contexts: the Agents that use them. A Context is
+ * internal, so its name is never a fallback. `hosts` is undefined while the Agent list loads and
+ * null when it could not be loaded.
+ */
+export function contextAgentsLabel(
+  contextNames: readonly string[],
+  hosts: readonly HostResource[] | null | undefined
+): string {
+  if (contextNames.length === 0) return 'No agents'
+  if (hosts === undefined) return 'Loading agents…'
+  if (hosts === null) return 'Agents unavailable'
+  return agentNamesForContextAccess(contextNames, hosts).join(', ') || 'No agents'
+}
+
 export function effectiveAgentNamesForAccess({
   assignedAgentNames,
   assignedContextIds,

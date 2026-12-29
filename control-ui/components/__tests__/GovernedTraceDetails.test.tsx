@@ -131,10 +131,10 @@ describe('governed event details', () => {
         environment: 'minikube',
         clusterName: 'minikube-branch',
         namespace: 'control-plane',
-        workloadKind: 'Deployment',
-        workloadRef: 'control-api',
-        kubernetesKind: 'Deployment',
-        kubernetesName: 'control-api',
+        workloadKind: 'WorkflowRecipe',
+        workloadRef: 'daily-report',
+        kubernetesKind: 'WorkflowRecipe',
+        kubernetesName: 'daily-report',
         kubernetesUid: 'uid-1',
         metadataGeneration: '7',
       },
@@ -181,6 +181,8 @@ describe('governed event details', () => {
     expect(screen.getByText('occurrence-1')).toBeInTheDocument()
     expect(screen.getByText('kubernetes_watch / v1')).toBeInTheDocument()
     expect(screen.getByText('minikube-branch / control-plane')).toBeInTheDocument()
+    expect(screen.getByText('Plugin / daily-report')).toBeInTheDocument()
+    expect(screen.getByText('WorkflowRecipe / daily-report / uid-1')).toBeInTheDocument()
     expect(screen.getAllByText('operation-1').length).toBeGreaterThan(0)
     expect(screen.getByText('Capacity and sampling inputs')).toBeInTheDocument()
     expect(screen.getByText('12.5')).toBeInTheDocument()
@@ -273,7 +275,7 @@ describe('governed event details', () => {
     expect(screen.getByText('Control Operator · admin-1')).toBeInTheDocument()
     expect(screen.getByText('Read, Write')).toBeInTheDocument()
     expect(screen.getByText('Target principal')).toBeInTheDocument()
-    expect(screen.getByText(/Target Host:/)).toBeInTheDocument()
+    expect(screen.getByText(/Target Agent:/)).toBeInTheDocument()
     expect(screen.getAllByText('host:1st:mcp-host/chatllm')).toHaveLength(2)
     expect(document.body.textContent).not.toContain('Not recorded by legacy producer')
   })

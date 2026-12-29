@@ -17,8 +17,14 @@ import type { TableHeaderColumn } from '../../../components/TableHeaderRow/types
 import { useToast } from '../../../components/Toast'
 import { IconRefresh, IconX } from '../../../components/icons'
 import {
+  agentNamesForContextAccess,
+  contextAgentsLabel,
+} from '../../../lib/agentAccessCompatibility'
+import {
+  type HostResource,
   type SharedFileSystemResource,
   type WfcDirEntry,
+  getHosts,
   getSharedFileSystem,
   isSilentApiError,
   sfsDelete,
@@ -56,6 +62,8 @@ export default function SharedFileSystemDetailsPage() {
   const sfsName = decodeURIComponent(params.name || '')
 
   const [meta, setMeta] = useState<SharedFileSystemResource | null>(null)
+  // undefined while the agent list loads, null when it could not be loaded.
+  const [hosts, setHosts] = useState<HostResource[] | null>()
   const [path, setPath] = useState('')
   const [entries, setEntries] = useState<WfcDirEntry[]>([])
   const [busy, setBusy] = useState(false)
@@ -91,9 +99,19 @@ export default function SharedFileSystemDetailsPage() {
       setMeta(r)
     } catch (e) {
       if (isSilentApiError(e)) return
-      setError(e instanceof Error ? e.message : 'Failed to load SharedFileSystem')
+      setError(e instanceof Error ? e.message : 'Failed to load Agent Files')
     }
   }, [sfsName])
+
+  // Apart from the metadata, so a slow or failed agent list never holds it back.
+  const loadHosts = useCallback(async () => {
+    try {
+      const response = await getHosts()
+      setHosts(response.items ?? [])
+    } catch {
+      setHosts(null)
+    }
+  }, [])
 
   const loadEntries = useCallback(
     async (options: { silent?: boolean; toastOnError?: boolean } = {}) => {
@@ -134,6 +152,10 @@ export default function SharedFileSystemDetailsPage() {
   useEffect(() => {
     void loadMeta()
   }, [loadMeta])
+
+  useEffect(() => {
+    void loadHosts()
+  }, [loadHosts])
 
   useEffect(() => {
     void loadEntries()
@@ -338,7 +360,7 @@ export default function SharedFileSystemDetailsPage() {
         <div className="cu-card cu-shared-files-detail-card">
           <div className="cu-card__body cu-shared-files-detail">
             <div className="cu-shared-files-detail__toolbar">
-              <div className="cu-chip-row" aria-label="Loading shared filesystem metadata">
+              <div className="cu-chip-row" aria-label="Loading Agent Files metadata">
                 {Array.from({ length: 4 }).map((_, idx) => (
                   <span
                     key={idx}
@@ -383,11 +405,14 @@ export default function SharedFileSystemDetailsPage() {
   const capacityLabel = meta?.status?.capacity || meta?.spec?.size || '—'
   const storageClassLabel = meta?.status?.storageClassName || meta?.spec?.storageClassName || '—'
   const accessModeLabels = (meta?.spec?.accessModes || []).map(formatAccessMode)
-  const mountedByContexts = meta?.status?.mountedByContexts || []
-  const mountLabel =
-    mountedByContexts.length === 0
-      ? 'not mounted by any Context'
-      : `mounted by ${mountedByContexts.map(c => c.name).join(', ')}`
+  const mountedByContexts = (meta?.status?.mountedByContexts || []).map(context => context.name)
+  const mountedByAgents = agentNamesForContextAccess(mountedByContexts, hosts ?? [])
+  // Without metadata nothing is known about the mounts, so no chip claims that there are none.
+  const mountLabel = !meta
+    ? undefined
+    : mountedByAgents.length > 0
+      ? `mounted by ${mountedByAgents.join(', ')}`
+      : contextAgentsLabel(mountedByContexts, hosts)
   const metadataTags = [
     phase,
     capacityLabel,
@@ -478,7 +503,7 @@ export default function SharedFileSystemDetailsPage() {
           {/* Metadata and breadcrumbs */}
           <div className="cu-shared-files-detail__toolbar">
             <div className="cu-shared-files-detail__metadata">
-              <div className="cu-chip-row" aria-label="Shared filesystem metadata">
+              <div className="cu-chip-row" aria-label="Agent Files metadata">
                 {metadataTags.map((tag, idx) => (
                   <span key={`${tag}-${idx}`} className="cu-chip">
                     {tag}
@@ -544,8 +569,7 @@ export default function SharedFileSystemDetailsPage() {
           {/* File listing */}
           {entries.length === 0 && !entriesLoading ? (
             <div className="cu-empty">
-              {path ? 'This folder is empty.' : 'This SharedFileSystem is empty.'} Drag &amp; drop
-              files here to upload.
+              This folder is empty. Drag &amp; drop files here to upload.
             </div>
           ) : (
             <TableViewport className="cu-table-wrap">

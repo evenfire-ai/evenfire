@@ -200,13 +200,13 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
     await screenshotAndLog(page, testInfo, 'control-ui-create-admin')
   })
 
-  test('Create SharedFileSystem form mounts and steps to the access step', async ({
+  test('Create Agent Files form mounts and steps to the access step', async ({
     page,
   }, testInfo) => {
     await openCreatePage(page, '/agent-files/new')
     await expectShell(
       page,
-      'Create SharedFileSystem',
+      'Create Agent Files',
       'Provision workspace storage that agents can mount read-only into their pods.'
     )
     await expect(page.locator('#shared-filesystem-name')).toBeVisible({ timeout: 20_000 })

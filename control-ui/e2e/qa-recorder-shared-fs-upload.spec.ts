@@ -41,7 +41,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem', () => {
 
       await page.goto(`${CONTROL_UI_URL}/agent-files/new`)
       await expect(
-        page.getByRole('heading', { name: 'Create SharedFileSystem', exact: true })
+        page.getByRole('heading', { name: 'Create Agent Files', exact: true })
       ).toBeVisible({ timeout: 20_000 })
       await expect(
         page.getByText(
@@ -51,8 +51,8 @@ test.describe('optional QA recorder: Control UI SharedFileSystem', () => {
       ).toBeVisible({ timeout: 20_000 })
 
       await page.getByPlaceholder('team-mission').fill(sharedFsName)
-      await page.getByLabel('Shared filesystem size').fill('5')
-      await page.getByLabel('Shared filesystem size unit').selectOption({ value: 'Gi' })
+      await page.getByLabel('Agent Files size', { exact: true }).fill('5')
+      await page.getByLabel('Agent Files size unit').selectOption({ value: 'Gi' })
       await page
         .locator('.cu-create-actions')
         .getByRole('button', { name: 'Continue', exact: true })
@@ -82,7 +82,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem', () => {
         .click()
 
       await expect(
-        page.getByText(`Shared filesystem "${sharedFsName}" created.`, { exact: true })
+        page.getByText(`Agent Files "${sharedFsName}" created.`, { exact: true })
       ).toBeVisible({ timeout: 20_000 })
 
       await page.goto(`${CONTROL_UI_URL}/agent-files/${encodeURIComponent(sharedFsName)}`)

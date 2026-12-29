@@ -20,8 +20,8 @@ export default function WorkflowTraceReplayPage() {
           detailAddon={<WorkflowApprovalHistory namespace={namespace} name={name} runId={runId} />}
           family="agent_run"
           readPath={`/api/v1/admin/tracing/workflows/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}`}
-          subtitle={`Workflow ${namespace}/${name} · run ${runId}`}
-          title="Workflow run replay"
+          subtitle={`Plugin ${namespace}/${name} · run ${runId}`}
+          title="Plugin run replay"
         />
       </DashboardLayout>
     </AuthGate>

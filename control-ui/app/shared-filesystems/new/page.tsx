@@ -37,7 +37,7 @@ const ACCESS_MODE_OPTIONS: Array<{ value: AccessMode; label: string; helper: str
 ]
 
 const RETAIN_ON_DELETE_TOOLTIP =
-  'Keep the PVC (Persistent Volume Claim) and data after the SharedFileSystem CRD (Custom Resource Definition) is deleted.'
+  'Keep the PVC (Persistent Volume Claim) and data after these Agent Files are deleted.'
 
 const STEPS = ['Storage', 'Access', 'Folders'] as const
 
@@ -45,7 +45,7 @@ const STEP_DETAILS = [
   {
     description: 'Name and size storage',
     title: 'Storage request',
-    subtitle: 'Set the SharedFileSystem identity and requested capacity.',
+    subtitle: 'Set the name and requested capacity.',
   },
   {
     description: 'Choose storage behavior',
@@ -55,7 +55,7 @@ const STEP_DETAILS = [
   {
     description: 'Seed directories',
     title: 'Initial folders',
-    subtitle: 'Optionally create starter folders when the filesystem is provisioned.',
+    subtitle: 'Optionally create starter folders when the storage is provisioned.',
   },
 ] as const
 
@@ -134,12 +134,10 @@ export default function CreateSharedFileSystemPage() {
     setError('')
     try {
       await createSharedFileSystem(input)
-      showToast(`Shared filesystem "${normalizedName}" created.`, { tone: 'success' })
+      showToast(`Agent Files "${normalizedName}" created.`, { tone: 'success' })
       router.push(CONTROL_ROUTES.agentFiles.root)
     } catch (createError) {
-      setError(
-        createError instanceof Error ? createError.message : 'Failed to create SharedFileSystem'
-      )
+      setError(createError instanceof Error ? createError.message : 'Failed to create Agent Files')
     } finally {
       setSaving(false)
     }
@@ -152,7 +150,7 @@ export default function CreateSharedFileSystemPage() {
           header={
             <CreatePageHeader
               icon={<IconSharedFiles />}
-              title="Create SharedFileSystem"
+              title="Create Agent Files"
               subtitle="Provision workspace storage that agents can mount read-only into their pods."
               backLabel="Back to Agent Files"
               onBack={() => router.push(CONTROL_ROUTES.agentFiles.root)}
@@ -161,7 +159,7 @@ export default function CreateSharedFileSystemPage() {
           }
         >
           <CreateStepFlow
-            ariaLabel="Create shared filesystem steps"
+            ariaLabel="Create Agent Files steps"
             className="cu-create-step-flow--3"
             currentStep={step}
             onStepChange={setStep}
@@ -203,13 +201,13 @@ export default function CreateSharedFileSystemPage() {
                       value={sizeValue}
                       onChange={e => setSizeValue(e.target.value)}
                       disabled={saving}
-                      aria-label="Shared filesystem size"
+                      aria-label="Agent Files size"
                     />
                     <SelectInput
                       value={sizeUnit}
                       onChange={e => setSizeUnit(e.target.value as SizeUnit)}
                       disabled={saving}
-                      aria-label="Shared filesystem size unit"
+                      aria-label="Agent Files size unit"
                     >
                       {SIZE_UNIT_OPTIONS.map(option => (
                         <option key={option.value} value={option.value}>

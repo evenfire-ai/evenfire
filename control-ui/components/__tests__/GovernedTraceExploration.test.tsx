@@ -246,7 +246,10 @@ describe('GovernedEventExplorer', () => {
       workloadRef: 'control-api',
     })
     mockGetEvents.mockResolvedValue({
-      events: [INFRA_EVENT],
+      events: [
+        INFRA_EVENT,
+        { ...INFRA_EVENT, eventId: 'infra-event-2', workloadKind: 'Host', workloadRef: 'chatllm' },
+      ],
       nextCursor: null,
       capturedHighWatermark: '41',
     })
@@ -259,7 +262,9 @@ describe('GovernedEventExplorer', () => {
       />
     )
 
-    await waitFor(() => expect(screen.getByText('capacity_sample')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getAllByText('capacity_sample')).toHaveLength(2))
+    expect(screen.getByText('Deployment · infra-event-1')).toBeInTheDocument()
+    expect(screen.getByText('Agent · infra-event-2')).toBeInTheDocument()
     expect(mockGetEvents).toHaveBeenCalledWith(
       '/api/v1/admin/tracing/events',
       expect.objectContaining({
@@ -346,7 +351,7 @@ describe('GovernedEventExplorer', () => {
     )
 
     await waitFor(() =>
-      expect(screen.getByText('Target Host · host:1st:mcp-host/chatllm')).toBeInTheDocument()
+      expect(screen.getByText('Target Agent · host:1st:mcp-host/chatllm')).toBeInTheDocument()
     )
     expect(screen.queryByText('Service or resource-level change')).not.toBeInTheDocument()
   })

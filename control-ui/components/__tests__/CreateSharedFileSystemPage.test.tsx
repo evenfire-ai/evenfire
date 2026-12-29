@@ -52,10 +52,10 @@ describe('CreateSharedFileSystemPage', () => {
     render(<CreateSharedFileSystemPage />)
 
     fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'team-mission' } })
-    fireEvent.change(screen.getByLabelText('Shared filesystem size'), {
+    fireEvent.change(screen.getByLabelText('Agent Files size'), {
       target: { value: '10' },
     })
-    fireEvent.change(screen.getByLabelText('Shared filesystem size unit'), {
+    fireEvent.change(screen.getByLabelText('Agent Files size unit'), {
       target: { value: 'Gi' },
     })
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))

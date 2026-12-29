@@ -6,7 +6,11 @@ import { IconRefresh } from '@components/icons'
 import { getGovernedInfrastructureEventDetail } from '@lib/governedTrace'
 import type { GovernedInfrastructureEventDetail } from '@lib/governedTrace'
 import { ReleasedTraceFacts } from '../ReleasedTraceFacts'
-import { displayTraceValue as display, formatTraceTimestamp } from '../formatters'
+import {
+  displayTraceValue as display,
+  formatTraceTimestamp,
+  formatTraceWorkloadKind,
+} from '../formatters'
 import type { InfrastructureEventDetailProps } from './types'
 
 export function InfrastructureEventDetail({ eventId }: InfrastructureEventDetailProps) {
@@ -157,7 +161,8 @@ export function InfrastructureEventDetail({ eventId }: InfrastructureEventDetail
                 <div>
                   <dt>Workload</dt>
                   <dd>
-                    {display(detail.scope.workloadKind)} / {display(detail.scope.workloadRef)}
+                    {formatTraceWorkloadKind(detail.scope.workloadKind)} /{' '}
+                    {display(detail.scope.workloadRef)}
                   </dd>
                 </div>
                 <div>
