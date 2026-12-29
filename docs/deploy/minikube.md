@@ -774,12 +774,26 @@ branch with a newer database schema, an older branch is refused with
 `ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
 and `make minikube-deploy-all` refuse before anything is applied.
 
-To move such a profile back, delete the floor, then wipe. The wipe removes the
-newer schema, so no other step is needed:
+To move such a profile back, check out the older branch and rebuild its images
+first. The images already on the profile come from the newer branch, and the
+migration after the wipe would bring the newer schema back with them. Then delete
+the floor, wipe, and redeploy. On a profile that builds its images
+(`make minikube-setup-local`):
+
+```bash
+make minikube-build-images      # from the older branch, before the wipe
+kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor
+CONTROL_DB_RESET_PVC_UID=<uid> make minikube-db-reset
+make minikube-deploy-all        # the manifests of the older branch
+make minikube-restart-all       # the services the reset did not restart
+```
+
+On a profile that runs published images (the default), setup does this in one
+run: it pulls the images the older branch pins before it wipes.
 
 ```bash
 kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor
-CONTROL_DB_RESET_PVC_UID=<uid> make minikube-db-reset
+CONTROL_DB_RESET_PVC_UID=<uid> make minikube-setup
 ```
 
 Do not do this on a cluster with data you need: going back below a recorded
