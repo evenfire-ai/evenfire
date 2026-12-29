@@ -178,6 +178,23 @@ describe('Agent Files — who mounts them', () => {
       expect(rowNames()).toEqual([])
       expect(screen.getByText('No Agent Files match this search.')).toBeInTheDocument()
     })
+
+    it.each([
+      ['failed', () => Promise.reject(new Error('503 Service Unavailable')), 'Agents unavailable.'],
+      ['is pending', () => new Promise<never>(() => undefined), 'Loading agents…'],
+    ])('says what it searched when the agent list %s', async (_case, hostsReply, state) => {
+      vi.mocked(getHosts).mockImplementation(hostsReply)
+      await renderList()
+      const search = screen.getByRole('searchbox', { name: 'Search agent files' })
+
+      fireEvent.change(search, { target: { value: 'zeta' } })
+      expect(
+        screen.getByText(`No match in name, phase or storage class. ${state}`)
+      ).toBeInTheDocument()
+      expect(screen.queryByText('No Agent Files match this search.')).toBeNull()
+      fireEvent.change(search, { target: { value: 'c-shared' } })
+      expect(rowNames()).toEqual(['c-shared'])
+    })
   })
 
   describe('detail', () => {
@@ -200,9 +217,9 @@ describe('Agent Files — who mounts them', () => {
     }
 
     it.each([
-      ['its agents', ['ctx-shared-00001', 'ctx-mid-00002'], 'mounted by alpha, mid, zeta'],
-      ['that no agent uses it', ['ctx-unused-00003'], 'No agents'],
-      ['that nothing mounts it', [], 'No agents'],
+      ['its agents', ['ctx-shared-00001', 'ctx-mid-00002'], 'Mounted by: alpha, mid, zeta'],
+      ['that no agent uses it', ['ctx-unused-00003'], 'Not mounted by any agent'],
+      ['that nothing mounts it', [], 'Not mounted by any agent'],
     ])('shows %s', async (_case, contexts, expected) => {
       vi.mocked(getSharedFileSystem).mockResolvedValue(files('team-mission', ...contexts))
 
@@ -214,7 +231,7 @@ describe('Agent Files — who mounts them', () => {
       vi.mocked(getSharedFileSystem).mockResolvedValue(files('team-mission', 'ctx-shared-00001'))
       vi.mocked(getHosts).mockRejectedValue(new Error('503 Service Unavailable'))
 
-      expect(await chips()).toEqual(['Ready', '5Gi', 'RWO', 'Agents unavailable'])
+      expect(await chips()).toEqual(['Ready', '5Gi', 'RWO', 'Mounted by: Agents unavailable'])
       expect(screen.queryByText(/503/)).toBeNull()
       expectNoContextName()
     })
@@ -223,7 +240,7 @@ describe('Agent Files — who mounts them', () => {
       vi.mocked(getSharedFileSystem).mockResolvedValue(files('team-mission', 'ctx-shared-00001'))
       vi.mocked(getHosts).mockReturnValue(new Promise(() => undefined))
 
-      expect(await chips()).toEqual(['Ready', '5Gi', 'RWO', 'Loading agents…'])
+      expect(await chips()).toEqual(['Ready', '5Gi', 'RWO', 'Mounted by: Loading agents…'])
       expectNoContextName()
     })
 

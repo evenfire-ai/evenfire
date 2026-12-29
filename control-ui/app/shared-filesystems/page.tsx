@@ -285,7 +285,12 @@ export default function SharedFileSystemsPage() {
                   colSpan={columns.length}
                   message={
                     normalizedSearch ? (
-                      'No Agent Files match this search.'
+                      hosts ? (
+                        'No Agent Files match this search.'
+                      ) : (
+                        // Agent names were not searched, so a missing match proves nothing.
+                        `No match in name, phase or storage class. ${hosts === null ? 'Agents unavailable.' : 'Loading agents…'}`
+                      )
                     ) : (
                       <>
                         No Agent Files yet. Click <strong>New</strong> to create them

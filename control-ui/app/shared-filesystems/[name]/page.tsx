@@ -406,13 +406,15 @@ export default function SharedFileSystemDetailsPage() {
   const storageClassLabel = meta?.status?.storageClassName || meta?.spec?.storageClassName || '—'
   const accessModeLabels = (meta?.spec?.accessModes || []).map(formatAccessMode)
   const mountedByContexts = (meta?.status?.mountedByContexts || []).map(context => context.name)
-  const mountedByAgents = agentNamesForContextAccess(mountedByContexts, hosts ?? [])
+  const hasNoMountingAgent =
+    mountedByContexts.length === 0 ||
+    (!!hosts && agentNamesForContextAccess(mountedByContexts, hosts).length === 0)
   // Without metadata nothing is known about the mounts, so no chip claims that there are none.
   const mountLabel = !meta
     ? undefined
-    : mountedByAgents.length > 0
-      ? `mounted by ${mountedByAgents.join(', ')}`
-      : contextAgentsLabel(mountedByContexts, hosts)
+    : hasNoMountingAgent
+      ? 'Not mounted by any agent'
+      : `Mounted by: ${contextAgentsLabel(mountedByContexts, hosts)}`
   const metadataTags = [
     phase,
     capacityLabel,

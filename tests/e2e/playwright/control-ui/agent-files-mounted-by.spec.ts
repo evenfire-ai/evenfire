@@ -57,13 +57,13 @@ test.describe('Control UI — Agent Files — Mounted by', () => {
     await expect(chipRow).toBeVisible({ timeout: 15_000 })
 
     const mountChip = chipRow.locator('.cu-chip', {
-      hasText: /^(No agents|mounted by .+)$/u,
+      hasText: /^(Not mounted by any agent|Mounted by: (?!Loading agents|Agents unavailable).+)$/u,
     })
     await expect(mountChip.first()).toBeVisible()
 
     const chipText = (await mountChip.first().innerText()).trim()
     expect(chipText, 'mount chip must use agent-facing copy').toMatch(
-      /^(No agents|mounted by .+)$/u
+      /^(Not mounted by any agent|Mounted by: (?!Loading agents|Agents unavailable).+)$/u
     )
     // Raw context slugs look like "<kebab>-<5 digits>" — the chip must never
     // leak one (unresolved scope ids are hidden by policy instead).
