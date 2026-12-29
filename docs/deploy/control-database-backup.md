@@ -130,14 +130,15 @@ allows.
 
 2. Give `control-postgres` an empty volume and keep the old one. Stop Postgres
    first: a claim that a pod still uses is never deleted. `Retain` keeps the old
-   disk when its claim goes.
+   disk when its claim goes. This block deletes nothing: it prepares the change
+   and reads back what the next block relies on.
 
    ```bash
+   OLD_DISK_KEPT=no
    kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres
    kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
 
    OLD_PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
-   echo "old volume: $OLD_PV"   # write this down
    kubectl --context "$KCTX" patch pv "$OLD_PV" \
      -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
 
@@ -149,10 +150,26 @@ allows.
        "spec" => c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode"))
    ' >control-postgres-claim.json
 
-   kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data
-   kubectl --context "$KCTX" create -f control-postgres-claim.json
-   kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres
-   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   POLICY=$(kubectl --context "$KCTX" get pv "$OLD_PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
+   if [ -n "$OLD_PV" ] && [ "$POLICY" = Retain ] && [ -s control-postgres-claim.json ]; then
+     OLD_DISK_KEPT=yes
+     echo "OK: volume $OLD_PV will be kept. Write its name down."
+   else
+     echo "STOP: deleting the claim could destroy the only copy. Volume: '$OLD_PV', reclaim policy: '$POLICY'"
+     ls -l control-postgres-claim.json
+   fi
+   ```
+
+   Go on only when the last line starts with `OK`. After `STOP`, repair what the
+   errors above it name and run the block again. The next block deletes the old
+   claim, and does nothing in a shell where the check did not pass:
+
+   ```bash
+   [ "$OLD_DISK_KEPT" = yes ] &&
+     kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data &&
+     kubectl --context "$KCTX" create -f control-postgres-claim.json &&
+     kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
+     kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
    ```
 
    Postgres starts with the superuser from its Secret and an empty database.
