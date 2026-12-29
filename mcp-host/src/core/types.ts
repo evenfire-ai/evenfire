@@ -560,11 +560,12 @@ export interface Conversation {
   created_at: Date
   updated_at: Date
   /**
-   * Server-authoritative session title (spec 15). Materialized on turn 1 from
-   * the first user input (redacted + truncated) and projected to the desktop
+   * Server-authoritative session title (spec 15). Materialized from the
+   * user input of turn 1, or of a later external-channel turn while the
+   * conversation has no title (redacted + truncated) and projected to the desktop
    * catalog. RAM mirror of the durable `sessions.title` column, rehydrated on
    * cold-load (`reconstruct.ts`). Kept in RAM for dual-store projection parity.
-   * `undefined` until the first turn materializes it (or a future rename sets it).
+   * `undefined` until a turn materializes it (or a rename sets it).
    */
   title?: string
   /**

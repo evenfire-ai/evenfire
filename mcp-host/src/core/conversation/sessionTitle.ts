@@ -5,9 +5,10 @@ import {
 } from '@clerum/action-context-contracts'
 
 /**
- * Pure derivation of the server-authoritative auto-title for a session's first
- * turn (spec 15, Fase A). The title is materialized once, on turn 1, into
- * `sessions.title` via COALESCE and projected to the desktop catalog so a client
+ * Pure derivation of the server-authoritative auto-title for a session (spec 15,
+ * Fase A), derived on turn 1 or on a later external-channel turn while the
+ * session has no title. The title is written into `sessions.title` via COALESCE,
+ * so a stored title is kept, and projected to the desktop catalog so a client
  * with no local cache no longer has to fabricate a `Remote · <id>` placeholder.
  *
  * This helper is deliberately NOT responsible for redaction: the caller

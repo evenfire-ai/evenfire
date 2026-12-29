@@ -292,10 +292,11 @@ export class ConversationManager {
     traceContext: TraceContextV1 | null = null,
     /**
      * Server-authoritative auto-title (spec 15), already redacted + truncated by
-     * the caller (TaskExecutor, which owns the secret list). Only supplied on
-     * turn 1. Applied with `??=` so it never clobbers a title already set (a
-     * future rename); `persistTurnStart` gates the durable COALESCE write on the
-     * durable `turnNumber === 1`, so an out-of-turn value is harmless.
+     * the caller (TaskExecutor, which owns the secret list). Supplied on turn 1,
+     * or on a later external-channel turn while the conversation has no title.
+     * Applied with `??=` so it never clobbers a title already set (a rename);
+     * `persistTurnStart` passes it to the durable write on any turn, where the
+     * dispatcher's COALESCE keeps a title that is already stored.
      */
     autoTitle?: string
   ): Promise<Turn> {
@@ -351,7 +352,7 @@ export class ConversationManager {
       conversation.state = ConversationState.Idle
       conversation.activeTaskId = undefined
       conversation.traceContext = previousTraceContext
-      // Roll back the auto-title too, so a failed turn-1 write leaves no RAM
+      // Roll back the auto-title too, so a failed write of a turn that applied a title leaves no RAM
       // title that SQLite never persisted (would break dual-store parity).
       conversation.title = previousTitle
       conversation.updated_at = new Date()
@@ -886,7 +887,7 @@ export class ConversationManager {
   /**
    * Spec 15 Fase B — overwrite the session title from an explicit user rename
    * and write it through to the durable `sessions.title` column. Unlike the
-   * auto-title (`??=` on turn 1), a rename always wins. Caller
+   * auto-title (`??=`, applied only while no title is set), a rename always wins. Caller
    * (`applySessionTitle`) has already sanitized + validated `title`. Does NOT
    * bump `updated_at`: a rename must not reorder the catalog (mirrors
    * `setModelSelection`).

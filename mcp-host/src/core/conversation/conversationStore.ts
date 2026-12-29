@@ -120,7 +120,7 @@ export interface ConversationSessionSummary {
   cache_read_tokens?: number
   cache_write_tokens?: number
   cacheTokensReported?: boolean
-  /** Server-authoritative session title (spec 15). `undefined` until turn 1. */
+  /** Server-authoritative session title (spec 15). `undefined` until a turn sets the auto-title or a rename. */
   title?: string
   /** Stored `sessions.approval_mode`. Not the ceiling, cap, or effective mode. */
   approvalMode?: ApprovalMode
