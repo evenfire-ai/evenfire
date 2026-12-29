@@ -5615,7 +5615,6 @@ export class AppService {
       channelId: targetHostRef,
       hostRef: targetHostRef,
       sender: this.me?.id,
-      metadata: this.me?.teamId ? { teamId: this.me.teamId } : {},
       threadId: typeof request.threadId === 'string' ? request.threadId : undefined,
       attachments: Array.isArray(request.attachments) ? request.attachments : undefined,
       // Forward the optional piggybacked per-session model (R2 "Option A"). This
