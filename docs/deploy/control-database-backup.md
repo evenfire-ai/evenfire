@@ -131,7 +131,9 @@ volume**. Verify the backup first. A restored backup does not lower the
 [release floor](production.md#install-order): run a release that the floor still
 allows.
 
-1. Close your ingress or tunnel, so that users cannot reach the platform.
+1. Close your ingress or tunnel, so that users cannot reach the platform, and stop
+   automatic deploys: a deploy during the restore starts the services again and
+   migrates the empty database.
 
    Set the target and define `pg`, which runs a command in the Postgres pod. Do
    both again in every new terminal:
@@ -156,14 +158,30 @@ allows.
    kubectl --context "${KCTX:?set it as in step 1}" -n gfs get deployment gfsc-writer gfsc-reader
    ```
 
-   Then stop everything that uses the database, the host-context-controller first
-   because it can start the GFS controllers again:
+   Then stop everything that uses the database. The host-context-controller goes
+   first, and the block waits until it is gone, because it can start the GFS
+   controllers again:
 
    ```bash
-   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
-     scale --replicas=0 deployment/host-context-controller
-   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" scale --replicas=0 \
-     deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker
+   {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     STOPPED=no
+     kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/host-context-controller && {
+       kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=host-context-controller --timeout=180s
+       PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=host-context-controller -o name) &&
+         [ -z "$PODS" ] &&
+         kubectl --context "$KCTX" -n "$NS" scale --replicas=0 \
+           deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker &&
+         STOPPED=yes
+     }
+     [ "$STOPPED" = yes ] && echo "OK: the services are at 0." || echo "STOP: see the errors above."
+   }
+   ```
+
+   After `STOP`, repair what the errors name and run the block again. After `OK`,
+   if you use the Global File System, stop its controllers too:
+
+   ```bash
    kubectl --context "${KCTX:?set it as in step 1}" -n gfs scale --replicas=0 \
      deployment/gfsc-writer deployment/gfsc-reader
    ```
@@ -400,5 +418,5 @@ allows.
 7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
    replica counts, then the host-context-controller. Check that you can sign in,
    repeat the removals, password changes and revocations made after the backup,
-   and only then open access again. Delete the old
+   and only then open access and turn automatic deploys on again. Delete the old
    volume when the restore is confirmed.
