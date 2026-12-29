@@ -40,6 +40,14 @@ The dump and the manifest facts come from one database snapshot, so the platform
 can keep running. A run that fails leaves no `manifest.txt`. A killed run can
 leave a `.partial.*` directory: delete it, it holds account data.
 
+- **Run no deploy and no migration during a backup.** It holds table locks until
+  it ends, and a migration that cannot get a lock fails.
+- **Pick a quiet period.** The dump runs inside the `control-postgres` pod and
+  shares its CPU limit. In one test a 329 MB database took 46 seconds.
+- **A run is limited to 30 minutes.** After that it stops and leaves no backup.
+  If a connection is lost, its database sessions end within the same limit. A
+  larger database can raise it with `CONTROL_DB_BACKUP_LIMIT_SECONDS`.
+
 The second script restores the roles and then the database into a container with
 no network and no published port, compares the result with the manifest, and
 removes the container and its volume. If the database does not restore, the
@@ -50,8 +58,10 @@ clean up, look for a `control-db-verify-*` container and remove it with
 
 ## A tenant deployment
 
-A tenant runs the same Deployment in its own namespace. Only the context and the
-namespace change:
+A tenant runs the same Deployment in its own namespace. Backup and verification
+work for a tenant; only the context and the namespace change. A real restore of a
+tenant is not described yet: the steps below are for the `control-plane`
+namespace only.
 
 ```bash
 deploy/scripts/backup-control-postgres.sh \
@@ -84,12 +94,25 @@ owner of the deployment decides and records the actual values.
 
 ## Restore for real
 
-Restore into a **new, empty volume**. Verify the backup first. A restored backup
-does not lower the
+> **Not rehearsed yet.** These steps have not been run against a cluster. Only
+> the database commands of step 3 were run, against local containers. Treat the
+> rest as a plan until a restore drill confirms it.
+
+A restore returns the database to the moment of the backup:
+
+- Members removed, passwords changed and sessions revoked **after** the backup
+  are valid again. Keep a list of them and repeat them before you open access.
+- Global File System metadata is then older than the files on the volumes. Files
+  written after the backup are not listed, and removed ones can reappear in
+  listings without their content.
+
+This covers the `control-plane` namespace only. Restore into a **new, empty
+volume**. Verify the backup first. A restored backup does not lower the
 [release floor](production.md#install-order): run a release that the floor still
 allows.
 
-1. Stop everything that uses the database, the host-context-controller first
+1. Close your ingress or tunnel, so that users cannot reach the platform. Then
+   stop everything that uses the database, the host-context-controller first
    because it can start the GFS controllers again. Write down the replica counts
    before you do: later steps need them.
 
@@ -105,11 +128,34 @@ allows.
      deployment/gfsc-writer deployment/gfsc-reader
    ```
 
-2. Give `control-postgres` an empty volume and keep the old one until the restore
-   is confirmed. Set the old PersistentVolume's reclaim policy to `Retain`
-   before you delete its claim. Then apply your overlay again, scale back to 0
-   whatever it started from step 1, and wait for `control-postgres` to be ready.
-   It starts with the superuser from its Secret and an empty database.
+2. Give `control-postgres` an empty volume and keep the old one. Stop Postgres
+   first: a claim that a pod still uses is never deleted. `Retain` keeps the old
+   disk when its claim goes.
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres
+   kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
+
+   OLD_PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+   echo "old volume: $OLD_PV"   # write this down
+   kubectl --context "$KCTX" patch pv "$OLD_PV" \
+     -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+
+   # A claim with the same settings and no volume, saved before the delete.
+   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json | ruby -rjson -e '
+     c = JSON.parse(STDIN.read)
+     puts JSON.generate("apiVersion" => "v1", "kind" => "PersistentVolumeClaim",
+       "metadata" => c["metadata"].slice("name", "namespace", "labels"),
+       "spec" => c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode"))
+   ' >control-postgres-claim.json
+
+   kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data
+   kubectl --context "$KCTX" create -f control-postgres-claim.json
+   kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres
+   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   ```
+
+   Postgres starts with the superuser from its Secret and an empty database.
 
 3. Restore the roles first, then the database.
 
@@ -158,10 +204,6 @@ allows.
    kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-api --timeout=180s
    ```
 
-   For a tenant, also set `PG_HOST`, `PG_DATABASE` and `PG_SUPERUSER` to the
-   values the tenant uses; the defaults are those of the `control-plane`
-   namespace.
-
 6. If you use the Global File System, mark its two roles `NOLOGIN`, **scale
    both controllers back up**, and let
    [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore
@@ -183,5 +225,8 @@ allows.
    GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
    ```
 
-7. Start the other services with their earlier replica counts, the
-   host-context-controller last, and check that you can sign in.
+7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
+   replica counts, then the host-context-controller. Check that you can sign in,
+   repeat the removals, password changes and revocations made after the backup,
+   and only then open access again. Delete the old volume when the restore is
+   confirmed.
