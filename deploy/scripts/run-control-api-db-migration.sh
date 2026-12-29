@@ -52,7 +52,8 @@ Environment:
                builds).
   CONTROL_API_FLOOR_DB_WAIT_SECONDS
                Bound on the release-floor check's wait for control-postgres
-               (default: the --timeout value).
+               (default: the --timeout value). With a recorded floor the check
+               does not read the database.
 EOF
 }
 
@@ -622,8 +623,8 @@ extract_optional_image() {
   ' "$RENDERED_MANIFEST_FILE" "$1"
 }
 
-# The guard waits for control-postgres before the rollout wait below does, so it
-# gets the same budget unless the caller chose one.
+# Without a recorded floor the guard waits for control-postgres before the
+# rollout wait below does, so it gets the same budget unless the caller chose one.
 run_release_floor_guard() {
   CONTROL_API_FLOOR_DB_WAIT_SECONDS="${CONTROL_API_FLOOR_DB_WAIT_SECONDS:-$TIMEOUT_SECONDS}" \
     bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \

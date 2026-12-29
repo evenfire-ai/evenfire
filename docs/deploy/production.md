@@ -749,16 +749,23 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    The check needs `kubectl`, `ruby` and
    [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane),
    with read access to your image registry. `crane` is called only when a floor
-   is recorded or the database already has the new schema. The check prints one
-   reason code:
+   is recorded, or the database already has the new schema or cannot be read. The
+   check prints one reason code:
 
-   | Code                                  | Exit | Meaning                                                                                                   |
-   | ------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------- |
-   | `floor_not_crossed`, `eligible`       | 0    | Apply.                                                                                                    |
-   | `floor_missing`                       | 0    | Apply. The database has the new schema and no floor is recorded yet; step 5 records it when it completes. |
-   | `release_below_floor`                 | 3    | This release, or the checkout you run it from, is older than the database allows. Use a newer one.        |
-   | `pin_missing`                         | 3    | The floor names a service whose image your overlay does not name.                                         |
-   | `pin_unreadable`, `target_unreadable` | 3    | An image label, the floor or the database could not be read. The error above the code says which.         |
+   | Code                            | Exit | Meaning                                                                                                       |
+   | ------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------- |
+   | `floor_not_crossed`, `eligible` | 0    | Apply.                                                                                                        |
+   | `floor_missing`                 | 0    | Apply. The database has the new schema and no floor is recorded yet; step 5 records it when it completes.     |
+   | `release_below_floor`           | 3    | This release, or the checkout you run it from, is older than the database allows. Use a newer one.            |
+   | `pin_missing`                   | 3    | The floor names a service whose image your overlay does not name.                                             |
+   | `pin_unreadable`                | 3    | An image label or the capability file of the checkout could not be read. The error above the code says which. |
+   | `target_unreadable`             | 3    | The floor, or the database that decides without one, could not be read. The error above the code says which.  |
+
+   A recorded floor decides without the database. Without one, a database that
+   cannot be read does not stop a release that has the new schema, because that
+   release may be what repairs it: the code is `eligible`, with a WARNING. Any
+   other release is refused with `target_unreadable`: bring the database back
+   first, then check again.
 
    **Going back to a release below a recorded floor is not supported.** The
    floor is the ConfigMap `control-api-release-floor` in `control-plane`. No
@@ -770,7 +777,9 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    `--overlay <your-overlay>`, then
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
    The migration script runs the same release-floor check itself, and records
-   the floor after a verified migration.
+   the floor after a verified migration. If the database cannot be read at that
+   moment, the run fails with `target_unreadable`: bring it back and run the
+   script again.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).

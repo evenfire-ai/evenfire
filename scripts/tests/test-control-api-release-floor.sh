@@ -106,6 +106,7 @@ case "$args" in
       echo 't|t|t' >"$S/tables"
       echo t >"$S/row"
     fi
+    [ ! -e "$S/query-error-after-job" ] || : >"$S/query-error"
     ;;
 esac
 STUB
@@ -209,6 +210,9 @@ expect() {
 }
 no_write() { ! grep -q '^floor-written' "$STATE/calls.log" || fail "$1 wrote the floor"; }
 no_label_read() { ! grep -Eq '^(crane|docker|minikube)' "$STATE/calls.log" || fail "$1 read a label"; }
+no_database_read() {
+  ! grep -Eq '^kubectl (get deployment|rollout status|exec) ' "$STATE/calls.log" || fail "$1 read the database"
+}
 
 # cell <floor none|recorded|unreadable> <database> <capable reason> <code> <other reason> <code>
 cell() {
@@ -232,6 +236,11 @@ cell() {
         if [ "$record" = record ] && [ "$floor/$db" = none/present ]; then
           expect floor_recorded 0 "$name"
           grep -q '^floor-written create' "$STATE/calls.log" || fail "$name did not create the floor"
+        elif [ "$record" = record ] && [ "$floor/$db" = none/unreadable ]; then
+          # A verified migration must not end without its floor.
+          expect target_unreadable 3 "$name"
+          no_write "$name"
+          no_label_read "$name"
         else
           expect "$1" "$2" "$name"
           no_write "$name"
@@ -240,6 +249,7 @@ cell() {
         expect "$3" "$4" "$name"
         no_write "$name"
       fi
+      [ "$floor" = none ] || no_database_read "$name"
     done
   done
 }
@@ -250,11 +260,10 @@ for db in not_deployed empty absent; do
 done
 cell none present floor_missing 0 release_below_floor 3
 cell none partial floor_missing 0 release_below_floor 3
-cell none unreadable target_unreadable 3 target_unreadable 3
-for db in not_deployed empty absent present partial; do
+cell none unreadable eligible 0 target_unreadable 3
+for db in not_deployed empty absent present partial unreadable; do
   cell recorded "$db" eligible 0 release_below_floor 3
 done
-cell recorded unreadable target_unreadable 3 target_unreadable 3
 for db in not_deployed empty absent present partial unreadable; do
   cell unreadable "$db" target_unreadable 3 target_unreadable 3
 done
@@ -265,7 +274,7 @@ guard_new
 expect floor_missing 0 "warning"
 grep -q 'WARNING' "$TMP/stderr" || fail "floor_missing does not warn"
 reset_state; database present; : >"$STATE/rollout-error"
-guard_new
+guard_old
 expect target_unreadable 3 "a database that never becomes ready"
 grep -q -- '--timeout=120s' "$STATE/calls.log" || fail "database wait is not bounded at 120s"
 reset_state; database present
@@ -284,6 +293,24 @@ reset_state; database absent; printf '{not json' >"$STATE/floor.json"
 guard_new
 expect target_unreadable 3 "a floor that does not parse"
 pass "the database wait is bounded and failed reads are never read as absent"
+
+# Without a floor an unreadable database stops only a release that is not known
+# to be new enough: the newer one may be what repairs it.
+for broken in rollout-error query-error deployment-error; do
+  reset_state; database present; : >"$STATE/$broken"
+  guard_new
+  expect eligible 0 "a capable release with $broken"
+  grep -q 'WARNING: the database could not be read' "$TMP/stderr" || fail "no warning with $broken"
+  guard_old
+  expect target_unreadable 3 "an older release with $broken"
+  ! grep -q 'WARNING' "$TMP/stderr" || fail "a refusal with $broken warns that it continues"
+done
+# The label only could have lifted this refusal, so it does not become the reason.
+reset_state; database unreadable
+guard "$CAPABLE_TOOLING" --image control-api=example/control-api:gone
+expect target_unreadable 3 "an unreadable label and an unreadable database"
+grep -q 'MANIFEST_UNKNOWN' "$TMP/stderr" || fail "the registry error is hidden"
+pass "an_unreadable_database_does_not_stop_a_capable_release"
 
 # Tooling and image are both required.
 reset_state; database present
@@ -461,6 +488,17 @@ grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
 no_write "floor_is_recorded_only_after_the_verified_job: failed verification"
 pass "floor_is_recorded_only_after_the_verified_job"
 
+# The database stops answering between the verification and the record.
+reset_state; database absent; : >"$STATE/schema-on-job"; : >"$STATE/query-error-after-job"
+render example/control-api:new
+migrate "$CAPABLE_TOOLING"
+grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
+grep -q 'Release floor: floor_not_crossed' "$TMP/stderr" || fail "the first check did not pass"
+[ "$RC" != 0 ] || fail "a verified migration ended as a success without its floor"
+grep -q 'refused this release: target_unreadable' "$TMP/stderr" || fail "the missing floor is not explained"
+no_write "a verified migration over a database that stopped answering"
+pass "a_verified_migration_never_ends_quietly_without_its_floor"
+
 reset_state; database absent; : >"$STATE/job-fails"
 render example/control-api:new
 migrate "$CAPABLE_TOOLING"
@@ -568,11 +606,11 @@ FLOOR_STATE="$STATE" PATH="$BIN:$PATH" CONTEXT=other-context ALLOWED_CONTEXTS=fa
 pass "check_only_applies_nothing_and_returns_the_guard_code"
 
 reset_state; database present; : >"$STATE/rollout-error"
-guard_new
+guard_old
 expect target_unreadable 3 "unready database"
 grep -q 'bring it back first' "$TMP/stderr" || fail "no hint for a database that is not answering"
 reset_state; database unreadable
-guard_new
+guard_old
 grep -q 'bring it back first' "$TMP/stderr" || fail "no hint for a query that fails"
 reset_state; database present; : >"$STATE/floor-error"
 guard_new
@@ -667,12 +705,12 @@ for path in full-setup deploy-all; do
 done
 pass "full_setup_and_deploy_all_check_before_their_overlay_apply"
 
-reset_state; database present; : >"$STATE/rollout-error"; render example/control-api:new
-migrate "$CAPABLE_TOOLING"
+reset_state; database present; : >"$STATE/rollout-error"; render example/control-api:old
+migrate "$OLD_TOOLING"
 [ "$RC" != 0 ] && grep -q 'target_unreadable' "$TMP/stderr" \
   || fail "the migration run continued over an unreadable database"
 applies_nothing "a migration run over an unreadable database"
-check_only "$CAPABLE_TOOLING"
+check_only "$OLD_TOOLING"
 expect target_unreadable 3 "check-only keeps the refusal"
 pass "only_the_pre_apply_check_continues_over_target_unreadable"
 
@@ -743,9 +781,25 @@ for path in full-setup make; do
       || fail "$name renders the overlay before its generated API server patch exists"
   fi
 
+  # The recorded floor decides without the database, so an unready one neither
+  # lets an older release wipe the data nor stops a newer one.
+  reset_state; database present; : >"$STATE/rollout-error"
+  write_floor control-api:identity-foundation
+  publish daemon example/control-api:old
+  render example/control-api:old
+  reset_path "$path" false
+  [ "$RC" != 0 ] && ! storage_reset && grep -q 'release_below_floor' "$TMP/stderr" \
+    || fail "$name accepted an older release over an unready database"
+  publish daemon example/control-api:new identity-foundation
+  render example/control-api:new
+  cp "$CAPABLE_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+  reset_path "$path" false
+  cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+  storage_reset || fail "$name of a capable release is blocked by an unready database"
+
   for resume in false true; do
-    reset_state; database present; : >"$STATE/rollout-error"
-    write_floor control-api:identity-foundation
+    reset_state; database present
+    write_floor ''
     render example/control-api:old
     reset_path "$path" "$resume"
     storage_reset || fail "$name (resume=$resume) is blocked by an unreadable target"
@@ -814,7 +868,8 @@ pass "before_an_apply_the_database_schema_still_counts"
 guard_wait() { sed -n 's/^kubectl rollout status deployment\/control-postgres .*--timeout=//p' \
   "$STATE/calls.log" | head -1; }
 
-reset_state; database present; write_floor control-api:identity-foundation
+# A recorded floor is judged without the database, so none is recorded here.
+reset_state; database present
 render example/control-api:new
 check_only "$CAPABLE_TOOLING"
 [ "$(guard_wait)" = 360s ] || fail "the guard does not wait as long as the migration: $(guard_wait)"

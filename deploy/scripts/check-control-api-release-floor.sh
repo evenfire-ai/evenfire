@@ -34,6 +34,7 @@ Usage:
 Environment:
   CONTROL_API_FLOOR_DB_WAIT_SECONDS
                   Bound on the wait for control-postgres (default 120).
+                  With a recorded floor the database is not read.
 EOF
   exit 2
 }
@@ -43,7 +44,7 @@ note() {
 }
 
 note_database_not_answering() {
-  note "control-postgres is deployed but not answering in namespace ${NAMESPACE}: bring it back first, then run this again"
+  note "control-postgres is deployed but not answering in namespace ${NAMESPACE}. If this release is refused, bring it back first, then run this again"
 }
 
 finish() {
@@ -269,12 +270,12 @@ record_floor() {
   printf '%s' "$merged" | kctl "$verb" -f - >&2
 }
 
-# An unreadable floor or database is refused whatever the pins are.
+# An unreadable floor is refused whatever the pins are.
 floor_configmap="$(read_floor_configmap)" || finish target_unreadable
 recorded_entries="$(floor_entries "$floor_configmap")" || finish target_unreadable
-database="$(database_state)"
-[ "$database" != unreadable ] || finish target_unreadable
 
+# A recorded floor decides without the database, so that a broken one cannot
+# block the release that repairs it.
 if [ -n "$recorded_entries" ]; then
   # Entries match [a-z0-9:-], so word splitting yields exactly one per line.
   # shellcheck disable=SC2086
@@ -282,9 +283,19 @@ if [ -n "$recorded_entries" ]; then
   finish eligible
 fi
 
+database="$(database_state)"
 case "$database" in
   # Both outcomes are the same here, so nothing is asked of a registry.
   not_deployed | absent) finish floor_not_crossed ;;
+  unreadable)
+    # A verified migration must not end quietly without its floor.
+    [ "$RECORD_FLOOR" = false ] || finish target_unreadable
+    # In a subshell: when a label cannot be read either, the database stays the
+    # reason, as it is the one to repair.
+    (pins_are_capable "$SCHEMA_FLOOR_ENTRY") >/dev/null || finish target_unreadable
+    note "WARNING: the database could not be read; this release has ${SCHEMA_CAPABILITY}, so it may be applied whatever the database holds"
+    finish eligible
+    ;;
 esac
 pins_are_capable "$SCHEMA_FLOOR_ENTRY" || finish release_below_floor
 if [ "$database" = present ] && [ "$RECORD_FLOOR" = true ]; then

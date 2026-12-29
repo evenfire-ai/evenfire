@@ -4,7 +4,8 @@
 # before a database reset, so that a refused release leaves the data intact.
 # Used by full-setup.sh, make minikube-deploy-all and make minikube-db-reset.
 #
-# --before apply (default): the guard judges the recorded floor and the database.
+# --before apply (default): the guard judges the recorded floor, or the database
+# when none is recorded.
 # --before database-reset: only a recorded floor counts, because the reset
 # removes the schema the guard would otherwise look at.
 set -euo pipefail
@@ -38,10 +39,11 @@ case "$IMAGE_SOURCE" in
     ;;
 esac
 
-# An unready database or an unreadable cluster must not block these steps: they
-# are what repairs one (the self-healing T2 contract, CLAUDE.md and
-# docs/testing/minikube-t2-runbook.md). The next control-api migration run
-# checks again and still refuses there.
+# target_unreadable: the floor could not be read, or none is recorded and the
+# database could not be read either. That must not block these steps: they are
+# what repairs an unready database or cluster (the self-healing T2 contract,
+# CLAUDE.md and docs/testing/minikube-t2-runbook.md). The next control-api
+# migration run checks again and still refuses there.
 continue_unchecked() {
   printf '[release-floor] WARNING: target_unreadable: the release floor was NOT checked; continuing so the profile can be repaired. The next control-api migration checks it again.\n' >&2
   exit 0
