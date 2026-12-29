@@ -549,6 +549,13 @@ const OUTCOME_ROWS: readonly OutcomeRow[] = [
     tone: 'error',
   },
   {
+    name: 'refused(no_account)',
+    end: endWith({ outcome: 'refused', reason: 'no_account' }),
+    message:
+      "There's no Evenfire account for this sign-in. If you were invited, open the invitation link in your email. Otherwise ask your administrator to add you.",
+    tone: 'error',
+  },
+  {
     name: 'failed',
     end: endWith({ outcome: 'failed' }),
     message: GENERIC_FAILURE,
