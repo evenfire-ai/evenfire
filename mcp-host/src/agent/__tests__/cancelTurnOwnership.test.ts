@@ -203,6 +203,8 @@ describe('a cancel ends only the turn of the cancelled task', () => {
       return { type: 'response', content: 'third reply', iterations: 1 } as never
     })
 
+    const info = vi.spyOn(logger, 'info')
+
     const decided = agent.handleApproval('user-1', 'req-2', false)
     expect(lifecycle.transition(t2.id, 'cancelled', 'user_requested').kind).toBe('applied')
     expect(await decided).toEqual({ success: true })
@@ -212,6 +214,11 @@ describe('a cancel ends only the turn of the cancelled task', () => {
     releaseThirdReply()
     await third
 
+    // The cancelled resume's own cancel found t3's turn and skipped.
+    expect(info).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: 't2', ownerTaskId: 't3' }),
+      'Cancel skipped: no open turn of this task'
+    )
     const rows = await storedRows()
     expect(rows.slice(-2)).toEqual([
       ['user', 'third', 3],
