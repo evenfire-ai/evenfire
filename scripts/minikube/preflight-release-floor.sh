@@ -80,7 +80,7 @@ stop_unusable() {
   case "$1" in
     unreadable) problem='ConfigMap control-plane/control-api-release-floor could not be read' ;;
     unparsable) problem='ConfigMap control-plane/control-api-release-floor could not be parsed' ;;
-    *) problem='requiredCapabilities in ConfigMap control-plane/control-api-release-floor could not be used' ;;
+    *) problem='requiredCapabilities in ConfigMap control-plane/control-api-release-floor could not be read or used' ;;
   esac
   {
     printf '[release-floor] ERROR: %s; the error above says why. Stopping before %s.\n' "$problem" "$step"

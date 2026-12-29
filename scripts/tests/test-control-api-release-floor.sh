@@ -196,7 +196,7 @@ write_floor() {
 # damage_floor <empty|invalid|garbled|forbidden>: a floor the check cannot use.
 # Sets DAMAGE to what the minikube paths must say about it.
 damage_floor() {
-  DAMAGE='requiredCapabilities in ConfigMap .* could not be used'
+  DAMAGE='requiredCapabilities in ConfigMap .* could not be read or used'
   case "$1" in
     empty) write_floor '' ;;
     invalid) write_floor 'identity foundation' ;;
