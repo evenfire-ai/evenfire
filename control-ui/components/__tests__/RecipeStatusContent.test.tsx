@@ -457,6 +457,18 @@ describe('RecipeStatusContent — failure analysis', () => {
     }
   )
 
+  it('does NOT show failure analysis when nothing says why the recipe failed', async () => {
+    mockGetStatus.mockResolvedValue({
+      phase: 'failed',
+      workflowExecution: { phase: 'failed' },
+      steps: [{ id: 's1', phase: 'failed' }],
+    })
+    render(<RecipeStatusContent {...DEFAULT_PROPS} />)
+    expect(await screen.findByTestId('wf-execution-phase')).toHaveTextContent('failed')
+    expect(screen.queryByText('Workflow Execution Failed')).not.toBeInTheDocument()
+    expect(screen.queryByText('Debug commands:')).not.toBeInTheDocument()
+  })
+
   it('does NOT show failure analysis when workflow succeeded', async () => {
     mockGetStatus.mockResolvedValue({
       phase: 'active',
