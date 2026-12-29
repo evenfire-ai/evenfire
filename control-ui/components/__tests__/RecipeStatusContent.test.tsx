@@ -95,7 +95,10 @@ describe('RecipeStatusContent — workload recipe', () => {
   it('shows empty state when status has no keys', async () => {
     mockGetStatus.mockResolvedValue({})
     render(<RecipeStatusContent {...DEFAULT_PROPS} />)
-    await waitFor(() => expect(screen.getByText(/No status reported yet/)).toBeInTheDocument())
+    // Names the Deployment, so the operator knows which service to check.
+    expect(
+      await screen.findByText(/No status reported yet — the plugin controller \(workflow-recipes\)/)
+    ).toBeInTheDocument()
   })
 
   it('shows workload phase badge', async () => {
@@ -703,6 +706,9 @@ describe('RecipeStatusContent — runId child resolution', () => {
     await waitFor(() =>
       expect(screen.getByText(/This run isn.t in the cluster/i)).toBeInTheDocument()
     )
+    expect(
+      screen.getByText(/The Kubernetes WorkflowRecipe resource for this run/)
+    ).toBeInTheDocument()
     expect(screen.queryByText('Reworded')).not.toBeInTheDocument()
   })
 

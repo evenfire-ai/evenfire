@@ -353,9 +353,9 @@ test.describe('Workflow detail layout and live run monitor', () => {
     await ensureActiveWorkflowMonitor(page)
     await assertDetailPageOwnsVerticalScroll(page)
 
-    const currentExecutionLink = page.getByRole('link', { name: 'Open current execution status' })
-    if ((await currentExecutionLink.count()) > 0) {
-      await currentExecutionLink.click()
+    const currentRunLink = page.getByRole('link', { name: 'Open current run status' })
+    if ((await currentRunLink.count()) > 0) {
+      await currentRunLink.click()
       await expect(page).toHaveURL(/#live-status$/)
       await expect(page.locator('#live-status')).toBeFocused()
     }

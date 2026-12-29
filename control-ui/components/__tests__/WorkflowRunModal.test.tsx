@@ -195,7 +195,7 @@ describe('WorkflowRunModal — error handling', () => {
     const NOTICE =
       'The plugin is still being prepared. Wait until its workloads, connectors, and connector access are ready, then retry.'
     const DETAIL =
-      'Connector "report-web-search" of plugin "market-report" is not ready yet. Retry when the plugin is ready.'
+      'Connector "report-web-search" of plugin "market-report" is not ready yet. Retry in a few moments.'
 
     afterEach(() => {
       vi.unstubAllGlobals()

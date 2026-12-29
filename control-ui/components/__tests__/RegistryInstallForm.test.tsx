@@ -135,6 +135,9 @@ describe('RegistryInstallForm -- server name default', () => {
     const configuration = container.querySelector('details.cu-registry-install-configuration')
     expect(configuration).not.toBeNull()
     expect(configuration).not.toHaveAttribute('open')
+    expect(configuration).toHaveTextContent(
+      'The connector is created from this selection, not from the Marketplace warning alone.'
+    )
     expect(screen.getByRole('button', { name: /Package/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Credentials/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Install/ })).toBeInTheDocument()

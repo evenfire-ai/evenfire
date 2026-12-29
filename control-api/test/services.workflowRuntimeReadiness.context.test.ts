@@ -60,8 +60,7 @@ describe('workflow runtime readiness reads the recipe Context, not the McpServer
 
     expect(await getWorkflowRuntimeReadiness(gateway as never, { ...recipe, spec })).toMatchObject({
       reason: 'context_missing',
-      message:
-        'Connector access for plugin "digest" is not ready yet. Retry when the plugin is ready.',
+      message: 'Connector access for plugin "digest" is not ready yet. Retry in a few moments.',
     })
 
     await gateway.createResource(
@@ -72,7 +71,36 @@ describe('workflow runtime readiness reads the recipe Context, not the McpServer
     expect(await getWorkflowRuntimeReadiness(gateway as never, { ...recipe, spec })).toMatchObject({
       reason: 'context_allowlist_missing',
       message:
-        'Plugin "digest" does not have access to connector "wf-digest-transport" yet. Retry when the plugin is ready.',
+        'Plugin "digest" does not have access to connector "wf-digest-transport" yet. Retry in a few moments.',
+    })
+  })
+
+  it('does not ask to wait for the plugin when an active plugin has a connector that is not ready', async () => {
+    const { gateway, recipe } = await arrange({})
+
+    gateway.seedServiceEndpoints(SERVER, NS, 0)
+    expect(await getWorkflowRuntimeReadiness(gateway as never, recipe)).toMatchObject({
+      reason: 'service_endpoints_not_ready',
+      message:
+        'Connector "wf-digest-transport" of plugin "digest" has no ready endpoint yet. Retry in a few moments.',
+    })
+
+    const missingServer = { ...recipe.status, workloadInstances: { transport: 'wf-digest-gone' } }
+    expect(
+      await getWorkflowRuntimeReadiness(gateway as never, { ...recipe, status: missingServer })
+    ).toMatchObject({
+      reason: 'mcpserver_missing',
+      message:
+        'Plugin "digest" is still preparing connector "wf-digest-gone" for workload "transport". Retry in a few moments.',
+    })
+
+    const noInstance = { ...recipe.status, workloadInstances: {} }
+    expect(
+      await getWorkflowRuntimeReadiness(gateway as never, { ...recipe, status: noInstance })
+    ).toMatchObject({
+      reason: 'workload_instance_missing',
+      message:
+        'Plugin "digest" has not registered a connector for workload "transport" yet. Retry in a few moments.',
     })
   })
 })
