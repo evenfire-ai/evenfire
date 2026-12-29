@@ -1,7 +1,18 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
-import { type SlackIdentityKey, disableSlackIdentityKey } from './externalChannelIdentityService.js'
+import { excludeMember, workspaceExclusionScope } from './externalChannelExclusionService.js'
+import type { ExternalChannelExclusionScope } from './externalChannelExclusions.js'
+import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
+import {
+  disableExternalChannelIdentityKey,
+  selectIdentitiesOfKeyForUpdate,
+} from './externalChannelIdentityService.js'
+import {
+  type ExternalChannelIdentityKey,
+  type ExternalChannelMediumAdapter,
+  externalChannelMediumAdapterFor,
+} from './externalChannelMediumAdapters.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -10,6 +21,7 @@ export type MediumIdentityInput = {
   medium: string
   providerUserId: string
   providerWorkspaceId?: string | null
+  providerDirectoryUserId?: string | null
   providerChannelId?: string | null
   // Figure D multi-bot: "namespace/name" of the CommunicationChannel this
   // identity was verified through (reader-link / Modo A — channel-reader
@@ -59,6 +71,7 @@ export function normalizeMediumIdentity(input: MediumIdentityInput): {
   medium: WorkflowApprovalMedium
   providerUserId: string
   providerWorkspaceId: string | null
+  providerDirectoryUserId: string | null
   providerChannelId: string | null
   communicationChannelRef: string | null
 } {
@@ -76,6 +89,10 @@ export function normalizeMediumIdentity(input: MediumIdentityInput): {
     providerWorkspaceId: normalizeOptional(
       input.providerWorkspaceId,
       'invalid_provider_workspace_id'
+    ),
+    providerDirectoryUserId: normalizeOptional(
+      input.providerDirectoryUserId,
+      'invalid_provider_directory_user_id'
     ),
     providerChannelId: normalizeOptional(input.providerChannelId, 'invalid_provider_channel_id'),
     communicationChannelRef: normalizeOptional(
@@ -342,26 +359,111 @@ export async function getVerifiedMediumAccountById(
   return (result.rows[0] as VerifiedMediumAccount | undefined) ?? null
 }
 
+/**
+ * Key-wide disable that starts from one account row, inside the caller's
+ * transaction. The caller learned the key from that row without a lock, so the
+ * row is read again under the key lock: when it is no longer an active row of
+ * this user and key, nothing is written and the result is null. Without that
+ * check the disable would end the link that another person made of the key in
+ * the meantime.
+ *
+ * Every active account row of the key is locked, by ascending id, and not only
+ * the one asked for: a channel deletion takes no key lock and locks the same
+ * rows in that order.
+ */
+export async function disableIdentityKeyOfAccount(
+  db: DbClient,
+  params: {
+    adapter: ExternalChannelMediumAdapter
+    key: ExternalChannelIdentityKey
+    userId: string
+    accountId: string
+    reason: 'user_unlink'
+  }
+): Promise<Awaited<ReturnType<typeof disableExternalChannelIdentityKey>> | null> {
+  const { adapter, key } = params
+  await lockExternalChannelIdentityKey(db, adapter.medium, key)
+  await selectIdentitiesOfKeyForUpdate(db, adapter, key)
+  const active = await db.query(
+    `SELECT id, user_id AS "userId"
+       FROM workflow_approval_medium_accounts
+      WHERE medium = $1 AND provider_workspace_id = $2 AND ${adapter.accountRowKey.column} = $3
+        AND disabled_at IS NULL
+      ORDER BY id
+      FOR NO KEY UPDATE`,
+    [adapter.medium, key.providerScopeId, key.providerAccountId]
+  )
+  const stillActive = (active.rows as Array<{ id: string; userId: string }>).some(
+    row => row.id === params.accountId && row.userId === params.userId
+  )
+  if (!stillActive) return null
+  return disableExternalChannelIdentityKey(db, adapter, key, params.reason)
+}
+
+type MediumAccountKeyRow = {
+  medium: string
+  providerWorkspaceId: string | null
+  providerUserId: string
+  providerDirectoryUserId: string | null
+}
+
+/**
+ * What an administrator excludes the member from by removing this account row,
+ * or null for a row that excludes from nothing: a medium that is not an External
+ * channel, a Slack row without a workspace, a Teams row without a directory id.
+ */
+function exclusionScopeOfAccount(row: MediumAccountKeyRow): ExternalChannelExclusionScope | null {
+  if (row.medium === 'telegram') return { kind: 'telegram' }
+  const adapter = externalChannelMediumAdapterFor(row.medium)
+  const key = adapter?.identityKey(row)
+  return adapter && key ? workspaceExclusionScope(adapter.medium, key.providerScopeId) : null
+}
+
+/**
+ * The removal of an account by an administrator. A Slack or Teams account
+ * excludes the member from its workspace or tenant, a Telegram account from
+ * Telegram, and every link the member has there ends. A row that excludes from
+ * nothing is only disabled. False, with nothing written, when the account is
+ * not an active one of the member by the time it is locked.
+ */
 export async function disableVerifiedMediumAccount(params: {
   userId: string
   accountId: string
+  removedBy: string
 }): Promise<boolean> {
+  // This read takes no lock: it only gives the scope. The member and the keys
+  // have to be locked before the row, which is then read again.
+  const selected = await pool.query(
+    `SELECT medium,
+            provider_workspace_id AS "providerWorkspaceId",
+            provider_user_id AS "providerUserId",
+            provider_directory_user_id AS "providerDirectoryUserId"
+       FROM workflow_approval_medium_accounts
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+      LIMIT 1`,
+    [params.accountId, params.userId]
+  )
+  const row = selected.rows[0] as MediumAccountKeyRow | undefined
+  if (!row) return false
+  const scope = exclusionScopeOfAccount(row)
+  if (scope) {
+    const result = await excludeMember({
+      userId: params.userId,
+      scope,
+      createdBy: params.removedBy,
+      isStillLinked: async db => {
+        const active = await db.query(
+          `SELECT 1
+             FROM workflow_approval_medium_accounts
+            WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
+          [params.accountId, params.userId]
+        )
+        return (active.rowCount ?? 0) > 0
+      },
+    })
+    return result.kind === 'excluded'
+  }
   return withTransaction(async db => {
-    // An admin unlink of a Slack row removes the person's Slack key: its
-    // identity (`admin_removal`) and every active row of the key.
-    const slackKey = await db.query(
-      `SELECT provider_workspace_id AS "providerScopeId",
-              provider_user_id AS "providerAccountId"
-         FROM workflow_approval_medium_accounts
-        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
-          AND medium = 'slack' AND provider_workspace_id IS NOT NULL`,
-      [params.accountId, params.userId]
-    )
-    const key = slackKey.rows[0] as SlackIdentityKey | undefined
-    if (key) {
-      await disableSlackIdentityKey(db, key, 'admin_removal')
-      return true
-    }
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()

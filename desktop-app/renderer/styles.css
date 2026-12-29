@@ -4,7 +4,12 @@
 
 body {
   margin: 0;
-  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  font-family:
+    system-ui,
+    -apple-system,
+    Segoe UI,
+    Roboto,
+    sans-serif;
   background: #0e1118;
   color: #e5ecff;
 }
@@ -210,11 +215,6 @@ button:hover {
 .muted {
   color: #9aa7c9;
   font-size: 12px;
-}
-
-.divider {
-  border-bottom: 1px solid #2a3352;
-  margin: 10px 0;
 }
 
 pre {

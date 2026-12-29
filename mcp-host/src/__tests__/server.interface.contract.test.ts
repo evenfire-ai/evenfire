@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AddressInfo } from 'net'
 import { createHash } from 'node:crypto'
+import {
+  TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST,
+  TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST,
+} from '../workflow/__tests__/fixtures/channelReaderReplyThreadPayloads'
 import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
 
 type StartResult = {
@@ -656,6 +660,157 @@ describe('RPCServer v1 runtime interface contract', () => {
         body: JSON.stringify(payload),
       })
       expect(mismatchedSource.status).toBe(403)
+      expect(onProviderWorkflowResult).toHaveBeenCalledTimes(3)
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it("admits a Teams channel press whose source is a thread of the identity's channel, and refuses every other identity/source pair", async () => {
+    const onProviderWorkflowResult = vi.fn(async () => ({
+      success: true,
+      status: 'completed' as const,
+      response: 'Workflow result is ready.',
+    }))
+    const { server, baseUrl } = await startServer(rpcServer => {
+      rpcServer.onProviderWorkflowResultRequest(onProviderWorkflowResult)
+    })
+    type ResultRequestBody = {
+      providerIdentity: Record<string, unknown> & { providerChannelId: string }
+      source: Record<string, unknown> & {
+        channelType: 'telegram' | 'slack' | 'teams'
+        channelId: string
+        sender: string
+      }
+    } & Record<string, unknown>
+    // The channel-reader request bodies, copied from teamsReplyThread.test.ts.
+    const pressInThread = structuredClone(
+      TEAMS_CHANNEL_PRESS_IN_THREAD_RESULT_REQUEST
+    ) as unknown as ResultRequestBody
+    const pressOnRootCard = structuredClone(
+      TEAMS_CHANNEL_PRESS_ON_ROOT_CARD_RESULT_REQUEST
+    ) as unknown as ResultRequestBody
+    const channel = pressInThread.providerIdentity.providerChannelId
+    // Same length as `channel`, so a check that only slices the source cannot tell them apart.
+    const otherChannel = '19:elsewhere@thread.tacv2'
+    expect(otherChannel).toHaveLength(channel.length)
+
+    /** The admitted press with one field of the identity and/or the source changed. */
+    function variant(
+      identity: Record<string, unknown>,
+      source: Record<string, unknown>
+    ): ResultRequestBody {
+      const body = structuredClone(pressInThread)
+      return {
+        ...body,
+        providerIdentity: { ...body.providerIdentity, ...identity },
+        source: { ...body.source, ...source },
+      } as ResultRequestBody
+    }
+
+    /** The producer's request: edge headers always follow `body.source`, as channel-reader sets them. */
+    async function post(body: ResultRequestBody): Promise<Response> {
+      return fetch(`${baseUrl}/v1/runtime/workflow-results/latest`, {
+        method: 'POST',
+        headers: channelReaderEdgeHeaders(body.source, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+      })
+    }
+
+    // Row 7: identity and source are the same suffixed string (reader fallback).
+    const suffixedPair = variant(
+      { providerChannelId: `${channel};messageid=1764500000100` },
+      { channelId: `${channel};messageid=1764500000100` }
+    )
+
+    const refusedRows: Record<string, ResultRequestBody> = {
+      'row 8: other channel': variant({}, { channelId: '19:other-channel@thread.tacv2' }),
+      'row 9: thread of another channel of the same length': variant(
+        {},
+        { channelId: `${otherChannel};messageid=1764500000100` }
+      ),
+      'row 10: identity thread A, source thread B': variant(
+        { providerChannelId: `${channel};messageid=1764500000100` },
+        { channelId: `${channel};messageid=1764500000200` }
+      ),
+      'row 11: identity thread A, source bare channel': variant(
+        { providerChannelId: `${channel};messageid=1764500000100` },
+        { channelId: channel }
+      ),
+      'row 12: empty message id': variant({}, { channelId: `${channel};messageid=` }),
+      'row 12: longer channel id': variant({}, { channelId: `${channel}x;messageid=1` }),
+      'row 12: extra parameter after the suffix': variant(
+        {},
+        { channelId: `${channel};messageid=1;x=2` }
+      ),
+      'row 12: query separator': variant({}, { channelId: `${channel}?messageid=1` }),
+      'row 13: slack source with a message suffix': variant(
+        { medium: 'slack' },
+        { channelType: 'slack', channelId: `${channel};messageid=1` }
+      ),
+      'row 13: telegram source with a message suffix': variant(
+        { medium: 'telegram' },
+        { channelType: 'telegram', channelId: `${channel};messageid=1` }
+      ),
+      'row 14: sender differs': variant({}, { sender: 'teams-user-2' }),
+      'row 14: medium differs': variant({}, { channelType: 'slack' }),
+      'row 15: identity thread A, source thread A then another message id': variant(
+        { providerChannelId: `${channel};messageid=1764500000100` },
+        { channelId: `${channel};messageid=1764500000100;messageid=1764500000200` }
+      ),
+    }
+
+    try {
+      const inThreadResponse = await post(pressInThread)
+      expect(inThreadResponse.status).toBe(200)
+      expect(onProviderWorkflowResult).toHaveBeenLastCalledWith(
+        pressInThread,
+        expect.objectContaining({
+          caller: 'channel-reader',
+          channelType: 'teams',
+          channelId: `${channel};messageid=1764500000100`,
+          sender: 'teams-user-1',
+        })
+      )
+
+      const onRootCardResponse = await post(pressOnRootCard)
+      expect(onRootCardResponse.status).toBe(200)
+      expect(onProviderWorkflowResult).toHaveBeenLastCalledWith(
+        pressOnRootCard,
+        expect.objectContaining({ caller: 'channel-reader' })
+      )
+
+      const suffixedPairResponse = await post(suffixedPair)
+      expect(suffixedPairResponse.status).toBe(200)
+      expect(onProviderWorkflowResult).toHaveBeenLastCalledWith(
+        suffixedPair,
+        expect.objectContaining({ caller: 'channel-reader' })
+      )
+
+      // The run-read scope key keeps the thread suffix: the route does not strip it.
+      const handledSources = onProviderWorkflowResult.mock.calls.map(
+        call => (call as unknown as [ResultRequestBody])[0].source.channelId
+      )
+      expect(handledSources).toEqual([
+        `${channel};messageid=1764500000100`,
+        `${channel};messageid=1764500000200`,
+        `${channel};messageid=1764500000100`,
+      ])
+
+      const refused: Record<string, { status: number; body: unknown }> = {}
+      for (const [row, body] of Object.entries(refusedRows)) {
+        const response = await post(body)
+        refused[row] = { status: response.status, body: await response.json() }
+      }
+      expect(refused).toEqual(
+        Object.fromEntries(
+          Object.keys(refusedRows).map(row => [
+            row,
+            { status: 403, body: { success: false, error: 'Provider identity/source mismatch' } },
+          ])
+        )
+      )
+      // Witness: the handler ran for the three admitted requests and for none of the refused ones.
       expect(onProviderWorkflowResult).toHaveBeenCalledTimes(3)
     } finally {
       await server.stop()

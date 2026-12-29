@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import * as api from '../../lib/api'
 import { WorkflowRunModal } from '../WorkflowRunModal'
 import type { InputContractProperties } from '../WorkflowRunModal/types'
@@ -191,39 +191,48 @@ describe('WorkflowRunModal — error handling', () => {
     expect(onStarted).not.toHaveBeenCalled()
   })
 
-  it('test_workflowRunModal_oldControlApiRequiresUserSessionError_mapsToOperatorMessage', async () => {
-    vi.mocked(api.triggerWorkflow).mockRejectedValue(
-      new Error('403 Forbidden - {"error":"on_demand_approval_requires_user_session"}')
-    )
+  describe('runtime not ready', () => {
+    const NOTICE =
+      'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.'
+    const DETAIL =
+      'Workflow runtime MCP server "report-web-search" is not ready yet. Retry when the workflow infrastructure is ready.'
 
-    render(
-      <WorkflowRunModal name={NAME} namespace={NAMESPACE} onClose={vi.fn()} onStarted={vi.fn()} />
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: /^run as operator$/i }))
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        'This cluster is still running an older Control API that blocks operator runs for approval-gated workflows. Redeploy control-api and retry.'
-      )
+    afterEach(() => {
+      vi.unstubAllGlobals()
     })
-  })
 
-  it('test_workflowRunModal_runtimeNotReadyError_mapsToRetryMessage', async () => {
-    vi.mocked(api.triggerWorkflow).mockRejectedValue(
-      new Error('409 Conflict - {"error":"workflow_runtime_not_ready"}')
-    )
-
-    render(
-      <WorkflowRunModal name={NAME} namespace={NAMESPACE} onClose={vi.fn()} onStarted={vi.fn()} />
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: /^run as operator$/i }))
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.'
+    async function runRefusedWith(body: Record<string, unknown>) {
+      const actual = await vi.importActual<typeof api>('../../lib/api')
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          async () => new Response(JSON.stringify(body), { status: 409, statusText: 'Conflict' })
+        )
       )
+      vi.mocked(api.triggerWorkflow).mockImplementationOnce(actual.triggerWorkflow)
+      render(
+        <WorkflowRunModal name={NAME} namespace={NAMESPACE} onClose={vi.fn()} onStarted={vi.fn()} />
+      )
+      fireEvent.click(screen.getByRole('button', { name: /^run as operator$/i }))
+      return screen.findByRole('alert')
+    }
+
+    it('test_workflowRunModal_runtimeNotReady_showsNoticeAndServerDetail', async () => {
+      const alert = await runRefusedWith({
+        error: 'workflow_runtime_not_ready',
+        reason: 'mcpserver_not_ready',
+        message: DETAIL,
+      })
+      expect(alert).toHaveTextContent(NOTICE)
+      expect(within(alert).getByText(DETAIL)).toBeInTheDocument()
+    })
+
+    it('test_workflowRunModal_runtimeNotReadyWithoutMessage_showsOnlyNotice', async () => {
+      const alert = await runRefusedWith({
+        error: 'workflow_runtime_not_ready',
+        reason: 'mcpserver_not_ready',
+      })
+      expect(alert.textContent).toBe(NOTICE)
     })
   })
 

@@ -6,6 +6,7 @@ import { initDb, withTransaction } from '../src/db.js'
 import {
   PR1_MIGRATION_VERSIONS,
   PR2_MIGRATION_VERSIONS,
+  RUNNER_MIGRATION_VERSIONS,
 } from '../src/migrations/migrationRunner.js'
 import {
   PR1_ONLINE_INDEX_PLAN,
@@ -71,7 +72,10 @@ const ALLOWED_BLOCKING_LOCKS = [
  * alone. 0163 swaps the Slack approval-medium index atomically with its
  * identity backfill, and adds the case-insensitive email index. 0165 adds the
  * index on users.email_set_at. 0166 retires the link sessions that share a code
- * and builds its unique index in the same commit.
+ * and builds its unique index in the same commit. 0169 ends the unfinished
+ * Telegram verifications and builds its unique index in the same commit. 0170
+ * rebuilds the active approval-medium account indexes for the Teams /
+ * other-media predicates in the same commit.
  */
 const ALLOWED_POST_PR1_INDEX_LOCKS = [
   {
@@ -101,6 +105,20 @@ const ALLOWED_POST_PR1_INDEX_LOCKS = [
     mode: 'ShareLock',
     reason:
       'SHARE lets reads go on and blocks every write of the previous image to the table until COMMIT, for the build of idx_wamc_unconsumed_link_code',
+  },
+  {
+    versions: '0169_workflow_approval_link_code_limits',
+    relname: 'workflow_approval_medium_challenges',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN issuing_host_ref until COMMIT, so the build of idx_wamc_unconsumed_provider_event_code adds no blocking',
+  },
+  {
+    versions: '0170_workflow_approval_medium_directory_user_id',
+    relname: 'workflow_approval_medium_accounts',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN provider_directory_user_id until COMMIT, so the rebuilt active account indexes add no blocking',
   },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
@@ -589,12 +607,12 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     expect(relations.rows).toEqual([])
   })
 
-  it('adds the eight PR2 constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
+  it('adds the ten planned constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
     const planned = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => ({
       table: entry.table,
       constraint: entry.constraint,
     }))
-    expect(planned).toHaveLength(8)
+    expect(planned).toHaveLength(10)
     // Liveness: the runner validated every planned constraint once, in order,
     // after the PR1 receipts.
     expect(fresh.pr2Validations.map(({ table, constraint }) => ({ table, constraint }))).toEqual(
@@ -626,10 +644,16 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
 
     // Each version's validations come before its receipt, and after the
     // receipt of the version before it.
-    for (const [index, version] of PR2_MIGRATION_VERSIONS.entries()) {
+    const versionsAfterPr1 = RUNNER_MIGRATION_VERSIONS.slice(PR1_MIGRATION_VERSIONS.length)
+    expect(versionsAfterPr1).toEqual(
+      expect.arrayContaining(
+        PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => entry.migrationVersion)
+      )
+    )
+    for (const [index, version] of versionsAfterPr1.entries()) {
       const receipt = fresh.pr2Events.indexOf(`receipt:${version}`)
       expect(receipt, version).toBeGreaterThanOrEqual(0)
-      const previous = index > 0 ? PR2_MIGRATION_VERSIONS[index - 1] : undefined
+      const previous = index > 0 ? versionsAfterPr1[index - 1] : undefined
       const after = previous ? fresh.pr2Events.indexOf(`receipt:${previous}`) : -1
       const ownValidations = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.filter(
         entry => entry.migrationVersion === version
@@ -638,7 +662,7 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     }
   })
 
-  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165 and 0166 list', async () => {
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165, 0166, 0169 and 0170 list', async () => {
     // Liveness: the transactions after PR1 were recorded, including 0151's own
     // table and the in-transaction index on it, which the pattern below must see.
     const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')

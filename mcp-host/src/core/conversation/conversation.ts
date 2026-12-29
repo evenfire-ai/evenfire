@@ -292,10 +292,11 @@ export class ConversationManager {
     traceContext: TraceContextV1 | null = null,
     /**
      * Server-authoritative auto-title (spec 15), already redacted + truncated by
-     * the caller (TaskExecutor, which owns the secret list). Only supplied on
-     * turn 1. Applied with `??=` so it never clobbers a title already set (a
-     * future rename); `persistTurnStart` gates the durable COALESCE write on the
-     * durable `turnNumber === 1`, so an out-of-turn value is harmless.
+     * the caller (TaskExecutor, which owns the secret list). Supplied on turn 1,
+     * or on a later external-channel turn while the conversation has no title.
+     * Applied with `??=` so it never clobbers a title already set (a rename);
+     * `persistTurnStart` passes it to the durable write on any turn, where the
+     * dispatcher's COALESCE keeps a title that is already stored.
      */
     autoTitle?: string
   ): Promise<Turn> {
@@ -327,8 +328,13 @@ export class ConversationManager {
     const appliedAutoTitle = conversation.title == null ? autoTitle : undefined
     if (appliedAutoTitle !== undefined) conversation.title = appliedAutoTitle
 
+    // Number after the last turn, not by count: stored histories can skip a
+    // number, and a cold-loaded idle session's store counter resumes at the
+    // highest stored number + 1. For stored turns {1, 2, 4} a count gives 4,
+    // which the previous turn already holds, while the store writes the new
+    // turn at 5.
     const turn: Turn = {
-      number: conversation.turns.length + 1,
+      number: (conversation.turns.at(-1)?.number ?? 0) + 1,
       user_input: userInput,
       tool_calls: [],
       started_at: new Date(),
@@ -346,7 +352,7 @@ export class ConversationManager {
       conversation.state = ConversationState.Idle
       conversation.activeTaskId = undefined
       conversation.traceContext = previousTraceContext
-      // Roll back the auto-title too, so a failed turn-1 write leaves no RAM
+      // Roll back the auto-title too, so a failed write of a turn that applied a title leaves no RAM
       // title that SQLite never persisted (would break dual-store parity).
       conversation.title = previousTitle
       conversation.updated_at = new Date()
@@ -505,7 +511,19 @@ export class ConversationManager {
   }
 
   /**
-   * Mark the current turn as cancelled by the user.
+   * Mark the open turn of the cancelled task as cancelled by the user.
+   *
+   * Acts only on an open turn (Processing or AwaitingApproval) whose
+   * `activeTaskId` is `taskId`. Any other cancel is late or early for this
+   * conversation: it is skipped and logged, and changes nothing in RAM or in
+   * the store. Two such cancels happen:
+   *   - the second cancel after approve then Stop: the cancel subscriber
+   *     already cancelled the turn, and the resume started by the approval
+   *     then unwinds into its own cancel. By then the conversation is idle, or
+   *     a follow-up task owns a new turn.
+   *   - a cancel before a linked-channel turn starts: the task is cancelled
+   *     after the session is resolved but before `startTurn`, so the open
+   *     turn, if any, is not this task's.
    *
    * Unlike failTurn, this sets a synthetic assistant response on the turn
    * so that buildMessageHistory emits a clean user↔assistant alternation —
@@ -518,7 +536,17 @@ export class ConversationManager {
    *
    * Transitions: Processing | AwaitingApproval → Idle
    */
-  cancelTurn(conversation: Conversation): void {
+  cancelTurn(conversation: Conversation, taskId: string): void {
+    if (conversation.state === ConversationState.Idle || conversation.activeTaskId !== taskId) {
+      logger.info(
+        { taskId, ownerTaskId: conversation.activeTaskId ?? null, state: conversation.state },
+        'Cancel skipped: no open turn of this task'
+      )
+      return
+    }
+    // Read before the clear below: the cancel write deletes this approval's
+    // stored row in the same transaction as the cancel message.
+    const pendingRequestId = conversation.pending_approval?.request_id
     conversation.state = ConversationState.Idle
     conversation.pending_approval = undefined
     conversation.activeTaskId = undefined // D.1 — turn done, no task in flight
@@ -529,21 +557,30 @@ export class ConversationManager {
       currentTurn.response = '[Task cancelled by user before completion]'
       currentTurn.completed_at = new Date()
     }
-    void this.store.persistTurnCancel(conversation)
+    // Nothing awaits this write, so a failure is logged here with its ids.
+    void Promise.resolve(this.store.persistTurnCancel(conversation, pendingRequestId)).catch(
+      err => {
+        logger.error(
+          { err, taskId, sessionId: conversation.id, requestId: pendingRequestId },
+          'Failed to save a cancelled turn'
+        )
+      }
+    )
   }
 
   /**
    * Session-key variant of cancelTurn, used by the AgentStateMachine cancel
-   * subscriber which only holds sessionKey (not Conversation).
+   * subscriber which only holds sessionKey (not Conversation). Forwards
+   * `taskId`, so it too ends only that task's open turn.
    * No-op for unknown session keys.
    *
    * Stays sync: the cancel subscriber is invoked synchronously by the
    * lifecycle EventEmitter and must not introduce async hops (see I11).
    */
-  cancelTurnBySessionKey(sessionKey: string): void {
+  cancelTurnBySessionKey(sessionKey: string, taskId: string): void {
     const conv = this.store.get(sessionKey)
     if (!conv) return
-    this.cancelTurn(conv)
+    this.cancelTurn(conv, taskId)
   }
 
   /**
@@ -765,7 +802,23 @@ export class ConversationManager {
   }
 
   /**
-   * Clear pending approval on cancel-during-waiting_approval path (spec §4.4, §5.3).
+   * Saves the denial list alone, for a denied helper card. The turn that owns
+   * the helper is still running, so unlike `deny` this keeps the active task
+   * id, the trace context and the pending approval. Rejects when the write
+   * fails.
+   */
+  async persistDenials(conversation: Conversation): Promise<void> {
+    await this.store.persistDeniedTools(conversation)
+  }
+
+  /**
+   * Clear a pending approval and release the turn lock (spec §4.4, §5.3).
+   *
+   * No production path calls this. A cancel during waiting_approval deletes the
+   * approval's stored row through `cancelTurn`, in the same write as the cancel
+   * message. The method remains for the tests that use it as their cancel step;
+   * its removal is tracked.
+   *
    * Distinct from deny() — does NOT append assistant/user messages to history and
    * does NOT require the conversation to be in AwaitingApproval state.
    * The task is being cancelled, not denied; conversation state should reflect a
@@ -842,7 +895,7 @@ export class ConversationManager {
   /**
    * Spec 15 Fase B — overwrite the session title from an explicit user rename
    * and write it through to the durable `sessions.title` column. Unlike the
-   * auto-title (`??=` on turn 1), a rename always wins. Caller
+   * auto-title (`??=`, applied only while no title is set), a rename always wins. Caller
    * (`applySessionTitle`) has already sanitized + validated `title`. Does NOT
    * bump `updated_at`: a rename must not reorder the catalog (mirrors
    * `setModelSelection`).

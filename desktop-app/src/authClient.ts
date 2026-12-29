@@ -425,12 +425,6 @@ export class AuthClient {
     return requestJson<DesktopReleasePolicy>('GET', url('/api/v1/desktop/release'), { token })
   }
 
-  async googleLogin(idToken: string): Promise<LoginResult> {
-    return requestJson<LoginResult>('POST', url('/api/v1/auth/google'), {
-      body: { idToken },
-    })
-  }
-
   async passwordLogin(email: string, password: string): Promise<LoginResult> {
     try {
       return await requestJson<LoginResult>('POST', url('/api/v1/auth/password-login'), {

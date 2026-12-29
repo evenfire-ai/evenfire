@@ -5,6 +5,8 @@ import { communicationChannelRefOf } from '../session/types'
 
 export type ExternalChannelType = 'telegram' | 'slack' | 'teams'
 
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export function isExternalChannelType(
   channelType: string | null | undefined
 ): channelType is ExternalChannelType {
@@ -13,8 +15,9 @@ export function isExternalChannelType(
 
 /**
  * Minimal allowlisted `ProviderIdentity` persisted on approvals, tasks, and
- * pending results (`X11`). Strips volatile per-delivery fields (`providerEventId`)
- * and any unexpected caller-supplied keys.
+ * pending results. Keeps the Teams object id when it is a GUID, strips
+ * volatile per-delivery fields (`providerEventId`, `serviceUrl`) and any
+ * unexpected caller-supplied keys.
  */
 export function allowlistProviderIdentity(
   identity: ProviderIdentity | undefined | null
@@ -47,9 +50,16 @@ export function allowlistProviderIdentity(
     }
   }
 
+  const providerDirectoryUserId =
+    typeof identity.providerDirectoryUserId === 'string' &&
+    GUID_RE.test(identity.providerDirectoryUserId)
+      ? identity.providerDirectoryUserId
+      : undefined
+
   return {
     medium: identity.medium,
     providerUserId,
+    ...(providerDirectoryUserId !== undefined ? { providerDirectoryUserId } : {}),
     ...(identity.providerWorkspaceId !== undefined
       ? { providerWorkspaceId: identity.providerWorkspaceId }
       : {}),
@@ -96,11 +106,13 @@ const LOOKUP_PERMISSION_MISSING = 'lookup_permission_missing'
  * Each broker code is bound to the exact HTTP status control-api emits it with.
  * Splits `404 medium_account_not_found` (`account_unresolved`, workspace-wide)
  * from `403 communication_channel_access_denied` (`channel_access_denied`,
- * single-channel), and reports `403 lookup_permission_missing` (the Slack app
- * lacks the `users:read.email` scope) as `configuration`, a failure that lasts
- * until the app is reinstalled. Everything else (5xx, timeouts, unrecognized
- * codes) is `'error'`. Callers treat `configuration` exactly as they treat
- * `'error'`; only the log line differs (`logResolveFailure`).
+ * single-channel). An administrator's exclusion, which covers a whole workspace
+ * or more, is also answered with that `403` and handled as single-channel. It
+ * reports `403 lookup_permission_missing` (the Slack app lacks the
+ * `users:read.email` scope) as `configuration`, a failure that lasts until the
+ * app is reinstalled. Everything else (5xx, timeouts, unrecognized codes) is
+ * `'error'`. Callers treat `configuration` exactly as they treat `'error'`; only
+ * the log line differs (`logResolveFailure`).
  */
 export function classifyAuthorizationFailureDetailed(error: unknown): DetailedAuthorizationFailure {
   if (error instanceof WorkflowBrokerRequestError && error.code) {

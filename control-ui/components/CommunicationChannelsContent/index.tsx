@@ -101,6 +101,7 @@ export function CommunicationChannelsContent({
           onCreateChannel={() => router.push(CONTROL_ROUTES.externalChannels.new({ provider }))}
           onCopyChannel={copyChannel}
           onOpenChannel={name => router.push(CONTROL_ROUTES.externalChannels.edit(name))}
+          onOpenRefusals={name => router.push(CONTROL_ROUTES.externalChannels.refusals(name))}
         />
       </DashboardLayout>
     </AuthGate>

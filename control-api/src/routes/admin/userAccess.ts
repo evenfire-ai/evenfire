@@ -63,6 +63,7 @@ export function registerAdminUserAccessRoutes(router: Router, gateway: K8sGatewa
   registerAdminAgentGrantRoutes(router, gateway, {
     path: '/admin/users/:userId/agents',
     idParameter: 'userId',
+    subjectList: 'userIds',
     getCurrent: getUserAgents,
     replace: setUserAgents,
   })

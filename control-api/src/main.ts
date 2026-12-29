@@ -403,9 +403,10 @@ async function main(): Promise<void> {
   stopPr2RuntimeEvidence = startControlApiPr2RuntimeEvidence()
   logger.info({ event: 'control_api_running' }, 'Control API running')
 
-  // Report Slack channels that share a workspace without all replying only when
-  // mentioned. Log only, and not awaited: it calls Slack once per channel and
-  // must not hold up the listener. It never rejects.
+  // Report External channels that use the same Slack app, and Slack channels
+  // whose stored workspace id differs from their bot token's workspace. Log
+  // only, and not awaited: it calls Slack once per Slack channel and must not
+  // hold up the listener. It never rejects.
   void runSlackSharedWorkspaceStartupCheck(gateway)
 
   // Hosted member-registration self-enrollment (spec §8.4): degrade, never

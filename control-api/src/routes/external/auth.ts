@@ -24,7 +24,6 @@ import { authenticateExternalUserSession } from '../../services/auth/externalSes
 import { renewExternalUserSession } from '../../services/auth/externalSessionAuthentication.js'
 import {
   exchangeLegacyExternalUserSession,
-  issueExternalUserSession,
   selectExternalSessionRepresentation,
 } from '../../services/auth/externalSessionIssuance.js'
 import { authenticatePasswordAndIssueSession } from '../../services/auth/passwordSessionAuthentication.js'
@@ -41,10 +40,8 @@ import {
 import {
   getTeamAgents,
   getUserAgents,
-  googleLoginData,
   requestProfilePasswordReset,
 } from '../../services/directory/index.js'
-import { GoogleIdentityRejectedError, verifyGoogleIdToken } from '../../utils/auth/googleAuth.js'
 import {
   SANDBOX_UI_RPC_HOST_REF,
   classifyRpcTokenDenial,
@@ -60,8 +57,8 @@ const PASSWORD_RESET_RATE_LIMIT_PER_MINUTE = 5
 /**
  * What an external client says about its session format: its version (header
  * or body) and its requested contract. Session authentication reads it, and
- * password login, Google login and Desktop sign-in redeem select the session
- * representation they issue from it.
+ * password login and Desktop sign-in redeem select the session representation
+ * they issue from it.
  */
 export function externalSessionClient(req: {
   body?: unknown
@@ -178,66 +175,6 @@ async function requireLegacyRpcSessionRateLimitContext(
 
 export function createExternalAuthRouter(gateway: K8sGateway): Router {
   const router = Router()
-
-  router.post('/external/auth/google-login', async (req, res, next) => {
-    try {
-      const idToken = String(req.body?.idToken || '').trim()
-      if (!idToken) return res.status(400).json({ error: 'idToken is required' })
-      let google: Awaited<ReturnType<typeof verifyGoogleIdToken>>
-      try {
-        google = await verifyGoogleIdToken(idToken)
-      } catch (error) {
-        // Only the verifier's own identity rejections are a client-facing
-        // credential failure. Library verification errors arrive as the
-        // verifier's GoogleTokenVerificationError (fixed message, no token or
-        // payload) and keep the sanitized 500 path through the outer catch.
-        if (error instanceof GoogleIdentityRejectedError) {
-          return res.status(401).json({ error: 'Unauthorized' })
-        }
-        throw error
-      }
-      const policy = await resolveEffectiveUserAccessPolicy()
-      const login = await googleLoginData({
-        email: google.email,
-        name: google.name,
-        picture: google.picture,
-      })
-      if ('error' in login) return res.status(401).json({ error: 'Unauthorized' })
-      const role = login.membership.role
-      const selection = selectExternalSessionRepresentation(externalSessionClient(req), policy)
-      if (selection.status !== 'selected') {
-        return res.status(426).json({ error: 'upgrade_required' })
-      }
-      const issued = await issueExternalUserSession(
-        {
-          contract: selection.contract,
-          userId: login.user.id,
-          email: google.email,
-          teamId: login.membership.team_id || null,
-          role,
-          authGeneration: login.authGeneration,
-          authenticationMethods: ['google'],
-        },
-        { policy }
-      )
-      return res.status(200).json({
-        token: issued.token,
-        sessionContract: issued.contract,
-        me: {
-          id: login.user.id,
-          email: google.email,
-          name: login.user.name,
-          picture: login.user.picture,
-          teamId: login.membership.team_id,
-          teamName: login.membership.team_name,
-          role,
-        },
-        isNewUser: login.isNewUser,
-      })
-    } catch (error) {
-      return next(error)
-    }
-  })
 
   router.post(
     '/external/auth/password-login',

@@ -49,6 +49,7 @@ import type {
 export const CHANNEL_ATTACHMENT_META_MAX_ENCODED_BYTES = 8_192 // 8 KiB
 const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/
 const EXTERNAL_CHANNELS = new Set(['telegram', 'slack', 'teams'])
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /**
  * Tracks admitted in-flight `/v1/runtime/channel-attachments/ingest` streams
@@ -121,6 +122,20 @@ function parseProviderIdentity(
   if (raw.providerEventId !== undefined && typeof raw.providerEventId !== 'string') {
     return null
   }
+  if (
+    raw.providerDirectoryUserId !== undefined &&
+    raw.providerDirectoryUserId !== null &&
+    (typeof raw.providerDirectoryUserId !== 'string' || !GUID_RE.test(raw.providerDirectoryUserId))
+  ) {
+    return null
+  }
+  if (
+    raw.serviceUrl !== undefined &&
+    raw.serviceUrl !== null &&
+    typeof raw.serviceUrl !== 'string'
+  ) {
+    return null
+  }
 
   let providerTarget: ProviderIdentity['providerTarget']
   if (raw.providerTarget !== undefined) {
@@ -149,6 +164,9 @@ function parseProviderIdentity(
   return {
     medium: expectedChannelType,
     providerUserId: raw.providerUserId,
+    ...(typeof raw.providerDirectoryUserId === 'string'
+      ? { providerDirectoryUserId: raw.providerDirectoryUserId }
+      : {}),
     ...(raw.providerWorkspaceId !== undefined
       ? { providerWorkspaceId: raw.providerWorkspaceId }
       : {}),
@@ -157,6 +175,7 @@ function parseProviderIdentity(
       ? { providerChannelType: raw.providerChannelType }
       : {}),
     ...(raw.providerEventId !== undefined ? { providerEventId: raw.providerEventId } : {}),
+    ...(typeof raw.serviceUrl === 'string' ? { serviceUrl: raw.serviceUrl } : {}),
     ...(providerTarget !== undefined ? { providerTarget } : {}),
   }
 }

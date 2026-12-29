@@ -14,7 +14,6 @@ type Config = {
   port: number
   jsonBodyLimit: string
   corsOrigin: string[] | '*'
-  googleClientId: string
   controlApiBaseUrl: string
   controlApiServiceToken: string
   controlApiServiceName: string
@@ -188,10 +187,6 @@ export const config: Config = {
   jsonBodyLimit: process.env.EXTERNAL_REST_API_JSON_BODY_LIMIT || '1mb',
   corsOrigin: parseCorsOrigin(
     requiredOrDevDefault('EXTERNAL_REST_API_CORS_ORIGIN', 'http://localhost:3001')
-  ),
-  googleClientId: requiredOrDevDefault(
-    'EXTERNAL_REST_API_GOOGLE_CLIENT_ID',
-    'dev-google-client-id'
   ),
   controlApiBaseUrl: requiredOrDevDefault(
     'EXTERNAL_REST_API_CONTROL_API_BASE_URL',

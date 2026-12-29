@@ -77,6 +77,7 @@ export function projectGfsApproval(approval: PendingApproval): PendingApproval {
     ...(approval.authorization_scope ? { authorization_scope: approval.authorization_scope } : {}),
     ...(approval.mcpServerName ? { mcpServerName: approval.mcpServerName } : {}),
     ...(approval.reask ? { reask: approval.reask } : {}),
+    ...(approval.gate_cause ? { gate_cause: approval.gate_cause } : {}),
     ...(approval.shellCard ? { shellCard: approval.shellCard } : {}),
   }
 }

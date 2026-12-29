@@ -14,6 +14,7 @@ import { createExternalWorkflowApprovalMediumsRouter } from '../src/routes/exter
 import { createMcpHostPluginWorkloadSdkRoutes } from '../src/routes/mcp-host/plugin-workload-sdk.routes.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { createUserSession } from '../src/services/auth/userSessionService.js'
+import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
 import { enqueuePluginWorkloadSdkNotification } from '../src/services/notificationEmitter.js'
 import { listNotificationStreamEventsForUser } from '../src/services/notificationStreamService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -330,6 +331,7 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
         providerChannelId: conv,
         communicationChannelRef: CODE_REF,
       },
+      adapter: slackChannelMediumAdapter,
     })
     if (!confirmed.ok) throw new Error(`code link failed: ${confirmed.error}`)
     const target = await resolveSlackCommunicationChannelTarget({
@@ -420,6 +422,12 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
   function profileApp() {
     const app = express()
     app.use(express.json())
+    app.use((req, _res, next) => {
+      ;(req as unknown as { adminAuth: { sub: string } }).adminAuth = {
+        sub: 'administrator-fixture',
+      }
+      next()
+    })
     app.use(createAdminUsersRouter(gateway))
     app.use(createExternalWorkflowApprovalMediumsRouter(gateway))
     app.use(createExternalNotificationsRouter())

@@ -46,10 +46,3 @@ export type StepStatus = {
 }
 
 export type WorkloadStatus = { id: string; ready: boolean; replicas?: number }
-
-export type FailureAnalysis = {
-  type: 'infra' | 'config' | 'timeout' | 'dependency' | 'auth' | 'validation' | 'unknown'
-  title: string
-  suggestion: string
-  debugHint?: string
-}

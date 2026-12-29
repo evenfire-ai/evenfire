@@ -1,7 +1,13 @@
 import { config } from '../config.js'
-import { type DbClient, withTransaction } from '../db.js'
+import { type DbClient, pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { type McpHostControlClaims, getMcpHostCallerKey } from '../utils/auth/mcpHostJwtToken.js'
+import { readCommunicationChannelOwner } from './communicationChannelReader.js'
+import { recheckEmailLinkIfDue } from './externalChannelEmailLinkRecheck.js'
+import {
+  type ExternalChannelMediumAdapter,
+  externalChannelMediumAdapterFor,
+} from './externalChannelMediumAdapters.js'
 import { enqueueWorkflowApprovalTraceProjection } from './tracing/workflowApprovalTraceProjector.js'
 import {
   ApprovalConsumeError,
@@ -13,8 +19,9 @@ import {
 import { normalizeMediumIdentity } from './workflowApprovalMediumIdentityService.js'
 import {
   type OperationalMediumIdentityInput,
+  deriveDecisionChannelRef,
   findVerifiedOperationalMediumAccount,
-  matchSlackButtonDecisionIdentity,
+  matchButtonDecisionIdentity,
   normalizeTelegramProviderChannelType,
 } from './workflowApprovalMediumOperationalIdentityService.js'
 import { verifyTelegramOperationalChannelBinding } from './workflowApprovalTelegramChannelGateService.js'
@@ -24,6 +31,9 @@ export type ProviderApprovalDecisionInput = {
   approvalRequestId: string
   mediumIdentity: OperationalMediumIdentityInput
   providerEventId: string
+  // Service address of the Teams activity the decision came from, as the route
+  // parsed it. Null for the other media and for a reader that does not send it.
+  serviceUrl: string | null
   decision: 'approve' | 'deny'
   caller: McpHostControlClaims
   gateway?: K8sGateway
@@ -206,6 +216,57 @@ function providerDecisionCallerKey(caller: McpHostControlClaims): string {
   return getMcpHostCallerKey(caller)
 }
 
+/**
+ * Checks the clicker's email link with the provider again when it is due, before
+ * the decision transaction opens. The channel is the one the decision is matched
+ * with, and it is read only for a due link. A decision that names no channel or
+ * another channel than the bound one, or whose channel is missing or owned by a
+ * Host the caller does not name, is left to the match, which decides it as before.
+ */
+async function recheckDecisionEmailLink(params: {
+  input: ProviderApprovalDecisionInput
+  gateway: K8sGateway
+  identity: ReturnType<typeof normalizeMediumIdentity>
+  adapter: ExternalChannelMediumAdapter
+  channelAlias: string | null
+  directChannelRef: string | null
+}): Promise<void> {
+  const { input, gateway, identity, adapter } = params
+  const key = adapter.identityKey({
+    providerWorkspaceId: identity.providerWorkspaceId,
+    providerUserId: identity.providerUserId,
+    providerDirectoryUserId: identity.providerDirectoryUserId,
+  })
+  if (!key) return
+  let owner = ''
+  await recheckEmailLinkIfDue({
+    adapter,
+    key,
+    resolveChannel: async () => {
+      const ref = await deriveDecisionChannelRef({
+        db: pool,
+        approvalRequestId: input.approvalRequestId,
+        providerUserId: identity.providerUserId,
+        providerWorkspaceId: identity.providerWorkspaceId,
+        providerChannelId: identity.providerChannelId,
+        channelAlias: params.channelAlias,
+        directChannelRef: params.directChannelRef,
+        adapter,
+      })
+      if (!ref) return null
+      const read = await readCommunicationChannelOwner({ gateway, communicationChannelRef: ref })
+      if (read.kind !== 'owner') return null
+      owner = read.owner
+      const [namespace, name] = ref.split('/')
+      return { hostRef: owner, namespace, name, ref }
+    },
+    gateway,
+    ownsChannel: async () => (input.caller.hostRefs ?? []).includes(owner),
+    conversationId: identity.providerChannelId,
+    serviceUrl: input.serviceUrl,
+  })
+}
+
 export async function recordProviderApprovalDecision(
   input: ProviderApprovalDecisionInput
 ): Promise<ProviderApprovalDecisionResult> {
@@ -297,6 +358,24 @@ export async function recordProviderApprovalDecision(
     }
   }
 
+  const providerTarget = input.mediumIdentity.providerTarget
+  const directChannelRef =
+    providerTarget?.communicationChannelNamespace && providerTarget?.communicationChannelName
+      ? `${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}`
+      : null
+  const channelAlias = providerTarget?.communicationChannelAlias?.trim() || null
+  const adapter = externalChannelMediumAdapterFor(identity.medium)
+  if (adapter && input.gateway) {
+    await recheckDecisionEmailLink({
+      input,
+      gateway: input.gateway,
+      identity,
+      adapter,
+      channelAlias,
+      directChannelRef,
+    })
+  }
+
   const result = await withTransaction<ProviderApprovalDecisionResult>(async db => {
     const eventState = await reserveProviderEvent({
       db,
@@ -316,41 +395,45 @@ export async function recordProviderApprovalDecision(
     }
 
     const eventRef = { db, medium: identity.medium, providerEventId }
-    // A Slack button (alias only, no direct ref) for a request whose
-    // binding carries its CommunicationChannel ref is matched through the
-    // clicker's identity; every other decision keeps the account-row match.
-    const providerTarget = input.mediumIdentity.providerTarget
-    const slackButtonAlias =
-      identity.medium === 'slack' &&
-      !(providerTarget?.communicationChannelNamespace && providerTarget?.communicationChannelName)
-        ? providerTarget?.communicationChannelAlias?.trim() || null
-        : null
-    const slackMatch = slackButtonAlias
-      ? await matchSlackButtonDecisionIdentity({
+    // A button decision whose request binding carries its CommunicationChannel
+    // ref is matched through the clicker's identity: Slack for an alias without
+    // a direct ref, Teams for an alias or a direct ref. Every other decision
+    // keeps the account-row match.
+    const usesIdentityMatch =
+      adapter !== null &&
+      (adapter.directRefDecisionByRow
+        ? channelAlias !== null && directChannelRef === null
+        : channelAlias !== null || directChannelRef !== null)
+    const buttonMatch = usesIdentityMatch
+      ? await matchButtonDecisionIdentity({
           db,
           approvalRequestId: input.approvalRequestId,
           providerUserId: identity.providerUserId,
           providerWorkspaceId: identity.providerWorkspaceId,
-          channelAlias: slackButtonAlias,
+          providerDirectoryUserId: identity.providerDirectoryUserId,
+          channelAlias,
+          directChannelRef,
           gateway: input.gateway,
           lockIdentity: true,
           allowedHostRefs: input.caller.hostRefs ?? [],
+          adapter,
         })
       : ({ status: 'not_applicable' } as const)
-    if (slackMatch.status === 'refused') {
+    if (buttonMatch.status === 'refused') {
       await markProviderEvent({ ...eventRef, result: 'unverified_medium' })
       return { ok: false, status: 403, error: 'medium_identity_not_verified' }
     }
     const account =
-      slackMatch.status === 'accepted'
-        ? { userId: slackMatch.userId, communicationChannelRef: null }
+      buttonMatch.status === 'accepted'
+        ? { userId: buttonMatch.userId, communicationChannelRef: null }
         : await findVerifiedOperationalMediumAccount(
             {
               ...identity,
               providerChannelType: input.mediumIdentity.providerChannelType,
               providerTarget: input.mediumIdentity.providerTarget,
             },
-            db
+            db,
+            null
           )
     if (!account) {
       await markProviderEvent({ ...eventRef, result: 'unverified_medium' })
