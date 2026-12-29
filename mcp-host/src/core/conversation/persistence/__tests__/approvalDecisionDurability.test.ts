@@ -240,6 +240,14 @@ describe('approval decisions across a restart', () => {
       return handle.worker.db.prepare('SELECT state, active_task_id FROM sessions').get()
     }
 
+    function pendingRequestIds(handle: StoreHandle): string[] {
+      return (
+        handle.worker.db
+          .prepare('SELECT request_id FROM pending_approvals ORDER BY request_id')
+          .all() as Array<{ request_id: string }>
+      ).map(row => row.request_id)
+    }
+
     function cancelMessages(handle: StoreHandle): number {
       return (
         handle.worker.db
@@ -305,9 +313,49 @@ describe('approval decisions across a restart', () => {
       })
 
       expect(cancelMessages(podA)).toBe(0)
+      // The stopped approval's row is gone before any restart; the follow-up's
+      // approval and task id are kept.
+      expect(pendingRequestIds(podA)).toEqual(['req-2'])
       expect(sessionRow(podA)).toEqual({ state: 'awaiting_approval', active_task_id: 'task-next' })
       const podB = await restart(podA)
       expect(await rehydratableRequestIds(podB)).toEqual(['req-2'])
+    })
+
+    it("deletes the stopped approval when the next turn's start write fails too", async () => {
+      const podA = pod()
+      const manager = new ConversationManager(podA.store)
+      const conv = await suspendOn(manager, 'req-1', 'shell_exec')
+      expect(pendingRows(podA)).toBe(1)
+      failCancelBoundary(podA)
+      podA.worker.db.exec(`CREATE TRIGGER fail_next_start BEFORE INSERT ON messages
+        WHEN NEW.content = 'next'
+        BEGIN SELECT RAISE(ABORT, 'injected start failure'); END`)
+      cancelInMemory(conv)
+
+      const cancelOutcome = podA.store.persistTurnCancel(conv, 'req-1').then(
+        () => 'saved',
+        (err: Error) => err.message
+      )
+      const followUp = manager.startTurn(conv, 'next', 'task-next').then(
+        () => 'started',
+        (err: Error) => err.message
+      )
+      expect(await cancelOutcome).toBe('injected cancel failure')
+      expect(await followUp).toBe('injected start failure')
+
+      // Witness: neither write landed, so the stored session still awaits the
+      // stopped approval's task.
+      expect(cancelMessages(podA)).toBe(0)
+      expect(sessionRow(podA)).toEqual({ state: 'awaiting_approval', active_task_id: 'task-req-1' })
+      expect(pendingRequestIds(podA)).toEqual([])
+      const podB = await restart(podA)
+      expect(await rehydratableRequestIds(podB)).toEqual([])
+      // The boot reaper takes a session left awaiting with no live approval.
+      const reaped = await new SqliteColdStartLoader(
+        podB.store
+      ).reapExpiredAwaitingApprovalSessions(Date.now())
+      expect(reaped.map(session => session.sessionKey)).toEqual([SESSION_KEY])
+      expect(sessionRow(podB)).toEqual({ state: 'idle', active_task_id: null })
     })
   })
 })

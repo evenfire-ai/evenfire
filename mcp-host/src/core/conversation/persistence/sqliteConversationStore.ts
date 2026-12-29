@@ -860,7 +860,8 @@ export class SqliteConversationStore implements ConversationStore {
     // A failed write leaves the row and the awaiting state, so a restart would
     // bring back the approval the user stopped. Unless a turn has started since
     // the cancel, the catch consumes the row like a failed decision does (state,
-    // then the row alone). It always rethrows.
+    // then the row alone). After a turn has started it deletes the row alone.
+    // It always rethrows.
     try {
       await this.persistQueue.enqueueSync(
         {
@@ -895,16 +896,29 @@ export class SqliteConversationStore implements ConversationStore {
       )
     } catch (err) {
       // Read before any await. A turn started since the cancel has its start
-      // write queued behind this one, so the fallback would run after it and
-      // clear that turn's task id: skip the fallback. Once that start write
-      // commits it moves the stored session on, and the boot prune deletes the
-      // stale row. If it fails too, the row can come back on restart, as today.
+      // write queued behind this one, so the state fallback would run after it
+      // and clear that turn's task id: skip the state fallback, and delete the
+      // stopped approval's row alone. That delete leaves the new turn's
+      // approval, which has another request id. A restart then does not bring
+      // the stopped approval back, even if the start write fails too: the boot
+      // reaper takes a session left awaiting with no row.
       const noTurnSinceCancel =
         conv.activeTaskId === undefined && conv.state === ConversationState.Idle
       if (pendingRequestId !== undefined && noTurnSinceCancel) {
         // If the store rejects both fallback writes (e.g. a dead worker), the
         // row can still come back on restart, as for a failed decision.
         await this.consumeAfterFailedDecision(conv, pendingRequestId, 'cancel', sessionKey)
+      } else if (pendingRequestId !== undefined) {
+        await this.persistQueue
+          .enqueueSync({ kind: 'delete_pending_approval', requestId: pendingRequestId }, sessionKey)
+          .catch(deleteErr => {
+            // Logged, not thrown: the caller gets the cancel write's error.
+            // The row can then come back on restart, as for a failed decision.
+            logger.error(
+              { err: deleteErr, requestId: pendingRequestId, sessionId: conv.id },
+              'Failed to delete a stopped approval after its cancel write failed'
+            )
+          })
       }
       throw err
     }
