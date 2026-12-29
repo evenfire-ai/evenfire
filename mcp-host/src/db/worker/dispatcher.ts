@@ -400,10 +400,11 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         const chunkReaped = await withBusyRetry(() => {
           const tx = db.transaction(() => {
             // The inverse orphan case is a pending row whose parent session is
-            // no longer awaiting the same task (for example, cancellation made
-            // the session idle but a transient SQLite failure left the delete
-            // behind). Prune those rows in the same transaction as the session
-            // reconciliation so PHASE 2 can only observe a coherent pair.
+            // no longer awaiting the same task (for example, a failed cancel
+            // write whose row delete failed too, followed by a later turn that
+            // moved the session on). Prune those rows in the same transaction
+            // as the session reconciliation so PHASE 2 can only observe a
+            // coherent pair.
             // Hardening: today a prune never changes a catalog projection. It only
             // removes rows of another task, which pendingConnect ignores, and a
             // session left with no row at all is reaped below in this same
@@ -680,9 +681,10 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
 
     case 'persist_turn_boundary':
       // D3 (stateless-agents) — boundary message + session-state flip in ONE
-      // transaction. Mirrors the exact row/counter shape of `insert_message`
-      // plus the state semantics of `update_session_state` so a crash between
-      // the two writes is impossible by construction.
+      // transaction, plus the optional deletion of the pending approval row a
+      // cancel consumes. Mirrors the exact row/counter shape of `insert_message`
+      // plus the state and row-deletion semantics of `update_session_state` so
+      // a crash between the writes is impossible by construction.
       return withBusyRetry(() => {
         const tx = db.transaction(() => {
           s.insertMessage.run({
@@ -728,11 +730,15 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           if (op.activeTaskId === null) {
             s.clearSessionActiveTask.run({ id: op.sessionId })
           }
-          // Auto-title (spec 15) — turn 1 only carries a title. COALESCE inside
-          // the statement makes a retried turn 1 idempotent and preserves a
-          // rename. Run in the SAME transaction as the boundary message.
+          // Auto-title (spec 15) — a turn carries a title only on turn 1 or a
+          // later external-channel turn with no title yet. COALESCE inside the
+          // statement makes a retried turn idempotent and preserves a stored
+          // title or rename. Run in the SAME transaction as the boundary message.
           if (op.title !== undefined) {
             s.setSessionTitleIfAbsent.run({ id: op.sessionId, title: op.title })
+          }
+          if (op.deletePendingRequestId !== undefined) {
+            s.deletePendingApproval.run(op.deletePendingRequestId)
           }
           enqueueCatalogUpsert(s, op.sessionId)
         })
