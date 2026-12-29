@@ -127,6 +127,153 @@ chmod 755 "$BIN/kubectl" "$BIN/docker"
 # The pod of deploy/base; the tenant case below overrides all three.
 export SRC POD_NAMESPACE=fixture-namespace POD_CONTAINER=postgres PATH="$BIN:$PATH"
 
+# ── the restore guide keeps the old volume ─────────────────────────────────
+# Step 2 of the guide, run as written over a stub cluster in which a claim in
+# deletion goes with its last pod, and its volume with it unless that is Retain.
+GUIDE="$ROOT/docs/deploy/control-database-backup.md"
+guide_block() { # <text only this block contains>
+  ruby -e '
+    blocks = File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m)
+    found = blocks.select { |_, body| body.include?(ARGV[1]) }
+    abort("#{found.size} blocks of the guide contain #{ARGV[1]}") unless found.size == 1
+    puts found[0][1].gsub(/^#{found[0][0]}/, "")
+  ' "$GUIDE" "$1"
+}
+KEEP_BLOCK="$(guide_block '"persistentVolumeReclaimPolicy":"Retain"')"
+STOP_BLOCK="$(guide_block '>claim.new')"
+DELETE_BLOCK="$(guide_block 'delete pvc control-postgres-data')"
+RESUME_BLOCK="$(guide_block 'NEW_CLAIM=no')"
+# macOS bash 3.2 reads a paste through a terminal queue of 1024 bytes and can
+# garble a longer block.
+for block in "$KEEP_BLOCK" "$STOP_BLOCK" "$DELETE_BLOCK" "$RESUME_BLOCK"; do
+  [ "${#block}" -le 1000 ] || fail "a block of the restore guide has ${#block} characters: ${block:0:60}"
+done
+
+mkdir "$TMP/cluster-bin"
+cat >"$TMP/cluster-bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# State in $CLUSTER: replicas, pod, claim ("volume=<pv> deleting=<time>") and
+# one file per volume that holds its reclaim policy. stop-<step> fails a step.
+set -euo pipefail
+cd "$CLUSTER"
+echo "$*" >>calls
+[ "$1 $2" = '--context fixture-context' ] || { echo "unexpected kubectl call: $*" >&2; exit 64; }
+shift 2
+[ "$1" != -n ] || shift 2
+stops() { [ ! -e "stop-$1" ] || { echo "Error from server: $1 failed" >&2; exit 1; }; }
+claim_volume() { sed 's/^volume=//; s/ .*//' claim; }
+settle() {
+  local volume
+  [ "$(cat replicas)" != 0 ] || [ -e stop-pod ] || rm -f pod
+  if [ -e claim ] && [ ! -e pod ] && grep -q 'deleting=.' claim; then
+    volume="$(claim_volume)"
+    rm claim
+    [ "$(cat "$volume")" = Retain ] || rm "$volume"
+  fi
+  if [ "$(cat replicas)" = 1 ] && [ ! -e pod ] && [ -e claim ]; then
+    [ -n "$(claim_volume)" ] || { echo Delete >pv-new; echo 'volume=pv-new deleting=' >claim; }
+    : >pod
+  fi
+}
+settle
+case "$*" in
+  'get pvc control-postgres-data '*)
+    if [ ! -e claim ]; then
+      [[ "$*" == *--ignore-not-found* ]] && exit 0
+      echo 'Error from server (NotFound): persistentvolumeclaims "control-postgres-data" not found' >&2
+      exit 1
+    fi
+    case "$*" in
+      *'-o json') printf '{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"control-postgres-data","namespace":"control-plane","uid":"u"},"spec":{"accessModes":["ReadWriteOnce"],"volumeName":"%s"},"status":{"phase":"Bound"}}' "$(claim_volume)" ;;
+      *'jsonpath={.spec.volumeName}') printf '%s' "$(claim_volume)" ;;
+      *) printf '%s' "$(cat claim)" ;;
+    esac
+    ;;
+  'patch pv '*)
+    stops patch
+    [ -e "$3" ] || { echo "Error from server (NotFound): persistentvolumes \"$3\" not found" >&2; exit 1; }
+    [ -e stop-policy ] || echo Retain >"$3"
+    ;;
+  'get pv '*) [ -n "$3" ] && [ -e "$3" ] && printf '%s' "$(cat "$3")" ;;
+  'scale --replicas='*) stops scale; echo "${2#--replicas=}" >replicas; settle ;;
+  'wait --for=delete pod '*) [ ! -e pod ] || { echo 'error: timed out waiting for the condition' >&2; exit 1; } ;;
+  'get pods '*) [ ! -e pod ] || echo pod/control-postgres-0 ;;
+  'delete pvc control-postgres-data --ignore-not-found')
+    [ -e claim ] || exit 0
+    sed -i.bak 's/deleting=$/deleting=now/' claim
+    settle
+    [ ! -e claim ] || { echo 'error: the claim is still in use' >&2; exit 1; }
+    ;;
+  'create -f '*)
+    stops create
+    [ ! -e claim ] || { echo 'Error from server (AlreadyExists)' >&2; exit 1; }
+    ruby -rjson -e '
+      claim = JSON.parse(File.read(ARGV[0]))
+      ok = claim["kind"] == "PersistentVolumeClaim" && claim["metadata"].keys == %w[name namespace] &&
+        claim["spec"] == { "accessModes" => ["ReadWriteOnce"] } && !claim.key?("status")
+      abort("the saved claim is not a new claim: #{claim}") unless ok
+    ' "$OLDPWD/$3"
+    echo 'volume= deleting=' >claim
+    ;;
+  'rollout status '*) [ -e pod ] || { echo 'error: timed out waiting for the condition' >&2; exit 1; } ;;
+  *) echo "unexpected kubectl call: $*" >&2; exit 64 ;;
+esac
+STUB
+chmod 755 "$TMP/cluster-bin/kubectl"
+
+# keep_volume <bound|deleting> <none|patch|policy|scale|pod|create>: the state of the
+# claim at the start, and the step that fails on the first run.
+keep_volume() {
+  local name="restore guide, claim $1, failing step $2" dir="$TMP/guide-$1-$2" first=''
+  mkdir -p "$dir/cluster" "$dir/work"
+  echo 1 >"$dir/cluster/replicas"
+  : >"$dir/cluster/pod"
+  echo Delete >"$dir/cluster/pv-old"
+  echo 'volume=pv-old deleting=' >"$dir/cluster/claim"
+  [ "$1" = bound ] || echo 'volume=pv-old deleting=2026-12-29T10:00:00Z' >"$dir/cluster/claim"
+  if [ "$2" != none ]; then
+    : >"$dir/cluster/stop-$2"
+    # The reader pastes the next blocks all the same, repairs, and starts again.
+    first="$KEEP_BLOCK
+$STOP_BLOCK
+$DELETE_BLOCK
+cp -R \"\$CLUSTER\" ../stopped
+rm \"\$CLUSTER/stop-$2\"
+echo '--- second run ---'"
+  fi
+  (
+    cd "$dir/work"
+    PATH="$TMP/cluster-bin:$PATH" CLUSTER="$dir/cluster" KCTX=fixture-context NS=control-plane \
+      "$BASH" -c "$first
+$KEEP_BLOCK
+$STOP_BLOCK
+$DELETE_BLOCK
+$RESUME_BLOCK
+$STOP_BLOCK
+$DELETE_BLOCK"
+  ) >"$TMP/out" 2>&1 || true # the state below is what counts, not the last status
+  [ "$(cat "$dir/cluster/pv-old" 2>/dev/null)" = Retain ] || fail "$name: the old volume is lost"
+  if [ "$2" != none ] && [ "$2" != create ]; then
+    sed '/^--- second run ---$/,$d' "$TMP/out" | grep -q '^STOP' || fail "$name: the first run does not say STOP"
+    ! grep -q 'delete pvc' "$dir/stopped/calls" || fail "$name: the claim was deleted after a STOP"
+    case "$2" in
+      patch | policy)
+        [ -e "$dir/stopped/pod" ] && ! grep -q scale "$dir/stopped/calls" ||
+          fail "$name: Postgres was stopped although its volume is not kept"
+        ;;
+    esac
+  fi
+  # The last two blocks ran again over the new claim.
+  [ "$(grep -c 'delete pvc' "$dir/cluster/calls")" -le 1 ] || fail "$name: the new claim was deleted"
+  [ -s "$dir/work/control-postgres-claim.json" ] || fail "$name: the saved claim is empty"
+  [ -e "$dir/cluster/pod" ] && [ "$(cat "$dir/cluster/claim")" = 'volume=pv-new deleting=' ] ||
+    fail "$name: Postgres does not run on a new volume at the end"
+}
+for claim in bound deleting; do
+  for step in none patch policy scale pod create; do keep_volume "$claim" "$step"; done
+done
+pass 'the restore guide keeps the old volume from every start and after every stop'
+
 # ── source database ────────────────────────────────────────────────────────
 "$REAL_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$REAL_DOCKER" pull -q "$IMAGE" >/dev/null
 start_source() { # <name> <superuser> <database>

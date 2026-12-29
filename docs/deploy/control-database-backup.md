@@ -148,59 +148,85 @@ allows.
      deployment/gfsc-writer deployment/gfsc-reader
    ```
 
-2. Give `control-postgres` an empty volume and keep the old one. Stop Postgres
-   first: a claim that a pod still uses is never deleted. `Retain` keeps the old
-   disk when its claim goes. This block deletes nothing: it prepares the change
-   and reads back what the next block relies on.
+2. Give `control-postgres` an empty volume and keep the old one. `Retain` keeps the
+   old disk when its claim goes. Set it first, while Postgres still runs: a claim
+   that somebody already deleted goes as soon as no pod uses it, and without `Retain`
+   its disk goes with it. This block changes nothing else. (Paste the blocks of this
+   step one at a time, with their outer braces.)
 
    ```bash
-   OLD_DISK_KEPT=no
-   kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres
-   kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
-
-   OLD_PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
-   kubectl --context "$KCTX" patch pv "$OLD_PV" \
-     -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
-
-   # A claim with the same settings and no volume, saved before the delete.
-   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json | ruby -rjson -e '
-     c = JSON.parse(STDIN.read)
-     puts JSON.generate("apiVersion" => "v1", "kind" => "PersistentVolumeClaim",
-       "metadata" => c["metadata"].slice("name", "namespace", "labels"),
-       "spec" => c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode"))
-   ' >control-postgres-claim.json
-
-   POLICY=$(kubectl --context "$KCTX" get pv "$OLD_PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
-   if [ -n "$OLD_PV" ] && [ "$POLICY" = Retain ] && [ -s control-postgres-claim.json ]; then
-     OLD_DISK_KEPT=yes
-     echo "OK: volume $OLD_PV will be kept. Write its name down."
-   else
-     echo "STOP: deleting the claim could destroy the only copy. Volume: '$OLD_PV', reclaim policy: '$POLICY'"
-     ls -l control-postgres-claim.json
-   fi
+   {
+     OLD_DISK_KEPT=no
+     CLAIM_FREE=no
+     POLICY=unknown
+     VOLUME=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+     [ -n "$VOLUME" ] &&
+       kubectl --context "$KCTX" patch pv "$VOLUME" \
+         -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' &&
+       POLICY=$(kubectl --context "$KCTX" get pv "$VOLUME" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
+     if [ "$POLICY" = Retain ]; then
+       OLD_PV=$VOLUME
+       OLD_DISK_KEPT=yes
+       echo "OK: volume $OLD_PV will be kept. Write its name down."
+     else
+       echo "STOP: Postgres must keep running. Volume: '$VOLUME', reclaim policy: '$POLICY'"
+     fi
+   }
    ```
 
    Go on only when the last line starts with `OK`. After `STOP`, repair what the
-   errors above it name and run the block again. The next block deletes the old
-   claim. It does nothing in a shell where the check did not pass, or when it is
-   run a second time, which would delete the new claim:
+   errors above it name and run the block again. If the claim is not found although an
+   earlier run said `OK`, go on with the last block of this step.
+
+   The next block saves a claim with the same settings and no volume in
+   `control-postgres-claim.json`, and then stops Postgres, because a claim that a pod
+   still uses is not deleted. It does nothing in a shell where the first block did not
+   end with `OK`, or when the claim is no longer the old one:
 
    ```bash
-   [ "$OLD_DISK_KEPT" = yes ] && OLD_DISK_KEPT=no &&
-     kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data &&
+   {
+     CLAIM_FREE=no
+     [ "$OLD_DISK_KEPT" = yes ] &&
+       kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json | ruby -rjson -e '
+         c = JSON.parse(STDIN.read)
+         abort("not the old claim") unless c["spec"]["volumeName"] == ARGV[0]
+         c["metadata"] = c["metadata"].slice("name", "namespace", "labels")
+         c["spec"] = c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode")
+         c.delete("status")
+         puts c.to_json
+       ' "$OLD_PV" >claim.new && mv -f claim.new control-postgres-claim.json &&
+       kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres && {
+       kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
+       PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres -o name) &&
+         [ -z "$PODS" ] && CLAIM_FREE=yes
+     }
+     [ "$CLAIM_FREE" = yes ] && echo "OK: Postgres is stopped." || echo "STOP: see the errors above."
+   }
+   ```
+
+   Go on only after `OK`. After `STOP`, repair what the errors name and run this block
+   again. If the error is that the claim was not found, it was already being deleted
+   and is gone now. Its volume is kept: go on with the last block of this step.
+
+   The next block deletes the old claim and creates the new one. If the old claim was
+   already being deleted, it only creates the new one. It does nothing in a shell
+   where the block before did not end with `OK`, or when it is run a second time,
+   which would delete the new claim:
+
+   ```bash
+   [ "$CLAIM_FREE" = yes ] && CLAIM_FREE=no &&
+     kubectl --context "$KCTX" -n "$NS" delete pvc control-postgres-data --ignore-not-found &&
      kubectl --context "$KCTX" create -f control-postgres-claim.json &&
      kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
      kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
    ```
 
-   If it stops before `successfully rolled out`, do not delete the claim again,
-   and do not run the first block of this step again unless the output below says
-   so: it would overwrite `control-postgres-claim.json`. Run this block instead. It
-   deletes nothing, creates the claim only when there is none, and can be run more
-   than once. In a new shell, first set `KCTX` and `NS` as in step 1 and `OLD_PV` to
-   the volume name you wrote down, and go to the directory with
-   `control-postgres-claim.json`. (The outer braces make the shell read the whole
-   block before it runs anything. Copy them too.)
+   If it stops before `successfully rolled out`, do not delete the claim again, and do
+   not start this step again unless the output below says so: the first block would
+   take the new claim for the old one. Run this block instead. It deletes nothing,
+   creates the claim only when there is none, and can be run more than once. In a new
+   shell, first set `KCTX` and `NS` as in step 1 and `OLD_PV` to the volume name you
+   wrote down, and go to the directory with `control-postgres-claim.json`.
 
    ```bash
    {
@@ -210,7 +236,7 @@ allows.
      [ -n "$OLD_PV" ] || CLAIM="not known, because OLD_PV is not set"
      case "$CLAIM" in
        "")
-         echo "The old claim is gone and there is no new one: creating it."
+         echo "The old claim is gone: creating the new one."
          kubectl --context "$KCTX" create -f control-postgres-claim.json && NEW_CLAIM=yes ;;
        "volume=$OLD_PV deleting=")
          echo "STOP: the old claim is still there and is not being deleted. Run this step again from its first block." ;;
@@ -247,8 +273,8 @@ allows.
    ```
 
    One error is expected from the roles, because the superuser already exists. This
-   block leaves that one out and shows every other. Copy the outer braces too, as
-   above:
+   block leaves that one out and shows every other. Paste it alone, with its outer
+   braces, as in step 2:
 
    ```bash
    {
