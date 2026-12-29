@@ -109,10 +109,13 @@ function countByKey(findings) {
 /**
  * Keeps the findings that appear more times after the change than before it, summed
  * over every changed file, so that moving, renaming or splitting code adds nothing.
+ * Excepted findings are never kept, but they count: otherwise an exception on an
+ * existing case would make room for a copy of it elsewhere.
  *
- * @param {Array<{ file: string, line: number, key: string }>} after - in the changed files
+ * @param {Array<{ file: string, line: number, key: string, excepted: boolean }>} after - in
+ *   the changed files
  * @param {string[]} files - changed files the rule covers, deleted ones included
- * @param {(file: string, content: string) => Array<{ key: string }>} findIn
+ * @param {(file: string, content: string) => Array<{ key: string, excepted: boolean }>} findIn
  */
 export function onlyNewFindings(after, files, comparison, findIn) {
   if (after.length === 0) return []
@@ -120,7 +123,13 @@ export function onlyNewFindings(after, files, comparison, findIn) {
   const before = comparison.readBefore(files)
   const credits = []
   for (const [file, content] of before) {
-    for (const [key, count] of countByKey(findIn(file, content))) credits.push({ file, key, count })
+    const found = findIn(file, content)
+    // Those of excepted cases go first and only to excepted ones: removing an exception
+    // makes the case new again.
+    for (const excepted of [true, false]) {
+      const counts = countByKey(found.filter(finding => finding.excepted === excepted))
+      for (const [key, count] of counts) credits.push({ file, key, count, excepted })
+    }
   }
 
   const linesAdded = new Map()
@@ -133,7 +142,8 @@ export function onlyNewFindings(after, files, comparison, findIn) {
   const isLikelyNew = finding => repeated.get(finding.key) > 1 && isAdded(finding)
   let pending = [
     ...after.filter(finding => !isLikelyNew(finding)),
-    ...after.filter(finding => isLikelyNew(finding)),
+    // A new case with its exception takes no place from an identical one that was there.
+    ...after.filter(finding => isLikelyNew(finding) && !finding.excepted),
   ]
 
   // Nearest origin first: when a move in one service coincides with the same expression
@@ -141,12 +151,15 @@ export function onlyNewFindings(after, files, comparison, findIn) {
   for (const scopeOf of [file => file, file => file.split('/')[0], () => '']) {
     pending = pending.filter(finding => {
       const credit = credits.find(
-        ({ file, key, count }) =>
-          count > 0 && key === finding.key && scopeOf(file) === scopeOf(finding.file)
+        ({ file, key, count, excepted }) =>
+          count > 0 &&
+          key === finding.key &&
+          (finding.excepted || !excepted) &&
+          scopeOf(file) === scopeOf(finding.file)
       )
       if (credit) credit.count -= 1
       return !credit
     })
   }
-  return pending
+  return pending.filter(finding => !finding.excepted)
 }

@@ -383,6 +383,32 @@ test('an exception in an unchanged file still counts as used, and removing it fa
   assertFails(repo.ci(), [`error ${UI}:1 no-text-decision`])
 })
 
+test('an exception on an existing case does not make room for a copy of it', () => {
+  const excepted = `// ${EXCEPTION}\n${decide(EXPIRED)}`
+  const elsewhere = new Repository({ [UI]: decide(EXPIRED) })
+  elsewhere.mergePullRequest({ [UI]: excepted, [OTHER_UI]: decide(EXPIRED) })
+  assertFails(elsewhere.ci(), [`error ${OTHER_UI}:1 no-text-decision`])
+
+  const below = new Repository({ [UI]: decide(EXPIRED) })
+  below.mergePullRequest({ [UI]: `${excepted}export const copy = ${EXPIRED}\n` })
+  assertFails(below.ci(), [`error ${UI}:3 no-text-decision`])
+})
+
+test('a case with its exception does not take the place of an identical one without it', () => {
+  const excepted = `// ${EXCEPTION}\nexport const known = ${EXPIRED}\n`
+  const added = new Repository({ [UI]: decide(EXPIRED) })
+  added.mergePullRequest({ [UI]: `${excepted}${decide(EXPIRED)}` })
+  assertPasses(added.ci())
+
+  const moved = new Repository({ [UI]: decide(EXPIRED) })
+  moved.mergePullRequest({ [UI]: excepted, [OTHER_UI]: decide(EXPIRED) })
+  assertPasses(moved.ci())
+
+  const both = new Repository({ [UI]: `${excepted}${decide(EXPIRED)}` })
+  both.mergePullRequest({ [UI]: `${excepted}${decide(EXPIRED)}export {}\n` })
+  assertPasses(both.ci())
+})
+
 test('committing a merge skips no-text-decision, says so once and runs the other rules', () => {
   const repo = new Repository({ [UI]: 'export const version = 0\n' })
   repo.git('checkout', '-q', '-b', 'feature')
