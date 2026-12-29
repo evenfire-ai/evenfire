@@ -34,6 +34,12 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$CONTEXT" ] && [ -n "$NAMESPACE" ] && [ -n "$OUTPUT_DIR" ] || usage
 command -v kubectl >/dev/null 2>&1 || die 'kubectl is required'
+# The one bound on a run: each command in the pod, the session that holds the
+# snapshot and its idle transaction. An open transaction blocks migrations.
+LIMIT_SECONDS="${CONTROL_DB_BACKUP_LIMIT_SECONDS:-1800}"
+[[ "$LIMIT_SECONDS" =~ ^[1-9][0-9]*$ ]] || die 'CONTROL_DB_BACKUP_LIMIT_SECONDS must be a positive number'
+# Names this run's database sessions, so that cleanup can end them.
+SESSION_NAME="control-db-backup-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 
 refuse_git_checkout() { # <existing directory>
   local dir
@@ -57,16 +63,62 @@ for name in "$DUMP_FILE" "$ROLES_FILE" "$MANIFEST_FILE"; do
   [ ! -e "$OUTPUT_DIR/$name" ] || die "$OUTPUT_DIR/$name already exists; use an empty directory"
 done
 
+# An array and not a function: the background session below must be kubectl
+# itself, so that cleanup can stop it. No container is named: the pod has one,
+# and its name differs between deployments.
+IN_POD=(kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-postgres --)
+
+# macOS has no `timeout`: a process that signals another one after a delay.
+TIMER_PID=''
+start_timer() { # <seconds> <signal> <pid>
+  # One-second steps, so that it ends soon after the process it watches.
+  (
+    waited=0
+    while [ "$waited" -lt "$1" ]; do
+      sleep 1
+      kill -0 "$3" || exit 0
+      waited=$((waited + 1))
+    done
+    kill "-$2" "$3"
+  ) </dev/null >/dev/null 2>&1 3>&- &
+  TIMER_PID=$!
+}
+stop_timer() {
+  [ -n "$TIMER_PID" ] || return 0
+  kill "$TIMER_PID" 2>/dev/null || true # it has fired
+  TIMER_PID=''
+}
+
+# Killing a local kubectl does not end what it started in the pod.
+end_sessions() {
+  local pid status=0
+  # shellcheck disable=SC2016
+  "${IN_POD[@]}" sh -c 'exec timeout 20 psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh \
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '$SESSION_NAME'" \
+    </dev/null >/dev/null &
+  pid=$!
+  start_timer 30 KILL "$pid"
+  wait "$pid" || status=$?
+  stop_timer
+  [ "$status" = 0 ] ||
+    log "WARNING: could not end the database sessions named $SESSION_NAME; while one is open it blocks migrations. They stop within ${LIMIT_SECONDS}s."
+}
+
 WORK="$(mktemp -d "$OUTPUT_DIR/.partial.XXXXXX")"
 HOLDER_PID=''
+STREAM_PID=''
+SESSIONS_OPENED=false
 cleanup() {
-  local status=$?
-  if [ -n "$HOLDER_PID" ]; then
-    # End of input ends the transaction; the kill covers a hung connection.
-    exec 3>&-
-    kill "$HOLDER_PID" 2>/dev/null || true # it may already have exited
-    wait "$HOLDER_PID" 2>/dev/null || true # its status is reported where it matters
-  fi
+  local status=$? pid
+  # A second signal must not cut the cleanup short.
+  trap : INT TERM HUP USR1
+  stop_timer
+  exec 3>&-
+  for pid in $STREAM_PID $HOLDER_PID; do
+    kill -KILL "$pid" 2>/dev/null || true # it may already have exited
+    wait "$pid" 2>/dev/null || true       # its failure is what brought us here
+  done
+  [ "$status" = 0 ] || [ "$SESSIONS_OPENED" = false ] || end_sessions
   rm -rf "$WORK"
   exit "$status"
 }
@@ -74,11 +126,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-
-# An array and not a function: the background session below must be kubectl
-# itself, so that cleanup can stop it. No container is named: the pod has one,
-# and its name differs between deployments.
-IN_POD=(kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-postgres --)
+# Long-running commands run in the background and are waited for, so that a
+# signal is handled at once.
+trap 'die "the backup did not finish within ${LIMIT_SECONDS}s"' USR1
 
 # Runs in the pod. It sends the output of a command to stdout and the SHA-256 of
 # what it sent to stderr, without writing the output to the pod's disk.
@@ -86,12 +136,14 @@ IN_POD=(kubectl --context="$CONTEXT" -n "$NAMESPACE" exec -i deployment/control-
 POD_STREAM='set -eu
 set -o pipefail
 command=$1
-shift
+export PGAPPNAME="$2"
+limit=$3
+shift 3
 dir=$(mktemp -d)
 trap "rm -rf \"$dir\"" EXIT
 mkfifo "$dir/stream"
 sha256sum <"$dir/stream" >"$dir/sum" &
-sh -c "$command" sh "$@" | tee "$dir/stream"
+timeout "$limit" sh -c "$command" sh "$@" | tee "$dir/stream"
 wait $!
 read -r sum rest <"$dir/sum"
 echo "stream-sha256 $sum" >&2'
@@ -101,9 +153,14 @@ stream_from_pod() { # <local file> <pod command> [command args...]
   shift
   # `kubectl exec -i` forwards its input, which here would be the caller's: a
   # loop over several deployments would stop after the first.
-  "${IN_POD[@]}" sh -c "$POD_STREAM" sh "$@" </dev/null >"$file" 2>"$WORK/stream.err" || status=$?
+  "${IN_POD[@]}" sh -c "$POD_STREAM" sh "$1" "$SESSION_NAME" "$LIMIT_SECONDS" "${@:2}" \
+    </dev/null >"$file" 2>"$WORK/stream.err" 3>&- &
+  STREAM_PID=$!
+  wait "$STREAM_PID" || status=$?
+  STREAM_PID=''
   sed '/^stream-sha256 /d' "$WORK/stream.err" >&2
-  [ "$status" = 0 ] || die "$(basename -- "$file") could not be read from the pod (exit $status)"
+  [ "$status" = 0 ] ||
+    die "$(basename -- "$file") could not be read from the pod (exit $status; a command there is stopped after ${LIMIT_SECONDS}s)"
   sent="$(sed -n 's/^stream-sha256 //p' "$WORK/stream.err")"
   [ -n "$sent" ] && [ "$sent" = "$(sha256_of "$file")" ] ||
     die "$(basename -- "$file") was cut off on the way from the pod"
@@ -113,13 +170,16 @@ stream_from_pod() { # <local file> <pod command> [command args...]
 # and the dump imports its snapshot, so both describe the same moment.
 mkfifo "$WORK/session"
 : >"$WORK/facts"
+# The pod stops itself at the limit; this covers a kubectl that does not return.
+start_timer "$((LIMIT_SECONDS + 5))" USR1 "$$"
+SESSIONS_OPENED=true
 # shellcheck disable=SC2016
-"${IN_POD[@]}" sh -c 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
-  <"$WORK/session" >"$WORK/facts" &
+"${IN_POD[@]}" sh -c 'PGAPPNAME="$1" exec timeout "$2" psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+  sh "$SESSION_NAME" "$LIMIT_SECONDS" <"$WORK/session" >"$WORK/facts" &
 HOLDER_PID=$!
 exec 3>"$WORK/session"
 cat >&3 <<SQL
-SET idle_in_transaction_session_timeout = 0;
+SET idle_in_transaction_session_timeout = '${LIMIT_SECONDS}s';
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT 'snapshot=' || pg_export_snapshot();
 SELECT 'database=' || current_database();
@@ -146,11 +206,12 @@ stream_from_pod "$WORK/$DUMP_FILE" \
 stream_from_pod "$WORK/$ROLES_FILE" \
   'exec pg_dumpall -U "$POSTGRES_USER" -l "$POSTGRES_DB" --globals-only --no-role-passwords'
 
+kill -0 "$HOLDER_PID" 2>/dev/null || die 'the database session that held the snapshot ended early'
 echo 'COMMIT;' >&3
 exec 3>&-
-holder="$HOLDER_PID"
+wait "$HOLDER_PID" || die 'the database session that held the snapshot failed'
 HOLDER_PID=''
-wait "$holder" || die 'the database session that held the snapshot failed'
+stop_timer
 
 not_backed_up="$(fact not_backed_up | tr '\n' ',')"
 not_backed_up="${not_backed_up%,}"

@@ -59,7 +59,21 @@ fi
 [ "$1" = -- ] || { echo "unexpected kubectl call: $*" >&2; exit 64; }
 shift
 in_pod() { "$REAL_DOCKER" exec -i "$SRC" "$@"; }
+[ -z "${KUBECTL_PIDS:-}" ] || echo "$$" >>"$KUBECTL_PIDS"
 case "${KUBECTL_HOOK:-}:$*" in
+  hung-dump:*'pg_dump '*)
+    "$REAL_DOCKER" exec -i \
+      -e PATH=/tmp/hanging:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$SRC" "$@"
+    exit
+    ;;
+  hung-kubectl:*'pg_dump '*)
+    exec sleep 300
+    ;;
+  lingering-session:*'psql '*' -f -'*)
+    # A connection that stays open after the remote command ends.
+    in_pod "$@"
+    exec sleep 300
+    ;;
   write-during-backup:*'pg_dump '*)
     "$REAL_DOCKER" exec "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles \
       -c "INSERT INTO users (email, password_hash) VALUES ('late@example.com', 'synthetic-late')"
@@ -159,7 +173,10 @@ CREATE DATABASE fixture_extra;
 SQL
 "$REAL_DOCKER" exec -i "$SRC" sh -c 'mkdir /tmp/failing
 printf "#!/bin/sh\nprintf partial\necho synthetic dump failure >&2\nexit 1\n" >/tmp/failing/pg_dump
-chmod 755 /tmp/failing/pg_dump'
+chmod 755 /tmp/failing/pg_dump
+mkdir /tmp/hanging
+printf "#!/bin/sh\nexec sleep 300\n" >/tmp/hanging/pg_dump
+chmod 755 /tmp/hanging/pg_dump'
 
 # ── helpers ────────────────────────────────────────────────────────────────
 backup() { # <output dir> [hook]
@@ -221,6 +238,97 @@ pass 'the manifest describes the backup and no password is written or printed'
 ! backup "$GOOD" || fail 'an existing backup was overwritten'
 grep -qx users_rows=3 "$GOOD/manifest.txt" || fail 'the existing backup changed'
 pass 'an existing backup is not overwritten'
+
+# ── a backup that hangs or is stopped ──────────────────────────────────────
+src_sql() { # SQL on the source
+  "$REAL_DOCKER" exec "$SRC" psql -XAtq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -c "$1"
+}
+wait_until() { # <seconds> <command...>
+  local deadline=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.2
+  done
+}
+has_rows() { [ "$(src_sql "$1")" != 0 ]; }
+no_sessions() {
+  [ "$(src_sql "SELECT count(*) FROM pg_stat_activity WHERE datname = 'profiles'
+    AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+    AND application_name <> 'fixture-blocker'")" = 0 ]
+}
+process_gone() { ! kill -0 "$1" 2>/dev/null; }
+# A lock that pg_dump has to wait for: the dump hangs with its sessions open.
+hold_lock() {
+  src_sql 'CREATE TABLE held_table (id int)'
+  "$REAL_DOCKER" exec -d -e PGAPPNAME=fixture-blocker "$SRC" psql -U fixture_admin -d profiles \
+    -c 'BEGIN; LOCK TABLE held_table; SELECT pg_sleep(300)'
+  wait_until 20 has_rows "SELECT count(*) FROM pg_locks WHERE mode = 'AccessExclusiveLock'
+    AND relation = 'held_table'::regclass" || fail 'the blocking lock was not taken'
+}
+release_lock() {
+  src_sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    WHERE application_name = 'fixture-blocker'" >/dev/null
+  src_sql 'DROP TABLE held_table'
+}
+BACKUP_PID=''
+start_backup() { # <output dir> <limit seconds> [hook]
+  : >"$TMP/kubectl.pids"
+  CONTROL_DB_BACKUP_LIMIT_SECONDS="$2" KUBECTL_HOOK="${3:-}" KUBECTL_PIDS="$TMP/kubectl.pids" \
+    "$BASH" "$BACKUP" --context fixture-context --namespace fixture-namespace \
+    --output-dir "$1" >"$TMP/out" 2>&1 &
+  BACKUP_PID=$!
+}
+assert_stopped() { # <what> <output dir>: the backup ends and leaves nothing
+  local status=0 pid
+  if ! wait_until 25 process_gone "$BACKUP_PID"; then
+    kill -KILL "$BACKUP_PID"
+    fail "$1: the backup is still running"
+  fi
+  wait "$BACKUP_PID" || status=$?
+  STOPPED_STATUS=$status
+  [ "$status" != 0 ] || fail "$1: the backup reported success"
+  assert_no_backup "$2" "$1"
+  wait_until 10 no_sessions || fail "$1: a database session is still open"
+  src_sql "SET lock_timeout = '2s'; ALTER TABLE users ADD COLUMN probe int; ALTER TABLE users DROP COLUMN probe" ||
+    fail "$1: a migration is still blocked"
+  while read -r pid; do
+    wait_until 5 process_gone "$pid" || { kill -KILL "$pid"; fail "$1: a kubectl process was left running"; }
+  done <"$TMP/kubectl.pids"
+}
+
+start_backup "$TMP/hung-dump" 4 hung-dump
+assert_stopped 'a hung dump' "$TMP/hung-dump"
+grep -q 'exit 143; a command there is stopped after 4s' "$TMP/out" || fail 'the pod did not stop the hung dump'
+pass 'a hung dump ends at the limit and leaves no files and no session'
+
+start_backup "$TMP/hung-kubectl" 3 hung-kubectl
+assert_stopped 'a hung kubectl' "$TMP/hung-kubectl"
+grep -q 'did not finish within 3s' "$TMP/out" || fail 'a hung kubectl is not reported as a timeout'
+pass 'a kubectl that hangs is stopped and leaves no files and no session'
+
+hold_lock
+start_backup "$TMP/terminated" 1800 lingering-session
+wait_until 20 has_rows "SELECT count(*) FROM pg_stat_activity
+  WHERE wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE%'
+  AND application_name <> 'fixture-blocker'" || fail 'the dump never waited for the lock'
+kill -TERM "$BACKUP_PID"
+assert_stopped 'SIGTERM during the dump' "$TMP/terminated"
+[ "$STOPPED_STATUS" = 143 ] || fail "SIGTERM during the dump: exit status $STOPPED_STATUS"
+release_lock
+pass 'SIGTERM during the dump stops the backup at once and leaves no files and no session'
+
+# No cleanup can run here: the pod and the server have to end the sessions.
+hold_lock
+start_backup "$TMP/killed" 4
+wait_until 20 has_rows "SELECT count(*) FROM pg_stat_activity
+  WHERE wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE%'
+  AND application_name <> 'fixture-blocker'" || fail 'the dump never waited for the lock'
+kill -KILL "$BACKUP_PID"
+wait "$BACKUP_PID" 2>/dev/null || true # killed on purpose
+wait_until 20 no_sessions || fail 'a killed backup left a database session open past the limit'
+release_lock
+pass 'the sessions of a killed backup end at the limit'
 
 # A loop that reads its targets from stdin, as over a list of tenants.
 printf 'first\nsecond\nthird\n' >"$TMP/targets"
