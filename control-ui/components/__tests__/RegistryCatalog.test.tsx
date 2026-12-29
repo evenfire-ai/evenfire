@@ -171,6 +171,20 @@ describe('RegistryCatalog tabs and columns', () => {
     expect(screen.queryByText('private-search')).not.toBeInTheDocument()
   })
 
+  it('keeps the latest public version when a newer private version exists', async () => {
+    mockApiSuccess([
+      { ...MOCK_MCP_ENTRY, id: 'public-old', version: '1.0.0', visibility: 'public' },
+      { ...MOCK_MCP_ENTRY, id: 'public-latest', version: '1.5.0', visibility: 'public' },
+      { ...MOCK_MCP_ENTRY, id: 'private-newer', version: '2.0.0', visibility: 'private' },
+    ])
+    render(<RegistryCatalog />)
+
+    const name = await screen.findByText('brave-search')
+    expect(screen.getAllByText('brave-search')).toHaveLength(1)
+    fireEvent.click(name)
+    expect(navigation.push).toHaveBeenCalledWith('/marketplace/entries/brave-search/1.5.0')
+  })
+
   it('shows a single Connectors tab and hides the Plugins tab', async () => {
     mockApiSuccess()
     render(<RegistryCatalog />)
@@ -520,15 +534,20 @@ describe('Marketplace connector presentation', () => {
     )
   })
 
-  it('searches friendly names and raw identifiers, retaining both versions', async () => {
+  it('deduplicates multiple versions to the latest and searches friendly names and raw identifiers', async () => {
     mockApiSuccess([sheets, { ...sheets, id: 'second-version', version: '2.0.0' }])
     render(<RegistryCatalog />)
-    await screen.findAllByText('Google Sheets')
+    const name = await screen.findByText('Google Sheets')
+    expect(screen.getAllByText('Google Sheets')).toHaveLength(1)
+    fireEvent.click(name)
+    expect(navigation.push).toHaveBeenCalledWith(
+      '/marketplace/entries/%40evenfire%2Fmcp-google-sheets/2.0.0'
+    )
     const search = screen.getByPlaceholderText('Search connectors...')
     fireEvent.change(search, { target: { value: 'Google Sheets' } })
-    expect(screen.getAllByText('Google Sheets')).toHaveLength(2)
+    expect(screen.getAllByText('Google Sheets')).toHaveLength(1)
     fireEvent.change(search, { target: { value: '@evenfire/mcp-google-sheets' } })
-    expect(screen.getAllByText('Google Sheets')).toHaveLength(2)
+    expect(screen.getAllByText('Google Sheets')).toHaveLength(1)
   })
 
   it('keeps installation bound to the scoped registry name', async () => {
