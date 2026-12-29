@@ -5,6 +5,7 @@ import {
   METADATA_READ_CACHE_MAX_ENTRIES,
   METADATA_READ_TTL_MS,
 } from '@constants/readRequests'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
 import type {
   ApiRequestError,
   ApiRequestOptions,
@@ -237,9 +238,9 @@ export function formatApiError(res: Response, text: string): Error {
         ? 'That email is already registered.'
         : detail === 'invalid_invitation'
           ? 'This admin invitation is invalid or expired.'
-          : detail === 'member password must be between 8 and 256 characters'
+          : parsedBody?.code === 'invalid_member_password'
             ? 'Desktop App password must be between 8 and 256 characters.'
-            : detail === 'password must be between 8 and 256 characters'
+            : parsedBody?.code === 'invalid_password'
               ? 'Password must be between 8 and 256 characters.'
               : detail === 'precondition_failed'
                 ? 'This item changed since it was loaded. Reload the page, review the latest state, and try again.'
@@ -415,7 +416,7 @@ async function fetchWithTimeout(
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       if (init.signal?.aborted) throw error
-      throw new Error(REQUEST_TIMED_OUT_MESSAGE)
+      throw Object.assign(new Error(REQUEST_TIMED_OUT_MESSAGE), { code: REQUEST_TIMED_OUT_CODE })
     }
     throw error
   } finally {

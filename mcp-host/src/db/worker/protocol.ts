@@ -324,7 +324,7 @@ export type WorkerOp =
     }
   | {
       /** Spec 15 Fase B — overwrite the user-set session title (rename). Unlike
-       *  the Fase A auto-title (COALESCE, turn 1 only), this UNCONDITIONALLY
+       *  the Fase A auto-title (COALESCE, keeps a stored title), this UNCONDITIONALLY
        *  overwrites: an explicit rename always wins. */
       kind: 'update_session_title'
       sessionId: string
@@ -352,11 +352,17 @@ export type WorkerOp =
       /** Same keep/set/clear semantics as update_session_state. */
       activeTraceContext?: string | null
       /**
-       * Server-authoritative auto-title (spec 15). Present only on turn 1; the
-       * dispatcher runs `setSessionTitleIfAbsent` (COALESCE) so a retried turn 1
-       * never overwrites, and a rename set earlier wins.
+       * Server-authoritative auto-title (spec 15). Present on turn 1, or on a later
+       * external-channel turn while the session has no title; the dispatcher
+       * runs `setSessionTitleIfAbsent` (COALESCE) so a retried turn never
+       * overwrites, and a title or rename stored earlier wins.
        */
       title?: string
+      /**
+       * Delete this pending approval row in the SAME transaction as the boundary
+       * message and state change: a cancel ends the approval its turn waited on.
+       */
+      deletePendingRequestId?: string
     }
   | { kind: 'replace_messages'; sessionId: string; messages: MessageRow[] }
   | {

@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # The merge commit and its parents: the version step below reads HEAD^1.
+          # The merge commit and its parents: the version and style-rules steps below read HEAD^1.
           fetch-depth: 2
       - name: No superpowers docs may be tracked
         # docs/superpowers/ holds per-developer working artifacts (brainstorm
@@ -109,6 +109,19 @@ jobs:
       # blocks the merge.
       - name: Test the push failure notification
         run: bash scripts/tests/test-notify-push-failure.sh
+      # The next three are also here because the ruleset requires this job. Their own tests pin
+      # them. They run on the runner's own Node when the pull request is not into dev. The root
+      # postinstall only sets up git hooks.
+      - name: Install the root dependencies
+        run: npm ci --ignore-scripts
+      - name: Test the style rules
+        run: node scripts/tests/run-node-test-files.mjs scripts/style-rules/*.test.mjs
+      # Fails on an error of any rule, or on a decision by error text that the change adds to
+      # HEAD^1, the base it merges into. Not into main: everything dev has accumulated would
+      # count as new there, and it already passed this step on its way into dev.
+      - name: Check the style rules against the merge base
+        if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.base_ref != 'main' && github.base_ref != 'master')
+        run: node scripts/style-rules/run-all.mjs --base HEAD^1 --format github
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one

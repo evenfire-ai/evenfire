@@ -179,7 +179,7 @@ describe('Cancel scenario matrix — waiting_approval path', () => {
     const approvalMap = new Map<string, any>([
       ['r1', { taskId, timerId: setTimeout(() => {}, 60_000), registeredAt: new Date() }],
     ])
-    const clearPendingApproval = vi.fn()
+    const cancelTurnBySessionKey = vi.fn()
     const releaseSession = vi.fn()
 
     // Simulate AgentStateMachine's subscriber (approval branch)
@@ -192,7 +192,7 @@ describe('Cancel scenario matrix — waiting_approval path', () => {
         const entry = approvalMap.get(reqId)
         if (entry?.timerId) clearTimeout(entry.timerId)
         approvalMap.delete(reqId)
-        clearPendingApproval('session-key')
+        cancelTurnBySessionKey('session-key', ev.taskId)
         releaseSession(ex.sourceTask)
         ex.abort()
         activeExecutors.delete(ev.taskId)
@@ -215,7 +215,8 @@ describe('Cancel scenario matrix — waiting_approval path', () => {
     expect(outcome.kind).toBe('applied')
     expect(terminalEvents).toHaveLength(1)
     expect(approvalMap.size).toBe(0)
-    expect(clearPendingApproval).toHaveBeenCalledOnce()
+    expect(cancelTurnBySessionKey).toHaveBeenCalledOnce()
+    expect(cancelTurnBySessionKey).toHaveBeenCalledWith('session-key', taskId)
     expect(releaseSession).toHaveBeenCalledOnce()
     expect(activeExecutors.has(taskId)).toBe(false)
     expect(mockExec.signal.aborted).toBe(true)

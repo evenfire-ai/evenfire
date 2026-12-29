@@ -1,5 +1,6 @@
 import Image from 'next/image'
 import { createControlAdminInvitationCsrfToken } from '@lib/controlAdminCsrf'
+import { invitationErrorText } from '@lib/controlAdminInvitationErrors'
 import { validateControlAdminInvitationServer } from '@lib/controlAdminPublicServerApi'
 import { AdminInvitationForm } from './AdminInvitationForm'
 
@@ -22,7 +23,7 @@ export default async function AcceptControlAdminInvitationPage({
   const token = String(rawToken || '')
   let email = ''
   let pageError = ''
-  const formError = String(query.error || '')
+  const formError = query.error ? invitationErrorText(String(query.error)) : ''
   const formErrorField = String(query.field || '')
   const initialUsername = String(query.username || '')
   const initialUseSameMemberPassword = query.separateDesktopPassword === 'true' ? false : true
