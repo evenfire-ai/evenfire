@@ -1024,17 +1024,17 @@ describe('GfsBrowser', () => {
     })
   })
 
-  it('recovers the current list after a refresh that timed out in the client', async () => {
+  it.each([
+    ['timed out in the client', Object.assign(new Error('aborted'), { name: 'AbortError' })],
+    ['lost the network', new TypeError('Load failed')],
+  ])('recovers the current list after a refresh that %s', async (_case, fetchFailure) => {
     const { apiGet: realApiGet } = await vi.importActual<typeof import('@lib/api')>('@lib/api')
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockRejectedValue(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-    )
-    const timedOut: Error = await realApiGet('/api/v1/gfs/tree').then(
-      () => expect.unreachable('the read must time out'),
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(fetchFailure))
+    const failure: Error = await realApiGet('/api/v1/gfs/tree').then(
+      () => expect.unreachable('the read must fail'),
       caught => caught
     )
-    timedOut.message = 'Reworded'
+    failure.message = 'Reworded'
 
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
     vi.stubGlobal(
@@ -1057,7 +1057,7 @@ describe('GfsBrowser', () => {
     await screen.findByRole('button', { name: 'report.md' })
     await waitFor(() => expect(streamController).not.toBeNull())
 
-    mockApiGet.mockRejectedValueOnce(timedOut).mockResolvedValue({
+    mockApiGet.mockRejectedValueOnce(failure).mockResolvedValue({
       items: [child('report.md', 'file', 1), child('remote-folder', 'directory', 99)],
       nextCursor: null,
     })
