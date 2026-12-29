@@ -1562,6 +1562,71 @@ describe('CreateCommunicationChannelPage — who can talk to the agent', () => {
     })
   })
 
+  it('looks for the copy source in the list when its own read answers 404', async () => {
+    mockSearchParams.set('copyFrom', 'source-channel')
+    mockSearchParams.set('provider', 'telegram')
+    const { apiGet: realApiGet } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'communicationchannels/source-channel not found in namespace channels',
+              correlationId: 'c1',
+            }),
+            { status: 404, statusText: 'Not Found' }
+          )
+      )
+    )
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/source-channel'
+        ? realApiGet(path)
+        : { items: [] }
+    )
+    try {
+      renderPage()
+      expect(
+        await screen.findByText('Communication channel source-channel was not found.')
+      ).toBeVisible()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('shows a refused read of the copy source instead of searching the list', async () => {
+    mockSearchParams.set('copyFrom', 'source-channel')
+    mockSearchParams.set('provider', 'telegram')
+    const { apiGet: realApiGet } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'communicationchannels.clerum.io "source-channel" is forbidden',
+              correlationId: 'c1',
+            }),
+            { status: 403, statusText: 'Forbidden' }
+          )
+      )
+    )
+    vi.mocked(api.apiGet).mockImplementation(async path =>
+      path === '/api/v1/admin/communication-channels/source-channel'
+        ? realApiGet(path)
+        : { items: [] }
+    )
+    try {
+      renderPage()
+      expect(await screen.findByText('403 Forbidden')).toBeVisible()
+      expect(api.apiGet).not.toHaveBeenCalledWith('/api/v1/admin/communication-channels')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('never creates an email channel, also when a copy link names one', async () => {
     mockSearchParams.set('copyFrom', 'inbox')
     mockSearchParams.set('provider', 'email')
