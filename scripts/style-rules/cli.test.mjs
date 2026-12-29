@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { format, resolveConfig } from 'prettier'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TYPESCRIPT = dirname(createRequire(import.meta.url).resolve('typescript/package.json'))
@@ -370,6 +371,39 @@ for (const [name, file, content, expected] of EXCEPTIONS) {
     repo.mergePullRequest({ [file]: content })
     const fails = expected.some(line => line.startsWith('error'))
     ;(fails ? assertFails : assertPasses)(repo.ci(), expected)
+  })
+}
+
+test('an exception in a branch of a ternary still counts after Prettier moves it', async () => {
+  const config = await resolveConfig(join(HERE, '../../control-ui/app/page.tsx'))
+  const long = '<Spinner size="large" label="Loading the page" className="spinner" />'
+  const exception = `\n// ${EXCEPTION}\n${EXPIRED}`
+  const branches = {
+    '?': `const result = condition ?${exception} : other`,
+    ':': `const result = condition ? other :${exception}`,
+    ') :': `const View = () => <p>{loading ? ${long} :${exception} ? ${long} : ${long}}</p>`,
+  }
+  for (const [operator, source] of Object.entries(branches)) {
+    const formatted = await format(source, { ...config, filepath: TSX })
+    assert.ok(formatted.includes(`  ${operator} // ${EXCEPTION}\n`), formatted)
+
+    const repo = new Repository({ 'README.md': 'base\n' })
+    repo.mergePullRequest({ [TSX]: formatted })
+    assertPasses(repo.ci())
+  }
+})
+
+const MENTIONS = {
+  'commented-out code': `// // ${IGNORE} no-text-decision\n// decide()\n`,
+  'an example in JSDoc': `/**\n * Example:\n *   // ${IGNORE} <rule-id> -- <reason>\n */\n`,
+  'a string': `export const help = '// ${IGNORE} <rule-id>'\n`,
+  'a template': `export const help = \`Write // ${IGNORE} <rule-id>\`\n`,
+}
+for (const [name, content] of Object.entries(MENTIONS)) {
+  test(`a mention of an exception in ${name} is not one`, () => {
+    const repo = new Repository({ 'README.md': 'base\n', [OTHER_UI]: content })
+    repo.mergePullRequest({ [UI]: content, [API]: content })
+    assertPasses(repo.ci())
   })
 }
 

@@ -112,8 +112,11 @@ stacked. There are no per-file exceptions, so `da-no-new-component-css`, which
 rejects the whole file, does not accept one: add the file to
 `ALLOWED_DESKTOP_CSS` in `rules.mjs` instead.
 
-- The comment starts and ends on a line of its own. With code on that line, it is
-  an error and covers nothing.
+- The comment starts its line. Only the `?`, `:` or `) :` of a ternary may come
+  before it, because Prettier puts them there. After anything else it is taken as
+  a mention and covers nothing.
+- The comment ends on that same line. With code after it, it is an error and
+  covers nothing.
 - The reason is required, with at least 10 characters. An exception without one,
   or for a rule that does not exist, is an error.
 - In a `switch`, the exception goes above each `case`, not above the `switch`.

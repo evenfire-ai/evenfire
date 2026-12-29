@@ -26,6 +26,14 @@ test('a line end that only JavaScript recognizes does not hide the code after it
   }
 })
 
+test('after other code the comment is not an exception, and in open braces it is an error', () => {
+  for (const code of ['decide()', 'a ?', 'a ??', '? b :', ') ?', '}', '//', '*', "'"]) {
+    assert.deepEqual(parse([`${code} // ${EXCEPTION_MARKER} rule-a -- a long reason`]), [], code)
+  }
+  const [inBraces] = parse([`{ // ${EXCEPTION_MARKER} rule-a -- a long reason`])
+  assert.match(inBraces.problem, /line of its own/)
+})
+
 test('stacked exceptions share the line below the last one', () => {
   const found = parse([
     `// ${EXCEPTION_MARKER} rule-a -- a long reason`,
