@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import WorkflowRecipePage from '../../app/workflow-recipes/[namespace]/[name]/page'
 import * as api from '../../lib/api'
 import { ToastProvider } from '../Toast'
@@ -65,5 +65,16 @@ describe('plugin detail page', () => {
         'Plugin-level signals reported by the plugin controller (workflow-recipes).'
       )
     ).toBeInTheDocument()
+  })
+
+  it('calls the current run a run, and its trigger a plugin', async () => {
+    renderTab('runs', {
+      phase: 'active',
+      workflowExecution: { phase: 'running', startedAt: '2026-05-07T23:11:01.000Z' },
+    })
+    const row = await screen.findByRole('link', { name: 'Open current run status' })
+    expect(within(row).getByText('current run')).toBeInTheDocument()
+    expect(within(row).getByText('plugin')).toBeInTheDocument()
+    expect(within(row).queryByText('workflow')).not.toBeInTheDocument()
   })
 })

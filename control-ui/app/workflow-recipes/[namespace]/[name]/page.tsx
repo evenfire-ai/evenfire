@@ -88,15 +88,19 @@ function formatTime(value: string | null | undefined): string {
   }
 }
 
+function triggererLabel(kind: string): string {
+  return kind === 'workflow' ? 'plugin' : kind
+}
+
 function formatTriggerer(run: WorkflowRunSummary): string {
   if (run.actor?.userId) return `user ${run.actor.userId.slice(0, 8)}`
   if (run.actor?.hostRef) return `agent ${run.actor.hostRef}`
-  if (run.actor?.type) return run.actor.type
+  if (run.actor?.type) return triggererLabel(run.actor.type)
   const t = run.triggerer
   if (!t) return '—'
   if (t.userId) return `user ${t.userId.slice(0, 8)}`
   if (t.hostRef) return `agent ${t.hostRef}`
-  if (t.kind) return t.kind
+  if (t.kind) return triggererLabel(t.kind)
   return '—'
 }
 
@@ -787,7 +791,7 @@ function WorkflowRecipeDetailContent() {
                         const shortId = run.id.slice(0, 8)
                         const canOpenRun = run.isClickable !== false
                         const openLabel = isCurrentExecutionRow
-                          ? 'Open current execution status'
+                          ? 'Open current run status'
                           : `Open run ${shortId}`
                         const openRun = () => {
                           if (!canOpenRun) return
@@ -836,7 +840,7 @@ function WorkflowRecipeDetailContent() {
                               </span>
                               {run.isCurrentExecution ? (
                                 <span className="cu-muted" style={{ marginLeft: 8 }}>
-                                  current execution
+                                  current run
                                 </span>
                               ) : null}
                             </td>
