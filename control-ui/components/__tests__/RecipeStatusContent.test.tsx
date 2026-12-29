@@ -692,6 +692,35 @@ describe('RecipeStatusContent — runId child resolution', () => {
     expect(screen.queryByText('Reworded')).not.toBeInTheDocument()
   })
 
+  it('shows the error, not a missing run, when the read of a run is refused', async () => {
+    const { getRecipe: realGetRecipe } =
+      await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              error: 'workflowrecipes.clerum.io "test-recipe-abcd1234" is forbidden',
+              correlationId: 'c1',
+            }),
+            { status: 403, statusText: 'Forbidden' }
+          )
+      )
+    )
+    mockGetRecipe.mockImplementation(realGetRecipe)
+    try {
+      render(
+        <RecipeStatusContent {...DEFAULT_PROPS} runId="ABCD1234-aaaa-bbbb-cccc-dddddddddddd" />
+      )
+      expect(await screen.findByText('403 Forbidden')).toBeInTheDocument()
+      expect(screen.queryByText(/This run isn.t in the cluster/i)).not.toBeInTheDocument()
+    } finally {
+      mockGetRecipe.mockReset().mockResolvedValue({})
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('shows the error, not a missing run, when the recipe itself answers 404', async () => {
     const { getRecipeStatus: realGetRecipeStatus } =
       await vi.importActual<typeof import('../../lib/api')>('../../lib/api')

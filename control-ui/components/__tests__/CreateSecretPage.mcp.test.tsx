@@ -106,6 +106,23 @@ describe('Create connector secret flow — name availability', () => {
     expect(mockCreateMcpSecret).not.toHaveBeenCalled()
   })
 
+  it('shows any other refusal of the create as it is, without offering rotation', async () => {
+    const body = JSON.stringify({ error: 'secrets is forbidden', correlationId: 'c1' })
+    mockCreateMcpSecret.mockRejectedValue(
+      formatApiError(new Response(body, { status: 403, statusText: 'Forbidden' }), body)
+    )
+    render(<CreateSecretPage />)
+
+    fireEvent.change(secretNameInput(), { target: { value: 'dfg' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    fireEvent.change(screen.getByPlaceholderText('API_KEY'), { target: { value: 'api-key' } })
+    fireEvent.change(screen.getByPlaceholderText('secret value'), { target: { value: 'tok' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create secret' }))
+
+    expect(await screen.findByText('403 Forbidden - secrets is forbidden')).toBeInTheDocument()
+    expect(screen.queryByText(/Rotate its values/i)).not.toBeInTheDocument()
+  })
+
   // control-api forwards the Kubernetes sentence, or the bare status text when there is none.
   it.each(['secrets "dfg" already exists', 'Conflict'])(
     'offers rotation when the create itself is refused because the name is taken: %s',
