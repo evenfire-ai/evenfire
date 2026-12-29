@@ -2044,3 +2044,14 @@ product used this sign-in by default.
   rollback needs them too.
 - You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
   profile-ui at any time. It does not read them.
+
+### Pending invitations on a plain OIDC sign-in
+
+This applies if you turned on the unreleased OIDC member sign-in and account
+creation is off. A plain sign-in, without the invitation link, now creates the
+account from a pending member invitation to the same address when the issuer
+sends `email_verified: true`. That claim alone decides who may use the
+invitation, so configure an issuer that verifies addresses. Check your pending
+invitations before you upgrade, and cancel those you no longer want accepted.
+See "OIDC member sign-in" in the
+[control-api README](../../control-api/README.md).
