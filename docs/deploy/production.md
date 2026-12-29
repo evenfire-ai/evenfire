@@ -159,15 +159,24 @@ is no longer available: see
 
 host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
 `control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
-create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
-`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
-value: whatever consumes them in the pod must treat a local-only origin, one that only reaches the machine
-opening the link, as unconfigured unless that flag reaches it. That covers more than the obvious hosts: for
-example any `*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
-`localhost`. Do not set
-those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
-rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
-recreates the eager Plugin Workload SDK mcp-host pods once.
+create (`MCP_HOST_PROFILE_UI_BASE_URL`). Alongside it they forward a loopback flag only from
+`HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` / `WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube
+overlays set, as `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`. workflow-recipes also forwards the same origin
+to a coordinator that publishes to EvenDrive, as `EVENFIRE_WORKFLOW_PROFILE_UI_BASE_URL`, and the
+loopback flag as `EVENFIRE_WORKFLOW_ALLOW_LOOPBACK_PROFILE_UI` only when
+`WRC_ALLOW_LOOPBACK_PROFILE_UI` is exactly `true`. A coordinator without `spec.gfs.publishTargets`
+does not receive either variable. The controllers validate neither value: whatever consumes them in
+the pod must treat a local-only origin, one that only reaches the machine opening the link, as
+unconfigured unless that flag reaches it. That covers more than the obvious hosts: for example any
+`*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
+`localhost`. Do not set those flags in your overlay; set the profile-ui URL instead. Because base
+ships a loopback value, the first rollout of a host-context-controller and workflow-recipes that
+forward it restarts every Host pod, recreates the eager Plugin Workload SDK mcp-host pods, and
+recreates a coordinator whose spec gains the origin.
+
+After a publish, that coordinator logs `Workflow outputs published to EvenDrive` (the file is not
+written onto the WorkflowRecipe status). See
+[Global File System (`spec.gfs`)](../crds/workflowrecipe.md#320-global-file-system-specgfs).
 
 In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
 host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`.
@@ -181,9 +190,10 @@ was set.
 
 Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
 restarts them when `control-api-config` changes. After changing that key later (for example, a new
-domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
-value. That restart in turn restarts every Host pod and recreates the eager Plugin Workload SDK mcp-host
-pods, because the value is part of their pod spec.
+domain), restart host-context-controller and workflow-recipes, or the mcp-host pods — and any
+coordinator that publishes to EvenDrive — keep receiving the old value. That restart in turn restarts
+every Host pod and recreates the eager Plugin Workload SDK mcp-host pods and those coordinators,
+because the value is part of their pod spec.
 
 Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` and `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`
 to the same public origin, with no path or trailing slash. If you use OAuth
@@ -219,11 +229,14 @@ and the channel-reader config, and a rewrite of the external-rest-api
 Deployment right after each overlay apply, together with
 `EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`
 for the branch's forwarded ports). external-rest-api publishes it as
-`profileUiBaseUrl` in `GET /api/v1/desktop/environment`. The Desktop App uses
-that origin for EvenDrive share links and for Account and social-channel links.
-Base leaves the variable unset. Unset or blank, an `https` public REST host
-that starts with `api.` is published as `profile.` plus the remainder of that
-host, with the same port and no path (`https://api.example.com` publishes
+`profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
+uses it for EvenDrive share links, **Forgot password**, profile settings
+(Account and the social-channel **Manage** buttons), and sandbox app links.
+The app stores the origin it accepts in
+`<userData>/runtime-configs/profile-origins.json` and does not wait on the
+request. Base leaves the variable unset. Unset or blank, an `https` public REST
+host that starts with `api.` is published as `profile.` plus the remainder of
+that host, with the same port and no path (`https://api.example.com` publishes
 `https://profile.example.com`). Hosted dev and prod follow that convention.
 A loopback public REST, a plain `http`
 public REST, and any host that does not start with `api.` still publish
@@ -231,10 +244,13 @@ public REST, and any host that does not start with `api.` still publish
 origin without credentials, path, query or fragment also publishes `null` and
 logs one warning at startup; that invalid value is not replaced by the
 `api.` rewrite. Set the variable explicitly when Profile UI is not on
-`profile.` plus the REST host. With `null` and no previously stored origin, the
-Desktop App derives the same `api.` rewrite for the server it is connected to.
-It does not open a Profile UI origin stored for that email on the registration
-hub, and it does not substitute another environment's hostname.
+`profile.` plus the REST host. A published `null`, or a value the Desktop App
+refuses, drops the stored origin. With no stored origin, the Desktop App
+derives the same `api.` rewrite for the server it is connected to. It does not
+open a Profile UI origin stored for that email on the registration hub, and it
+does not substitute another environment's hostname. A response that omits the
+field (an older server during a rollout) leaves the stored origin in place. See
+[Profile UI origin](../surfaces/desktop-app.md#profile-ui-origin).
 
 The server accepts any `http(s)` origin, but the Desktop App keeps only the
 ones it can safely put in a shared link, and treats any other value as `null`

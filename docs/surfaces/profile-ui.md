@@ -36,9 +36,14 @@ GET /api/v1/invitations/token/:token` before it renders.
    Profile UI then shows a password-updated screen with no session and a link to
    the ordinary login. Password reset (`POST
 /api/v1/invitations/password-reset`) follows the same post-password
-   contract. With member sign-in (OIDC) on, the page also offers "Continue with
-   …", never beside the password form or on a password reset whose preview
-   loaded. When the preview could not load, the link's purpose is unknown, so a
+   contract. Member sign-in (OIDC) is off by default
+   ([OIDC member sign-in](../../control-api/README.md#oidc-member-sign-in-unreleased)).
+   When it is on, the page offers **Continue with …** above the other actions,
+   never beside the password form and not on a password reset whose preview
+   loaded. On the acceptance panel that button is the primary, full-width
+   action, and **Accept invitation** is the full-width secondary button under
+   it. Without the provider, **Accept invitation** stays the primary action.
+   When the preview could not load, the link's purpose is unknown, so a
    reset link shows the button too; control-api then starts that sign-in without
    the invitation, because only a pending member invitation is carried into a
    sign-in. The button posts the invitation token to `/api/oidc/start`, which
