@@ -193,6 +193,46 @@ allows.
      kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
    ```
 
+   If it stops before `successfully rolled out`, do not delete the claim again,
+   and do not run the first block of this step again unless the output below says
+   so: it would overwrite `control-postgres-claim.json`. Run this block instead. It
+   deletes nothing, creates the claim only when there is none, and can be run more
+   than once. In a new shell, first set `KCTX` and `NS` as in step 1 and `OLD_PV` to
+   the volume name you wrote down, and go to the directory with
+   `control-postgres-claim.json`. (The outer braces make the shell read the whole
+   block before it runs anything. Copy them too.)
+
+   ```bash
+   {
+     NEW_CLAIM=no
+     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
+       -o jsonpath='volume={.spec.volumeName} deleting={.metadata.deletionTimestamp}') || CLAIM="not readable"
+     [ -n "$OLD_PV" ] || CLAIM="not known, because OLD_PV is not set"
+     case "$CLAIM" in
+       "")
+         echo "The old claim is gone and there is no new one: creating it."
+         kubectl --context "$KCTX" create -f control-postgres-claim.json && NEW_CLAIM=yes ;;
+       "volume=$OLD_PV deleting=")
+         echo "STOP: the old claim is still there and is not being deleted. Run this step again from its first block." ;;
+       *" deleting=")
+         echo "The new claim is there: $CLAIM"
+         NEW_CLAIM=yes ;;
+       *)
+         echo "STOP: nothing was changed. Claim: $CLAIM" ;;
+     esac
+     [ "$NEW_CLAIM" = yes ] &&
+       kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
+       kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   }
+   ```
+
+   - `deleting=` with a time: the claim goes when no pod uses it any more. Check
+     that `kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres`
+     lists none, then run the block again.
+   - The claim is there but the rollout does not finish: read the events at the end
+     of `kubectl --context "$KCTX" -n "$NS" describe pod -l app=control-postgres`,
+     repair what they name, then run the block again.
+
    Postgres starts with the superuser from its Secret and an empty database.
 
 3. Restore the roles first, then the database.
