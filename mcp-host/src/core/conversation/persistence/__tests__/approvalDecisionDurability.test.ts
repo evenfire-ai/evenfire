@@ -1,16 +1,17 @@
 /**
  * Durability of approval decisions across a restart, against a real
  * file-backed SQLite store: what a fresh pod reads back after deny, approve
- * and cancel, and after a decision whose write failed.
+ * and cancel, and after a decision or a cancel whose write failed.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { LoadAllPendingApprovalsRow } from '../../../../db/worker/protocol'
 import { logger } from '../../../../logger'
 import { ApprovalController } from '../../../extensions/approvalController'
 import { DefaultLoopController } from '../../../orchestration/loopConfig'
-import { ConversationState } from '../../../types'
+import { type Conversation, ConversationState } from '../../../types'
 import { ConversationManager } from '../../conversation'
 import { SqliteColdStartLoader } from '../sqliteColdStartLoader'
 import { type StoreHandle, makeSqliteStore } from './testHelpers'
@@ -202,6 +203,102 @@ describe('approval decisions across a restart', () => {
       const reloaded = await new ConversationManager(podB.store).getOrCreate(SESSION_KEY)
       expect(reloaded.state).toBe(ConversationState.Idle)
       await new ConversationManager(podB.store).startTurn(reloaded, 'next', 'task-next')
+    })
+  })
+
+  describe('a cancel whose write fails', () => {
+    const CANCEL_TEXT = '[Task cancelled by user before completion]'
+
+    // Fails only the cancel boundary (its message insert aborts the whole
+    // transaction); the fallback's session update inserts no message.
+    function failCancelBoundary(handle: StoreHandle) {
+      handle.worker.db.exec(`CREATE TRIGGER fail_cancel_boundary BEFORE INSERT ON messages
+        WHEN NEW.content = '${CANCEL_TEXT}'
+        BEGIN SELECT RAISE(ABORT, 'injected cancel failure'); END`)
+    }
+
+    // The state ConversationManager.cancelTurn leaves in memory before it
+    // calls the store. The store is called directly here because cancelTurn
+    // voids the promise.
+    function cancelInMemory(conv: Conversation) {
+      conv.state = ConversationState.Idle
+      conv.pending_approval = undefined
+      conv.activeTaskId = undefined
+      conv.traceContext = null
+    }
+
+    function sessionRow(handle: StoreHandle) {
+      return handle.worker.db.prepare('SELECT state, active_task_id FROM sessions').get()
+    }
+
+    function cancelMessages(handle: StoreHandle): number {
+      return (
+        handle.worker.db
+          .prepare('SELECT COUNT(*) AS n FROM messages WHERE content = ?')
+          .get(CANCEL_TEXT) as { n: number }
+      ).n
+    }
+
+    // The rows a restart rehydrates (selectPendingApprovalsAll), read through
+    // the worker op so the fixture session key's ownership check is not in play.
+    async function rehydratableRequestIds(handle: StoreHandle): Promise<string[]> {
+      const rows = await handle.persistQueue.enqueueSync<LoadAllPendingApprovalsRow[]>({
+        kind: 'load_all_pending_approvals',
+      })
+      return rows.map(row => row.approval.request_id)
+    }
+
+    it('consumes the stopped approval and leaves the session idle', async () => {
+      const podA = pod()
+      const manager = new ConversationManager(podA.store)
+      const conv = await suspendOn(manager, 'req-1', 'shell_exec')
+      expect(pendingRows(podA)).toBe(1)
+      expect(sessionRow(podA)).toEqual({ state: 'awaiting_approval', active_task_id: 'task-req-1' })
+      failCancelBoundary(podA)
+      cancelInMemory(conv)
+
+      await expect(podA.store.persistTurnCancel(conv, 'req-1')).rejects.toThrow(
+        'injected cancel failure'
+      )
+      // Witness: the boundary aborted, so the cancel message was not stored.
+      expect(cancelMessages(podA)).toBe(0)
+      expect(pendingRows(podA)).toBe(0)
+      expect(sessionRow(podA)).toEqual({ state: 'idle', active_task_id: null })
+
+      const podB = await restart(podA)
+      expect(await rehydratableRequestIds(podB)).toEqual([])
+    })
+
+    it("keeps a turn that started before the failed write settled, and that turn's approval", async () => {
+      const podA = pod()
+      const manager = new ConversationManager(podA.store)
+      const conv = await suspendOn(manager, 'req-1', 'shell_exec')
+      expect(pendingRows(podA)).toBe(1)
+      failCancelBoundary(podA)
+      cancelInMemory(conv)
+
+      const cancelOutcome = podA.store.persistTurnCancel(conv, 'req-1').then(
+        () => 'saved',
+        (err: Error) => err.message
+      )
+      // A queued follow-up starts at once: its start write is chained behind
+      // the pending cancel write.
+      const followUp = manager.startTurn(conv, 'next', 'task-next')
+      expect(await cancelOutcome).toBe('injected cancel failure')
+      await followUp
+      await manager.suspendForApproval(conv, {
+        request_id: 'req-2',
+        tool_name: 'shell_exec',
+        tool_call_id: 'tc-req-2',
+        parameters: { path: '/tmp/y' },
+        description: 'y',
+        context_snapshot: [],
+      })
+
+      expect(cancelMessages(podA)).toBe(0)
+      expect(sessionRow(podA)).toEqual({ state: 'awaiting_approval', active_task_id: 'task-next' })
+      const podB = await restart(podA)
+      expect(await rehydratableRequestIds(podB)).toEqual(['req-2'])
     })
   })
 })

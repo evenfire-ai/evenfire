@@ -857,37 +857,56 @@ export class SqliteConversationStore implements ConversationStore {
     // boot reaper matches — the D8 gate would then report activeWork forever
     // and the Host would never suspend — or leave the approval row on an idle
     // session. One op = no torn state.
-    await this.persistQueue.enqueueSync(
-      {
-        kind: 'persist_turn_boundary',
-        message: {
-          session_id: conv.id,
-          ordinal,
-          role: 'assistant',
-          content: '[Task cancelled by user before completion]',
-          content_parts: null,
-          tool_call_id: null,
-          tool_calls: null,
-          tool_name: null,
-          timestamp: Date.now() / 1000,
-          token_count: null,
-          finish_reason: 'stop',
-          spillover_ref: null,
-          is_error: 0,
-          turn_number: turnNumber,
-          input_tokens: turn?.input_tokens ?? null,
-          output_tokens: turn?.output_tokens ?? null,
-          cache_read_tokens: turn?.cache_read_tokens ?? null,
-          cache_write_tokens: turn?.cache_write_tokens ?? null,
+    // A failed write leaves the row and the awaiting state, so a restart would
+    // bring back the approval the user stopped. Unless a turn has started since
+    // the cancel, the catch consumes the row like a failed decision does (state,
+    // then the row alone). It always rethrows.
+    try {
+      await this.persistQueue.enqueueSync(
+        {
+          kind: 'persist_turn_boundary',
+          message: {
+            session_id: conv.id,
+            ordinal,
+            role: 'assistant',
+            content: '[Task cancelled by user before completion]',
+            content_parts: null,
+            tool_call_id: null,
+            tool_calls: null,
+            tool_name: null,
+            timestamp: Date.now() / 1000,
+            token_count: null,
+            finish_reason: 'stop',
+            spillover_ref: null,
+            is_error: 0,
+            turn_number: turnNumber,
+            input_tokens: turn?.input_tokens ?? null,
+            output_tokens: turn?.output_tokens ?? null,
+            cache_read_tokens: turn?.cache_read_tokens ?? null,
+            cache_write_tokens: turn?.cache_write_tokens ?? null,
+          },
+          sessionId: conv.id,
+          state: 'idle',
+          activeTaskId: null, // D.1 — cancel clears the in-flight task
+          activeTraceContext: null,
+          ...(pendingRequestId !== undefined ? { deletePendingRequestId: pendingRequestId } : {}),
         },
-        sessionId: conv.id,
-        state: 'idle',
-        activeTaskId: null, // D.1 — cancel clears the in-flight task
-        activeTraceContext: null,
-        ...(pendingRequestId !== undefined ? { deletePendingRequestId: pendingRequestId } : {}),
-      },
-      sessionKey
-    )
+        sessionKey
+      )
+    } catch (err) {
+      // Read before any await. A turn started since the cancel has its start
+      // write queued behind this one, so the fallback would run after it and
+      // clear that turn's task id. That start write already moved the stored
+      // session on, so the boot prune deletes the stale row: skip the fallback.
+      const noTurnSinceCancel =
+        conv.activeTaskId === undefined && conv.state === ConversationState.Idle
+      if (pendingRequestId !== undefined && noTurnSinceCancel) {
+        // If the store rejects both fallback writes (e.g. a dead worker), the
+        // row can still come back on restart, as for a failed decision.
+        await this.consumeAfterFailedDecision(conv, pendingRequestId, 'cancel', sessionKey)
+      }
+      throw err
+    }
   }
 
   /**
