@@ -3,33 +3,51 @@
  * Manual / CI entry: run style-rules across the full repo tree (all files
  * the rules in rules.mjs claim to cover via `applies()`).
  *
- * Covers Desktop renderer style invariants plus the shared Control/Profile
- * table-system boundary.
+ *   --base <ref>      What the rules that only report new problems compare with. Without
+ *                     it they compare with HEAD, so they only see uncommitted changes.
+ *                     With it, a missing base or `typescript` fails the run.
+ *   --format github   Annotate the pull request.
+ *   --strict          Make warnings fail the run.
  */
-import { spawnSync } from 'node:child_process'
-import { dirname, resolve } from 'node:path'
 import process from 'node:process'
-import { fileURLToPath } from 'node:url'
-import { checkFiles, reportAndExitCode } from './check.mjs'
+import { parseArgs } from 'node:util'
+import { checkFiles, reportAndExitCode, reportFailure, rulesToSkip } from './check.mjs'
+import { compareWithHead, compareWithRef, gitPaths } from './comparison.mjs'
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+function run() {
+  const { values } = parseArgs({
+    options: {
+      base: { type: 'string' },
+      format: { type: 'string', default: 'text' },
+      strict: { type: 'boolean', default: false },
+    },
+  })
+  if (!['text', 'github'].includes(values.format)) {
+    throw new Error(`style-rules: unknown format "${values.format}"`)
+  }
 
-const failOnWarn = process.argv.includes('--strict')
+  const explicitBase = values.base !== undefined
+  const comparison = explicitBase ? compareWithRef(values.base) : compareWithHead()
+  if (!comparison) {
+    throw new Error(
+      `style-rules: base "${values.base}" not found — a shallow clone has to include it`
+    )
+  }
 
-const ls = spawnSync('git', ['ls-files'], {
-  cwd: repoRoot,
-  encoding: 'utf8',
-})
-
-if (ls.status !== 0) {
-  process.stderr.write(ls.stderr || 'Failed to list git files.\n')
-  process.exit(ls.status ?? 1)
+  const result = checkFiles(
+    gitPaths(['ls-files', '-z']),
+    comparison,
+    rulesToSkip({ required: explicitBase })
+  )
+  return reportAndExitCode(result, {
+    failOnWarn: values.strict,
+    github: values.format === 'github',
+  })
 }
 
-const files = ls.stdout
-  .split(/\r?\n/)
-  .map(f => f.trim())
-  .filter(Boolean)
-
-const result = checkFiles(files)
-process.exit(reportAndExitCode(result, { failOnWarn }))
+try {
+  process.exitCode = run()
+} catch (error) {
+  reportFailure(error)
+  process.exitCode = 1
+}
