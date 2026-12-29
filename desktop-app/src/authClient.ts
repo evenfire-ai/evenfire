@@ -16,7 +16,6 @@ import {
   TeamAgents,
   TeamContexts,
   TeamDirectoryResult,
-  TeamMember,
   TeamSummary,
   UpdateNotificationPreferencesInput,
   UserAgents,
@@ -572,12 +571,6 @@ export class AuthClient {
 
   async getTeamAgents(sessionToken: string): Promise<TeamAgents> {
     return requestJson<TeamAgents>('GET', url('/api/v1/team/agents'), { token: sessionToken })
-  }
-
-  async getTeamMembers(sessionToken: string): Promise<{ items: TeamMember[] }> {
-    return requestJson<{ items: TeamMember[] }>('GET', url('/api/v1/team/members'), {
-      token: sessionToken,
-    })
   }
 
   async listPendingWorkflowApprovals(

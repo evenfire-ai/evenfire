@@ -173,38 +173,6 @@ describe('AppService team directory loading', () => {
     expect(service.authClient.getTeamAgents).not.toHaveBeenCalled()
   })
 
-  it('loads refreshed team directory data from the readonly endpoint', async () => {
-    const payload = {
-      currentTeamId: 'team-1',
-      items: [
-        {
-          team: { id: 'team-1', name: 'Alpha', role: 'member' as const },
-          members: [],
-          contextIds: ['ctx-a'],
-          agentNames: ['agent-a'],
-        },
-      ],
-    }
-    const service = new AppService() as unknown as {
-      sessionToken: string | null
-      authClient: {
-        getInitialTeamDirectory: ReturnType<typeof vi.fn>
-        switchTeam: ReturnType<typeof vi.fn>
-      }
-      getTeamsDirectory: () => Promise<unknown>
-    }
-    service.sessionToken = 'session-token'
-    service.authClient = {
-      getInitialTeamDirectory: vi.fn().mockResolvedValue(payload),
-      switchTeam: vi.fn(),
-    } as never
-
-    await expect(service.getTeamsDirectory()).resolves.toEqual(payload)
-
-    expect(service.authClient.getInitialTeamDirectory).toHaveBeenCalledWith('session-token')
-    expect(service.authClient.switchTeam).not.toHaveBeenCalled()
-  })
-
   it('uses active agent names returned by the access catalog without enrichment filtering', async () => {
     const service = new AppService() as unknown as {
       sessionToken: string | null

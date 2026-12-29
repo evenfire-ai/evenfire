@@ -25,16 +25,6 @@ function buildTeamDirectoryMap(directory: TeamDirectoryResult | undefined) {
   return nextMap
 }
 
-function teamDirectoryError(
-  directory: TeamDirectoryResult | undefined,
-  error: unknown
-): string | null {
-  if (error) return toErrorMessage(error)
-  if (!directory?.restoreFailed) return null
-  const { message, attemptedTeamId, currentTeamId: landedTeamId } = directory.restoreFailed
-  return `Session left on team ${landedTeamId} after failing to restore ${attemptedTeamId}. Please log in again. (${message})`
-}
-
 export function useTeamsDataController() {
   const queryClient = useQueryClient()
   const initialLastUpdatedAtRef = useRef(Date.now())
@@ -64,7 +54,7 @@ export function useTeamsDataController() {
   }, [fetchDirectory])
 
   const refreshInitialDirectory = useCallback(async () => {
-    await fetchDirectory(() => window.clerum.team.initialDirectory())
+    await fetchDirectory(() => window.clerum.team.directory())
   }, [fetchDirectory])
 
   const ensureHydrated = useCallback(async () => {
@@ -89,7 +79,7 @@ export function useTeamsDataController() {
   return useMemo(
     () => ({
       loading: directoryQuery.fetchStatus === 'fetching' || directoryQuery.status === 'pending',
-      error: teamDirectoryError(directoryQuery.data, directoryQuery.error),
+      error: directoryQuery.error ? toErrorMessage(directoryQuery.error) : null,
       teams: directoryQuery.data?.items.map(item => item.team) ?? EMPTY_TEAMS,
       teamMembers: currentTeamId
         ? (teamDirectory[currentTeamId]?.members ?? EMPTY_MEMBERS)

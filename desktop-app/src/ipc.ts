@@ -1103,14 +1103,6 @@ export function registerIpcHandlers(
     return { supported: true, id }
   })
 
-  ipcMain.handle('team:list', async event => {
-    assertTrustedSender(event)
-    return service.listTeams()
-  })
-  ipcMain.handle('team:members', async event => {
-    assertTrustedSender(event)
-    return service.listTeamMembers()
-  })
   registerGfsResolveHandler(service, getMainWindow)
   ipcMain.handle('gfs:resolveForNavigation', async (event, payload: { uri: string }) => {
     assertTrustedSender(event)
@@ -1696,10 +1688,6 @@ export function registerIpcHandlers(
     }
   )
   ipcMain.handle('team:directory', async event => {
-    assertTrustedSender(event)
-    return service.getTeamsDirectory()
-  })
-  ipcMain.handle('team:initialDirectory', async event => {
     assertTrustedSender(event)
     return service.getInitialTeamsDirectory()
   })

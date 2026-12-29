@@ -161,7 +161,6 @@ import {
   ShellAction,
   TaskProgressStreamEvent,
   TeamDirectoryResult,
-  TeamMember,
   TeamSummary,
   TokenMetadata,
   UpdateNotificationPreferencesInput,
@@ -1810,8 +1809,9 @@ export class AppService {
    * a login replaces it without a logout. Sandbox-ui work
    * that awaits the network (open mint, OAuth authorize-url fetch) captures it
    * first and drops its effects if it moved. `sessionGeneration` cannot serve:
-   * every token commit bumps it, including the two of each transient team hop
-   * that unrelated concurrent work performs while a mint is in flight.
+   * it also advances while the same user stays signed in, for example on a
+   * deliberate team switch or a runtime config selection that keeps the same
+   * environment.
    * `listWorkflows` captures it too, so a listing never mixes two sessions.
    */
   private sandboxUiSessionEpoch = 0
@@ -4832,17 +4832,6 @@ export class AppService {
     return this.me.id
   }
 
-  async listTeams(): Promise<{ currentTeamId: string; items: TeamSummary[] }> {
-    const token = this.requireSessionToken()
-    return this.authClient.listTeams(token)
-  }
-
-  async listTeamMembers(): Promise<TeamMember[]> {
-    const token = this.requireSessionToken()
-    const result = await this.authClient.getTeamMembers(token)
-    return Array.isArray(result.items) ? result.items : []
-  }
-
   async listPendingWorkflowApprovals(limit = 20): Promise<PendingWorkflowApproval[]> {
     const token = this.requireSessionToken()
     try {
@@ -5271,10 +5260,6 @@ export class AppService {
     return this.runWithTeamContext(teamId, token =>
       this.authClient.downloadWorkflowRunArtifact(token, ns, name, runId, artifactName)
     )
-  }
-
-  async getTeamsDirectory(): Promise<TeamDirectoryResult> {
-    return this.getInitialTeamsDirectory()
   }
 
   async switchTeam(teamId: string): Promise<SessionState> {

@@ -76,8 +76,6 @@ import {
   SetHostModelResult,
   TaskProgressStreamEvent,
   TeamDirectoryResult,
-  TeamMember,
-  TeamSummary,
   TokenMetadata,
   WakeHostResult,
   WorkflowApprovalDecisionResult,
@@ -150,10 +148,7 @@ declare global {
         logout: () => Promise<{ ok: true; sessionGeneration: number }>
       }
       team: {
-        list: () => Promise<{ currentTeamId: string; items: TeamSummary[] }>
-        members: () => Promise<TeamMember[]>
         directory: () => Promise<TeamDirectoryResult>
-        initialDirectory: () => Promise<TeamDirectoryResult>
         switch: (teamId: string) => Promise<SessionState>
       }
       gfs: {

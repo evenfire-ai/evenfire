@@ -125,7 +125,7 @@ export interface AppControllerClerumOptions {
   sessionStateError?: unknown
   /** Payload for `auth.getDesktopReleaseStatus`. */
   desktopReleaseStatus?: typeof DEFAULT_DESKTOP_RELEASE_STATUS
-  /** Payload for `team.directory` / `team.initialDirectory` / `team.list`. */
+  /** Payload for `team.directory`. */
   teamDirectory?: { items: unknown[]; currentTeamId: string }
   /** Overrides on the authenticated `me` the session state reports. */
   me?: Partial<typeof HARNESS_ME>
@@ -354,10 +354,7 @@ export function extendMockClerumForAppController(
       acknowledgeBrowserSignInResult: vi.fn(),
     },
     team: {
-      list: vi.fn(async () => teamDirectoryPayload),
-      members: vi.fn(async () => []),
       directory: teamDirectory,
-      initialDirectory: teamDirectory,
       switch: switchTeam,
     },
     access: {

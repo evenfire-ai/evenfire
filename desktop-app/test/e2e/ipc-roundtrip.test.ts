@@ -47,17 +47,6 @@ describe('IPC roundtrip e2e', () => {
     expect(health.rpcProxy.ok).toBe(true)
   })
 
-  // ── Test 3: Team listing ─────────────────────────────────────────
-  it('3. team:list returns teams for authenticated user', async () => {
-    const result = (await invoke('team:list')) as {
-      currentTeamId: string
-      items: Array<{ id: string; name: string }>
-    }
-    expect(result.currentTeamId).toBeTruthy()
-    expect(Array.isArray(result.items)).toBe(true)
-    expect(result.items.length).toBeGreaterThanOrEqual(1)
-  })
-
   // ── Test 4: Access catalog ───────────────────────────────────────
   it('4. access:getCatalog and refreshCatalog return agent/context lists', async () => {
     const refreshed = (await invoke('access:refreshCatalog')) as {

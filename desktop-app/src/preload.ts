@@ -267,10 +267,7 @@ const clerum = Object.freeze({
     logout: () => ipcRenderer.invoke('auth:logout'),
   },
   team: {
-    list: () => ipcRenderer.invoke('team:list'),
-    members: () => ipcRenderer.invoke('team:members'),
     directory: () => ipcRenderer.invoke('team:directory'),
-    initialDirectory: () => ipcRenderer.invoke('team:initialDirectory'),
     switch: (teamId: string) => ipcRenderer.invoke('team:switch', { teamId }),
   },
   gfs: {

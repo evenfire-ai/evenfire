@@ -434,18 +434,6 @@ export type TeamDirectoryResult = {
   currentTeamId: string
   truncated?: boolean
   items: TeamDirectoryEntry[]
-  /**
-   * Populated when the best-effort attempt to restore the session to the
-   * originally selected team fails. The server-side session has already
-   * advanced to `currentTeamId` (which differs from `attemptedTeamId`) and
-   * the in-memory session token has been updated accordingly, but callers
-   * should prompt the user to re-authenticate to recover cleanly.
-   */
-  restoreFailed?: {
-    message: string
-    attemptedTeamId: string
-    currentTeamId: string
-  }
 }
 
 export type UserContexts = {

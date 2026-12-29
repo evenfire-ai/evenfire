@@ -103,10 +103,9 @@ describe('ipc host status stream handlers', () => {
     deleteRuntimeConfig: vi.fn(),
     openProfileSettings: vi.fn(),
     logout: vi.fn(),
-    listTeams: vi.fn(),
-    listTeamMembers: vi.fn(),
     listPendingWorkflowApprovals: vi.fn(),
     decideWorkflowApproval: vi.fn(),
+    getInitialTeamsDirectory: vi.fn(),
     switchTeam: vi.fn(),
     getAccessCatalog: vi.fn(),
     refreshAccessCatalog: vi.fn(),
@@ -176,6 +175,25 @@ describe('ipc host status stream handlers', () => {
       await service.logout()
       return 0
     })
+  })
+
+  it('exposes the team directory only through team:directory', () => {
+    const channels = [...testState.handlers.keys()]
+    expect(channels).toContain('team:directory')
+    expect(
+      channels.filter(channel =>
+        ['team:list', 'team:members', 'team:initialDirectory'].includes(channel)
+      )
+    ).toEqual([])
+  })
+
+  it('answers team:directory with the directory the service returns', async () => {
+    const directory = { currentTeamId: 'team-a', items: [] }
+    service.getInitialTeamsDirectory.mockResolvedValueOnce(directory)
+    const { event } = makeTrustedEvent()
+    await expect(Promise.resolve(testState.handlers.get('team:directory')?.(event))).resolves.toBe(
+      directory
+    )
   })
 
   it('rejects legacy chat deletion without a binding fence', async () => {
@@ -1490,7 +1508,6 @@ describe('ipc desktop window handlers', () => {
     getSessionState: vi.fn(),
     getDependenciesHealth: vi.fn(),
     logout: vi.fn(),
-    listTeams: vi.fn(),
     switchTeam: vi.fn(),
     getAccessCatalog: vi.fn(),
     refreshAccessCatalog: vi.fn(),

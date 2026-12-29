@@ -79,9 +79,6 @@ test('trusted typing during blank-to-saved handoff stays on the originating comp
       },
       team: {
         directory: async () => ({ items: [], currentTeamId: me.teamId }),
-        initialDirectory: async () => ({ items: [], currentTeamId: me.teamId }),
-        list: async () => ({ items: [], currentTeamId: me.teamId }),
-        members: async () => [],
       },
       access: { refreshCatalog: async () => catalog, getCatalog: async () => catalog },
       approvals: { listPending: async () => [] },
