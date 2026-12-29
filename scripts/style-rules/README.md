@@ -104,9 +104,11 @@ each `case` counts on its own. There is no baseline file:
 if (/too big/i.test(msg)) {
 ```
 
-An exception covers one rule on the next line and works for every rule. It can be
-a `//`, `/* */` or `{/* */}` comment, and in CSS only `/* */`. Exceptions for
-several rules can be stacked. There are no per-file exceptions.
+An exception covers one rule on the next line. It can be a `//`, `/* */` or
+`{/* */}` comment, and in CSS only `/* */`. Exceptions for several rules can be
+stacked. There are no per-file exceptions, so `da-no-new-component-css`, which
+rejects the whole file, does not accept one: add the file to
+`ALLOWED_DESKTOP_CSS` in `rules.mjs` instead.
 
 - The comment starts and ends on a line of its own. With code on that line, it is
   an error and covers nothing.
