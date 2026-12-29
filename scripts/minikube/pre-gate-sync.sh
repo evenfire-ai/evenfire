@@ -831,7 +831,10 @@ if [[ "${cluster_changed}" == "true" ]]; then
       make minikube-apply-secrets
       gfs_mutation=false
       [[ "${GATE_NAME}" == "minikube-t2" ]] && gfs_mutation=true
+      # Its release-floor check has to judge the images the migration above ran
+      # with, not the published ones they replaced.
       T2_SKIP_LOCK=true T2_LOCK_TOKEN="${T2_LOCK_TOKEN}" MINIKUBE_GFS_MUTATION="${gfs_mutation}" \
+        CONTROL_API_IMAGE_LABEL_SOURCE=docker \
         make minikube-deploy-all
       if [[ "${FORCE_RESTART}" == "true" || "${INCREMENTAL_FULL_IMAGE_BUILD}" == "true" ]]; then
         make minikube-restart-all

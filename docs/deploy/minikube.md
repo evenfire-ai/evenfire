@@ -177,6 +177,13 @@ up. Everything else stays on the release digest, and the run ends with an
 explicit `SHADOWED:` list of what is local and what is not. The next
 `make minikube-setup` re-pulls and discards the shadow set.
 
+If your tree brings a newer database schema than the published release, that
+setup is refused with `release_below_floor` after the pre-gate, and so is
+`make minikube-deploy-all` when you run it yourself: both check the published
+control-api, which is older than the database now. Keep using
+`make minikube-pre-gate-sync`, which checks the images it built, or see
+[Going back to an older branch](#going-back-to-an-older-branch).
+
 Two changes it cannot cover in that mode, both of which stop the gate instead of
 passing it: a changed path that maps to no image at all, and a cluster whose
 release images name no commit this clone has (so the changed set is unknowable).

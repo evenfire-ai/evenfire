@@ -580,8 +580,8 @@ grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE="${CONTROL_API_IMAGE_LABEL_SOURCE:-regis
   "$ROOT/deploy/scripts/converge-control-db-after-reset.sh" || fail "converge does not pass the label source"
 [ "$(grep -c 'CONTROL_API_IMAGE_LABEL_SOURCE="\$MIGRATION_LABEL_SOURCE"' "$ROOT/scripts/minikube/full-setup.sh")" = 2 ] \
   || fail "full-setup does not pass the label source on both paths"
-grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE=docker' "$ROOT/scripts/minikube/pre-gate-sync.sh" \
-  || fail "pre-gate-sync does not use docker labels"
+[ "$(grep -c 'CONTROL_API_IMAGE_LABEL_SOURCE=docker' "$ROOT/scripts/minikube/pre-gate-sync.sh")" = 2 ] \
+  || fail "pre-gate-sync does not use docker labels for its migration and its deploy-all"
 grep -q 'CONTROL_API_IMAGE_LABEL_SOURCE=docker' "$ROOT/Makefile" \
   || fail "the local database reset target does not use docker labels"
 pass "every_caller_passes_three_pins"
@@ -734,6 +734,26 @@ for path in full-setup deploy-all; do
   done
 done
 pass "full_setup_and_deploy_all_check_before_their_overlay_apply"
+
+# pre-gate-sync on a ghcr profile: the control-api it built stands under the
+# published ref in the profile's daemon, and its migration recorded the floor.
+# The registry still has the older published image under that ref.
+shadow_built() {
+  reset_state; database present; write_floor control-api:identity-foundation
+  publish daemon example/control-api:old identity-foundation
+  render example/control-api:old
+}
+cp "$CAPABLE_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+shadow_built
+CONTROL_API_IMAGE_LABEL_SOURCE=docker apply_path deploy-all ghcr
+overlay_applied || fail "deploy-all refuses the shadow build that pre-gate-sync just migrated with"
+! grep -q '^crane' "$STATE/calls.log" || fail "deploy-all read the published image instead of the shadow build"
+shadow_built
+apply_path deploy-all ghcr
+[ "$RC" != 0 ] && ! overlay_applied && grep -q 'release_below_floor' "$TMP/stderr" \
+  || fail "deploy-all on its own does not judge the published image"
+cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+pass "pre_gate_sync_deploys_the_shadow_build_it_migrated_with"
 
 reset_state; database present; : >"$STATE/rollout-error"; render example/control-api:old
 migrate "$OLD_TOOLING"

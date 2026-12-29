@@ -31,9 +31,11 @@ while [ "$#" -gt 0 ]; do
   shift 2
 done
 # Local builds exist only in the profile's daemon, ghcr images in the registry.
+# pre-gate-sync.sh puts its own builds into the daemon under the ghcr refs, and
+# sets CONTROL_API_IMAGE_LABEL_SOURCE=docker so that those are judged.
 case "$IMAGE_SOURCE" in
   local) label_source=docker ;;
-  ghcr) label_source=registry ;;
+  ghcr) label_source="${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" ;;
   *)
     printf "[release-floor] ERROR: --image-source must be local or ghcr, got '%s'\n" \
       "$IMAGE_SOURCE" >&2
