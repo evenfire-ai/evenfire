@@ -95,7 +95,7 @@ describe('workflowRecipeRunState', () => {
 
     expect(isRecipeReadyToRun(r, { phase: 'active' })).toBe(false)
     expect(getRecipeRunDisabledReason(r, { phase: 'active' })).toBe(
-      'Workflow runtime is preparing transport workload: web-search.'
+      'Plugin runtime is preparing transport workload: web-search.'
     )
   })
 
@@ -142,7 +142,7 @@ describe('workflowRecipeRunState', () => {
 
     expect(isRecipeReadyToRun(r, { phase: 'deploying' })).toBe(false)
     expect(getRecipeRunDisabledReason(r, { phase: 'deploying' })).toBe(
-      'Recipe is deploying; wait until it is active.'
+      'Plugin is deploying; wait until it is active.'
     )
   })
 
@@ -171,7 +171,7 @@ describe('workflowRecipeRunState', () => {
     const r = recipe()
 
     expect(isRecipeReadyToRun(r, null)).toBe(false)
-    expect(getRecipeRunDisabledReason(r, null)).toBe('Recipe status is still loading.')
+    expect(getRecipeRunDisabledReason(r, null)).toBe('Plugin status is still loading.')
   })
 
   it('allows Run while an active recipe has a running workflow execution', () => {
@@ -348,7 +348,7 @@ describe('workflowRecipeRunState', () => {
 
     expect(isRecipeReadyToRun(r, { phase: 'active' })).toBe(false)
     expect(getRecipeRunDisabledReason(r, { phase: 'active' })).toBe(
-      'Workflow is installed but does not declare spec.triggers.onDemand, so Control UI and Desktop cannot trigger it manually. Add an on-demand trigger before running it.'
+      'Plugin is installed but does not declare spec.triggers.onDemand, so Control UI and Desktop cannot trigger it manually. Add an on-demand trigger before running it.'
     )
   })
 
@@ -362,7 +362,7 @@ describe('workflowRecipeRunState', () => {
 
     expect(isRecipeReadyToRun(r, { phase: 'active' })).toBe(false)
     expect(getRecipeRunDisabledReason(r, { phase: 'active' })).toBe(
-      'Workflow on-demand trigger does not allow user actors. Add "user" to spec.triggers.onDemand.allowedActors for Control UI and Desktop App runs.'
+      'Plugin on-demand trigger does not allow user actors. Add "user" to spec.triggers.onDemand.allowedActors for Control UI and Desktop App runs.'
     )
   })
 
@@ -370,7 +370,7 @@ describe('workflowRecipeRunState', () => {
     const r = recipe({ spec: { workloads: [{ id: 'w1' }] } })
 
     expect(isRecipeReadyToRun(r, { phase: 'active' })).toBe(false)
-    expect(getRecipeRunDisabledReason(r, { phase: 'active' })).toBe('Recipe has no steps to run.')
+    expect(getRecipeRunDisabledReason(r, { phase: 'active' })).toBe('Plugin has no steps to run.')
   })
 
   it('filters stale runs from a deleted previous recipe instance', () => {

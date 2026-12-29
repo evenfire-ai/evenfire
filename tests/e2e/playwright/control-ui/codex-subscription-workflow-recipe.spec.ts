@@ -16,7 +16,7 @@ import { loginControlUiVisible } from '../helpers/visible-login'
 
 const BASE_API = process.env.CONTROL_API_URL ?? process.env.CONTROL_API_BASE_URL ?? ''
 const RECIPE_NS = 'sandbox-recipes'
-const CODEX_TEMPLATE = 'Agentic Workflow (Codex Subscription)'
+const CODEX_TEMPLATE = 'Agentic Plugin (Codex Subscription)'
 
 type ApiResult<T> = { status: number; data: T; text: string }
 
@@ -109,8 +109,8 @@ test.describe('Codex subscription workflow recipe authoring', () => {
       await page.getByRole('menuitem', { name: 'Edit' }).click()
       await expect(page).toHaveURL(new RegExp(`edit=1`))
 
-      await page.getByLabel('Load recipe template').selectOption(CODEX_TEMPLATE)
-      const manifest = page.getByLabel('Recipe JSON (WorkflowRecipe manifest)')
+      await page.getByLabel('Load plugin template').selectOption(CODEX_TEMPLATE)
+      const manifest = page.getByLabel('Plugin JSON (WorkflowRecipe manifest)')
       await expect(manifest).toContainText('"provider": "codex-subscription"')
       await expect(manifest).not.toContainText('secretRef')
 

@@ -87,9 +87,9 @@ describe('OutputsPage', () => {
 
     expect(screen.getByText('Agent Outputs')).toBeInTheDocument()
     expect(screen.getByRole('columnheader', { name: 'File' })).toBeInTheDocument()
-    expect(screen.getByRole('columnheader', { name: 'Recipe' })).toBeInTheDocument()
-    expect(screen.queryByText(/No workflow artifacts found/)).not.toBeInTheDocument()
-    expect(screen.getByRole('status', { name: 'Loading recipe artifacts…' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Plugin' })).toBeInTheDocument()
+    expect(screen.queryByText(/No plugin artifacts found/)).not.toBeInTheDocument()
+    expect(screen.getByRole('status', { name: 'Loading plugin artifacts…' })).toBeInTheDocument()
   })
 
   it('keeps desktop artifact headers mounted while the desktop tab is loading', () => {
@@ -99,7 +99,7 @@ describe('OutputsPage', () => {
     render(<OutputsPage />)
 
     expect(screen.getByRole('columnheader', { name: 'File' })).toBeInTheDocument()
-    expect(screen.getByRole('columnheader', { name: 'Host' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Agent' })).toBeInTheDocument()
     expect(screen.queryByText(/No desktop app artifacts found/)).not.toBeInTheDocument()
     expect(
       screen.getByRole('status', { name: 'Loading desktop app artifacts…' })
@@ -137,7 +137,7 @@ describe('OutputsPage', () => {
     render(<OutputsPage />)
 
     expect(await screen.findByText('report.md')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Actions for workflow artifact report.md' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for plugin artifact report.md' }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Download' }))
 
     await waitFor(() =>

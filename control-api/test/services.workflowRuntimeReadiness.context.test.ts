@@ -53,4 +53,26 @@ describe('workflow runtime readiness reads the recipe Context, not the McpServer
     const { gateway, recipe } = await arrange({ contextRef: 'some-other-context' })
     expect(await getWorkflowRuntimeReadiness(gateway as never, recipe)).toEqual({ ready: true })
   })
+
+  it('names the plugin and the connector, never the Context, when access is not ready', async () => {
+    const { gateway, recipe } = await arrange({})
+    const spec = { ...recipe.spec, contextRef: 'internal-scope' }
+
+    expect(await getWorkflowRuntimeReadiness(gateway as never, { ...recipe, spec })).toMatchObject({
+      reason: 'context_missing',
+      message:
+        'Connector access for plugin "digest" is not ready yet. Retry when the plugin is ready.',
+    })
+
+    await gateway.createResource(
+      'contexts',
+      { metadata: { name: 'internal-scope' }, spec: { mcpServers: [] } },
+      NS
+    )
+    expect(await getWorkflowRuntimeReadiness(gateway as never, { ...recipe, spec })).toMatchObject({
+      reason: 'context_allowlist_missing',
+      message:
+        'Plugin "digest" does not have access to connector "wf-digest-transport" yet. Retry when the plugin is ready.',
+    })
+  })
 })

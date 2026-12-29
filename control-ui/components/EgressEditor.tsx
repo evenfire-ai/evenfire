@@ -176,7 +176,8 @@ export function EgressEditor({
       {mode === 'advanced' ? (
         <div className="cu-warning-card" role="alert">
           This resource has existing egress bindings that cannot be represented by the simple
-          editor. Switch to an explicit mode to replace them, or keep the server unchanged.
+          editor. Switch to an explicit mode to replace them, or keep the current bindings
+          unchanged.
         </div>
       ) : null}
 

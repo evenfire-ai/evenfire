@@ -5,7 +5,7 @@
 #   CRD apply → WRC deploys workload+services → coordinator connects →
 #   mcp-host executes step with web-search MCP → LLM streams → PDF output
 #
-# Model/timeout choices mirror the Control UI's "Agentic Workflow (PDF Report)"
+# Model/timeout choices mirror the Control UI's "Agentic Plugin (PDF Report)"
 # template shipped from `control-ui/components/RecipeEditor.tsx`. Per project
 # convention for E2E tests (user directive 2026-04-23), agentic-flow recipes
 # must use at minimum `glm-4.7` — a faster model would mask real-world

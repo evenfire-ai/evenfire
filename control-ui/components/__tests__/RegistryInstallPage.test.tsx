@@ -138,9 +138,9 @@ describe('RegistryInstallPage — WorkflowRecipe preview egress editor', () => {
 
     render(<RegistryInstallPage />)
 
-    expect(await screen.findByRole('heading', { name: 'Marketplace recipe' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Marketplace plugin' })).toBeInTheDocument()
     expect(
-      screen.getByText('Review the recipe package and manifest before installation.')
+      screen.getByText('Review the plugin package and manifest before installation.')
     ).toBeInTheDocument()
     expect(screen.queryByText('Install Plugin from Marketplace')).not.toBeInTheDocument()
     expect(screen.queryByText('Step 1 of 3')).not.toBeInTheDocument()
@@ -292,7 +292,7 @@ describe('RegistryInstallPage — WorkflowRecipe preview egress editor', () => {
     vi.mocked(getRegistryEntryVersion).mockResolvedValueOnce(RECIPE_ENTRY)
     render(<RegistryInstallPage />)
 
-    expect(await screen.findByRole('heading', { name: 'Marketplace recipe' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Marketplace plugin' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
     expect(await screen.findByText('External Egress Editor')).toBeInTheDocument()
     fireEvent.change(screen.getByDisplayValue('No external egress (closed by default)'), {

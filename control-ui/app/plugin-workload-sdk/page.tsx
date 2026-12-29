@@ -316,7 +316,7 @@ export default function PluginWorkloadSdkPage() {
               Plugin SDK
             </>
           }
-          subtitle="Per-recipe capability grants, quota, and invocation audit for promptBridge and clientNotifications."
+          subtitle="Per-plugin capability grants, quota, and invocation audit for promptBridge and clientNotifications."
           secondaryActions={
             view === 'grants' ? (
               <Button
@@ -873,12 +873,12 @@ function GrantFormModal({
             ) : null}
             {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
 
-            <FormSection title="Recipe binding">
+            <FormSection title="Plugin binding">
               {!isEdit && recipeOptions.length > 0 ? (
                 <Field
-                  label="Recipe (declares the SDK)"
+                  label="Plugin (declares the SDK)"
                   htmlFor="sdk-recipe-pick"
-                  description="Pick an installed recipe that uses the SDK — the form is seeded from its spec (event types, callers, provider/model) and the notify users default to the recipe's access grant."
+                  description="Pick an installed plugin that uses the SDK — the form is seeded from its spec (event types, callers, provider/model) and the notify users default to the plugin's access grant."
                 >
                   <SelectInput
                     id="sdk-recipe-pick"
@@ -886,7 +886,7 @@ function GrantFormModal({
                     value={recipeKey}
                     onChange={e => void applyRecipePrefill(e.target.value)}
                   >
-                    <option value="">Select a recipe…</option>
+                    <option value="">Select a plugin…</option>
                     {recipeOptions.map(option => (
                       <option key={option.value} value={option.value}>
                         {option.label} ({option.description})
@@ -895,7 +895,7 @@ function GrantFormModal({
                   </SelectInput>
                 </Field>
               ) : null}
-              <Field label="Recipe namespace" htmlFor="sdk-ns" required>
+              <Field label="Plugin namespace" htmlFor="sdk-ns" required>
                 <TextInput
                   id="sdk-ns"
                   compact
@@ -904,7 +904,7 @@ function GrantFormModal({
                   disabled={isEdit}
                 />
               </Field>
-              <Field label="Recipe name" htmlFor="sdk-recipe" required>
+              <Field label="Plugin name" htmlFor="sdk-recipe" required>
                 <TextInput
                   id="sdk-recipe"
                   compact

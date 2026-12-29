@@ -107,7 +107,7 @@ describe('RecipeSecretsPanel', () => {
     expect(screen.getByText('apiKey, dbPassword')).toBeInTheDocument()
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Add recipe secret operator-api-credentials' })
+      screen.getByRole('button', { name: 'Add plugin secret operator-api-credentials' })
     )
 
     expect(pushMock).toHaveBeenCalledWith(
@@ -125,7 +125,7 @@ describe('RecipeSecretsPanel', () => {
     expect(screen.getByText('Owner: operator-secret-recipe')).toBeInTheDocument()
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Actions for recipe secret operator-api-credentials' })
+      screen.getByRole('button', { name: 'Actions for plugin secret operator-api-credentials' })
     )
     fireEvent.click(screen.getByRole('menuitem', { name: 'Update' }))
 
@@ -153,7 +153,7 @@ describe('RecipeSecretsPanel', () => {
 
     expect(
       await screen.findByText(
-        'This recipe uses a broker-backed agent and does not require an LLM secret.'
+        'This plugin uses a broker-backed agent and does not require an LLM secret.'
       )
     ).toBeInTheDocument()
     expect(screen.queryByText('Missing')).not.toBeInTheDocument()

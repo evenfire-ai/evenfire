@@ -17,7 +17,7 @@ describe('PluginsEmptyState', () => {
       Object.assign(new Error('x'), { status: 409, code: 'no_org' })
     )
     render(<PluginsEmptyState />)
-    expect(screen.getByText(/packaged, versioned workflows/i)).toBeInTheDocument()
+    expect(screen.getByText(/packaged, versioned automations/i)).toBeInTheDocument()
     expect(screen.getByText(/recurring jobs/i)).toBeInTheDocument()
     expect(screen.getByText(/webhook/i)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /learn more about plugins/i })).toHaveAttribute(

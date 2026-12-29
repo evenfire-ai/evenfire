@@ -11,7 +11,7 @@ export const CREATE_FLOW_LOADING = {
   },
   createCommunicationChannel: {
     iconKey: 'broadcast',
-    title: 'Create communication channel',
+    title: 'Create external channel',
     subtitle: 'Define channel routing and link it to an agent.',
     backLabel: 'Back to channels',
     steps: ['Channel', 'Routing'],
@@ -44,7 +44,7 @@ export const CREATE_FLOW_LOADING = {
   createSecret: {
     iconKey: 'key',
     title: 'Create secret',
-    subtitle: 'Store credentials for LLM providers, connectors, or recipes.',
+    subtitle: 'Store credentials for LLM providers, connectors, or plugins.',
     backLabel: 'Back to secrets',
     steps: ['Secret', 'Values'],
     stepFlowClassName: 'cu-create-step-flow--2',

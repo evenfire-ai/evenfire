@@ -114,7 +114,7 @@ export function RecipeSecretsPanel({
       setRows(next)
       onCountChange?.(next.length)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load recipe secrets')
+      setError(e instanceof Error ? e.message : 'Failed to load plugin secrets')
     } finally {
       setLoading(false)
     }
@@ -151,8 +151,8 @@ export function RecipeSecretsPanel({
       return
     }
     const shouldDelete = await confirm({
-      title: 'Delete Recipe Secret',
-      message: `Delete recipe secret ${name} from ${namespace}?`,
+      title: 'Delete Plugin Secret',
+      message: `Delete plugin secret ${name} from ${namespace}?`,
       confirmLabel: 'Delete',
       tone: 'danger',
     })
@@ -166,7 +166,7 @@ export function RecipeSecretsPanel({
       showToast(`Secret ${name} deleted.`, { tone: 'success' })
       await load()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to delete recipe secret')
+      setError(e instanceof Error ? e.message : 'Failed to delete plugin secret')
     } finally {
       setDeletingName(null)
     }
@@ -180,7 +180,7 @@ export function RecipeSecretsPanel({
         title={loading && rows.length === 0 ? 'Secrets' : `Secrets (${rows.length})`}
         subtitle={
           <>
-            Recipe-scope Secrets referenced by this recipe&apos;s API-key fields. Each row shows the
+            Plugin-scope Secrets referenced by this plugin&apos;s API-key fields. Each row shows the
             namespace where the workload will read the Secret.
           </>
         }
@@ -219,8 +219,8 @@ export function RecipeSecretsPanel({
       ) : rows.length === 0 ? (
         <div className="cu-empty">
           {brokerBackedAgent
-            ? 'This recipe uses a broker-backed agent and does not require an LLM secret.'
-            : 'This recipe declares no API-key Secret references.'}
+            ? 'This plugin uses a broker-backed agent and does not require an LLM secret.'
+            : 'This plugin declares no API-key Secret references.'}
         </div>
       ) : (
         <TableViewport className="cu-table-wrap">
@@ -253,7 +253,7 @@ export function RecipeSecretsPanel({
                         </span>
                       ) : null}
                       {row.ownership?.kind === 'shared' ? (
-                        <span className="cu-chip" title="Any recipe can reference this secret">
+                        <span className="cu-chip" title="Any plugin can reference this secret">
                           Shared
                         </span>
                       ) : null}
@@ -272,7 +272,7 @@ export function RecipeSecretsPanel({
                             color: 'var(--cu-warn-text, var(--cu-text-soft))',
                             borderColor: 'var(--cu-warn-border, var(--cu-border-subtle))',
                           }}
-                          title="Secret has no ownership label — WRC will refuse to project it"
+                          title="Secret has no ownership label — the plugin controller will refuse to project it"
                         >
                           Unlabeled
                         </span>
@@ -283,7 +283,7 @@ export function RecipeSecretsPanel({
                     {row.keys.length > 0
                       ? row.keys.join(', ')
                       : row.status === 'missing'
-                        ? 'No keys declared by recipe.'
+                        ? 'No keys declared by plugin.'
                         : 'No keys defined.'}
                   </td>
                   <td className="cu-table__cell-actions">
@@ -292,13 +292,13 @@ export function RecipeSecretsPanel({
                         type="button"
                         className="cu-btn cu-btn--primary cu-btn--sm"
                         onClick={() => navigateToCreate(row.name, row.namespace, row.keys)}
-                        aria-label={`Add recipe secret ${row.name}`}
+                        aria-label={`Add plugin secret ${row.name}`}
                       >
                         Add
                       </button>
                     ) : (
                       <RowActionsMenu
-                        ariaLabel={`Actions for recipe secret ${row.name}`}
+                        ariaLabel={`Actions for plugin secret ${row.name}`}
                         horizontalTrigger
                         actions={[
                           {
@@ -333,7 +333,7 @@ export function RecipeSecretsPanel({
       {missingCount > 0 ? (
         <div className="cu-card__body" style={{ paddingTop: '0.8rem' }}>
           <div className="cu-banner cu-banner--info">
-            This recipe references {missingCount} secret{missingCount === 1 ? '' : 's'} that
+            This plugin references {missingCount} secret{missingCount === 1 ? '' : 's'} that
             don&apos;t exist yet. Click <strong>Add</strong> on a Missing row to provision it in the
             namespace shown on that row.
           </div>

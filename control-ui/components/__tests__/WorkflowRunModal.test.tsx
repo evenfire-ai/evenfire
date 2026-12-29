@@ -41,7 +41,7 @@ describe('WorkflowRunModal — empty inputs', () => {
     )
 
     expect(screen.getByRole('status')).toHaveTextContent(
-      'This recipe requires Desktop approval for end-user runs. Control UI runs execute as operator runs and are billed to control-plane-admin-ui.'
+      'This plugin requires Desktop approval for end-user runs. Control UI runs execute as operator runs and are billed to control-plane-admin-ui.'
     )
   })
 
@@ -59,7 +59,7 @@ describe('WorkflowRunModal — empty inputs', () => {
       <WorkflowRunModal name={NAME} namespace={NAMESPACE} onClose={onClose} onStarted={onStarted} />
     )
 
-    expect(screen.getByText(/recipe declares no inputs/i)).toBeInTheDocument()
+    expect(screen.getByText(/plugin declares no inputs/i)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /^run as operator$/i }))
 
@@ -193,9 +193,9 @@ describe('WorkflowRunModal — error handling', () => {
 
   describe('runtime not ready', () => {
     const NOTICE =
-      'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.'
+      'The plugin is still being prepared. Wait until its workloads, connectors, and connector access are ready, then retry.'
     const DETAIL =
-      'Workflow runtime MCP server "report-web-search" is not ready yet. Retry when the workflow infrastructure is ready.'
+      'Connector "report-web-search" of plugin "market-report" is not ready yet. Retry when the plugin is ready.'
 
     afterEach(() => {
       vi.unstubAllGlobals()

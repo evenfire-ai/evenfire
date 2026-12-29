@@ -1,6 +1,6 @@
 import type { WorkflowRecipeResource, WorkflowRecipeStatus, WorkflowRunSummary } from './api'
 
-export const RECIPE_STATUS_LOADING_REASON = 'Recipe status is still loading.'
+export const RECIPE_STATUS_LOADING_REASON = 'Plugin status is still loading.'
 const WORKFLOW_EXECUTION_LIVE_PHASES = new Set(['pending', 'initializing', 'running', 'recovering'])
 const INITIAL_DEPLOY_EXECUTION_WINDOW_MS = 60 * 1000
 const RUN_MATCH_TOLERANCE_MS = 5000
@@ -60,7 +60,7 @@ function workflowRuntimeDisabledReason(
   const instances = getWorkloadInstances(status ?? recipe?.status ?? null)
   const missing = transportWorkloadIds.filter(id => !instances[id])
   if (missing.length > 0) {
-    return `Workflow runtime is preparing transport workload${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.`
+    return `Plugin runtime is preparing transport workload${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.`
   }
 
   return ''
@@ -86,14 +86,14 @@ export function workflowOnDemandRequiresApproval(recipe: WorkflowRecipeResource 
 function getOnDemandUserActorDisabledReason(recipe: WorkflowRecipeResource | null): string {
   const onDemand = getOnDemandTrigger(recipe)
   if (!onDemand) {
-    return 'Workflow is installed but does not declare spec.triggers.onDemand, so Control UI and Desktop cannot trigger it manually. Add an on-demand trigger before running it.'
+    return 'Plugin is installed but does not declare spec.triggers.onDemand, so Control UI and Desktop cannot trigger it manually. Add an on-demand trigger before running it.'
   }
 
   const allowedActors = onDemand.allowedActors
   if (Array.isArray(allowedActors) && allowedActors.length > 0) {
     const allowsUser = allowedActors.includes('user')
     if (!allowsUser) {
-      return 'Workflow on-demand trigger does not allow user actors. Add "user" to spec.triggers.onDemand.allowedActors for Control UI and Desktop App runs.'
+      return 'Plugin on-demand trigger does not allow user actors. Add "user" to spec.triggers.onDemand.allowedActors for Control UI and Desktop App runs.'
     }
   }
 
@@ -197,8 +197,8 @@ export function getRecipeRunDisabledReason(
   status: WorkflowRecipeStatus | null,
   runs: WorkflowRunSummary[] = []
 ): string {
-  if (!recipe) return 'Recipe is still loading.'
-  if (!hasWorkflowSteps(recipe)) return 'Recipe has no steps to run.'
+  if (!recipe) return 'Plugin is still loading.'
+  if (!hasWorkflowSteps(recipe)) return 'Plugin has no steps to run.'
 
   const triggerDisabledReason = getOnDemandUserActorDisabledReason(recipe)
   if (triggerDisabledReason) return triggerDisabledReason
@@ -210,7 +210,7 @@ export function getRecipeRunDisabledReason(
     if (executionIsLive && !isInitialDeployExecution(recipe, status, runs)) {
       return ''
     }
-    return `Recipe is ${phase}; wait until it is active.`
+    return `Plugin is ${phase}; wait until it is active.`
   }
 
   const runtimeDisabledReason = workflowRuntimeDisabledReason(recipe, status)

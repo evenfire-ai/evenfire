@@ -297,7 +297,7 @@ async function login(page: import('@playwright/test').Page): Promise<string> {
   expect(loginResponse.status()).toBeLessThan(300)
   const loginBody = (await loginResponse.json()) as AdminLoginResponse
   expect(loginBody.token, 'admin login should return a token').toBeTruthy()
-  await expect(page.getByRole('button', { name: 'Workflow Recipes' })).toBeVisible({
+  await expect(page.getByRole('link', { name: 'Installed Plugins', exact: true })).toBeVisible({
     timeout: 15_000,
   })
   return loginBody.token!
@@ -305,7 +305,7 @@ async function login(page: import('@playwright/test').Page): Promise<string> {
 
 async function gotoWorkflowRecipes(page: import('@playwright/test').Page) {
   await page.goto(`${BASE_UI}/workflow-recipes`)
-  await expect(page.getByRole('button', { name: 'Install Recipe' })).toBeVisible({
+  await expect(page.getByRole('button', { name: 'Install Plugin' })).toBeVisible({
     timeout: 15_000,
   })
 }
@@ -335,7 +335,7 @@ async function cleanupRecipe(token: string) {
 
 async function deployRecipeViaUI(page: import('@playwright/test').Page) {
   await gotoWorkflowRecipes(page)
-  const installButton = page.getByRole('button', { name: 'Install Recipe' })
+  const installButton = page.getByRole('button', { name: 'Install Plugin' })
   await expect(installButton).toBeVisible({ timeout: 15_000 })
   await installButton.click()
   await page.waitForSelector('textarea', { timeout: 5_000 })
@@ -553,7 +553,9 @@ test.describe('Artifact Full Flow E2E', () => {
 
     // The page should show the recipe name (even if artifacts are deleted,
     // the regex fallback on step output may still detect filenames)
-    await expect(page.locator('text=Recipe Artifacts')).toBeVisible({ timeout: 10_000 })
+    await expect(page.getByRole('tab', { name: /^Plugin Artifacts/ })).toBeVisible({
+      timeout: 10_000,
+    })
 
     console.log('  [PASS] /agent-outputs page loads correctly')
   })

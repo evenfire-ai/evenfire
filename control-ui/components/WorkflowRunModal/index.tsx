@@ -28,7 +28,7 @@ function operatorRunError(err: unknown): { text: string; detail?: string } {
   const { code, body } = (err ?? {}) as Partial<ApiRequestError>
   if (code === 'workflow_runtime_not_ready') {
     return {
-      text: 'Workflow runtime infrastructure is still preparing. Wait for the recipe workload, MCP server, connector access, and ready endpoints, then retry.',
+      text: 'The plugin is still being prepared. Wait until its workloads, connectors, and connector access are ready, then retry.',
       // Names the resource that is not ready yet.
       detail: typeof body?.message === 'string' ? body.message : undefined,
     }
@@ -125,7 +125,7 @@ export function WorkflowRunModal({
         </p>
         {requiresApproval ? (
           <div className="cu-banner cu-banner--info" role="status">
-            This recipe requires Desktop approval for end-user runs. Control UI runs execute as
+            This plugin requires Desktop approval for end-user runs. Control UI runs execute as
             operator runs and are billed to control-plane-admin-ui.
           </div>
         ) : null}
@@ -133,7 +133,7 @@ export function WorkflowRunModal({
         <form className="cu-create-content" onSubmit={handleSubmit}>
           {propertyEntries.length === 0 ? (
             <p className="cu-muted">
-              This recipe declares no inputs. Run will use the recipe spec defaults.
+              This plugin declares no inputs. Run will use the plugin spec defaults.
             </p>
           ) : (
             propertyEntries.map(([key, prop]) => {

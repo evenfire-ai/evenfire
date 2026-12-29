@@ -353,8 +353,8 @@ export function brokerBackedRecipeAuthoringError(
   }
   if (record.secretRef != null) {
     return grok
-      ? 'Grok subscription recipes must not declare an LLM secretRef.'
-      : 'Codex subscription recipes must not declare an LLM secretRef.'
+      ? 'Grok subscription plugins must not declare an LLM secretRef.'
+      : 'Codex subscription plugins must not declare an LLM secretRef.'
   }
   const budget = spec.budget
   if (budget && typeof budget === 'object' && !Array.isArray(budget)) {
@@ -368,8 +368,8 @@ export function brokerBackedRecipeAuthoringError(
   const grant = typeof connectionRef === 'string' ? connectionRef.trim() : ''
   if (!grant || grant === CODEX_UNASSIGNED_CONNECTION_KEY) {
     return grok
-      ? 'Grok subscription recipes must choose an existing Grok grant.'
-      : 'Codex subscription recipes must choose an existing ChatGPT grant.'
+      ? 'Grok subscription plugins must choose an existing Grok grant.'
+      : 'Codex subscription plugins must choose an existing ChatGPT grant.'
   }
   return null
 }

@@ -539,7 +539,7 @@ export function analyzeWorkflowRecipeEgress(
       egressClass === 'public-web' && !publicWebWithHosts ? 1 : allowedHosts.length
     findings.push({
       key: 'runtime-http-egress',
-      label: 'Workflow runtime HTTP egress',
+      label: 'Plugin runtime HTTP egress',
       mode: egressClass,
       bindingCount,
       severity: publicWebWithHosts

@@ -159,9 +159,9 @@ kubectl apply -f deploy/base/sandbox-recipes/rbac.yaml --context clerum-test
 
 ## Control UI Components
 
-### "Workflow Recipes" Tab
+### "Installed Plugins" page
 
-The tab is activated from the main dashboard. Implemented in:
+The page opens from the sidebar. Implemented in:
 
 | File                                         | Responsibility                                                                                                          |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
@@ -192,7 +192,7 @@ The tab is activated from the main dashboard. Implemented in:
                  default storage class
                It does NOT set a namespace and does NOT add imagePullSecrets.
                Security is validated, never auto-injected.
-4. CONFIRM   → "Deploy Recipe" button → POST /api/v1/admin/recipes
+4. CONFIRM   → "Deploy plugin" button → POST /api/v1/admin/recipes
                Editor closes and table refreshes
 ```
 
@@ -219,9 +219,9 @@ make minikube-pf-all          # all port-forwards
 ### Steps
 
 1. Open `http://localhost:3000` → log in with admin credentials
-2. In the dashboard, click on the **"Workflow Recipes"** tab
-3. Click **"+ Install Recipe"**
-4. In the editor, paste the recipe JSON (minimal example):
+2. In the dashboard, open **"Installed Plugins"**
+3. Click **"Install Plugin"**
+4. In the editor, paste the plugin JSON (minimal example):
 
 ```json
 {
@@ -235,8 +235,8 @@ make minikube-pf-all          # all port-forwards
 ```
 
 5. Click **"Validate"** → wait for "Validation passed"
-6. Click **"Deploy Recipe"**
-7. The editor closes and the recipe appears in the table
+6. Click **"Deploy plugin"**
+7. The editor closes and the plugin appears in the table
 
 > **Do not click "Apply Operator Defaults" on this example in minikube.**
 > `nginx:1.30.7-alpine` has no `/`, so the registry rule rewrites it to
@@ -518,7 +518,7 @@ kubectl get namespace sandbox-recipes
 | Component                                                                    | Status                                                                                  |
 | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | control-api routes CRUD + validate + status                                  | ✅ Complete                                                                             |
-| control-ui tab "Workflow Recipes"                                            | ✅ Complete                                                                             |
+| control-ui page "Installed Plugins"                                          | ✅ Complete                                                                             |
 | RBAC persisted in `deploy/base/sandbox-recipes/rbac.yaml`                    | ✅ Complete                                                                             |
 | Unit tests (vitest, `control-ui`)                                            | ✅ Complete                                                                             |
 | Playwright E2E (`tests/e2e/playwright/control-ui/recipes.spec.ts`, 24 tests) | ⛔ Blocked — `globalSetup` throws on the missing `token` field; 0 tests run (see above) |

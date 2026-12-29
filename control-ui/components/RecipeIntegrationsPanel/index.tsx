@@ -168,7 +168,7 @@ export function RecipeIntegrationsPanel({ recipe }: { recipe: WorkflowRecipeReso
   async function handleDisconnect(client: OAuthClient) {
     const shouldDisconnect = await confirm({
       title: 'Disconnect Integration',
-      message: `Disconnect ${client.provider} for recipe "${recipeName}"? Background workloads will lose access until it is reconnected.`,
+      message: `Disconnect ${client.provider} for plugin "${recipeName}"? Background workloads will lose access until it is reconnected.`,
       confirmLabel: 'Disconnect',
       tone: 'danger',
     })
@@ -225,7 +225,7 @@ export function RecipeIntegrationsPanel({ recipe }: { recipe: WorkflowRecipeReso
   async function handleRevokeUserGrant(client: OAuthClient, userId: string) {
     const shouldRevoke = await confirm({
       title: 'Force-Revoke User Grant',
-      message: `Remove ${userId}'s access to ${client.provider} for recipe "${recipeName}"? The user will need to reconnect if they want to use this integration again.`,
+      message: `Remove ${userId}'s access to ${client.provider} for plugin "${recipeName}"? The user will need to reconnect if they want to use this integration again.`,
       confirmLabel: 'Revoke',
       tone: 'danger',
     })
@@ -247,8 +247,8 @@ export function RecipeIntegrationsPanel({ recipe }: { recipe: WorkflowRecipeReso
         title={loading && rows.length === 0 ? 'Integrations' : `Integrations (${clients.length})`}
         subtitle={
           <>
-            OAuth providers this recipe can use from background workloads (
-            <code>backgroundAccess: true</code>). Connecting creates a recipe-owned grant — no end
+            OAuth providers this plugin can use from background workloads (
+            <code>backgroundAccess: true</code>). Connecting creates a plugin-owned grant — no end
             user is involved.
           </>
         }
@@ -272,7 +272,7 @@ export function RecipeIntegrationsPanel({ recipe }: { recipe: WorkflowRecipeReso
       ) : null}
       {clients.length === 0 ? (
         <div className="cu-empty">
-          This recipe declares no <code>oauthClients</code> with <code>backgroundAccess: true</code>
+          This plugin declares no <code>oauthClients</code> with <code>backgroundAccess: true</code>
           .
         </div>
       ) : (

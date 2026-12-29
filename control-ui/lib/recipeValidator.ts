@@ -39,7 +39,7 @@ function validateWorkflowSecretName(name: unknown): string | null {
     return 'secretRef.name must be a lowercase RFC1123 label (letters, digits, hyphens; max 63 chars)'
   }
   if (name.startsWith('wf-')) {
-    return `Secret "${name}" is platform-managed and cannot be used by WorkflowRecipe configuration.`
+    return `Secret "${name}" is platform-managed and cannot be used by plugin configuration.`
   }
   return null
 }
@@ -162,7 +162,7 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
       severity: 'error',
       path: 'metadata.name',
       message:
-        'Must match RFC1123 (lowercase alphanumeric and hyphens, 1-63 chars, start/end alphanumeric). Example: "my-recipe"',
+        'Must match RFC1123 (lowercase alphanumeric and hyphens, 1-63 chars, start/end alphanumeric). Example: "my-plugin"',
     })
   }
 
@@ -196,11 +196,11 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
         severity: 'warning',
         path: 'spec.steps',
         message:
-          `This recipe can store up to ${(projectedStatusPreviewBytes / 1024 / 1024).toFixed(1)}MiB ` +
-          `of bounded step output previews in WorkflowRecipe CRD status with the default ` +
+          `This plugin can store up to ${(projectedStatusPreviewBytes / 1024 / 1024).toFixed(1)}MiB ` +
+          `of bounded step output previews in its status with the default ` +
           `WRC_WORKFLOW_STEP_OUTPUT_PREVIEW_MAX_CHARS=${DEFAULT_STEP_OUTPUT_PREVIEW_MAX_CHARS}. ` +
-          `This does not limit full run files: complete intermediate and final outputs should be written to /output artifacts on workflow storage and retained by the workflow retention policy. ` +
-          `For large or complex workflows, declare explicit PVC-backed output/storage with an appropriate size instead of using status output as storage. ` +
+          `This does not limit full run files: complete intermediate and final outputs should be written to /output artifacts on plugin storage and retained by the run retention policy. ` +
+          `For large or complex plugins, declare explicit PVC-backed output/storage with an appropriate size instead of using status output as storage. ` +
           `Keep only status previews under the Kubernetes object budget.`,
       })
     }
@@ -455,8 +455,7 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
       phase: 'schema',
       severity: 'error',
       path: 'spec.triggers',
-      message:
-        'Workflow recipes with steps must declare spec.triggers.onDemand or spec.triggers.schedule',
+      message: 'Plugins with steps must declare spec.triggers.onDemand or spec.triggers.schedule',
     })
   }
   if (triggers !== undefined) {
@@ -691,7 +690,7 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
                 phase: 'schema',
                 severity: 'warning',
                 path: `spec.steps[${i}].allowedTools.include[${j}]`,
-                message: `Tool "${toolName}" references server "${serverPrefix}" not listed in this step's mcpServers`,
+                message: `Tool "${toolName}" references connector "${serverPrefix}" not listed in this step's mcpServers`,
               })
             }
           }
@@ -735,7 +734,7 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
       severity: 'info',
       path: 'spec.contextRef',
       message:
-        'Omitted — WRC will auto-create a private connector scope for this recipe. Set explicitly only to share connectors with other recipes in the same namespace.',
+        'Omitted — the plugin controller will auto-create a private connector scope for this plugin. Set explicitly only to share connectors with other plugins in the same namespace.',
     })
   }
 
@@ -880,7 +879,7 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
               phase: 'schema',
               severity: 'error',
               path: `${bindingPath}.cidr`,
-              message: 'cidr is not allowed on WorkflowRecipe egressBindings',
+              message: 'cidr is not allowed on plugin egressBindings',
             })
           }
 
@@ -891,7 +890,7 @@ export function validateRecipe(input: string, defaults?: OperatorDefaults): Vali
                 phase: 'schema',
                 severity: 'error',
                 path: `${bindingPath}.${key}`,
-                message: `"${key}" is not allowed on WorkflowRecipe egressBindings`,
+                message: `"${key}" is not allowed on plugin egressBindings`,
               })
             }
           }

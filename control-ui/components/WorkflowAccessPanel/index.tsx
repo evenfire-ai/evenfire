@@ -276,16 +276,16 @@ export function WorkflowAccessPanel(props: WorkflowAccessPanelProps): React.JSX.
       await loadUserGrants()
       if (added.length > 0) {
         showToast(
-          added.length === 1 ? 'Workflow user access granted.' : 'Workflow user access granted.',
+          added.length === 1 ? 'Plugin user access granted.' : 'Plugin user access granted.',
           { tone: 'success' }
         )
       } else if (removed.length > 0) {
         showToast(
-          removed.length === 1 ? 'Workflow user access revoked.' : 'Workflow user access revoked.',
+          removed.length === 1 ? 'Plugin user access revoked.' : 'Plugin user access revoked.',
           { tone: 'success' }
         )
       } else {
-        showToast('Workflow user access updated.', { tone: 'success' })
+        showToast('Plugin user access updated.', { tone: 'success' })
       }
       return true
     } catch (error) {
@@ -313,11 +313,11 @@ export function WorkflowAccessPanel(props: WorkflowAccessPanelProps): React.JSX.
       await setWorkflowTeamGrants(namespace, recipeName, nextTeamIds)
       await loadTeamGrants()
       if (added.length > 0) {
-        showToast('Workflow team access granted.', { tone: 'success' })
+        showToast('Plugin team access granted.', { tone: 'success' })
       } else if (removed.length > 0) {
-        showToast('Workflow team access revoked.', { tone: 'success' })
+        showToast('Plugin team access revoked.', { tone: 'success' })
       } else {
-        showToast('Workflow team access updated.', { tone: 'success' })
+        showToast('Plugin team access updated.', { tone: 'success' })
       }
       return true
     } catch (error) {
@@ -518,7 +518,7 @@ export function WorkflowAccessPanel(props: WorkflowAccessPanelProps): React.JSX.
       {showHeader && !props.activeSection ? (
         <div className="cu-workflow-access__header">
           <div>
-            <div className="cu-workflow-access__title">Workflow access</div>
+            <div className="cu-workflow-access__title">Plugin access</div>
             <p className="cu-workflow-access__description">
               Trigger permissions and approval targets are managed separately.
             </p>
@@ -529,7 +529,7 @@ export function WorkflowAccessPanel(props: WorkflowAccessPanelProps): React.JSX.
       {!props.activeSection ? (
         <TabBar<WorkflowAccessTab>
           activeValue={activeAccessTab}
-          ariaLabel="Workflow access sections"
+          ariaLabel="Plugin access sections"
           className="cu-tabs--flush"
           onChange={setInternalActiveAccessTab}
           options={accessTabOptions}
@@ -692,7 +692,7 @@ function AccessUserSection({
       inlineError={inlineError}
     >
       {!loaded ? (
-        <div className="cu-workflow-access__empty">Loading workflow access...</div>
+        <div className="cu-workflow-access__empty">Loading plugin access...</div>
       ) : rows.length === 0 ? (
         <div className="cu-workflow-access__empty">{emptyText}</div>
       ) : (
@@ -869,7 +869,7 @@ function AccessTeamSection({
       inlineError={inlineError}
     >
       {!loaded ? (
-        <div className="cu-workflow-access__empty">Loading workflow access...</div>
+        <div className="cu-workflow-access__empty">Loading plugin access...</div>
       ) : rows.length === 0 ? (
         <div className="cu-workflow-access__empty">{emptyText}</div>
       ) : (

@@ -387,11 +387,9 @@ async function navigateToRegistry(page: Page) {
 
 async function navigateToPlugins(page: Page) {
   await dismissAdminEmailPrompt(page)
-  const pluginsLink = page
-    .getByRole('link', { name: 'Plugins' })
-    .or(page.getByRole('button', { name: 'Workflow Recipes' }))
+  const pluginsLink = page.getByRole('link', { name: 'Installed Plugins', exact: true })
   await pluginsLink.click()
-  await expect(page).toHaveURL(/\/workflow-recipes/)
+  await expect(page).toHaveURL(/\/plugins/)
   await expect(page.getByRole('button', { name: 'Install Plugin' })).toBeVisible({
     timeout: 15_000,
   })
@@ -1870,7 +1868,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await navigateToPlugins(page)
     await page.getByRole('button', { name: 'Install Plugin' }).click()
-    await expect(page.getByRole('heading', { name: /Install (Recipe|Plugin)/ })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Install Plugin' })).toBeVisible()
 
     const initialManifestEditor = page.locator('textarea')
     await expect(initialManifestEditor).toHaveCount(1)
@@ -1904,7 +1902,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
     await page.getByRole('button', { name: 'Deploy plugin' }).click()
     expect([200, 201]).toContain((await createResponse).status())
-    await expect(page).toHaveURL(/\/workflow-recipes$/)
+    await expect(page).toHaveURL(/\/plugins$/)
     await expect(page.locator('tr', { hasText: manualRecipeName })).toBeVisible({ timeout: 15_000 })
 
     let recipe = await waitForWorkflowRecipe(
@@ -1924,9 +1922,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
 
     await page.locator('tr', { hasText: manualRecipeName }).click()
-    await expect(page).toHaveURL(
-      new RegExp(`/workflow-recipes/sandbox-recipes/${manualRecipeName}`)
-    )
+    await expect(page).toHaveURL(new RegExp(`/plugins/sandbox-recipes/${manualRecipeName}`))
     await page.getByRole('button', { name: 'More plugin actions' }).click()
     await page.getByRole('menuitem', { name: 'Edit' }).click()
     await expect(page).toHaveURL(new RegExp(`edit=1`))
@@ -1948,9 +1944,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
     await page.getByRole('button', { name: 'Update plugin' }).click()
     expect((await updateResponse).status()).toBe(200)
-    await expect(page).toHaveURL(
-      new RegExp(`/workflow-recipes/sandbox-recipes/${manualRecipeName}`)
-    )
+    await expect(page).toHaveURL(new RegExp(`/plugins/sandbox-recipes/${manualRecipeName}`))
 
     recipe = await waitForWorkflowRecipe(
       token,
@@ -1976,7 +1970,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await navigateToPlugins(page)
     await page.getByRole('button', { name: 'Install Plugin' }).click()
-    await expect(page.getByRole('heading', { name: /Install (Recipe|Plugin)/ })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Install Plugin' })).toBeVisible()
 
     const pendingManifestEditor = page.locator('textarea')
     await expect(pendingManifestEditor).toHaveCount(1)
@@ -1994,7 +1988,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await expect(page.getByText('Configuration & Secrets')).toBeVisible()
     await expect(page.getByText(manualPendingSecretName)).toBeVisible()
-    await expect(page.getByText(/Deploy the recipe with pending secrets/)).toBeVisible()
+    await expect(page.getByText(/Deploy the plugin with pending secrets/)).toBeVisible()
     await expect(page.getByText('Pending after deploy')).toBeVisible()
     await expect(page.getByText('Pending secret value')).toHaveCount(2)
     await expect(page.getByPlaceholder('Enter value for apiKey')).toHaveCount(0)
@@ -2007,7 +2001,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     )
     await page.getByRole('button', { name: 'Deploy plugin' }).click()
     expect([200, 201]).toContain((await createResponse).status())
-    await expect(page).toHaveURL(/\/workflow-recipes$/)
+    await expect(page).toHaveURL(/\/plugins$/)
     await expect(page.locator('tr', { hasText: manualPendingRecipeName })).toBeVisible({
       timeout: 15_000,
     })

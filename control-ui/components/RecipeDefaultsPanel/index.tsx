@@ -24,7 +24,7 @@ export function RecipeDefaultsPanel({ defaults, onChange }: RecipeDefaultsPanelP
   return (
     <div className="cu-form-grid">
       <p className="cu-muted" style={{ margin: 0 }}>
-        These parameters are injected/validated by the operator before deploying. External recipe
+        These parameters are injected/validated by the operator before deploying. External plugin
         developers cannot override them.
       </p>
 

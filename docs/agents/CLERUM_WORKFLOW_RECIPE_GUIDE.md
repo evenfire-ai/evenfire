@@ -1646,7 +1646,7 @@ This is the canonical operator path. Open `/registry`, find the recipe, click **
 1. **INPUT** — pre-filled JSON in the editor (Install flow auto-loads the registry entry's YAML).
 2. **VALIDATE** — client-side JSON parse → schema check → security compliance (`runAsUser ≥ 1`, capability allowlist).
 3. **DEFAULTS** — optional **Apply Operator Defaults** (resource limits, namespace assignment by `transport`, pull secrets).
-4. **CONFIRM** — **Deploy Recipe**.
+4. **CONFIRM** — **Deploy plugin**.
 
 Same UI handles in-place edits (`/workflow-recipes/[ns]/[name]?edit=1`), uninstalls (recipe detail → kebab → **Uninstall**), Secrets management (recipe detail → **Secrets** tab, or `/secrets/recipe`), and access grants (recipe detail → **Members** tab).
 

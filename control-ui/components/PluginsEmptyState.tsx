@@ -50,7 +50,7 @@ export function PluginsEmptyState() {
   return (
     <div className="cu-empty__explainer">
       <p>
-        <strong>Plugins</strong> are packaged, versioned workflows that run in your cluster. A
+        <strong>Plugins</strong> are packaged, versioned automations that run in your cluster. A
         plugin bundles one or more workloads and how they fire — on a <strong>schedule</strong>{' '}
         (recurring jobs), from an incoming <strong>webhook</strong>, on a chat message, or on demand
         — and those workloads can serve a <strong>UI</strong>, expose tools to your agents, or run
