@@ -5,11 +5,15 @@
  *
  * Usage:
  *   node scripts/registry/seed-remote-oauth.mjs [--dry-run] [--only <name>] [--allow-drift]
+ *                                               [--include-unverified]
  *
  *   --dry-run      validate every entry and run /discover against its URL; publish nothing
  *   --only <name>  handle a single entry (bare name or @evenfire/<name>)
  *   --allow-drift  publish even when the detected registration mode differs from
  *                  expectedRegistration (the entry should then get a new version)
+ *   --include-unverified
+ *                  publish entries whose verification status is not `verified` too;
+ *                  without it they are skipped, because a published version is immutable
  *
  * Environment (secrets only through env, never argv; none of them is ever printed):
  *   CONTROL_API_URL        control-api origin used for validation (…/api/v1 is appended)
@@ -334,11 +338,12 @@ function registryError(status, body) {
 }
 
 export function parseArgs(argv) {
-  const flags = { dryRun: false, only: undefined, allowDrift: false }
+  const flags = { dryRun: false, only: undefined, allowDrift: false, includeUnverified: false }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--dry-run') flags.dryRun = true
     else if (arg === '--allow-drift') flags.allowDrift = true
+    else if (arg === '--include-unverified') flags.includeUnverified = true
     else if (arg === '--only') {
       const value = argv[++i]
       if (!value || value.startsWith('--')) throw new Error('--only needs an entry name')
@@ -402,6 +407,24 @@ export async function runSeed({
     return 1
   }
 
+  // A dry run publishes nothing, so it checks every entry.
+  const selected = []
+  for (const entry of validated) {
+    const { status } = entry.item.verification
+    if (flags.dryRun || flags.includeUnverified || status === 'verified') {
+      selected.push(entry)
+      continue
+    }
+    log(
+      `[skip] ${entry.body.name} ${entry.body.version}: ${status}, not verified end to end (--include-unverified publishes it anyway)`
+    )
+  }
+  const skipped = validated.length - selected.length
+  if (selected.length === 0) {
+    log(`Nothing to publish: ${skipped} skipped.`)
+    return 1
+  }
+
   const required = ['CONTROL_API_URL', 'CONTROL_API_TOKEN']
   if (!flags.dryRun) required.push('REGISTRY_URL', 'CURATOR_CLIENT_ID', 'CURATOR_CLIENT_SECRET')
   const missing = required.filter(name => !env[name])
@@ -456,7 +479,7 @@ export async function runSeed({
     return token
   }
 
-  for (const { item, body } of validated) {
+  for (const { item, body } of selected) {
     const label = `${body.name} ${body.version}`
     try {
       const discoverBody = { baseUrl: item.url }
@@ -571,9 +594,9 @@ export async function runSeed({
     }
   }
 
-  const notAttempted = validated.length - succeeded - failed
+  const notAttempted = selected.length - succeeded - failed
   log(
-    `${succeeded} succeeded, ${failed} failed, ${notAttempted} not attempted${flags.dryRun ? ' (dry-run)' : ''}.`
+    `${succeeded} succeeded, ${failed} failed, ${notAttempted} not attempted${skipped > 0 ? `, ${skipped} skipped` : ''}${flags.dryRun ? ' (dry-run)' : ''}.`
   )
   return failed > 0 || notAttempted > 0 ? 1 : 0
 }
@@ -584,7 +607,7 @@ async function main() {
     flags = parseArgs(process.argv.slice(2))
   } catch (err) {
     console.error(
-      `${err.message}\nUsage: seed-remote-oauth.mjs [--dry-run] [--only <name>] [--allow-drift]`
+      `${err.message}\nUsage: seed-remote-oauth.mjs [--dry-run] [--only <name>] [--allow-drift] [--include-unverified]`
     )
     return 2
   }

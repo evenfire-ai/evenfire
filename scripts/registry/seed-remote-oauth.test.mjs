@@ -53,7 +53,9 @@ async function seedAgainst({
   try {
     const exitCode = await runSeed({
       catalog: items,
-      flags: { dryRun: false, allowDrift: false, ...flags },
+      // Most suites are about publishing itself, whatever the entry's verification;
+      // the default that skips unverified entries has its own suite.
+      flags: { dryRun: false, allowDrift: false, includeUnverified: true, ...flags },
       env: {
         CONTROL_API_URL: controlApi.url,
         CONTROL_API_TOKEN: ADMIN_TOKEN,
@@ -115,19 +117,25 @@ describe('committed catalog', () => {
 
   test('groups, verification states and per-provider data follow the v1 list', () => {
     const verified = catalog.filter(i => i.verification.status === 'verified').map(i => i.name)
-    assert.deepEqual(verified.sort(), ['clickup-remote', 'vercel-remote'])
-    for (const name of verified)
-      assert.match(byName(name).verification.checkedAt, /^\d{4}-\d{2}-\d{2}$/)
+    // Nothing is verified until it signs in and answers a tool call through the
+    // registration mode the provider offers today.
+    assert.deepEqual(verified, [])
     const knownIssues = catalog
       .filter(i => i.verification.status === 'known-issue')
       .map(i => i.name)
-    assert.deepEqual(knownIssues.sort(), ['google-calendar-remote', 'slack-remote'])
-    for (const name of knownIssues) assert.equal(byName(name).verification.checkedAt, '2026-09-25')
+    assert.deepEqual(knownIssues.sort(), [
+      'facebook-ads-remote',
+      'google-calendar-remote',
+      'slack-remote',
+    ])
+    for (const name of knownIssues)
+      assert.match(byName(name).verification.checkedAt, /^\d{4}-\d{2}-\d{2}$/)
 
     const preRegistered = catalog
       .filter(i => i.expectedRegistration === 'pre-registered')
       .map(i => i.name)
     assert.deepEqual(preRegistered.sort(), [
+      'asana-remote',
       'github-remote',
       'gmail-remote',
       'google-calendar-remote',
@@ -160,12 +168,12 @@ describe('committed catalog', () => {
   // written by hand: a mode the real discovery would not detect makes the seed
   // reject the entry as drift, and only surfaces when someone runs it.
   test('registration modes match what discovery detects on the captured provider answers', async () => {
-    const { PILOTS, makeDiscoveryTransport } = await loadControlApiModule(
+    const { PILOTS, NOTION_CURRENT_PILOT, makeDiscoveryTransport } = await loadControlApiModule(
       'test/fixtures/remoteOAuthDiscovery.ts'
     )
     const { discoverRemoteOAuth } = await loadControlApiModule('src/oauth/discovery.ts')
     const checked = []
-    for (const pilot of Object.values(PILOTS)) {
+    for (const pilot of Object.values({ ...PILOTS, notion: NOTION_CURRENT_PILOT })) {
       const item = catalog.find(i => i.url === pilot.mcpUrl)
       assert.ok(item, `no catalog entry for the captured ${pilot.name} fixture`)
       const outcome = await discoverRemoteOAuth(pilot.mcpUrl, {
@@ -203,6 +211,52 @@ describe('committed catalog', () => {
         assert.match(item.setupGuide, /one app per install slot/, item.name)
       }
     }
+  })
+})
+
+describe('entries that are not verified end to end', () => {
+  const verified = () => ({
+    ...byName('vercel-remote'),
+    verification: { status: 'verified', checkedAt: '2026-12-29' },
+  })
+
+  test('publishes the verified entry and skips the untested and known-issue ones', async () => {
+    const items = [byName('clickup-remote'), verified(), byName('slack-remote')]
+    const run = await seedAgainst({
+      items,
+      discover: matching(items),
+      flags: { includeUnverified: false },
+    })
+    assert.equal(run.exitCode, 0, run.lines.join('\n'))
+    assert.deepEqual([...run.registry.rows.keys()], ['@evenfire/vercel-remote@1.0.0'])
+    assert.ok(run.lines.some(l => /^\[skip\] @evenfire\/clickup-remote 1\.0\.0: untested/.test(l)))
+    assert.ok(run.lines.some(l => /^\[skip\] @evenfire\/slack-remote 1\.0\.0: known-issue/.test(l)))
+    assert.ok(run.lines.some(l => /^1 succeeded, 0 failed, 0 not attempted, 2 skipped\.$/.test(l)))
+  })
+
+  test('sends no request and exits non-zero when nothing is left to publish', async () => {
+    const items = [byName('clickup-remote')]
+    const run = await seedAgainst({
+      items,
+      discover: matching(items),
+      flags: { includeUnverified: false },
+    })
+    assert.equal(run.exitCode, 1)
+    assert.ok(run.lines.some(l => /^Nothing to publish: 1 skipped\.$/.test(l)))
+    assert.equal(run.registry.calls.length, 0)
+    assert.equal(run.controlApi.calls.length, 0)
+  })
+
+  test('a dry run still checks them', async () => {
+    const items = [byName('clickup-remote')]
+    const run = await seedAgainst({
+      items,
+      discover: matching(items),
+      flags: { includeUnverified: false, dryRun: true },
+    })
+    assert.equal(run.exitCode, 0, run.lines.join('\n'))
+    assert.ok(run.lines.some(l => /clickup-remote 1\.0\.0: valid, transport alive/.test(l)))
+    assert.equal(run.registry.calls.length, 0)
   })
 })
 
@@ -803,7 +857,7 @@ describe('CLI', () => {
   before(async () => {
     controlApi = await startFakeControlApi(() => ({
       status: 200,
-      json: discoverResponse({ registrationMode: 'dcr' }),
+      json: discoverResponse({ registrationMode: 'cimd' }),
     }))
   })
   after(() => controlApi.close())
@@ -832,16 +886,20 @@ describe('CLI', () => {
   test('a real publish through the curator token never prints a secret', async () => {
     const registry = await startFakeRegistry()
     try {
-      const child = spawn(process.execPath, [SEED, '--only', 'clickup-remote'], {
-        env: {
-          PATH: process.env.PATH,
-          CONTROL_API_URL: controlApi.url,
-          CONTROL_API_TOKEN: ADMIN_TOKEN,
-          REGISTRY_URL: registry.url,
-          CURATOR_CLIENT_ID: CURATOR_ID,
-          CURATOR_CLIENT_SECRET: CURATOR_SECRET,
-        },
-      })
+      const child = spawn(
+        process.execPath,
+        [SEED, '--include-unverified', '--only', 'clickup-remote'],
+        {
+          env: {
+            PATH: process.env.PATH,
+            CONTROL_API_URL: controlApi.url,
+            CONTROL_API_TOKEN: ADMIN_TOKEN,
+            REGISTRY_URL: registry.url,
+            CURATOR_CLIENT_ID: CURATOR_ID,
+            CURATOR_CLIENT_SECRET: CURATOR_SECRET,
+          },
+        }
+      )
       let output = ''
       child.stdout.on('data', d => (output += d))
       child.stderr.on('data', d => (output += d))

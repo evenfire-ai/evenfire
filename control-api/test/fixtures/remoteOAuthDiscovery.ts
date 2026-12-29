@@ -37,6 +37,12 @@ export const NOTION_PRM_JSON =
 // AS: GET https://mcp.notion.com/.well-known/oauth-authorization-server → 200
 export const NOTION_AS_JSON =
   '{"issuer":"https://mcp.notion.com","authorization_endpoint":"https://mcp.notion.com/authorize","token_endpoint":"https://mcp.notion.com/token","registration_endpoint":"https://mcp.notion.com/register","scopes_supported":["default"],"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"authorization_grant_profiles_supported":["urn:ietf:params:oauth:grant-profile:id-jag"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],"revocation_endpoint":"https://mcp.notion.com/token","code_challenge_methods_supported":["plain","S256"],"client_id_metadata_document_supported":true,"introspection_endpoint":"https://mcp.notion.com/introspect","introspection_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"]}'
+// Re-probed 2026-12-29: Notion now advertises RFC 9207
+// (`authorization_response_iss_parameter_supported: true`), so discovery selects CIMD.
+// NOTION_AS_JSON stays as captured: it is the example of a server that offers CIMD
+// without RFC 9207, which discovery registers through DCR.
+export const NOTION_AS_2026_12_29_JSON =
+  '{"issuer":"https://mcp.notion.com","authorization_endpoint":"https://mcp.notion.com/authorize","token_endpoint":"https://mcp.notion.com/token","protected_resources":["https://mcp.notion.com","https://mcp.notion.com/mcp","https://mcp.notion.com/sse"],"registration_endpoint":"https://mcp.notion.com/register","scopes_supported":["default","ema_issuer:manage"],"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"authorization_grant_profiles_supported":["urn:ietf:params:oauth:grant-profile:id-jag"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none","private_key_jwt"],"token_endpoint_auth_signing_alg_values_supported":["RS256","ES256"],"revocation_endpoint":"https://mcp.notion.com/token","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true,"client_id_metadata_document_supported":true,"introspection_endpoint":"https://mcp.notion.com/introspect","introspection_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"]}'
 
 // ─── Linear (resource con path /mcp; PRM en root Y path-suffixed) ───────────
 // PRM (root): GET https://mcp.linear.app/.well-known/oauth-protected-resource → 200
@@ -155,6 +161,12 @@ export const PILOTS: Record<'notion' | 'linear' | 'sentry' | 'canva', PilotFixtu
       json: CANVA_AS_JSON,
     },
   },
+}
+
+/** Notion as it answers since 2026-12-29 (see NOTION_AS_2026_12_29_JSON). */
+export const NOTION_CURRENT_PILOT: PilotFixture = {
+  ...PILOTS.notion,
+  as: { ...PILOTS.notion.as, json: NOTION_AS_2026_12_29_JSON },
 }
 
 // ─── Vercel (DCR, NOT CIMD) — transport probe repro (sondeo en vivo 2026-09-25) ──

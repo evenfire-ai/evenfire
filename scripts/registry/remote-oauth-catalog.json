@@ -6,11 +6,10 @@
     "category": "project-management",
     "url": "https://mcp.clickup.com/mcp",
     "allowedGrantScopes": ["user", "context"],
-    "expectedRegistration": "dcr",
+    "expectedRegistration": "cimd",
     "verification": {
-      "status": "verified",
-      "checkedAt": "2026-09-25",
-      "note": "ClickUp issues no refresh token: users authorize again when the access token expires."
+      "status": "untested",
+      "note": "Signed in end to end on 2026-09-25 through dynamic client registration. The provider has since moved to client ID metadata documents, which has not been tested end to end. ClickUp issues no refresh token: users authorize again when the access token expires."
     }
   },
   {
@@ -20,10 +19,10 @@
     "category": "developer-tools",
     "url": "https://mcp.vercel.com/",
     "allowedGrantScopes": ["user", "context"],
-    "expectedRegistration": "dcr",
+    "expectedRegistration": "cimd",
     "verification": {
-      "status": "verified",
-      "checkedAt": "2026-09-25"
+      "status": "untested",
+      "note": "Signed in end to end on 2026-09-25 through dynamic client registration. The provider has since moved to client ID metadata documents, which has not been tested end to end."
     }
   },
   {
@@ -33,7 +32,7 @@
     "category": "productivity",
     "url": "https://mcp.notion.com/mcp",
     "allowedGrantScopes": ["user", "context"],
-    "expectedRegistration": "dcr",
+    "expectedRegistration": "cimd",
     "verification": {
       "status": "untested"
     }
@@ -67,9 +66,11 @@
     "version": "1.0.0",
     "description": "Asana's hosted MCP server: tasks, projects and portfolios in the user's Asana workspaces.",
     "category": "project-management",
-    "url": "https://mcp.asana.com/mcp",
+    "url": "https://mcp.asana.com/v2/mcp",
     "allowedGrantScopes": ["user", "context"],
-    "expectedRegistration": "dcr",
+    "expectedRegistration": "pre-registered",
+    "providerConsoleUrl": "https://app.asana.com/0/my-apps",
+    "setupGuide": "Asana's MCP server needs an MCP app that you own. Create one app per install slot: the user slot and the context slot cannot share a client ID, so if you install both, repeat these steps for a second app.\n\n1. In the Asana developer console, choose Create new app and pick MCP app as the app type.\n2. In the left sidebar open OAuth and add the redirect URI below exactly as a Redirect URL.\n3. Open Manage distribution. Choose Specific workspaces and add the workspace your users work in, or choose Any workspace. Users of a workspace that is not covered see \"This app is not available to your Asana workspace or organization\".\n4. In OAuth, copy the Client ID and Client secret into the fields below.\n5. If Asana blocks the app for your organization, users are prompted to ask an Asana admin to unblock it.",
     "verification": {
       "status": "untested"
     }
@@ -141,7 +142,7 @@
     "category": "payments",
     "url": "https://mcp.paypal.com/mcp",
     "allowedGrantScopes": ["user", "context"],
-    "expectedRegistration": "dcr",
+    "expectedRegistration": "cimd",
     "verification": {
       "status": "untested"
     }
@@ -167,7 +168,9 @@
     "allowedGrantScopes": ["user", "context"],
     "expectedRegistration": "dcr",
     "verification": {
-      "status": "untested"
+      "status": "known-issue",
+      "checkedAt": "2026-12-29",
+      "note": "Detection fails: Facebook answers its OAuth metadata only to requests that carry a User-Agent header, which control-api does not send."
     }
   },
   {
