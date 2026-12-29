@@ -99,7 +99,9 @@ echo "stream-sha256 $sum" >&2'
 stream_from_pod() { # <local file> <pod command> [command args...]
   local file="$1" sent status=0
   shift
-  "${IN_POD[@]}" sh -c "$POD_STREAM" sh "$@" >"$file" 2>"$WORK/stream.err" || status=$?
+  # `kubectl exec -i` forwards its input, which here would be the caller's: a
+  # loop over several deployments would stop after the first.
+  "${IN_POD[@]}" sh -c "$POD_STREAM" sh "$@" </dev/null >"$file" 2>"$WORK/stream.err" || status=$?
   sed '/^stream-sha256 /d' "$WORK/stream.err" >&2
   [ "$status" = 0 ] || die "$(basename -- "$file") could not be read from the pod (exit $status)"
   sent="$(sed -n 's/^stream-sha256 //p' "$WORK/stream.err")"

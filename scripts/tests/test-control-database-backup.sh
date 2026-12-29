@@ -222,6 +222,16 @@ pass 'the manifest describes the backup and no password is written or printed'
 grep -qx users_rows=3 "$GOOD/manifest.txt" || fail 'the existing backup changed'
 pass 'an existing backup is not overwritten'
 
+# A loop that reads its targets from stdin, as over a list of tenants.
+printf 'first\nsecond\nthird\n' >"$TMP/targets"
+while read -r target; do
+  backup "$TMP/loop-$target" || fail "backup of $target failed"
+done <"$TMP/targets"
+for target in first second third; do
+  [ -f "$TMP/loop-$target/manifest.txt" ] || fail "the loop stopped before $target: the backup read its input"
+done
+pass 'a backup leaves the standard input of its caller alone'
+
 # A tenant: its own namespace, container name, superuser and database.
 SRC="$TENANT_SRC" POD_NAMESPACE=control-plane-fixture POD_CONTAINER=control-postgres DOCKER_LOG="$TMP/backup-docker.log" \
   "$BASH" "$BACKUP" --context fixture-context --namespace control-plane-fixture \
@@ -294,6 +304,14 @@ for name in $names; do
     status=0
     case "$name" in
       success) INSPECT_SQL="$TMP/inspect.sql" verify "$name" || status=$? ;;
+      tenant)
+        # The same for verification: the next line must still be there after it.
+        {
+          verify "$name" || status=$?
+          read -r next || next=''
+        } <<<'next-target'
+        [ "$next" = next-target ] || status=stdin-consumed
+        ;;
       interrupted) INTERRUPT_RESTORE=1 verify "$name" || status=$? ;;
       *) verify "$name" || status=$? ;;
     esac
