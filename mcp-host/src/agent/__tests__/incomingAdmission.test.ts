@@ -1064,7 +1064,7 @@ describe('approval mode writers at admission', () => {
     ).toBe('allow_all')
   })
 
-  it('the first rpc message logs ceiling manual on a Host with no ceiling', async () => {
+  it('the first rpc message logs ceiling allow_all on a Host with no ceiling', async () => {
     const manager = new ConversationManager()
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
     const key = serializeSessionKey({
@@ -1080,16 +1080,16 @@ describe('approval mode writers at admission', () => {
       expect(spies.dispatch).toHaveBeenCalledTimes(1)
       const conv = manager.getSessionByKey(key)
       expect(conv?.approval_mode).toBe('allow_all')
-      expect(conv?.last_effective_approval_mode).toBe('manual')
+      expect(conv?.last_effective_approval_mode).toBe('allow_all')
       const l1 = l1Calls(info as unknown as Mock)
       expect(l1).toHaveLength(1)
       expect(l1[0]?.[0]).toMatchObject({
         event: 'L1',
         writer: 'first_message',
         requested: 'allow_all',
-        ceiling: 'manual',
+        ceiling: 'allow_all',
         channelCap: 'allow_all',
-        effectiveApprovalMode: 'manual',
+        effectiveApprovalMode: 'allow_all',
       })
     } finally {
       info.mockRestore()

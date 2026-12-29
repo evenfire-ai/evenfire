@@ -1287,8 +1287,8 @@ function approvalBlock(
 /**
  * Ceiling rank as mcp-host reads it for Telegram, Slack and Teams sessions, the
  * sessions the lowered-ceiling warning is about: unset is `allow_all`, and a
- * present value that is not a mode (`null` included) is `manual`. mcp-host
- * reads an unset ceiling as `manual` for every other session.
+ * present value that is not a mode (`null` included) is `manual`. Desktop reads
+ * the ceiling the same way; an email session reads an unset one as `manual`.
  */
 function ceilingRank(approval: Record<string, unknown> | undefined): number {
   const ceiling = approval?.modeCeiling === undefined ? 'allow_all' : approval.modeCeiling

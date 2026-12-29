@@ -105,6 +105,8 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
 
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    // A base with a block: not a first save, so the tab seeds the tools group only.
+    expect(onSettled.mock.calls[0][1]).toEqual({ firstSave: false, createdHere: false })
     expect(writes(fake).map(entry => entry.applied)).toEqual([true])
     expect(fake.stored('foo').spec.approval).toEqual({
       tools: { json_transform: true, system_info: true },
@@ -192,6 +194,52 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(writes(fake).map(entry => entry.applied)).toEqual([true])
     expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'auto', tools: {} })
   })
+
+  it.each([
+    [
+      'http_request',
+      [
+        [
+          'http_request',
+          'Back to Default: in Auto, HTTP requests run with no card instead of asking every time.',
+        ],
+      ],
+    ],
+    [
+      'shell_exec',
+      [
+        [
+          'git_read',
+          'git_read asks whenever file_read or shell_exec is Required. This save leaves neither of them Required, so git_read calls can run without an approval card.',
+        ],
+        [
+          'shell_exec',
+          'Back to Default: in Auto, shell commands can run after a model check instead of asking every time.',
+        ],
+      ],
+    ],
+  ])(
+    '%s from Required to Default shows the dialog when no highest mode is stored',
+    async (tool, items) => {
+      // A Desktop chat can then run in Auto, where the default need not ask.
+      const fake = createSectionFake({ tools: { [tool]: true } })
+      const { onSettled } = renderSection(fake)
+      clickEdit()
+      setRow(tool, 'default')
+      await clickSave()
+      await settle()
+
+      expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual(items)
+      expect(fake.log, 'requests before the admin confirms').toEqual([])
+      expect(onSettled).not.toHaveBeenCalled()
+
+      await confirmLoosening()
+      await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+      expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved', via: 'response' })
+      expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+      expect(fake.stored('foo').spec.approval).toEqual({ tools: {} })
+    }
+  )
 
   it('lists every loosening item with the text of its rule', async () => {
     const fake = createSectionFake({
@@ -291,7 +339,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       .filter(option => option.value !== '')
       .map(option => [option.value, option.textContent])
     expect(options).toEqual([
-      ['channel_users', 'Any channel user'],
+      ['channel_users', 'Everyone'],
       ['cli_only', 'Nobody (Desktop only)'],
     ])
     expect(policySelect().value, 'no policy is chosen for the admin').toBe('')
@@ -310,6 +358,9 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     // "Nobody (Desktop only)" loosens nothing, so no loosening dialog stood in between.
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    // An inheriting base: a first save, which writes the policy, so the tab
+    // seeds the settings group too.
+    expect(onSettled.mock.calls[0][1]).toEqual({ firstSave: true, createdHere: false })
     expect(fake.stored('foo').spec.approval).toEqual({
       defaultPolicy: 'cli_only',
       tools: { system_info: true },
@@ -388,7 +439,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual([
       [
         'Policy',
-        "Any channel user's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
+        "Everyone's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
       ],
     ])
     expect(fake.log).toEqual([])
@@ -545,6 +596,6 @@ describe('HostApprovalSection: a reconfirm the dialog cannot ask again (review I
       "the save's read and no PUT"
     ).toEqual([['GET', FOO_PATH]])
     expect(screen.queryByRole('alertdialog')).toBeNull()
-    expect(sectionButton('Edit'), 'the read view').toBeEnabled()
+    expect(sectionButton('Edit Per-tool overrides'), 'the read view').toBeEnabled()
   })
 })

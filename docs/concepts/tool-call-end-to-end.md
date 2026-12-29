@@ -15,7 +15,7 @@ sequenceDiagram
     activate H
     H->>L: Prompt plus tool definitions
     L-->>H: Wants to call shell_exec
-    Note over H,A: shell_exec is approval-gated in this session (desktop, email, or a Telegram, Slack or Teams session whose ceiling or cap is below allow_all)
+    Note over H,A: shell_exec is approval-gated in this session (a desktop or email session below allow_all, or a Telegram, Slack or Teams session whose ceiling or cap is below allow_all)
     H->>A: Approval request in the channel
     Note over H: Task suspended, survives pod restarts
     deactivate H

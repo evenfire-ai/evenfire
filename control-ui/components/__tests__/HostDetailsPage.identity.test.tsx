@@ -501,8 +501,13 @@ describe('HostDetailsPage identity integration', () => {
     mockParams = { name: 'foo', tab: 'approval-settings' }
     render(<HostDetailsPage />)
 
-    // The section opens in its read view; Edit opens the editor.
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }))
+    // The section opens in its read view; its Edit opens the editor.
+    const section = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('.cu-host-approval-section')
+      if (!node) throw new Error('The per-tool approval section is not rendered')
+      return node
+    })
+    fireEvent.click(await within(section).findByRole('button', { name: 'Edit Per-tool overrides' }))
     expect(await screen.findByLabelText('http_request')).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'Save' }).closest('.cu-host-approval-section__actions')

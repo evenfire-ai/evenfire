@@ -1,34 +1,34 @@
 'use client'
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { RecordList, RecordListRow } from '@clerum/frontend-components'
 import { IconAlertTriangle, IconX } from '@components/icons'
 import { Button, Field, SelectInput, TextInput } from '@components/ui'
+import { MODES_CARD_TITLE, MODE_LABELS } from '@constants/approvals'
 import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import { looseningItems } from '@lib/approvalLoosening'
+import { NATIVE_TOOLS } from '@lib/approvalNativeTools'
 import {
-  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
   approvalWarningSentences,
-  fieldsUnsupportedMessage,
-  notStoredMessage,
   saveTools,
 } from '@lib/hostApprovalSave'
 import { FirstSaveDialog } from './FirstSaveDialog'
 import { LooseningDialog } from './LooseningDialog'
+import { SaveOutcomeBody } from './SaveOutcomeBody'
 import {
   CLUSTER_DEFAULT_TEXT,
   CUSTOM_TOOL_HINT,
   EXPLICIT_REQUIRED_NOTES,
-  NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
-  RECONFIRM_NOT_SENT_MESSAGE,
   UNSAVED_CHANGES_TEXT,
   looseningItemText,
 } from './constants'
 import { useApprovalToolsSection } from './hooks'
 import type {
   AddCustomToolProps,
+  CreditedCreations,
   EditRowProps,
   EditViewProps,
   FirstSavePolicy,
@@ -69,15 +69,6 @@ function validateCustomName(value: string, customNames: readonly string[]): stri
 function rowStateOf(draft: Record<string, boolean>, name: string): RowState {
   if (!Object.hasOwn(draft, name)) return 'default'
   return draft[name] ? 'required' : 'skip'
-}
-
-/** What a `not_stored` field holds now, as the message names it. */
-function liveText(field: string, value: unknown): string {
-  if (field.startsWith('tools.')) {
-    return value === true ? 'Required' : value === false ? 'Skip' : 'Default'
-  }
-  if (value === null || value === undefined) return 'not set'
-  return typeof value === 'string' ? value : JSON.stringify(value)
 }
 
 function DesktopOnlyChip() {
@@ -128,20 +119,69 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * so the sentences are announced as they appear: a polite region inserted
  * with its text already in it is not reliably announced. Its box takes the
  * warning style only while it shows them.
+ *
+ * A write of this tab that creates the block (`ownBlockCreations` moves up;
+ * spec section 6.9, "When a write of this instance creates the block") ends
+ * the inheriting state of an edit still dirty, with its draft kept, so its
+ * next Save writes no policy. An open dialog of a first save (the policy
+ * dialog, or the loosening dialog after a policy choice) closes with
+ * `BLOCK_CREATED_SAVE_AGAIN_TEXT`, shown as the stop its save would meet.
+ * A save that stops at the inheritance check after such a write since Save
+ * says to save again too (step 3), here or in the tab's root toast; the rule
+ * then applies once it has settled. Only writes that came while the section
+ * showed the save's agent count for that save (B1 Ruling 45).
  */
 export function HostApprovalSection({
   host,
   stored,
   inherited,
   ceiling,
+  ownBlockCreations,
   onSettled,
   loadPending = false,
 }: HostApprovalSectionProps) {
-  const section = useApprovalToolsSection(stored, inherited)
-  const { state, isDirty } = section
   const [saving, setSaving] = useState(false)
+  const section = useApprovalToolsSection(stored, inherited, ownBlockCreations, saving)
+  const { state, isDirty } = section
   const [message, setMessage] = useState<ShownMessage | null>(null)
   const [dialog, setDialog] = useState<SectionDialog | null>(null)
+  // The block-creating writes of this tab, each rise counted for the agent the
+  // section shows when it comes: the tab's count is the instance's, and a kept
+  // section moves between agents, so a stop of one agent's save says to save
+  // again only after writes for that agent (B1 Ruling 45). A rise that comes
+  // while a dialog of a first save is open, the policy dialog or the
+  // loosening dialog that follows a policy choice, closes it in the render
+  // where the hook ends the edit's inheriting state: the agent has settings of
+  // its own now, and the policy would no longer replace the cluster default.
+  // Its message takes the focus, as a stop does, and nothing is written.
+  const [credits, setCredits] = useState<CreditedCreations>(() => ({
+    seen: ownBlockCreations,
+    byAgent: new Map(),
+  }))
+  if (credits.seen !== ownBlockCreations) {
+    const added = ownBlockCreations - credits.seen
+    const byAgent = new Map(credits.byAgent)
+    if (added > 0) byAgent.set(host, (byAgent.get(host) ?? 0) + added)
+    setCredits({ seen: ownBlockCreations, byAgent })
+    const firstSaveDialog =
+      dialog?.kind === 'first_save'
+        ? { editSession: dialog.editSession, creationsAtSave: dialog.creationsAtSave }
+        : dialog?.kind === 'loosening' && dialog.run.input.baseInherited
+          ? { editSession: dialog.run.editSession, creationsAtSave: dialog.run.creationsAtSave }
+          : null
+    if (
+      added > 0 &&
+      firstSaveDialog !== null &&
+      state.editing &&
+      state.editSession === firstSaveDialog.editSession
+    ) {
+      setDialog(null)
+      setMessage({
+        outcome: { kind: 'created_elsewhere' },
+        creationsAtSave: firstSaveDialog.creationsAtSave,
+      })
+    }
+  }
   // Step 10's sentences for the approval warnings of the last save's answer.
   const [approvalNotice, setApprovalNotice] = useState<string[] | null>(null)
   const [shownHost, setShownHost] = useState(host)
@@ -153,10 +193,15 @@ export function HostApprovalSection({
   // transition to another agent that suspends) does not move them.
   const hostRef = useRef(host)
   const stateRef = useRef(state)
+  const creditsRef = useRef(credits.byAgent)
   useLayoutEffect(() => {
     hostRef.current = host
     stateRef.current = state
-  }, [host, state])
+    creditsRef.current = credits.byAgent
+  }, [host, state, credits])
+  // The writes counted for the agent shown now: what Save records, and what
+  // a message of this agent compares with.
+  const creationsHere = credits.byAgent.get(host) ?? 0
 
   // A message, notice or dialog belongs to the agent it was raised for.
   if (shownHost !== host) {
@@ -196,8 +241,13 @@ export function HostApprovalSection({
       return
     }
     // The tab hears every save that ends, even when the section is gone or
-    // shows another agent.
-    run.report(outcome)
+    // shows another agent. Step 3: a block-creating write of this tab for the
+    // save's agent since Save made the block, so a root toast says to save
+    // again too (B1 Ruling 45). Decided from the counts the last commit holds.
+    const createdHere =
+      outcome.kind === 'created_elsewhere' &&
+      (creditsRef.current.get(run.input.host) ?? 0) > run.creationsAtSave
+    run.report(outcome, { firstSave: run.input.baseInherited, createdHere })
     if (!shown) return
     switch (outcome.kind) {
       case 'saved': {
@@ -213,17 +263,19 @@ export function HostApprovalSection({
         // known: close it rather than let Save retry from it. The next Edit
         // starts from what the tab loads.
         section.close(run.editSession)
-        setMessage({ outcome })
+        setMessage({ outcome, creationsAtSave: run.creationsAtSave })
         return
       case 'error':
         // Nothing was written. Retry, offered while this edit session is the
         // open one, is Save: it saves the draft as it is when pressed.
-        setMessage({ outcome, retry: sameSession })
+        setMessage({ outcome, retry: sameSession, creationsAtSave: run.creationsAtSave })
         return
       default:
         // Every other stop, and a reconfirm whose edit session is no longer
         // the open one: its draft is gone, so the dialog has nothing to ask.
-        setMessage({ outcome })
+        // A `created_elsewhere` after a block-creating write of this tab
+        // since Save says to save again (step 3; `OutcomeMessage`).
+        setMessage({ outcome, creationsAtSave: run.creationsAtSave })
     }
   }
 
@@ -248,7 +300,11 @@ export function HostApprovalSection({
   }
 
   /** Builds the save from the edit session and sends it, after the loosening dialog when it has items. */
-  function proceed(policy: FirstSavePolicy | undefined, report: SaveRun['report']): void {
+  function proceed(
+    policy: FirstSavePolicy | undefined,
+    report: SaveRun['report'],
+    creationsAtSave: SaveRun['creationsAtSave']
+  ): void {
     const { base, draft, editSession } = state
     const draftTools = { ...draft }
     const items = looseningItems({
@@ -268,6 +324,7 @@ export function HostApprovalSection({
       },
       editSession,
       report,
+      creationsAtSave,
     }
     if (items.length > 0) {
       setDialog({ kind: 'loosening', items, run })
@@ -280,10 +337,15 @@ export function HostApprovalSection({
     if (savingRef.current || !state.editing || !isDirty || loadPending) return
     // The callback of this render names this save's agent (types.ts).
     if (state.base.inherited) {
-      setDialog({ kind: 'first_save', editSession: state.editSession, report: onSettled })
+      setDialog({
+        kind: 'first_save',
+        editSession: state.editSession,
+        report: onSettled,
+        creationsAtSave: creationsHere,
+      })
       return
     }
-    proceed(undefined, onSettled)
+    proceed(undefined, onSettled, creationsHere)
   }
 
   function handleEdit(): void {
@@ -310,21 +372,28 @@ export function HostApprovalSection({
       <div className="cu-host-approval-section__header">
         <h3 className="cu-host-approval-section__title">Per-tool overrides</h3>
         {!state.editing && state.stored.host !== null ? (
-          <Button size="sm" variant="ghost" onClick={handleEdit}>
+          <Button
+            // The Modes and channels card has an Edit of its own.
+            aria-label="Edit Per-tool overrides"
+            size="sm"
+            variant="ghost"
+            onClick={handleEdit}
+          >
             Edit
           </Button>
         ) : null}
       </div>
       <p className="cu-muted cu-host-approval-section__description">
         Skip or require approval for individual tools when an agent calls them. Default keeps each
-        tool&apos;s own setting. Required adds no approval step to Telegram, Slack or Teams sessions
-        at allow_all, the mode they run at unless the Host&apos;s mode ceiling or the channel&apos;s
-        cap is lower.
+        tool&apos;s own setting. At {MODE_LABELS.allow_all}, tools set to Required run with no card
+        too, except that the schedule tool still asks in Desktop and email. {MODES_CARD_TITLE} sets
+        which chats can run at {MODE_LABELS.allow_all}.
       </p>
 
       {message ? (
         <OutcomeMessage
           message={message}
+          creations={creationsHere}
           messageRef={messageRef}
           retryDisabled={saving || saveDisabled}
           onRetry={handleSave}
@@ -377,7 +446,7 @@ export function HostApprovalSection({
           onCancel={() => setDialog(null)}
           onSave={policy => {
             setDialog(null)
-            proceed(policy, dialog.report)
+            proceed(policy, dialog.report, dialog.creationsAtSave)
           }}
         />
       ) : null}
@@ -403,11 +472,11 @@ function ReadView({ stored, ceiling }: ReadViewProps) {
   const names = Object.keys(tools).sort()
   if (names.length === 0) return <div className="cu-empty">{NO_OVERRIDES_TEXT}</div>
   return (
-    <div>
+    <RecordList>
       {names.map(name => (
         <ReadRow ceiling={ceiling} key={name} name={name} required={tools[name]} />
       ))}
-    </div>
+    </RecordList>
   )
 }
 
@@ -420,11 +489,7 @@ function ReadRow({ name, required, ceiling }: ReadRowProps) {
       : ROW_STATE_LABELS.required
     : ROW_STATE_LABELS.skip
   return (
-    <div
-      className="cu-access-row"
-      data-tool-row={name}
-      data-tool-state={required ? 'required' : 'skip'}
-    >
+    <RecordListRow data-tool-row={name} data-tool-state={required ? 'required' : 'skip'}>
       <span className="cu-host-approval-row__heading">
         <span className="cu-host-approval-row__name">{name}</span>
         {native?.desktopOnly ? <DesktopOnlyChip /> : null}
@@ -433,7 +498,7 @@ function ReadRow({ name, required, ceiling }: ReadRowProps) {
         {label}
         <OverrideMark ceiling={ceiling} name={name} override={required} />
       </span>
-    </div>
+    </RecordListRow>
   )
 }
 
@@ -450,7 +515,7 @@ function EditView({
     .sort()
   return (
     <>
-      <div>
+      <RecordList>
         {NATIVE_TOOLS.map(tool => (
           <EditRow
             ceiling={ceiling}
@@ -461,12 +526,11 @@ function EditView({
             tool={tool}
           />
         ))}
-      </div>
+      </RecordList>
       {customNames.length > 0 ? (
-        <div className="cu-host-approval-section__custom">
+        <RecordList className="cu-host-approval-section__custom">
           {customNames.map(name => (
-            <div
-              className="cu-access-row"
+            <RecordListRow
               data-tool-row={name}
               data-tool-state={draft[name] ? 'required' : 'skip'}
               key={name}
@@ -486,9 +550,9 @@ function EditView({
                   <IconX />
                 </Button>
               </span>
-            </div>
+            </RecordListRow>
           ))}
-        </div>
+        </RecordList>
       ) : null}
       <AddCustomTool customNames={customNames} disabled={saving} onAdd={onAddCustom} />
     </>
@@ -501,39 +565,47 @@ function EditRow({ tool, state, ceiling, disabled, onChange }: EditRowProps) {
     ? 'Default (varies)'
     : `Default (${tool.codeDefault === 'required' ? ROW_STATE_LABELS.required : ROW_STATE_LABELS.skip})`
   return (
-    <div className="cu-access-row" data-tool-row={tool.name} data-tool-state={state}>
-      <div className="cu-host-approval-row__copy">
-        <span className="cu-host-approval-row__heading">
-          <label className="cu-host-approval-row__name" htmlFor={id}>
-            {tool.name}
-          </label>
-          {tool.desktopOnly ? <DesktopOnlyChip /> : null}
+    <RecordListRow
+      className="cu-host-approval-row"
+      data-tool-row={tool.name}
+      data-tool-state={state}
+    >
+      <Field
+        description={
+          <>
+            {tool.desktopOnly ? <DesktopOnlyChip /> : null}
+            <span className="cu-host-approval-row__description">{tool.description}</span>
+            {tool.conditional ? (
+              <span className="cu-host-approval-row__description">
+                {tool.conditional.conditions}
+              </span>
+            ) : null}
+          </>
+        }
+        htmlFor={id}
+        label={tool.name}
+      >
+        <span className="cu-host-approval-row__state">
+          <SelectInput
+            className="cu-host-approval-row__select"
+            compact
+            disabled={disabled}
+            id={id}
+            value={state}
+            onChange={event => onChange(tool.name, event.target.value as RowState)}
+          >
+            <option value="default">{defaultLabel}</option>
+            <option value="required">{ROW_STATE_LABELS.required}</option>
+            <option value="skip">{ROW_STATE_LABELS.skip}</option>
+          </SelectInput>
+          <OverrideMark
+            ceiling={ceiling}
+            name={tool.name}
+            override={state === 'default' ? undefined : state === 'required'}
+          />
         </span>
-        <span className="cu-host-approval-row__description">{tool.description}</span>
-        {tool.conditional ? (
-          <span className="cu-host-approval-row__description">{tool.conditional.conditions}</span>
-        ) : null}
-      </div>
-      <span className="cu-host-approval-row__state">
-        <SelectInput
-          className="cu-host-approval-row__select"
-          compact
-          disabled={disabled}
-          id={id}
-          value={state}
-          onChange={event => onChange(tool.name, event.target.value as RowState)}
-        >
-          <option value="default">{defaultLabel}</option>
-          <option value="required">{ROW_STATE_LABELS.required}</option>
-          <option value="skip">{ROW_STATE_LABELS.skip}</option>
-        </SelectInput>
-        <OverrideMark
-          ceiling={ceiling}
-          name={tool.name}
-          override={state === 'default' ? undefined : state === 'required'}
-        />
-      </span>
-    </div>
+      </Field>
+    </RecordListRow>
   )
 }
 
@@ -615,68 +687,14 @@ function AddCustomTool({ customNames, disabled, onAdd }: AddCustomToolProps) {
   )
 }
 
-function OutcomeMessage({ message, messageRef, retryDisabled, onRetry }: OutcomeMessageProps) {
-  const { outcome, retry } = message
-  let body: React.ReactNode
-  switch (outcome.kind) {
-    case 'conflict':
-      body = TOOLS_CHANGED_MESSAGE
-      break
-    case 'created_elsewhere':
-      body = APPROVAL_CREATED_ELSEWHERE_MESSAGE
-      break
-    case 'reconfirm':
-      body = RECONFIRM_NOT_SENT_MESSAGE
-      break
-    case 'refused':
-      body = (
-        <>
-          <p className="cu-host-approval-section__message-text">The save was refused:</p>
-          <ul className="cu-host-approval-section__message-list">
-            {outcome.errors.map(({ field, message: text }) => (
-              <li key={`${field} ${text}`}>{field ? `${field}: ${text}` : text}</li>
-            ))}
-          </ul>
-        </>
-      )
-      break
-    case 'unsupported':
-      // The older-CRD message, in place of the field list (spec §6.4).
-      body = (
-        <p className="cu-host-approval-section__message-text">
-          {fieldsUnsupportedMessage(outcome.fields)}
-        </p>
-      )
-      break
-    case 'not_stored':
-      body = (
-        <>
-          <p className="cu-host-approval-section__message-text">
-            {notStoredMessage(outcome.fields)}
-          </p>
-          <p className="cu-host-approval-section__message-text">
-            {`Stored now: ${outcome.fields
-              .map(field => `${field}: ${liveText(field, outcome.live[field])}`)
-              .join('; ')}`}
-          </p>
-        </>
-      )
-      break
-    case 'error':
-      body = (
-        <>
-          <p className="cu-host-approval-section__message-text">{outcome.message}</p>
-          {retry ? (
-            <Button disabled={retryDisabled} size="sm" variant="ghost" onClick={onRetry}>
-              Retry
-            </Button>
-          ) : null}
-        </>
-      )
-      break
-    default:
-      body = outcome.message
-  }
+function OutcomeMessage({
+  message,
+  creations,
+  messageRef,
+  retryDisabled,
+  onRetry,
+}: OutcomeMessageProps) {
+  const { outcome, retry, creationsAtSave } = message
   return (
     <div
       className="cu-banner cu-banner--error cu-host-approval-section__message"
@@ -684,7 +702,15 @@ function OutcomeMessage({ message, messageRef, retryDisabled, onRetry }: Outcome
       role="alert"
       tabIndex={-1}
     >
-      {body}
+      <SaveOutcomeBody
+        conflictText={TOOLS_CHANGED_MESSAGE}
+        // A block a write of this tab created since Save is not from
+        // elsewhere. Read at each render, so a creating write whose answer
+        // reached the tab after the stop still counts.
+        createdHere={creations > creationsAtSave}
+        outcome={outcome}
+        retry={retry ? { disabled: retryDisabled, onRetry } : null}
+      />
     </div>
   )
 }

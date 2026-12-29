@@ -9,30 +9,36 @@
  * applies only if it is the newest load this state started and its data is
  * this state's Host. A state's Host is fixed: the tab makes a state per agent.
  *
- * **Write groups.** A write's group owns these keys of the composed Host:
- * - `ceiling` (the off switch): `spec.approval.modeCeiling`;
- * - `tools` (the per-tool save): `spec.approval.tools`,
- *   `spec.approval.defaultPolicy`, and whether `spec.approval` exists (a first
- *   save creates it).
+ * **Write groups** (spec §6.9 "Display state"). A write's group owns these
+ * keys of the composed Host's `spec.approval`:
+ * - `settings` (the off switch, the "Modes and channels" card, and a per-tool
+ *   first save through its policy): `modeCeiling`, `defaultPolicy` and
+ *   `channels`;
+ * - `tools` (the per-tool save): `tools`.
  * Every other key, in or out of `spec.approval`, comes from loads only.
  *
- * **The ceiling view.** Whether the agent stores a ceiling at all depends on
- * whether it has a block, and an absent ceiling reads per channel (#1828 M1).
- * The composed Host takes block existence from the tools group, so on its own
- * it can show "no block, so not set" beside a ceiling the switch just stored.
- * `view()` therefore also gives the ceiling group's block as the source that
- * set the group's value had it: the switch's saved answer, or the shown load.
- * The tab reads the ceiling from there; everything else, the per-tool base
- * and the composed block's existence included, from the composed Host.
- *
  * A write's time is when it settles: the tab calls `applyWrite` once, with the
- * stored Host its PUT answered or, after an unanswered PUT, its re-read. Each
- * successful write takes the next number of the state's write sequence, and
- * its group keeps exactly what the write stored for the group's keys, an
- * absent key included. A load records the sequence number when it starts; when
- * it lands, a group whose last write settled after that keeps the write's
- * values, and the load supplies every other key. So each group shows its own
- * write's values until a load that started after that write lands.
+ * groups the write seeds and the stored Host its PUT answered or, after an
+ * unanswered PUT, its re-read. Each successful write takes the next number of
+ * the state's write sequence, and each group it seeds keeps exactly what the
+ * write stored for the group's keys, an absent key included. A load records
+ * the sequence number when it starts; when it lands, a group whose last write
+ * settled after that keeps the write's values, and the load supplies every
+ * other key. So each group shows its own write's values until a load that
+ * started after that write lands.
+ *
+ * **Generations.** Two answers can arrive in the other order than the server
+ * applied them. A write seeds the settings group only when its
+ * `metadata.generation` is not lower than that of the group's current source:
+ * its last write when that settled after the shown load started, else the
+ * shown load. An answer or a source without a generation seeds as before. The
+ * tools group takes no generation.
+ *
+ * **Block existence.** Whether `spec.approval` exists is no group's key: it
+ * comes from the last settled write of any group when that settled after the
+ * shown load started, else from the shown load. `view()` also gives the
+ * settings group's source, the block existence and generation of the write or
+ * load that last seeded it, for the card's base.
  *
  * **Host changed.** `notifyHostChanged` tells every Approvals tab of that
  * agent, in this document at once and in the other documents (browser tabs) of
@@ -42,7 +48,7 @@ import type { HostResource } from './api'
 import { approvalBlockOf } from './approvalEffective'
 import { isPlainObject } from './unknownValue'
 
-export type WriteGroup = 'ceiling' | 'tools'
+export type WriteGroup = 'settings' | 'tools'
 
 /** A load's place in its state: its epoch, and the write sequence when it started. */
 export type ApprovalLoadToken = { epoch: number; seqAtStart: number }
@@ -63,13 +69,17 @@ export type ApprovalTabState = {
    */
   applyLoad(token: ApprovalLoadToken, data: HostResource): boolean
   /**
-   * Records a settled successful write of `group` and seeds the group's keys
-   * from `stored`. True when it is recorded, even while no load has landed
-   * (`snapshot()` is then still null, and the first load to land shows the
-   * group's values if it started before the write). False, with nothing
-   * recorded, when `stored` is not this state's Host.
+   * Records a settled successful write and seeds the keys of each group in
+   * `groups` from `stored`: the settings group only when `stored` is not of
+   * a lower generation than the group's source (the header). True when it is
+   * recorded, an older answer the settings group refused included: it still
+   * takes a sequence number, seeds its other groups and says whether the
+   * block exists. Recorded writes count even while no load has landed
+   * (`snapshot()` is then still null, and the first load to land shows their
+   * values if it started before them). False, with nothing recorded, when
+   * `stored` is not this state's Host.
    */
-  applyWrite(group: WriteGroup, stored: HostResource): boolean
+  applyWrite(groups: readonly WriteGroup[], stored: HostResource): boolean
   /**
    * The composed Host: null until a load has applied. Each applied load or
    * write replaces it with a new object, and nothing else changes it. The
@@ -78,41 +88,39 @@ export type ApprovalTabState = {
    */
   snapshot(): HostResource | null
   /**
-   * The composed Host and the ceiling view, from one composition, so they
-   * never disagree: null until a load has applied. Read-only.
+   * The composed Host and the settings group's source, from one composition,
+   * so they never disagree: null until a load has applied. Read-only.
    */
   view(): ApprovalDisplayView | null
 }
 
-/** What the tab shows: the composed Host and the ceiling group's block. */
+/** What the tab shows: the composed Host, and where its settings group came from. */
 export type ApprovalDisplayView = {
   host: HostResource
   /**
-   * The ceiling group's `spec.approval`, as the source that set the group's
-   * value had it: the last ceiling write when it settled after the shown load
-   * started, else the shown load. It holds that source's `modeCeiling`, when
-   * it had one, and nothing else; undefined when that source had no block.
+   * The source that last seeded the settings group: the last settings write
+   * when it settled after the shown load started, else the shown load.
+   * `blockExists` is whether that source had `spec.approval`; `generation` is
+   * its `metadata.generation`, undefined when it had none. A tools-only write
+   * never moves it.
    */
-  ceilingBlock: Record<string, unknown> | undefined
+  settingsSource: { blockExists: boolean; generation: number | undefined }
 }
 
 /** One key of a group, as a write stored it: present with its value, or absent. */
 type Leaf = { present: true; value: unknown } | { present: false }
 
-/**
- * What a write stored for its group's keys.
- *
- * The tools group carries `defaultPolicy` and whether the block exists on
- * every tools write, not only on a first save. The reason: the write's
- * answer holds what was stored, and the Host-changed notice the write fires
- * starts a fresh load.
- */
-type GroupValues =
-  | { group: 'ceiling'; block: boolean; modeCeiling: Leaf }
-  | { group: 'tools'; block: boolean; tools: Leaf; defaultPolicy: Leaf }
+/** What a source (a load, or a write's stored Host) holds for the settings group. */
+type SettingsValues = {
+  block: boolean
+  generation: number | undefined
+  modeCeiling: Leaf
+  defaultPolicy: Leaf
+  channels: Leaf
+}
 
-/** The tools group first: it decides whether the block, which holds the ceiling, exists. */
-const OVERLAY_ORDER: readonly WriteGroup[] = ['tools', 'ceiling']
+/** A recorded write: its sequence number and what it stored. */
+type Recorded<T> = { seq: number; values: T }
 
 /** Every Control UI browser tab, of whatever build, posts and listens on this name. */
 const HOST_CHANGED_CHANNEL = 'control-ui-host-approval-changed'
@@ -143,53 +151,36 @@ function leafOf(block: Record<string, unknown> | undefined, key: string): Leaf {
     : { present: false }
 }
 
-function groupValuesOf(group: WriteGroup, stored: HostResource): GroupValues {
-  const block = approvalBlockOf(stored)
-  if (group === 'ceiling') {
-    return { group, block: block !== undefined, modeCeiling: leafOf(block, 'modeCeiling') }
-  }
+/**
+ * `metadata.generation`, when the source carries a number there. Shared with
+ * the card save's raise guard (./hostApprovalSave step 6), which compares a
+ * fresh read's generation with the card's base generation, taken from
+ * `settingsSource` and so read here too.
+ */
+export function generationOf(source: HostResource): number | undefined {
+  const generation = source.metadata?.generation
+  return typeof generation === 'number' ? generation : undefined
+}
+
+function settingsValuesOf(source: HostResource): SettingsValues {
+  const block = approvalBlockOf(source)
   return {
-    group,
     block: block !== undefined,
-    tools: leafOf(block, 'tools'),
+    generation: generationOf(source),
+    modeCeiling: leafOf(block, 'modeCeiling'),
     defaultPolicy: leafOf(block, 'defaultPolicy'),
+    channels: leafOf(block, 'channels'),
   }
+}
+
+/** Whether generation `next` is known to be lower than `current`. */
+function isOlder(next: number | undefined, current: number | undefined): boolean {
+  return next !== undefined && current !== undefined && next < current
 }
 
 function setLeaf(block: Record<string, unknown>, key: string, leaf: Leaf): void {
   if (leaf.present) block[key] = structuredClone(leaf.value)
   else delete block[key]
-}
-
-/** Puts a group's values into `target`, a copy this module owns. */
-function overlay(target: HostResource, values: GroupValues): void {
-  if (values.group === 'tools') {
-    // The write stored no block, so the composed Host shows none. A save
-    // never stores none today: it writes `spec.approval.tools`.
-    if (!values.block) {
-      if (isPlainObject(target.spec)) delete target.spec.approval
-      return
-    }
-    const block = approvalBlockOf(target) ?? {}
-    setLeaf(block, 'tools', values.tools)
-    setLeaf(block, 'defaultPolicy', values.defaultPolicy)
-    target.spec = { ...(isPlainObject(target.spec) ? target.spec : {}), approval: block }
-    return
-  }
-  // The ceiling lives in the block, and whether the block exists is not the
-  // ceiling group's key: on a composed Host with no block it has no place, so
-  // the composed Host shows what the load (or a tools write) says about the
-  // block. The ceiling view (`ceilingBlockOf`) keeps the ceiling's own source.
-  const block = approvalBlockOf(target)
-  if (block) setLeaf(block, 'modeCeiling', values.modeCeiling)
-}
-
-/** The ceiling view's block: the ceiling group's values as its source had them. */
-function ceilingBlockOf(values: GroupValues): Record<string, unknown> | undefined {
-  if (values.group !== 'ceiling' || !values.block) return undefined
-  const block: Record<string, unknown> = {}
-  setLeaf(block, 'modeCeiling', values.modeCeiling)
-  return block
 }
 
 /**
@@ -205,27 +196,55 @@ export function createApprovalTabState(host: string): ApprovalTabState {
   let newestEpoch = 0
   /** The write sequence: successful writes recorded so far. */
   let seq = 0
-  /** Each group's last successful write: its sequence number and what it stored. */
-  const lastWrites: Partial<Record<WriteGroup, { seq: number; values: GroupValues }>> = {}
+  /** The last recorded write of any group, and whether its stored Host had the block. */
+  let lastWrite: Recorded<{ block: boolean }> | null = null
+  /** The last write that seeded the settings group. */
+  let settingsWrite: Recorded<SettingsValues> | null = null
+  /** The last write that seeded the tools group. */
+  let toolsWrite: Recorded<{ tools: Leaf }> | null = null
   /** The load shown, and the write sequence when it started. */
   let shown: { data: HostResource; seqAtStart: number } | null = null
   let composed: ApprovalDisplayView | null = null
 
+  /** Whether `write` settled after the shown load started (before any load, every write does). */
+  function afterShown(write: { seq: number } | null): boolean {
+    return write !== null && (shown === null || write.seq > shown.seqAtStart)
+  }
+
+  /** The settings group's generation now: its last write's, else the shown load's. */
+  function settingsGeneration(): number | undefined {
+    if (settingsWrite && afterShown(settingsWrite)) return settingsWrite.values.generation
+    return shown ? generationOf(shown.data) : undefined
+  }
+
   function compose(): void {
     if (!shown) return
     const next = structuredClone(shown.data)
-    for (const group of OVERLAY_ORDER) {
-      const write = lastWrites[group]
-      if (write && write.seq > shown.seqAtStart) overlay(next, write.values)
+    const settings =
+      settingsWrite && afterShown(settingsWrite)
+        ? settingsWrite.values
+        : settingsValuesOf(shown.data)
+    const blockExists =
+      lastWrite && afterShown(lastWrite)
+        ? lastWrite.values.block
+        : approvalBlockOf(shown.data) !== undefined
+    if (!blockExists) {
+      // The source of block existence stored none, so no group's key has a place.
+      if (isPlainObject(next.spec)) delete next.spec.approval
+    } else {
+      // A write may say the block exists over a load that has none: the
+      // groups' keys then go into an empty block, with no load-only keys.
+      const block = approvalBlockOf(next) ?? {}
+      setLeaf(block, 'modeCeiling', settings.modeCeiling)
+      setLeaf(block, 'defaultPolicy', settings.defaultPolicy)
+      setLeaf(block, 'channels', settings.channels)
+      if (toolsWrite && afterShown(toolsWrite)) setLeaf(block, 'tools', toolsWrite.values.tools)
+      next.spec = { ...(isPlainObject(next.spec) ? next.spec : {}), approval: block }
     }
-    // The ceiling's source: its write when that settled after the shown load
-    // started (the same test the overlay makes), else the shown load.
-    const ceilingWrite = lastWrites.ceiling
-    const ceilingSource =
-      ceilingWrite && ceilingWrite.seq > shown.seqAtStart
-        ? ceilingWrite.values
-        : groupValuesOf('ceiling', shown.data)
-    composed = { host: next, ceilingBlock: ceilingBlockOf(ceilingSource) }
+    composed = {
+      host: next,
+      settingsSource: { blockExists: settings.block, generation: settings.generation },
+    }
   }
 
   function isNewestLoad(token: ApprovalLoadToken): boolean {
@@ -245,10 +264,18 @@ export function createApprovalTabState(host: string): ApprovalTabState {
       compose()
       return true
     },
-    applyWrite(group, stored) {
+    applyWrite(groups, stored) {
       if (!isHost(stored, host)) return false
       seq += 1
-      lastWrites[group] = { seq, values: groupValuesOf(group, stored) }
+      const block = approvalBlockOf(stored)
+      lastWrite = { seq, values: { block: block !== undefined } }
+      if (groups.includes('tools')) toolsWrite = { seq, values: { tools: leafOf(block, 'tools') } }
+      if (groups.includes('settings')) {
+        const values = settingsValuesOf(stored)
+        // An older answer than the group's source arrived late: the source
+        // already holds what the server applied after it.
+        if (!isOlder(values.generation, settingsGeneration())) settingsWrite = { seq, values }
+      }
       compose()
       return true
     },

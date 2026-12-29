@@ -43,14 +43,18 @@ describe('approval mode readers', () => {
       channels: {},
       modeCeiling: 'manual',
     }
-    // env ignored: a loaded Host with no spec.approval has no ceiling, so a
-    // Slack session reads allow_all and an rpc session manual.
+    // env ignored: a loaded Host with no spec.approval has no ceiling, so
+    // Slack and rpc sessions read allow_all, not the env's manual, and an
+    // email session reads manual.
     expect(
       readModeCeiling({ effective: env, hostSpec: undefined, hostLoaded: true }, 'slack')
     ).toBe('allow_all')
     expect(readModeCeiling({ effective: env, hostSpec: undefined, hostLoaded: true }, 'rpc')).toBe(
-      'manual'
+      'allow_all'
     )
+    expect(
+      readModeCeiling({ effective: env, hostSpec: undefined, hostLoaded: true }, 'email')
+    ).toBe('manual')
     expect(
       readModeCeiling({ effective: env, hostSpec: undefined, hostLoaded: false }, 'slack')
     ).toBe('manual')
@@ -400,14 +404,14 @@ describe('ceiling default', () => {
     return { effective: undefined, hostSpec: hostSpec as ApprovalConfig, hostLoaded: true }
   }
 
-  // The absent-ceiling default of each channel. Telegram, Slack and Teams
-  // run at a fixed allow_all; every other channel, and a session with no
-  // channel type, reads manual.
+  // The absent-ceiling default of each channel. Desktop (rpc), Telegram,
+  // Slack and Teams read allow_all; every other channel, and a session with
+  // no channel type, reads manual.
   const ABSENT_BY_CHANNEL: ReadonlyArray<readonly [string | undefined, 'manual' | 'allow_all']> = [
     ['telegram', 'allow_all'],
     ['slack', 'allow_all'],
     ['teams', 'allow_all'],
-    ['rpc', 'manual'],
+    ['rpc', 'allow_all'],
     ['email', 'manual'],
     ['cli', 'manual'],
     ['internal', 'manual'],
@@ -459,7 +463,8 @@ describe('ceiling default', () => {
     }
     const noSpec: ApprovalConfigSnapshot = { effective, hostSpec: undefined, hostLoaded: true }
     expect(readModeCeiling(noSpec, 'slack')).toBe('allow_all')
-    expect(readModeCeiling(noSpec, 'rpc')).toBe('manual')
+    expect(readModeCeiling(noSpec, 'rpc')).toBe('allow_all')
+    expect(readModeCeiling(noSpec, 'email')).toBe('manual')
     // The approver policy still reads `effective`: cli_only caps Slack.
     expect(readChannelCap(noSpec, 'slack', OWNER)).toBe('manual')
     expect(
@@ -489,14 +494,15 @@ describe('an unread Host keeps the manual ceiling', () => {
       // The same snapshot with the flag flipped is the channel's default or
       // the spec's ceiling.
       expect(readModeCeiling({ ...unread, hostLoaded: true }, 'slack')).toBe('allow_all')
-      expect(readModeCeiling({ ...unread, hostLoaded: true }, 'rpc')).toBe(
+      expect(readModeCeiling({ ...unread, hostLoaded: true }, 'rpc')).toBe('allow_all')
+      expect(readModeCeiling({ ...unread, hostLoaded: true }, 'email')).toBe(
         hostSpec === spec ? 'allow_all' : 'manual'
       )
     }
   })
 })
 
-describe('an absent ceiling lets only Telegram, Slack and Teams sessions run above manual', () => {
+describe('an absent ceiling lets only Desktop, Telegram, Slack and Teams sessions run above manual', () => {
   const absentCeiling: ApprovalConfigSnapshot = {
     effective: { defaultPolicy: 'channel_users', channels: {} },
     hostSpec: { defaultPolicy: 'channel_users', channels: {} },
@@ -515,9 +521,11 @@ describe('an absent ceiling lets only Telegram, Slack and Teams sessions run abo
     )
   }
 
-  it('runs an rpc session that stored allow_all at manual', () => {
-    expect(readModeCeiling(absentCeiling, 'rpc')).toBe('manual')
-    expect(run(absentCeiling, 'rpc', 'allow_all')).toBe('manual')
+  it('runs an rpc session at the mode it stored, manual when it stored none', () => {
+    expect(readModeCeiling(absentCeiling, 'rpc')).toBe('allow_all')
+    expect(run(absentCeiling, 'rpc', 'allow_all')).toBe('allow_all')
+    expect(run(absentCeiling, 'rpc', 'auto')).toBe('auto')
+    expect(run(absentCeiling, 'rpc', undefined)).toBe('manual')
   })
 
   it('runs a Telegram session that stored auto by the old command at allow_all', () => {
@@ -536,6 +544,7 @@ describe('an absent ceiling lets only Telegram, Slack and Teams sessions run abo
     // Witness: the switch is on, so the cap is not what holds email at manual.
     expect(readChannelCap(emailOn, 'email', OWNER)).toBe('allow_all')
     expect(run(emailOn, 'email', 'auto')).toBe('manual')
+    expect(run(emailOn, 'email', 'allow_all')).toBe('manual')
   })
 })
 

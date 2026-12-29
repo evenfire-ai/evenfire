@@ -18,6 +18,7 @@ import {
   HOST_LOAD_ERROR_PREFIX,
   HOST_RELOAD_TO_SAVE_MESSAGE,
   HOST_TABS,
+  HOST_TAB_SLUGS,
 } from '@constants/hostDetails'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { type AgentLifecycleType, agentLifecycleTypeFromSpec } from '@lib/agentLifecycle'
@@ -101,19 +102,8 @@ const TAB_LABELS: Record<HostTab, string> = {
   identity: 'Identity',
 }
 
-const TAB_SLUGS: Record<HostTab, string> = {
-  details: 'overview',
-  model: 'model',
-  approvals: 'approval-settings',
-  advanced: 'advanced',
-  connectors: 'connectors',
-  channels: 'channels',
-  access: 'access',
-  identity: 'identity',
-}
-
 function parseHostTab(value: string | undefined): HostTab {
-  return HOST_TABS.find(tab => TAB_SLUGS[tab] === value) ?? HOST_DEFAULT_TAB
+  return HOST_TABS.find(tab => HOST_TAB_SLUGS[tab] === value) ?? HOST_DEFAULT_TAB
 }
 
 function contextResourceName(context: ContextResource | null): string {
@@ -570,7 +560,7 @@ export default function HostDetailsPage() {
   }, [params.tab])
 
   function hostTabHref(tab: HostTab): string {
-    return CONTROL_ROUTES.agents.tab(routeName, TAB_SLUGS[tab])
+    return CONTROL_ROUTES.agents.tab(routeName, HOST_TAB_SLUGS[tab])
   }
 
   function selectTab(tab: HostTab) {

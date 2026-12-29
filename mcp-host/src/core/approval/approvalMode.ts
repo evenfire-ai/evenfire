@@ -53,10 +53,10 @@ export function normalizeApprovalMode(value: unknown): ApprovalMode {
 /**
  * Ceiling from `hostSpec` only; an env-only policy does not set it. On a
  * loaded Host an absent `modeCeiling` (or an absent `spec.approval`) reads
- * per channel: allow_all for a Telegram, Slack or Teams session, manual for
- * every other channel and for a session with no channel type. A Host not
- * read yet, a `hostSpec` that is not an object, and a present value that is
- * not a mode read manual for every channel.
+ * per channel: allow_all for a Desktop (`rpc`), Telegram, Slack or Teams
+ * session, manual for email, for every other channel and for a session with
+ * no channel type. A Host not read yet, a `hostSpec` that is not an object,
+ * and a present value that is not a mode read manual for every channel.
  */
 export function readModeCeiling(
   snapshot: ApprovalConfigSnapshot,
@@ -71,8 +71,13 @@ export function readModeCeiling(
   return normalizeApprovalMode(hostSpec.modeCeiling)
 }
 
-/** The ceiling a loaded Host with no `modeCeiling` gives a session. */
+/**
+ * The ceiling a loaded Host with no `modeCeiling` gives a session. Email stays
+ * manual: its identity is the From address, which a sender can forge, so an
+ * admin has to store a ceiling before an email session can rise.
+ */
 function absentCeiling(channelType: string | undefined): ApprovalMode {
+  if (channelType === 'rpc') return 'allow_all'
   return channelType !== undefined && FIXED_MODE_CHANNEL_TYPES.has(channelType)
     ? 'allow_all'
     : 'manual'

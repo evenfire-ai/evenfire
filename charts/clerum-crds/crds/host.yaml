@@ -256,9 +256,9 @@ spec:
                               on write.
                 approval:
                   # Approval mode ceiling and the per-channel mode switch.
-                  # On a Host read by mcp-host with no modeCeiling, Telegram,
-                  # Slack and Teams sessions read the ceiling as allow_all and
-                  # every other session (Desktop, email) reads manual.
+                  # On a Host read by mcp-host with no modeCeiling, Desktop,
+                  # Telegram, Slack and Teams sessions read the ceiling as
+                  # allow_all and every other session (email) reads manual.
                   # Telegram, Slack and Teams sessions run at allow_all unless
                   # the ceiling or their channel cap is lower.
                   #
@@ -272,8 +272,8 @@ spec:
                   # writes without strict validation (kubectl --validate=false,
                   # a GitOps tool that prunes) still has apiextensions/v1 PRUNE
                   # those fields on admission with no error. Neither prune
-                  # fails safe: telegram, slack and teams sessions read an
-                  # absent ceiling as allow_all, so a manual or auto ceiling
+                  # fails safe: desktop, telegram, slack and teams sessions read
+                  # an absent ceiling as allow_all, so a manual or auto ceiling
                   # written that way is lost for them, and on telegram, slack
                   # and teams an absent allowModeChange means on. A modeCeiling
                   # or an allowModeChange: false pruned before this CRD is
@@ -331,8 +331,9 @@ spec:
                         cron_manage create or enable on a stateless Host are
                         refused, and every other cron_manage call runs. Absent,
                         once mcp-host has read the Host, means allow_all for
-                        Telegram, Slack and Teams sessions and manual for every
-                        other session; a Host not read yet reads manual.
+                        Desktop, Telegram, Slack and Teams sessions and manual
+                        for every other session; a Host not read yet reads
+                        manual. A new Desktop chat still starts at manual.
                         mcp-host reads this from the Host CR only (dev mode
                         reads CLERUM_APPROVAL_CONFIG). An older CRD prunes the
                         field, which is the same as absent. control-api does
