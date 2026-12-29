@@ -906,12 +906,10 @@ export class SqliteConversationStore implements ConversationStore {
     // Reserve before the durability await. If persistTurnComplete already
     // reserved this completed turn, keep that reservation rather than skipping
     // another number while failing the same in-RAM turn. After a cold load the
-    // counter sits on the open turn's stored number, which can exceed the turn count.
-    state.nextTurnNumber = Math.max(
-      state.nextTurnNumber,
-      conv.turns.length + 1,
-      (conv.turns.at(-1)?.number ?? 0) + 1
-    )
+    // counter sits on the open turn's stored number; the turn's number in memory
+    // is the floor, so the next turn follows it. The turn count is not a term:
+    // legacy rows with no number put it above the stored numbers.
+    state.nextTurnNumber = Math.max(state.nextTurnNumber, (conv.turns.at(-1)?.number ?? 0) + 1)
     await this.persistQueue.enqueueSync(
       {
         kind: 'update_session_state',
@@ -1174,8 +1172,9 @@ export class SqliteConversationStore implements ConversationStore {
     } else if (decision === 'deny') {
       // A deny needs AwaitingApproval, so no cancel or completion has advanced the
       // counter and the denied turn's user row sits at it: the next turn is one past.
+      // The turn count is no term: legacy rows with no number would put it above memory.
       const state = this.ordinals.get(conv.id)
-      if (state) state.nextTurnNumber = Math.max(state.nextTurnNumber + 1, conv.turns.length + 1)
+      if (state) state.nextTurnNumber += 1
     }
     try {
       await this.persistQueue.enqueueSync(

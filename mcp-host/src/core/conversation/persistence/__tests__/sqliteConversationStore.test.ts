@@ -2420,6 +2420,57 @@ describe('turn counter after a cold load', () => {
       await handle.shutdown()
     }
   })
+
+  // A stored row with no turn number sits below the first numbered one, so a cold
+  // load numbers memory 0, 1 and the next turn must follow memory, not the turn count.
+  const legacyUnnumberedHistory = async (handle: Handle) => {
+    const manager = new ConversationManager(handle.store)
+    const first = await manager.getOrCreate(SESSION_KEY)
+    for (const input of ['legacy', 'first']) {
+      await manager.startTurn(first, input, `task-${input}`)
+      await manager.completeTurn(first, `${input} reply`)
+    }
+    await handle.persistQueue.drainSessionKey(SESSION_KEY)
+    handle.worker.db.prepare('UPDATE messages SET turn_number = NULL WHERE turn_number = 1').run()
+    handle.worker.db
+      .prepare('UPDATE messages SET turn_number = turn_number - 1 WHERE turn_number >= 2')
+      .run()
+    dropFromRam(handle)
+    const conv = (await handle.store.getOrLoad(SESSION_KEY))!
+    expect(conv.turns.map(t => t.number)).toEqual([0, 1])
+    return { manager, conv }
+  }
+
+  it('a failed turn after a legacy unnumbered row keeps the next stored number equal to memory', async () => {
+    const handle = await freshStore()
+    try {
+      const { manager, conv } = await legacyUnnumberedHistory(handle)
+      await manager.startTurn(conv, 'second-fails', 'task-2')
+      await manager.failTurn(conv)
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(conv.turns.map(t => t.number)).toEqual([0, 1, 2, 3])
+      expect((await readRows(handle)).at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
+
+  it('a denied turn after a legacy unnumbered row keeps the next stored number equal to memory', async () => {
+    const handle = await freshStore()
+    try {
+      const { manager, conv } = await legacyUnnumberedHistory(handle)
+      await manager.startTurn(conv, 'second', 'task-2')
+      await suspend(manager, conv)
+      await manager.deny(conv, { userId: 'user-a' })
+      await manager.startTurn(conv, 'third', 'task-3')
+
+      expect(conv.turns.map(t => t.number)).toEqual([0, 1, 2, 3])
+      expect((await readRows(handle)).at(-1)).toEqual(['user', 'third', 3])
+    } finally {
+      await handle.shutdown()
+    }
+  })
 })
 
 async function freshStore(opts?: { cacheSize?: number }): Promise<StoreHandle> {
