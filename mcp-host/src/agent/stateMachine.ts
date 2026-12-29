@@ -2344,8 +2344,17 @@ export class AgentStateMachine extends EventEmitter {
    * loop exits at its next checkpoint, and run()'s finally block handles
    * activeExecutors.delete — do NOT delete here.
    *
-   * Waiting-approval branch: executor.run() has already returned (suspended), so
-   * run()'s finally will NOT re-fire. We must do ALL cleanup here.
+   * Waiting-approval branch: the conversation's pending approval is this
+   * task's. Its approvalMap entry names this task, or is not registered yet
+   * (the cancel landed while the approval was being saved). executor.run() has
+   * already returned (suspended), so run()'s finally will NOT re-fire. We must
+   * do ALL cleanup here.
+   *
+   * The executor reads the pending approval from its conversation, which every
+   * task on the session key shares. When the entry names another task (a task
+   * stopped before its turn started, while a rehydrated approval waits on the
+   * same chat), this task has not suspended on it: the processing branch runs,
+   * and that approval, its entry, its timer and its turn stay as they are.
    */
   private subscribeLifecycle(): void {
     this.lifecycle.on('transition', ev => {
@@ -2360,11 +2369,12 @@ export class AgentStateMachine extends EventEmitter {
       if (!executor) return
 
       try {
-        if (executor.pendingApproval) {
+        const pending = executor.pendingApproval
+        const entry = pending ? this.approvalMap.get(pending.request_id) : undefined
+        if (pending && (!entry || entry.taskId === ev.taskId)) {
           // Waiting-approval branch: executor.run() has already returned (suspended).
           // We must do ALL cleanup here — the finally block in run() will not re-fire.
-          const reqId = executor.pendingApproval.request_id
-          const entry = this.approvalMap.get(reqId)
+          const reqId = pending.request_id
           if (entry?.timerId) clearTimeout(entry.timerId)
           this.approvalMap.delete(reqId)
 
@@ -2376,8 +2386,8 @@ export class AgentStateMachine extends EventEmitter {
           this.conversationManager.cancelTurnBySessionKey(sessionKey, ev.taskId)
           // cancelTurnBySessionKey deletes the approval's stored row in the
           // same write as the cancel message, when this task owns the open
-          // turn. Otherwise cancelTurn skips, and the boot prune removes a
-          // stale row.
+          // turn. When another task owns it, cancelTurn skips and deletes
+          // nothing.
           this.releaseSessionForTask(executor.sourceTask, executor.sessionKey)
           executor.abort() // defensive; no-op while suspended
           this.activeExecutors.delete(ev.taskId) // explicit — no finally will run
