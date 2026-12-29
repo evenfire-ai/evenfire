@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import bcrypt from 'bcryptjs'
 import { randomBytes } from 'node:crypto'
 import { Pool } from 'pg'
 import type { PinnedFetchOptions } from '../src/http/pinnedFetch.js'
@@ -40,6 +41,7 @@ vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOrigina
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
+const PASSWORD = 'synthetic-edge-session-password'
 const ASK_V2 = { 'x-evenfire-session-contract': 'v2' }
 
 describeRealPostgres('signing in through the edge', () => {
@@ -168,5 +170,83 @@ describeRealPostgres('signing in through the edge', () => {
     const redeemed = await desktopSignIn(user, { complete: ASK_V2, redeem: {} })
 
     expect(contractOf(redeemed.body.token)).toBe('v1')
+  })
+
+  /** A member who administers one team. */
+  async function newTeamAdmin() {
+    const user = await w.newUser()
+    const { rows } = await w.side.query<{ id: string; name: string }>(
+      `INSERT INTO teams(name) VALUES ($1) RETURNING id::text AS id, name`,
+      [`team of ${user.userId}`]
+    )
+    const team = rows[0]!
+    await w.side.query(
+      `INSERT INTO team_members(team_id, user_id, role, status) VALUES ($1, $2, 'admin', 'active')`,
+      [team.id, user.userId]
+    )
+    return { user, team }
+  }
+
+  async function passwordLogin(
+    user: SessionUser,
+    headers: Record<string, string> = {},
+    password = PASSWORD
+  ) {
+    // One verification at a time is paced for the whole service; the pace is not under test.
+    await w.side.query(
+      `UPDATE password_verification_pace SET next_permit = clock_timestamp() - interval '1 second'`
+    )
+    return edge.send('POST', '/auth/password-login', {
+      headers,
+      body: { email: user.email, password },
+    })
+  }
+
+  const setPassword = async (user: SessionUser) =>
+    w.side.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
+      user.userId,
+      await bcrypt.hash(PASSWORD, 12),
+    ])
+
+  const teamOf = ({ teamId, teamName, role }: Record<string, unknown>) => ({
+    teamId,
+    teamName,
+    role,
+  })
+
+  describe('the profile a sign-in answers with', () => {
+    const signIns = {
+      password: async (user: SessionUser, headers: Record<string, string>) => {
+        await setPassword(user)
+        return passwordLogin(user, headers)
+      },
+      redeem: (user: SessionUser, headers: Record<string, string>) =>
+        desktopSignIn(user, { complete: {}, redeem: headers }),
+    }
+
+    it.each(['password', 'redeem'] as const)('names no team with V2: %s', async path => {
+      const { user } = await newTeamAdmin()
+
+      const done = await signIns[path](user, ASK_V2)
+
+      expect(done.status).toBe(200)
+      expect(contractOf(done.body.token)).toBe('v2')
+      expect(done.body.me).toMatchObject({ id: user.userId, email: user.email })
+      const me = await edge.send('GET', '/me', { token: done.body.token })
+      expect(me.status).toBe(200)
+      expect(teamOf(done.body.me)).toEqual(teamOf(me.body))
+      expect(teamOf(done.body.me)).toEqual({ teamId: null, teamName: null, role: null })
+    })
+
+    it.each(['password', 'redeem'] as const)("names the session's team with V1: %s", async path => {
+      const { user, team } = await newTeamAdmin()
+
+      const done = await signIns[path](user, {})
+
+      expect(contractOf(done.body.token)).toBe('v1')
+      const me = await edge.send('GET', '/me', { token: done.body.token })
+      expect(teamOf(done.body.me)).toEqual(teamOf(me.body))
+      expect(teamOf(done.body.me)).toEqual({ teamId: team.id, teamName: team.name, role: 'admin' })
+    })
   })
 })
