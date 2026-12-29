@@ -22,7 +22,7 @@ mkdir -p "$BIN"
 
 cleanup() {
   local log name
-  "$REAL_DOCKER" rm -f -v "$SRC" "$TENANT_SRC" >/dev/null 2>&1 || true
+  "$REAL_DOCKER" rm -f -v "$SRC" "$TENANT_SRC" ${ROLE_TARGET:+"$ROLE_TARGET"} >/dev/null 2>&1 || true
   # A failing script under test may leave its container: remove those too.
   for log in "$TMP"/*.docker; do
     [ -f "$log" ] || continue
@@ -509,5 +509,74 @@ done
 [ -z "$(find "$TMP/truncated-resealed" -name restore-error.log ! -perm 600)" ] || fail 'the restore log is not mode 600'
 [ -s "$TMP/truncated-resealed/restore-error.log" ] || fail 'the restore error was not kept'
 pass 'the container is removed after success, after failure and on interruption'
+
+GUIDE="$ROOT/docs/deploy/control-database-backup.md"
+resume="$(sed -n '/If that block stops after the old claim is deleted/,/Keep `control-postgres-claim.json`/p' "$GUIDE")"
+[ -n "$resume" ] || fail 'the guide does not say how to resume restore step 2 after the old PVC is deleted'
+printf '%s\n' "$resume" | grep -q 'create -f control-postgres-claim.json' \
+  || fail 'the guide does not recreate the claim from control-postgres-claim.json'
+printf '%s\n' "$resume" | grep -q 'scale --replicas=1 deployment/control-postgres' \
+  || fail 'the resume steps do not bring control-postgres back'
+pass 'the restore guide resumes step 2 after the old PVC is deleted'
+
+# Run the documented role restore against a throwaway Postgres that already
+# has the superuser, the same state as restore step 3.
+ROLE_TARGET="control-db-roles-test-$$-$RANDOM"
+"$REAL_DOCKER" run -d --name "$ROLE_TARGET" --network none -e POSTGRES_USER=fixture_admin \
+  -e POSTGRES_DB=postgres -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null
+wait_for_source "$ROLE_TARGET" fixture_admin postgres
+GUIDE_BIN="$TMP/guide-bin"
+mkdir -p "$GUIDE_BIN"
+cat >"$GUIDE_BIN/kubectl" <<STUB
+#!/usr/bin/env bash
+set -euo pipefail
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    --context|--context=*|-n) if [ "\$1" = --context ] || [ "\$1" = -n ]; then shift 2; else shift; fi ;;
+    exec) shift; break ;;
+    *) shift ;;
+  esac
+done
+[ "\$1" = -i ] && shift
+[ "\$1" = deployment/control-postgres ] && shift
+[ "\$1" = -- ] && shift
+exec "$REAL_DOCKER" exec -i "$ROLE_TARGET" "\$@"
+STUB
+chmod 755 "$GUIDE_BIN/kubectl"
+role_restore="$(awk '
+  $0 ~ /^3\. Restore the roles/ { in_step=1 }
+  in_step && $0 ~ /^[[:space:]]*```bash$/ { in_fence=1; next }
+  in_fence && $0 ~ /^[[:space:]]*```$/ { exit }
+  in_fence { print }
+' "$GUIDE" | awk '
+  /^[[:space:]]*# The dump creates the database/ { exit }
+  { sub(/^   /, ""); print }
+')"
+[ -n "$role_restore" ] || fail 'the guide has no role-restore commands'
+printf '%s\n' "$role_restore" | grep -q 'role \\"$superuser\\" already exists' \
+  || fail 'the documented role restore does not tolerate only the already-existing superuser'
+
+run_role_restore() { # <backup dir>
+  PATH="$GUIDE_BIN:$PATH" KCTX=fixture-context NS=fixture-namespace BACKUP="$1" \
+    "$BASH" -c "$role_restore" >"$TMP/out" 2>&1
+}
+
+run_role_restore "$GOOD" || fail 'the documented role restore refused the already-existing superuser'
+"$REAL_DOCKER" exec "$ROLE_TARGET" psql -XAtq -U fixture_admin -d postgres \
+  -c "SELECT 1 FROM pg_roles WHERE rolname = 'control_api_runtime'" | grep -qx 1 \
+  || fail 'the documented role restore did not create control_api_runtime'
+pass 'the documented role restore tolerates the already-existing superuser'
+
+BAD_ROLES="$TMP/bad-guide-roles"
+mkdir -p "$BAD_ROLES"
+cp "$GOOD/roles.sql" "$BAD_ROLES/roles.sql"
+printf 'CREATE ROLE control_api_runtime;\n' >>"$BAD_ROLES/roles.sql"
+if run_role_restore "$BAD_ROLES"; then
+  fail 'the documented role restore ignored an unexpected psql error'
+fi
+grep -q 'already exists' "$TMP/out" || fail 'the unexpected role error is hidden'
+pass 'the documented role restore stops on an unexpected psql error'
+
+"$REAL_DOCKER" rm -f -v "$ROLE_TARGET" >/dev/null
 
 printf 'All control database backup tests passed.\n'

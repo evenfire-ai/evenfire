@@ -193,7 +193,20 @@ allows.
      kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
    ```
 
-   Postgres starts with the superuser from its Secret and an empty database.
+   If that block stops after the old claim is deleted, do not run it again: it
+   does nothing once `OLD_DISK_KEPT` is `no`, and a second delete would remove
+   the new claim. Recreate the claim from the file saved above and bring
+   Postgres back:
+
+   ```bash
+   kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data >/dev/null 2>&1 ||
+     kubectl --context "$KCTX" create -f control-postgres-claim.json
+   kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres
+   kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s
+   ```
+
+   Keep `control-postgres-claim.json` until this step has finished. Postgres
+   starts with the superuser from its Secret and an empty database.
 
 3. Restore the roles first, then the database.
 
@@ -206,7 +219,23 @@ allows.
    pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = '\''public'\''"'
 
    # One error is expected: the superuser already exists. Stop on any other.
-   pg 'psql -U "$POSTGRES_USER" -d postgres -f -' <"$BACKUP/roles.sql"
+   superuser="$(pg 'printf %s "$POSTGRES_USER"')"
+   roles_err="$(mktemp)"
+   pg 'psql -XAtq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f -' \
+     <"$BACKUP/roles.sql" >/dev/null 2>"$roles_err" || {
+     echo "STOP: restore of the roles failed to run" >&2
+     cat "$roles_err" >&2
+     rm -f "$roles_err"
+     exit 1
+   }
+   unexpected="$(sed 's/^psql:<stdin>:[0-9]*: //' "$roles_err" |
+     awk -v expected="ERROR:  role \"$superuser\" already exists" \
+       '$0 != expected && !/^(NOTICE|WARNING):/')"
+   rm -f "$roles_err"
+   if [ -n "$unexpected" ]; then
+     echo "STOP: restore of the roles failed: $unexpected" >&2
+     exit 1
+   fi
 
    # The dump creates the database with its grants and settings.
    pg 'dropdb -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"'
