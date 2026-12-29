@@ -396,7 +396,8 @@ Read the notes for every release you skip over, not only the target release.
 
 ### General order
 
-1. **Back up the database** (`control-postgres`) before any upgrade.
+1. **Back up the database** (`control-postgres`) before any upgrade, and
+   [verify that the backup restores](control-database-backup.md).
 2. **Apply the CRDs first.**
 
    ```bash

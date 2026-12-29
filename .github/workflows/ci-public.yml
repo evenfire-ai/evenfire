@@ -1645,6 +1645,9 @@ jobs:
       - name: Test the control-api release-floor guard
         run: bash scripts/tests/test-control-api-release-floor.sh
 
+      - name: Test the control database backup and restore drill
+        run: bash scripts/tests/test-control-database-backup.sh
+
       - name: Test control-api migration bounds and Job ownership contract
         run: bash scripts/tests/test-control-api-migration-bounds.sh
 

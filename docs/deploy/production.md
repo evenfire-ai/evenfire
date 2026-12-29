@@ -73,8 +73,9 @@ of agents and connectors you plan to run, then measure.
 
 Base runs one Postgres Deployment (`control-postgres` in `control-plane`):
 `postgres:16-alpine`, one replica, `strategy: Recreate`, one 5Gi RWO PVC with no
-`storageClassName` set. It has no replication, no failover and no backup job.
-Back it up yourself.
+`storageClassName` set. It has no replication, no failover and no scheduled
+backup job. Back it up yourself, with the
+[backup and restore scripts](control-database-backup.md).
 
 Moving to an external Postgres is **not** one connection string. Several
 services read their own Secret, and the provisioning scripts assume the
@@ -826,7 +827,8 @@ must send both a non-empty `reason` and an `Idempotency-Key`.
 
 ## Upgrades
 
-Back up Postgres, apply the CRDs from the new checkout, run the release-floor
+[Back up Postgres and verify the backup](control-database-backup.md), apply the
+CRDs from the new checkout, run the release-floor
 check of [install step 4](#install-order), then roll out every image from the
 same release tag. The full order and the feature-specific
 runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
@@ -869,7 +871,9 @@ runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
   (Azure OpenAI takes `AZURE_OPENAI_ENDPOINT`), and agent egress excludes
   private address ranges. A model server on your private network is not
   reachable as shipped.
-- **Highly available Postgres or backups.** Base runs one Postgres replica.
+- **Highly available Postgres or scheduled backups.** Base runs one Postgres
+  replica. Backups are [taken on demand](control-database-backup.md); you
+  schedule, encrypt and store them.
 - **The member-registration service.** Use hosted mode or run your own.
 - **Turnkey cloud-vendor guides.**
 

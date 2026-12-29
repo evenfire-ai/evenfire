@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Backup and restore drill for the control database. The dump and the restore
+# are real: the source is a postgres:16-alpine container, `kubectl exec` is a
+# stub that runs in it, and `docker` is the real one behind a recording wrapper.
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+BACKUP="$ROOT/deploy/scripts/backup-control-postgres.sh"
+VERIFY="$ROOT/deploy/scripts/verify-backup-control-postgres.sh"
+[ -f "$BACKUP" ] || { printf 'FAIL: script not found: %s\n' "$BACKUP" >&2; exit 1; }
+[ -f "$VERIFY" ] || { printf 'FAIL: script not found: %s\n' "$VERIFY" >&2; exit 1; }
+
+REAL_DOCKER="$(command -v docker)" || { echo 'FAIL: docker is required' >&2; exit 1; }
+export REAL_DOCKER
+IMAGE=postgres:16-alpine
+TMP="$(mktemp -d)"
+TMP="$(cd -P -- "$TMP" && pwd -P)"
+SRC="control-db-backup-test-$$-$RANDOM"
+BIN="$TMP/bin"
+mkdir -p "$BIN"
+
+cleanup() {
+  local log name
+  "$REAL_DOCKER" rm -f -v "$SRC" >/dev/null 2>&1 || true
+  # A failing script under test may leave its container: remove those too.
+  for log in "$TMP"/*.docker; do
+    [ -f "$log" ] || continue
+    name="$(sed -n 's/^run .*--name \([^ ]*\).*/\1/p' "$log")"
+    [ -z "$name" ] || "$REAL_DOCKER" rm -f -v "$name" >/dev/null 2>&1 || true
+  done
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  [ ! -s "$TMP/out" ] || { printf -- '--- output ---\n' >&2; cat "$TMP/out" >&2; }
+  exit 1
+}
+pass() { printf 'PASS: %s\n' "$*"; }
+
+cat >"$BIN/kubectl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+expected="--context=fixture-context -n fixture-namespace exec -i deployment/control-postgres -c postgres --"
+if [ "$1 $2 $3 $4 $5 $6 $7 $8 $9" != "$expected" ]; then
+  echo "unexpected kubectl call: $*" >&2
+  exit 64
+fi
+shift 9
+in_pod() { "$REAL_DOCKER" exec -i "$SRC" "$@"; }
+case "${KUBECTL_HOOK:-}:$*" in
+  write-during-backup:*'pg_dump '*)
+    "$REAL_DOCKER" exec "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles \
+      -c "INSERT INTO users (email, password_hash) VALUES ('late@example.com', 'synthetic-late')"
+    ;;
+  failing-dump:*'pg_dump '*)
+    "$REAL_DOCKER" exec -i \
+      -e PATH=/tmp/failing:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$SRC" "$@"
+    exit
+    ;;
+  cut-dump:*'pg_dump '* | cut-roles:*pg_dumpall*)
+    # A stream cut in transit: fewer bytes arrive and the exit status is 0.
+    set +o pipefail
+    in_pod "$@" | head -c 300
+    exit 0
+    ;;
+esac
+in_pod "$@"
+STUB
+
+cat >"$BIN/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$DOCKER_LOG"
+case "$1" in
+  rm)
+    name="${!#}"
+    "$REAL_DOCKER" inspect -f '{{range .Mounts}}{{.Name}}{{end}}' "$name" >>"$DOCKER_LOG.volumes"
+    if [ -n "${INSPECT_SQL:-}" ]; then
+      "$REAL_DOCKER" exec -i "$name" psql -XAtq -U fixture_admin -d profiles -f - \
+        <"$INSPECT_SQL" >"$DOCKER_LOG.inspect" 2>&1 ||
+        true # the assertions read the captured error; the removal must still run
+    fi
+    ;;
+  exec)
+    if [ -n "${INTERRUPT_RESTORE:-}" ] && [[ "$*" == *pg_restore* ]]; then
+      kill -TERM "$PPID"
+      exit 0
+    fi
+    ;;
+esac
+exec "$REAL_DOCKER" "$@"
+STUB
+chmod 755 "$BIN/kubectl" "$BIN/docker"
+export SRC PATH="$BIN:$PATH"
+
+# ── source database ────────────────────────────────────────────────────────
+"$REAL_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$REAL_DOCKER" pull -q "$IMAGE" >/dev/null
+"$REAL_DOCKER" run -d --name "$SRC" --network none -e POSTGRES_USER=fixture_admin \
+  -e POSTGRES_DB=profiles -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null
+for _ in $(seq 1 240); do
+  "$REAL_DOCKER" exec "$SRC" pg_isready -q -h localhost -U fixture_admin -d profiles && break
+  sleep 0.25
+done
+
+ROLE_SECRET="fixture-role-$RANDOM$RANDOM"
+HASH_VALUE="fixture-hash-$RANDOM$RANDOM"
+"$REAL_DOCKER" exec -i "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -f - <<SQL >/dev/null
+CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO schema_migrations (version) VALUES ('0002_second'), ('0001_first');
+CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL, password_hash text NOT NULL);
+INSERT INTO users (email, password_hash)
+  SELECT 'member' || n || '@example.com', '${HASH_VALUE}' FROM generate_series(1, 3) n;
+CREATE TABLE control_admin_users (id serial PRIMARY KEY, status text NOT NULL, password_hash text);
+INSERT INTO control_admin_users (status, password_hash) VALUES ('active', '${HASH_VALUE}'), ('active', NULL);
+CREATE ROLE control_api_runtime LOGIN PASSWORD '${ROLE_SECRET}';
+CREATE ROLE trace_maintenance_runtime LOGIN PASSWORD '${ROLE_SECRET}';
+CREATE ROLE workflow_recipes_runtime LOGIN PASSWORD '${ROLE_SECRET}';
+CREATE ROLE gfs_controller LOGIN NOINHERIT PASSWORD '${ROLE_SECRET}';
+CREATE ROLE gfs_controller_reader LOGIN NOINHERIT PASSWORD '${ROLE_SECRET}';
+GRANT SELECT, INSERT, UPDATE ON users TO control_api_runtime;
+GRANT USAGE ON SEQUENCE users_id_seq TO control_api_runtime;
+GRANT SELECT, DELETE ON schema_migrations TO trace_maintenance_runtime;
+GRANT SELECT ON users TO workflow_recipes_runtime;
+GRANT SELECT (id, status) ON control_admin_users TO gfs_controller, gfs_controller_reader;
+REVOKE CONNECT ON DATABASE profiles FROM PUBLIC;
+GRANT CONNECT ON DATABASE profiles TO control_api_runtime, gfs_controller_reader;
+ALTER DATABASE profiles SET statement_timeout = '41s';
+ALTER ROLE control_api_runtime IN DATABASE profiles SET lock_timeout = '7s';
+CREATE DATABASE fixture_extra;
+SQL
+"$REAL_DOCKER" exec -i "$SRC" sh -c 'mkdir /tmp/failing
+printf "#!/bin/sh\nprintf partial\necho synthetic dump failure >&2\nexit 1\n" >/tmp/failing/pg_dump
+chmod 755 /tmp/failing/pg_dump'
+
+# ── helpers ────────────────────────────────────────────────────────────────
+backup() { # <output dir> [hook]
+  KUBECTL_HOOK="${2:-}" DOCKER_LOG="$TMP/backup-docker.log" "$BASH" "$BACKUP" \
+    --context fixture-context --namespace fixture-namespace --output-dir "$1" >"$TMP/out" 2>&1
+}
+assert_no_secrets() { # <file>...
+  ! grep -aF -e "$ROLE_SECRET" -e "$HASH_VALUE" "$@" >/dev/null || fail "a secret or hash appears in $*"
+}
+assert_no_backup() { # <dir> <what>
+  [ -z "$(find "$1" -mindepth 1 2>/dev/null)" ] || fail "$2 left files: $(find "$1" -mindepth 1)"
+}
+
+# ── backup ─────────────────────────────────────────────────────────────────
+mkdir -p "$TMP/checkout/inner"
+git init -q "$TMP/checkout"
+ln -s "$TMP/checkout/inner" "$TMP/link-into-checkout"
+for dir in "$TMP/checkout" "$TMP/checkout/inner" "$TMP/checkout/not/yet/there" "$TMP/link-into-checkout"; do
+  ! backup "$dir" || fail "an output directory inside a git checkout was accepted: $dir"
+  grep -q 'git checkout' "$TMP/out" || fail "refusal does not say why: $dir"
+done
+[ ! -e "$TMP/checkout/not" ] || fail 'a refused run created directories in the checkout'
+[ -z "$(find "$TMP/checkout" -name '*.dump')" ] || fail 'a dump was written into a checkout'
+pass 'an output directory inside a git checkout is refused'
+
+for hook in failing-dump cut-dump cut-roles; do
+  ! backup "$TMP/$hook" "$hook" || fail "$hook: the backup reported success"
+  assert_no_backup "$TMP/$hook" "$hook"
+  assert_no_secrets "$TMP/out"
+  case "$hook" in
+    failing-dump) grep -q 'synthetic dump failure' "$TMP/out" || fail 'the pg_dump error is hidden' ;;
+    *) grep -q 'cut off' "$TMP/out" || fail "$hook: the failure does not name the cut stream" ;;
+  esac
+done
+pass 'a failing or cut-off dump leaves no finished backup'
+
+GOOD="$TMP/good"
+(umask 022 && backup "$GOOD" write-during-backup) || fail 'backup failed'
+for file in database.dump roles.sql manifest.txt; do
+  [ -s "$GOOD/$file" ] || fail "missing $file"
+done
+[ "$(find "$GOOD" -mindepth 1 | wc -l | tr -d ' ')" = 3 ] || fail "unexpected files in $GOOD"
+[ -z "$(find "$GOOD" -type f ! -perm 600)" ] || fail 'a backup file is not mode 600'
+pass 'files are created with mode 600'
+
+for line in users_rows=3 control_admin_users_rows=2 schema_migrations_rows=2 \
+  newest_migration=0002_second database=profiles superuser=fixture_admin \
+  databases_not_backed_up=fixture_extra; do
+  grep -qx "$line" "$GOOD/manifest.txt" || fail "manifest lacks $line"
+done
+grep -q '^server_version=16\.' "$GOOD/manifest.txt" || fail 'manifest lacks the server version'
+[ "$(grep -Ec '^(dump|roles)_sha256=[0-9a-f]{64}$' "$GOOD/manifest.txt")" = 2 ] ||
+  fail 'manifest lacks a SHA-256 for both files'
+grep -q 'NOT in this backup: fixture_extra' "$TMP/out" || fail 'the terminal does not name the other database'
+assert_no_secrets "$TMP/out" "$GOOD/roles.sql" "$GOOD/manifest.txt"
+! grep -q 'PASSWORD' "$GOOD/roles.sql" || fail 'the roles file carries passwords'
+pass 'the manifest describes the backup and no password is written or printed'
+
+! backup "$GOOD" || fail 'an existing backup was overwritten'
+grep -qx users_rows=3 "$GOOD/manifest.txt" || fail 'the existing backup changed'
+pass 'an existing backup is not overwritten'
+
+# ── verification ───────────────────────────────────────────────────────────
+case_dir() { # <name>: a private copy of the good backup
+  cp -Rp "$GOOD" "$TMP/$1"
+}
+set_manifest() { # <dir> <key> <value>
+  sed "s|^$2=.*|$2=$3|" "$1/manifest.txt" >"$1/manifest.new"
+  cat "$1/manifest.new" >"$1/manifest.txt"
+  rm "$1/manifest.new"
+}
+digest() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1
+}
+verify() { # <case name>
+  DOCKER_LOG="$TMP/$1.docker" "$BASH" "$VERIFY" --backup-dir "$TMP/$1" >"$TMP/$1.out" 2>&1
+}
+assert_removed() { # <case name>
+  local log="$TMP/$1.docker" name volume
+  name="$(sed -n 's/^run .*--name \([^ ]*\).*/\1/p' "$log")"
+  [ -n "$name" ] || fail "$1: no container was started"
+  ! "$REAL_DOCKER" inspect "$name" >/dev/null 2>&1 || fail "$1: container $name was left behind"
+  volume="$(cat "$log.volumes")"
+  [ -n "$volume" ] || fail "$1: the container volume was not recorded"
+  ! "$REAL_DOCKER" volume inspect "$volume" >/dev/null 2>&1 || fail "$1: volume $volume was left behind"
+}
+
+cat >"$TMP/inspect.sql" <<'SQL'
+SELECT 'roles=' || string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles
+  WHERE rolname LIKE '%runtime' OR rolname LIKE 'gfs_controller%';
+SELECT 'table=' || has_table_privilege('control_api_runtime', 'users', 'INSERT')
+  || has_sequence_privilege('control_api_runtime', 'users_id_seq', 'USAGE')
+  || has_table_privilege('trace_maintenance_runtime', 'schema_migrations', 'DELETE')
+  || has_table_privilege('workflow_recipes_runtime', 'users', 'SELECT')
+  || has_column_privilege('gfs_controller', 'control_admin_users', 'status', 'SELECT')
+  || has_column_privilege('gfs_controller_reader', 'control_admin_users', 'id', 'SELECT');
+SELECT 'connect=' || has_database_privilege('control_api_runtime', 'profiles', 'CONNECT')
+  || has_database_privilege('trace_maintenance_runtime', 'profiles', 'CONNECT');
+SELECT 'database_setting=' || current_setting('statement_timeout');
+SELECT 'role_setting=' || array_to_string(setconfig, ',') FROM pg_db_role_setting
+  WHERE setrole = 'control_api_runtime'::regrole AND setdatabase <> 0;
+SQL
+
+case_dir success
+for name in count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted; do
+  case_dir "$name"
+done
+set_manifest "$TMP/count" users_rows 4
+head -c 2000 "$GOOD/database.dump" >"$TMP/truncated/database.dump"
+# Truncated inside the table data, with a matching checksum: only the restore can tell.
+size="$(wc -c <"$GOOD/database.dump")"
+head -c "$((size - 200))" "$GOOD/database.dump" >"$TMP/truncated-resealed/database.dump"
+set_manifest "$TMP/truncated-resealed" dump_sha256 "$(digest "$TMP/truncated-resealed/database.dump")"
+rm "$TMP/no-roles/roles.sql"
+printf -- '-- no roles\n' >"$TMP/empty-roles/roles.sql"
+set_manifest "$TMP/empty-roles" roles_sha256 "$(digest "$TMP/empty-roles/roles.sql")"
+printf 'CREATE ROLE control_api_runtime;\n' >>"$TMP/bad-roles/roles.sql"
+set_manifest "$TMP/bad-roles" roles_sha256 "$(digest "$TMP/bad-roles/roles.sql")"
+set_manifest "$TMP/version" server_version 15.8
+
+# Containers start in parallel.
+names='success count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted'
+for name in $names; do
+  (
+    status=0
+    case "$name" in
+      success) INSPECT_SQL="$TMP/inspect.sql" verify "$name" || status=$? ;;
+      interrupted) INTERRUPT_RESTORE=1 verify "$name" || status=$? ;;
+      *) verify "$name" || status=$? ;;
+    esac
+    echo "$status" >"$TMP/$name.status"
+  ) &
+done
+wait
+for name in $names; do
+  cp "$TMP/$name.out" "$TMP/out"
+  assert_no_secrets "$TMP/out"
+  if [ "$name" = success ]; then
+    [ "$(cat "$TMP/$name.status")" = 0 ] || fail 'verification of a good backup failed'
+  else
+    [ "$(cat "$TMP/$name.status")" != 0 ] || fail "$name: verification reported success"
+  fi
+done
+says() { # <case> <text>
+  grep -qF -- "$2" "$TMP/$1.out" || { cp "$TMP/$1.out" "$TMP/out"; fail "$1: output lacks: $2"; }
+}
+
+says success 'Verified'
+for line in \
+  roles=control_api_runtime,gfs_controller,gfs_controller_reader,trace_maintenance_runtime,workflow_recipes_runtime \
+  table=truetruetruetruetruetrue connect=truefalse database_setting=41s role_setting=lock_timeout=7s; do
+  grep -qx "$line" "$TMP/success.docker.inspect" ||
+    {
+      [ ! -f "$TMP/success.docker.inspect" ] || cp "$TMP/success.docker.inspect" "$TMP/out"
+      fail "restored database lacks $line"
+    }
+done
+pass 'the restored database has every serving role, its grants and database-level settings'
+
+run_line="$(grep '^run ' "$TMP/success.docker")"
+[[ "$run_line" == *'--network none'* && "$run_line" != *' -p '* && "$run_line" != *--publish* ]] ||
+  fail "the throwaway container is reachable: $run_line"
+says count 'users_rows differs: manifest 4, restored 3'
+says truncated 'database.dump does not match the manifest'
+says truncated-resealed 'restore of the database failed'
+says no-roles 'roles.sql is missing'
+says empty-roles 'restore of the database failed'
+says bad-roles 'role "control_api_runtime" already exists'
+says version 'major version 15'
+pass 'a truncated dump fails verification'
+pass 'a count mismatch fails and names the table'
+pass 'a backup without the roles file fails verification'
+
+for name in truncated no-roles; do
+  ! grep -q '^run ' "$TMP/$name.docker" 2>/dev/null || fail "$name: a container was started"
+done
+for name in success count truncated-resealed empty-roles bad-roles version interrupted; do
+  assert_removed "$name"
+done
+[ "$(cat "$TMP/interrupted.status")" = 143 ] || fail 'the interrupted run did not report the signal'
+[ -z "$(find "$TMP/truncated-resealed" -name restore-error.log ! -perm 600)" ] || fail 'the restore log is not mode 600'
+[ -s "$TMP/truncated-resealed/restore-error.log" ] || fail 'the restore error was not kept'
+pass 'the container is removed after success, after failure and on interruption'
+
+printf 'All control database backup tests passed.\n'
