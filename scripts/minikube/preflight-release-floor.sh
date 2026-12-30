@@ -66,7 +66,8 @@ case "$BEFORE" in
 esac
 
 # Prints none (no ConfigMap, or one without requiredCapabilities) | recorded |
-# unreadable (kubectl failed) | unparsable. The guard judges the value itself.
+# malformed (a value that the guard cannot use) | unreadable (kubectl failed) |
+# unparsable. The guard judges what a recorded floor asks for.
 floor_record() {
   local floor status=0
   if ! floor="$(kubectl --context="$CONTEXT" get configmap control-api-release-floor \
@@ -80,18 +81,29 @@ floor_record() {
   fi
   printf '%s' "$floor" | ruby -rjson -e '
     data = JSON.parse($stdin.read)["data"] || {}
-    exit(data.key?("requiredCapabilities") ? 0 : 10)
+    exit 10 unless data.key?("requiredCapabilities")
+    entries = data["requiredCapabilities"].to_s.split(",").map(&:strip)
+    exit 11 if entries.empty? || !entries.all? { |entry| entry.match?(/\A[a-z0-9-]+:[a-z0-9-]+\z/) }
   ' || status=$?
   case "$status" in
     0) echo recorded ;;
     10) echo none ;;
+    11) echo malformed ;;
     *) echo unparsable ;;
   esac
 }
 
-# stop_unusable <record>: the way out is the one of docs/deploy/minikube.md.
+# stop_unusable <record>: the way out is the one of docs/deploy/minikube.md. Only a
+# floor that may be damaged is offered for deletion.
 stop_unusable() {
   local problem
+  if [ "$1" = recorded ]; then
+    {
+      printf '[release-floor] ERROR: the release floor is recorded and in order, but the check could not read the control database, or not the floor at its first try; the error above says which. Stopping before %s.\n' "$step"
+      printf '[release-floor] Bring back what that error names and run this again. Keep ConfigMap control-plane/control-api-release-floor: what it records is still needed.\n'
+    } >&2
+    exit 3
+  fi
   case "$1" in
     unreadable) problem='ConfigMap control-plane/control-api-release-floor could not be read' ;;
     unparsable) problem='ConfigMap control-plane/control-api-release-floor could not be parsed' ;;
@@ -108,7 +120,7 @@ stop_unusable() {
 if [ "$BEFORE" = database-reset ]; then
   record="$(floor_record)"
   case "$record" in
-    recorded) ;;
+    recorded | malformed) ;; # the guard refuses a malformed one
     none)
       printf '[release-floor] no release floor is recorded; the reset removes the schema the check protects.\n' >&2
       exit 0

@@ -49,6 +49,7 @@ signal_at "kubectl $args"
 case "$args" in
   'get configmap control-api-release-floor '*)
     [ ! -e "$S/floor-error" ] || { echo 'Error from server (Forbidden): configmaps is forbidden' >&2; exit 1; }
+    [ ! -e "$S/floor-error-once" ] || { rm "$S/floor-error-once"; echo 'Unable to connect to the server' >&2; exit 1; }
     [ ! -e "$S/floor.json" ] || cat "$S/floor.json"
     ;;
   'get deployment control-postgres '*)
@@ -1019,6 +1020,20 @@ for path in full-setup deploy-all; do
     || fail "$path apply continues over an unready database without a warning"
 done
 pass "a_damaged_floor_stops_an_apply_and_an_unready_target_does_not"
+
+# A floor that is in order is not to be deleted: that would lose what it records.
+keeps_a_good_floor() { # <name>
+  [ "$RC" != 0 ] || fail "$1 continued"
+  applies_nothing "$1"
+  grep -q 'ERROR: the release floor is recorded and in order, but' "$TMP/stderr" || fail "$1 does not say what is wrong"
+  ! grep -q 'delete configmap' "$TMP/stderr" || fail "$1 offers to delete a floor that is in order"
+}
+for path in full-setup deploy-all; do
+  schema_without_floor; write_floor control-api:identity-foundation; : >"$STATE/floor-error-once"
+  apply_path "$path" local
+  keeps_a_good_floor "$path apply over a floor that could not be read at first"
+done
+pass "a_floor_that_is_in_order_is_never_offered_for_deletion"
 
 # ---- full-setup.sh: the check before the CRDs ----
 
