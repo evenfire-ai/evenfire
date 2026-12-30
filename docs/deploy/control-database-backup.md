@@ -613,10 +613,11 @@ restore is only there.
    ```
 
    `STOP` with `Bound` and the name of the old volume means that the volume is right,
-   but Postgres does not start on it. If the end of
-   `kubectl --context "$KCTX" -n "$NS" describe pod -l app=control-postgres` names
-   nothing that you can repair, its database is broken: start no service, and begin
-   step 2 of the restore again from its first block.
+   but Postgres is not running on it yet. Repair what the errors name, and the end of
+   `kubectl --context "$KCTX" -n "$NS" describe pod -l app=control-postgres`, and run
+   this block once more. Only if it stops the same way and nothing names a cause that you
+   can repair, the database is broken: start no service, and begin step 2 of the restore
+   again from its first block.
 
 5. After `OK`, look at the database before you start anything:
 
@@ -629,8 +630,8 @@ restore is only there.
    earlier, as `newest_migration` and `users_rows`. If it shows an error or numbers that
    do not fit, start no service. Compare the name in the `OK` with the name you wrote
    down in step 2. If it is another volume, begin again with step 1 of this section. If
-   it is the same, the database on it is broken, as after the `STOP` above. All volumes
-   are kept.
+   it is the same, run the command once more. If it shows the same again, the database is
+   broken: begin step 2 of the restore again. All volumes are kept.
 
 6. Start the platform with [steps 5 to 7 of the restore](#restore-for-real). In step 7
    there is nothing to repeat, because the old database still has every change. The
