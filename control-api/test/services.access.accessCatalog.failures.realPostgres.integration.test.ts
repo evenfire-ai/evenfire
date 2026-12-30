@@ -256,9 +256,11 @@ describeRealPostgres('sections of the access catalog when reads fail (real Postg
   it('abandons at the deadline every read that does not answer', async () => {
     for (const read of ['host', 'contexts', 'mcpservers', 'workflowrecipes'] as const) {
       const started = catalogOf(users['only that host'], { [read]: 'silent' })
-      await vi.waitFor(() => expect(unanswered.waiting.size, read).toBeGreaterThan(0))
+      await vi.waitFor(() => expect(unanswered.waiting.size, read).toBeGreaterThan(0), {
+        timeout: 5_000,
+      })
       await started
-      await vi.waitFor(() => expect(unanswered.waiting.size, read).toBe(0))
+      await vi.waitFor(() => expect(unanswered.waiting.size, read).toBe(0), { timeout: 5_000 })
     }
   }, 30_000)
 

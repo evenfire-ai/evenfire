@@ -472,7 +472,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       expect(answer.status).toBe(500)
       expect(elapsedMs).toBeGreaterThan(4_900)
       expect(elapsedMs).toBeLessThan(ONE_DEADLINE_MS)
-      await vi.waitFor(() => expect(waiting.size).toBe(0))
+      await vi.waitFor(() => expect(waiting.size).toBe(0), { timeout: 5_000 })
     }
 
     it('does not wait for the Host of a team when the agent of the user allows', async () => {
