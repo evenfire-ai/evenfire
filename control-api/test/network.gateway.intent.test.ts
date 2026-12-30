@@ -829,7 +829,7 @@ describe('network/gateway intent (manifest-level)', () => {
 
     expect(gatewayPolicy).toContain('name: host-context-controller-api-gateway')
     expect(gatewayPolicy).toContain('clerum.io/managed-by: host-context-controller')
-    expect(gatewayPolicy).toContain('app: rpc-proxy')
+    expect(gatewayPolicy).not.toContain('rpc-proxy')
 
     expect(directPolicy).toContain('name: host-context-controller-api-direct')
     expect(directPolicy).toContain('app: host-context-controller-api-gateway')
@@ -845,6 +845,7 @@ describe('network/gateway intent (manifest-level)', () => {
     expect(hccGatewayConf).toContain('location = /health')
     expect(hccGatewayConf).toContain('location ~ ^/api/v1/mcpservers/context/[^/]+$')
     expect(hccGatewayConf).toContain('location ~ ^/api/v1/mcpservers/[^/]+/auth$')
+    expect(hccGatewayConf).not.toContain('desktop')
     expect(hccGatewayConf).toContain('location / {')
     expect(hccGatewayConf).toContain('return 403;')
   })

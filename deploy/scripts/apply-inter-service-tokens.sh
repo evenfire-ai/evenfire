@@ -284,7 +284,7 @@ kctl -n profiles patch secret external-rest-api-secrets --type=merge -p "$EXT_PA
 
 # --- 4. rpc-proxy-secrets (rpc-proxy) ---
 # Adds/updates RPC_PROXY_CONTROL_API_SERVICE_TOKEN alongside JWT public key
-# and desktop tokens written by gen-jwt-keys.sh.
+# and sandbox-ui cookie secret written by gen-jwt-keys.sh.
 log "Patching Secret rpc-proxy-secrets (rpc-proxy)"
 ensure_secret rpc-proxy rpc-proxy-secrets
 RPC_PATCH="$(jq -cn --arg t "$TOKEN_RPC" \

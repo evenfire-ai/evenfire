@@ -1218,7 +1218,6 @@ data:
         ~^/api/v1/mcpservers$ legacy_system_inventory;
         ~^/api/v1/mcpservers/context/ legacy_host_tombstone;
         ~^/api/v1/mcpservers/[^/]+/auth$ legacy_host_tombstone;
-        ~^/api/v1/desktop/ desktop;
       }
       log_format hcc_gateway_json escape=json
         '{"gateway":"hcc","request_id":"$request_id","route_class":"$hcc_route_class","method":"$request_method","status":$status,"upstream_status":"$upstream_status","request_time":$request_time,"upstream_response_time":"$upstream_response_time"}';
@@ -1325,14 +1324,6 @@ data:
           add_header Cache-Control "no-store, private" always;
           add_header Pragma "no-cache" always;
           add_header X-Content-Type-Options "nosniff" always;
-        }
-
-        location ~ ^/api/v1/desktop/[^/]+$ {
-          proxy_pass http://host_context_controller_upstream;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
         }
 
         location / {
