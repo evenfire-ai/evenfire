@@ -424,9 +424,11 @@ volume](#go-back-to-the-old-volume).
    }
    ```
 
-   After `STOP`, repair what the errors name and run this block again. It removes what
-   the failed try left. If there are no errors, run the block before it. After `OK`,
-   compare the database with the manifest, before step 4 changes it:
+   After `STOP`, repair what the errors name and run this block again, also when there are
+   no errors. It removes what the failed try left. Only if its line does not end with
+   `roles restored: yes` and the name of this volume, run the block before it. If it keeps
+   stopping, begin step 2 again from its first block. After `OK`, compare the database
+   with the manifest, before step 4 changes it:
 
    ```bash
    {
