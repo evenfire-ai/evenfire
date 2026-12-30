@@ -6,11 +6,12 @@
 # Used by full-setup.sh, pre-gate-sync.sh, make minikube-deploy-all, make
 # minikube-db-reset and, for control-api, make minikube-deploy-service.
 #
-# --before apply (default): the guard judges the recorded floor, or the database
-# when none is recorded. It continues unchecked when the cluster does not show
-# the floor, or when none is recorded and the database cannot be read.
-# --before database-reset: only a recorded floor counts, because the reset
-# removes the schema the guard would otherwise look at. It never continues
+# --before apply (default): the guard judges the recorded floor and, unless that
+# names the new schema of control-api, the database. It continues unchecked when
+# the cluster does not show the floor, or when none is recorded and the database
+# cannot be read.
+# --before database-reset: without a recorded floor nothing is checked, because the
+# reset removes the schema the guard would look at. With one it never continues
 # unchecked: a floor that cannot be read or used stops it before the wipe.
 # --before migration: like apply, but it never continues unchecked. The caller has
 # stopped the services already and starts them again only when this passes.
@@ -117,9 +118,9 @@ if [ "$BEFORE" = database-reset ]; then
 fi
 
 # The label that the shim gives to an image that is not built yet: every name the
-# guard may look for. That is what the recorded floor names or, without one, the
-# capability of the schema. A floor that cannot be read or used is reported by
-# the guard before it reads a label.
+# guard may look for. That is what the recorded floor names and the capability of
+# the schema. A floor that cannot be read or used is reported by the guard before it
+# reads a label.
 unbuilt_label() {
   { kubectl --context="$CONTEXT" get configmap control-api-release-floor \
     -n control-plane -o json --ignore-not-found || true; } | ruby -rjson -e '
@@ -146,7 +147,7 @@ reason="$(CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
   --check-release-floor --overlay "$OVERLAY")" || status=$?
 
 # The guard gives target_unreadable for a floor it cannot read or use, and for a
-# database it cannot read when no floor is recorded. Only an unready cluster or
+# database it cannot read when the floor does not name the new schema. Only an unready cluster or
 # database may be left unchecked, and only before an apply: that apply is what
 # repairs it (the self-healing T2 contract, CLAUDE.md and
 # docs/testing/minikube-t2-runbook.md). The next control-api migration run checks
