@@ -191,12 +191,27 @@ describe('POST /rpc/hosts/:hostRef/wake control-api passthrough', () => {
     expect(response.body).toEqual({ error: 'Host wake rate limited', retryAfterSeconds: 30 })
   })
 
-  it('a control-api auth rejection is mirrored with its status', async () => {
-    controlApiMock.requestHostWakeFromControlApi.mockResolvedValue({ kind: 'auth', status: 401 })
+  it('a control-api refusal of the caller token is mirrored with its status and code', async () => {
+    controlApiMock.requestHostWakeFromControlApi.mockResolvedValue({
+      kind: 'auth',
+      status: 401,
+      code: 'invalid_token',
+    })
 
     const response = await postWake(makeApp()).expect(401)
 
-    expect(response.body).toEqual({ error: 'Control API rejected the rpc access token' })
+    expect(response.body).toEqual({
+      error: 'Control API rejected the rpc access token',
+      code: 'invalid_token',
+    })
+  })
+
+  it('a control-api 401 that is not about the caller answers 503', async () => {
+    controlApiMock.requestHostWakeFromControlApi.mockResolvedValue({ kind: 'auth', status: 401 })
+
+    const response = await postWake(makeApp()).expect(503)
+
+    expect(response.body).toEqual({ error: 'authority_unavailable' })
   })
 
   it('an out-of-union wake response kind answers 502 instead of hanging', async () => {

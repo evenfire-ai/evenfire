@@ -26,7 +26,7 @@ vi.mock('../src/services/directory/index.js', () => svc)
 vi.mock('../src/services/access/mcpInvocable.js', () => resolvers)
 vi.mock('../src/middleware/rpcAccessAuth.js', () => ({
   requireValidRpcAccessToken: () => (_req: unknown, _res: unknown, next: () => void) => next(),
-  requireValidRpcAccessTokenAny: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+  requireValidHostAccessToken: () => (_req: unknown, _res: unknown, next: () => void) => next(),
   requireRpcTokenUserMatch: () => (_req: unknown, _res: unknown, next: () => void) => next(),
   requireRpcTokenHostMatch: () => (_req: unknown, _res: unknown, next: () => void) => next(),
 }))

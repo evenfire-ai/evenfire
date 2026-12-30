@@ -34,6 +34,8 @@ const VALID_BODY = {
   defaultPath: '/dashboard',
 }
 
+const U1 = { userId: 'u1' }
+
 describe('lookupSandboxUiRegistry', () => {
   it('forwards the request to control-api with the internal service-token headers', async () => {
     fetchSpy.mockResolvedValue(jsonResponse(200, VALID_BODY))
@@ -208,22 +210,14 @@ describe('lookupSandboxUiRegistry', () => {
 
   it('passes forUser as a query string to control-api', async () => {
     fetchSpy.mockResolvedValue(jsonResponse(200, VALID_BODY))
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1')
+    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', U1)
     const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain('?forUser=u1')
-  })
-
-  it('passes forTeam with forUser so control-api can evaluate team grants', async () => {
-    fetchSpy.mockResolvedValue(jsonResponse(200, VALID_BODY))
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1', 'team-1')
-    const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain('forUser=u1')
-    expect(url).toContain('forTeam=team-1')
+    expect(new URL(url).search).toBe('?forUser=u1')
   })
 
   it('treats 403 as forbidden when forUser is set (user-ACL denial)', async () => {
     fetchSpy.mockResolvedValue(jsonResponse(403, { error: 'recipe_acl_denied' }))
-    const res = await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1')
+    const res = await lookupSandboxUiRegistry('sandbox-recipes', 'r1', U1)
     expect(res.kind).toBe('forbidden')
   })
 
@@ -234,25 +228,29 @@ describe('lookupSandboxUiRegistry', () => {
     if (res.kind === 'error') expect(res.status).toBe(500)
   })
 
-  it('caches user-bound and user-agnostic responses separately', async () => {
+  it('asks for a user even when the answer without one is cached', async () => {
     fetchSpy.mockResolvedValue(jsonResponse(200, VALID_BODY))
     await lookupSandboxUiRegistry('sandbox-recipes', 'r1') // user-agnostic
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1') // user-bound
+    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', U1) // user-bound
     expect(fetchSpy).toHaveBeenCalledTimes(2)
   })
 
-  it('caches different users on the same recipe in separate slots', async () => {
-    fetchSpy.mockResolvedValue(jsonResponse(200, VALID_BODY))
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1')
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u2')
-    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  it('asks again for the same user, whatever the last answer was', async () => {
+    const kinds = []
+    for (const status of [200, 403, 200]) {
+      fetchSpy.mockResolvedValueOnce(jsonResponse(status, VALID_BODY))
+      const { kind, cacheHit } = await lookupSandboxUiRegistry('sandbox-recipes', 'r1', U1)
+      kinds.push(kind)
+      expect(cacheHit).toBe(false)
+    }
+    expect(kinds).toEqual(['ok', 'forbidden', 'ok'])
   })
 
-  it('caches different teams for the same user and recipe in separate slots', async () => {
-    fetchSpy.mockResolvedValue(jsonResponse(200, VALID_BODY))
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1', 'team-1')
-    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', 'u1', 'team-2')
-    expect(fetchSpy).toHaveBeenCalledTimes(2)
+  it('keeps the answer about a user from the lookups that name none', async () => {
+    fetchSpy.mockResolvedValueOnce(jsonResponse(403, {}))
+    await lookupSandboxUiRegistry('sandbox-recipes', 'r1', U1)
+    fetchSpy.mockResolvedValueOnce(jsonResponse(200, VALID_BODY))
+    expect((await lookupSandboxUiRegistry('sandbox-recipes', 'r1')).kind).toBe('ok')
   })
 })
 
@@ -269,15 +267,7 @@ describe('listSandboxUiApps', () => {
     await listSandboxUiApps('u1')
     const [url] = fetchSpy.mock.calls[0] as [string]
     expect(url).toContain('/internal/sandbox-ui/apps')
-    expect(url).toContain('forUser=u1')
-  })
-
-  it('forwards the current team as forTeam when provided', async () => {
-    fetchSpy.mockResolvedValue(jsonResponse(200, { apps: [] }))
-    await listSandboxUiApps('u1', 'team-1')
-    const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain('forUser=u1')
-    expect(url).toContain('forTeam=team-1')
+    expect(new URL(url).search).toBe('?forUser=u1')
   })
 
   it('parses a well-formed apps array', async () => {

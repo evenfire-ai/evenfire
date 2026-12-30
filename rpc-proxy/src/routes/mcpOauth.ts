@@ -1,7 +1,13 @@
 import { Response, Router } from 'express'
 import { config } from '../config.js'
-import { AuthedRequest, requireRpcAuth, requireScope } from '../middleware/auth.js'
+import {
+  AuthedRequest,
+  extractAuthToken,
+  requireRpcAuth,
+  requireScope,
+} from '../middleware/auth.js'
 import { jsonBody } from '../middleware/jsonBody.js'
+import { respondUserTokenRefused, userTokenRefusalCode } from '../services/controlApiRefusal.js'
 
 /**
  * POST /api/v1/mcp-oauth/:mcpServerName/authorize-url
@@ -16,7 +22,9 @@ import { jsonBody } from '../middleware/jsonBody.js'
  *   2. `requireScope('mcp:server:invoke')` — the SAME capability the desktop
  *      already holds to invoke mcp tools (rpc.ts). Connecting is a precondition
  *      of invoking, so no new scope is issued (would be a token-issuance change
- *      in control-api).
+ *      in control-api). A token for a Host, whichever it is, needs no scope: it
+ *      only says who the user is. It is relayed to control-api, which checks
+ *      its session.
  *
  * rpc-proxy forwards IDENTITY only. control-api owns the Context-membership
  * rule (one source of truth); this route never decides which Context a
@@ -27,9 +35,10 @@ import { jsonBody } from '../middleware/jsonBody.js'
  * user-scoped server control-api ignores it.
  *
  * Error propagation from control-api's internal mint endpoint:
- *   - 401 → rpc-proxy↔control-api service-token misconfig (control-api answers
- *     401 on a bad/absent service token) → coerce to 502 so the user does not
- *     read it as their own credential failure;
+ *   - 401 with a code about the user's token or session → 401 with that code;
+ *   - any other 401 → rpc-proxy↔control-api service-token misconfig (control-api
+ *     answers 401 on a bad/absent service token) or one of the Kubernetes API →
+ *     coerce to 502 so the user does not read it as their own credential failure;
  *   - 403 → legitimate `context_membership_denied` → propagate verbatim;
  *   - 404 (`server_not_found`) / 400 (`not_oauth_server`, `context_required`,
  *     `invalid_request`) / 503 (`integration_not_configured`) → propagate
@@ -41,6 +50,22 @@ import { jsonBody } from '../middleware/jsonBody.js'
 const K8S_NAME_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/
 function isValidK8sName(name: string): boolean {
   return name.length > 0 && name.length <= 253 && K8S_NAME_RE.test(name)
+}
+
+function controlApiHeaders(req: AuthedRequest): Record<string, string> {
+  return {
+    authorization: `Bearer ${config.controlApiServiceToken}`,
+    'x-service-token': config.controlApiServiceName,
+    'content-type': 'application/json',
+    ...(req.resourceAccess ? { 'x-rpc-access-token': extractAuthToken(req) } : {}),
+  }
+}
+
+async function respondUnauthorized(upstream: globalThis.Response, res: Response): Promise<void> {
+  // An unreadable body carries no code, so it ends in the 502.
+  const code = userTokenRefusalCode(await upstream.text().catch(() => ''))
+  if (code) respondUserTokenRefused(res, code)
+  else res.status(502).json({ error: 'control_api_auth_failed' })
 }
 
 export function createMcpOauthRouter(): Router {
@@ -68,11 +93,7 @@ export function createMcpOauthRouter(): Router {
       try {
         upstream = await fetch(upstreamUrl, {
           method: 'POST',
-          headers: {
-            authorization: `Bearer ${config.controlApiServiceToken}`,
-            'x-service-token': config.controlApiServiceName,
-            'content-type': 'application/json',
-          },
+          headers: controlApiHeaders(req),
           body: JSON.stringify({
             mcpServerName,
             userId, // from req.auth.sub — never the body
@@ -85,11 +106,9 @@ export function createMcpOauthRouter(): Router {
         return
       }
 
-      // 401 = service-token misconfig (control-api's requireInternalToken /
-      // requireInternalService both answer 401). Do NOT surface as the user's
-      // own auth failure. 403 IS a legitimate membership denial → propagate.
+      // 403 IS a legitimate membership denial → propagate.
       if (upstream.status === 401) {
-        res.status(502).json({ error: 'control_api_auth_failed' })
+        await respondUnauthorized(upstream, res)
         return
       }
 
@@ -136,8 +155,7 @@ export function createMcpOauthRouter(): Router {
   // ignores it for a user-scoped server.
   //
   // Error propagation mirrors the authorize-URL route exactly:
-  //   - 401 → rpc-proxy↔control-api service-token misconfig → coerce to 502 so
-  //     the user does not read it as their own credential failure;
+  //   - 401 → the user's with its code, any other as 502;
   //   - 403 → legitimate `context_membership_denied` → propagate verbatim;
   //   - 404 (`server_not_found`) / 400 (`not_oauth_server`, `context_required`,
   //     `invalid_request`) → propagate verbatim;
@@ -164,11 +182,7 @@ export function createMcpOauthRouter(): Router {
       try {
         upstream = await fetch(upstreamUrl, {
           method: 'DELETE',
-          headers: {
-            authorization: `Bearer ${config.controlApiServiceToken}`,
-            'x-service-token': config.controlApiServiceName,
-            'content-type': 'application/json',
-          },
+          headers: controlApiHeaders(req),
           body: JSON.stringify({
             mcpServerName,
             userId, // from req.auth.sub — never the body
@@ -197,10 +211,9 @@ export function createMcpOauthRouter(): Router {
         return
       }
 
-      // 401 = service-token misconfig — do NOT surface as the user's own auth
-      // failure. 403 IS a legitimate membership denial → propagate.
+      // 403 IS a legitimate membership denial → propagate.
       if (upstream.status === 401) {
-        res.status(502).json({ error: 'control_api_auth_failed' })
+        await respondUnauthorized(upstream, res)
         return
       }
 

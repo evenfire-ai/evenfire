@@ -1,4 +1,5 @@
 import { NextFunction, Request, Response, Router } from 'express'
+import { z } from 'zod'
 import {
   type ActionOperationId,
   canonicalActionTargetJson,
@@ -11,6 +12,11 @@ import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import { requireInternalService } from '../../middleware/internalServiceAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
+import {
+  admitResourceToken,
+  admitsLiveRecipeAccess,
+  denyRecipeAccess,
+} from '../../middleware/resourceTokenAuth.js'
 import { buildAuthorizeUrl } from '../../oauth/authorizeUrlHelper.js'
 import {
   RecipeNotFoundError,
@@ -56,11 +62,15 @@ import { deleteOAuthGrant } from '../../oauth/store.js'
 // these routes serve every OAuth lane, and only a per-server remote server needs
 // its name to fit in a URL segment — that narrower rule is applied where its
 // redirect URI is built.
-import { isValidK8sName } from '../../services/access/brokerHostBinding.js'
+import { isCanonicalUuid, isValidK8sName } from '../../services/access/brokerHostBinding.js'
 import {
   userHasContextEnablingMcpServer,
   userReachesContext,
 } from '../../services/access/mcpConsentAccess.js'
+import {
+  checkLiveResourceAccess,
+  isResourceAccessAllowed,
+} from '../../services/access/resourceAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import {
   buildPublicCallbackUrl,
@@ -180,6 +190,44 @@ function validateSandboxOAuthAdmission(
   }
 }
 
+// The session a resource token was used from, which rpc-proxy reads from the app
+// cookie it signed. A cookie issued with an RPC access token names none.
+const cookieSessionSchema = z
+  .strictObject({ sid: z.string().refine(isCanonicalUuid), sv: z.int().min(1) })
+  .optional()
+
+/**
+ * For the routes an open app calls with its cookie, which outlives both the
+ * session and the access of its user: each call asks for them again.
+ */
+async function requireLiveSandboxOAuthAccess(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const { recipeNs, recipeName, userId } = (req as SandboxOAuthAdmissionRequest)
+    .sandboxOAuthAdmission!
+  const session = cookieSessionSchema.safeParse(req.body.session)
+  if (!session.success) {
+    res.status(400).json({ error: 'invalid_request' })
+    return
+  }
+  const recipe = { kind: 'recipe', namespace: recipeNs, name: recipeName } as const
+  try {
+    if (session.data) {
+      const live = await checkLiveResourceAccess(pool, { sub: userId, ...session.data }, recipe)
+      if (!admitsLiveRecipeAccess(live, res)) return
+    } else if (!(await isResourceAccessAllowed(pool, userId, recipe))) {
+      denyRecipeAccess(res)
+      return
+    }
+  } catch (error) {
+    next(error)
+    return
+  }
+  next()
+}
+
 function validateSandboxOAuthAuthorizeUrlFields(
   req: Request,
   res: Response,
@@ -235,6 +283,14 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
       },
       onBackendUnavailable: 'process-memory',
     })
+
+  // An account belongs to the user, not to a Host: the token says who asks, and
+  // the rule of each route decides on the server. Ahead of the rate limit, whose
+  // bucket is the user named in the body.
+  const admitUserOfAnyHost = admitResourceToken(req => ({
+    userId: req.body?.userId,
+    resource: 'any_host',
+  }))
 
   const recipeReader: RecipeReader = {
     async read(name, namespace): Promise<RecipeWithOAuthClients | null> {
@@ -376,6 +432,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
   router.post(
     '/internal/mcp-oauth/authorize-url',
     requireInternalService('rpc-proxy'),
+    admitUserOfAnyHost,
     rpcOauthRateLimit(),
     async (req, res, next) => {
       try {
@@ -584,6 +641,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
   router.delete(
     '/internal/mcp-oauth/grant',
     requireInternalService('rpc-proxy'),
+    admitUserOfAnyHost,
     rpcOauthRateLimit(),
     async (req, res, next) => {
       try {
@@ -689,6 +747,10 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
     '/internal/sandbox-ui/oauth/authorize-url',
     requireInternalService('rpc-proxy'),
     validateSandboxOAuthAdmission(SANDBOX_OAUTH_ADMISSION.authorizeUrl.operationId),
+    admitResourceToken(req => ({
+      userId: req.body.userId,
+      resource: { kind: 'recipe', namespace: req.body.recipeNs, name: req.body.recipeName },
+    })),
     validateSandboxOAuthAuthorizeUrlFields,
     async (req, res, next) => {
       try {
@@ -743,6 +805,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
     '/internal/sandbox-ui/oauth/token',
     requireInternalService('rpc-proxy'),
     validateSandboxOAuthAdmission(SANDBOX_OAUTH_ADMISSION.tokenVend.operationId),
+    requireLiveSandboxOAuthAccess,
     async (req, res, next) => {
       try {
         const { recipeNs, recipeName, oauthClientId, userId } = (
@@ -799,6 +862,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
     '/internal/sandbox-ui/oauth/grant',
     requireInternalService('rpc-proxy'),
     validateSandboxOAuthAdmission(SANDBOX_OAUTH_ADMISSION.grantDisconnect.operationId),
+    requireLiveSandboxOAuthAccess,
     async (req, res, next) => {
       try {
         const { recipeNs, recipeName, oauthClientId, userId } = (

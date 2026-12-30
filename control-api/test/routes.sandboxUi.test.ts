@@ -382,7 +382,7 @@ describe('GET /api/v1/internal/sandbox-ui/registry/:ns/:name', () => {
     databaseHolds(workflowMemberState(USER_ID, { direct: [recipeRef('r2')] }))
     const app = createApp((await activeUiRecipe()) as never)
     const res = await authed(app, config.sandboxNamespace, 'r1', forUser).expect(403)
-    expect(res.body).toEqual({ error: 'recipe_acl_denied' })
+    expect(res.body).toEqual({ error: 'recipe_acl_denied', code: 'recipe_acl_denied' })
   })
 
   it('does NOT touch the DB when forUser is omitted', async () => {
@@ -470,13 +470,6 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
     const app = createApp(new MockGateway() as never)
     const res = await authedApps(app).expect(400)
     expect(res.body.error).toBe('forUser_required')
-  })
-
-  it('returns 400 when forTeam is not a UUID', async () => {
-    const app = createApp(new MockGateway() as never)
-    const res = await authedApps(app, USER_ID, 'not-a-uuid').expect(400)
-    expect(res.body.error).toBe('forTeam_invalid')
-    expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 
   it('returns an empty list when no UI-bearing recipes exist', async () => {

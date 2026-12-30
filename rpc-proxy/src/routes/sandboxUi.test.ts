@@ -219,18 +219,17 @@ describe('POST /api/v1/sandbox-ui/:ns/:name/session', () => {
     expect(claims!.sub).toBe(VALID_CLAIMS.sub)
   })
 
-  it('forwards the user and team ids to control-api for the per-recipe ACL check', async () => {
+  it('names the user, and not the team of the token, for the per-recipe ACL check', async () => {
     fetchSpy.mockResolvedValue(jsonResponse(200, REGISTRY_OK))
     await request(makeApp())
       .post('/api/v1/sandbox-ui/sandbox-recipes/r1/session')
       .set('Authorization', 'Bearer t')
       .expect(204)
     const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain(`forUser=${encodeURIComponent(VALID_CLAIMS.sub)}`)
-    expect(url).toContain(`forTeam=${encodeURIComponent(VALID_CLAIMS.teamId)}`)
+    expect(new URL(url).search).toBe(`?forUser=${encodeURIComponent(VALID_CLAIMS.sub)}`)
   })
 
-  it('allows user-scoped tokens and omits team ids from the ACL check', async () => {
+  it('allows user-scoped tokens', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(USER_SCOPED_CLAIMS)
     fetchSpy.mockResolvedValue(jsonResponse(200, REGISTRY_OK))
 
@@ -240,8 +239,7 @@ describe('POST /api/v1/sandbox-ui/:ns/:name/session', () => {
       .expect(204)
 
     const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain(`forUser=${encodeURIComponent(USER_SCOPED_CLAIMS.sub)}`)
-    expect(url).not.toContain('forTeam=')
+    expect(new URL(url).search).toBe(`?forUser=${encodeURIComponent(USER_SCOPED_CLAIMS.sub)}`)
   })
 })
 
@@ -325,7 +323,7 @@ describe('POST /api/v1/sandbox-ui/:ns/:name/oauth/authorize-url', () => {
     expect(parsedBody.redirectUri).not.toContain('/r1')
   })
 
-  it('allows user-scoped tokens and omits team ids from the authorize-url ACL check', async () => {
+  it('allows user-scoped tokens in the authorize-url ACL check', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(USER_SCOPED_CLAIMS)
     fetchSpy.mockResolvedValueOnce(jsonResponse(200, REGISTRY_OK)).mockResolvedValueOnce(
       jsonResponse(200, {
@@ -340,8 +338,7 @@ describe('POST /api/v1/sandbox-ui/:ns/:name/oauth/authorize-url', () => {
       .expect(200)
 
     const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain(`forUser=${encodeURIComponent(USER_SCOPED_CLAIMS.sub)}`)
-    expect(url).not.toContain('forTeam=')
+    expect(new URL(url).search).toBe(`?forUser=${encodeURIComponent(USER_SCOPED_CLAIMS.sub)}`)
   })
 
   it('coerces 401/403 from control-api to 502 (service-token misconfig is not a user error)', async () => {
@@ -1070,7 +1067,7 @@ describe('GET /api/v1/sandbox-ui/apps', () => {
     expect(fetchSpy).not.toHaveBeenCalled()
   })
 
-  it('forwards the user and team ids to control-api and returns the apps list', async () => {
+  it('names the user, and not the team of the token, and returns the apps list', async () => {
     fetchSpy.mockResolvedValue(
       jsonResponse(200, {
         apps: [
@@ -1099,15 +1096,14 @@ describe('GET /api/v1/sandbox-ui/apps', () => {
 
     const [url] = fetchSpy.mock.calls[0] as [string]
     expect(url).toContain('/internal/sandbox-ui/apps')
-    expect(url).toContain(`forUser=${encodeURIComponent(VALID_CLAIMS.sub)}`)
-    expect(url).toContain(`forTeam=${encodeURIComponent(VALID_CLAIMS.teamId)}`)
+    expect(new URL(url).search).toBe(`?forUser=${encodeURIComponent(VALID_CLAIMS.sub)}`)
     expect(res.body.apps).toHaveLength(2)
     expect(res.body.apps[0].appRef).toBe('sandbox-recipes/r1')
     expect(res.body.apps[0].ready).toBe(true)
     expect(res.body.apps[1].ready).toBe(false)
   })
 
-  it('forwards user-scoped app listings without a team id', async () => {
+  it('lists the apps for a user-scoped token', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(USER_SCOPED_CLAIMS)
     fetchSpy.mockResolvedValue(jsonResponse(200, { apps: [] }))
 
@@ -1117,8 +1113,7 @@ describe('GET /api/v1/sandbox-ui/apps', () => {
       .expect(200)
 
     const [url] = fetchSpy.mock.calls[0] as [string]
-    expect(url).toContain(`forUser=${encodeURIComponent(USER_SCOPED_CLAIMS.sub)}`)
-    expect(url).not.toContain('forTeam=')
+    expect(new URL(url).search).toBe(`?forUser=${encodeURIComponent(USER_SCOPED_CLAIMS.sub)}`)
   })
 
   it('returns 502 when control-api is unreachable', async () => {

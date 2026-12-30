@@ -86,7 +86,7 @@ describe('control-api canonical host access client', () => {
   })
 
   it.each([
-    [401, { rejected: true, status: 401 }],
+    [401, { unavailable: true, cause: 'http_status', status: 401 }],
     [403, { denied: true, code: 'host_access_denied' }],
     [409, { rejected: true, status: 409 }],
   ] as const)('returns a Control API %s on a direct-run lookup as %o', async (status, refusal) => {
@@ -268,16 +268,19 @@ describe('control-api canonical host access client', () => {
     expectOneCall(fetchImpl, method)
   })
 
-  // 401 without the gate's mark: caller token or a forwarded upstream 401. GET
-  // 409: hardening, the route never writes it.
-  it.each([401, 409] as const)('a %s on GET is a rejection', async status => {
-    const fetchImpl = jsonResponse(status, { error: 'x' })
+  // GET 409: hardening, the route never writes it.
+  it.each([
+    [401, { error: 'x', code: 'invalid_token' }, { code: 'invalid_token' }],
+    [401, { error: 'x', code: 'session_not_live' }, { code: 'session_not_live' }],
+    [409, { error: 'x' }, {}],
+  ] as const)('a %s with %o on GET is a rejection', async (status, body, code) => {
+    const fetchImpl = jsonResponse(status, body)
 
     await expect(
       fetchHostConnectionFromControlApi('user-1', 'host-a', 'signed-rpc-token', {
         fetchImpl: fetchImpl as typeof fetch,
       })
-    ).resolves.toEqual({ rejected: true, status })
+    ).resolves.toEqual({ rejected: true, status, ...code })
     expectOneCall(fetchImpl, 'GET')
   })
 
@@ -319,7 +322,10 @@ describe('control-api canonical host access client', () => {
 
   // Hardening: control-api sets the reason header only in `denyHostAccess`
   // (`users.ts`).
-  it.each([401, 409] as const)('a %s carries no denial code', async status => {
+  it.each([
+    [401, { unavailable: true, cause: 'http_status', status: 401 }],
+    [409, { rejected: true, status: 409 }],
+  ] as const)('a %s carries no denial code', async (status, refusal) => {
     const fetchImpl = jsonResponse(
       status,
       { error: 'x', reason: 'directory_grant_missing' },
@@ -331,7 +337,7 @@ describe('control-api canonical host access client', () => {
         directRunBinding: BINDING,
         fetchImpl: fetchImpl as typeof fetch,
       })
-    ).resolves.toEqual({ rejected: true, status })
+    ).resolves.toEqual(refusal)
     expectOneCall(fetchImpl, 'POST')
   })
 
@@ -462,9 +468,9 @@ describe('control-api canonical host access client', () => {
       fetchImpl: fetchImpl as typeof fetch,
     })
 
-  // 'absent' is control-api's own unmarked 401: the caller's RPC token
-  // (`rpcAccessAuth.ts`, `issueV1HostEdgeAssertion` in `users.ts`), or an upstream 401 control-api forwards
-  // through its error handler.
+  // 'absent' is an upstream 401 that control-api forwards through its error
+  // handler. The mark only names the cause: without it the authority is
+  // unavailable all the same.
   const UNMARKED_401_HEADERS: Array<{ label: string; headers: Array<[string, string]> }> = [
     { label: 'absent', headers: [] },
     { label: 'empty', headers: [[GATE_REFUSAL_HEADER, '']] },
@@ -487,11 +493,15 @@ describe('control-api canonical host access client', () => {
       (['GET', 'POST'] as const).map(method => ({ ...row, method }))
     )
   )(
-    'a 401 with the refusal header $label on $method is a rejection',
+    'a 401 with the refusal header $label on $method and no code is an unavailable authority',
     async ({ headers, method }) => {
       const fetchImpl = answerWith(401, headers)
 
-      await expect(callWith(fetchImpl, method)).resolves.toEqual({ rejected: true, status: 401 })
+      await expect(callWith(fetchImpl, method)).resolves.toEqual({
+        unavailable: true,
+        cause: 'http_status',
+        status: 401,
+      })
       expectOneCall(fetchImpl, method)
     }
   )
@@ -591,17 +601,16 @@ describe('control-api canonical host access client', () => {
     }
   )
 
-  // The body is drained best effort; a failing body stream does not change the
-  // verdict the header gives.
+  // Without its body, nothing says that the 401 is about the user.
   it.each([
     [
       'marked',
       [[GATE_REFUSAL_HEADER, GATE_REFUSAL_VALUE]],
       { unavailable: true, cause: 'service_credential_rejected' },
     ],
-    ['unmarked', [], { rejected: true, status: 401 }],
+    ['unmarked', [], { unavailable: true, cause: 'http_status', status: 401 }],
   ] as const)(
-    'a 401 (%s) whose body stream fails keeps the verdict of its header',
+    'a 401 (%s) whose body stream fails is an unavailable authority',
     async (_label, headers, refusal) => {
       const failingBody = new ReadableStream<Uint8Array>({
         pull(controller) {

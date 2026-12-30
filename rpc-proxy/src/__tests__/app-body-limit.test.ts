@@ -240,7 +240,7 @@ describe('rpc-proxy parses request bodies only after authentication (M4)', () =>
     })
 
     expect(res.status).toBe(401)
-    expect(res.body).toEqual({ error: 'Unauthorized' })
+    expect(res.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     // Liveness witness: the auth middleware ran and saw the token.
     expect(authTokenMock.verifyRpcToken).toHaveBeenCalledWith('forged')
   })

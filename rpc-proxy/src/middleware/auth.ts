@@ -9,10 +9,17 @@ import { config } from '../config.js'
 import { hostRpcRoutePreflight } from '../hostRpcPreflight.js'
 import type { HostRpcPreflight } from '../hostRpcPreflight.js'
 import {
+  type AccessResource,
+  type ResourceAccessClaims,
+  tokenDeclaresResource,
+  verifyResourceAccessToken,
+} from '../resourceAccessToken.js'
+import {
   authorizeBoundRequestV2,
   authorizePreparedBoundRequestV2,
   bindBoundRequestV2,
 } from '../routeActionBindingV2.js'
+import { respondUserTokenRefused } from '../services/controlApiRefusal.js'
 import { RpcAccessClaims, RpcScope } from '../types.js'
 import {
   type UserDelegationV2Claims,
@@ -24,6 +31,8 @@ import { jsonBody } from './jsonBody.js'
 
 export type AuthedRequest = Request & {
   auth?: RpcAccessClaims
+  /** Set when the request came with a token for one resource, which is the one of the route. */
+  resourceAccess?: ResourceAccessClaims
   userDelegationV2?: UserDelegationV2Claims
   /** Locally bound action retained only while a staged Host-RPC preflight runs. */
   boundActionV2?: BoundActionV2
@@ -43,10 +52,34 @@ export function extractAuthToken(req: Request): string {
   return ''
 }
 
+/**
+ * Whether the route is about the resource of the token. A route that names no
+ * resource admits no such token.
+ */
+function isRouteForResource(req: Request, resource: AccessResource): boolean {
+  const { hostRef, recipeNs, recipeName, mcpServerName } = req.params
+  const path = String(req.route?.path)
+  if (hostRef !== undefined) {
+    // control-api wakes a Host by a scope, and this token has none.
+    return !path.endsWith('/wake') && resource.kind === 'host' && resource.ref === hostRef
+  }
+  if (recipeName !== undefined) {
+    // Only a delegation v2 reconnects, so another token would not help either.
+    return (
+      !path.endsWith('/reconnect') &&
+      resource.kind === 'recipe' &&
+      resource.namespace === recipeNs &&
+      resource.name === recipeName
+    )
+  }
+  // The account of an MCP server belongs to the user: a token for any Host says who it is.
+  return mcpServerName !== undefined && resource.kind === 'host'
+}
+
 export function requireRpcAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const token = extractAuthToken(req)
   if (!token || token.length > config.maxTokenLength) {
-    res.status(401).json({ error: 'Unauthorized' })
+    respondUserTokenRefused(res, 'invalid_token')
     return
   }
 
@@ -75,9 +108,37 @@ export function requireRpcAuth(req: AuthedRequest, res: Response, next: NextFunc
     return
   }
 
+  if (tokenDeclaresResource(token)) {
+    const claims = verifyResourceAccessToken(token)
+    if (!claims) {
+      respondUserTokenRefused(res, 'invalid_token')
+      return
+    }
+    if (!isRouteForResource(req, claims.res)) {
+      res.status(403).json({ error: 'resource_mismatch' })
+      return
+    }
+    req.resourceAccess = claims
+    // The token carries no permission, so nothing that asks for a scope, such as
+    // waking a Host, may find one here.
+    req.auth = {
+      sub: claims.sub,
+      typ: 'user',
+      accessScope: 'user',
+      teamId: null,
+      scopes: [],
+      hostRefs: claims.res.kind === 'host' ? [claims.res.ref] : [],
+      jti: claims.jti,
+      iat: claims.iat,
+      exp: claims.exp,
+    }
+    next()
+    return
+  }
+
   const claims = verifyRpcToken(token)
   if (!claims) {
-    res.status(401).json({ error: 'Unauthorized' })
+    respondUserTokenRefused(res, 'invalid_token')
     return
   }
   if (claims.typ !== 'user') {
@@ -87,6 +148,14 @@ export function requireRpcAuth(req: AuthedRequest, res: Response, next: NextFunc
 
   req.auth = claims
   next()
+}
+
+/**
+ * Whether the request may do what `scope` stands for. Reaching a resource is
+ * being let into all its operations, so its token needs none.
+ */
+export function admitsScope(req: AuthedRequest, scope: RpcScope): boolean {
+  return req.resourceAccess !== undefined || (req.auth?.scopes.includes(scope) ?? false)
 }
 
 export function requireScope(scope: RpcScope, options: { deferHostV2Checkpoint?: boolean } = {}) {
@@ -102,8 +171,7 @@ export function requireScope(scope: RpcScope, options: { deferHostV2Checkpoint?:
       void authorizeBoundRequestV2(req, res, next)
       return
     }
-    const auth = req.auth
-    if (!auth || !auth.scopes.includes(scope)) {
+    if (!admitsScope(req, scope)) {
       res.status(403).json({ error: 'Forbidden: missing scope' })
       return
     }
@@ -118,8 +186,7 @@ export function bindHostRpcScope(scope: RpcScope) {
       if (bindBoundRequestV2(req, res)) next()
       return
     }
-    const auth = req.auth
-    if (!auth || !auth.scopes.includes(scope)) {
+    if (!admitsScope(req, scope)) {
       res.status(403).json({ error: 'Forbidden: missing scope' })
       return
     }
@@ -231,15 +298,6 @@ export function stripInboundTrustedEdgeHeaders(
 ): void {
   for (const name of Object.keys(req.headers)) {
     if (name.toLowerCase().startsWith('x-clerum-edge-')) delete req.headers[name]
-  }
-  next()
-}
-
-export function requireTeamAccess(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const auth = req.auth
-  if (!auth || auth.accessScope !== 'team' || !auth.teamId) {
-    res.status(403).json({ error: 'Forbidden: team access required' })
-    return
   }
   next()
 }

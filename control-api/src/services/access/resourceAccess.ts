@@ -1,13 +1,9 @@
 import { z } from 'zod'
 import type { DbClient } from '../../db.js'
 import { isCanonicalUuid, isValidK8sName } from './brokerHostBinding.js'
-import { type HostAccess, isHostAccessAllowed, resolveHostAccess } from './hostAccess.js'
-import { ACTIVE_USER } from './membershipGrants.js'
-import {
-  type WorkflowAccess,
-  isWorkflowAccessAllowed,
-  resolveWorkflowAccess,
-} from './workflowAccess.js'
+import { type HostAccess, resolveHostAccess } from './hostAccess.js'
+import { ACTIVE_USER, isAccessAllowed } from './membershipGrants.js'
+import { type WorkflowAccess, resolveWorkflowAccess } from './workflowAccess.js'
 
 const k8sName = z.string().refine(isValidK8sName)
 
@@ -17,6 +13,11 @@ export const accessResourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('recipe'), namespace: k8sName, name: k8sName }),
 ])
 export type AccessResource = z.infer<typeof accessResourceSchema>
+
+export function isSameResource(a: AccessResource, b: AccessResource): boolean {
+  if (a.kind === 'host') return b.kind === 'host' && a.ref === b.ref
+  return b.kind === 'recipe' && a.namespace === b.namespace && a.name === b.name
+}
 
 type Queryable = Pick<DbClient, 'query'>
 
@@ -38,9 +39,7 @@ export async function isResourceAccessAllowed(
   userId: string,
   resource: AccessResource
 ): Promise<boolean> {
-  return resource.kind === 'host'
-    ? isHostAccessAllowed(await resolveHostAccess(db, userId, resource.ref))
-    : isWorkflowAccessAllowed(await resolveWorkflowAccess(db, userId, resource))
+  return isAccessAllowed(await resolveAccess(db, userId, resource))
 }
 
 export interface SessionPrincipal {

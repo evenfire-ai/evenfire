@@ -39,15 +39,15 @@ Current expected headers for internal service calls:
 - `Authorization: Bearer <service-token>`
 - `x-service-token: <service-name>`
 - `x-user-session-token: <user-session-jwt>` (required on `/api/v1/external/{users|teams|invitations|directory}/*`)
-- `x-rpc-access-token: <rpc-access-jwt>` (required on `/api/v1/rpc/access/*`)
+- `x-rpc-access-token: <rpc-access-jwt>` (required on `/api/v1/rpc/access/*` and `/api/v1/rpc/hosts/:hostRef/wake`). The Host access route also takes a resource access JWT here, and so do `/api/v1/internal/sandbox-ui/registry/*`, `/api/v1/internal/sandbox-ui/oauth/authorize-url` and `/api/v1/internal/mcp-oauth/*`, where the header is optional
 
 Validation behavior:
 
 - service name is used to look up expected token in `CONTROL_API_INTERNAL_SERVICE_TOKENS`
 - token comparison uses timing-safe equality
-- invalid/missing identity or token returns `401 {"error":"Unauthorized"}` with the response header `x-internal-service-auth-refusal: service_credential_rejected` (`INTERNAL_SERVICE_AUTH_REFUSAL_HEADER`, `INTERNAL_SERVICE_CREDENTIAL_REJECTED` in `src/middleware/internalServiceAuth.ts`); every refusal of `requireInternalToken` and `requireInternalService` carries it, whoever the caller. rpc-proxy reads it on the Host access route to tell a refused service credential from a refused `x-rpc-access-token`, whose `401` does not carry the header
+- invalid/missing identity or token returns `401 {"error":"Unauthorized"}` with the response header `x-internal-service-auth-refusal: service_credential_rejected` (`INTERNAL_SERVICE_AUTH_REFUSAL_HEADER`, `INTERNAL_SERVICE_CREDENTIAL_REJECTED` in `src/middleware/internalServiceAuth.ts`); every refusal of `requireInternalToken` and `requireInternalService` carries it, whoever the caller. A `401` about the user's own token or session does not carry it, and has a `code` in its body instead: `invalid_token` or `session_not_live`. rpc-proxy answers `401` to its client only for those codes, and reads the header on the Host access route to name the cause in its log
 - `/external/users`, `/external/teams`, `/external/invitations`, and `/external/directory` additionally require a valid `x-user-session-token` verified by `control-api`
-- `/rpc/access/*` additionally requires a valid `x-rpc-access-token` (RS256 JWT), with scope and route-claim matching (`sub` = `:userId`, `teamId` = `:teamId`, `hostRefs` must include `:hostRef` for host routes)
+- `/rpc/access/*` additionally requires a valid `x-rpc-access-token` (RS256 JWT), with scope and route-claim matching (`sub` = `:userId`, `hostRefs` must include `:hostRef` for host routes). A resource access JWT is admitted for the Host it names, with a live session and without scopes
 
 ### 2) User/session JWT
 

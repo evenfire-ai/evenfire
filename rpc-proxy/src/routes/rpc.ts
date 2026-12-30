@@ -14,6 +14,7 @@ import { config } from '../config.js'
 import { getHostRpcPreflight, safeAgentSegment, safePathSegment } from '../hostRpcPreflight.js'
 import {
   type AuthedRequest,
+  admitsScope,
   bindHostRpcScope,
   extractAuthToken,
   requireHostRefCheckpointScope,
@@ -30,6 +31,7 @@ import { validateHostRef } from '../middleware/hostRefValidation.js'
 import { jsonBody } from '../middleware/jsonBody.js'
 import { runtimeHostEdgeContext, sendCheckpointError } from '../routeActionBindingV2.js'
 import { rpcInvocationContext } from '../rpcAccessContext.js'
+import { respondUserTokenRefused } from '../services/controlApiRefusal.js'
 import {
   ControlApiConnectorsRejectedError,
   type HostWakeApiResponse,
@@ -40,7 +42,7 @@ import {
   type HostResolveRefusal,
   isHostResolveRefusal,
   respondHostResolveRefusal,
-  withoutReservedHostAccessCode,
+  withoutReservedCode,
 } from '../services/hostAccessDenial.js'
 import {
   type HostRuntimeMessageRequest,
@@ -154,9 +156,9 @@ function guardedNext(res: ExpressResponse, next: NextFunction, error: unknown): 
 
 /**
  * The single writer of a relayed mcp-host response body. Every passthrough
- * route answers through here so an upstream 403 can never carry the reserved
- * Host-access `code` that only respondHostAccessDenied may set. `contentType`
- * is set only by the routes that relay the upstream content type.
+ * route answers through here so an upstream 401 or 403 can never carry a `code`
+ * that only rpc-proxy may set. `contentType` is set only by the routes that relay
+ * the upstream content type.
  */
 function sendUpstreamBody(
   res: ExpressResponse,
@@ -166,7 +168,7 @@ function sendUpstreamBody(
 ): void {
   res.status(status)
   if (contentType !== undefined) res.type(contentType)
-  res.send(withoutReservedHostAccessCode(status, body))
+  res.send(withoutReservedCode(status, body))
 }
 
 /**
@@ -188,7 +190,8 @@ function sessionDrainingFence(response: Response, body: string): Error | null {
  * both terminal error paths (respondUpstreamUnavailable and apiErrorHandler).
  * A Host 401 means the edge assertion was refused, usually because it or the
  * RPC token expired: the client gets 401 so it refreshes its token, never a
- * 500 or 502. The error is matched by `name`. Returns false, having written
+ * 500 or 502. It carries no `code`: the refusal is the Host's, and must not read
+ * as a verdict on the user's token or session. The error is matched by `name`. Returns false, having written
  * nothing, for every other error.
  */
 export function respondAuthenticationFailure(res: ExpressResponse, error: unknown): boolean {
@@ -379,14 +382,18 @@ export function createRpcRouter(): Router {
         const result = await fetchUserConnectorsFromControlApi(auth.sub, rpcAccessToken)
         res.status(200).json(result)
       } catch (error) {
-        // Map a control-api 401/403 to a real status instead of the default
+        // Map a control-api 401/403 about the user to a real status instead of the default
         // 500. A 500 is non-refreshable on the desktop (shouldRefreshRpcToken),
         // so an expired rpc access token surfaced as 500 would never trigger a
         // refresh and would leave the panel stuck. 401 keeps the refresh path
         // alive; everything else stays 500/504 via the app error handler.
         if (error instanceof ControlApiConnectorsRejectedError) {
+          if (error.code) {
+            respondUserTokenRefused(res, error.code)
+            return
+          }
           if (error.status === 401) {
-            res.status(401).json({ error: 'Unauthorized' })
+            res.status(503).json({ error: 'authority_unavailable' })
             return
           }
           res.status(403).json({ error: 'Forbidden: user cannot read connectors' })
@@ -542,7 +549,8 @@ export function createRpcRouter(): Router {
         const carriesApprovalMode = Object.prototype.hasOwnProperty.call(body, 'approvalMode')
         if (
           carriesApprovalMode &&
-          !auth.scopes.includes(
+          !admitsScope(
+            req,
             HOST_EDGE_RPC_PROXY_ROUTE_SCOPES[
               'PATCH /v1/runtime/sessions/:agent/:chatId/approval-mode'
             ]
@@ -760,8 +768,15 @@ export function createRpcRouter(): Router {
             })
             return
           case 'auth':
-            // control-api rejected the caller's rpc access token — mirror it.
-            res.status(wake.status).json({ error: 'Control API rejected the rpc access token' })
+            // Mirrored only when it is about the caller's token.
+            if (wake.status === 401 && !wake.code) {
+              res.status(503).json({ error: 'authority_unavailable' })
+              return
+            }
+            res.status(wake.status).json({
+              error: 'Control API rejected the rpc access token',
+              ...(wake.code ? { code: wake.code } : {}),
+            })
             return
           case 'authority':
             res.status(wake.status).json({ error: wake.code })
@@ -1003,10 +1018,12 @@ export function createRpcRouter(): Router {
           const body = await response.text()
           const draining = sessionDrainingFence(response, body)
           if (draining) throw draining
-          res
-            .status(response.status)
-            .type(response.headers.get('content-type') || 'application/json')
-            .send(body)
+          sendUpstreamBody(
+            res,
+            response.status,
+            body,
+            response.headers.get('content-type') || 'application/json'
+          )
         }
         try {
           await forwardSearch()

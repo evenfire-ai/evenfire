@@ -54,7 +54,7 @@ vi.mock('../src/services/rateLimiterService.js', () => rateLimiterMock)
 // Bypass the middleware chain — we are testing the handler logic specifically.
 // The middleware's own tests live in middleware.rpcAccessAuth.test.ts.
 //
-// NOTE: because requireValidRpcAccessTokenAny is stubbed to a pass-through
+// NOTE: because requireValidHostAccessToken is stubbed to a pass-through
 // here, the route's scope ALLOW-LIST is NOT exercised by this file. The
 // genuine scope-gate assertions (including that a `host:model:write`-only
 // token — the R2 per-session model-selector flow — is accepted, and that a
@@ -97,17 +97,18 @@ vi.mock('../src/middleware/rpcAccessAuth.js', async importOriginal => {
     next()
   }
   return {
+    refuseUserToken: actual.refuseUserToken,
     requireValidRpcAccessToken:
       (...args: Parameters<typeof actual.requireValidRpcAccessToken>) =>
       (req: StubReq, res: unknown, next: () => void) =>
         authState.realMiddleware
           ? actual.requireValidRpcAccessToken(...args)(req as never, res as never, next)
           : stubAuth(req, next),
-    requireValidRpcAccessTokenAny:
-      (...args: Parameters<typeof actual.requireValidRpcAccessTokenAny>) =>
+    requireValidHostAccessToken:
+      (...args: Parameters<typeof actual.requireValidHostAccessToken>) =>
       (req: StubReq, res: unknown, next: () => void) =>
         authState.realMiddleware
-          ? actual.requireValidRpcAccessTokenAny(...args)(req as never, res as never, next)
+          ? actual.requireValidHostAccessToken(...args)(req as never, res as never, next)
           : stubAuth(req, next),
     requireRpcTokenUserMatch:
       (paramName = 'userId') =>

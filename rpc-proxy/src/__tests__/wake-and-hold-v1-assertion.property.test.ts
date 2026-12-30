@@ -274,7 +274,7 @@ const REFUSAL_ANSWER: Record<
     status: 403,
     body: { error: 'Forbidden: user cannot access this host', code: 'host_access_denied' },
   },
-  rejected: { status: 401, body: { error: 'Unauthorized' } },
+  rejected: { status: 401, body: { error: 'Unauthorized', code: 'invalid_token' } },
   http_503: { status: 503, body: { error: 'authority_unavailable' } },
   missing_assertion: { status: 503, body: { error: 'authority_unavailable' } },
   network: { status: 503, body: { error: 'authority_unavailable' } },
@@ -408,7 +408,10 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
             case 'denied':
               return jsonResponse(403, { error: 'forbidden' })
             case 'rejected':
-              return jsonResponse(401, { error: 'unauthorized' })
+              // control-api's own refusal of an RPC token, with its code.
+              return responseFromGateAnswer(
+                gateAnswer(gateAnswers, 'caller_token_unverifiable', 'GET')
+              )
             case 'http_503':
               return jsonResponse(503, { error: 'unavailable' })
             case 'missing_assertion':

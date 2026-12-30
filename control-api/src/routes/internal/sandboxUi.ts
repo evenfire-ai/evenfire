@@ -3,7 +3,11 @@ import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import { requireInternalService } from '../../middleware/internalServiceAuth.js'
-import { isCanonicalUuid } from '../../services/access/brokerHostBinding.js'
+import {
+  admitResourceToken,
+  denyRecipeAccess,
+  hasResourceToken,
+} from '../../middleware/resourceTokenAuth.js'
 import {
   isWorkflowAccessAllowed,
   recipeKey,
@@ -50,8 +54,9 @@ import { projectSandboxApp } from '../../services/workflows/sandboxApps.js'
  * `forUser` is optional so the same endpoint serves both the rpc-proxy
  * session-mint precheck (user-bound) and view proxy refreshes (user-agnostic;
  * the short-lived sandbox-ui cookie was minted only after this ACL gate).
- * rpc-proxy still sends `forTeam`; it is ignored, since the access of a user
- * covers every team they are active in.
+ * When rpc-proxy relays the resource token of the user in `x-rpc-access-token`,
+ * the token decides first: 401 `invalid_token` or `session_not_live`, 403
+ * `resource_mismatch` or `recipe_acl_denied`, before the recipe is looked at.
  */
 
 const PLURAL = 'workflowrecipes' as const
@@ -121,6 +126,10 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
   router.get(
     '/internal/sandbox-ui/registry/:recipeNs/:recipeName',
     requireInternalService('rpc-proxy'),
+    admitResourceToken(req => ({
+      userId: req.query.forUser,
+      resource: { kind: 'recipe', namespace: req.params.recipeNs, name: req.params.recipeName },
+    })),
     async (req, res, next) => {
       try {
         const { recipeNs, recipeName } = req.params
@@ -204,15 +213,16 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
         }
 
         // Optional per-user ACL check. Only fires when `forUser` is provided.
-        // Session-mint passes the requesting user's id.
+        // Session-mint passes the requesting user's id. A resource token has
+        // already been checked for this user and recipe.
         const forUser = typeof req.query.forUser === 'string' ? req.query.forUser.trim() : ''
-        if (forUser) {
+        if (forUser && !hasResourceToken(req)) {
           const access = await resolveWorkflowAccess(pool, forUser, {
             namespace: recipeNs,
             name: recipeName,
           })
           if (!isWorkflowAccessAllowed(access)) {
-            return res.status(403).json({ error: 'recipe_acl_denied' })
+            return denyRecipeAccess(res)
           }
         }
 
@@ -240,8 +250,7 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
    * directly or through any of their active teams.
    *
    * Query params: `forUser` (required) — the userId resolved from the RPC
-   * JWT in rpc-proxy. `forTeam` is optional: its format is checked and its
-   * value ignored. Without forUser the endpoint cannot scope the response and
+   * JWT in rpc-proxy. Without it the endpoint cannot scope the response and
    * returns 400.
    *
    * Per-app `ready` here is the WEAKER `status.phase === "active"` signal,
@@ -265,10 +274,6 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
         const forUser = typeof req.query.forUser === 'string' ? req.query.forUser.trim() : ''
         if (!forUser) {
           return res.status(400).json({ error: 'forUser_required' })
-        }
-        const forTeam = typeof req.query.forTeam === 'string' ? req.query.forTeam.trim() : ''
-        if (forTeam && !isCanonicalUuid(forTeam)) {
-          return res.status(400).json({ error: 'forTeam_invalid' })
         }
 
         // 1. K8s: list every WorkflowRecipe in sandbox-recipes that has a

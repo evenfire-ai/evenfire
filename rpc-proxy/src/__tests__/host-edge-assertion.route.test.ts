@@ -520,6 +520,10 @@ describe('route scopes: each rpc-proxy route reaches its Host route only with it
   })
 })
 
+// control-api's own answer to an RPC token that does not verify.
+const callerTokenRefused = () =>
+  responseFromGateAnswer(gateAnswer(gateAnswers, 'caller_token_unverifiable', 'GET'))
+const CALLER_REFUSED_BODY = { error: 'Unauthorized', code: 'invalid_token' }
 const HOST_401 = () => jsonResponse(401, { error: 'Invalid runtime edge assertion' })
 
 function hostDownThen(next: () => Response) {
@@ -598,7 +602,7 @@ describe('authentication failures reach the client as 401', () => {
     '$label: a control-api 401 on the Host resolve answers 401, not 500',
     async row => {
       authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope]))
-      controlApiHostAccessStatus = 401
+      controlApiHostAccessAnswer = callerTokenRefused
 
       const res = await send(row)
 
@@ -607,13 +611,13 @@ describe('authentication failures reach the client as 401', () => {
       expect(controlApiCalls).toHaveLength(1)
       expect(hostCalls).toEqual([])
       expect(res.status).toBe(401)
-      expect(res.body).toEqual({ error: 'Unauthorized' })
+      expect(res.body).toEqual(CALLER_REFUSED_BODY)
     }
   )
 
   it('wake: a control-api 401 on the Host resolve answers 401, not 500', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes(['host:wake:write']))
-    controlApiHostAccessStatus = 401
+    controlApiHostAccessAnswer = callerTokenRefused
 
     const res = await request(makeApp())
       .post('/rpc/hosts/chatllm/wake')
@@ -622,7 +626,7 @@ describe('authentication failures reach the client as 401', () => {
     expect(controlApiCalls).toHaveLength(1)
     expect(controlApiCalls[0]).toContain('/mcp-hosts/chatllm')
     expect(res.status).toBe(401)
-    expect(res.body).toEqual({ error: 'Unauthorized' })
+    expect(res.body).toEqual(CALLER_REFUSED_BODY)
   })
 
   it.each(NEXT_ERROR_ROWS)('$label: a Host 500 answers 500 without the Host body', async row => {
@@ -817,7 +821,7 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
     '$label: a control-api 401 on the re-resolve (expired RPC token) answers 401',
     async row => {
       authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-      controlApiHostAccessAnswer = firstResolveThen(() => jsonResponse(401, { error: 'expired' }))
+      controlApiHostAccessAnswer = firstResolveThen(callerTokenRefused)
       hostAnswer = hostDownThen(() => jsonResponse(200, {}))
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -827,7 +831,7 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
       expect(hostCalls).toHaveLength(1)
       expect(hostAccessCalls()).toHaveLength(2)
       expect(res.status).toBe(401)
-      expect(res.body).toEqual({ error: 'Unauthorized' })
+      expect(res.body).toEqual(CALLER_REFUSED_BODY)
       // The rejection is an answer, not a failed retry: the hold loop logs nothing.
       const retryLines = warn.mock.calls
         .map(args => String(args[0]))
@@ -1309,7 +1313,7 @@ function withoutKey(key: string): Record<string, unknown> {
 
 // Which of these answers control-api's host-access route can send (paths under
 // `control-api/src/`):
-// - Written by the route or its gates: a 401 without the service gate's mark
+// - Written by the route or its gates: a 401 with a code
 //   from the caller-token checks (`middleware/rpcAccessAuth.ts`,
 //   `issueV1HostEdgeAssertion` in `routes/rpc-access/users.ts`); the service gate's 401
 //   (`middleware/internalServiceAuth.ts`), which carries the
@@ -1322,7 +1326,7 @@ function withoutKey(key: string): Record<string, unknown> {
 // - Not written by the route, but reachable through the error handler, an
 //   intermediary or the transport: 500 (`next(error)` in `users.ts`);
 //   404 (the `app.ts` fallthrough under version skew; a Kubernetes 404 is the
-//   route's `host_missing`); a 401 without the mark
+//   route's `host_missing`); a 401 without mark or code
 //   as a forwarded Kubernetes 401; a 403 without a reason also as a forwarded
 //   Kubernetes RBAC 403; 429 as a forwarded Kubernetes 429;
 //   503 only from an intermediary, never from control-api on this path; timeout
@@ -1335,25 +1339,21 @@ function withoutKey(key: string): Record<string, unknown> {
 //   returns the request's own userId and hostRef and always builds
 //   the url).
 const FAILURE_STUBS: FailureStub[] = [
-  // 401 without the gate's mark: the caller-token checks or a forwarded
-  // Kubernetes 401, and the gate 401 of a control-api older than the mark. 409:
-  // route-written on POST only; GET 409 is hardening.
-  ...[401, 409].map(
-    (status): FailureStub => ({
-      failure: String(status),
-      answer: () => jsonResponse(status, { error: 'rejected' }),
-      GET: {
-        kind: 'refusal',
-        status,
-        body: { error: status === 401 ? 'Unauthorized' : 'Direct run attribution conflict' },
-      },
-      POST: {
-        kind: 'refusal',
-        status,
-        body: { error: status === 401 ? 'Unauthorized' : 'Direct run attribution conflict' },
-      },
-    })
-  ),
+  {
+    // Neither the gate's mark nor a code: a forwarded Kubernetes 401. It is not
+    // about the user, who must not be asked for another token.
+    failure: '401 without a code',
+    answer: () => jsonResponse(401, { error: 'rejected' }),
+    GET: UNAVAILABLE,
+    POST: UNAVAILABLE,
+  },
+  {
+    // Route-written on POST only; GET 409 is hardening.
+    failure: '409',
+    answer: () => jsonResponse(409, { error: 'rejected' }),
+    GET: { kind: 'refusal', status: 409, body: { error: 'Direct run attribution conflict' } },
+    POST: { kind: 'refusal', status: 409, body: { error: 'Direct run attribution conflict' } },
+  },
   {
     // Gate-written: control-api's own answer to a wrong rpc-proxy service
     // credential, carrying the refusal mark (from the fixture).
@@ -1364,13 +1364,13 @@ const FAILURE_STUBS: FailureStub[] = [
   },
   {
     // Route-written: control-api's own answer to an RPC token whose signature
-    // does not verify (the expired-token branch), without the mark (from the
+    // does not verify (the expired-token branch), with its code (from the
     // fixture).
     failure: 'caller-token 401 (producer)',
     answer: method =>
       responseFromGateAnswer(gateAnswer(gateAnswers, 'caller_token_unverifiable', method)),
-    GET: { kind: 'refusal', status: 401, body: { error: 'Unauthorized' } },
-    POST: { kind: 'refusal', status: 401, body: { error: 'Unauthorized' } },
+    GET: { kind: 'refusal', status: 401, body: CALLER_REFUSED_BODY },
+    POST: { kind: 'refusal', status: 401, body: CALLER_REFUSED_BODY },
   },
   {
     // Route-written (`denyHostAccess` in `users.ts`).

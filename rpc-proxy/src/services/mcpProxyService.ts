@@ -116,8 +116,8 @@ export function v2HostEdgeAssertion(authorizedActionV2: AuthorizedActionV2): str
  * exactly one warn line, the operator's only view of the cause (the client
  * answer carries none). That includes a 401 the service gate marked as a
  * refusal of rpc-proxy's own credential (`service_credential_rejected`).
- * Denials and rejections are not logged: an unmarked 401 is the normal
- * expired-token path.
+ * Denials and rejections are not logged: a 401 about the user's token is the
+ * normal expired-token path.
  */
 async function resolveV1HostConnection(
   userId: string,
@@ -268,7 +268,7 @@ export function isHeldEdgeAssertionNearExpiry(
  *     connection to this Host (another `userId` or `hostRef`, no url or an
  *     empty one, or a JSON value that is neither an object nor `null`;
  *     `controlApiRestService.ts` reads `parsed.userId` first);
- *   - a rejection: an unmarked 401, or 409;
+ *   - a rejection: a 401 whose code says it is about the user, or 409;
  *   - an unavailable authority: timeout, network failure, another status, a
  *     401 the service gate marked (control-api refused rpc-proxy's own
  *     service credential), a 2xx body that is not JSON (empty included) or is

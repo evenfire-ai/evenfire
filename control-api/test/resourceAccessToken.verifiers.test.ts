@@ -10,7 +10,7 @@ import { config } from '../src/config.js'
  * control-api signs is run here, from its own service, against the real token of
  * its family (the witness that it is set up to accept one) and against the
  * resource token, as issued and signed again the way that family is signed. The
- * reverse is checked on the verifier of the resource token.
+ * reverse is checked on the two verifiers of the resource token.
  *
  * Not here: what control-api signs with a key of its own for the plugin registry,
  * and the tokens that workflow-recipes or a shared HMAC secret sign.
@@ -74,6 +74,7 @@ const [
   { prepareActionOperationTarget },
   { canonicalResourceIdentity },
   { verifyRpcToken },
+  { verifyResourceAccessToken: verifyAtRpcProxy },
   rpcProxyDelegation,
   { verifyToken: verifyEdgeSession },
   { requireScope },
@@ -111,6 +112,7 @@ const [
   import('../src/services/access/actionMessageId.js'),
   import('../src/services/access/resourceIdentity.js'),
   import('../../rpc-proxy/src/authToken.js'),
+  import('../../rpc-proxy/src/resourceAccessToken.js'),
   import('../../rpc-proxy/src/userDelegationV2.js'),
   import('../../external-rest-api/src/authToken.js'),
   import('../../mcp-host/src/server/authMiddleware.js'),
@@ -498,6 +500,12 @@ function signedLike(token: string, like: string, key: string): string {
   return jwt.sign({ ...claims, iss, aud }, key, { algorithm: 'RS256', header })
 }
 
+/** The services that admit `token` as a resource token. */
+const admittedBy = (token: string): string[] =>
+  Object.entries({ 'control-api': verifyResourceAccessToken, 'rpc-proxy': verifyAtRpcProxy })
+    .filter(([, verify]) => verify(token) !== null)
+    .map(([service]) => service)
+
 describe('resource access token', () => {
   it.each(Object.entries(RESOURCES))(
     'says who, from which session, and which %s',
@@ -512,6 +520,8 @@ describe('resource access token', () => {
         iat: expect.any(Number),
         exp: claims.iat + 120,
       })
+      const { typ: _typ, ...sameClaims } = claims as typeof claims & { typ: string }
+      expect(verifyAtRpcProxy(issued.token)).toEqual(sameClaims)
       expect(issued).toEqual({ token: issued.token, resource, expiresInSeconds: 120 })
       expect(Object.keys(jwt.decode(issued.token) as object).sort()).toEqual(
         ['aud', 'exp', 'iat', 'iss', 'jti', 'res', 'sid', 'sub', 'sv', 'typ'].sort()
@@ -527,7 +537,7 @@ describe('resource access token', () => {
   ) => jwt.sign(claims, key, { algorithm })
 
   it('admits its own claims signed again, so the refusals below come from what each changes', () => {
-    expect(verifyResourceAccessToken(sign(valid()))).not.toBeNull()
+    expect(admittedBy(sign(valid()))).toEqual(['control-api', 'rpc-proxy'])
   })
 
   it.each<[string, Record<string, unknown>]>([
@@ -557,14 +567,14 @@ describe('resource access token', () => {
     const claims = Object.fromEntries(
       Object.entries({ ...valid(), ...change }).filter(([, value]) => value !== undefined)
     )
-    expect(verifyResourceAccessToken(sign(claims))).toBeNull()
+    expect(admittedBy(sign(claims))).toEqual([])
   })
 
   it('refuses one signed with another key, or not signed', () => {
-    expect(verifyResourceAccessToken(sign(valid(), config.sessionJwtPrivateKey))).toBeNull()
+    expect(admittedBy(sign(valid(), config.sessionJwtPrivateKey))).toEqual([])
     const [, payload] = sign(valid()).split('.')
     const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')
-    expect(verifyResourceAccessToken(`${header}.${payload}.`)).toBeNull()
+    expect(admittedBy(`${header}.${payload}.`)).toEqual([])
   })
 
   // The two keys must differ, or the refusal above would prove nothing.
@@ -593,9 +603,7 @@ describe.each(Object.entries(FAMILIES))('%s', (_, family) => {
   it('has no token that passes for a resource token', async () => {
     const genuine = await family.genuine()
     const { token } = issueResourceAccessToken(session, RESOURCES.host)
-    expect(verifyResourceAccessToken(genuine)).toBeNull()
-    expect(
-      verifyResourceAccessToken(signedLike(genuine, token, config.rpcJwtPrivateKey))
-    ).toBeNull()
+    expect(admittedBy(genuine)).toEqual([])
+    expect(admittedBy(signedLike(genuine, token, config.rpcJwtPrivateKey))).toEqual([])
   })
 })

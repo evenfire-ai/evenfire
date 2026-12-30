@@ -8,6 +8,7 @@ External-facing user-scoped JSON-RPC proxy for MCP servers and MCP hosts.
 - Clients request RPC access tokens via `external-rest-api` (`POST /api/v1/rpc/token`).
 - `control-api` issues/signs the RPC JWTs via internal endpoints.
 - `rpc-proxy` validates issuer, audience, signature, scopes, and expiry.
+- A token for one resource (`POST /api/v1/rpc/resource-token`) opens the routes of its Host or recipe, and with a Host the MCP account routes. It carries no scopes and wakes no Host: `control-api` checks its session and the access on every request.
 - Access is enforced by:
   - user-to-context mapping from `control-api` (`userId -> contextIds`)
   - allowed MCP servers returned by `control-api` for each user
@@ -109,7 +110,9 @@ Required JWT claims for host message path:
 
 ## Troubleshooting
 
-- `401 Unauthorized`: token malformed/expired/wrong issuer-audience/signature.
+- `401 Unauthorized`: token malformed/expired/wrong issuer-audience/signature. `code` is `invalid_token`, or `session_not_live` when the session of the token has ended; both ask for another token. A `401` of the Host itself has no `code`.
+- `403 resource_mismatch`: the token is for one resource (`typ: resource_access`) and the route is about another, or admits no such token. `control-api` is not called.
+- `503 authority_unavailable`: `control-api` could not decide. That includes a `401` that is not about the user, such as a refused `RPC_PROXY_CONTROL_API_SERVICE_TOKEN`; the OAuth routes answer it as `502`.
 - `403 Forbidden: missing scope`: token does not include the required route scope.
 - `403 Forbidden: user cannot access this host`: host not in token `hostRefs` and/or denied by `control-api` RPC-access policy.
 - `504 Gateway Timeout`: upstream MCP target unreachable (check network policy and service reachability).

@@ -17,8 +17,8 @@ import {
 } from '../services/mcpProxyService.js'
 
 // J1 (R1-L7): control-api answers a refused service credential and a refused
-// RPC access token with the same `401 {"error":"Unauthorized"}`; only the
-// service gate's refusal carries its mark. The answers come from control-api's
+// RPC access token with a 401. The first carries the mark of the gate, the
+// second a code in its body. The answers come from control-api's
 // real gate and RPC access users router (the fixture below), and go through the
 // real rpc-proxy client, resolver and re-resolve.
 
@@ -123,12 +123,12 @@ describe('control-api internal service gate answers through the host access clie
   )('a $answerCase refusal on $method is a rejection', async ({ answerCase, method }) => {
     const answer = gateAnswer(answers, answerCase, method)
     expect(answer.status).toBe(401)
-    expect(answer.body).toBe(UNAUTHORIZED_TEXT)
+    expect(answer.body).toBe('{"error":"Unauthorized","code":"invalid_token"}')
     expect(answer.headers[REFUSAL_HEADER]).toBeUndefined()
 
     const { result, fetchImpl } = await resolveThroughClient(answer, method)
 
-    expect(result).toEqual({ rejected: true, status: 401 })
+    expect(result).toEqual({ rejected: true, status: 401, code: 'invalid_token' })
     expectOneCall(fetchImpl, method)
   })
 
@@ -210,7 +210,7 @@ describe('the resolver logs a refused service credential and not a refused calle
       globalThis.fetch = fetchImpl as typeof fetch
 
       // Witness: the resolve reached control-api once and returned its rejection.
-      await expect(run()).resolves.toEqual({ rejected: true, status: 401 })
+      await expect(run()).resolves.toEqual({ rejected: true, status: 401, code: 'invalid_token' })
       expect(fetchImpl).toHaveBeenCalledOnce()
 
       expect(unavailableLines(warn)).toEqual([])

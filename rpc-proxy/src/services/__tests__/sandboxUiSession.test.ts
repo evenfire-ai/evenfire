@@ -24,6 +24,30 @@ describe('sandboxUiSession', () => {
     expect(claims!.aud).toBe('rpc-proxy-sandbox-ui')
   })
 
+  it('carries the session of the resource token it was minted with, and none otherwise', () => {
+    const session = { sid: '20000000-0000-4000-8000-000000000002', sv: 3 }
+    const withSession = createSandboxUiSession('u1', 'sandbox-recipes', 'r1', session)
+    expect(verifySandboxUiSession(withSession, 'sandbox-recipes', 'r1')!.session).toEqual(session)
+    const without = createSandboxUiSession('u1', 'sandbox-recipes', 'r1')
+    expect(verifySandboxUiSession(without, 'sandbox-recipes', 'r1')).not.toHaveProperty('session')
+  })
+
+  // Read as a cookie without a session, it would skip the check of the session.
+  it.each([
+    ['no version', { sid: '20000000-0000-4000-8000-000000000002' }],
+    ['no id', { sv: 3 }],
+    ['an id that is not a uuid', { sid: 'session-1', sv: 3 }],
+    ['version 0', { sid: '20000000-0000-4000-8000-000000000002', sv: 0 }],
+  ])('rejects a token whose session has %s', (_, session) => {
+    const claims = { sub: 'u1', recipeNs: 'sandbox-recipes', recipeName: 'r1' }
+    const signed = jwt.sign(
+      { ...claims, scope: 'sandbox:ui:view', ...session },
+      config.sandboxUiCookieSecret,
+      { algorithm: 'HS256', issuer: 'rpc-proxy', audience: 'rpc-proxy-sandbox-ui', expiresIn: 300 }
+    )
+    expect(verifySandboxUiSession(signed, 'sandbox-recipes', 'r1')).toBeNull()
+  })
+
   it('rejects a token whose recipeNs does not match the URL claim', () => {
     const token = createSandboxUiSession('u1', 'sandbox-recipes', 'r1')
     expect(verifySandboxUiSession(token, 'other-ns', 'r1')).toBeNull()

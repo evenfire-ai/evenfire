@@ -123,7 +123,7 @@ describe('RPC signed identity validation', () => {
     const fixture = buildApp()
     const response = await hostRequest(fixture.app, method, userId, claims)
     expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     expect(response.headers['x-host-access-denial-reason']).toBeUndefined()
     expectNoSideEffects(fixture)
   })
