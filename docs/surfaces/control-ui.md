@@ -157,7 +157,7 @@ Stateful; absent or `false` both show **Stateful**. **Stateless** is
 `spec.lifecycle.stateless: true`: session state is persisted and the
 controller may scale the agent to zero while idle, then wake it on demand.
 The create wizard offers **Stateful (always on)** and **Stateless (suspends
-when idle)**, and says that communication channels keep an agent always-on
+when idle)**, and says that external channels keep an agent always-on
 and that a desktop agent stays stateful. The controller rejects stateless
 for a Host that has channels or a desktop (`StatelessEnableRejected`).
 EvenDrive's grant picker labels a first-party agent `name (Stateful)` or
