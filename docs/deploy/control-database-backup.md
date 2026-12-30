@@ -54,7 +54,9 @@ leave a `.partial.*` directory: delete it, it holds account data.
 
 The second script restores the roles and then the database into a container with
 no network and no published port, compares the result with the manifest, and
-removes the container and its volume. If the database does not restore, the
+removes the container and its volume. It refuses a Docker daemon on another
+machine, for example one that `DOCKER_HOST` or `minikube docker-env` selects,
+because the restored copy holds account data. If the database does not restore, the
 Postgres error is kept in `restore-error.log` inside the backup directory,
 because it can quote account data. If the script is killed so that it cannot
 clean up, look for a `control-db-verify-*` container and remove it with

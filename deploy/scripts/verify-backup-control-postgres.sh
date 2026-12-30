@@ -38,6 +38,14 @@ database="$(manifest database)"
 superuser="$(manifest superuser)"
 server_version="$(manifest server_version)"
 command -v docker >/dev/null 2>&1 || die 'docker is required'
+# The restored copy holds account data, so it stays on this machine. The client
+# answers for DOCKER_HOST, DOCKER_CONTEXT and the selected context alike.
+daemon="$(docker context inspect --format '{{.Endpoints.docker.Host}}')" ||
+  die 'cannot tell whether the docker daemon is on this machine; nothing was restored'
+case "$daemon" in
+  unix://* | npipe://*) ;;
+  *) die "the docker daemon is not on this machine ($daemon); nothing was restored. Unset DOCKER_HOST and DOCKER_CONTEXT, or select a local context with: docker context use default" ;;
+esac
 
 WORK="$(mktemp -d)"
 NAME="control-db-verify-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"

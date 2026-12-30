@@ -456,6 +456,39 @@ paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the GFS block does not work a second time'
   fail 'the GFS roles did not get their login back exactly once'
 pass 'the GFS block of the restore guide works again after a rollout that timed out'
 
+# ── the verification restores on this machine only ─────────────────────────
+# The real client says where its daemon is; the stub starts nothing.
+mkdir "$TMP/client-bin" "$TMP/docker-config" "$TMP/anywhere"
+cat >"$TMP/client-bin/docker" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$DOCKER_LOG"
+[ "$1" = context ] || { echo "synthetic failure: docker $1" >&2; exit 1; }
+exec "$REAL_DOCKER" "$@"
+STUB
+chmod 755 "$TMP/client-bin/docker"
+DOCKER_CONFIG="$TMP/docker-config" "$REAL_DOCKER" context create elsewhere \
+  --docker host=tcp://192.0.2.1:2376 >/dev/null 2>&1
+echo fixture >"$TMP/anywhere/database.dump"
+echo fixture >"$TMP/anywhere/roles.sql"
+digest="$(source "$ROOT/deploy/scripts/lib/control-db-backup.sh" && sha256_of "$TMP/anywhere/roles.sql")"
+printf '%s\n' "dump_sha256=$digest" "roles_sha256=$digest" database=profiles superuser=fixture_admin \
+  server_version=16.0 >"$TMP/anywhere/manifest.txt"
+verify_from() { # <variable=value that selects the daemon>
+  : >"$TMP/anywhere.docker"
+  ! env -u DOCKER_HOST -u DOCKER_CONTEXT PATH="$TMP/client-bin:$PATH" DOCKER_LOG="$TMP/anywhere.docker" \
+    DOCKER_CONFIG="$TMP/docker-config" "$1" "$BASH" "$VERIFY" --backup-dir "$TMP/anywhere" >"$TMP/out" 2>&1 ||
+    fail "$1: the verification reported success without a database"
+}
+for daemon in DOCKER_HOST=tcp://192.0.2.1:2376 DOCKER_HOST=ssh://build.example.test \
+  DOCKER_CONTEXT=elsewhere DOCKER_CONTEXT=no-such-context; do
+  verify_from "$daemon"
+  ! grep -qv '^context ' "$TMP/anywhere.docker" || fail "$daemon: a daemon that is not local was used"
+  grep -q 'ERROR: .*on this machine' "$TMP/out" || fail "$daemon: the refusal does not say why"
+done
+verify_from "DOCKER_HOST=unix://$TMP/fixture.sock"
+grep -q '^run ' "$TMP/anywhere.docker" || fail 'a local daemon is refused'
+pass 'the verification refuses a docker daemon that is not on this machine'
+
 # ── source database ────────────────────────────────────────────────────────
 "$REAL_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$REAL_DOCKER" pull -q "$IMAGE" >/dev/null
 start_source() { # <name> <superuser> <database>
