@@ -18,6 +18,7 @@ import {
 } from '../gfsDesktopOperatorLinkService.js'
 import {
   endAcceptedInvitationsInTransaction,
+  endInvitationsToFormerAddressInTransaction,
   endMemberGrantsInTransaction,
   endMemberRequestsInTransaction,
   lockMemberAccessWriters,
@@ -354,6 +355,10 @@ export async function getAdminUserContext(userId: string) {
   }
 }
 
+/**
+ * Saves the address, the name and the channels of a member. A new address
+ * revokes the open invitations to the former one.
+ */
 export async function updateAdminUserContext(
   userId: string,
   email: string,
@@ -370,18 +375,22 @@ export async function updateAdminUserContext(
   const nextName = hasName ? normalizedName || null : null
 
   return withTransaction(async db => {
-    const userResult = await db.query(
+    const before = await db.query(`SELECT email FROM users WHERE id = $1 FOR UPDATE`, [userId])
+    const formerEmail = (before.rows[0] as { email: string } | undefined)?.email
+    if (formerEmail === undefined) return null
+
+    await db.query(
       `UPDATE users
           SET email = $2,
               email_set_at = CASE WHEN email IS DISTINCT FROM $2 THEN now() ELSE email_set_at END,
               name = CASE WHEN $3 THEN $4 ELSE name END,
               updated_at = NOW()
-        WHERE id = $1
-    RETURNING id`,
+        WHERE id = $1`,
       [userId, normalizedEmail, hasName, nextName]
     )
-    if ((userResult.rowCount ?? 0) === 0) {
-      return null
+    const formerAddress = formerEmail.trim().toLowerCase()
+    if (formerAddress !== normalizedEmail) {
+      await endInvitationsToFormerAddressInTransaction(db, formerAddress)
     }
 
     await db.query(

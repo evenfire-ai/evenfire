@@ -659,10 +659,10 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
   }
 
   const teams = await loadInvitationTeams(pool, acceptedInvitation.id, acceptedInvitation)
-  const fallbackName = acceptedInvitation.email.split('@')[0] || acceptedInvitation.email
+  const fallbackName = user.email.split('@')[0] || user.email
   const created = await createInvitationForTeams({
     inviteeName: acceptedInvitation.invitee_name || fallbackName,
-    email: acceptedInvitation.email,
+    email: user.email,
     teamAssignments: teams.map(team => ({ teamId: team.team_id, role: team.role })),
     fallbackRole: acceptedInvitation.role,
   })

@@ -23,7 +23,7 @@ import {
   softDeleteMember,
 } from '../src/services/directory/membership.js'
 import { requestProfilePasswordReset } from '../src/services/directory/passwordResetInvitations.js'
-import { retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
 import { setWorkflowGrants } from '../src/services/directory/workflowGrants.js'
 import { runWithAdministrativeRequestContext } from '../src/services/tracing/adminOperationContext.js'
 import {
@@ -729,6 +729,90 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       teamId,
     ])
     expect(members.rows).toEqual([])
+  })
+
+  describe('when an administrator changes the address of a member', () => {
+    const open = [
+      { purpose: 'member_invitation', status: 'pending' },
+      { purpose: 'member_invitation', status: 'draft' },
+      { purpose: 'password_reset', status: 'pending' },
+      { purpose: 'password_reset', status: 'draft' },
+    ] as const
+    const kept = [
+      { purpose: 'admin_desktop_access', status: 'pending' },
+      { purpose: 'member_invitation', status: 'accepted' },
+    ] as const
+    const states = async (ids: string[]) =>
+      (
+        await testPool.query<{ status: string }>(
+          `SELECT status FROM invitations
+            WHERE id = ANY($1::uuid[]) ORDER BY array_position($1::uuid[], id)`,
+          [ids]
+        )
+      ).rows.map(row => row.status)
+    const inviteAll = async (
+      email: string,
+      invitations: ReadonlyArray<(typeof open | typeof kept)[number]>
+    ) => {
+      const teamId = await fixture.seedTeam('address-team')
+      const ids: string[] = []
+      for (const invitation of invitations) {
+        ids.push(await fixture.invite(email, { ...invitation, teamId }))
+      }
+      return ids
+    }
+    const changeAddress = async (user: FixtureUser, email: string) => {
+      await updateAdminUserContext(user.id, email, 'Changed name', [])
+      const { users } = await fixture.snapshot(user)
+      return { email: users[0]!.email, name: users[0]!.name }
+    }
+
+    it('revokes the open invitations to the old address', async () => {
+      const member = await fixture.seedUser('address', 'deleted')
+      const other = await fixture.seedUser('address-other', 'deleted')
+      const address = `address-new-${member.id}@fixture.test`
+      const invited = `Address-${member.id}@FIXTURE.test`
+      const revoked = await inviteAll(invited, open)
+      const others = [
+        ...(await inviteAll(invited, kept)),
+        ...(await inviteAll(other.email, open)),
+        ...(await inviteAll(address, open)),
+      ]
+      const before = await states(others)
+      await testPool.query(`UPDATE users SET email = upper(email) WHERE id = $1::uuid`, [member.id])
+
+      expect(await changeAddress(member, address)).toEqual({ email: address, name: 'Changed name' })
+
+      expect(await states(revoked)).toEqual(open.map(() => 'revoked'))
+      expect(await states(others)).toEqual(before)
+      expect(await acceptInvitationById([], member.email, revoked[0]!)).toEqual({
+        error: 'not_pending',
+      })
+    })
+
+    it('keeps them when the address differs only in capitals and outer spaces', async () => {
+      const member = await fixture.seedUser('address-same', 'deleted')
+      const stored = ` ${member.email.toUpperCase()} `
+      await testPool.query(`UPDATE users SET email = $2 WHERE id = $1::uuid`, [member.id, stored])
+      const invitations = await inviteAll(member.email, open)
+
+      expect(await changeAddress(member, `  ${member.email.toUpperCase()}`)).toEqual({
+        email: member.email,
+        name: 'Changed name',
+      })
+
+      expect(await states(invitations)).toEqual(open.map(({ status }) => status))
+    })
+
+    it('keeps them when the change fails', async () => {
+      const member = await fixture.seedUser('address-taken', 'deleted')
+      const other = await fixture.seedUser('address-owner', 'deleted')
+      const invitations = await inviteAll(member.email, open)
+
+      await expect(changeAddress(member, other.email)).rejects.toMatchObject({ code: '23505' })
+
+      expect(await states(invitations)).toEqual(open.map(({ status }) => status))
+    })
   })
 
   it('ends every access of the inviter in a hand-over, after their teams were copied', async () => {

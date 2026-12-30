@@ -140,10 +140,17 @@ export async function lockMemberAccessWriters(db: DbClient, userId: string): Pro
 }
 
 /**
- * Cancels the approval requests addressed to the member and revokes the
- * `member_invitation` and `password_reset` invitations to their address that
- * could still be accepted. An `admin_desktop_access` invitation stays: it
- * belongs to a Control Admin invitation, which revokes it (adminAuthService).
+ * SQL condition on `invitations`: one that could still be accepted and that ends
+ * when its address stops being the member's, by a removal or by a new address.
+ * An `admin_desktop_access` invitation stays: it belongs to a Control Admin
+ * invitation, which revokes it (adminAuthService).
+ */
+const OPEN_MEMBER_INVITATION = `invitations.status IN ('draft', 'pending')
+        AND invitations.purpose IN ('member_invitation', 'password_reset')`
+
+/**
+ * Cancels the approval requests addressed to the member and revokes the open
+ * invitations to their address ({@link OPEN_MEMBER_INVITATION}).
  *
  * The caller holds the member's `users` row `FOR UPDATE`.
  */
@@ -177,9 +184,26 @@ export async function endMemberRequestsInTransaction(db: DbClient, userId: strin
        FROM users member
       WHERE member.id = $1::uuid
         AND lower(member.email) = lower(invitations.email)
-        AND invitations.status IN ('draft', 'pending')
-        AND invitations.purpose IN ('member_invitation', 'password_reset')`,
+        AND ${OPEN_MEMBER_INVITATION}`,
     [userId]
+  )
+}
+
+/**
+ * Revokes the open invitations ({@link OPEN_MEMBER_INVITATION}) to an address
+ * that a member had until this transaction. `address` is trimmed and in lower
+ * case. The caller holds the member's `users` row `FOR UPDATE`.
+ */
+export async function endInvitationsToFormerAddressInTransaction(
+  db: DbClient,
+  address: string
+): Promise<void> {
+  await db.query(
+    `UPDATE invitations
+        SET status = 'revoked'
+      WHERE lower(email) = $1
+        AND ${OPEN_MEMBER_INVITATION}`,
+    [address]
   )
 }
 

@@ -92,6 +92,10 @@ cannot talk to an agent in Slack, Teams or Telegram either.
 Pending member invitations appear on the Members tab, where you can resend or
 cancel them. Member invitations expire after **7 days**.
 
+When you change the email address of a member, the open member and password
+reset invitations to the old address are revoked, so invite the person again at
+the new address if they still need an invitation.
+
 ### Invitations need a registration service
 
 Invitation emails are not sent by control-api itself. control-api hands them

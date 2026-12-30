@@ -15,7 +15,7 @@ import {
   deleteManagedUserForUser,
 } from '../src/services/directory/membership.js'
 import { adminDeleteTeam } from '../src/services/directory/teams.js'
-import { retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
 import {
   listWorkflowGrants,
   setWorkflowGrants,
@@ -366,6 +366,34 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
         [other.id]
       )
     })
+  })
+
+  it('revokes the invitations to each former address when two administrators change it at once', async () => {
+    const member = await fixture.seedUser('address-race', 'deleted')
+    const second = `second-${member.email}`
+    const third = `third-${member.email}`
+    const invitations = await Promise.all(
+      [member.email, second, third].map(address =>
+        fixture.invite(address, { purpose: 'member_invitation' })
+      )
+    )
+    const change = (address: string) => () =>
+      updateAdminUserContext(member.id, address, undefined, [])
+
+    const changes = await inOrder(
+      client => lockRow(client, 'invitations', 'id = $1::uuid', [invitations[0]]),
+      change(second),
+      change(third)
+    )
+
+    changes.forEach(valueOf)
+    expect((await fixture.snapshot(member)).users).toMatchObject([{ email: third }])
+    const { rows } = await testPool.query<{ status: string }>(
+      `SELECT status FROM invitations
+        WHERE id = ANY($1::uuid[]) ORDER BY array_position($1::uuid[], id)`,
+      [invitations]
+    )
+    expect(rows.map(row => row.status)).toEqual(['revoked', 'revoked', 'pending'])
   })
 
   describe.each(['retired', 'deleted'] as const)('when the row ends %s', outcome => {
