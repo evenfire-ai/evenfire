@@ -52,6 +52,8 @@ const forms: Array<[string, string, () => Promise<unknown>]> = [
 const allForms: typeof forms = [...forms, ['setting an invited password', INVITED, invitedPassword]]
 
 let sent: string[]
+/** The session contract each route asked for. */
+let contracts: Record<string, string | null>
 /** What waits for the test to answer it, by route. */
 let waiting: Record<string, (answer: Answer) => void>
 let answers: Record<string, Answer | 'wait'>
@@ -62,6 +64,7 @@ beforeEach(async () => {
   resetBrowser()
   setGlobalAuthErrorHandler(() => undefined)
   sent = []
+  contracts = {}
   waiting = {}
   answers = {
     'GET /me': edge('me'),
@@ -74,6 +77,7 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const route = `${init.method} ${input.replace('/external-rest-api/api/v1', '')}`
     sent.push(route)
+    contracts[route] = new Headers(init.headers).get('x-evenfire-session-contract')
     const answer = answers[route]!
     if (answer !== 'wait') return toResponse(answer)
     return new Promise<Response>((done, fail) => {
@@ -89,6 +93,22 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   locks.remove()
+})
+
+it('only what may issue a session asks for one that can renew', async () => {
+  await login()
+  await accept()
+  await invitedPassword()
+  await reset()
+  await logoutProfileUI()
+  expect(contracts).toEqual({
+    'GET /me': null,
+    [LOGIN]: 'v2',
+    [ACCEPT]: 'v2',
+    [INVITED]: 'v2',
+    [RESET]: null,
+    [LOGOUT]: null,
+  })
 })
 
 describe('a form that changes the session', () => {

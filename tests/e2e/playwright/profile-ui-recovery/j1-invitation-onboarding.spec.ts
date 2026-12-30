@@ -97,13 +97,15 @@ test('J1 invitation onboarding ends in guided sign-in and a real login', async (
     const response = await fetch('/external-rest-api/api/v1/me')
     return { status: response.status, body: await response.json() }
   })
+  // The account joined a team, and its session names none: that is the kind that can renew.
   expect(identity).toMatchObject({
     status: 200,
     body: {
       id: ONBOARDING_MEMBER.id,
       email: ONBOARDING_MEMBER.email,
-      teamId: ONBOARDING_MEMBER.teamId,
-      role: 'member',
+      teamId: null,
+      teamName: null,
+      role: null,
     },
   })
 })

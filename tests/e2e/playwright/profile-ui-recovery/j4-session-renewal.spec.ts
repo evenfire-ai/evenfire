@@ -13,9 +13,6 @@ import {
   signInThroughUi,
 } from './journeys'
 
-// Profile UI does not ask for the renewable session yet, so the browser adds the header for it.
-test.use({ extraHTTPHeaders: { 'x-evenfire-session-contract': 'v2' } })
-
 test.afterEach(async ({ page }) => {
   await releaseRenewals(page)
 })

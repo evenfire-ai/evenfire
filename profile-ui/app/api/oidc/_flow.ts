@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { isIP } from 'node:net'
+import { SESSION_CONTRACT_HEADERS } from '../../constants/api'
 import {
   OIDC_SIGNED_IN_MARKER_COOKIE,
   OIDC_SIGNED_IN_MARKER_MAX_AGE_SECONDS,
@@ -364,7 +365,8 @@ export async function postOidcProfileFlow<T>(
  * to the browser unchanged, so the token never passes through a response body. A refusal
  * carries one of the listed reasons and never a session. A Desktop attempt's answer carries a
  * one-time code and the edge's environment instead of a session; each outcome is read field by
- * field, and any other key in the answer is ignored.
+ * field, and any other key in the answer is ignored. The session contract is asked for in both
+ * cases: Control API ignores it for a Desktop attempt, whose session Desktop asks for later.
  */
 export async function completeOidcProfileFlow(
   body: Record<string, unknown>,
@@ -376,7 +378,11 @@ export async function completeOidcProfileFlow(
     reason?: unknown
     code?: unknown
     environment?: unknown
-  }>('/oidc/profile-flow/complete', { method: 'POST', body: JSON.stringify(body) }, request)
+  }>(
+    '/oidc/profile-flow/complete',
+    { method: 'POST', body: JSON.stringify(body), headers: SESSION_CONTRACT_HEADERS },
+    request
+  )
   if (
     result?.outcome === 'identity_proof_verified' &&
     result.memberAuthenticationActivated !== true

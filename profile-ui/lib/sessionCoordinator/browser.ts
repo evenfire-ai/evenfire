@@ -1,4 +1,4 @@
-import { EXTERNAL_REST_API_BASE_URL } from '../../app/constants/api'
+import { EXTERNAL_REST_API_BASE_URL, SESSION_CONTRACT_HEADERS } from '../../app/constants/api'
 import { reloadPage } from '../reloadPage'
 import type { SessionDeps, SessionStorage, SessionUser } from './types'
 
@@ -31,7 +31,7 @@ export function browserSessionDeps(page: {
         return () => clearTimeout(timer)
       },
     },
-    issuanceHeaders: {},
+    issuanceHeaders: SESSION_CONTRACT_HEADERS,
     accountSwitch: { reload: reloadPage, announce: page.onAccountSwitched },
     onSessionEnded: page.onSessionEnded,
   }

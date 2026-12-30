@@ -53,6 +53,8 @@ export async function startExternalEdge(controlApiBaseUrl: string, serviceToken:
   }
 
   return {
+    /** Where it listens, for a client that writes the whole path. */
+    origin: new URL(base).origin,
     send,
     /** An origin the edge takes from a browser. */
     browserOrigin: config.corsOrigin === '*' ? base : config.corsOrigin[0]!,
