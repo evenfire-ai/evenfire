@@ -20,7 +20,8 @@ import { workflowUserGrantsLockKey } from './workflowGrants.js'
  *
  * 1. `lockMemberAccessWriters`, before it locks the member's `users` row
  * 2. `endMemberRequestsInTransaction`, under that row lock
- * 3. `endMemberGrantsInTransaction`, under that row lock
+ * 3. `endAcceptedInvitationsInTransaction`, only when the row is deleted
+ * 4. `endMemberGrantsInTransaction`, under that row lock
  *
  * Lock order: approval requests, sign-in codes, the locks of the replace-set
  * writers, the `users` row, channel identities and medium accounts, teams,
@@ -173,6 +174,34 @@ export async function endMemberRequestsInTransaction(db: DbClient, userId: strin
         AND lower(member.email) = lower(invitations.email)
         AND invitations.status IN ('draft', 'pending')
         AND invitations.purpose IN ('member_invitation', 'password_reset')`,
+    [userId]
+  )
+}
+
+/**
+ * Revokes the accepted `member_invitation` invitations of an account that is
+ * about to be deleted: an accepted invitation stands for the membership of its
+ * account and ends with it. `accepted_at` stays. A retired account keeps them,
+ * because every use of one checks the lifecycle of the account.
+ */
+export async function endAcceptedInvitationsInTransaction(
+  db: DbClient,
+  userId: string
+): Promise<void> {
+  await db.query(
+    `UPDATE invitations
+        SET status = 'revoked'
+       FROM users member
+      WHERE member.id = $1::uuid
+        AND invitations.status = 'accepted'
+        AND invitations.purpose = 'member_invitation'
+        AND (
+          invitations.accepted_user_id = member.id
+          OR (
+            invitations.accepted_user_id IS NULL
+            AND lower(invitations.email) = lower(member.email)
+          )
+        )`,
     [userId]
   )
 }

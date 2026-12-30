@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => {
     retireParentInTransaction: vi.fn(),
     lockMemberAccessWriters: vi.fn(),
     endMemberRequestsInTransaction: vi.fn(),
+    endAcceptedInvitationsInTransaction: vi.fn(),
     endMemberGrantsInTransaction: vi.fn(),
     revokeAllUserSessions: vi.fn(),
   }
@@ -50,6 +51,7 @@ vi.mock('../src/services/gfsDesktopOperatorLinkService.js', () => {
 vi.mock('../src/services/directory/memberAccessEnd.js', () => ({
   lockMemberAccessWriters: mocks.lockMemberAccessWriters,
   endMemberRequestsInTransaction: mocks.endMemberRequestsInTransaction,
+  endAcceptedInvitationsInTransaction: mocks.endAcceptedInvitationsInTransaction,
   endMemberGrantsInTransaction: mocks.endMemberGrantsInTransaction,
 }))
 
@@ -60,6 +62,7 @@ vi.mock('../src/services/auth/userSessionService.js', () => ({
 const accessEnd = [
   mocks.lockMemberAccessWriters,
   mocks.endMemberRequestsInTransaction,
+  mocks.endAcceptedInvitationsInTransaction,
   mocks.endMemberGrantsInTransaction,
 ]
 
@@ -213,6 +216,7 @@ describe('retireDesktopUser', () => {
       orderOf(mocks.txQuery, 9), // the completion
     ])
     expect(String(mocks.txQuery.mock.calls[9]?.[0])).toContain("outcome = 'retired'")
+    expect(mocks.endAcceptedInvitationsInTransaction).not.toHaveBeenCalled()
   })
 
   it('keeps a platform-user actor distinct from a Control Admin', async () => {
@@ -367,6 +371,7 @@ describe('retireDesktopUser', () => {
       orderOf(mocks.txQuery, 1), // the user FOR UPDATE
       orderOf(mocks.txQuery, 7), // the last statement for approval media
       orderOf(mocks.endMemberRequestsInTransaction),
+      orderOf(mocks.endAcceptedInvitationsInTransaction),
       orderOf(mocks.endMemberGrantsInTransaction),
       orderOf(mocks.txQuery, 8), // the DELETE
     ])

@@ -1794,9 +1794,9 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const MEMBER_PASSWORD = 'recreated-member-password-fixture'
 
     /**
-     * What every removal made while member sign-in was off leaves behind: the
-     * member accepted an admin invitation to a team, then was hard-deleted, so
-     * the membership is gone and the invitation stays accepted with no user.
+     * An accepted admin invitation to a team that names no user, for an address
+     * without an account. The removal revokes the invitation; the fixture sets it
+     * back to accepted, so that the rules for the later account decide.
      */
     async function orphanedAdminInvitation(label: string) {
       const email = `${uniqueLabel(label)}@entra.fixture.test`
@@ -1820,9 +1820,12 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(removal).toMatchObject({ id: formerUserId, outcome: 'deleted' })
       expect(await userCount(email)).toBe(0)
       expect(await invitationState(invitation.id)).toEqual({
-        status: 'accepted',
+        status: 'revoked',
         accepted_user_id: null,
       })
+      await testPool.query(`UPDATE invitations SET status = 'accepted' WHERE id = $1`, [
+        invitation.id,
+      ])
       expect(await teamRows(teamId)).toEqual([])
       return { email, teamId, invitationId: invitation.id }
     }

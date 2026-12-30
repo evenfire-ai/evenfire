@@ -631,9 +631,8 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
   if (user.password_hash) {
     return { error: 'password_already_set' as const }
   }
-  // An OIDC-linked account may have been created for the address of a
-  // removed member, whose accepted invitations still match it by email.
-  // Copying one would hand it that member's teams and roles (see hasOidcLink).
+  // An OIDC-linked account gets no invitation from accepted ones that match it
+  // by email only (see hasOidcLink).
   if (await hasOidcLink(pool, user.id)) {
     return { error: 'oidc_linked' as const }
   }

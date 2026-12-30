@@ -17,6 +17,7 @@ import {
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
 import {
+  endAcceptedInvitationsInTransaction,
   endMemberGrantsInTransaction,
   endMemberRequestsInTransaction,
   lockMemberAccessWriters,
@@ -675,6 +676,7 @@ export async function retireDesktopUser(
     await endMemberRequestsInTransaction(db, targetUserId)
 
     if (!hasLinkHistory && options.retainWithoutLinkHistory !== true && !memberSignInConfigured()) {
+      await endAcceptedInvitationsInTransaction(db, targetUserId)
       await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
       const deleted = await db.query(
         `DELETE FROM users

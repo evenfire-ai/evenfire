@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Request, Response } from 'express'
+import bcrypt from 'bcryptjs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import { initDb, pool } from '../src/db.js'
@@ -15,11 +16,13 @@ import { issueExternalUserSession } from '../src/services/auth/externalSessionIs
 import { redeemDesktopSignInCode } from '../src/services/auth/oidcDesktopSignInRedeem.js'
 import { setUserAgents } from '../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
+import { passwordLoginData } from '../src/services/directory/login.js'
 import {
   acceptInvitationById,
   deleteManagedUserForUser,
   softDeleteMember,
 } from '../src/services/directory/membership.js'
+import { requestProfilePasswordReset } from '../src/services/directory/passwordResetInvitations.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import { setWorkflowGrants } from '../src/services/directory/workflowGrants.js'
 import { runWithAdministrativeRequestContext } from '../src/services/tracing/adminOperationContext.js'
@@ -208,7 +211,7 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       [member.invitations.draft]: 'revoked',
       [member.invitations.reset]: 'revoked',
       [member.invitations.adminDesktop]: 'pending',
-      [member.invitations.accepted]: 'accepted',
+      [member.invitations.accepted]: outcome === 'deleted' ? 'revoked' : 'accepted',
     })
 
     if (outcome === 'deleted') {
@@ -630,6 +633,102 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       await fixture.addMembership(teams.admin, manager.id, 'admin')
       expect(await remove()).toMatchObject({ deleted: { ok: true } })
     })
+  })
+
+  it('ends an accepted invitation with the account', async () => {
+    const teamId = await fixture.seedTeam('accepted-team')
+    const other = await fixture.seedUser('accepted-other', 'deleted')
+    const email = `accepted-${randomUUID()}@fixture.test`
+    const invitationId = await fixture.invite(email, { purpose: 'member_invitation', teamId })
+    const accepted = await acceptInvitationById([], email, invitationId)
+    if ('error' in accepted) throw new Error(String(accepted.error))
+    const { userId } = accepted.data
+    const acceptedInvitation = (input: Partial<Parameters<typeof fixture.invite>[1]>) =>
+      fixture.invite(email, { purpose: 'member_invitation', status: 'accepted', teamId, ...input })
+    const ofAnother = await acceptedInvitation({ acceptedUserId: other.id })
+    const adminDesktop = await acceptedInvitation({
+      purpose: 'admin_desktop_access',
+      acceptedUserId: userId,
+      teamId: null,
+    })
+    const formerAddress = await fixture.invite(`former-${email}`, {
+      purpose: 'member_invitation',
+      status: 'accepted',
+      teamId,
+      acceptedUserId: userId,
+    })
+    const password = 'accepted-invitation-fixture'
+    const passwordHash = await bcrypt.hash(password, 12)
+    const signIn = async () => {
+      await testPool.query('DELETE FROM password_verification_pace')
+      return passwordLoginData({ email, password })
+    }
+    const invitations = async (ids: string[]) =>
+      (
+        await testPool.query<{ id: string; status: string; accepted_at: Date | null }>(
+          `SELECT id, status, accepted_at FROM invitations WHERE id = ANY($1::uuid[])`,
+          [ids]
+        )
+      ).rows
+
+    // While the account exists, the invitation still answers for its membership.
+    await testPool.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
+      userId,
+      passwordHash,
+    ])
+    await testPool.query(`DELETE FROM team_members WHERE user_id = $1`, [userId])
+    expect(await signIn()).toMatchObject({ user: { id: userId }, membership: { team_id: teamId } })
+    expect(await acceptInvitationById([], email, invitationId)).toMatchObject({
+      data: { userId, replay: true },
+    })
+
+    // Added after the sign-in, which claims the ones that name no account.
+    const withoutAccount = await acceptedInvitation({})
+    const ids = [invitationId, withoutAccount, ofAnother, adminDesktop, formerAddress]
+    const before = await invitations(ids)
+    expect(before.map(row => row.status)).toEqual(ids.map(() => 'accepted'))
+
+    expect(await removeByAdministrator(userId)).toMatchObject({ outcome: 'deleted' })
+
+    const after = await invitations(ids)
+    expect(Object.fromEntries(after.map(row => [row.id, row.status]))).toEqual({
+      [invitationId]: 'revoked',
+      [withoutAccount]: 'revoked',
+      [ofAnother]: 'accepted',
+      [adminDesktop]: 'accepted',
+      [formerAddress]: 'revoked',
+    })
+    const acceptedAt = (rows: typeof after) =>
+      rows.find(row => row.id === invitationId)?.accepted_at
+    expect(acceptedAt(after)).toEqual(acceptedAt(before))
+    expect(acceptedAt(after)).toBeInstanceOf(Date)
+
+    expect(await acceptInvitationById([], email, invitationId)).toEqual({ error: 'not_pending' })
+    const accounts = () => testPool.query(`SELECT id FROM users WHERE email = $1`, [email])
+    expect((await accounts()).rows).toEqual([])
+    expect(await requestProfilePasswordReset(email)).toEqual({ requested: true })
+    const resets = await testPool.query(
+      `SELECT id FROM invitations WHERE email = $1 AND purpose = 'password_reset'`,
+      [email]
+    )
+    expect(resets.rows).toEqual([])
+
+    // A new account for the address starts without the teams of the old one.
+    await testPool.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [ofAnother])
+    await testPool.query(`INSERT INTO users (email, password_hash) VALUES ($1, $2)`, [
+      email,
+      passwordHash,
+    ])
+    const newAccount = (await accounts()).rows[0].id
+    expect(newAccount).not.toBe(userId)
+    expect(await signIn()).toMatchObject({
+      user: { id: newAccount },
+      membership: { team_id: null },
+    })
+    const members = await testPool.query(`SELECT user_id FROM team_members WHERE team_id = $1`, [
+      teamId,
+    ])
+    expect(members.rows).toEqual([])
   })
 
   it('ends every access of the inviter in a hand-over, after their teams were copied', async () => {
