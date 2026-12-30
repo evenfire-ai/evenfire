@@ -780,9 +780,9 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    first, then check again.
 
    **Going back to a release below a recorded floor is not supported.** The
-   floor is the ConfigMap `control-api-release-floor` in `control-plane`. No
-   command clears it, and a restored backup from before the floor still needs
-   the newer release.
+   floor is the ConfigMap `control-api-release-floor` in `control-plane`. Do not
+   delete it to get an older release through. A restored backup from before the
+   floor still needs the newer release.
 
    **A damaged floor** refuses every release with `target_unreadable`, the right one
    too: its `requiredCapabilities` is empty or malformed. Put the recorded value

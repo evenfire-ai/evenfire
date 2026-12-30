@@ -334,6 +334,7 @@ volume](#go-back-to-the-old-volume).
    ```bash
    {
      : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     CLAIM_FREE=no
      OWN_PLACE=no
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      kubectl --context "$KCTX" get pv -o json | ruby -rjson -e '
@@ -413,10 +414,12 @@ volume](#go-back-to-the-old-volume).
    {
      : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+     DB_RESTORED=no
      if [ -n "$PV" ] && [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
        pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
        pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error && echo restore-complete' \
          <"$BACKUP/database.dump" | grep -Fxq restore-complete; then
+       DB_RESTORED=$ROLES_RESTORED
        echo "OK: the database is restored."
      else
        echo "STOP: the database is NOT restored. Do not go on to step 4. Volume $PV, roles restored: $ROLES_RESTORED"
@@ -432,25 +435,29 @@ volume](#go-back-to-the-old-volume).
 
    ```bash
    {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      KEYS='^(newest_migration|users_rows|control_admin_users_rows|schema_migrations_rows)='
      WANTED=$(grep -E "$KEYS" "$BACKUP/manifest.txt" | sort)
      FOUND=$(bash -c '. deploy/scripts/lib/control-db-backup.sh && printf "%s\n" "$FACTS_SQL"' |
        pg 'psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' | sort)
      if [ -z "$WANTED" ] || [ -z "$FOUND" ]; then
        echo "STOP: not read. Is this the root of the checkout?"
-     elif [ "$FOUND" = "$WANTED" ]; then
+     elif [ "$FOUND" != "$WANTED" ]; then
+       printf 'STOP: they differ.\nManifest:\n%s\nDatabase:\n%s\n' "$WANTED" "$FOUND"
+     elif [ "$DB_RESTORED" != "yes $KCTX/$NS/$PV" ]; then
+       echo "STOP: they match, but the block before did not end with OK."
+     else
        ROLES_RESTORED=no
        echo "OK: the database matches the manifest."
-     else
-       printf 'STOP: they differ.\nManifest:\n%s\nDatabase:\n%s\n' "$WANTED" "$FOUND"
      fi
    }
    ```
 
    Go on only after `OK`. From then on the block before this one does nothing any more,
    so it cannot drop the restored database. After `STOP: not read`, repair what the
-   errors name and run this block again. If they differ, run the block before it. If the
-   database still differs, [go back to the old volume](#go-back-to-the-old-volume).
+   errors name and run this block again. After any other `STOP`, run the block before it.
+   If the database still differs, [go back to the old volume](#go-back-to-the-old-volume).
 
 4. If the release that is deployed is newer than the backup, meaning it has
    migrations after the manifest's `newest_migration`, apply them now with
@@ -528,10 +535,10 @@ restore is only there.
      grep -E "^NAME|  *${NS:?set it as in step 1}  *control-postgres-data *$"
    ```
 
-   Postgres uses the one that is `Bound`. The old volume has the name you wrote down
-   in step 2 and is `Released`, or `Available` after a try that stopped. If you ran
-   step 2 more than once, it is the name from the first time. If you cannot tell which
-   one it is, stop here: so far nothing has changed.
+   The old volume has the name you wrote down in step 2. If you ran step 2 more than
+   once, it is the name from the first time. It is `Released`. If you have tried to go
+   back before, it can also be `Available` or already `Bound`: go on all the same. If you
+   cannot tell which one it is, stop here: so far nothing has changed.
 
    ```bash
    GO_BACK_PV='<name of the old volume>'
