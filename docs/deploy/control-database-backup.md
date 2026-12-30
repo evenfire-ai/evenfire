@@ -407,22 +407,27 @@ volume](#go-back-to-the-old-volume).
      ERRORS=
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
-     if [ -n "$PV" ] && [ "$TABLES" = 0 ] && ROLES_RESTORED=no &&
-       kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite; then
+     if [ "${ROLES_RESTORED#* }" = "$KCTX/$NS/$PV" ]; then
+       echo "OK: already restored."
+     elif [ "${PV:+$TABLES}" = 0 ] &&
+       kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite &&
        ERRORS=$({ cat "$BACKUP/roles.sql" && printf '\n\\warn roles-complete\n'; } |
-         pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
-         sed -E 's/^psql:[^ ]* //; /^(NOTICE|WARNING):|^$/d' |
-         grep -Fxv "ERROR:  role \"$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")\" already exists")
-       [ "$ERRORS" = roles-complete ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
-     fi
-     [ "${ROLES_RESTORED#* }" = "$KCTX/$NS/$PV" ] && echo "OK: the roles are restored." ||
+         pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres 2>&1 >/dev/null' |
+         grep -Ev '^(NOTICE|WARNING):|^$' |
+         grep -Fxv "ERROR:  role \"$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")\" already exists") &&
+       [ "$ERRORS" = roles-complete ]; then
+       ROLES_RESTORED="yes $KCTX/$NS/$PV"
+       echo "OK: the roles are restored."
+     else
        echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS"
+     fi
    }
    ```
 
-   Go on only after `OK`. After `STOP`, repair what the errors name and run the block
-   again. If it stops because there are tables or other roles, or no database at all, the
-   volume is not empty. Look at its name in the line:
+   Go on only after `OK`. If you paste the block again on the same volume, it only says
+   that they are already restored, and changes nothing. After `STOP`, repair what the
+   errors name and run the block again. If it stops because there are tables or other
+   roles, or no database at all, the volume is not empty. Look at its name in the line:
    - It is the old volume, or a try before this one has used it: give Postgres an empty
      volume again, with step 2 from its first block, and repeat this step.
    - It is a new volume that no try has used: it is the old directory under another name.
