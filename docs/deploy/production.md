@@ -98,6 +98,219 @@ in-cluster Deployment:
   `postgres:postgres` credentials. The Secret-sourced env var above takes
   precedence, but do not leave the default credentials in place.
 
+### Serve with the restricted logins
+
+The migrations connect as the Postgres owner. control-api and workflow-recipes
+do not need that login: `provision-control-api-runtime-roles.sh` gives them
+`control_api_runtime` and `workflow_recipes_runtime`, which can read and write
+rows but cannot change the schema or the audit triggers.
+
+With `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` set to `"true"`, both services
+refuse to start when their login is a superuser, owns `public.users` or has the
+rights of its owner, and when they cannot find that out. Base leaves it unset,
+and then they only log a warning. `"false"` means the same as unset. Any other
+value, such as `"yes"`, stops the start.
+
+The check looks at nothing else. It does not see:
+
+- other rights of the login, such as `CREATEROLE`, `REPLICATION`, `BYPASSRLS`
+  or a membership in a `pg_*` role;
+- the separate connections that control-api opens when you set
+  `TRACING_INGEST_PG_CONNECTION_STRING` or `TRACING_READ_PG_CONNECTION_STRING`.
+  Base sets neither. If you do, use a restricted login there too.
+
+Set the flag in your overlay, once per service:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-api # and the same for workflow-recipes
+  namespace: control-plane
+spec:
+  template:
+    spec:
+      containers:
+        - name: control-api # workflow-recipes
+          env:
+            - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
+              value: "true"
+```
+
+Do not put it in `control-api-config`. The migration Job reads that ConfigMap
+too, and it has to connect as the owner.
+
+**On an installation that already runs, check the logins first.** A service
+that still connects as the owner stops starting when you set the flag. This
+command connects once with the settings of each running service and asks
+Postgres about the login. It changes nothing. It prints role names, `true` or
+`false`, or an error code, and never a password, a host or a connection string:
+
+```bash
+for app in control-api workflow-recipes; do
+  echo "$app"
+  kubectl --context "${KCTX:?set it first}" -n control-plane exec "deployment/$app" -c "$app" -- node -e '
+    process.env.LOG_LEVEL = "silent"
+    const finish = (error, row) => {
+      console.log(JSON.stringify(row || { error: (error && error.code) || "no code" }))
+      process.exit()
+    }
+    process.on("uncaughtException", error => finish(error))
+    const db = require("./dist/db")
+    const settings = db.pool
+      ? db.pool.options
+      : db.createPoolConfig(require("./dist/config").loadConfig().db)
+    const client = new (require("pg").Client)(settings)
+    client.on("error", finish)
+    client.connect()
+      .then(() => client.query(
+        `SELECT session_user, current_user, bool_or(r.rolsuper) AS superuser,
+                bool_or(pg_has_role(r.oid, t.relowner, $1)) AS owner_rights
+           FROM pg_roles r LEFT JOIN pg_class t ON t.oid = to_regclass($2)
+          WHERE r.rolname IN (session_user, current_user)`,
+        ["MEMBER", "public.users"]))
+      .then(result => finish(null, result.rows[0]))'
+done
+```
+
+Both services must answer `"superuser":false` and `"owner_rights":false`:
+
+```text
+control-api
+{"session_user":"control_api_runtime","current_user":"control_api_runtime","superuser":false,"owner_rights":false}
+workflow-recipes
+{"session_user":"workflow_recipes_runtime","current_user":"workflow_recipes_runtime","superuser":false,"owner_rights":false}
+```
+
+`"owner_rights":null` means that this database has no `public.users`. An
+`error` means that the check got no answer about the login. It gives the
+Postgres or network error code; `no code` is usually a timeout.
+
+The answer is about the running pods, and a pod keeps the login that it started
+with. If its Secret changed later, the next pod can use another login. This
+prints only times, and only for the pods of the Deployment, not for the pod of
+the migration Job:
+
+```bash
+for app in control-api workflow-recipes; do
+  echo "$app"
+  kubectl --context "${KCTX:?set it first}" -n control-plane get secret "$app-postgres-runtime" \
+    -o jsonpath='{range .metadata.managedFields[*]}Secret changed {.time}{"\n"}{end}'
+  kubectl --context "$KCTX" -n control-plane get pods -l "app=$app,pod-template-hash" \
+    -o jsonpath='{range .items[*]}Pod started {.status.startTime}{"\n"}{end}'
+done
+```
+
+If a Secret changed after its pod started, restart that Deployment while the
+flag is still unset, and run the login check again.
+
+The logs show the same after an upgrade, while the flag is still unset: a
+service that connects as the owner logs `serving_role_is_owner` once at start.
+
+**To move to the restricted logins**, find out first which database the
+services use. The two scripts of [install step 5](#install-order) work only on
+the in-cluster `control-postgres`. Used with an external database, they can
+leave the services on an empty one.
+
+1. Ask each Secret whether it points to the in-cluster database. This prints
+   only `1` or `0`:
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     for secret in control-api-postgres-runtime workflow-recipes-postgres-runtime trace-maintenance-postgres-runtime; do
+       echo "$secret"
+       kubectl --context "$KCTX" -n control-plane get secret "$secret" -o jsonpath='{.data.connection-string}' |
+         base64 -d | grep -Ec '@control-postgres\.control-plane\.svc\.cluster\.local:5432/profiles$'
+     done
+   }
+   ```
+
+   `1` means the in-cluster database, unless you changed the Service
+   `control-postgres` to point elsewhere. `0` means another host, port or
+   database name, a connection string with options, or an empty Secret. Find
+   out which of these it is before you go on.
+
+2. Save the current values, in a folder that is not in a git checkout. Each file is
+   named `<secret>.<context>.json`, so that a value from one cluster is never used for
+   another. A `/` in the context becomes `_`. A value that is already saved is kept.
+   The files contain passwords: delete them when all services run again.
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     for secret in control-api-postgres-runtime workflow-recipes-postgres-runtime trace-maintenance-postgres-runtime; do
+       file="$secret.${KCTX//\//_}.json"
+       test -s "$file" || (umask 077 && kubectl --context "$KCTX" -n control-plane get secret "$secret" -o go-template='{{with .data}}{{with index . "connection-string"}}{"data":{"connection-string":"{{.}}"}}{{end}}{{end}}' > "$file")
+       test -s "$file" && echo "saved: $file" || echo "NOT saved: $secret has no value, or the error above"
+     done
+   }
+   ```
+
+   This puts a value back. Write the name of the Secret into the block before you
+   paste it, and stay in the same folder:
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     name='<name of the Secret to put back>'
+     file="$name.${KCTX//\//_}.json"
+     if test -s "$file"; then
+       kubectl --context "$KCTX" -n control-plane patch secret "$name" --type=merge --patch-file "$file"
+     else
+       echo "STOP: nothing was changed. This folder has no $file."
+     fi
+   }
+   ```
+
+3. **In-cluster database:** run both scripts of install step 5, then restart
+   control-api, workflow-recipes and trace-maintenance-worker. If
+   `provision-control-api-runtime-roles.sh` stops with
+   `contains an invalid runtime DSN`, the Secret it names holds another login,
+   host, database or password format. Only if that Secret answered `1` in step
+   1, remove the value and run the script again. Write the name of that Secret
+   into the block before you paste it. Without the saved file of step 2 the block
+   removes nothing, because the value could then not be put back:
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     name='<name of the Secret that the script named>'
+     file="$name.${KCTX//\//_}.json"
+     if test -s "$file"; then
+       kubectl --context "$KCTX" -n control-plane patch secret "$name" \
+         --type=json -p '[{"op":"remove","path":"/data/connection-string"}]'
+     else
+       echo "STOP: nothing was removed. This folder has no $file: go to the folder of step 2, or do step 2 first."
+     fi
+   }
+   ```
+
+4. **External database, or another database name:** do not run the two scripts,
+   and do not remove anything from the Secrets. The control-api migrations
+   create the three roles with their rights, but without a password. Set one for
+   each in your database, in `psql` as the owner:
+
+   ```text
+   \password control_api_runtime
+   \password workflow_recipes_runtime
+   \password trace_maintenance_runtime
+   ```
+
+   If a role is missing, the migrations have not run in that database. Then
+   write the new connection strings yourself into the key `connection-string`
+   of `control-api-postgres-runtime`, `workflow-recipes-postgres-runtime` and
+   `trace-maintenance-postgres-runtime`, and restart control-api,
+   workflow-recipes and trace-maintenance-worker. Use a patch file, as in step
+   2, so that the passwords do not end up in your shell history.
+
+5. Run the login check above again before you set the flag.
+
+| Start error or warning    | Meaning                                                                                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serving_role_is_owner`   | The login is a superuser, owns `public.users`, or has the rights of its owner. The message names the login and the reason.                                                      |
+| `serving_role_unreadable` | The check could not be made. The message gives the Postgres or network error code or `timeout`, or says that `public.users` is missing because the migrations have not run yet. |
+
 ## How users reach the platform
 
 Base ships no ingress controller, no Ingress objects and no TLS. Minikube uses
@@ -346,6 +559,7 @@ of copying minikube's choices.
 | `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` (HCC)                                        | unset (no Secret) | Name your pull Secret in `mcp-host` if your workspace-files-controller image needs one; without it that Deployment ends in `ImagePullBackOff` on a private registry.                                                                                           |
 | `CONTEXT_MAPPER_ENFORCE_IMAGE_ALLOWLIST` (HCC)                                      | `"false"` (audit) | Set `"true"`, and narrow `CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES` (base includes `clerum/`).                                                                                                                                                                    |
 | `CONTROL_API_ENFORCE_IMAGE_ALLOWLIST` (control-api)                                 | `"false"` (audit) | Set `"true"` so control-api refuses non-allowlisted connector images up front, not only HCC at reconcile.                                                                                                                                                      |
+| `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` (control-api and workflow-recipes)         | unset (warning)   | Set `"true"` on both containers, so that neither serves with an owner login. See [Serve with the restricted logins](#serve-with-the-restricted-logins).                                                                                                        |
 
 For a read-only check of API-server and DNS egress before you rely on
 enforcement, see [`deploy/scripts/np-enforce-preflight.sh`](../../deploy/scripts/np-enforce-preflight.sh).
@@ -831,6 +1045,10 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
    `--overlay <your-overlay>`, then
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
+   The second script writes the
+   [restricted logins](#serve-with-the-restricted-logins) into the Secrets of
+   control-api and workflow-recipes. Until then their pods wait with
+   `CreateContainerConfigError`.
    The migration script runs the same release-floor check itself, and records
    the floor after a verified migration. If the database cannot be read at that
    moment, the run fails with `target_unreadable`: bring it back and run the
@@ -916,6 +1134,10 @@ runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
   (`WRC_ENABLE_CUSTOM_COORDINATOR_IMAGE=false`). If you turn them on, keep
   `WRC_REQUIRE_COORDINATOR_IMAGE_DIGEST=true` (the default), which requires a
   sha256 digest.
+- Let control-api and workflow-recipes serve with their restricted Postgres
+  logins only: set
+  [`CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE=true`](#serve-with-the-restricted-logins)
+  on both.
 - Replace every development default: the `postgres:postgres` database
   credentials, the minikube `rpc-proxy-config` secrets, and any placeholder
   key or hash.

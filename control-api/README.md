@@ -165,6 +165,11 @@ Resource/namespace controls:
 - `CONTROL_API_MCP_SERVERS_NAMESPACE` (default `mcp-server`)
 - `CONTROL_API_SECRETS_NAMESPACE` (default `mcp-host`)
 
+Database:
+
+- `CONTROL_API_PG_CONNECTION_STRING`: the Postgres login that control-api serves with.
+- `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` (default unset): `true` refuses to start when that login is a superuser, owns `public.users`, or has the rights of its owner. Unset logs one warning. workflow-recipes reads the same variable for its own login. See [Serve with the restricted logins](../docs/deploy/production.md#serve-with-the-restricted-logins).
+
 Auth settings:
 
 - `CONTROL_API_SESSION_JWT_PRIVATE_KEY`: RSA private key used to sign external REST API session JWTs (`/external/auth/*`) with RS256.
