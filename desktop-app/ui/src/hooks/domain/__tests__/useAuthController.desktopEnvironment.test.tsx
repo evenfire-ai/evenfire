@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { AppService } from '../../../../../src/appService'
 import type { DesktopRuntimeConfigState } from '../../../../../src/types'
+import { testSessionToken } from '../../../../../testSupport/sessionTokens'
 import { useAuthController } from '../useAuthController'
 import { wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
 
@@ -317,7 +318,7 @@ describe('Desktop environment handoff', () => {
     await runtimeConfigModule!.selectDesktopRuntimeConfigOption(other.id)
     const { AuthClient } = await import('../../../../../src/authClient')
     vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue({
-      token: 'synthetic-new-session',
+      token: testSessionToken('synthetic-new-session', { userId: 'new-user' }),
       me: {
         id: 'new-user',
         email: 'new@example.test',
@@ -602,7 +603,7 @@ describe('Desktop environment handoff', () => {
     await act(async () => confirmation)
 
     finishLogin({
-      token: 'synthetic-session-during-refresh',
+      token: testSessionToken('synthetic-session-during-refresh', { userId: 'refresh-race-user' }),
       me: {
         id: 'refresh-race-user',
         email: 'refresh-race@example.test',
@@ -1479,7 +1480,7 @@ describe('Desktop environment handoff', () => {
     }
     app.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'synthetic-session-user-a',
+        token: testSessionToken('synthetic-session-user-a'),
         me: {
           id: 'user-a',
           email: 'user-a@example.test',

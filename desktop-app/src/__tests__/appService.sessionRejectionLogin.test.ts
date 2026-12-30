@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
@@ -55,7 +56,7 @@ function createService() {
   }
   const onSessionCleared = vi.fn()
   const service = new AppService({ tokenStore: tokenStore as never, onSessionCleared }) as any
-  service.sessionToken = 'token-a'
+  service.sessionToken = testSessionToken('token-a')
   service.me = sessionMe('user-a', 'team-a')
   service.beginWakeAuthTransition = () => () => undefined
   service.bindCurrentChatStore = vi.fn().mockResolvedValue(undefined)
@@ -82,14 +83,20 @@ async function rejectOldSessionDuringReservedLogin() {
   await check
 
   // The rejection of the old token reached the close decision.
-  expect(service.authClient.getMe).toHaveBeenCalledWith('token-a')
+  expect(service.authClient.getMe).toHaveBeenCalledWith(testSessionToken('token-a'))
   expect(endRejected).toHaveBeenCalledTimes(1)
-  expect(endRejected).toHaveBeenCalledWith('token-a')
+  expect(endRejected).toHaveBeenCalledWith(testSessionToken('token-a'))
 
-  resolveLogin({ token: 'token-b', me: sessionMe('user-b', 'team-b') })
+  resolveLogin({
+    token: testSessionToken('token-b', { userId: 'user-b' }),
+    me: sessionMe('user-b', 'team-b'),
+  })
   await expect(login).resolves.toMatchObject({ authenticated: true, me: { id: 'user-b' } })
-  expect(service.sessionToken).toBe('token-b')
-  expect(tokenStore.setSessionToken).toHaveBeenCalledWith('token-b', expect.any(String))
+  expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
+  expect(tokenStore.setSessionToken).toHaveBeenCalledWith(
+    testSessionToken('token-b', { userId: 'user-b' }),
+    expect.any(String)
+  )
   expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
   expect(onSessionCleared).not.toHaveBeenCalled()
 }
@@ -104,9 +111,10 @@ describe('AppService session rejected by /me while a login is in progress', () =
     let rejectMe!: (error: unknown) => void
     service.authClient = {
       getMe: vi.fn(() => new Promise((_, reject) => (rejectMe = reject))),
-      passwordLogin: vi
-        .fn()
-        .mockResolvedValue({ token: 'token-b', me: sessionMe('user-b', 'team-b') }),
+      passwordLogin: vi.fn().mockResolvedValue({
+        token: testSessionToken('token-b', { userId: 'user-b' }),
+        me: sessionMe('user-b', 'team-b'),
+      }),
     }
     const check = service.confirmCommittedSessionWithMe()
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
@@ -114,8 +122,8 @@ describe('AppService session rejected by /me while a login is in progress', () =
     rejectMe(sessionEnded())
     await check
 
-    expect(service.authClient.getMe).toHaveBeenCalledWith('token-a')
-    expect(service.sessionToken).toBe('token-b')
+    expect(service.authClient.getMe).toHaveBeenCalledWith(testSessionToken('token-a'))
+    expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
     expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
     expect(onSessionCleared).not.toHaveBeenCalled()
   })

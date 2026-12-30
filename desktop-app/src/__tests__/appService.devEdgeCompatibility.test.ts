@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { getActiveEnvKey, getActiveLegacyEnvKeys } from '../config.js'
 
@@ -27,7 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const SAVED_TOKEN = 'synthetic-saved-session-token'
+const SAVED_TOKEN = testSessionToken('synthetic-saved-session-token')
 
 /**
  * Startup restore (`initialize()` -> `restoreSavedSession`) against each edge a

@@ -11,6 +11,7 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { resolvedFile } from '../../ui/src/gfs/__fixtures__/gfsProducerFixtures'
 import type { AppService } from '../appService.js'
 import { fetchBoundedBytes } from '../gfs/boundedDownload.js'
@@ -28,8 +29,8 @@ it.each([200, 401])(
     const { service } = await createNativeCommitTestHarness()
     const app = service as unknown as AppService
     const user = testSessionMe()
-    const oldToken = 'synthetic-session-a'
-    const nextToken = 'synthetic-session-b'
+    const oldToken = testSessionToken('synthetic-session-a')
+    const nextToken = testSessionToken('synthetic-session-b')
     Object.assign(app, {
       authClient: {
         passwordLogin: vi.fn().mockResolvedValue(testLoginResult(oldToken, user)),

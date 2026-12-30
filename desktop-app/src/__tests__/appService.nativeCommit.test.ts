@@ -5,6 +5,7 @@ import {
   createNativeCommitTestHarness,
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(cleanupNativeCommitTestHarness)
 
@@ -21,7 +22,9 @@ describe('AppService native auth and environment commit ordering', () => {
       role: 'member',
     }
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-session-a'), me }),
     } as never
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const app = service as unknown as {
@@ -79,7 +82,9 @@ describe('AppService native auth and environment commit ordering', () => {
     const { service, runtimeConfig, restA, restB } = await createNativeCommitTestHarness()
     const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-session-a'), me }),
     } as never
     const setupRequest = vi.fn().mockResolvedValue({
       valid: true,
@@ -107,7 +112,7 @@ describe('AppService native auth and environment commit ordering', () => {
     expect(setupRequest).not.toHaveBeenCalled()
     expect(runtimeConfig.getDesktopRuntimeConfigState()).toEqual(runtimeBeforeSetup)
     expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(restA)
-    expect(service.sessionToken).toBe('synthetic-session-a')
+    expect(service.sessionToken).toBe(testSessionToken('synthetic-session-a'))
     expect(service.getCachedUserId()).toBe('user-a')
     await expect(service.getSessionState()).resolves.toMatchObject({ authenticated: true, me })
     expect(serviceInternals.getSessionGeneration()).toBe(generationBeforeSetup)
@@ -145,7 +150,7 @@ describe('AppService native auth and environment commit ordering', () => {
         error => ({ error })
       )
     const generationAfterSetup = service.getSessionGeneration()
-    loginResponse.resolve({ token: 'synthetic-session-a', me })
+    loginResponse.resolve({ token: testSessionToken('synthetic-session-a'), me })
     const loginOutcome = await login.then(
       result => ({ result, error: null as unknown }),
       error => ({ result: null, error })
@@ -164,7 +169,9 @@ describe('AppService native auth and environment commit ordering', () => {
     const { service } = await createNativeCommitTestHarness()
     const me = { id: 'user-a', email: 'user-a@example.test', teamId: 'team-a' }
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-session-a'), me }),
     } as never
     const setupRequest = vi.fn().mockResolvedValue({
       valid: true,
@@ -195,7 +202,7 @@ describe('AppService native auth and environment commit ordering', () => {
     ).rejects.toThrow('stale_session_generation')
 
     expect(setupRequest).not.toHaveBeenCalled()
-    expect(service.sessionToken).toBe('synthetic-session-a')
+    expect(service.sessionToken).toBe(testSessionToken('synthetic-session-a'))
     expect(service.getCachedUserId()).toBe('user-a')
   })
 
@@ -242,7 +249,7 @@ describe('AppService native auth and environment commit ordering', () => {
     )
     expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(restA)
 
-    loginResponse.resolve({ token: 'synthetic-session-a', me })
+    loginResponse.resolve({ token: testSessionToken('synthetic-session-a'), me })
     await expect(login).resolves.toMatchObject({ authenticated: true, me })
     const authenticatedGeneration = service.getSessionGeneration()
     await expect(
@@ -271,10 +278,13 @@ describe('AppService native auth and environment commit ordering', () => {
           loginStarted.resolve()
           await releaseLogin.promise
           return requestRest === restA
-            ? { token: 'synthetic-session-a-next', me: { id: 'user-a' } }
-            : { token: 'synthetic-session-b', me: { id: 'user-b' } }
+            ? { token: testSessionToken('synthetic-session-a-next'), me: { id: 'user-a' } }
+            : {
+                token: testSessionToken('synthetic-session-b', { userId: 'user-b' }),
+                me: { id: 'user-b' },
+              }
         }
-        return { token: 'synthetic-session-a', me: { id: 'user-a' } }
+        return { token: testSessionToken('synthetic-session-a'), me: { id: 'user-a' } }
       }),
     } as never
     await service.passwordLogin('user-a@example.test', 'initial-login')

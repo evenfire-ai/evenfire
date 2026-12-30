@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import { mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService, legacyEncodedFile, migrateDesktopGfsUploadState } from '../appService.js'
 import { config, getActiveEnvKey } from '../config.js'
 import { DesktopUploadCapabilityError, normalizeUploadProductMaxBytes } from '../gfs/upload.js'
@@ -43,7 +44,7 @@ function gfsService() {
       ifMatch?: number
     ) => Promise<{ resourceId: string; version: number }>
   }
-  service.sessionToken = 'session-token'
+  service.sessionToken = testSessionToken('session-token')
   service.gfsClient = {
     grant: vi.fn().mockResolvedValue(undefined),
     createShare: vi.fn().mockResolvedValue(undefined),
@@ -64,7 +65,7 @@ describe('AppService GFS delegation subject boundary', () => {
     expect(service.gfsClient.moveResource).toHaveBeenCalledTimes(1)
     expect(service.gfsClient.moveResource).toHaveBeenCalledWith(
       { resourceId: RESOURCE_ID, drive: 'main', destinationId, ifMatch: 8 },
-      'session-token'
+      testSessionToken('session-token')
     )
   })
 
@@ -77,9 +78,12 @@ describe('AppService GFS delegation subject boundary', () => {
 
     expect(service.gfsClient.listShares).toHaveBeenCalledWith(
       { resourceId: RESOURCE_ID, drive: 'main' },
-      'session-token'
+      testSessionToken('session-token')
     )
-    expect(service.gfsClient.revokeShare).toHaveBeenCalledWith(shareId, 'session-token')
+    expect(service.gfsClient.revokeShare).toHaveBeenCalledWith(
+      shareId,
+      testSessionToken('session-token')
+    )
   })
 
   it('passes only user/team grant subjects as ONE bulk subjects[] array', async () => {
@@ -99,7 +103,7 @@ describe('AppService GFS delegation subject boundary', () => {
         ],
         permissions: ['read'],
       },
-      'session-token'
+      testSessionToken('session-token')
     )
     expect(service.gfsClient.createShare).toHaveBeenCalledTimes(1)
     expect(service.gfsClient.createShare).toHaveBeenCalledWith(
@@ -113,7 +117,7 @@ describe('AppService GFS delegation subject boundary', () => {
         permissions: ['read'],
         includeDescendants: true,
       },
-      'session-token'
+      testSessionToken('session-token')
     )
   })
 
@@ -130,7 +134,7 @@ describe('AppService GFS delegation subject boundary', () => {
         permissions: ['read'],
         inherit: true,
       },
-      'session-token'
+      testSessionToken('session-token')
     )
   })
 
@@ -296,7 +300,7 @@ type UploadScopeTestService = {
 
 function authenticatedUploadService(statePath: string): UploadScopeTestService {
   const service = new AppService() as unknown as UploadScopeTestService
-  service.sessionToken = 'token-a'
+  service.sessionToken = testSessionToken('token-a')
   service.me = {
     id: 'user-a',
     email: 'a@example.test',
@@ -370,7 +374,7 @@ describe('AppService GFS upload security scope', () => {
           kind: 'file',
           encodedData: Buffer.from('legacy payload').toString('base64'),
         }),
-        'token-a',
+        testSessionToken('token-a'),
         expect.any(AbortSignal)
       )
     } finally {
@@ -713,7 +717,7 @@ describe('AppService GFS upload security scope', () => {
         startDesktopGfsUpload: (input: Record<string, unknown>) => Promise<unknown>
         suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
       }
-      service.sessionToken = 'token-a'
+      service.sessionToken = testSessionToken('token-a')
       service.me = {
         id: 'user-a',
         email: 'a@example.test',
@@ -797,7 +801,7 @@ describe('AppService GFS upload security scope', () => {
       expect(service.sessionToken).toBeNull()
       expect(service.gfsDispatchBlocked).toBe(true)
 
-      service.sessionToken = 'token-b'
+      service.sessionToken = testSessionToken('token-b', { userId: 'user-b' })
       service.me = {
         id: 'user-b',
         email: 'b@example.test',
@@ -820,7 +824,7 @@ describe('AppService GFS upload security scope', () => {
       )
       expect(service.startDesktopGfsUpload).not.toHaveBeenCalled()
 
-      service.sessionToken = 'token-a-new'
+      service.sessionToken = testSessionToken('token-a-new')
       service.me = {
         id: 'user-a',
         email: 'a@example.test',
@@ -858,7 +862,7 @@ describe('AppService GFS upload security scope', () => {
       })
       let sawAbort = false
       const pending = service.runScopedLegacyGfsUpload(scope, (token, signal) => {
-        expect(token).toBe('token-a')
+        expect(token).toBe(testSessionToken('token-a'))
         return new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => {
             sawAbort = true
@@ -901,7 +905,10 @@ describe('AppService GFS upload security scope', () => {
         teamName: 'Team B',
         role: null,
       }
-      service.authClient.passwordLogin.mockResolvedValue({ token: 'token-b', me: nextMe })
+      service.authClient.passwordLogin.mockResolvedValue({
+        token: testSessionToken('token-b', { userId: 'user-b' }),
+        me: nextMe,
+      })
 
       let releaseAbort!: () => void
       const abortReleased = new Promise<void>(resolve => {
@@ -932,7 +939,7 @@ describe('AppService GFS upload security scope', () => {
 
       await vi.waitFor(() => expect(sawAbort).toBe(true))
       expect(loginSettled).toBe(false)
-      expect(service.sessionToken).toBe('token-a')
+      expect(service.sessionToken).toBe(testSessionToken('token-a'))
       expect(service.tokenStore.setSessionToken).not.toHaveBeenCalled()
       releaseAbort()
 
@@ -942,10 +949,13 @@ describe('AppService GFS upload security scope', () => {
         me: nextMe,
         sessionGeneration: expect.any(Number),
       })
-      expect(service.sessionToken).toBe('token-b')
+      expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
       expect(service.me).toEqual(nextMe)
       expect(service.gfsDispatchBlocked).toBe(false)
-      expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith('token-b', getActiveEnvKey())
+      expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith(
+        testSessionToken('token-b', { userId: 'user-b' }),
+        getActiveEnvKey()
+      )
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -998,7 +1008,7 @@ describe('AppService GFS proxy read transport', () => {
       sessionToken: string | null
       downloadGfsUri: (uri: string) => Promise<{ bytes: ArrayBuffer }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
 
     const resolved = {
       drive: 'main',
@@ -1064,7 +1074,7 @@ describe('AppService GFS proxy read transport', () => {
       sessionToken: string | null
       listGfsChildren: (resourceId: string) => Promise<unknown>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
 
     const originalFetch = globalThis.fetch
     const fetchMock = vi.fn(
@@ -1108,7 +1118,7 @@ describe('AppService GFS proxy read transport', () => {
       sessionToken: string | null
       downloadGfsUri: (uri: string) => Promise<{ bytes: ArrayBuffer }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
 
     const resolved = {
       drive: 'main',

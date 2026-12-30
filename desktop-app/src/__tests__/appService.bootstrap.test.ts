@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -103,7 +104,7 @@ describe('AppService invitation configuration lookup', () => {
         appName: 'Evenfire',
       }),
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'session-token',
+        token: testSessionToken('session-token', { userId: 'user-1' }),
         me: {
           id: 'user-1',
           email: 'user@example.com',
@@ -234,7 +235,7 @@ describe('AppService invitation configuration lookup', () => {
     } as never
     service.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'session-token',
+        token: testSessionToken('session-token', { userId: 'user-1' }),
         me: {
           id: 'user-1',
           email: 'user@example.com',
@@ -278,7 +279,9 @@ describe('AppService invitation configuration lookup', () => {
     let now = 1_000
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
     const { AppService } = await import('../appService.js')
-    const getSessionToken = vi.fn().mockResolvedValue('stored-token')
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' }))
     const clearSessionToken = vi.fn().mockResolvedValue(undefined)
     const service = new AppService() as unknown as {
       authClient: { getMe: ReturnType<typeof vi.fn> }
@@ -412,9 +415,13 @@ describe('AppService invitation configuration lookup', () => {
       role: 'member',
     }
     const getMe = vi.fn().mockResolvedValue(me)
-    const getSessionToken = vi.fn().mockResolvedValue('test-token')
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValue(testSessionToken('test-token', { userId: 'user-1' }))
     service.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'test-token', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('test-token', { userId: 'user-1' }), me }),
       getMe,
     } as never
     service.tokenStore = {
@@ -492,7 +499,9 @@ describe('AppService invitation configuration lookup', () => {
     const pendingMe = new Promise<typeof me>(resolve => {
       resolveMe = resolve
     })
-    const getSessionToken = vi.fn().mockResolvedValue('stored-token')
+    const getSessionToken = vi
+      .fn()
+      .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' }))
     const getMe = vi.fn().mockReturnValue(pendingMe)
     const service = new AppService() as unknown as {
       authClient: { getMe: ReturnType<typeof vi.fn> }
@@ -630,7 +639,9 @@ describe('AppService invitation configuration lookup', () => {
       ),
     } as never
     service.tokenStore = {
-      getSessionToken: vi.fn().mockResolvedValue('stored-token'),
+      getSessionToken: vi
+        .fn()
+        .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' })),
       clearSessionToken,
     } as never
     service.rpcTokenManager = {
@@ -688,7 +699,9 @@ describe('AppService invitation configuration lookup', () => {
 
     service.authClient = { getMe } as never
     service.tokenStore = {
-      getSessionToken: vi.fn().mockResolvedValue('stored-token'),
+      getSessionToken: vi
+        .fn()
+        .mockResolvedValue(testSessionToken('stored-token', { userId: 'user-1' })),
       clearSessionToken,
     } as never
     service.rpcTokenManager = {
@@ -702,7 +715,7 @@ describe('AppService invitation configuration lookup', () => {
     })
     // The restore asked /me with the saved token.
     expect(getMe).toHaveBeenCalledTimes(1)
-    expect(getMe).toHaveBeenCalledWith('stored-token')
+    expect(getMe).toHaveBeenCalledWith(testSessionToken('stored-token', { userId: 'user-1' }))
     return { clearSessionToken }
   }
 

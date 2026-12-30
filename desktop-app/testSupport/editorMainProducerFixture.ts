@@ -5,6 +5,7 @@ import type { EditorCandidateInput, EditorReadInput } from '../src/gfs/editorAut
 import type { EditorReadResult, EditorResolveResult } from '../src/gfs/editorOutcome.js'
 import { createNativeCommitTestHarness } from './appService.nativeCommitTestHarness.js'
 import { testSessionMe } from './authTestFixtures.js'
+import { testSessionToken } from './sessionTokens.js'
 
 /** Exercise the registered Main IPC handler and real transport with GFS producer responses. */
 export async function createEditorMainProducerFixture(resourceId: string, name: string) {
@@ -18,7 +19,7 @@ export async function createEditorMainProducerFixture(resourceId: string, name: 
     sessionGenerationValue: number
     getSessionState(): Promise<unknown>
   }
-  state.sessionToken = 'fixture-token'
+  state.sessionToken = testSessionToken('fixture-token', { userId: 'user-1' })
   state.me = testSessionMe({ id: 'user-1', teamId: 'team-1' })
   state.sandboxUiSessionEpoch = 1
   state.sessionGenerationValue = 1

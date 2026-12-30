@@ -4,6 +4,7 @@ import {
   createNativeCommitTestHarness,
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { bindChatStoreForUser } from '../chatStoreBinding.js'
 import type { SessionMe } from '../types.js'
 
@@ -25,7 +26,7 @@ describe('AppService setup and saved-session ownership', () => {
       tokenStore: { getSessionToken: ReturnType<typeof vi.fn> }
       getSessionGeneration: () => number
     }
-    app.tokenStore.getSessionToken.mockResolvedValue('synthetic-saved-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('synthetic-saved-session-a'))
     app.authClient = {
       getMe: vi.fn().mockRejectedValue(new Error('synthetic network failure')),
     }
@@ -72,7 +73,7 @@ describe('AppService setup and saved-session ownership', () => {
       passwordLogin: vi.fn(() => loginResponse.promise),
       getMe: vi.fn().mockResolvedValue(restoredUser),
     }
-    app.tokenStore.getSessionToken.mockResolvedValue('synthetic-saved-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('synthetic-saved-session-a'))
 
     const login = service.passwordLogin('user-b@example.test', 'synthetic-password-b')
     await expect(service.getSessionState()).resolves.toEqual({
@@ -82,13 +83,18 @@ describe('AppService setup and saved-session ownership', () => {
     })
     expect(app.authClient.getMe).not.toHaveBeenCalled()
 
-    loginResponse.resolve({ token: 'synthetic-login-session-b', me: loginUser })
+    loginResponse.resolve({
+      token: testSessionToken('synthetic-login-session-b', { userId: 'user-b' }),
+      me: loginUser,
+    })
     await expect(login).resolves.toMatchObject({ authenticated: true, me: loginUser })
     await expect(service.getSessionState()).resolves.toMatchObject({
       authenticated: true,
       me: loginUser,
     })
-    expect(app.sessionToken).toBe('synthetic-login-session-b')
+    expect(app.sessionToken).toBe(
+      testSessionToken('synthetic-login-session-b', { userId: 'user-b' })
+    )
     expect(app.me).toMatchObject({ id: 'user-b' })
   })
 
@@ -122,7 +128,7 @@ describe('AppService setup and saved-session ownership', () => {
       gfsScopeIdentity: { ownerId: string; teamId: string | null; baseUrl: string } | null
     }
     app.authClient = { getMe: vi.fn().mockResolvedValue(user) }
-    app.tokenStore.getSessionToken.mockResolvedValue('synthetic-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('synthetic-session-a'))
     app.memberRegistrationServiceClient = { completeDesktopSetup: setupRequest }
     app.resolveRuntimeConfigIfNeeded = vi.fn().mockResolvedValue(undefined)
 
@@ -143,7 +149,7 @@ describe('AppService setup and saved-session ownership', () => {
     expect(setupRequest).toHaveBeenCalledOnce()
     expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(restA)
     expect(app.getSessionGeneration()).toBe(restoredGeneration)
-    expect(app.sessionToken).toBe('synthetic-session-a')
+    expect(app.sessionToken).toBe(testSessionToken('synthetic-session-a'))
     expect(app.me).toMatchObject({ id: 'user-a', teamId: 'team-a' })
     expect(app.gfsScopeIdentity).toMatchObject({
       ownerId: 'user-a',
@@ -183,7 +189,7 @@ describe('AppService setup and saved-session ownership', () => {
     app.authClient = {
       getMe: vi.fn().mockReturnValue(restoredUser.promise),
     }
-    app.tokenStore.getSessionToken.mockResolvedValue('synthetic-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('synthetic-session-a'))
     app.memberRegistrationServiceClient = { completeDesktopSetup: setupRequest }
     app.resolveRuntimeConfigIfNeeded = vi.fn().mockResolvedValue(undefined)
 
@@ -228,7 +234,7 @@ describe('AppService setup and saved-session ownership', () => {
       tokenStore: { getSessionToken: ReturnType<typeof vi.fn> }
       getSessionGeneration: () => number
     }
-    app.tokenStore.getSessionToken.mockResolvedValue('synthetic-saved-session-a')
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('synthetic-saved-session-a'))
     app.authClient = { getMe: vi.fn(() => response.promise) }
     let logout: Promise<number> | null = null
     vi.mocked(bindChatStoreForUser).mockImplementation(async () => {

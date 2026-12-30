@@ -10,6 +10,7 @@ import {
   buildHideBatchResponse,
   buildSessionCatalogPage,
 } from '@clerum/session-catalog-contract'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import type { ChatAuthorityScope } from '../types.js'
 
@@ -71,7 +72,7 @@ function stubRest(...replies: Reply[]) {
 
 function signedIn(userId = 'user-a', teamId = 'team-a'): AppService {
   const svc = new AppService() as unknown as Record<string, unknown>
-  svc.sessionToken = `${userId}-session`
+  svc.sessionToken = testSessionToken('session', { userId })
   svc.me = { id: userId, teamId }
   return svc as unknown as AppService
 }
@@ -147,7 +148,7 @@ describe('AppService.listCatalogSessions', () => {
       {
         method: 'GET',
         url: 'http://rest/api/v1/me/sessions?limit=2',
-        authorization: 'Bearer user-a-session',
+        authorization: `Bearer ${testSessionToken('session')}`,
         body: undefined,
       },
     ])
@@ -239,7 +240,7 @@ describe('AppService.hideCatalogSessions', () => {
       {
         method: 'POST',
         url: 'http://rest/api/v1/me/sessions/hidden',
-        authorization: 'Bearer user-a-session',
+        authorization: `Bearer ${testSessionToken('session')}`,
         body: {
           items: [
             { agent: 'agent-a', chatId: 'chat-x' },
@@ -280,7 +281,7 @@ describe('AppService.hideCatalogSessions', () => {
       hidden: 1,
       rejected: [],
     })
-    expect(calls.map(call => call.authorization)).toEqual(['Bearer user-a-session'])
+    expect(calls.map(call => call.authorization)).toEqual([`Bearer ${testSessionToken('session')}`])
   })
 
   it('refuses a response whose rejection points outside the batch', async () => {

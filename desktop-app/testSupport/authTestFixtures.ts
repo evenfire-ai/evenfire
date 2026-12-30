@@ -1,4 +1,5 @@
 import type { LoginResult, SessionMe } from '../src/types.js'
+import { testSessionToken } from './sessionTokens.js'
 
 export function testSessionMe(overrides: Partial<SessionMe> = {}): SessionMe {
   return {
@@ -14,13 +15,16 @@ export function testSessionMe(overrides: Partial<SessionMe> = {}): SessionMe {
 }
 
 export function testLoginResult(
-  token = 'synthetic-session-a',
+  token = testSessionToken('synthetic-session-a'),
   me: SessionMe = testSessionMe()
 ): LoginResult {
   return { token, me }
 }
 
-export function testTeamSwitchResult(teamId: string, token = `session-${teamId}`) {
+export function testTeamSwitchResult(
+  teamId: string,
+  token = testSessionToken(`session-${teamId}`)
+) {
   return {
     token,
     team: { id: teamId, name: teamId, role: 'member' as const },

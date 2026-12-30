@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { testLoginResult } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 const originalConfigPath = process.env.CLERUM_DESKTOP_CONFIG_PATH
 const originalPreview = process.env.EVENFIRE_ONBOARDING_PREVIEW
@@ -96,7 +97,7 @@ async function selectSiblingAfterIndexFailure() {
   expect(config.getActiveEnvKey()).toBe(key)
   expect(service.getSessionGeneration()).toBeGreaterThan(generation)
   expect(service.getCachedUserId()).toBe('user-a')
-  expect(await store.getSessionToken(key)).toBe('synthetic-session-a')
+  expect(await store.getSessionToken(key)).toBe(testSessionToken('synthetic-session-a'))
   expect(chat.getChatStoreBindingGeneration()).toBe(chatGeneration)
   return { service, config, store, b, key, rpc, fetch, index }
 }

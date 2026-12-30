@@ -28,6 +28,7 @@ import {
 import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
+import { testSessionToken } from '../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import {
   type Model,
@@ -367,7 +368,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
       getSessionState: () => Promise<unknown>
     }
     service.sessionGeneration = options.authenticated === false ? 0 : 1
-    service.sessionToken = options.authenticated === false ? null : 'session-a'
+    service.sessionToken = options.authenticated === false ? null : testSessionToken('session-a')
     service.me = options.authenticated === false ? null : userA
 
     const appQueue = new SandboxUiDeepLinkQueue()
@@ -1825,7 +1826,10 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
         sessionGeneration: number
       }>
     }
-    const passwordLogin = vi.fn().mockResolvedValue({ token: 'test-token-session-b', me: userB })
+    const passwordLogin = vi.fn().mockResolvedValue({
+      token: testSessionToken('test-token-session-b', { userId: 'user-b' }),
+      me: userB,
+    })
     service.authClient.passwordLogin = passwordLogin
     let replacementSession: Awaited<ReturnType<typeof service.passwordLogin>> | null = null
     await act(async () => {

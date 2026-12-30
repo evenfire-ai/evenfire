@@ -12,6 +12,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../../testSupport/appService.nativeCommitTestHarness'
+import { testSessionToken } from '../../../../testSupport/sessionTokens'
 import {
   type AppControllerDesktopEnvironmentHandoffProducer,
   installAppControllerClerum,
@@ -47,7 +48,7 @@ describe('useAppController desktop environment handoff', () => {
     }
     producer.authClient = {
       passwordLogin: vi.fn().mockResolvedValue({
-        token: 'synthetic-session-a',
+        token: testSessionToken('synthetic-session-a', { userId: 'user-1' }),
         me: {
           id: 'user-1',
           email: 'test@clerum.io',

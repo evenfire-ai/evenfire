@@ -15,6 +15,7 @@
  * pinned to the dialog + DELETE behavior rather than the token lane.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
@@ -95,7 +96,7 @@ const RPC_TOKEN = 'rpc-token'
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken('session-token')
   // Pin the token lane: these tests are about the dialog + DELETE, not minting.
   ;(
     svc as unknown as {

@@ -1,4 +1,5 @@
 import type { AccessCatalog, AgentWithMcpServers } from '../../../../../../src/types'
+import { testSessionToken } from '../../../../../../testSupport/sessionTokens'
 
 /**
  * The renderer's access catalog built by the REAL main-process producer
@@ -20,7 +21,7 @@ export async function accessCatalogFromWire(
     bindCurrentChatStore: (userId: string) => Promise<void>
     getAccessCatalog: () => Promise<AccessCatalog>
   }
-  service.sessionToken = 'session-token'
+  service.sessionToken = testSessionToken('session-token', { userId: 'user-1' })
   service.me = me
   service.bindCurrentChatStore = async () => undefined
   service.authClient = {

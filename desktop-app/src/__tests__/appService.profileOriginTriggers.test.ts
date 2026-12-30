@@ -11,6 +11,7 @@ import {
   stubProfileOriginFetch,
 } from '../../testSupport/profileOriginAppService.js'
 import { desktopEnvironmentBody, jsonResponse } from '../../testSupport/profileOriginTestEnv.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { SessionMe } from '../types.js'
 
 const REST_A = 'https://api.alpha.example.test'
@@ -80,7 +81,7 @@ function gfsLink(origin: string): string {
 
 async function copiedGfsLink(service: Service): Promise<string> {
   if (!service.sessionToken) {
-    service.sessionToken = 'synthetic-session-copy'
+    service.sessionToken = testSessionToken('synthetic-session-copy', { userId: 'user-1' })
     service.me = { id: USER.id, email: USER.email }
   }
   return (await service.createGfsResourceDeepLink(GFS_URI)).url
@@ -108,7 +109,10 @@ async function withGuard<T>(promise: Promise<T>, label: string): Promise<T> {
 }
 
 function useLogin(service: Service): void {
-  const result = { token: 'synthetic-login-session', me: USER }
+  const result = {
+    token: testSessionToken('synthetic-login-session', { userId: 'user-1' }),
+    me: USER,
+  }
   service.authClient.passwordLogin = vi.fn().mockResolvedValue(result)
 }
 
@@ -154,7 +158,9 @@ describe('ESC-12: every trigger refreshes the active REST after its commit', () 
     useLogin(service)
     stubProfileOriginFetch({ [REST_A]: ORIGIN[REST_A] })
     await service.passwordLogin(USER.email, 'synthetic-password')
-    expect(service.sessionToken).toBe('synthetic-login-session')
+    expect(service.sessionToken).toBe(
+      testSessionToken('synthetic-login-session', { userId: 'user-1' })
+    )
     await expectCopiedLinkEventually(service, ORIGIN[REST_A])
   })
 

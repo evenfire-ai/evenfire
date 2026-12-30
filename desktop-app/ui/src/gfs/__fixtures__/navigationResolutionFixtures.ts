@@ -19,6 +19,7 @@ import type {
   GfsTransport,
   ResolvedGfsResource,
 } from '../../../../src/gfs/uriHandler'
+import { testSessionToken } from '../../../../testSupport/sessionTokens'
 
 export type NavigationResolution = Awaited<
   ReturnType<Window['clerum']['gfs']['resolveForNavigation']>
@@ -103,7 +104,9 @@ async function navigationProducer(
     import('../../../../src/gfs/uriHandler'),
   ])
   const service = new AppService() as unknown as NavigationProducer
-  service.sessionToken = signedIn ? 'fixture-session-token' : null
+  service.sessionToken = signedIn
+    ? testSessionToken('fixture-session-token', { userId: 'user-1' })
+    : null
   service.me = signedIn ? { id: 'user-1', teamId: null } : null
   service.gfsDispatchBlocked = false
   service.gfsClient = new GfsClient({

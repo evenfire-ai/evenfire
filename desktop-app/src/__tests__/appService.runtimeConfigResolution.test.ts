@@ -5,6 +5,7 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testLoginResult, testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { AppService } from '../appService.js'
 import { FakeParentWindow } from './__fixtures__/sandboxUiElectronFakes.js'
 
@@ -50,7 +51,9 @@ describe('AppService runtime config discovery ownership', () => {
         rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
         appName: 'Environment A',
       }),
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('session-token-a', me)),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('session-token-a'), me)),
     }
 
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
@@ -58,7 +61,10 @@ describe('AppService runtime config discovery ownership', () => {
     const rpcEnvKey = runtimeConfig.getDesktopRuntimeConfigState().envKey
     const { bindChatStoreForUser } = await import('../chatStoreBinding.js')
     expect(rpcEnvKey).not.toBe(restOnlyEnvKey)
-    expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith('session-token-a', rpcEnvKey)
+    expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith(
+      testSessionToken('session-token-a'),
+      rpcEnvKey
+    )
     expect(bindChatStoreForUser).toHaveBeenLastCalledWith(
       me.id,
       rpcEnvKey,
@@ -102,8 +108,8 @@ describe('AppService runtime config discovery ownership', () => {
       getDesktopEnvironment,
       passwordLogin: vi
         .fn()
-        .mockResolvedValueOnce(testLoginResult('session-token-a', me))
-        .mockResolvedValueOnce(testLoginResult('session-token-b', me)),
+        .mockResolvedValueOnce(testLoginResult(testSessionToken('session-token-a'), me))
+        .mockResolvedValueOnce(testLoginResult(testSessionToken('session-token-b'), me)),
       health: vi.fn().mockResolvedValue({ status: 'ok' }),
     }
     const { AuthClient } = await import('../authClient.js')
@@ -123,7 +129,7 @@ describe('AppService runtime config discovery ownership', () => {
     const { bindChatStoreForUser } = await import('../chatStoreBinding.js')
     const activeBindingCount = vi.mocked(bindChatStoreForUser).mock.calls.length
     expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith(
-      'session-token-a',
+      testSessionToken('session-token-a'),
       restOnlyEnvKey
     )
 
@@ -194,7 +200,7 @@ describe('AppService runtime config discovery ownership', () => {
 
     await service.passwordLogin('user-b@example.test', 'synthetic-password')
     expect(service.tokenStore.setSessionToken).toHaveBeenLastCalledWith(
-      'session-token-b',
+      testSessionToken('session-token-b'),
       rpcConfiguredEnvKey
     )
     expect(bindChatStoreForUser).toHaveBeenLastCalledWith(
@@ -247,7 +253,9 @@ describe('AppService runtime config discovery ownership', () => {
       health: vi.fn().mockResolvedValue({ status: 'ok' }),
     }
     app.rpcClient = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
-    service.tokenStore.getSessionToken.mockResolvedValue('synthetic-saved-session-a')
+    service.tokenStore.getSessionToken.mockResolvedValue(
+      testSessionToken('synthetic-saved-session-a')
+    )
     const { bindChatStoreForUser } = await import('../chatStoreBinding.js')
 
     const restore = service.getSessionState()
@@ -312,7 +320,9 @@ describe('AppService runtime config discovery ownership', () => {
     const restoreStarted = deferred<void>()
     const { RpcProxyClient } = await import('../rpcProxyClient.js')
     vi.spyOn(RpcProxyClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
-    service.tokenStore.getSessionToken.mockResolvedValue('synthetic-saved-session')
+    service.tokenStore.getSessionToken.mockResolvedValue(
+      testSessionToken('synthetic-saved-session')
+    )
     app.authClient = {
       getDesktopEnvironment: vi
         .fn()
@@ -322,7 +332,9 @@ describe('AppService runtime config discovery ownership', () => {
           rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
           appName: 'Environment A',
         }),
-      passwordLogin: vi.fn().mockResolvedValue(testLoginResult('session-token-a', testSessionMe())),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue(testLoginResult(testSessionToken('session-token-a'), testSessionMe())),
       getMe: vi.fn(() => {
         restoreStarted.resolve()
         return restoredMe.promise
@@ -341,7 +353,7 @@ describe('AppService runtime config discovery ownership', () => {
     expect(rpcAwareEnvKey).not.toBe(restOnlyEnvKey)
     expect(runtimeConfig.config.rpcProxyBaseUrl).toBe('https://rpc-discovered.example.test')
     expect(service.tokenStore.setSessionToken).toHaveBeenCalledWith(
-      'session-token-a',
+      testSessionToken('session-token-a'),
       rpcAwareEnvKey
     )
   })

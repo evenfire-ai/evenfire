@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 const originalConfigPath = process.env.CLERUM_DESKTOP_CONFIG_PATH
 const originalAppData = process.env.APPDATA
@@ -86,7 +87,9 @@ describe('AppService RPC discovery restore boundary', () => {
     seedService.tokenStore = tokenStore
     seedService.authClient = {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('seed discovery unavailable')),
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-saved-session-a', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-saved-session-a'), me }),
     }
     await seedService.passwordLogin('user-a@example.test', 'synthetic-password')
     await chatStoreBinding.requireChatStore().createChat('agent-a', 'chat-a')
@@ -150,7 +153,9 @@ describe('AppService RPC discovery restore boundary', () => {
     const rpcEnvKey = runtimeConfig.getActiveEnvKey()
     expect(runtimeConfig.config.rpcProxyBaseUrl).toBe(rpcBaseUrl)
     expect(rpcEnvKey).not.toBe(restOnlyEnvKey)
-    expect(await tokenStore.getSessionToken(rpcEnvKey)).toBe('synthetic-saved-session-a')
+    expect(await tokenStore.getSessionToken(rpcEnvKey)).toBe(
+      testSessionToken('synthetic-saved-session-a')
+    )
     expect(await tokenStore.getSessionToken(restOnlyEnvKey)).toBeNull()
     expect(
       (await chatStoreBinding.requireChatStore().listChats('agent-a')).map(chat => chat.id)
@@ -223,7 +228,9 @@ describe('AppService RPC discovery restore boundary', () => {
     seedService.tokenStore = tokenStore
     seedService.authClient = {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('seed discovery unavailable')),
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-seed-session', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-seed-session'), me }),
     }
     await seedService.passwordLogin('user-a@example.test', 'synthetic-password')
     if (!seedService.gfsScopeIdentity)
@@ -295,12 +302,16 @@ describe('AppService RPC discovery restore boundary', () => {
     }
     loginService.tokenStore = tokenStore
     loginService.authClient = {
-      passwordLogin: vi.fn().mockResolvedValue({ token: 'synthetic-login-session', me }),
+      passwordLogin: vi
+        .fn()
+        .mockResolvedValue({ token: testSessionToken('synthetic-login-session'), me }),
     }
 
     await loginService.passwordLogin('user-a@example.test', 'synthetic-password')
 
-    expect(await tokenStore.getSessionToken(rpcEnvKey)).toBe('synthetic-login-session')
+    expect(await tokenStore.getSessionToken(rpcEnvKey)).toBe(
+      testSessionToken('synthetic-login-session')
+    )
     expect(await tokenStore.getSessionToken(restOnlyEnvKey)).toBeNull()
     const state = JSON.parse(
       await fs.readFile(path.join(userDataDir, 'gfs-upload-sessions.json'), 'utf8')

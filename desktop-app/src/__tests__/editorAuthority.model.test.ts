@@ -9,6 +9,7 @@ import {
   type EditorProducerSaveMode,
   createEditorProducerComposition,
 } from '../../testSupport/editorProducerComposition.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { EditorCandidateController } from '../../ui/src/lib/editor/controller.js'
 import { EditorDocumentOwner } from '../../ui/src/lib/editor/documentOwner.js'
 import { EditorEntryReadOwner } from '../../ui/src/lib/editor/entry.js'
@@ -192,7 +193,7 @@ const rotateToken: fc.AsyncCommand<Model, Real> = {
   check: () => true,
   async run(model, real) {
     await real.probe.withNativeAuthEnvironmentCommit(async () => {
-      real.probe.sessionToken = `fixture-rotated-token-${model.tokenRevision + 1}`
+      real.probe.sessionToken = testSessionToken(`fixture-rotated-token-${model.tokenRevision + 1}`)
     })
     model.tokenRevision += 1
   },
@@ -237,7 +238,7 @@ it('models held read and Save publication across authority changes', async () =>
     fc.asyncProperty(commands, fc.scheduler(), async (sequence, scheduler) => {
       const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
       const probe = service as unknown as Probe
-      probe.sessionToken = 'fixture-token'
+      probe.sessionToken = testSessionToken('fixture-token')
       probe.me = testSessionMe({ teamId: 'team-a' })
       const workspace: EditorWorkspaceFence = {
         rendererDocumentId: 'fixture-document',
@@ -371,7 +372,7 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
     fc.asyncProperty(commands, fc.scheduler(), async (sequence, scheduler) => {
       const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
       const probe = service as unknown as Probe
-      probe.sessionToken = 'fixture-token'
+      probe.sessionToken = testSessionToken('fixture-token')
       probe.me = testSessionMe({ teamId: 'team-a' })
       const editorService = {
         environmentKey: runtimeConfig.getActiveEnvKey(),

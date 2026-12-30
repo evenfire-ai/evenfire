@@ -44,6 +44,7 @@ import {
 import { SandboxUiDeepLinkQueue } from '../../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../../src/sandboxUiDeepLinks'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../../src/types'
+import { testSessionToken } from '../../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './sandboxUiMainFake'
 import { deriveSessionUnion } from './vmSessionUnion'
@@ -847,7 +848,7 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
   // --- world → controller coherence ------------------------------------
   function publish(principal: Principal | null, generation: number | null) {
     service.me = principal ? { ...principal, picture: null, role: 'member' } : null
-    service.sessionToken = principal ? `session-${principal.id}` : null
+    service.sessionToken = principal ? testSessionToken('session', { userId: principal.id }) : null
     if (!principal) {
       // Main already tried the saved-token restore when it showed the window
       // (`createWindow`), so a signed-out read answers from its state.

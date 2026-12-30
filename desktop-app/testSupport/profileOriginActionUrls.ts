@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import { createNativeCommitTestHarness } from './appService.nativeCommitTestHarness.js'
+import { testSessionToken } from './sessionTokens.js'
 
 export type ProfileUiExplicitCase = 'paired' | 'unpaired' | 'absent'
 
@@ -110,7 +111,7 @@ export async function recordProfileOriginActionUrls(
     opened(() => service.openProfileSettings('user@example.test'))
   )
 
-  service.sessionToken = 'synthetic-session-profile-origin'
+  service.sessionToken = testSessionToken('synthetic-session-profile-origin', { userId: 'user-1' })
   service.me = { id: 'user-1', email: 'user@example.test' }
   const copyGfsLink = await capture(
     async () => (await service.createGfsResourceDeepLink(ACTION_GFS_URI)).url

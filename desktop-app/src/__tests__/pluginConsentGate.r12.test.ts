@@ -3,6 +3,7 @@ import fc from 'fast-check'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { __setChatStoreBaseDirForTests, unbindChatStore } from '../chatStoreBinding.js'
 import { CONSENT_PROMPT_COOLDOWN_MS, PluginConsentGate } from '../pluginConsentGate.js'
@@ -182,7 +183,8 @@ const fetchMock = vi.fn(
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'fake-session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken =
+    testSessionToken('fake-session-token')
   return svc
 }
 

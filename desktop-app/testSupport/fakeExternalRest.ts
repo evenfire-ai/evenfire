@@ -1,6 +1,7 @@
 import { onTestFinished, vi } from 'vitest'
 import type { PendingWorkflowApproval } from '../src/types.js'
 import { testLoginResult, testSessionMe, testTeamSwitchResult } from './authTestFixtures.js'
+import { testSessionToken } from './sessionTokens.js'
 
 /**
  * external-rest-api behind the global `fetch`, so a test drives the real
@@ -110,7 +111,10 @@ export function createFakeExternalRest<Cause extends string = string>(
 
   const mint = (principal: FakePrincipal, team: FakeTeam | null, environment: string) => {
     minted += 1
-    const token = `fixture-session-${principal.id}-${team?.name ?? 'no-team'}-${minted}`
+    const token = testSessionToken(`session-${minted}`, {
+      userId: principal.id,
+      email: principal.email,
+    })
     sessions.set(token, { principal, team, environment })
     return token
   }

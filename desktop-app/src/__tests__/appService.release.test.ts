@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { app } from 'electron'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 
 vi.mock('electron', () => ({
@@ -48,7 +49,7 @@ describe('AppService.getDesktopReleaseStatus', () => {
         isPackaged: boolean
       }>
     }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token')
     service.authClient = {
       getDesktopReleasePolicy: vi.fn().mockResolvedValue({
         releaseId: 'master-abc123',
@@ -74,7 +75,9 @@ describe('AppService.getDesktopReleaseStatus', () => {
         externalRestApiVersion: '0.1.50',
         rpcProxyVersion: '0.1.36',
       })
-      expect(service.authClient.getDesktopReleasePolicy).toHaveBeenCalledWith('session-token')
+      expect(service.authClient.getDesktopReleasePolicy).toHaveBeenCalledWith(
+        testSessionToken('session-token')
+      )
 
       await expect(service.getDesktopAppInfo()).resolves.toEqual({
         appName: 'Evenfire',

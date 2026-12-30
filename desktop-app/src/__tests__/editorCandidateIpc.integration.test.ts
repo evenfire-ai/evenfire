@@ -5,6 +5,7 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { EditorCandidateController } from '../../ui/src/lib/editor/controller.js'
 import { EditorDocumentOwner } from '../../ui/src/lib/editor/documentOwner.js'
 import type { EditorCandidateInput, EditorReadInput } from '../gfs/editorAuthority.js'
@@ -23,7 +24,7 @@ it('runs candidate and admitted read through trusted IPC and Main transport, the
     sandboxUiSessionEpoch: number
   }
   // Auth storage is a controlled harness dependency; IPC and AppService are real.
-  state.sessionToken = 'fixture-token'
+  state.sessionToken = testSessionToken('fixture-token')
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
   vi.doMock('electron', () => ({

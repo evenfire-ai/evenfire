@@ -1,4 +1,5 @@
 import { vi } from 'vitest'
+import { testSessionToken } from '../../../testSupport/sessionTokens.js'
 import { AppService } from '../../appService.js'
 import { registerIpcHandlers } from '../../ipc.js'
 import { wireMainWindowRendererReadiness } from '../../mainWindowReadiness.js'
@@ -114,7 +115,8 @@ export function startRealMain(options: RealMainOptions): RealMain {
     onSandboxUiSessionInvalidated: () =>
       options.onSessionInvalidated?.(service.getSessionGeneration()),
   })
-  ;(service as unknown as { sessionToken: string }).sessionToken = 'fake-session-token'
+  ;(service as unknown as { sessionToken: string }).sessionToken =
+    testSessionToken('fake-session-token')
   const parent = new FakeParentWindow()
   const sender = Object.assign(parent.webContents, { id: 1 })
   const mainWebContents = new FakeMainWebContents()

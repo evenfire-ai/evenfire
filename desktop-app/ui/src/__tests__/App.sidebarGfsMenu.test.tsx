@@ -54,6 +54,7 @@ import {
 } from '../../../testSupport/appService.nativeCommitTestHarness'
 import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'
 import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
+import { testSessionToken } from '../../../testSupport/sessionTokens'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import {
   type ChromiumFocusShim,
@@ -297,8 +298,14 @@ async function signedInMainSession() {
   service.authClient = {
     passwordLogin: vi
       .fn()
-      .mockResolvedValueOnce({ token: 'synthetic-session-a', me: SIGNED_IN_USER })
-      .mockResolvedValue({ token: 'synthetic-session-b', me: SIGNED_IN_USER }),
+      .mockResolvedValueOnce({
+        token: testSessionToken('synthetic-session-a', { userId: 'user-1' }),
+        me: SIGNED_IN_USER,
+      })
+      .mockResolvedValue({
+        token: testSessionToken('synthetic-session-b', { userId: 'user-1' }),
+        me: SIGNED_IN_USER,
+      }),
   }
   service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn(async () => {})
   await service.passwordLogin('user-a@example.test', 'synthetic-password')
@@ -429,6 +436,7 @@ describe('App sidebar GFS resource menu', () => {
       restA: 'https://service.example.test',
     })
     const state = producer.state as typeof producer.state & { sessionGenerationValue: number }
+    state.sessionToken = testSessionToken('recovery-editor', { userId: SIGNED_IN_USER.id })
     state.me = { ...state.me, ...SIGNED_IN_USER, role: 'member' }
     state.sandboxUiSessionEpoch = 1
     state.sessionGenerationValue = 1

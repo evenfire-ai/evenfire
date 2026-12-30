@@ -13,6 +13,7 @@ import type {
 } from '../src/gfs/editorOutcome.js'
 import { createNativeCommitTestHarness } from './appService.nativeCommitTestHarness.js'
 import { testSessionMe } from './authTestFixtures.js'
+import { testSessionToken } from './sessionTokens.js'
 
 /**
  * How the controlled GFS storage answers the next conditional replace:
@@ -104,7 +105,7 @@ export async function createEditorProducerComposition(options: {
     getSessionState(): Promise<unknown>
     withNativeAuthEnvironmentCommit<T>(work: () => Promise<T>): Promise<T>
   }
-  state.sessionToken = 'fixture-token'
+  state.sessionToken = testSessionToken('fixture-token')
   state.me = testSessionMe({ teamId: 'team-a' })
 
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()

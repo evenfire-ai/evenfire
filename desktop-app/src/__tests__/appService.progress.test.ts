@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
@@ -14,7 +15,7 @@ describe('AppService.startTaskProgressStream', () => {
   it('forwards waiting and open as DISTINCT renderer events (de-collapsed, §4.5-1)', async () => {
     const service = new AppService() as any
 
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: '7' })
     // issueRpcTokenForHostRefs requires a resolvable current team (team-bounded
 
     // RPC tokens); me.teamId short-circuits resolution without network calls.
@@ -75,7 +76,7 @@ describe('AppService.startTaskProgressStream', () => {
   it('forwards heartbeat events to the renderer (watchdog keepalive)', async () => {
     const service = new AppService() as any
 
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: '7' })
     // issueRpcTokenForHostRefs requires a resolvable current team (team-bounded
 
     // RPC tokens); me.teamId short-circuits resolution without network calls.
@@ -126,7 +127,7 @@ describe('AppService.startTaskProgressStream', () => {
 
   it('stopAllStreams() tears down silently — no `closed`/terminal to a live tracker (R-F13)', async () => {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: '7' })
     service.me = { id: 7, teamId: 'team-1' }
     service.rpcTokenManager = {
       getOrIssue: vi.fn().mockResolvedValue({ token: 'rpc-token', scopes: ['host:activity:read'] }),
@@ -191,7 +192,7 @@ describe('AppService.startTaskProgressStream', () => {
     vi.useFakeTimers()
     try {
       const service = new AppService() as any
-      service.sessionToken = 'session-token'
+      service.sessionToken = testSessionToken('session-token', { userId: '7' })
       // issueRpcTokenForHostRefs requires a resolvable current team (team-bounded
       // RPC tokens); me.teamId short-circuits resolution without network calls.
       service.me = { id: 7, teamId: 'team-1' }
@@ -273,7 +274,7 @@ describe('AppService.startTaskProgressStream', () => {
     vi.useFakeTimers()
     try {
       const service = new AppService() as any
-      service.sessionToken = 'session-token'
+      service.sessionToken = testSessionToken('session-token', { userId: '7' })
       // issueRpcTokenForHostRefs requires a resolvable current team (team-bounded
       // RPC tokens); me.teamId short-circuits resolution without network calls.
       service.me = { id: 7, teamId: 'team-1' }
@@ -323,7 +324,7 @@ describe('AppService.startTaskProgressStream', () => {
     vi.useFakeTimers()
     try {
       const service = new AppService() as any
-      service.sessionToken = 'session-token'
+      service.sessionToken = testSessionToken('session-token', { userId: '7' })
       // issueRpcTokenForHostRefs requires a resolvable current team (team-bounded
       // RPC tokens); me.teamId short-circuits resolution without network calls.
       service.me = { id: 7, teamId: 'team-1' }
@@ -375,7 +376,7 @@ describe('AppService.startTaskProgressStream', () => {
 
   function makeService(): any {
     const service = new AppService() as any
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: '7' })
     service.me = { id: 7, teamId: 'team-1' }
     service.rpcTokenManager = {
       getOrIssue: vi.fn().mockResolvedValue({ token: 'rpc-token', scopes: ['host:activity:read'] }),

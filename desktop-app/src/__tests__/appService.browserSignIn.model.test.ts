@@ -5,11 +5,14 @@ import {
   type BrowserSignInHarness,
   type HarnessHold,
   type HoldPoint,
+  SWITCH_TEAM_ROUTE,
   cleanupBrowserSignInHarness,
   createBrowserSignInHarness,
   harnessDriverUsers,
+  signedInRedeemRecord,
 } from '../../testSupport/browserSignInHarness.js'
 import {
+  type EdgeContractRecord,
   type EdgeRecordKey,
   edgeResponse,
   readEdgeRecord,
@@ -714,6 +717,13 @@ const REDEEM_RECORD_KEYS: Readonly<Record<RedeemAnswer, EdgeRecordKey>> = {
   'issuance-unavailable': 'POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable',
 }
 
+/** The edge's answer to a redeem; the recorded sign-in masks its token, so that one is derived. */
+function redeemRecord(answer: RedeemAnswer): EdgeContractRecord {
+  return answer === 'signed-in'
+    ? signedInRedeemRecord()
+    : readEdgeRecord(REDEEM_RECORD_KEYS[answer])
+}
+
 const METHODS_RECORD_KEYS: Readonly<Record<MethodsAnswer, EdgeRecordKey>> = {
   'password-and-oidc': 'GET /api/v1/auth/methods password-and-oidc',
   'password-only': 'GET /api/v1/auth/methods password',
@@ -888,16 +898,17 @@ function redeemUserId(): string {
   return (readEdgeRecord(REDEEM_RECORD_KEYS['signed-in']).body as { me: { id: string } }).me.id
 }
 
-function recordedSessionToken(): string {
-  return (readEdgeRecord(REDEEM_RECORD_KEYS['signed-in']).body as { token: string }).token
-}
-
-/** Whose token a saved token is, from the shapes the harness issues. */
-function whoOfToken(token: string | undefined, session: Who | null): Who | null {
+/** Whose token a saved token is, from what the harness issued. */
+function whoOfToken(
+  harness: BrowserSignInHarness,
+  token: string | undefined,
+  session: Who | null
+): Who | null {
   if (token === undefined) return null
-  if (token === recordedSessionToken()) return 'browser'
-  if (token.startsWith('fake-password-session-token-')) return 'password'
-  if (token.startsWith('fake-switch-session-token-')) return session
+  const issuedBy = harness.issuedBy(token)
+  if (issuedBy === REDEEM_ROUTE) return 'browser'
+  if (issuedBy === PASSWORD_LOGIN_ROUTE) return 'password'
+  if (issuedBy === SWITCH_TEAM_ROUTE) return session
   return 'kept'
 }
 
@@ -1168,7 +1179,7 @@ function checkQuiescent(real: Real, m: Model): void {
 function resyncFromObservation(real: Real, m: Model, readsBefore: number): void {
   m.session = realWho(real)
   const envKey = real.runtimeConfig.getActiveEnvKey()
-  m.stored = whoOfToken(real.harness.storedSessionTokens().get(envKey), m.session)
+  m.stored = whoOfToken(real.harness, real.harness.storedSessionTokens().get(envKey), m.session)
   m.snapshot = realSnapshot(real)
   const ids = real.harness.pushes.flatMap(record =>
     record.value.attemptId === null ? [] : [record.value.attemptId]
@@ -2062,9 +2073,7 @@ function enterCommand(point: EnterPoint) {
           const hold = makeHold(real, point)
           // The redeem answers 200; the install op's own bump and the session come first
           // (`installAuthenticatedLogin`), then the held bind or token write.
-          heldAt(real, 'redeem').release(
-            edgeResponse(readEdgeRecord(REDEEM_RECORD_KEYS['signed-in']))
-          )
+          heldAt(real, 'redeem').release(edgeResponse(redeemRecord('signed-in')))
           m.redeem = null
           m.bumps += 1
           m.session = 'browser'
@@ -2139,7 +2148,7 @@ function releaseRedeemCommand(answer: RedeemAnswer) {
     async (m, real) => {
       const redeem = m.redeem
       if (!redeem) throw new Error('model: no held redeem')
-      heldAt(real, 'redeem').release(edgeResponse(readEdgeRecord(REDEEM_RECORD_KEYS[answer])))
+      heldAt(real, 'redeem').release(edgeResponse(redeemRecord(answer)))
       await drain(real, m)
       m.redeem = null
       installOp(m, redeem.attemptId, answer)
@@ -2728,11 +2737,9 @@ async function runModel(
     }
     harness.routes[REDEEM_ROUTE] = request =>
       edgeResponse(
-        readEdgeRecord(
-          REDEEM_RECORD_KEYS[
-            real.redeemAnswerByCode.get(String((request.body as { code?: unknown }).code)) ??
-              'signed-in'
-          ]
+        redeemRecord(
+          real.redeemAnswerByCode.get(String((request.body as { code?: unknown }).code)) ??
+            'signed-in'
         )
       )
     real.router = createEvenfireDeepLinkRouter({

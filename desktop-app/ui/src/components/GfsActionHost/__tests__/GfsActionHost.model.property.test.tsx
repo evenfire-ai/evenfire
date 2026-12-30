@@ -51,6 +51,7 @@ import { AppService } from '../../../../../src/appService.js'
 import { DesktopUploadCapabilityError } from '../../../../../src/gfs/upload.js'
 import { GfsClient } from '../../../../../src/gfs/uriHandler.js'
 import type { GfsWatchEvent } from '../../../../../src/types.js'
+import { testSessionToken } from '../../../../../testSupport/sessionTokens'
 import { useGfsActionOverlay } from '../overlay'
 
 /*
@@ -150,7 +151,7 @@ let myAgents: unknown[] = []
 async function myAgentsListing() {
   const service = Object.create(AppService.prototype) as AppService
   Object.assign(service, {
-    sessionToken: 'fixture-session-token',
+    sessionToken: testSessionToken('fixture-session-token'),
     authClient: {
       getMyAgents: async () => ({
         agents: [
@@ -178,7 +179,7 @@ async function uploadReceipt(
   const service = Object.create(AppService.prototype) as AppService
   const identity = { ownerId: 'user-a', teamId: 'team-a', envKey: '' }
   Object.assign(service, {
-    sessionToken: 'fixture-session-token',
+    sessionToken: testSessionToken('fixture-session-token'),
     me: { id: 'user-a' },
     gfsDispatchBlocked: false,
     gfsScopeIdentity: identity,

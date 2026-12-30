@@ -5,6 +5,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { GfsClient } from '../gfs/uriHandler.js'
 import { requestJson } from '../httpClient.js'
 
@@ -34,8 +35,11 @@ describe('AppService GFS Move session generation', () => {
     service.authClient = {
       passwordLogin: vi
         .fn()
-        .mockResolvedValueOnce({ token: 'synthetic-session-a', me: userA })
-        .mockResolvedValueOnce({ token: 'synthetic-session-b', me: userB }),
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-a'), me: userA })
+        .mockResolvedValueOnce({
+          token: testSessionToken('synthetic-session-b', { userId: 'user-b' }),
+          me: userB,
+        }),
     } as never
     const main = service as unknown as {
       getSessionGeneration(): number
@@ -108,8 +112,8 @@ describe('AppService GFS Move session generation', () => {
     service.authClient = {
       passwordLogin: vi
         .fn()
-        .mockResolvedValueOnce({ token: 'synthetic-session-a', me })
-        .mockResolvedValueOnce({ token: 'synthetic-session-b', me }),
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-a'), me })
+        .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-b'), me }),
     } as never
     const main = service as unknown as {
       getSessionGeneration(): number
@@ -153,8 +157,8 @@ describe('AppService GFS Move session generation', () => {
       service.authClient = {
         passwordLogin: vi
           .fn()
-          .mockResolvedValueOnce({ token: 'synthetic-session-a', me })
-          .mockResolvedValueOnce({ token: 'synthetic-session-b', me }),
+          .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-a'), me })
+          .mockResolvedValueOnce({ token: testSessionToken('synthetic-session-b'), me }),
       } as never
       await service.passwordLogin('user-a@example.test', 'synthetic-password')
 
@@ -224,7 +228,7 @@ describe('AppService GFS Move session generation', () => {
         expect(moveCalls[0]).toEqual({
           method: 'PATCH',
           url: `http://127.0.0.1:${address.port}/api/v1/me/gfs/resources/source-a?drive=main`,
-          token: 'synthetic-session-a',
+          token: testSessionToken('synthetic-session-a'),
         })
       } finally {
         releaseResponse()

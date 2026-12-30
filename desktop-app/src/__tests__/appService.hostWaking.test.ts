@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 // ── import after mocks are set up ─────────────────────────────────────────────
 
 import { AppService } from '../appService.js'
@@ -64,7 +65,10 @@ vi.mock('../tokenStore.js', () => ({
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = testSessionToken(
+    'synthetic-session-token',
+    { userId: '1' }
+  )
   ;(svc as unknown as { me: unknown }).me = { id: 1, teamId: 'team-1' }
   return svc
 }
@@ -153,13 +157,13 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
     expect(mockInvokeHostMessage).toHaveBeenCalledTimes(2)
     expect(mockGetOrIssue).toHaveBeenNthCalledWith(
       1,
-      'synthetic-session-token',
+      testSessionToken('synthetic-session-token', { userId: '1' }),
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['myhost']
     )
     expect(mockGetOrIssue).toHaveBeenNthCalledWith(
       2,
-      'synthetic-session-token',
+      testSessionToken('synthetic-session-token', { userId: '1' }),
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['myhost']
     )

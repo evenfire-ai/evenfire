@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService'
 import type { TaskProgressStreamEvent } from '../types'
 
@@ -17,7 +18,7 @@ it('captures an actual native completion event from AppService', async () => {
   // Same setup seam as appService.progress.test.ts. The upstream transport
   // supplies done; only AppService decides what the renderer receives.
   const service = new AppService() as any
-  service.sessionToken = 'fixture-session-token'
+  service.sessionToken = testSessionToken('fixture-session-token', { userId: '7' })
   service.me = { id: 7, teamId: 'team-1' }
   service.rpcTokenManager = {
     getOrIssue: vi

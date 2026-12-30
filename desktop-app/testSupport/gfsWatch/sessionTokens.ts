@@ -1,4 +1,5 @@
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { signJwt } from '../sessionTokens.js'
 
 /**
  * V1 external session tokens with the claim set of control-api's
@@ -7,12 +8,10 @@ import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
  * `iss`, `aud` and `jti` from jsonwebtoken, RS256 over canonical unpadded
  * base64url. The producer itself cannot be imported here: it loads
  * control-api's config and `jsonwebtoken`, neither available to this package.
- * Main never verifies the signature, so a throwaway key is enough.
+ *
+ * Only for tests of the GFS watch, whose client reads these claims, and of what
+ * else depends on a V1 token. Any other test installs a `testSessionToken`.
  */
-const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
-
-const b64url = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
-
 export type V1Claims = {
   userId: string
   email?: string
@@ -23,8 +22,7 @@ export type V1Claims = {
 
 export function signV1SessionToken(claims: V1Claims): string {
   const iat = Math.floor(Date.now() / 1000)
-  const header = b64url({ alg: 'RS256', typ: 'JWT' })
-  const payload = b64url({
+  return signJwt({
     userId: claims.userId,
     email: claims.email ?? `${claims.userId.slice(0, 8)}@example.test`,
     teamId: claims.teamId ?? null,
@@ -36,10 +34,6 @@ export function signV1SessionToken(claims: V1Claims): string {
     iss: 'evenfire-control-api',
     jti: randomUUID(),
   })
-  const signature = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString(
-    'base64url'
-  )
-  return `${header}.${payload}.${signature}`
 }
 
 export const USER_A = '6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a6b'

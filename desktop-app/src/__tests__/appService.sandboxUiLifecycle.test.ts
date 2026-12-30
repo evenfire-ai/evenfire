@@ -3,6 +3,7 @@ import { app, shell } from 'electron'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { __setChatStoreBaseDirForTests, unbindChatStore } from '../chatStoreBinding.js'
 import { wireMainWindowRendererReadiness } from '../mainWindowReadiness.js'
@@ -192,7 +193,8 @@ function mintCallsFor(recipeName: string): number {
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'fake-session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken =
+    testSessionToken('fake-session-token')
   return svc
 }
 
@@ -274,7 +276,7 @@ describe('AppService sandbox-ui effective RPC endpoint', () => {
         appName: 'Discovered environment',
       })
     authMocks.passwordLogin.mockResolvedValue({
-      token: 'fake-session-token',
+      token: testSessionToken('fake-session-token'),
       me: {
         id: 'user-a',
         email: 'user-a@example.test',
@@ -731,7 +733,7 @@ describe('AppService sandbox-ui embed across a session clear', () => {
     __setChatStoreBaseDirForTests(userDataDir)
     const authClient = (service as unknown as { authClient: Record<string, unknown> }).authClient
     authClient.passwordLogin = vi.fn().mockResolvedValue({
-      token: 'fake-session-token-b',
+      token: testSessionToken('fake-session-token-b', { userId: 'user-b' }),
       me: { id: 'user-b', teamId: 'team-b' },
     })
     await service.passwordLogin('user-b@example.test', 'synthetic-password')
@@ -903,7 +905,7 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
   async function serviceLoggedInAsA(): Promise<AppService> {
     const service = new AppService()
     initPluginSdkRuntime({ service, getMainWindow: () => null, userDataDir })
-    await loginAs(service, 'fake-session-token-a', 'user-a')
+    await loginAs(service, testSessionToken('fake-session-token-a'), 'user-a')
     return service
   }
 
@@ -918,7 +920,7 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
       (error: unknown) => error
     )
     await vi.waitFor(() => expect(mintCallsFor('first-app')).toBe(1), { timeout: 1_000 })
-    await loginAs(service, 'fake-session-token-b', 'user-b')
+    await loginAs(service, testSessionToken('fake-session-token-b', { userId: 'user-b' }), 'user-b')
     answerMint(mintOk('first-app'))
 
     const settled = await outcome
@@ -942,7 +944,7 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
     expect(first?.appRef).toBe('sandbox-recipes/first-app')
     const firstView = electronMocks.views[0]
 
-    await loginAs(service, 'fake-session-token-b', 'user-b')
+    await loginAs(service, testSessionToken('fake-session-token-b', { userId: 'user-b' }), 'user-b')
 
     await expectEmbedGoneWithoutRefresh(parentWindow, firstView, first!.webContentsId)
   })
@@ -957,7 +959,7 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
 
     await vi.advanceTimersByTimeAsync(SANDBOX_UI_REFRESH_INTERVAL_MS + 1)
     await vi.waitFor(() => expect(mintCallsFor('first-app')).toBe(2), { timeout: 1_000 })
-    await loginAs(service, 'fake-session-token-b', 'user-b')
+    await loginAs(service, testSessionToken('fake-session-token-b', { userId: 'user-b' }), 'user-b')
     answerMint(mintOk('first-app'))
     await vi.waitFor(() => expect(getActiveSandboxUi()).toBeNull(), { timeout: 1_000 })
     await drainSandboxUiQueue(service)
@@ -974,7 +976,7 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
     await service.openSandboxUi(openArgs('first-app', parentWindow))
     const firstView = electronMocks.views[0]
 
-    await loginAs(service, 'fake-session-token-b', 'user-b')
+    await loginAs(service, testSessionToken('fake-session-token-b', { userId: 'user-b' }), 'user-b')
     await service.openSandboxUi(openArgs('second-app', parentWindow))
 
     expect(getActiveSandboxUi()?.appRef).toBe('sandbox-recipes/second-app')
@@ -1365,7 +1367,7 @@ describe('AppService sandbox-ui represented location', () => {
     const { config } = await import('../config.js')
     vi.spyOn(config, 'desktopProfileUiBaseUrlExplicit', 'get').mockReturnValue(true)
     const { service, launch } = await setupReleaseRecorder('/r/first')
-    service.me = { id: 'user-1', teamId: 'team-1' }
+    service.me = { id: 'user-a', teamId: 'team-1' }
     await service.openSandboxUi(launch('first-app'))
 
     await expect(service.createSandboxUiDeepLink()).resolves.toEqual({
@@ -1638,7 +1640,7 @@ describe('AppService sandbox-ui route settling', () => {
     const { config } = await import('../config.js')
     vi.spyOn(config, 'desktopProfileUiBaseUrlExplicit', 'get').mockReturnValue(true)
     const { service, webContents } = await openLoading()
-    service.me = { id: 'user-1', teamId: 'team-1' }
+    service.me = { id: 'user-a', teamId: 'team-1' }
     commitWithoutFinishing(webContents)
     webContents.navigateInPage(`${APP_VIEW_URL}/settings`)
     await expect(service.createSandboxUiDeepLink()).resolves.toEqual({

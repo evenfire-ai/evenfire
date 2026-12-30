@@ -19,6 +19,7 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../../../../testSupport/authTestFixtures'
+import { testSessionToken } from '../../../../../testSupport/sessionTokens'
 import {
   installAppControllerClerum,
   renderAppController,
@@ -64,7 +65,9 @@ function installServers(world: World): string[] {
       requests.push([init.method, route, ...(body.scopes ?? [])].join(' '))
       switch (route) {
         case '/auth/password-login':
-          return Response.json(testLoginResult('session-0', meIn(world.loginTeam)))
+          return Response.json(
+            testLoginResult(testSessionToken('session-0'), meIn(world.loginTeam))
+          )
         case '/me':
           return Response.json(meIn(world.liveTeam))
         case '/me/switch-team':

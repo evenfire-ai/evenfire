@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 describe('desktop runtime config', () => {
   const originalConfigPath = process.env.CLERUM_DESKTOP_CONFIG_PATH
@@ -195,7 +196,7 @@ describe('desktop runtime config', () => {
       createGfsResourceDeepLink: (uri: string) => Promise<{ url: string }>
     }
     service.me = { id: 'local-user', email: 'local@example.test' }
-    service.sessionToken = 'session-token'
+    service.sessionToken = testSessionToken('session-token', { userId: 'local-user' })
 
     const resourceUri = 'gfs://main/0123456789abcdef0123456789abcdef'
     const [app, gfs] = await Promise.all([
