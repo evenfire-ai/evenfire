@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The release-floor check that runs before a minikube profile is changed: before
-# a full overlay apply, so that an older release never reaches the cluster, and
-# before a database reset, so that a refused release leaves the data intact.
+# the CRDs and a full overlay apply, so that an older release never reaches the
+# cluster, and before a database reset, so that a refused release leaves the data
+# intact.
 # Used by full-setup.sh, pre-gate-sync.sh, make minikube-deploy-all and make
 # minikube-db-reset.
 #

@@ -777,10 +777,11 @@ Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.
 **Development profiles only.** The database wipe does not delete the release
 floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
 branch with a newer database schema, an older branch is refused with
-`release_below_floor` (or `pin_missing`): `make minikube-db-reset` and
-`ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
-and `make minikube-deploy-all` refuse before the overlay is applied.
-`make minikube-pre-gate-sync` refuses before it changes anything.
+`release_below_floor` (or `pin_missing`): `make minikube-setup` and
+`make minikube-pre-gate-sync` refuse before they change the cluster,
+`make minikube-db-reset` refuses before anything is wiped, and
+`make minikube-deploy-all` refuses before the overlay is applied. A setup that
+builds the images itself checks them once more, before the wipe or the overlay.
 
 `make minikube-pre-gate-sync` checks a second time, when its images are built. If
 that check refuses them, `control-api` and `workflow-recipes` stay at 0 replicas: the
@@ -822,10 +823,9 @@ kubectl --context clerum-test -n control-plane delete configmap control-api-rele
   CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
 ```
 
-A damaged floor stops the same five commands, before anything is wiped or the
-overlay is applied: `requiredCapabilities` is there but empty or malformed, or
-the ConfigMap cannot be parsed. The two that wipe also stop when the ConfigMap
-cannot be read at all. The message names the cause. If the cluster did not
+A damaged floor stops the same four commands at the same point:
+`requiredCapabilities` is there but empty or malformed, or the ConfigMap cannot be
+parsed. Before a wipe they also stop when the ConfigMap cannot be read at all. The message names the cause. If the cluster did not
 answer, bring it back and run the command again. If the floor itself is damaged,
 delete the ConfigMap as above and run the command again: a wipe then goes ahead,
 and an apply is judged by the database instead.

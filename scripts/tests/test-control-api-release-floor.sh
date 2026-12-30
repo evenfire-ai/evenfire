@@ -970,6 +970,89 @@ for path in full-setup deploy-all; do
 done
 pass "a_damaged_floor_stops_an_apply_and_an_unready_target_does_not"
 
+# ---- full-setup.sh: the check before the CRDs ----
+
+# From the identity checks of the cluster to the CRDs, run as written.
+FULL_SETUP_CRDS="$TMP/full-setup-crds.sh"
+{
+  echo 'set -euo pipefail'
+  echo 'log() { :; }; ok() { :; }; step_header() { :; }; err() { printf "%s\n" "$*" >&2; }'
+  echo 't2_profile_status() { :; }; t2_context_check() { :; }; t2_profile_context_identity_check() { :; }'
+  echo 'guard_interrupted_writer_recovery() { echo writer-recovery-fence >>"$FLOOR_STATE/calls.log"; }'
+  sed -n '/^t2_profile_status$/,/^ok "All CRDs installed"/p' "$ROOT/scripts/minikube/full-setup.sh"
+} >"$FULL_SETUP_CRDS"
+grep -q 'clerum-crds/crds/' "$FULL_SETUP_CRDS" || fail "the CRD block of full-setup.sh was not found"
+
+# setup_crds <local|ghcr> <reset true|false> <skip build true|false>; sets RC.
+setup_crds() {
+  RC=0
+  : >"$STATE/calls.log"
+  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" PROFILE=test-context PROJECT_DIR="$REPO" \
+    SCRIPT_DIR="$REPO/scripts/minikube" IMAGE_SOURCE="$1" RESET_DB="$2" SKIP_BUILD="$3" TOTAL_STEPS=9 \
+    KC='kubectl --context=test-context' ACTIVE_MINIKUBE_RENDER_DIR="$TMP/overlay" \
+    ACTIVE_MINIKUBE_KUSTOMIZE_DIR="$TMP/overlay" \
+    "$BASH" "$FULL_SETUP_CRDS" >"$TMP/stderr" 2>&1 || RC=$?
+}
+crds_applied() { grep -q '^kubectl apply -f .*/crds/' "$STATE/calls.log"; }
+capable_tooling_in_repo() { cp "$CAPABLE_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"; }
+old_tooling_in_repo() { cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"; }
+
+# The profile runs the newer image; the checkout is older.
+for mode in 'local false' 'ghcr false' 'ghcr true'; do
+  name="full-setup ($mode) of an older checkout"
+  reset_state; database present; write_floor control-api:identity-foundation
+  publish daemon example/control-api:new identity-foundation
+  render example/control-api:new
+  [ "$mode" = 'local false' ] || render example/control-api:old
+  # shellcheck disable=SC2086
+  for reset in false true; do
+    setup_crds ${mode% *} "$reset" "${mode#* }"
+    [ "$RC" != 0 ] || fail "$name, reset=$reset, was accepted"
+    grep -q 'release_below_floor' "$TMP/stderr" || fail "$name, reset=$reset, does not name the refusal"
+    ! grep -q '^writer-recovery-fence' "$STATE/calls.log" || fail "$name, reset=$reset, fenced the writers"
+    applies_nothing "$name, reset=$reset,"
+  done
+done
+# Without a build the image that is there runs, so its label counts too.
+reset_state; database present; write_floor control-api:identity-foundation
+publish daemon example/control-api:old
+render example/control-api:old
+capable_tooling_in_repo
+setup_crds local false true
+old_tooling_in_repo
+[ "$RC" != 0 ] && ! crds_applied || fail "full-setup --skip-build does not look at the image it is going to run"
+pass "full_setup_refuses_an_older_release_before_the_crds"
+
+# Everything else goes on: no database yet, a newer checkout, a database that is
+# wiped anyway, and a cluster that this setup may be about to repair.
+for db in not_deployed absent; do
+  reset_state; database "$db"; render example/control-api:old
+  setup_crds local true false
+  [ "$RC" = 0 ] && crds_applied || fail "full-setup stops on a profile whose database is $db"
+  setup_crds local false false
+  [ "$RC" = 0 ] && crds_applied || fail "full-setup, keeping the database, stops when it is $db"
+  no_label_read "full-setup on a profile whose database is $db"
+done
+reset_state; database present; write_floor control-api:identity-foundation
+render example/control-api:unbuilt
+capable_tooling_in_repo
+setup_crds local false false
+old_tooling_in_repo
+[ "$RC" = 0 ] && crds_applied || fail "full-setup refuses a capable checkout before its first build"
+check_line="$(line_of '^kubectl get configmap control-api-release-floor')"
+detect_line="$(line_of '^detect-api-ip')"
+apply_line="$(line_of '^kubectl apply -f')"
+[ -n "$detect_line" ] && [ "$detect_line" -lt "$check_line" ] && [ "$check_line" -lt "$apply_line" ] \
+  || fail "full-setup does not check between its generated patches and its first apply"
+schema_without_floor
+setup_crds local true false
+[ "$RC" = 0 ] && crds_applied || fail "full-setup counts the schema that its reset removes"
+schema_without_floor; : >"$STATE/rollout-error"
+setup_crds local false false
+[ "$RC" = 0 ] && crds_applied || fail "full-setup is blocked by an unready database"
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "full-setup goes on unchecked without a warning"
+pass "full_setup_goes_on_without_a_database_and_with_a_newer_checkout"
+
 # ---- pre-gate-sync: a check before it changes anything, one after its build ----
 
 # The cluster part of pre-gate-sync.sh, run as written in the copy of the
