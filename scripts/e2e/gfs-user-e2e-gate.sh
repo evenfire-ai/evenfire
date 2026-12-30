@@ -209,8 +209,8 @@ operator_admin_password() {
 # a freshly bootstrapped profile has no test user. The gate seeds its own users
 # through the canonical, idempotent admin-API seed instead of depending on a
 # manual step between runs. The seed opens its control-api port-forward on a
-# fixed local port and treats any listener there as ready, so refuse to start
-# while that port is taken: the listener could belong to another cluster.
+# fixed local port and stops when it cannot bind it, so say at once which
+# variable names another port.
 seed_test_users() {
   local seed_port="${GFS_E2E_SEED_CAPI_PORT:-18090}"
   if (echo >"/dev/tcp/127.0.0.1/$seed_port") >/dev/null 2>&1; then

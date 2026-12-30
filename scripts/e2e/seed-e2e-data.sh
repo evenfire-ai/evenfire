@@ -51,6 +51,7 @@
 #                        SEED_PROFILE=minimal, otherwise admin@clerum.io)
 #   ADMIN_PASSWORD       admin pass     (REQUIRED — bootstrap or rotated)
 #   CONTROL_API_NS       ns             (default: control-plane)
+#   CONTROL_API_LOCAL_PORT  local port of the port-forward (default: 18090)
 # ======================================================================
 
 set -euo pipefail
@@ -64,6 +65,8 @@ dotenv_load_canonical_root "${REPO_ROOT}"
 source "${SCRIPT_DIR}/admin-credentials.sh"
 # shellcheck source=scripts/e2e/minimal-bootstrap-contract.sh
 source "${SCRIPT_DIR}/minimal-bootstrap-contract.sh"
+# shellcheck source=scripts/e2e/seed-port-forward.sh
+source "${SCRIPT_DIR}/seed-port-forward.sh"
 
 # ─── Config (all overridable) ──────────────────────────────────────────
 CONTEXT="${CONTEXT:-$(kubectl config current-context)}"
@@ -347,36 +350,30 @@ $KC -n "$CONTROL_API_NS" get svc "$CONTROL_API_SVC" >/dev/null 2>&1 \
   || die "Service $CONTROL_API_NS/$CONTROL_API_SVC not found on $CONTEXT"
 
 # ─── Port-forwards (trap cleanup on any exit path) ─────────────────────
-CAPI_PF_PID=""
 AUTH_COOKIE_JAR="$(mktemp "${TMPDIR:-/tmp}/clerum-seed-admin-cookie.XXXXXX")"
 AUTH_HEADER_FILE="$(mktemp "${TMPDIR:-/tmp}/clerum-seed-admin-headers.XXXXXX")"
 ADMIN_SESSION_COOKIE=""
 cleanup() {
-  [ -n "$CAPI_PF_PID" ] && kill "$CAPI_PF_PID" >/dev/null 2>&1 || true
+  seed_port_forward_close
   [ -n "$AUTH_COOKIE_JAR" ] && rm -f "$AUTH_COOKIE_JAR" >/dev/null 2>&1 || true
   [ -n "$AUTH_HEADER_FILE" ] && rm -f "$AUTH_HEADER_FILE" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT INT TERM
-
-wait_for_port() {
-  local port="$1" attempts=0
-  while [ "$attempts" -lt 30 ]; do
-    if (echo > "/dev/tcp/127.0.0.1/$port") >/dev/null 2>&1; then return 0; fi
-    sleep 0.5; attempts=$((attempts + 1))
-  done
-  return 1
-}
+trap cleanup EXIT
+# Without `exit` the seed would go on after a signal, with its port-forward closed.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log "Starting control-api port-forward ($CONTEXT)"
-$KC -n "$CONTROL_API_NS" port-forward "svc/$CONTROL_API_SVC" \
-  "$CONTROL_API_LOCAL_PORT:8090" >/dev/null 2>&1 &
-CAPI_PF_PID=$!
-
-wait_for_port "$CONTROL_API_LOCAL_PORT" \
-  || die "port-forward to $CONTROL_API_NS/$CONTROL_API_SVC:8090 did not come up"
+seed_port_forward_open "$CONTEXT" "$CONTROL_API_NS" "$CONTROL_API_SVC" "$CONTROL_API_LOCAL_PORT" \
+  || die "no port-forward of this seed to $CONTROL_API_NS/$CONTROL_API_SVC:8090 on local port $CONTROL_API_LOCAL_PORT. No request was sent: whatever listens there can belong to another cluster. Free the port or set CONTROL_API_LOCAL_PORT."
 ok "port-forward ready (capi=$CONTROL_API_LOCAL_PORT)"
 
 CAPI_BASE="http://127.0.0.1:${CONTROL_API_LOCAL_PORT}/api/v1"
+
+require_own_port_forward() {
+  seed_port_forward_is_alive ||
+    die "the port-forward of this seed to $CONTROL_API_NS/$CONTROL_API_SVC has ended. The administrator's password was not sent: whatever listens on local port $CONTROL_API_LOCAL_PORT now can belong to another cluster."
+}
 
 capture_admin_session_cookie() {
   local header lower cookie
@@ -429,6 +426,7 @@ login_admin_only() {
   local resp body code
   log "Admin login as '$ADMIN_USERNAME'"
   : > "$AUTH_HEADER_FILE"
+  require_own_port_forward
   resp="$(curl -sS -w '\n%{http_code}' -D "$AUTH_HEADER_FILE" \
     -X POST "$CAPI_BASE/admin/auth/login" \
     -H 'Content-Type: application/json' \
@@ -446,6 +444,7 @@ login_admin_only() {
 perform_initial_setup() {
   local response
   : > "$AUTH_HEADER_FILE"
+  require_own_port_forward
   response="$(curl -sS -w '\n%{http_code}' -D "$AUTH_HEADER_FILE" \
     -X POST "$CAPI_BASE/admin/auth/setup" \
     -H 'Content-Type: application/json' \
@@ -490,6 +489,7 @@ login_first_legacy() {
   local response body code
   log "Admin login as '$ADMIN_USERNAME'"
   : > "$AUTH_HEADER_FILE"
+  require_own_port_forward
   response="$(curl -sS -w '\n%{http_code}' -D "$AUTH_HEADER_FILE" \
     -X POST "$CAPI_BASE/admin/auth/login" \
     -H 'Content-Type: application/json' \

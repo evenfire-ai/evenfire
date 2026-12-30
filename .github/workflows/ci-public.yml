@@ -1834,6 +1834,9 @@ jobs:
       - name: Test the seed's LLM model ensure through the admin API
         run: bash scripts/tests/test-e2e-llm-model-ensure.sh
 
+      - name: Test that the E2E seeds talk to their own port-forward only
+        run: bash scripts/tests/test-e2e-seed-port-forward.sh
+
       - name: Test the workflow-trigger E2E team helper adds the member
         run: bash scripts/tests/test-e2e-workflow-triggers-team-helper.sh
 
