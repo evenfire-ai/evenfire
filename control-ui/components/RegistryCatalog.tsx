@@ -177,7 +177,8 @@ export default function RegistryCatalog() {
     const visibleEntries = connectorEntries.filter(entry => {
       if (entry.visibility === 'private') return false
       if (categoryFilter !== 'all' && entry.category !== categoryFilter) return false
-      if (remoteOAuthFilter !== 'all') {
+      // With no such entry the filter is hidden, so a leftover choice must not apply.
+      if (remoteOAuthFilter !== 'all' && remoteOAuthViews.size > 0) {
         const view = remoteOAuthViews.get(`${entry.name}@${entry.version}`)
         if (!view) return false
         if (remoteOAuthFilter !== 'remote-oauth') {
@@ -324,13 +325,15 @@ export default function RegistryCatalog() {
                   disabled={isInitialLoad}
                   ariaLabel="Filter by category"
                 />
-                <FilterSelect
-                  value={remoteOAuthFilter}
-                  onChange={setRemoteOAuthFilter}
-                  options={REMOTE_OAUTH_FILTER_OPTIONS}
-                  disabled={isInitialLoad}
-                  ariaLabel="Filter by Remote OAuth verification"
-                />
+                {remoteOAuthViews.size > 0 ? (
+                  <FilterSelect
+                    value={remoteOAuthFilter}
+                    onChange={setRemoteOAuthFilter}
+                    options={REMOTE_OAUTH_FILTER_OPTIONS}
+                    disabled={isInitialLoad}
+                    ariaLabel="Filter by Remote OAuth verification"
+                  />
+                ) : null}
               </div>
               {connectionMode !== 'managed' && connectionState !== 'connected' ? (
                 <button

@@ -230,6 +230,17 @@ describe('Marketplace manual-instance notice', () => {
 })
 
 describe('Marketplace Remote OAuth filter', () => {
+  it('is hidden while the catalog has no remote-OAuth entry', async () => {
+    vi.mocked(api.getRegistryCatalog).mockResolvedValue({
+      ...CATALOG_SLOTS,
+      data: CATALOG_SLOTS.data.filter(entry => entry.name === '@evenfire/plain-remote'),
+    })
+    render(<RegistryCatalog />)
+    await rowFor('@evenfire/plain-remote')
+    expect(screen.getByRole('button', { name: 'Filter by category' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Filter by Remote OAuth verification' })).toBeNull()
+  })
+
   it('narrows to remote-OAuth entries, then to one verification state', async () => {
     render(<RegistryCatalog />)
     await rowFor('@evenfire/plain-remote')
