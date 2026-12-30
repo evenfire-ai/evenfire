@@ -61,7 +61,6 @@ describe('external-user client identity forwarding', () => {
   it('sends no extra header from team creation, team switch or RPC issuance', async () => {
     client.controlApiRequest
       .mockResolvedValueOnce({ id: 'synthetic-team-id', name: 'Synthetic Team' })
-      .mockResolvedValueOnce({ token: 'synthetic-created-session' })
       .mockResolvedValueOnce({
         team_id: 'synthetic-next-team-id',
         team_name: 'Synthetic Next Team',
@@ -73,7 +72,6 @@ describe('external-user client identity forwarding', () => {
     await createTeamForUser(
       {
         userId: 'synthetic-member-id',
-        email: 'member@example.invalid',
         sessionToken: 'synthetic-session-token',
       },
       'Synthetic Team'
@@ -96,26 +94,12 @@ describe('external-user client identity forwarding', () => {
     })
     expect(client.controlApiRequest).toHaveBeenNthCalledWith(
       2,
-      'POST',
-      '/external/auth/session-token',
-      {
-        body: {
-          userId: 'synthetic-member-id',
-          email: 'member@example.invalid',
-          teamId: 'synthetic-team-id',
-          role: 'admin',
-        },
-        userSessionToken: 'synthetic-session-token',
-      }
-    )
-    expect(client.controlApiRequest).toHaveBeenNthCalledWith(
-      3,
       'GET',
       '/external/users/synthetic-member-id/memberships/synthetic-next-team-id',
       { userSessionToken: 'synthetic-session-token' }
     )
     expect(client.controlApiRequest).toHaveBeenNthCalledWith(
-      4,
+      3,
       'POST',
       '/external/auth/session-token',
       {
@@ -128,7 +112,7 @@ describe('external-user client identity forwarding', () => {
         userSessionToken: 'synthetic-session-token',
       }
     )
-    expect(client.controlApiRequest).toHaveBeenNthCalledWith(5, 'POST', '/external/rpc/token', {
+    expect(client.controlApiRequest).toHaveBeenNthCalledWith(4, 'POST', '/external/rpc/token', {
       body: {
         sessionToken: 'synthetic-session-token',
         scopes: ['host:message:invoke'],

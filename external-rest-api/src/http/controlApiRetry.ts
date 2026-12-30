@@ -1,5 +1,5 @@
 import type { Response } from 'express'
-import { type ControlApiError, ControlApiNonJsonResponseError } from '../controlApiClient.js'
+import { ControlApiError, ControlApiNonJsonResponseError } from '../controlApiClient.js'
 
 const UNSIGNED_INTEGER_HEADER = /^\d{1,10}$/
 const MAX_RETRY_AFTER_SECONDS = 86_400
@@ -73,4 +73,18 @@ export function sendControlApiRateLimited(
   // has nothing left, so Remaining reads 0, as the edge limiter's own 429 sends it.
   if (res.hasHeader('X-RateLimit-Remaining')) res.setHeader('X-RateLimit-Remaining', '0')
   res.status(429).json({ error: 'rate_limited', retryAfterSeconds })
+}
+
+/** The window of control-api's external edge limiter. */
+const CONTROL_API_EDGE_LIMIT_WINDOW_SECONDS = 60
+
+/**
+ * Answers the 429 of control-api's external edge limiter, which would otherwise leave this edge
+ * as a 502 because its body is not JSON. False, with nothing sent, for any other error.
+ */
+export function relayControlApiEdgeRateLimit(error: unknown, res: Response): boolean {
+  if (!(error instanceof ControlApiError) || !isControlApiRateLimited(error)) return false
+  relayControlApiQuotaHeaders(error, res)
+  sendControlApiRateLimited(error, res, CONTROL_API_EDGE_LIMIT_WINDOW_SECONDS)
+  return true
 }

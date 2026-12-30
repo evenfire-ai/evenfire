@@ -24,6 +24,58 @@ function app() {
   return value
 }
 
+const CATALOG = '/me/access/catalog'
+
+describe('the access catalog', () => {
+  const read = (path: string) => request(app()).get(path).set('authorization', 'Bearer session')
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.verifyToken.mockReturnValue({ userId: 'user-1', teamId: 'team-1', role: 'admin' })
+    mocks.controlApiRequest.mockResolvedValue({ teams: [], sections: {} })
+  })
+
+  it.each([
+    ['every section', '', undefined],
+    ['one', '?sections=apps', 'apps'],
+    ['several, and nothing else of the query', '?sections=apps,hosts&teamId=team-2', 'apps,hosts'],
+  ])('asks Control API for %s', async (_label, query, sections) => {
+    const response = await read(`${CATALOG}${query}`)
+    expect(response.status).toBe(200)
+    expect(response.headers['cache-control']).toBe('no-store')
+    expect(mocks.controlApiRequest.mock.calls).toEqual([
+      ['GET', '/external/access/catalog', { query: { sections }, userSessionToken: 'session' }],
+    ])
+  })
+
+  it.each([
+    ['empty', 'sections='],
+    ['without a value', 'sections'],
+    ['repeated', 'sections=apps&sections=hosts'],
+    ['a list', 'sections[]=apps'],
+    ['an object', 'sections[apps]=apps'],
+    ['with an empty name', 'sections=apps,'],
+    ['with a repeated name', 'sections=apps,apps'],
+    ['with an unknown name', 'sections=apps,agents'],
+    ['with a name in another case', 'sections=Apps'],
+    ['with a padded name', 'sections=apps,%20hosts'],
+  ])('refuses sections %s without calling Control API', async (_label, query) => {
+    const response = await read(`${CATALOG}?${query}`)
+    expect({ status: response.status, body: response.body }).toEqual({
+      status: 400,
+      body: { error: 'invalid_sections' },
+    })
+    expect(response.headers['cache-control']).toBe('no-store')
+    expect(mocks.controlApiRequest).not.toHaveBeenCalled()
+  })
+
+  it('refuses a request without a valid session before reading its sections', async () => {
+    mocks.verifyToken.mockReturnValue(null)
+    expect((await read(`${CATALOG}?sections=`)).status).toBe(401)
+    expect(mocks.controlApiRequest).not.toHaveBeenCalled()
+  })
+})
+
 describe('public access-contract forwarding', () => {
   beforeEach(() => {
     vi.clearAllMocks()

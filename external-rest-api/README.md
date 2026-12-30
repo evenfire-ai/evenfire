@@ -14,21 +14,34 @@
 - `GET /api/v1/me` - current user + team + profile
 - `GET /api/v1/me/contexts` - contexts authorized for the authenticated user
 - `GET /api/v1/me/agents` - agents authorized for the authenticated user
+- `GET /api/v1/me/access/catalog` - every agent, context, connector, app and workflow the user
+  reaches, directly or through any of their teams (`sections?`, a comma-separated list of `hosts`,
+  `contexts`, `connectors`, `apps` and `workflows`)
 - `GET /api/v1/me/sessions` - the user's desktop session catalog (`agent?`, `limit?`, `cursor?`)
 - `POST /api/v1/me/sessions/hidden` - hide a batch of sessions (`{items: [{agent, chatId}]}`, up to 500;
   a user keeps at most 10 000 hidden sessions, and items past that are rejected as `hidden_limit`)
 - `PUT /api/v1/me/profile` - update current user profile channels
-- `GET /api/v1/team/contexts` - contexts authorized for the authenticated team
-- `GET /api/v1/team/agents` - agents authorized for the authenticated team
+- `POST /api/v1/team` - create a team, with the caller as its `admin`; returns the team, not a session
+- `GET /api/v1/teams/:teamId` - the team and the caller's role in it
+- `PUT /api/v1/teams/:teamId/name` - rename the team (`admin`)
+- `POST /api/v1/teams/:teamId/members/invite` - invite a member (`admin/inviter`)
+- `PATCH /api/v1/teams/:teamId/members/:userId/role` - change a member's role (`admin`)
+- `DELETE /api/v1/teams/:teamId/members/:userId` - remove a member (`admin`)
+- `GET /api/v1/teams/:teamId/directory/search?q=...` - search the members of the team
+- `GET /api/v1/team/contexts` - contexts authorized for the team of the session
+- `GET /api/v1/team/agents` - agents authorized for the team of the session
 - `POST /api/v1/rpc/token` - issue short-lived RPC access token for `rpc-proxy`
-- `GET /api/v1/team/members` - list team members
-- `POST /api/v1/team/members/invite` - invite member (`admin/inviter`)
-- `DELETE /api/v1/team/members/:userId` - remove member (`admin`)
+- `GET /api/v1/team/members` - list the members of the team of the session
+- `POST /api/v1/team/members/invite` - invite a member to it (`admin/inviter`)
+- `DELETE /api/v1/team/members/:userId` - remove a member from it (`admin`)
 - `DELETE /api/v1/members/:userId` - retire a member account (`admin`); requires
   JSON `{ "reason": "<non-empty>" }` and an `Idempotency-Key` header. Missing
   fields return `400`; this is a breaking v1 contract for direct clients.
 - `POST /api/v1/invitations/accept` - accept invitation after profile-ui sign-in
-- `GET /api/v1/directory/search?q=...` - lookup directory users for channel mapping
+- `GET /api/v1/directory/search?q=...` - search the members of the team of the session
+
+The routes under `/api/v1/team/` and `/api/v1/directory/search` act on the team of the session. A V2
+session has none, so use `/api/v1/teams/:teamId/` instead.
 
 ## Roles
 
@@ -84,15 +97,27 @@ The new access discovery endpoints are forwarding-only endpoints that preserve c
   the quota headers control-api sent, reporting nothing left. Sessions are hidden only with
   `POST /api/v1/me/sessions/hidden`, which carries each chatId in the body, so any valid chatId
   (`.` and `..` included) can be hidden.
+- `GET /api/v1/me/access/catalog` forwards to `control-api` `GET /api/v1/external/access/catalog`.
+  `external-rest-api` refuses an invalid `sections` itself, with `400 invalid_sections`, and answers
+  with `Cache-Control: no-store`. Each section has its own `status`; only `ok` means that what is not
+  listed does not exist.
+- `/api/v1/teams/:teamId/...` forwards to `control-api` `/api/v1/external/teams/:teamId/...`, and its
+  directory search to `/api/v1/external/directory/search?teamId=`. `control-api`'s 4xx and 503 keep
+  their status; any other failure of it is a `502`.
 - `GET /api/v1/team/contexts` forwards to `control-api` `GET /api/v1/external/teams/:teamId/contexts`.
 - `GET /api/v1/team/agents` forwards to `control-api` `GET /api/v1/external/teams/:teamId/agents`.
 
 Security guarantees:
 
 - Caller must present a valid bearer session token (`requireAuth`).
-- `external-rest-api` derives `userId` and `teamId` from verified token claims, never from user input.
+- `external-rest-api` derives `userId` from verified token claims, never from user input.
+- The team of `/api/v1/teams/:teamId/...` comes only from the path, and must be a canonical lowercase
+  UUID: anything else is a `400` that never reaches `control-api`. The team and role of the token are
+  not read; `control-api` checks the caller's current membership and role in that team. A team that
+  does not exist gets the same `403` as one the caller is not in.
+- The older `/api/v1/team/...` routes and `/api/v1/directory/search` take the team from the token claims.
 - `external-rest-api` forwards the same session token to `control-api` in `x-user-session-token`.
-- `control-api` re-validates token and claim-binding at route level (`:userId`/`:teamId` match), preventing cross-user or cross-team data access.
+- `control-api` re-validates the token at route level, that `:userId` is its user, and that this user is a current member of `:teamId`, preventing cross-user or cross-team data access.
 
 ## Security Improvements (Next Steps)
 

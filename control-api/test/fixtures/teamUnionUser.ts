@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { config } from '../../src/config.js'
 import type { DbClient } from '../../src/db.js'
+import type { TeamRole } from '../../src/profileTypes.js'
 import { resolveEffectiveUserAccessPolicy } from '../../src/services/access/userAccessRuntimePolicy.js'
 import { issueExternalUserSession } from '../../src/services/auth/externalSessionIssuance.js'
 import { createUserSession } from '../../src/services/auth/userSessionService.js'
@@ -121,7 +122,8 @@ export async function grantUnionRecipes(user: TeamUnionUser, operator: string): 
 /** The token of a V1 session of `teamId`, from the production issuer. */
 export async function issueV1Session(
   user: Pick<TeamUnionUser, 'userId' | 'email'>,
-  teamId: string | null
+  teamId: string | null,
+  role: TeamRole = 'member'
 ): Promise<string> {
   const { token } = await issueExternalUserSession(
     {
@@ -129,7 +131,7 @@ export async function issueV1Session(
       userId: user.userId,
       email: user.email,
       teamId,
-      role: 'member',
+      role,
       authenticationMethods: ['pwd'],
     },
     { policy: await resolveEffectiveUserAccessPolicy() }
