@@ -879,8 +879,34 @@ describe('CLI', () => {
     const result = { status }
     assert.equal(result.status, 0, output)
     assert.match(output, /@evenfire\/clickup-remote 1\.0\.0: valid, transport alive/)
+    assert.match(output, /a real run skips it without --include-unverified/)
     for (const secret of [ADMIN_TOKEN, CURATOR_SECRET, CURATOR_TOKEN])
       assert.ok(!output.includes(secret))
+  })
+
+  test('without --include-unverified an untested entry is not published', async () => {
+    const registry = await startFakeRegistry()
+    try {
+      const child = spawn(process.execPath, [SEED, '--only', 'clickup-remote'], {
+        env: {
+          PATH: process.env.PATH,
+          CONTROL_API_URL: controlApi.url,
+          CONTROL_API_TOKEN: ADMIN_TOKEN,
+          REGISTRY_URL: registry.url,
+          CURATOR_CLIENT_ID: CURATOR_ID,
+          CURATOR_CLIENT_SECRET: CURATOR_SECRET,
+        },
+      })
+      let output = ''
+      child.stdout.on('data', d => (output += d))
+      child.stderr.on('data', d => (output += d))
+      const status = await new Promise(resolve => child.on('close', resolve))
+      assert.equal(status, 1, output)
+      assert.match(output, /Nothing to publish: 1 skipped/)
+      assert.deepEqual(registry.calls, [])
+    } finally {
+      await registry.close()
+    }
   })
 
   test('a real publish through the curator token never prints a secret', async () => {

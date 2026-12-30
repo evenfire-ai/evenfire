@@ -193,7 +193,8 @@ export const VERCEL_AS_JSON =
   '{"issuer":"https://vercel.com","jwks_uri":"https://vercel.com/.well-known/jwks","subject_types_supported":["public"],"response_types_supported":["code"],"response_modes_supported":["web_message.opener"],"claims_supported":["sub","aud","exp","iat","iss","jti","nbf","nonce","preferred_username","email","picture"],"id_token_signing_alg_values_supported":["RS256"],"scopes_supported":["openid","email","profile","offline_access"],"authorization_endpoint":"https://vercel.com/oauth/authorize","device_authorization_endpoint":"https://api.vercel.com/login/oauth/device-authorization","token_endpoint":"https://api.vercel.com/login/oauth/token","revocation_endpoint":"https://api.vercel.com/login/oauth/token/revoke","userinfo_endpoint":"https://api.vercel.com/login/oauth/userinfo","code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","client_secret_jwt","private_key_jwt"],"grant_types_supported":["authorization_code","client_credentials","refresh_token","urn:ietf:params:oauth:grant-type:device_code"],"registration_endpoint":"https://api.vercel.com/login/oauth/register"}'
 
 /**
- * Vercel pilot — DCR (not CIMD), kept OUT of the `PILOTS` record so the CIMD discovery
+ * Vercel pilot — DCR (not CIMD) as captured on 2026-09-25; Vercel has since moved to
+ * CIMD, so this is a sample of a DCR server, not of Vercel today. Kept OUT of the `PILOTS` record so the CIMD discovery
  * loop (`oauth.discovery.test.ts`) is untouched. Discovery resolves through the
  * path-suffixed PRM (`resource: …/mcp`), while the transport probe finds `/mcp` dead
  * (404) and suggests the root `/` from the root PRM's `resource`.

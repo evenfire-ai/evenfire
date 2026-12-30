@@ -407,11 +407,12 @@ export async function runSeed({
     return 1
   }
 
+  const publishable = item => flags.includeUnverified || item.verification.status === 'verified'
   // A dry run publishes nothing, so it checks every entry.
   const selected = []
   for (const entry of validated) {
     const { status } = entry.item.verification
-    if (flags.dryRun || flags.includeUnverified || status === 'verified') {
+    if (flags.dryRun || publishable(entry.item)) {
       selected.push(entry)
       continue
     }
@@ -510,7 +511,7 @@ export async function runSeed({
       if (flags.dryRun) {
         succeeded++
         log(
-          `[ok] ${label}: valid, transport alive, registration ${item.expectedRegistration} (dry-run)`
+          `[ok] ${label}: valid, transport alive, registration ${item.expectedRegistration} (dry-run)${publishable(item) ? '' : '; a real run skips it without --include-unverified'}`
         )
         continue
       }
