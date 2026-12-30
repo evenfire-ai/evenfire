@@ -113,6 +113,8 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const realPg = adminUrl ? describe : describe.skip
 const password = 'Synthetic-BUG192-correct-password'
 const realBcryptCompare = bcrypt.compare.bind(bcrypt)
+// The database time just before and just after a request.
+type RequestWindow = { startedMs: number; endedMs: number }
 realPg('BUG-192 observable password-login regressions on real PostgreSQL', () => {
   const database = `bug192_${randomBytes(6).toString('hex')}`
   let admin: Pool
@@ -141,32 +143,62 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       .set('x-external-client-ip', ip)
       .send({ email, password: submitted })
   }
+  // The clock of the admission code: whole milliseconds of the database, rounded down.
   async function databaseNowMs() {
-    const { rows } = await holder.pool.query(
-      'SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::text AS now_ms'
+    const now = await holder.pool.query(
+      'SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::text AS ms'
     )
-    return Number(rows[0].now_ms)
+    return Number(now.rows[0].ms)
   }
-  // The denial counts down from the lock the last failure set, so how much is
-  // left depends on how long the test took to ask. Read the database clock
-  // around the request instead of assuming it took less than a second.
-  async function loginDuringCooldown(email: string, submitted: string, ip: string) {
-    const { rows } = await holder.pool.query(
-      'SELECT failures, locked_until_ms FROM password_identifier_state WHERE identifier_key = $1',
-      [passwordIdentifierKey(email)]
-    )
-    const lockedUntil = Number(rows[0].locked_until_ms)
-    expect(lockedUntil - Number(rows[0].failures.at(-1))).toBe(900_000)
-    const secondsLeft = (now: number) => Math.min(900, Math.ceil((lockedUntil - now) / 1000))
-    const before = await databaseNowMs()
-    const response = await login(email, submitted, ip)
-    const after = await databaseNowMs()
+  async function timed<T>(work: () => PromiseLike<T>) {
+    const startedMs = await databaseNowMs()
+    const response = await work()
+    const window: RequestWindow = { startedMs, endedMs: await databaseNowMs() }
+    return { response, window }
+  }
+  // A denial states the time left until `untilMs` in whole seconds, rounded up. The product reads
+  // the clock during the request, so the time before and after it bounds the right answer, however
+  // long this request or an earlier one took.
+  function expectRetryUntil(
+    untilMs: number,
+    { response, window }: { response: Awaited<ReturnType<typeof login>>; window: RequestWindow }
+  ) {
     expect(response.status).toBe(429)
-    const retryAfter = Number(response.headers['retry-after'])
-    expect(response.body.retryAfterSeconds).toBe(retryAfter)
-    expect(retryAfter).toBeLessThanOrEqual(secondsLeft(before))
-    expect(retryAfter).toBeGreaterThanOrEqual(secondsLeft(after))
-    return response
+    const retryAfterSeconds = Number(response.headers['retry-after'])
+    expect(response.body).toEqual({ error: 'rate_limited', retryAfterSeconds })
+    expect(retryAfterSeconds).toBeGreaterThanOrEqual(Math.ceil((untilMs - window.endedMs) / 1_000))
+    expect(retryAfterSeconds).toBeLessThanOrEqual(Math.ceil((untilMs - window.startedMs) / 1_000))
+  }
+  // The fifth failure is recorded during its own request and locks for 15 minutes from then on.
+  function expectFullLock(
+    state: { failures: Array<string | number>; locked_until_ms: string | number },
+    fifthFailure: RequestWindow
+  ) {
+    expect(state.failures).toHaveLength(5)
+    const fifthFailureMs = Number(state.failures[4])
+    expect(fifthFailureMs).toBeGreaterThanOrEqual(fifthFailure.startedMs)
+    expect(fifthFailureMs).toBeLessThanOrEqual(fifthFailure.endedMs)
+    expect(Number(state.locked_until_ms) - fifthFailureMs).toBe(15 * 60 * 1_000)
+  }
+  // An evaluation takes the global pace for 7.5 seconds. Check that this one did, then keep the
+  // pace taken for longer than a test may run, so that a later request meets it however late it
+  // comes. Like openPace, a no-op at the buggy base.
+  async function takeAndHoldPace<T>(work: () => PromiseLike<T>) {
+    const { response, window } = await timed(work)
+    if (!(await newStateExists())) return { response, heldUntilMs: 0 }
+    const taken = await holder.pool.query(
+      `SELECT floor(extract(epoch FROM next_permit) * 1000)::text AS ms
+         FROM password_verification_pace`
+    )
+    const takenUntilMs = Number(taken.rows[0].ms)
+    expect(takenUntilMs).toBeGreaterThanOrEqual(window.startedMs + 7_500)
+    expect(takenUntilMs).toBeLessThanOrEqual(window.endedMs + 7_500)
+    const held = await holder.pool.query(
+      `UPDATE password_verification_pace
+          SET next_permit = date_trunc('milliseconds', clock_timestamp()) + interval '10 minutes'
+        RETURNING floor(extract(epoch FROM next_permit) * 1000)::text AS ms`
+    )
+    return { response, heldUntilMs: Number(held.rows[0].ms) }
   }
   async function withRuntime<T>(work: () => Promise<T>): Promise<T> {
     const previousPool = holder.pool
@@ -392,17 +424,19 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
     expect(await denialCount('identifier_cooldown')).toBe(cooldownDenials + 1)
   })
   it('applies the same pace to unknown and existing evaluations with burst one', async () => {
-    expect((await login('unknown@example.invalid')).status).toBe(401)
+    const evaluated = await takeAndHoldPace(() => login('unknown@example.invalid'))
+    expect(evaluated.response.status).toBe(401)
     const globalPaceDenials = await denialCount('global_pace')
-    const response = await login('member@example.invalid', 'wrong', '192.0.2.2')
-    expect(response.status).toBe(429)
+    const denied = await timed(() => login('member@example.invalid', 'wrong', '192.0.2.2'))
+    expectRetryUntil(evaluated.heldUntilMs, denied)
     expect(compare).toHaveBeenCalledTimes(1)
-    expect(Number(response.headers['retry-after'])).toBeGreaterThan(0)
-    expect(Number(response.headers['retry-after'])).toBeLessThanOrEqual(8)
     expect(await denialCount('global_pace')).toBe(globalPaceDenials + 1)
   })
   it('restores authenticated access after global pace exhaustion without refunding attempts', async () => {
-    expect((await login('unknown@example.invalid', 'wrong', '192.0.2.31')).status).toBe(401)
+    const evaluated = await takeAndHoldPace(() =>
+      login('unknown@example.invalid', 'wrong', '192.0.2.31')
+    )
+    expect(evaluated.response.status).toBe(401)
     const denied = await login('member@example.invalid', password, '192.0.2.32')
     expect(denied.status).toBe(429)
     expect(compare).toHaveBeenCalledTimes(1)
@@ -621,11 +655,15 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
 
     for (const identity of identities) {
       const octet = identity === identities[0] ? 243 : 244
+      let latestFailure!: RequestWindow
       for (let failure = 2; failure <= 5; failure++) {
         await openPace()
-        const response = await login(identity, password, `192.0.2.${octet + failure}`)
+        const { response, window } = await timed(() =>
+          login(identity, password, `192.0.2.${octet + failure}`)
+        )
         expect(response.status).toBe(401)
         expect(response.body).toEqual({ error: 'invalid_credentials' })
+        latestFailure = window
       }
       const state = (
         await holder.pool.query(
@@ -635,27 +673,29 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       ).rows[0]
       if (hasSuccessAccounting) {
         expect(state.successes).toHaveLength(40)
-        expect(state.failures).toHaveLength(5)
-        expect(Number(state.locked_until_ms)).toBeGreaterThan(0)
+        expectFullLock(state, latestFailure)
       }
     }
     const comparisonsAtCooldown = compare.mock.calls.length
-    await openPace()
-    const knownCooldown = await loginDuringCooldown(
-      'member@example.invalid',
-      password,
-      '192.0.2.251'
-    )
-    await openPace()
-    const unknownCooldown = await loginDuringCooldown(
-      'quota-shadow@example.invalid',
-      password,
-      '192.0.2.252'
-    )
-    expect(knownCooldown.body).toEqual({
-      ...unknownCooldown.body,
-      retryAfterSeconds: knownCooldown.body.retryAfterSeconds,
-    })
+    // Ask at the start of the locks and again later in them. At the start the limit of 900 seconds
+    // hides an answer that is too long, and the odd half second tells rounding up from rounding to
+    // the nearest second. The two locks start at different times, so the two answers may differ:
+    // each has to be what its own lock gives, by one rule for both.
+    for (const passedMs of [0, 5 * 60 * 1_000 + 500]) {
+      await holder.pool.query(
+        `UPDATE password_identifier_state
+            SET failures = ARRAY(SELECT failure - $1::bigint FROM unnest(failures) AS failure),
+                locked_until_ms = locked_until_ms - $1::bigint`,
+        [passedMs]
+      )
+      for (const identity of identities) {
+        const { retained } = await stateFor(identity)
+        await openPace()
+        const ip = identity === identities[0] ? '192.0.2.251' : '192.0.2.252'
+        const cooldown = await timed(() => login(identity, password, ip))
+        expectRetryUntil(Number(retained.locked_until_ms), cooldown)
+      }
+    }
     expect(compare.mock.calls).toHaveLength(comparisonsAtCooldown)
   })
   it('preserves an earlier failure across a later successful public login', async () => {
@@ -686,18 +726,21 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
     await openPace()
     expect((await login('member@example.invalid', password, '192.0.2.62')).status).toBe(200)
 
+    let latestFailure!: RequestWindow
     for (let failure = 2; failure <= 5; failure++) {
       await openPace()
-      const response = await login(
-        'member@example.invalid',
-        `wrong-${failure}`,
-        `192.0.2.${60 + failure}`
+      const { response, window } = await timed(() =>
+        login('member@example.invalid', `wrong-${failure}`, `192.0.2.${60 + failure}`)
       )
       expect(response.status).toBe(401)
+      latestFailure = window
     }
+    const { retained } = await stateFor('member@example.invalid')
+    expectFullLock(retained, latestFailure)
 
     await openPace()
-    await loginDuringCooldown('member@example.invalid', 'wrong-6', '192.0.2.70')
+    const sixthFailure = await timed(() => login('member@example.invalid', 'wrong-6', '192.0.2.70'))
+    expectRetryUntil(Number(retained.locked_until_ms), sixthFailure)
   })
   it('records durable verification-owner contention without running bcrypt', async () => {
     const lease = await acquirePasswordWork()
@@ -896,11 +939,15 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
         'UPDATE password_identifier_state SET attempts = (SELECT attempts FROM password_identifier_state WHERE user_id = $1), failures = (SELECT failures FROM password_identifier_state WHERE user_id = $1), locked_until_ms = (SELECT locked_until_ms FROM password_identifier_state WHERE user_id = $1)',
         [userId]
       )
-    const a = await loginDuringCooldown('member@example.invalid', 'wrong', '192.0.2.82')
-    const b = await loginDuringCooldown('unknown@example.invalid', 'wrong', '192.0.2.83')
-    expect(a.body).toEqual({ ...b.body, retryAfterSeconds: a.body.retryAfterSeconds })
+    const lockedUntilMs = (await stateFor('member@example.invalid')).retained.locked_until_ms
+    expect((await stateFor('unknown@example.invalid')).retained.locked_until_ms).toBe(lockedUntilMs)
+    const a = await timed(() => login('member@example.invalid', 'wrong', '192.0.2.82'))
+    const b = await timed(() => login('unknown@example.invalid', 'wrong', '192.0.2.83'))
+    // One lock and one rule for both, but a second may pass between the two requests.
+    expectRetryUntil(lockedUntilMs, a)
+    expectRetryUntil(lockedUntilMs, b)
     for (const name of ['x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset'])
-      expect(a.headers[name]).toEqual(b.headers[name])
+      expect(a.response.headers[name]).toEqual(b.response.headers[name])
   })
   it('does not extend an identifier denial on repeated denied requests', async () => {
     for (let i = 0; i < 5; i++) {
@@ -966,7 +1013,7 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
     expect(await denialCount('source_rate')).toBe(sourceRateDenials)
   })
   it('gates a correct canonical password behind the same aggregate authority', async () => {
-    await login('unknown@example.invalid')
+    await takeAndHoldPace(() => login('unknown@example.invalid'))
     const response = await login('member@example.invalid', password, '192.0.2.2')
     expect(response.status).toBe(429)
     await openPace()
@@ -1418,10 +1465,12 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
         'no-password@example.invalid',
       ]) {
         await openPace()
-        const response = await request(edge)
-          .post('/api/v1/auth/password-login')
-          .set('X-Forwarded-For', '192.0.2.123')
-          .send({ email, password: 'wrong' })
+        const { response } = await takeAndHoldPace(() =>
+          request(edge)
+            .post('/api/v1/auth/password-login')
+            .set('X-Forwarded-For', '192.0.2.123')
+            .send({ email, password: 'wrong' })
+        )
         expect({ status: response.status, body: response.body }).toEqual({
           status: 401,
           body: { error: 'invalid_credentials' },

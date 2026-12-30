@@ -12,7 +12,9 @@ not run beside the new policy/ledger contract.
 2. Back up the database and record `schema_migrations`, the SDK grant inventory,
    and the target policy hashes. Do not copy secret values into the backup
    report.
-3. Apply the compatible CRDs and deploy the new Control API migration image.
+3. Run the release-floor check (step 2 of the
+   [general order](releases-and-upgrades.md#general-order)). Only if it exits 0,
+   apply the compatible CRDs and deploy the new Control API migration image.
 4. Stop old SDK writers before allowing the new Control API to accept writes.
    `pre-gate-sync` fences both `workflow-recipes` and `control-api` at zero
    replicas, and the Control API Deployment uses `strategy: Recreate`; this is
@@ -80,11 +82,15 @@ code and manifests fails the config deploy-mirror test.
 
 Limits are tunable without a code deploy. Edit the key in the
 `control-api-config` ConfigMap for the target environment, then restart the
-Control API so the new environment is picked up:
+Control API so the new environment is picked up. Confirm first that you mean the
+right cluster: this must print the target environment's context, the value of
+`K8S_CONTEXT`:
 
 ```bash
-# Preflight: confirm you are pointed at the intended cluster before mutating it.
-kubectl config current-context   # must print the target environment's context ("$K8S_CONTEXT")
+kubectl config current-context
+```
+
+```bash
 kubectl --context "$K8S_CONTEXT" -n control-plane rollout restart deployment/control-api
 kubectl --context "$K8S_CONTEXT" -n control-plane rollout status deployment/control-api --timeout=240s
 ```

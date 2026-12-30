@@ -351,9 +351,36 @@ describe('HostIdentityTab', () => {
     expect(screen.getByRole('dialog', { name: 'Edit IDENTITY.md' })).toBeInTheDocument()
   })
 
+  it('does not report a conflict for another refusal whose text contains 409', async () => {
+    const { formatApiError } = await vi.importActual<typeof api>('../../lib/api')
+    vi.mocked(api.updateHostPersonalization).mockRejectedValue(
+      formatApiError(
+        new Response(null, { status: 403, statusText: 'Forbidden' }),
+        JSON.stringify({ error: 'hosts.clerum.io "agent-409" is forbidden', correlationId: 'c1' })
+      )
+    )
+    renderTab()
+    const dialog = await openIdentityEditor()
+    fireEvent.change(within(dialog).getByLabelText('Identity markdown'), {
+      target: { value: 'draft' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save document' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('"agent-409" is forbidden')
+    expect(
+      within(dialog).queryByRole('button', { name: 'Reload latest and reapply draft' })
+    ).toBeNull()
+  })
+
   it('reloads a conflict and reapplies the retained draft with the new resourceVersion', async () => {
+    const { formatApiError } = await vi.importActual<typeof api>('../../lib/api')
     vi.mocked(api.updateHostPersonalization)
-      .mockRejectedValueOnce(Object.assign(new Error('HTTP 409'), { status: 409 }))
+      .mockRejectedValueOnce(
+        formatApiError(
+          new Response(null, { status: 409, statusText: 'Conflict' }),
+          JSON.stringify({ error: 'resourceVersion mismatch — reload to see latest' })
+        )
+      )
       .mockResolvedValueOnce({ resourceVersion: '3' })
     vi.mocked(api.getHostPersonalization)
       .mockResolvedValueOnce(initialFiles)

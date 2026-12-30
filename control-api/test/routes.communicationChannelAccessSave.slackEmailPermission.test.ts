@@ -75,6 +75,8 @@ const CHECK_UNAVAILABLE = {
 }
 const TOKEN_REQUIRED = {
   error: 'credentials["slack-bot-token"] is required for this CommunicationChannel provider',
+  code: 'channel_credential_required',
+  params: { key: 'slack-bot-token' },
 }
 const TOKEN_REVOKED = {
   code: 'slack_bot_token_rejected',

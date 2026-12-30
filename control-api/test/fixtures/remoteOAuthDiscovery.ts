@@ -37,6 +37,12 @@ export const NOTION_PRM_JSON =
 // AS: GET https://mcp.notion.com/.well-known/oauth-authorization-server → 200
 export const NOTION_AS_JSON =
   '{"issuer":"https://mcp.notion.com","authorization_endpoint":"https://mcp.notion.com/authorize","token_endpoint":"https://mcp.notion.com/token","registration_endpoint":"https://mcp.notion.com/register","scopes_supported":["default"],"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"authorization_grant_profiles_supported":["urn:ietf:params:oauth:grant-profile:id-jag"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"],"revocation_endpoint":"https://mcp.notion.com/token","code_challenge_methods_supported":["plain","S256"],"client_id_metadata_document_supported":true,"introspection_endpoint":"https://mcp.notion.com/introspect","introspection_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"]}'
+// Re-probed 2026-12-29: Notion now advertises RFC 9207
+// (`authorization_response_iss_parameter_supported: true`), so discovery selects CIMD.
+// NOTION_AS_JSON stays as captured: it is the example of a server that offers CIMD
+// without RFC 9207, which discovery registers through DCR.
+export const NOTION_AS_2026_12_29_JSON =
+  '{"issuer":"https://mcp.notion.com","authorization_endpoint":"https://mcp.notion.com/authorize","token_endpoint":"https://mcp.notion.com/token","protected_resources":["https://mcp.notion.com","https://mcp.notion.com/mcp","https://mcp.notion.com/sse"],"registration_endpoint":"https://mcp.notion.com/register","scopes_supported":["default","ema_issuer:manage"],"response_types_supported":["code"],"response_modes_supported":["query"],"grant_types_supported":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"authorization_grant_profiles_supported":["urn:ietf:params:oauth:grant-profile:id-jag"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none","private_key_jwt"],"token_endpoint_auth_signing_alg_values_supported":["RS256","ES256"],"revocation_endpoint":"https://mcp.notion.com/token","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":true,"client_id_metadata_document_supported":true,"introspection_endpoint":"https://mcp.notion.com/introspect","introspection_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","none"]}'
 
 // ─── Linear (resource con path /mcp; PRM en root Y path-suffixed) ───────────
 // PRM (root): GET https://mcp.linear.app/.well-known/oauth-protected-resource → 200
@@ -157,6 +163,12 @@ export const PILOTS: Record<'notion' | 'linear' | 'sentry' | 'canva', PilotFixtu
   },
 }
 
+/** Notion as it answers since 2026-12-29 (see NOTION_AS_2026_12_29_JSON). */
+export const NOTION_CURRENT_PILOT: PilotFixture = {
+  ...PILOTS.notion,
+  as: { ...PILOTS.notion.as, json: NOTION_AS_2026_12_29_JSON },
+}
+
 // ─── Vercel (DCR, NOT CIMD) — transport probe repro (sondeo en vivo 2026-09-25) ──
 //
 // The exact bytes Vercel returned on 2026-09-25. Vercel serves OAuth metadata
@@ -181,7 +193,8 @@ export const VERCEL_AS_JSON =
   '{"issuer":"https://vercel.com","jwks_uri":"https://vercel.com/.well-known/jwks","subject_types_supported":["public"],"response_types_supported":["code"],"response_modes_supported":["web_message.opener"],"claims_supported":["sub","aud","exp","iat","iss","jti","nbf","nonce","preferred_username","email","picture"],"id_token_signing_alg_values_supported":["RS256"],"scopes_supported":["openid","email","profile","offline_access"],"authorization_endpoint":"https://vercel.com/oauth/authorize","device_authorization_endpoint":"https://api.vercel.com/login/oauth/device-authorization","token_endpoint":"https://api.vercel.com/login/oauth/token","revocation_endpoint":"https://api.vercel.com/login/oauth/token/revoke","userinfo_endpoint":"https://api.vercel.com/login/oauth/userinfo","code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","client_secret_jwt","private_key_jwt"],"grant_types_supported":["authorization_code","client_credentials","refresh_token","urn:ietf:params:oauth:grant-type:device_code"],"registration_endpoint":"https://api.vercel.com/login/oauth/register"}'
 
 /**
- * Vercel pilot — DCR (not CIMD), kept OUT of the `PILOTS` record so the CIMD discovery
+ * Vercel pilot — DCR (not CIMD) as captured on 2026-09-25; Vercel has since moved to
+ * CIMD, so this is a sample of a DCR server, not of Vercel today. Kept OUT of the `PILOTS` record so the CIMD discovery
  * loop (`oauth.discovery.test.ts`) is untouched. Discovery resolves through the
  * path-suffixed PRM (`resource: …/mcp`), while the transport probe finds `/mcp` dead
  * (404) and suggests the root `/` from the root PRM's `resource`.

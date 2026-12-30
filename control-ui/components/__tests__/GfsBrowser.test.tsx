@@ -1024,6 +1024,51 @@ describe('GfsBrowser', () => {
     })
   })
 
+  it.each([
+    ['timed out in the client', Object.assign(new Error('aborted'), { name: 'AbortError' })],
+    ['lost the network', new TypeError('Load failed')],
+  ])('recovers the current list after a refresh that %s', async (_case, fetchFailure) => {
+    const { apiGet: realApiGet } = await vi.importActual<typeof import('@lib/api')>('@lib/api')
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(fetchFailure))
+    const failure: Error = await realApiGet('/api/v1/gfs/tree').then(
+      () => expect.unreachable('the read must fail'),
+      caught => caught
+    )
+    failure.message = 'Reworded'
+
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller
+            init?.signal?.addEventListener('abort', () => controller.close(), { once: true })
+          },
+        })
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'application/x-ndjson' },
+        })
+      })
+    )
+    mockApiGet.mockResolvedValueOnce({ items: [child('report.md', 'file', 1)], nextCursor: null })
+    renderBrowser()
+    await screen.findByRole('button', { name: 'report.md' })
+    await waitFor(() => expect(streamController).not.toBeNull())
+
+    mockApiGet.mockRejectedValueOnce(failure).mockResolvedValue({
+      items: [child('report.md', 'file', 1), child('remote-folder', 'directory', 99)],
+      nextCursor: null,
+    })
+    const producerFrame = await controlApiProducerFrame()
+    await act(async () => {
+      streamController!.enqueue(new TextEncoder().encode(`${producerFrame}\n`))
+    })
+
+    expect(await screen.findByText('remote-folder', {}, { timeout: 3_000 })).toBeVisible()
+  })
+
   it('recovers the current list and open preview after one transient invalidation refetch failure', async () => {
     const streamControllers: ReadableStreamDefaultController<Uint8Array>[] = []
     let treeFailureUsed = false

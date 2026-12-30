@@ -73,9 +73,12 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-Once `dev`'s merge queue is switched on, a pull request into `dev` merges
-through the queue by default. Merging past the queue with the admin bypass is
-kept for a hotfix and for a queue that is broken.
+`dev` merges through GitHub's merge queue (on since 2026-12-30). A pull
+request into `dev` no longer has to be up to date with `dev`: once it has its
+approval and its required checks pass, it is added to the queue, which tests it
+on top of `dev` and the pull requests queued ahead of it and merges it with a
+merge commit. Merging past the queue with the admin bypass is kept for a hotfix
+and for a queue that is broken.
 
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
@@ -92,7 +95,12 @@ do not bump it:
 
 ```bash
 (cd <service> && npm version --no-git-tag-version <version on the base>)
-git checkout <base sha> -- external-rest-api/src/releaseManifest.ts   # external-rest-api and rpc-proxy only
+```
+
+For external-rest-api and rpc-proxy, also restore the release manifest:
+
+```bash
+git checkout <base sha> -- external-rest-api/src/releaseManifest.ts
 ```
 
 What counts as a code change is the same for the bump script and for the check: every file under a root, except what a running service does not
@@ -294,9 +302,9 @@ Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
   repository secrets, the ones merge announcements use. Without them it prints
   the message as a warning in the run log and posts nothing.
 
-Once `dev`'s merge queue is on, push runs on `dev` belong to
-`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
-this message is the report.
+Push runs on `dev` belong to `github-merge-queue[bot]`, because `dev` merges
+through the merge queue, so GitHub's own failure email reaches nobody and this
+message is the report.
 
 ### What is fixed and what moves
 
@@ -333,11 +341,16 @@ make minikube-setup
 ```
 
 `MINIKUBE_IMAGE_TAG` overrides the pinned tag for one run. It edits a temporary
-copy of the deploy tree, never the committed file:
+copy of the deploy tree, never the committed file. For the newest dev builds:
 
 ```bash
-MINIKUBE_IMAGE_TAG=latest make minikube-setup   # newest dev builds
-MINIKUBE_IMAGE_TAG=v0.9.0 make minikube-setup   # an older release
+MINIKUBE_IMAGE_TAG=latest make minikube-setup
+```
+
+For an older release:
+
+```bash
+MINIKUBE_IMAGE_TAG=v0.9.0 make minikube-setup
 ```
 
 On a branch where the release-prep commit has landed but the tag has not been
@@ -396,12 +409,30 @@ Read the notes for every release you skip over, not only the target release.
 
 ### General order
 
-1. **Back up the database** (`control-postgres`) before any upgrade.
-2. **Apply the CRDs first.**
+1. **Back up the database** (`control-postgres`) before any upgrade, and
+   [verify that the backup restores](control-database-backup.md).
+2. **Check the release floor**, from the checkout of the release you are about
+   to roll out. It comes before the CRDs, because a refused release must not
+   leave its older CRDs under the newer pods that keep running. Set `KCTX` to
+   the cluster you are upgrading; never rely on the current context:
 
    ```bash
-   KCTX=<your-context>   # the cluster you are upgrading; never rely on the current context
-   kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+   KCTX='<your-context>'
+   ```
+
+   The check applies nothing. Continue only if it exits 0; the
+   [install steps](production.md#install-order) explain each code it prints.
+
+   ```bash
+   CONTEXT="${KCTX:?set it first}" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/run-control-api-db-migration.sh \
+     --check-release-floor --overlay '<your-overlay>'
+   ```
+
+3. **Apply the CRDs**, from the same checkout and before any image.
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 2}" apply -f ./charts/clerum-crds/crds/
    ```
 
    `helm upgrade` does not update files in a chart's `crds/` directory, so you
@@ -414,7 +445,7 @@ Read the notes for every release you skip over, not only the target release.
    [`charts/clerum-crds/crds/host.yaml`](../../charts/clerum-crds/crds/host.yaml)
    mark these fields. See also the [CRD reference](../crds/README.md).
 
-3. **Then roll out the images** for the new release, all from the same tag.
+4. **Then roll out the images** for the new release, all from the same tag.
    Before you do, check the feature-specific notes below for an order that
    replaces this step. The [user access foundation
    upgrade](user-access-foundation-upgrade.md) is one: it runs the migration
@@ -429,7 +460,50 @@ Read the notes for every release you skip over, not only the target release.
    it rolls first, runs already in progress continue, and new runs stay
    `Pending` and are retried on each run poll until the migrations are
    applied.
-4. **Follow any feature-specific runbook** below.
+5. **Follow any feature-specific runbook** below.
+
+### v0.13.0
+
+v0.13.0 is the release after v0.12.1. The tag points at
+`023555993ffd5a0ce1591e96c8adfc82d368644e`. Signed desktop installers for
+version `0.13.0` are on the
+[GitHub Release](https://github.com/evenfire-ai/evenfire/releases/tag/v0.13.0).
+Member-facing behavior is in
+[Use the Desktop App](../how-to/use-the-desktop-app.md),
+[Configure approvals](../how-to/configure-approvals.md), and
+[McpServer](../crds/mcpserver.md).
+
+Before you roll images from `:v0.12.1` to `:v0.13.0`:
+
+1. Apply the CRDs, as in the general order above. Host gains
+   `spec.approval.modeCeiling`, per-channel `allowModeChange`,
+   `shellClassifierModel`, `approvers`, and `teams`. A ceiling or an
+   `allowModeChange: false` written while the old CRD is installed is dropped
+   by the API server; write it again after the CRD is applied. See
+   [Host approval mode ceiling](../crds/host.md#approval-mode-ceiling).
+   McpServer no longer has `spec.contextRef`. Applying the new CRD prunes that
+   field from objects already stored. WorkflowRecipe gains terminal teardown
+   and secret-ownership status. The CommunicationChannel schema changed in
+   the same chart.
+2. Apply the Role updates the deploy account cannot write.
+   host-context-controller needs `watch` on Deployments in `mcp-server`
+   ([HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)). Its Role in
+   `rpc-proxy` needs `list` on Pods and `get` on the `rpc-proxy` Deployment.
+   Run `deploy/scripts/bootstrap-rbac.sh` before the new
+   host-context-controller image. On the managed cluster the same step is
+   `CONFIRM=yes make -f Makefile.infra gcp-prod-post-deploy-sync`.
+3. Roll the images only after those two steps. If this upgrade also crosses
+   the user-access migration, follow
+   [User access foundation](user-access-foundation-upgrade.md): External REST
+   and Profile UI before control-api. Roll workflow-recipes after the
+   control-api migration Job, or new runs stay `Pending`.
+4. Read [Changed code defaults](#changed-code-defaults-v0130-and-one-later-change)
+   for variables you left unset. The session-lifetime item in that section is
+   not in the v0.13.0 tag.
+
+OIDC member sign-in stays off until the deployment enables it. The desktop
+sign-in screen offers **Continue with** only then. See
+[First run](../how-to/use-the-desktop-app.md#first-run).
 
 ### Feature-specific notes
 
@@ -442,7 +516,8 @@ Read the notes for every release you skip over, not only the target release.
 | [Snippet runner Node permissions](#snippet-runner-node-permissions)                      | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                                                                                                                                                                                                   |
 | [rpc-proxy default changes](#rpc-proxy-default-changes)                                  | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                                                                                                                                                                                                            |
 | [User access foundation upgrade](user-access-foundation-upgrade.md)                      | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                                                                                                                                                                                              |
-| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)                | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                                                    |
+| [v0.13.0](#v0130)                                                                        | You upgrade from v0.12.1. Apply the CRDs and the two Role updates before the new images.                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| [Changed code defaults](#changed-code-defaults-v0130-and-one-later-change)               | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                                                    |
 | [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)                    | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                                                                                                                                                                                                    |
 | [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                          | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                                                               |
 | [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)                | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                                                             |
@@ -498,12 +573,13 @@ network access under `--permission`, and the runner does not pass `--allow-net`
 than 22.13.0, or a 23.x release older than 23.5.0) the startup check fails and
 the runner exits.
 
-### Changed code defaults (first release after v0.12.0)
+### Changed code defaults (v0.13.0, and one later change)
 
-These defaults apply only where a variable is unset. Check the env of your
-Deployments against each item before you upgrade.
+The items below shipped in v0.13.0, except **Session lifetimes**, which
+landed on `dev` after tag `v0.13.0`. They apply only where a variable is
+unset. Check the env of your Deployments against each item before you upgrade.
 
-- **Session lifetimes.** Shared V1 session tokens have a fixed 30-day issuance
+- **Session lifetimes.** Not in v0.13.0. Shared V1 session tokens have a fixed 30-day issuance
   lifetime (2592000 seconds), with no environment-variable override. Profile
   session cookies also default to 30 days and their retention can be changed
   with `EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS`; changing cookie
@@ -524,7 +600,7 @@ Deployments against each item before you upgrade.
 
 ### rpc-proxy default changes
 
-The first release after v0.12.0 changes one rpc-proxy built-in default and makes
+v0.13.0 changes one rpc-proxy built-in default and makes
 an invalid status or activity stream cap stop startup. A built-in default
 applies when the variable is unset or empty in `rpc-proxy-config`.
 
@@ -724,9 +800,8 @@ To repair one, see
 
 Before you roll the new HCC image:
 
-1. Apply the CRDs
-   (`kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/`). The
-   CommunicationChannel CRD now declares `status.conditions`.
+1. Apply the CRDs, after the release floor check (steps 2 and 3 of the
+   [general order](#general-order)). The CommunicationChannel CRD now declares `status.conditions`.
 2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
    gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
    `rolebindings`, `update` on `roles` and `rolebindings`, and `get` and `patch` on
@@ -2044,3 +2119,22 @@ product used this sign-in by default.
   rollback needs them too.
 - You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
   profile-ui at any time. It does not read them.
+
+### Remote OAuth connectors in the Marketplace
+
+Administrators can install remote OAuth connectors from the Marketplace. No CRD
+changes, and connectors that are already installed keep working. Three answers
+of control-api change:
+
+- **A sign-in to a connector that is in progress during the upgrade is refused
+  once**, with `400 oauth_state_outdated`. The person starts **Connect** again.
+  A sign-in is valid for 10 minutes, so this ends 10 minutes after the upgrade.
+- **Adding a connector to a Context needs an existing McpServer.** `POST` and
+  `PUT` of a Context through control-api answer `422 unknown_mcp_server` when
+  they add a name that has no McpServer. Names already in the Context are not
+  checked. If a script of yours creates the Context first, create the McpServer
+  first instead. Writes with `kubectl` are not checked.
+- **`POST /api/v1/admin/registry/upgrade` refuses two cases** that it accepted
+  before: a remote OAuth connector (`409 remote_oauth_upgrade_unsupported`;
+  uninstall it and install the new version), and an entry with a different name
+  than the installed one (`409 mcp_server_entry_identity_mismatch`).

@@ -19,13 +19,13 @@
     },
     "unpaired": {
       "forgotPassword": {
-        "url": "https://profile.explicit.example.test:9444/forgot-password?email=user%40example.test"
+        "url": "https://profile.golden.example.test/forgot-password?email=user%40example.test"
       },
       "settingsWithEmail": {
-        "url": "https://profile.explicit.example.test:9444/settings/profile"
+        "url": "https://profile.golden.example.test/settings/profile"
       },
       "settingsWithoutEmail": {
-        "url": "https://profile.explicit.example.test:9444/settings/profile"
+        "url": "https://profile.golden.example.test/settings/profile"
       },
       "copyGfsLink": {
         "url": "https://profile.golden.example.test/open/files?uri=gfs%3A%2F%2Fmain%2F0123456789abcdef0123456789abcdef"
@@ -39,7 +39,7 @@
         "url": "https://profile.golden.example.test/forgot-password?email=user%40example.test"
       },
       "settingsWithEmail": {
-        "url": "https://profile.hub.example.test/settings/profile"
+        "url": "https://profile.golden.example.test/settings/profile"
       },
       "settingsWithoutEmail": {
         "url": "https://profile.golden.example.test/settings/profile"

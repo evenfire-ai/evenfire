@@ -301,10 +301,10 @@ export class DualConversationStore implements ConversationStore {
     ])
   }
 
-  async persistTurnCancel(conv: Conversation): Promise<void> {
+  async persistTurnCancel(conv: Conversation, pendingRequestId?: string): Promise<void> {
     await Promise.all([
-      Promise.resolve(this.memory.persistTurnCancel(conv)),
-      Promise.resolve(this.sqlite.persistTurnCancel(conv)),
+      Promise.resolve(this.memory.persistTurnCancel(conv, pendingRequestId)),
+      Promise.resolve(this.sqlite.persistTurnCancel(conv, pendingRequestId)),
     ])
   }
 

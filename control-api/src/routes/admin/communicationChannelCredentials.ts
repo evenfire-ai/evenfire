@@ -1,4 +1,4 @@
-import { type Response, Router } from 'express'
+import { type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
@@ -10,6 +10,7 @@ import {
   checkSlackAppPerChannel,
   isSlackChannel,
 } from '../../services/slackSharedWorkspaceCheck.js'
+import { sendChannelNotFound } from './communicationChannelRefusals.js'
 import {
   ccCredentialsSecretName,
   communicationChannelCredentialsSecretRefError,
@@ -122,6 +123,30 @@ export function sendSlackAppCheckRefusal(
   return true
 }
 
+type CredentialsChannel = {
+  spec?: Record<string, unknown> & { credentialsSecretRef?: { name?: string } }
+}
+
+/** The stored channel of a credentials write, or null after answering that it does not exist. */
+async function readChannelOrRefuse(
+  gateway: K8sGateway,
+  req: Request,
+  res: Response,
+  name: string,
+  namespace: string
+): Promise<CredentialsChannel | null> {
+  try {
+    return (await gateway.getResource(
+      'communicationchannels',
+      name,
+      namespace
+    )) as CredentialsChannel
+  } catch (err) {
+    if (sendChannelNotFound(req, res, err)) return null
+    throw err
+  }
+}
+
 export function registerCommunicationChannelCredentialsRoutes(
   router: Router,
   gateway: K8sGateway
@@ -192,12 +217,8 @@ export function registerCommunicationChannelCredentialsRoutes(
       }
       const data = validation.values
 
-      const cc = (await gateway.getResource('communicationchannels', name, ns)) as {
-        metadata?: { name?: string }
-        spec?: Record<string, unknown> & {
-          credentialsSecretRef?: { name?: string }
-        }
-      }
+      const cc = await readChannelOrRefuse(gateway, req, res, name, ns)
+      if (!cc) return
       const storedSpec = cc.spec
       const existingSecretName = storedSpec?.credentialsSecretRef?.name
       if (existingSecretName) {
@@ -249,12 +270,17 @@ export function registerCommunicationChannelCredentialsRoutes(
       // Only the ref changes, on the channel as it is stored now. The spec read
       // above can be older than another save, and writing it back would undo that
       // save: a channel restricted meanwhile would be open again.
-      await gateway.mutateResource(
-        'communicationchannels',
-        name,
-        current => ({ spec: { ...current.spec, credentialsSecretRef: { name: secretName } } }),
-        ns
-      )
+      try {
+        await gateway.mutateResource(
+          'communicationchannels',
+          name,
+          current => ({ spec: { ...current.spec, credentialsSecretRef: { name: secretName } } }),
+          ns
+        )
+      } catch (err) {
+        if (sendChannelNotFound(req, res, err)) return
+        throw err
+      }
       // Names-only for consistency with the rotated:true branch and the #223
       // policy. The write result (the CommunicationChannel CRD) is not
       // echoed — respond with only the written key NAMES.
@@ -279,13 +305,9 @@ export function registerCommunicationChannelCredentialsRoutes(
         res.status(400).json({ error: 'unsupported_credential_key' })
         return
       }
-      const { spec: storedSpec } = (await gateway.getResource(
-        'communicationchannels',
-        name,
-        ns
-      )) as {
-        spec?: { credentialsSecretRef?: { name?: string } }
-      }
+      const cc = await readChannelOrRefuse(gateway, req, res, name, ns)
+      if (!cc) return
+      const storedSpec = cc.spec
       const secretName = storedSpec?.credentialsSecretRef?.name
       if (!secretName) {
         res.status(404).json({ error: 'credentials_secret_not_found' })

@@ -1,0 +1,666 @@
+#!/usr/bin/env bash
+# Backup and restore drill for the control database. The dump and the restore
+# are real: the source is a postgres:16-alpine container, `kubectl exec` is a
+# stub that runs in it, and `docker` is the real one behind a recording wrapper.
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+BACKUP="$ROOT/deploy/scripts/backup-control-postgres.sh"
+VERIFY="$ROOT/deploy/scripts/verify-backup-control-postgres.sh"
+[ -f "$BACKUP" ] || { printf 'FAIL: script not found: %s\n' "$BACKUP" >&2; exit 1; }
+[ -f "$VERIFY" ] || { printf 'FAIL: script not found: %s\n' "$VERIFY" >&2; exit 1; }
+
+REAL_DOCKER="$(command -v docker)" || { echo 'FAIL: docker is required' >&2; exit 1; }
+export REAL_DOCKER
+IMAGE=postgres:16-alpine
+TMP="$(mktemp -d)"
+TMP="$(cd -P -- "$TMP" && pwd -P)"
+SRC="control-db-backup-test-$$-$RANDOM"
+TENANT_SRC="$SRC-tenant"
+BIN="$TMP/bin"
+mkdir -p "$BIN"
+
+cleanup() {
+  local log name
+  "$REAL_DOCKER" rm -f -v "$SRC" "$TENANT_SRC" >/dev/null 2>&1 || true
+  # A failing script under test may leave its container: remove those too.
+  for log in "$TMP"/*.docker; do
+    [ -f "$log" ] || continue
+    name="$(sed -n 's/^run .*--name \([^ ]*\).*/\1/p' "$log")"
+    [ -z "$name" ] || "$REAL_DOCKER" rm -f -v "$name" >/dev/null 2>&1 || true
+  done
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  [ ! -s "$TMP/out" ] || { printf -- '--- output ---\n' >&2; cat "$TMP/out" >&2; }
+  exit 1
+}
+pass() { printf 'PASS: %s\n' "$*"; }
+
+cat >"$BIN/kubectl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+expected="--context=fixture-context -n $POD_NAMESPACE exec -i deployment/control-postgres"
+if [ "$1 $2 $3 $4 $5 $6" != "$expected" ]; then
+  echo "unexpected kubectl call: $*" >&2
+  exit 64
+fi
+shift 6
+if [ "$1" = -c ]; then
+  if [ "$2" != "$POD_CONTAINER" ]; then
+    echo "error: container $2 is not valid for pod control-postgres" >&2
+    exit 1
+  fi
+  shift 2
+fi
+[ "$1" = -- ] || { echo "unexpected kubectl call: $*" >&2; exit 64; }
+shift
+in_pod() { "$REAL_DOCKER" exec -i "$SRC" "$@"; }
+[ -z "${KUBECTL_PIDS:-}" ] || echo "$$" >>"$KUBECTL_PIDS"
+case "${KUBECTL_HOOK:-}:$*" in
+  hung-dump:*'pg_dump '*)
+    "$REAL_DOCKER" exec -i \
+      -e PATH=/tmp/hanging:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$SRC" "$@"
+    exit
+    ;;
+  hung-kubectl:*'pg_dump '*)
+    exec sleep 300
+    ;;
+  lingering-session:*'psql '*' -f -'*)
+    # A connection that stays open after the remote command ends.
+    in_pod "$@"
+    exec sleep 300
+    ;;
+  slow-session-end:*pg_terminate_backend*)
+    : >"$KUBECTL_PIDS.ending"
+    sleep 2
+    in_pod "$@"
+    : >"$KUBECTL_PIDS.ended"
+    exit
+    ;;
+  write-during-backup:*'pg_dump '*)
+    "$REAL_DOCKER" exec "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles \
+      -c "INSERT INTO users (email, password_hash) VALUES ('late@example.com', 'synthetic-late')"
+    ;;
+  failing-dump:*'pg_dump '*)
+    "$REAL_DOCKER" exec -i \
+      -e PATH=/tmp/failing:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$SRC" "$@"
+    exit
+    ;;
+  cut-dump:*'pg_dump '* | cut-roles:*pg_dumpall*)
+    # A stream cut in transit: fewer bytes arrive and the exit status is 0.
+    set +o pipefail
+    in_pod "$@" | head -c 300
+    exit 0
+    ;;
+esac
+in_pod "$@"
+STUB
+
+cat >"$BIN/docker" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$DOCKER_LOG"
+case "$1" in
+  rm)
+    name="${!#}"
+    "$REAL_DOCKER" inspect -f '{{range .Mounts}}{{.Name}}{{end}}' "$name" >>"$DOCKER_LOG.volumes"
+    if [ -n "${INSPECT_SQL:-}" ]; then
+      "$REAL_DOCKER" exec -i "$name" psql -XAtq -U fixture_admin -d profiles -f - \
+        <"$INSPECT_SQL" >"$DOCKER_LOG.inspect" 2>&1 ||
+        true # the assertions read the captured error; the removal must still run
+    fi
+    ;;
+  exec)
+    if [ -n "${INTERRUPT_RESTORE:-}" ] && [[ "$*" == *pg_restore* ]]; then
+      kill -TERM "$PPID"
+      exit 0
+    fi
+    ;;
+esac
+exec "$REAL_DOCKER" "$@"
+STUB
+chmod 755 "$BIN/kubectl" "$BIN/docker"
+# The pod of deploy/base; the tenant case below overrides all three.
+export SRC POD_NAMESPACE=fixture-namespace POD_CONTAINER=postgres PATH="$BIN:$PATH"
+
+# ── the restore guide keeps the old volume ─────────────────────────────────
+# Step 2 of the guide, run as written over a stub cluster in which a claim in
+# deletion goes with its last pod, and its volume with it unless that is Retain.
+GUIDE="$ROOT/docs/deploy/control-database-backup.md"
+guide_block() { # <text only this block contains>
+  ruby -e '
+    blocks = File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m)
+    found = blocks.select { |_, body| body.include?(ARGV[1]) }
+    abort("#{found.size} blocks of the guide contain #{ARGV[1]}") unless found.size == 1
+    puts found[0][1].gsub(/^#{found[0][0]}/, "")
+  ' "$GUIDE" "$1"
+}
+KEEP_BLOCK="$(guide_block '"persistentVolumeReclaimPolicy":"Retain"')"
+STOP_BLOCK="$(guide_block '>claim.new')"
+DELETE_BLOCK="$(guide_block 'delete pvc control-postgres-data')"
+RESUME_BLOCK="$(guide_block 'NEW_CLAIM=no')"
+# macOS bash 3.2 reads a paste through a terminal queue of 1024 bytes and can
+# garble a longer block.
+for block in "$KEEP_BLOCK" "$STOP_BLOCK" "$DELETE_BLOCK" "$RESUME_BLOCK"; do
+  [ "${#block}" -le 1000 ] || fail "a block of the restore guide has ${#block} characters: ${block:0:60}"
+done
+
+mkdir "$TMP/cluster-bin"
+cat >"$TMP/cluster-bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# State in $CLUSTER: replicas, pod, claim ("volume=<pv> deleting=<time>") and
+# one file per volume that holds its reclaim policy. stop-<step> fails a step.
+set -euo pipefail
+cd "$CLUSTER"
+echo "$*" >>calls
+[ "$1 $2" = '--context fixture-context' ] || { echo "unexpected kubectl call: $*" >&2; exit 64; }
+shift 2
+[ "$1" != -n ] || shift 2
+stops() { [ ! -e "stop-$1" ] || { echo "Error from server: $1 failed" >&2; exit 1; }; }
+claim_volume() { sed 's/^volume=//; s/ .*//' claim; }
+settle() {
+  local volume
+  [ "$(cat replicas)" != 0 ] || [ -e stop-pod ] || rm -f pod
+  if [ -e claim ] && [ ! -e pod ] && grep -q 'deleting=.' claim; then
+    volume="$(claim_volume)"
+    rm claim
+    [ "$(cat "$volume")" = Retain ] || rm "$volume"
+  fi
+  if [ "$(cat replicas)" = 1 ] && [ ! -e pod ] && [ -e claim ]; then
+    [ -n "$(claim_volume)" ] || { echo Delete >pv-new; echo 'volume=pv-new deleting=' >claim; }
+    : >pod
+  fi
+}
+settle
+case "$*" in
+  'get pvc control-postgres-data '*)
+    if [ ! -e claim ]; then
+      [[ "$*" == *--ignore-not-found* ]] && exit 0
+      echo 'Error from server (NotFound): persistentvolumeclaims "control-postgres-data" not found' >&2
+      exit 1
+    fi
+    case "$*" in
+      *'-o json') printf '{"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"control-postgres-data","namespace":"control-plane","uid":"u"},"spec":{"accessModes":["ReadWriteOnce"],"volumeName":"%s"},"status":{"phase":"Bound"}}' "$(claim_volume)" ;;
+      *'jsonpath={.spec.volumeName}') printf '%s' "$(claim_volume)" ;;
+      *) printf '%s' "$(cat claim)" ;;
+    esac
+    ;;
+  'patch pv '*)
+    stops patch
+    [ -e "$3" ] || { echo "Error from server (NotFound): persistentvolumes \"$3\" not found" >&2; exit 1; }
+    [ -e stop-policy ] || echo Retain >"$3"
+    ;;
+  'get pv '*) [ -n "$3" ] && [ -e "$3" ] && printf '%s' "$(cat "$3")" ;;
+  'scale --replicas='*) stops scale; echo "${2#--replicas=}" >replicas; settle ;;
+  'wait --for=delete pod '*) [ ! -e pod ] || { echo 'error: timed out waiting for the condition' >&2; exit 1; } ;;
+  'get pods '*) [ ! -e pod ] || echo pod/control-postgres-0 ;;
+  'delete pvc control-postgres-data --ignore-not-found')
+    [ -e claim ] || exit 0
+    sed -i.bak 's/deleting=$/deleting=now/' claim
+    settle
+    [ ! -e claim ] || { echo 'error: the claim is still in use' >&2; exit 1; }
+    ;;
+  'create -f '*)
+    stops create
+    [ ! -e claim ] || { echo 'Error from server (AlreadyExists)' >&2; exit 1; }
+    ruby -rjson -e '
+      claim = JSON.parse(File.read(ARGV[0]))
+      ok = claim["kind"] == "PersistentVolumeClaim" && claim["metadata"].keys == %w[name namespace] &&
+        claim["spec"] == { "accessModes" => ["ReadWriteOnce"] } && !claim.key?("status")
+      abort("the saved claim is not a new claim: #{claim}") unless ok
+    ' "$OLDPWD/$3"
+    echo 'volume= deleting=' >claim
+    ;;
+  'rollout status '*) [ -e pod ] || { echo 'error: timed out waiting for the condition' >&2; exit 1; } ;;
+  *) echo "unexpected kubectl call: $*" >&2; exit 64 ;;
+esac
+STUB
+chmod 755 "$TMP/cluster-bin/kubectl"
+
+# keep_volume <bound|deleting> <none|patch|policy|scale|pod|create>: the state of the
+# claim at the start, and the step that fails on the first run.
+keep_volume() {
+  local name="restore guide, claim $1, failing step $2" dir="$TMP/guide-$1-$2" first=''
+  mkdir -p "$dir/cluster" "$dir/work"
+  echo 1 >"$dir/cluster/replicas"
+  : >"$dir/cluster/pod"
+  echo Delete >"$dir/cluster/pv-old"
+  echo 'volume=pv-old deleting=' >"$dir/cluster/claim"
+  [ "$1" = bound ] || echo 'volume=pv-old deleting=2026-12-29T10:00:00Z' >"$dir/cluster/claim"
+  if [ "$2" != none ]; then
+    : >"$dir/cluster/stop-$2"
+    # The reader pastes the next blocks all the same, repairs, and starts again.
+    first="$KEEP_BLOCK
+$STOP_BLOCK
+$DELETE_BLOCK
+cp -R \"\$CLUSTER\" ../stopped
+rm \"\$CLUSTER/stop-$2\"
+echo '--- second run ---'"
+  fi
+  (
+    cd "$dir/work"
+    PATH="$TMP/cluster-bin:$PATH" CLUSTER="$dir/cluster" KCTX=fixture-context NS=control-plane \
+      "$BASH" -c "$first
+$KEEP_BLOCK
+$STOP_BLOCK
+KCTX=other-context
+$DELETE_BLOCK
+KCTX=fixture-context
+$DELETE_BLOCK
+$DELETE_BLOCK
+$RESUME_BLOCK
+$STOP_BLOCK
+$DELETE_BLOCK"
+  ) >"$TMP/out" 2>&1 || true # the state below is what counts, not the last status
+  [ "$(cat "$dir/cluster/pv-old" 2>/dev/null)" = Retain ] || fail "$name: the old volume is lost"
+  if [ "$2" != none ] && [ "$2" != create ]; then
+    sed '/^--- second run ---$/,$d' "$TMP/out" | grep -q '^STOP' || fail "$name: the first run does not say STOP"
+    ! grep -q 'delete pvc' "$dir/stopped/calls" || fail "$name: the claim was deleted after a STOP"
+    case "$2" in
+      patch | policy)
+        [ -e "$dir/stopped/pod" ] && ! grep -q scale "$dir/stopped/calls" ||
+          fail "$name: Postgres was stopped although its volume is not kept"
+        ;;
+    esac
+  fi
+  ! grep -q -- '--context other-context' "$dir/cluster/calls" ||
+    fail "$name: the claim of another cluster was deleted"
+  # The delete block ran twice in a row, and the last two blocks again at the end.
+  [ "$(grep -c 'delete pvc' "$dir/cluster/calls")" -le 1 ] || fail "$name: the new claim was deleted"
+  [ -s "$dir/work/control-postgres-claim.json" ] || fail "$name: the saved claim is empty"
+  [ -e "$dir/cluster/pod" ] && [ "$(cat "$dir/cluster/claim")" = 'volume=pv-new deleting=' ] ||
+    fail "$name: Postgres does not run on a new volume at the end"
+}
+for claim in bound deleting; do
+  for step in none patch policy scale pod create; do keep_volume "$claim" "$step"; done
+done
+pass 'the restore guide keeps the old volume from every start and after every stop'
+
+# ── source database ────────────────────────────────────────────────────────
+"$REAL_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$REAL_DOCKER" pull -q "$IMAGE" >/dev/null
+start_source() { # <name> <superuser> <database>
+  "$REAL_DOCKER" run -d --name "$1" --network none -e POSTGRES_USER="$2" \
+    -e POSTGRES_DB="$3" -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >/dev/null
+}
+wait_for_source() { # <name> <superuser> <database>
+  for _ in $(seq 1 240); do
+    "$REAL_DOCKER" exec "$1" pg_isready -q -h localhost -U "$2" -d "$3" && return 0
+    sleep 0.25
+  done
+  fail "$1 did not become ready"
+}
+start_source "$SRC" fixture_admin profiles
+start_source "$TENANT_SRC" postgres tenant_profiles
+wait_for_source "$SRC" fixture_admin profiles
+wait_for_source "$TENANT_SRC" postgres tenant_profiles
+"$REAL_DOCKER" exec -i "$TENANT_SRC" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d tenant_profiles -f - <<'SQL'
+CREATE TABLE schema_migrations (version text PRIMARY KEY);
+INSERT INTO schema_migrations VALUES ('0001_control_api_baseline');
+CREATE TABLE users (id serial PRIMARY KEY);
+INSERT INTO users DEFAULT VALUES;
+CREATE TABLE control_admin_users (id serial PRIMARY KEY);
+SQL
+
+ROLE_SECRET="fixture-role-$RANDOM$RANDOM"
+HASH_VALUE="fixture-hash-$RANDOM$RANDOM"
+"$REAL_DOCKER" exec -i "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -f - <<SQL >/dev/null
+CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO schema_migrations (version) VALUES ('0002_workflow_runs_audit_recipe_triggered_at_index'), ('0001_control_api_baseline');
+CREATE TABLE users (id serial PRIMARY KEY, email text NOT NULL, password_hash text NOT NULL);
+INSERT INTO users (email, password_hash)
+  SELECT 'member' || n || '@example.com', '${HASH_VALUE}' FROM generate_series(1, 3) n;
+CREATE TABLE control_admin_users (id serial PRIMARY KEY, status text NOT NULL, password_hash text);
+INSERT INTO control_admin_users (status, password_hash) VALUES ('active', '${HASH_VALUE}'), ('active', NULL);
+CREATE ROLE control_api_runtime LOGIN PASSWORD '${ROLE_SECRET}';
+CREATE ROLE trace_maintenance_runtime LOGIN PASSWORD '${ROLE_SECRET}';
+CREATE ROLE workflow_recipes_runtime LOGIN PASSWORD '${ROLE_SECRET}';
+CREATE ROLE gfs_controller LOGIN NOINHERIT PASSWORD '${ROLE_SECRET}';
+CREATE ROLE gfs_controller_reader LOGIN NOINHERIT PASSWORD '${ROLE_SECRET}';
+GRANT SELECT, INSERT, UPDATE ON users TO control_api_runtime;
+GRANT USAGE ON SEQUENCE users_id_seq TO control_api_runtime;
+GRANT SELECT, DELETE ON schema_migrations TO trace_maintenance_runtime;
+GRANT SELECT ON users TO workflow_recipes_runtime;
+GRANT SELECT (id, status) ON control_admin_users TO gfs_controller, gfs_controller_reader;
+REVOKE CONNECT ON DATABASE profiles FROM PUBLIC;
+GRANT CONNECT ON DATABASE profiles TO control_api_runtime, gfs_controller_reader;
+ALTER DATABASE profiles SET statement_timeout = '41s';
+ALTER ROLE control_api_runtime IN DATABASE profiles SET lock_timeout = '7s';
+CREATE DATABASE fixture_extra;
+SQL
+"$REAL_DOCKER" exec -i "$SRC" sh -c 'mkdir /tmp/failing
+printf "#!/bin/sh\nprintf partial\necho synthetic dump failure >&2\nexit 1\n" >/tmp/failing/pg_dump
+chmod 755 /tmp/failing/pg_dump
+mkdir /tmp/hanging
+printf "#!/bin/sh\nexec sleep 300\n" >/tmp/hanging/pg_dump
+chmod 755 /tmp/hanging/pg_dump'
+
+# ── helpers ────────────────────────────────────────────────────────────────
+backup() { # <output dir> [hook] [context]
+  KUBECTL_HOOK="${2:-}" DOCKER_LOG="$TMP/backup-docker.log" "$BASH" "$BACKUP" \
+    --context "${3:-fixture-context}" --namespace fixture-namespace --output-dir "$1" >"$TMP/out" 2>&1
+}
+assert_no_secrets() { # <file>...
+  ! grep -aF -e "$ROLE_SECRET" -e "$HASH_VALUE" "$@" >/dev/null || fail "a secret or hash appears in $*"
+}
+assert_no_backup() { # <dir> <what>
+  [ -z "$(find "$1" -mindepth 1 2>/dev/null)" ] || fail "$2 left files: $(find "$1" -mindepth 1)"
+}
+
+# ── backup ─────────────────────────────────────────────────────────────────
+mkdir -p "$TMP/checkout/inner"
+git init -q "$TMP/checkout"
+ln -s "$TMP/checkout/inner" "$TMP/link-into-checkout"
+for dir in "$TMP/checkout" "$TMP/checkout/inner" "$TMP/checkout/not/yet/there" "$TMP/link-into-checkout"; do
+  ! backup "$dir" || fail "an output directory inside a git checkout was accepted: $dir"
+  grep -q 'git checkout' "$TMP/out" || fail "refusal does not say why: $dir"
+done
+[ ! -e "$TMP/checkout/not" ] || fail 'a refused run created directories in the checkout'
+[ -z "$(find "$TMP/checkout" -name '*.dump')" ] || fail 'a dump was written into a checkout'
+pass 'an output directory inside a git checkout is refused'
+
+for hook in failing-dump cut-dump cut-roles; do
+  ! backup "$TMP/$hook" "$hook" || fail "$hook: the backup reported success"
+  assert_no_backup "$TMP/$hook" "$hook"
+  assert_no_secrets "$TMP/out"
+  case "$hook" in
+    failing-dump) grep -q 'synthetic dump failure' "$TMP/out" || fail 'the pg_dump error is hidden' ;;
+    *) grep -q 'cut off' "$TMP/out" || fail "$hook: the failure does not name the cut stream" ;;
+  esac
+done
+pass 'a failing or cut-off dump leaves no finished backup'
+
+! backup "$TMP/wrong-context" '' other-context || fail 'a wrong context: the backup reported success'
+assert_no_backup "$TMP/wrong-context" 'a wrong context'
+grep -q 'unexpected kubectl call: --context=other-context' "$TMP/out" || fail 'the kubectl error is hidden'
+grep -q 'the database could not be read' "$TMP/out" || fail 'a wrong context is not reported'
+! grep -q 'WARNING' "$TMP/out" || fail 'a wrong context warns about sessions that never opened'
+pass 'a database that was never reached gives its own error and nothing else'
+
+GOOD="$TMP/good"
+(umask 022 && backup "$GOOD" write-during-backup) || fail 'backup failed'
+for file in database.dump roles.sql manifest.txt; do
+  [ -s "$GOOD/$file" ] || fail "missing $file"
+done
+[ "$(find "$GOOD" -mindepth 1 | wc -l | tr -d ' ')" = 3 ] || fail "unexpected files in $GOOD"
+[ -z "$(find "$GOOD" -type f ! -perm 600)" ] || fail 'a backup file is not mode 600'
+pass 'files are created with mode 600'
+
+for line in users_rows=3 control_admin_users_rows=2 schema_migrations_rows=2 \
+  newest_migration=0002_workflow_runs_audit_recipe_triggered_at_index database=profiles superuser=fixture_admin \
+  databases_not_backed_up=fixture_extra; do
+  grep -qx "$line" "$GOOD/manifest.txt" || fail "manifest lacks $line"
+done
+grep -q '^server_version=16\.' "$GOOD/manifest.txt" || fail 'manifest lacks the server version'
+[ "$(grep -Ec '^(dump|roles)_sha256=[0-9a-f]{64}$' "$GOOD/manifest.txt")" = 2 ] ||
+  fail 'manifest lacks a SHA-256 for both files'
+grep -q 'NOT in this backup: fixture_extra' "$TMP/out" || fail 'the terminal does not name the other database'
+assert_no_secrets "$TMP/out" "$GOOD/roles.sql" "$GOOD/manifest.txt"
+! grep -q 'PASSWORD' "$GOOD/roles.sql" || fail 'the roles file carries passwords'
+pass 'the manifest describes the backup and no password is written or printed'
+
+! backup "$GOOD" || fail 'an existing backup was overwritten'
+grep -qx users_rows=3 "$GOOD/manifest.txt" || fail 'the existing backup changed'
+pass 'an existing backup is not overwritten'
+
+# ── a backup that hangs or is stopped ──────────────────────────────────────
+src_sql() { # SQL on the source
+  "$REAL_DOCKER" exec "$SRC" psql -XAtq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -c "$1"
+}
+wait_until() { # <seconds> <command...>
+  local deadline=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.2
+  done
+}
+has_rows() { [ "$(src_sql "$1")" != 0 ]; }
+no_sessions() {
+  [ "$(src_sql "SELECT count(*) FROM pg_stat_activity WHERE datname = 'profiles'
+    AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+    AND application_name <> 'fixture-blocker'")" = 0 ]
+}
+process_gone() { ! kill -0 "$1" 2>/dev/null; }
+# A lock that pg_dump has to wait for: the dump hangs with its sessions open.
+hold_lock() {
+  src_sql 'CREATE TABLE held_table (id int)'
+  "$REAL_DOCKER" exec -d -e PGAPPNAME=fixture-blocker "$SRC" psql -U fixture_admin -d profiles \
+    -c 'BEGIN; LOCK TABLE held_table; SELECT pg_sleep(300)'
+  wait_until 20 has_rows "SELECT count(*) FROM pg_locks WHERE mode = 'AccessExclusiveLock'
+    AND relation = 'held_table'::regclass" || fail 'the blocking lock was not taken'
+}
+release_lock() {
+  src_sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    WHERE application_name = 'fixture-blocker'" >/dev/null
+  src_sql 'DROP TABLE held_table'
+}
+BACKUP_PID=''
+start_backup() { # <output dir> <limit seconds> [hook]
+  : >"$TMP/kubectl.pids"
+  CONTROL_DB_BACKUP_LIMIT_SECONDS="$2" KUBECTL_HOOK="${3:-}" KUBECTL_PIDS="$TMP/kubectl.pids" \
+    "$BASH" "$BACKUP" --context fixture-context --namespace fixture-namespace \
+    --output-dir "$1" >"$TMP/out" 2>&1 &
+  BACKUP_PID=$!
+}
+assert_stopped() { # <what> <output dir>: the backup ends and leaves nothing
+  local status=0 pid
+  if ! wait_until 25 process_gone "$BACKUP_PID"; then
+    kill -KILL "$BACKUP_PID"
+    fail "$1: the backup is still running"
+  fi
+  wait "$BACKUP_PID" || status=$?
+  STOPPED_STATUS=$status
+  [ "$status" != 0 ] || fail "$1: the backup reported success"
+  assert_no_backup "$2" "$1"
+  wait_until 10 no_sessions || fail "$1: a database session is still open"
+  src_sql "SET lock_timeout = '2s'; ALTER TABLE users ADD COLUMN probe int; ALTER TABLE users DROP COLUMN probe" ||
+    fail "$1: a migration is still blocked"
+  while read -r pid; do
+    wait_until 5 process_gone "$pid" || { kill -KILL "$pid"; fail "$1: a kubectl process was left running"; }
+  done <"$TMP/kubectl.pids"
+}
+
+start_backup "$TMP/hung-dump" 4 hung-dump
+assert_stopped 'a hung dump' "$TMP/hung-dump"
+grep -q 'exit 143; a command there is stopped after 4s' "$TMP/out" || fail 'the pod did not stop the hung dump'
+pass 'a hung dump ends at the limit and leaves no files and no session'
+
+start_backup "$TMP/hung-kubectl" 3 hung-kubectl
+assert_stopped 'a hung kubectl' "$TMP/hung-kubectl"
+grep -q 'did not finish within 3s' "$TMP/out" || fail 'a hung kubectl is not reported as a timeout'
+pass 'a kubectl that hangs is stopped and leaves no files and no session'
+
+hold_lock
+start_backup "$TMP/terminated" 1800 lingering-session
+wait_until 20 has_rows "SELECT count(*) FROM pg_stat_activity
+  WHERE wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE%'
+  AND application_name <> 'fixture-blocker'" || fail 'the dump never waited for the lock'
+kill -TERM "$BACKUP_PID"
+assert_stopped 'SIGTERM during the dump' "$TMP/terminated"
+[ "$STOPPED_STATUS" = 143 ] || fail "SIGTERM during the dump: exit status $STOPPED_STATUS"
+release_lock
+pass 'SIGTERM during the dump stops the backup at once and leaves no files and no session'
+
+# An impatient second Ctrl-C, sent while the cleanup ends the sessions.
+hold_lock
+start_backup "$TMP/signalled-twice" 1800 slow-session-end
+wait_until 20 has_rows "SELECT count(*) FROM pg_stat_activity
+  WHERE wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE%'
+  AND application_name <> 'fixture-blocker'" || fail 'the dump never waited for the lock'
+kill -TERM "$BACKUP_PID"
+wait_until 20 test -e "$TMP/kubectl.pids.ending" || fail 'the cleanup never ended the sessions'
+for signal in TERM INT HUP USR1; do kill "-$signal" "$BACKUP_PID"; done
+wait_until 25 process_gone "$BACKUP_PID" || fail 'two signals: the backup is still running'
+[ -e "$TMP/kubectl.pids.ended" ] || fail 'a second signal cut the cleanup short'
+assert_stopped 'two signals' "$TMP/signalled-twice"
+[ "$STOPPED_STATUS" = 143 ] || fail "two signals: exit status $STOPPED_STATUS"
+! grep -q 'WARNING' "$TMP/out" || fail 'a second signal made the cleanup report a failure'
+release_lock
+pass 'a second signal does not cut the cleanup short'
+
+# No cleanup can run here: the pod and the server have to end the sessions.
+hold_lock
+start_backup "$TMP/killed" 4
+wait_until 20 has_rows "SELECT count(*) FROM pg_stat_activity
+  WHERE wait_event_type = 'Lock' AND query LIKE 'LOCK TABLE%'
+  AND application_name <> 'fixture-blocker'" || fail 'the dump never waited for the lock'
+kill -KILL "$BACKUP_PID"
+wait "$BACKUP_PID" 2>/dev/null || true # killed on purpose
+wait_until 20 no_sessions || fail 'a killed backup left a database session open past the limit'
+release_lock
+pass 'the sessions of a killed backup end at the limit'
+
+# A loop that reads its targets from stdin, as over a list of tenants.
+printf 'first\nsecond\nthird\n' >"$TMP/targets"
+while read -r target; do
+  backup "$TMP/loop-$target" || fail "backup of $target failed"
+done <"$TMP/targets"
+for target in first second third; do
+  [ -f "$TMP/loop-$target/manifest.txt" ] || fail "the loop stopped before $target: the backup read its input"
+done
+pass 'a backup leaves the standard input of its caller alone'
+
+# A tenant: its own namespace, container name, superuser and database.
+SRC="$TENANT_SRC" POD_NAMESPACE=control-plane-fixture POD_CONTAINER=control-postgres DOCKER_LOG="$TMP/backup-docker.log" \
+  "$BASH" "$BACKUP" --context fixture-context --namespace control-plane-fixture \
+  --output-dir "$TMP/tenant" >"$TMP/out" 2>&1 || fail 'backup of a tenant failed'
+grep -qx database=tenant_profiles "$TMP/tenant/manifest.txt" || fail 'the tenant manifest names another database'
+grep -qx superuser=postgres "$TMP/tenant/manifest.txt" || fail 'the tenant manifest names another superuser'
+
+# ── verification ───────────────────────────────────────────────────────────
+case_dir() { # <name>: a private copy of the good backup
+  cp -Rp "$GOOD" "$TMP/$1"
+}
+set_manifest() { # <dir> <key> <value>
+  sed "s|^$2=.*|$2=$3|" "$1/manifest.txt" >"$1/manifest.new"
+  cat "$1/manifest.new" >"$1/manifest.txt"
+  rm "$1/manifest.new"
+}
+digest() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1
+}
+verify() { # <case name>
+  DOCKER_LOG="$TMP/$1.docker" "$BASH" "$VERIFY" --backup-dir "$TMP/$1" >"$TMP/$1.out" 2>&1
+}
+assert_removed() { # <case name>
+  local log="$TMP/$1.docker" name volume
+  name="$(sed -n 's/^run .*--name \([^ ]*\).*/\1/p' "$log")"
+  [ -n "$name" ] || fail "$1: no container was started"
+  ! "$REAL_DOCKER" inspect "$name" >/dev/null 2>&1 || fail "$1: container $name was left behind"
+  volume="$(cat "$log.volumes")"
+  [ -n "$volume" ] || fail "$1: the container volume was not recorded"
+  ! "$REAL_DOCKER" volume inspect "$volume" >/dev/null 2>&1 || fail "$1: volume $volume was left behind"
+}
+
+cat >"$TMP/inspect.sql" <<'SQL'
+SELECT 'roles=' || string_agg(rolname, ',' ORDER BY rolname) FROM pg_roles
+  WHERE rolname LIKE '%runtime' OR rolname LIKE 'gfs_controller%';
+SELECT 'table=' || has_table_privilege('control_api_runtime', 'users', 'INSERT')
+  || has_sequence_privilege('control_api_runtime', 'users_id_seq', 'USAGE')
+  || has_table_privilege('trace_maintenance_runtime', 'schema_migrations', 'DELETE')
+  || has_table_privilege('workflow_recipes_runtime', 'users', 'SELECT')
+  || has_column_privilege('gfs_controller', 'control_admin_users', 'status', 'SELECT')
+  || has_column_privilege('gfs_controller_reader', 'control_admin_users', 'id', 'SELECT');
+SELECT 'connect=' || has_database_privilege('control_api_runtime', 'profiles', 'CONNECT')
+  || has_database_privilege('trace_maintenance_runtime', 'profiles', 'CONNECT');
+SELECT 'database_setting=' || current_setting('statement_timeout');
+SELECT 'role_setting=' || array_to_string(setconfig, ',') FROM pg_db_role_setting
+  WHERE setrole = 'control_api_runtime'::regrole AND setdatabase <> 0;
+SQL
+
+case_dir success
+for name in count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted; do
+  case_dir "$name"
+done
+set_manifest "$TMP/count" users_rows 4
+head -c 2000 "$GOOD/database.dump" >"$TMP/truncated/database.dump"
+# Truncated inside the table data, with a matching checksum: only the restore can tell.
+size="$(wc -c <"$GOOD/database.dump")"
+head -c "$((size - 200))" "$GOOD/database.dump" >"$TMP/truncated-resealed/database.dump"
+set_manifest "$TMP/truncated-resealed" dump_sha256 "$(digest "$TMP/truncated-resealed/database.dump")"
+rm "$TMP/no-roles/roles.sql"
+printf -- '-- no roles\n' >"$TMP/empty-roles/roles.sql"
+set_manifest "$TMP/empty-roles" roles_sha256 "$(digest "$TMP/empty-roles/roles.sql")"
+printf 'CREATE ROLE control_api_runtime;\n' >>"$TMP/bad-roles/roles.sql"
+set_manifest "$TMP/bad-roles" roles_sha256 "$(digest "$TMP/bad-roles/roles.sql")"
+set_manifest "$TMP/version" server_version 15.8
+
+# Containers start in parallel.
+names='success tenant count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted'
+for name in $names; do
+  (
+    status=0
+    case "$name" in
+      success) INSPECT_SQL="$TMP/inspect.sql" verify "$name" || status=$? ;;
+      tenant)
+        # The same for verification: the next line must still be there after it.
+        {
+          verify "$name" || status=$?
+          read -r next || next=''
+        } <<<'next-target'
+        [ "$next" = next-target ] || status=stdin-consumed
+        ;;
+      interrupted) INTERRUPT_RESTORE=1 verify "$name" || status=$? ;;
+      *) verify "$name" || status=$? ;;
+    esac
+    echo "$status" >"$TMP/$name.status"
+  ) &
+done
+wait
+for name in $names; do
+  cp "$TMP/$name.out" "$TMP/out"
+  assert_no_secrets "$TMP/out"
+  if [ "$name" = success ] || [ "$name" = tenant ]; then
+    [ "$(cat "$TMP/$name.status")" = 0 ] || fail "$name: verification of a good backup failed"
+  else
+    [ "$(cat "$TMP/$name.status")" != 0 ] || fail "$name: verification reported success"
+  fi
+done
+says() { # <case> <text>
+  grep -qF -- "$2" "$TMP/$1.out" || { cp "$TMP/$1.out" "$TMP/out"; fail "$1: output lacks: $2"; }
+}
+
+says success 'Verified'
+for line in \
+  roles=control_api_runtime,gfs_controller,gfs_controller_reader,trace_maintenance_runtime,workflow_recipes_runtime \
+  table=truetruetruetruetruetrue connect=truefalse database_setting=41s role_setting=lock_timeout=7s; do
+  grep -qx "$line" "$TMP/success.docker.inspect" ||
+    {
+      [ ! -f "$TMP/success.docker.inspect" ] || cp "$TMP/success.docker.inspect" "$TMP/out"
+      fail "restored database lacks $line"
+    }
+done
+pass 'the restored database has every serving role, its grants and database-level settings'
+
+run_line="$(grep '^run ' "$TMP/success.docker")"
+[[ "$run_line" == *'--network none'* && "$run_line" != *' -p '* && "$run_line" != *--publish* ]] ||
+  fail "the throwaway container is reachable: $run_line"
+says count 'users_rows differs: manifest 4, restored 3'
+says truncated 'database.dump does not match the manifest'
+says truncated-resealed 'restore of the database failed'
+says no-roles 'roles.sql is missing'
+says empty-roles 'restore of the database failed'
+says bad-roles 'role "control_api_runtime" already exists'
+says version 'major version 15'
+pass 'a truncated dump fails verification'
+pass 'a count mismatch fails and names the table'
+pass 'a backup without the roles file fails verification'
+
+for name in truncated no-roles; do
+  ! grep -q '^run ' "$TMP/$name.docker" 2>/dev/null || fail "$name: a container was started"
+done
+says tenant 'Verified'
+pass 'a tenant deployment is backed up and verified'
+for name in success tenant count truncated-resealed empty-roles bad-roles version interrupted; do
+  assert_removed "$name"
+done
+[ "$(cat "$TMP/interrupted.status")" = 143 ] || fail 'the interrupted run did not report the signal'
+[ -z "$(find "$TMP/truncated-resealed" -name restore-error.log ! -perm 600)" ] || fail 'the restore log is not mode 600'
+[ -s "$TMP/truncated-resealed/restore-error.log" ] || fail 'the restore error was not kept'
+pass 'the container is removed after success, after failure and on interruption'
+
+printf 'All control database backup tests passed.\n'
