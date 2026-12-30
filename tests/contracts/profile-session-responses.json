@@ -912,5 +912,28 @@
       "error": "authority_unavailable",
       "retryAfterSeconds": 2
     }
+  },
+  "loginOutOfDate": {
+    "request": {
+      "method": "POST",
+      "path": "/auth/password-login",
+      "body": {
+        "email": "member@example.test",
+        "password": "fixture-current-password"
+      }
+    },
+    "session": "none",
+    "controlApi": [
+      {
+        "status": 426,
+        "body": {
+          "error": "upgrade_required"
+        }
+      }
+    ],
+    "status": 426,
+    "body": {
+      "error": "upgrade_required"
+    }
   }
 }

@@ -107,6 +107,20 @@ describe('signing in', () => {
     }
   )
 
+  it('asks to load the page again when the server no longer signs in a page like it', async () => {
+    await openSettings({ 'GET /me': over, [LOGIN]: [edge('loginOutOfDate')] })
+    fillLogin()
+    click('Sign in')
+    await settle()
+    expect(
+      screen.getByText(
+        "This page can't sign you in because it's out of date. Reload it and try again."
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/426|upgrade_required/)).toBeNull()
+    expect(button('Sign in')).toBeEnabled()
+  })
+
   it.each<[string, Answer, boolean]>([
     ['enters', loginAnswer(PAGE_USER), true],
     ['fails', badPassword, false],

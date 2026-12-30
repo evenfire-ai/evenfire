@@ -41,6 +41,8 @@ const SESSION_UNCONFIRMED =
   "We couldn't confirm your session. Your request was not completed. Try again in a moment."
 const WAITED_TOO_LONG = 'Your request waited too long and was not sent. Try again.'
 const WRONG_PASSWORD = 'Current password is incorrect.'
+const PAGE_OUT_OF_DATE =
+  "This page can't sign you in because it's out of date. Reload it and try again."
 const PASSWORD_NOT_CHANGED =
   'Your password was not changed. Check your current password and try again.'
 
@@ -289,7 +291,9 @@ function meFromPasswordLoginResponse(me: PasswordLoginResponse['me']): Me {
 /** Returns who signed in, even if `/me` could not be read right after. */
 export async function loginWithPassword(email: string, password: string): Promise<Me> {
   const outcome = await session().login(email, password)
-  const body = bodyOf(answerOf(outcome)) as PasswordLoginResponse
+  const reply = answerOf(outcome)
+  if (reply.status === 426) throw new ProfileApiError(426, 'upgrade_required', PAGE_OUT_OF_DATE)
+  const body = bodyOf(reply) as PasswordLoginResponse
   clearToken()
   return (outcome.me as Me | null | undefined) ?? meFromPasswordLoginResponse(body.me)
 }
