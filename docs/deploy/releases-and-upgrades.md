@@ -2086,8 +2086,10 @@ image does not start in production without the first two, so the order matters:
    does no harm.
 4. To go back to an earlier rpc-proxy image after you deleted them, set them
    again first. That image then starts, but its desktop view works only if you
-   also restore the `/api/v1/desktop/` route and the rpc-proxy ingress rule of
-   the host-context-controller API gateway. After you apply the earlier
+   also go back to the earlier control-api image, because the earlier rpc-proxy
+   requires the `desktop:view` scope and the new control-api never grants it, and
+   restore the `/api/v1/desktop/` route and the rpc-proxy ingress rule of the
+   host-context-controller API gateway. After you apply the earlier
    ConfigMap, restart the gateway with the commands in step 2: for the same
    reason, a running pod keeps answering 403 on that route.
 5. `deploy/scripts/gen-jwt-keys.sh` no longer creates the two secrets, and
