@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadConfig, registryUrlStartupWarning } from './config'
 
 describe('loadConfig', () => {
@@ -322,6 +322,20 @@ describe('loadConfig', () => {
 // for EVERY image, which turns off platform pull-credential injection entirely — while
 // control-api still mints and writes the Secret. Recipe pods then ImagePullBackOff and
 // nothing in the logs says why. This warning is the announcement of that state.
+// control-api/test/config.requireRestrictedDbRole.test.ts compares every
+// accepted and refused value with control-api, which reads the same variable.
+describe('CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE', () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it.each(['yes', 'true '])('stops the start on %j instead of only warning', value => {
+    vi.stubEnv('CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE', 'true')
+    expect(loadConfig().requireRestrictedDbRole).toBe(true)
+
+    vi.stubEnv('CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE', value)
+    expect(() => loadConfig()).toThrow("must be 'true' or 'false'")
+  })
+})
+
 describe('registryUrlStartupWarning', () => {
   it('returns null when a parseable registry URL is configured', () => {
     expect(registryUrlStartupWarning('https://registry.evenfire.ai')).toBeNull()
