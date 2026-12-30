@@ -280,6 +280,182 @@ for claim in bound deleting; do
 done
 pass 'the restore guide keeps the old volume from every start and after every stop'
 
+# ── the restore guide gives the GFS roles their login back ─────────────────
+# Step 6 with the real provision-gfs-db.sh over a model of the two Secrets, the
+# two database roles and the two Deployments.
+PG_FUNCTION="$(guide_block 'pg() {')"
+GFS_NOLOGIN_BLOCK="$(guide_block 'ALTER ROLE gfs_controller NOLOGIN')"
+GFS_START_BLOCK="$(guide_block 'scale --replicas='\''<count>'\'' deployment/gfsc-writer')"
+GFS_LOGIN_BLOCK="$(guide_block 'provision-gfs-db.sh stage-writer')"
+
+mkdir "$TMP/gfs-bin"
+cat >"$TMP/gfs-bin/kubectl" <<'STUB'
+#!/usr/bin/env python3
+# State in $GFS_MODEL. While the file $GFS_MODEL.slow exists, a rollout times out.
+import base64, json, os, re, sys
+
+model = os.environ["GFS_MODEL"]
+state = json.load(open(model))
+args = sys.argv[1:]
+if args[0] == "--context":
+    args[:2] = ["--context=" + args[1]]
+if args[0] != "--context=fixture-context":
+    sys.exit("unexpected kubectl context: " + args[0])
+line = " ".join(args[3:])
+
+
+def done(text="", code=0):
+    json.dump(state, open(model, "w"))
+    sys.stdout.write(text)
+    sys.exit(code)
+
+
+def nologin(sql):
+    for role in re.findall(r"ALTER ROLE (\w+) NOLOGIN", sql):
+        state["roles"][role]["login"] = False
+
+
+def password(dsn):
+    return re.search(r"//\w+:([0-9a-f]+)@", dsn).group(1)
+
+
+if line.startswith("exec -i deployment/control-postgres -- sh -c "):
+    nologin(line)
+    done()
+if line.startswith("exec -i deploy/control-postgres -- psql"):
+    sql = sys.stdin.read()
+    if "role_secret" in sql:
+        role = state["roles"][re.search(r"\\set role_name (\w+)", sql).group(1)]
+        role.update(login=True, password=re.search(r"\\set role_secret (\w+)", sql).group(1))
+        done()
+    if "role_ok" in sql:
+        role = state["roles"][re.search(r"role_name=(\w+)", line).group(1)]
+        done(code=0 if role["login"] == ("login_required=true" in line) else 3)
+    if sql.startswith("SELECT rolcanlogin"):
+        done("t" if state["roles"][re.search(r"role_name=(\w+)", line).group(1)]["login"] else "f")
+    nologin(sql)
+    done()
+if line.startswith("exec -i deploy/control-api "):
+    dsn = sys.stdin.read()
+    name = re.search(r"//(\w+):", dsn).group(1)
+    role = state["roles"][name]
+    if role["login"] and role["password"] == password(dsn):
+        done(name)
+    done("GFS_DSN_AUTH_REJECTED", 41)
+if line.startswith("exec -i gfsc-"):
+    done()
+
+match = re.match(r"get secret (\S+) -o (.*)", line)
+if match:
+    secret, output = state["secrets"][match.group(1)], match.group(2)
+    annotations = secret["metadata"]["annotations"]
+    if output == "json":
+        done(json.dumps(secret))
+    for text, value in (
+        ("gfs-dsn-state", annotations.get("clerum.io/gfs-dsn-state", "")),
+        ("gfs-dsn-rotated-at", annotations.get("clerum.io/gfs-dsn-rotated-at", "")),
+        ("resourceVersion", secret["metadata"]["resourceVersion"]),
+        ("pending-connection-string", ""),
+        ("connection-string", secret["data"]["connection-string"]),
+    ):
+        if text in output:
+            done(value)
+match = re.match(r"patch secret (\S+) --type=json", line)
+if match:
+    secret = state["secrets"][match.group(1)]
+    for op in json.load(sys.stdin):
+        *path, key = [part.replace("~1", "/") for part in op["path"].split("/")[1:]]
+        target = secret
+        for part in path:
+            target = target[part]
+        if op["op"] == "test" and target.get(key) != op["value"]:
+            sys.exit("the server rejected our request: test failed")
+        if op["op"] in ("add", "replace"):
+            target[key] = op["value"]
+    secret["metadata"]["resourceVersion"] += "1"
+    done()
+
+match = re.match(r"scale --replicas=(\d+) deployment/(\S+)", line)
+if match:
+    state["deployments"][match.group(2)] = int(match.group(1))
+    done()
+match = re.match(r"get deployment (\S+) -o (.*)", line)
+if match:
+    if "secretKeyRef" in match.group(2):
+        done({"gfsc-writer": "gfs-controller-db", "gfsc-reader": "gfs-controller-reader-db"}[match.group(1)])
+    done("1")
+if line.startswith("get rs "):
+    done("1")
+if line.startswith("get pods "):
+    rows = ""
+    for name in ("gfsc-writer", "gfsc-reader"):
+        role = name.split("-")[1]
+        if state["deployments"][name] and ("gfsc-role" not in line or "gfsc-role=" + role in line):
+            # The pods are new, and not ready before a rollout has finished.
+            ready = "True" if name in state["ready"] else "False"
+            fields = [name + "-rs", "2027-01-01T00:00:00Z", ready, ""]
+            rows += "|".join([name + "-pod"] + fields[1:] + fields[:1] if "gfsc-role" in line else fields) + "\n"
+    done(rows)
+if line.startswith("rollout restart "):
+    done()
+match = re.match(r"rollout status deployment/(\S+)", line)
+if match:
+    if os.path.exists(model + ".slow"):
+        print("error: timed out waiting for the condition", file=sys.stderr)
+        done(code=1)
+    state["ready"].append(match.group(1))
+    done()
+sys.exit("unexpected kubectl call: " + line)
+STUB
+chmod 755 "$TMP/gfs-bin/kubectl"
+
+export GFS_MODEL="$TMP/gfs-model.json"
+# After the restore the roles have a login and no password.
+python3 - "$GFS_MODEL" "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" <<'PY'
+import base64, json, sys
+
+roles, secrets = {}, {}
+for role, secret, value in zip(
+    ("gfs_controller", "gfs_controller_reader"), ("gfs-controller-db", "gfs-controller-reader-db"), sys.argv[2:]
+):
+    dsn = "postgresql:" + f"//{role}:{value}@control-postgres.control-plane.svc.cluster.local:5432/profiles"
+    roles[role] = {"login": True, "password": None}
+    secrets[secret] = {
+        "metadata": {
+            "resourceVersion": "1",
+            "annotations": {
+                "clerum.io/gfs-dsn-state": "ready",
+                "clerum.io/gfs-dsn-rotated-at": "2026-12-01T00:00:00Z",
+            },
+        },
+        "data": {"connection-string": base64.b64encode(dsn.encode()).decode()},
+    }
+deployments = {"gfsc-writer": 0, "gfsc-reader": 0}
+json.dump({"roles": roles, "secrets": secrets, "deployments": deployments, "ready": []}, open(sys.argv[1], "w"))
+PY
+paste_gfs() { # <block>
+  (cd "$ROOT" && PATH="$TMP/gfs-bin:$PATH" KCTX=fixture-context NS=control-plane \
+    "$BASH" -c "$PG_FUNCTION
+${1//\'<count>\'/1}") >>"$TMP/out" 2>&1
+}
+gfs_states() {
+  ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["secrets"].values.map { |s| s["metadata"]["annotations"]["clerum.io/gfs-dsn-state"] }.join(" ")' "$GFS_MODEL"
+}
+: >"$TMP/out"
+: >"$GFS_MODEL.slow"
+paste_gfs "$GFS_NOLOGIN_BLOCK" || true # judged by what the next blocks can do
+paste_gfs "$GFS_START_BLOCK" || true
+! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'a rollout that timed out was reported as success'
+[ "$(gfs_states)" = 'rollout-running ready' ] || fail "the first run left the Secrets in: $(gfs_states)"
+! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'a second rollout that timed out was reported as success'
+rm "$GFS_MODEL.slow"
+paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the GFS block does not work after a rollout that timed out'
+[ "$(gfs_states)" = 'ready ready' ] || fail "the GFS block left the Secrets in: $(gfs_states)"
+paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the GFS block does not work a second time'
+[ "$(grep -c 'Restored .* LOGIN from its unchanged committed DSN' "$TMP/out")" = 2 ] ||
+  fail 'the GFS roles did not get their login back exactly once'
+pass 'the GFS block of the restore guide works again after a rollout that timed out'
+
 # ── source database ────────────────────────────────────────────────────────
 "$REAL_DOCKER" image inspect "$IMAGE" >/dev/null 2>&1 || "$REAL_DOCKER" pull -q "$IMAGE" >/dev/null
 start_source() { # <name> <superuser> <database>

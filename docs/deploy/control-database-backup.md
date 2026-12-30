@@ -491,26 +491,41 @@ volume](#go-back-to-the-old-volume).
      kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-api --timeout=180s
    ```
 
-6. If you use the Global File System, mark its two roles `NOLOGIN`, **scale
-   both controllers back up**, and let
-   [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore
-   their login from the existing Secrets. It tests the login from the
+6. If you use the Global File System, let
+   [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore the
+   login of its two roles from the existing Secrets. It tests the login from the
    control-api pod, so step 5 comes first. See
    [GFS credential lifecycle](gfs-permission-store.md).
 
-   Do not run the script while a controller is at 0 replicas: it stops with
-   `no live ... pod exists for credential proof` and leaves the Secret in
-   `rollout-running`, which it then refuses to touch without
-   `GFS_RECOVER_ABANDONED_STATE=true`. Do not wait for the controllers to become
-   ready first: they cannot until their login is restored.
+   Mark both roles `NOLOGIN`. **Run this block once, and never after the script below
+   has started:** the script cannot always give a login back that you take away then.
 
    ```bash
-   pg 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null &&
-     kubectl --context "$KCTX" -n gfs scale --replicas='<count>' deployment/gfsc-writer &&
-     kubectl --context "$KCTX" -n gfs scale --replicas='<count>' deployment/gfsc-reader &&
-     GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-writer &&
-     GFS_RESTORE_ACTIVE_NOLOGIN=true CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
+   pg 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null
    ```
+
+   After `ALTER ROLE` was printed twice, **scale both controllers back up**. The script
+   needs a pod of each. Do not wait for them to become ready: they cannot until their
+   login is restored.
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 1}" -n gfs scale --replicas='<count>' deployment/gfsc-writer &&
+     kubectl --context "$KCTX" -n gfs scale --replicas='<count>' deployment/gfsc-reader
+   ```
+
+   Then run the script for both roles:
+
+   ```bash
+   GFS_RESTORE_ACTIVE_NOLOGIN=true GFS_RECOVER_ABANDONED_STATE=true \
+     CONTEXT="${KCTX:?set it as in step 1}" deploy/scripts/provision-gfs-db.sh stage-writer &&
+     GFS_RESTORE_ACTIVE_NOLOGIN=true GFS_RECOVER_ABANDONED_STATE=true \
+       CONTEXT="$KCTX" deploy/scripts/provision-gfs-db.sh stage-reader
+   ```
+
+   It is done when it prints `Mode stage-reader completed`. If it stops before that, for
+   example because a rollout took too long, repair what it names and run **only this last
+   block** again. It changes no password and goes on with the rollout that was
+   interrupted.
 
 7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
    replica counts, then the host-context-controller. Check that you can sign in,
