@@ -323,10 +323,17 @@ class QueueRetryHostAnswer implements fc.Command<AnswerQueues, AnswerQueues> {
 }
 
 const REQUEST_INDEX = fc.integer({ min: 0, max: REQUESTS.length - 1 })
+// `service_credential` weighs more: the test requires it by name, and at one in
+// eight some seeds never generated it.
+const RE_RESOLVE_ANSWER = fc.constantFrom(
+  ...RE_RESOLVE_ANSWERS,
+  'service_credential' as const,
+  'service_credential' as const
+)
 const ANSWER_COMMANDS = fc.commands(
   [
     fc
-      .tuple(REQUEST_INDEX, fc.constantFrom(...RE_RESOLVE_ANSWERS))
+      .tuple(REQUEST_INDEX, RE_RESOLVE_ANSWER)
       .map(([request, answer]) => new QueueReResolveAnswer(request, answer)),
     fc
       .tuple(REQUEST_INDEX, fc.constantFrom<RetryHostAnswer>('down', 'ok'))
