@@ -1874,9 +1874,22 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       return passwordLoginData({ email, password: MEMBER_PASSWORD })
     }
 
+    /** Password login heals no account that is younger than the acceptance; make this one older. */
+    async function makeOlderThanAcceptance(userId: string, invitationId: string): Promise<void> {
+      const updated = await testPool.query(
+        `UPDATE users SET created_at = accepted.accepted_at - INTERVAL '1 hour'
+           FROM invitations accepted
+          WHERE users.id = $1 AND accepted.id = $2 AND users.created_at > accepted.accepted_at`,
+        [userId, invitationId]
+      )
+      expect(updated.rowCount).toBe(1)
+    }
+
     it('password login does not restore the teams of an account that OIDC sign-in re-created', async () => {
       const orphan = await orphanedAdminInvitation('recreated-password')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-password')
+      // Only the OIDC link refuses the teams then.
+      await makeOlderThanAcceptance(userId, orphan.invitationId)
       await setPasswordThroughReset(orphan.email, userId)
 
       const login = await passwordLogin(orphan.email)
@@ -1893,7 +1906,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
     })
 
-    it('control: an account without an OIDC link is still healed by password login', async () => {
+    it('control: without an OIDC link, password login heals an account older than the acceptance, not a re-created one', async () => {
       // Password login heals an account with no active team.
       const byPassword = await orphanedAdminInvitation('recreated-unlinked-password')
       const passwordUser = await createAdminUser({
@@ -1904,6 +1917,13 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
       await setPasswordThroughReset(byPassword.email, passwordUser.id)
 
+      expect(await passwordLogin(byPassword.email)).toMatchObject({
+        user: { id: passwordUser.id },
+        membership: { team_id: null, role: 'member' },
+      })
+      expect(await teamRows(byPassword.teamId)).toEqual([])
+
+      await makeOlderThanAcceptance(passwordUser.id, byPassword.invitationId)
       const login = await passwordLogin(byPassword.email)
 
       expect(login).toMatchObject({

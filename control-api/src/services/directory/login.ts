@@ -1,5 +1,6 @@
 import { type DbTransactionClient, withTransaction } from '../../db.js'
 import { verifyMemberPassword } from '../auth/passwordCredentialVerification.js'
+import { acceptedByAccountSql } from './invitationStore.js'
 import type { TeamRole } from './types.js'
 
 type MembershipRow = {
@@ -63,10 +64,12 @@ async function healAcceptedInvitationMemberships(
                  i.accepted_at,
                  i.created_at
             FROM invitations i
+            JOIN users account ON account.id = $1
        LEFT JOIN invitation_teams it ON it.invitation_id = i.id
         WHERE LOWER(i.email) = LOWER($2)
           AND COALESCE(it.team_id, i.team_id) IS NOT NULL
           AND i.status = 'accepted'
+          AND ${acceptedByAccountSql('i', 'account')}
         ORDER BY COALESCE(it.team_id, i.team_id), i.accepted_at DESC NULLS LAST, i.created_at DESC
          ) assignment
        ON CONFLICT (team_id, user_id) DO UPDATE SET
@@ -90,9 +93,12 @@ async function linkAcceptedInvitationsToUser(
 ) {
   await db.query(
     `UPDATE invitations
-        SET accepted_user_id = COALESCE(accepted_user_id, $2)
-      WHERE LOWER(email) = LOWER($1)
-        AND status = 'accepted'`,
+        SET accepted_user_id = account.id
+       FROM users account
+      WHERE account.id = $2
+        AND LOWER(invitations.email) = LOWER($1)
+        AND invitations.status = 'accepted'
+        AND ${acceptedByAccountSql('invitations', 'account')}`,
     [email, userId]
   )
 }
@@ -113,7 +119,8 @@ function teamlessMemberMembership(): MembershipRow {
  * findFirstActiveMembership still reads them, read-only, to rank memberships the
  * account already has.) So login does not heal it, and an admin's password setup
  * resend (createPasswordSetupInvitationForUser) refuses it. An unlinked
- * account is healed as before.
+ * account is healed from the invitations that it accepted itself
+ * (acceptedByAccountSql).
  */
 export async function hasOidcLink(
   db: Pick<DbTransactionClient, 'query'>,

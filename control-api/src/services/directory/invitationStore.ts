@@ -190,6 +190,43 @@ export async function lockInvitationUserForPasswordSetup(
  * A user this call inserts also gets the agents of the channels open to
  * everyone, so a caller that rolls the insert back rolls those grants back too.
  */
+/**
+ * SQL condition: `account` (a `users` alias) is the account that accepted
+ * `invitation` (an `invitations` alias). An accepted invitation that names no
+ * account belongs to the one that existed when it was accepted. An account
+ * created after the acceptance did not accept it.
+ */
+export function acceptedByAccountSql(invitation: string, account: string): string {
+  return `(
+    ${invitation}.accepted_user_id = ${account}.id
+    OR (
+      ${invitation}.accepted_user_id IS NULL
+      AND (${account}.created_at > ${invitation}.accepted_at) IS NOT TRUE
+    )
+  )`
+}
+
+/**
+ * Records `userId` on an accepted invitation that names no account. False, and
+ * nothing is written, when that account did not accept it.
+ */
+export async function claimAcceptedInvitation(
+  db: Pick<DbClient, 'query'>,
+  invitationId: string,
+  userId: string
+): Promise<boolean> {
+  const claimed = await db.query(
+    `UPDATE invitations
+        SET accepted_user_id = account.id
+       FROM users account
+      WHERE invitations.id = $1
+        AND account.id = $2
+        AND ${acceptedByAccountSql('invitations', 'account')}`,
+    [invitationId, userId]
+  )
+  return (claimed.rowCount ?? 0) > 0
+}
+
 export async function ensureInvitationUser(
   db: Pick<DbClient, 'query'>,
   openChannelAgents: OpenChannelAgentsInput,

@@ -10,6 +10,7 @@ import {
   type InvitationUserRow,
   type InvitationWithTeams,
   activateDraftInvitation,
+  claimAcceptedInvitation,
   cleanupStaleDraftInvitations,
   ensureInvitationUser,
   getInvitationRecordById,
@@ -246,7 +247,8 @@ export async function acceptPendingMembershipInvitation(
  * transaction that consumed a pending invitation proves the capability. The
  * base's one-time backfill of a legacy accepted row whose accepted_user_id is
  * still null stays conditional and is also a replay, not a new authentication.
- * A different user never inherits an accepted invitation.
+ * A different user never inherits an accepted invitation, nor does an account
+ * that was created after the acceptance.
  */
 async function applyInvitationAcceptance(
   db: Pick<DbClient, 'query'>,
@@ -257,12 +259,11 @@ async function applyInvitationAcceptance(
     if (invitation.accepted_user_id && invitation.accepted_user_id !== userId) {
       return { error: 'forbidden' as const }
     }
-    if (!invitation.accepted_user_id) {
-      await db.query(
-        `UPDATE invitations SET accepted_user_id = $2
-          WHERE id = $1 AND accepted_user_id IS NULL`,
-        [invitation.id, userId]
-      )
+    if (
+      !invitation.accepted_user_id &&
+      !(await claimAcceptedInvitation(db, invitation.id, userId))
+    ) {
+      return { error: 'not_pending' as const }
     }
     return { replay: true as const }
   }
@@ -932,7 +933,8 @@ async function acceptInvitationInTransaction(
   // profiles, the order provisionMemberFromAdmin uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
   // Someone already used an accepted invitation. If that user was deleted since,
-  // the user created here gets no agents: nobody invited the person again.
+  // the user created here gets no agents, and the refusal below undoes it:
+  // nobody invited the person again.
   const ensured = await ensureInvitationUser(
     db,
     candidate.status === 'accepted' ? [] : openChannelAgents,

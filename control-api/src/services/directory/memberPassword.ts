@@ -4,6 +4,7 @@ import { type MemberPasswordWorkLease, runPasswordMutation } from '../auth/passw
 import { revokeAllUserSessions } from '../auth/userSessionService.js'
 import {
   type InvitationUserRow,
+  claimAcceptedInvitation,
   ensureInvitationUser,
   getInvitationRecordById,
   invitationResponse,
@@ -179,11 +180,10 @@ export async function setInvitationPasswordForUser(
       }
       await revokeAllUserSessions(user.id, 'password_changed', db, undefined, lifecycleVersion)
 
+      // An account that did not accept the invitation sets its password as well,
+      // and the invitation stays without an account.
       if (!invitation.accepted_user_id) {
-        await db.query(`UPDATE invitations SET accepted_user_id = $2 WHERE id = $1`, [
-          invitation.id,
-          user.id,
-        ])
+        await claimAcceptedInvitation(db, invitation.id, user.id)
       }
 
       const response = await loadInvitationPasswordResponse(db, invitation.id, user, passwordHash)

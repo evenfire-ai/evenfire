@@ -2034,7 +2034,8 @@ addressed to them, Desktop sign-in codes, sessions, and the draft and pending
 member and password reset invitations to their address. This holds when an
 administrator or a team admin removes the member, and when a new administrator
 replaces the one who invited them. An accepted member invitation ends with the
-account when the account is hard-deleted.
+account when the account is hard-deleted, and it belongs only to the account that
+accepted it.
 
 **Members removed before.** Their old rows stay, and the upgrade changes none of
 them. The rows give no access, because every check refuses an account that is
