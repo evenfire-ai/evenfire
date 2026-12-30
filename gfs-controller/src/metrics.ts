@@ -17,6 +17,7 @@ export interface SliSnapshot {
   orphanBytes: number
   blobCleanupFailures: number
   rateLimitDenied: { read: number; write: number }
+  identitySchemaPrepared: number
 }
 
 function percentile(values: number[], p: number): number {
@@ -39,6 +40,7 @@ export class GfsMetrics {
   private orphanBytes = 0
   private blobCleanupFailures = 0
   private readonly rateLimitDenied = { read: 0, write: 0 }
+  private identitySchemaPrepared = 0
 
   /** Cap retained latency samples so a long-running writer cannot grow unbounded. */
   private static readonly MAX_LAT_SAMPLES = 10_000
@@ -80,6 +82,11 @@ export class GfsMetrics {
     this.rateLimitDenied[kind] += 1
   }
 
+  /** 1 only while the last read found the identity columns complete. */
+  setIdentitySchemaPrepared(prepared: boolean): void {
+    this.identitySchemaPrepared = prepared ? 1 : 0
+  }
+
   snapshot(): SliSnapshot {
     const totalCache = this.cacheHits + this.cacheMisses
     return {
@@ -94,6 +101,7 @@ export class GfsMetrics {
       orphanBytes: this.orphanBytes,
       blobCleanupFailures: this.blobCleanupFailures,
       rateLimitDenied: { ...this.rateLimitDenied },
+      identitySchemaPrepared: this.identitySchemaPrepared,
     }
   }
 
@@ -114,6 +122,7 @@ export class GfsMetrics {
       `gfs_blob_cleanup_failures_total ${s.blobCleanupFailures}`,
       `gfs_rate_limit_denied_total{kind="read"} ${s.rateLimitDenied.read}`,
       `gfs_rate_limit_denied_total{kind="write"} ${s.rateLimitDenied.write}`,
+      `gfs_identity_schema_prepared ${s.identitySchemaPrepared}`,
     ]
     return lines.join('\n') + '\n'
   }

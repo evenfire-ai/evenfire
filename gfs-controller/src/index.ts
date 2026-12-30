@@ -10,6 +10,10 @@ import { KeyConfigError, loadVerificationKey } from './auth/keys'
 import { verifyGfsToken } from './auth/verify'
 import { AccessibleResourceStore } from './authz/accessibleStore'
 import { DecisionCache } from './authz/cache'
+import {
+  createIdentityMigrationPool,
+  startIdentityMigrationDiagnostic,
+} from './authz/identityMigrationDiagnostic'
 import { InvalidationListener, ListenClient } from './authz/invalidation'
 import { DbAuditSink, PermissionClient } from './authz/permissionClient'
 import { createPermissionStoreProbe } from './authz/storeProbe'
@@ -315,6 +319,15 @@ async function main(): Promise<void> {
     baseUrl: config.controlApiBaseUrl,
     serviceToken: config.controlApiServiceToken,
   })
+  // Writer and reader both report it, each for its own database role.
+  const identityMigrationPool = createIdentityMigrationPool(config.pgConnectionString, message =>
+    console.error(message)
+  )
+  const stopIdentityMigrationDiagnostic = startIdentityMigrationDiagnostic({
+    db: identityMigrationPool,
+    metrics,
+    log: { info: line => console.log(line), warn: line => console.warn(line) },
+  })
   console.log(
     `[gfsc] listening on :${port} (role=${config.storageRole}, drive=${config.driveName}, ` +
       `serving=${serving ? 'on' : 'off'}, devMode=${config.devMode})`
@@ -323,9 +336,11 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     console.log(`[gfsc] ${signal} received, shutting down`)
     stopReadinessReporter()
+    stopIdentityMigrationDiagnostic()
     await server.stop()
     if (invalidation) await invalidation.stop()
     if (cleanupTimer) clearInterval(cleanupTimer)
+    await identityMigrationPool.end()
     await pool.end()
     process.exit(0)
   }
