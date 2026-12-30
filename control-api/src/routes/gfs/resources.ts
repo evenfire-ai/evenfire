@@ -7,13 +7,13 @@
  */
 import type { Request, Response, Router } from 'express'
 import { withTransaction } from '../../db.js'
+import { auditMutation } from '../../gfs/grantAudit.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import {
   type GfsCaller,
   type GrantsDb,
   UUID_RE,
-  auditMutation,
   checkAccess,
   driveOf,
   requestIdOf,
