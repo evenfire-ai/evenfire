@@ -2131,7 +2131,9 @@ access token of `POST /api/v1/rpc/token` keeps working.
   user does not reach answers 403 `host_access_denied`.
 - Waking a Host requires access to it. control-api checks that the user reaches
   the Host and that the Host is enabled, before it counts the wake against the limit
-  of the Host. Before, a token with `host:wake:write` was enough until it expired.
+  of the Host. Before, a token with `host:wake:write` that named the Host was enough
+  until it expired, even if the user had lost the access since or the Host was
+  disabled.
 - A request that waits for a sleeping Host reaches it only if control-api
   confirmed the access in the last 5 s. If the access is lost meanwhile, the wait
   ends with the refusal.
