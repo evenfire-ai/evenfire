@@ -146,8 +146,8 @@ volume](#go-back-to-the-old-volume).
    automatic deploys: a deploy during the restore starts the services again and
    migrates the empty database.
 
-   Set the target and define `pg`, which runs a command in the Postgres pod. Do
-   both again in every new terminal:
+   Set the target and define `pg`, which runs a command in the Postgres pod. In every
+   new terminal, go to the root of the checkout and do both again:
 
    ```bash
    export KCTX='<kube-context>' NS=control-plane BACKUP='<backup directory>'
@@ -425,7 +425,9 @@ volume](#go-back-to-the-old-volume).
      WANTED=$(grep -E "$KEYS" "$BACKUP/manifest.txt" | sort)
      FOUND=$(bash -c '. deploy/scripts/lib/control-db-backup.sh && printf "%s\n" "$FACTS_SQL"' |
        pg 'psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' | sort)
-     if [ -n "$WANTED" ] && [ "$FOUND" = "$WANTED" ]; then
+     if [ -z "$WANTED" ] || [ -z "$FOUND" ]; then
+       echo "STOP: not read. Is this the root of the checkout?"
+     elif [ "$FOUND" = "$WANTED" ]; then
        ROLES_RESTORED=no
        echo "OK: the database matches the manifest."
      else
@@ -435,7 +437,8 @@ volume](#go-back-to-the-old-volume).
    ```
 
    Go on only after `OK`. From then on the block before this one does nothing any more,
-   so it cannot drop the restored database. After `STOP`, run that block again. If the
+   so it cannot drop the restored database. After `STOP: not read`, repair what the
+   errors name and run this block again. If they differ, run the block before it. If the
    database still differs, [go back to the old volume](#go-back-to-the-old-volume).
 
 4. If the release that is deployed is newer than the backup, meaning it has
