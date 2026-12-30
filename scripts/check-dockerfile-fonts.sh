@@ -149,21 +149,29 @@ for dockerfile in ${dockerfiles[@]+"${dockerfiles[@]}"}; do
 done
 
 if [ -n "$workflow" ]; then
-  # The apt installs of the job that runs the mcp-host tests: every line naming
-  # fonts (the download and the install) must name each package.
-  lines="$(grep -n 'apt-get install' "$workflow" | grep 'fonts-' || true)"
-  if [ -z "$lines" ]; then
+  # The job that runs the mcp-host tests. Every line that names a font package,
+  # comments aside, must name each package: the download and the install, and
+  # also the font cache key and the check after an install from that cache. A
+  # key that misses a package keeps restoring a cache without it, and a check
+  # that misses one accepts that cache. One of the lines must be an apt-get
+  # install. A package name ends at a character no Debian package name holds.
+  boundary='[^[:alnum:].+-]'
+  any_font=""
+  for pkg in $APT_FONTS; do any_font="${any_font:+$any_font|}$pkg"; done
+  lines="$(grep -nE "(^|$boundary)($any_font)($boundary|\$)" "$workflow" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+  if ! grep -q 'apt-get install' <<<"$lines"; then
     report "$workflow: no apt-get install of the mcp-host fonts"
-  else
+  fi
+  if [ -n "$lines" ]; then
     while IFS= read -r entry; do
       lineno="${entry%%:*}"
       gone=""
       for pkg in $APT_FONTS; do
-        if ! grep -qE "(^|[[:space:]])${pkg}([[:space:]]|$)" <<<"${entry#*:}"; then
+        if ! grep -qE "(^|$boundary)${pkg}($boundary|\$)" <<<"${entry#*:}"; then
           gone="${gone:+$gone }$pkg"
         fi
       done
-      [ -z "$gone" ] || report "$workflow:$lineno: the font install does not name $gone"
+      [ -z "$gone" ] || report "$workflow:$lineno: the font package list does not name $gone"
     done <<<"$lines"
   fi
 fi
