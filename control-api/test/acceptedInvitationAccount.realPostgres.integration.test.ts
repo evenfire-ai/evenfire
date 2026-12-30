@@ -8,6 +8,7 @@ import { setInvitationPasswordForUser } from '../src/services/directory/memberPa
 import {
   acceptInvitationById,
   createPasswordSetupInvitationForUser,
+  getInvitationByToken,
   listManagedMembersForUser,
 } from '../src/services/directory/membership.js'
 import { listUsers } from '../src/services/directory/users.js'
@@ -116,6 +117,15 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
     return passwordLoginData({ email, password: PASSWORD })
   }
 
+  /** What the page of the invitation link shows. */
+  const preview = async (invitationId: string) => {
+    const { rows } = await testPool.query<{ token: string }>(
+      `SELECT token FROM invitations WHERE id = $1`,
+      [invitationId]
+    )
+    return getInvitationByToken(rows[0]!.token)
+  }
+
   /** Where password setup is offered for a member: the admin list and a team admin's two lists. */
   const passwordSetupOffers = async (userId: string) => {
     const manager = await account(`manager-${email}`, EARLIER)
@@ -178,6 +188,19 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       expect(await acceptedBy(invitationId)).toMatchObject({ accepted_user_id: userId })
     })
 
+    it('is shown at the link of the invitation', async () => {
+      const userId = await account(email, createdAt)
+      const invitationId = await invitation(named ? userId : null, acceptedAt)
+
+      expect(await preview(invitationId)).toMatchObject({
+        id: invitationId,
+        status: 'accepted',
+        userId,
+        passwordPending: false,
+        lifecycleState: 'active',
+      })
+    })
+
     it('is offered the password setup with the teams of the invitation', async () => {
       const userId = await account(email, createdAt, null)
       await invitation(named ? userId : null, acceptedAt)
@@ -204,6 +227,29 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
 
       expect(await acceptedBy(invitationId)).toEqual({ status: 'accepted', accepted_user_id: null })
       expect(await accounts()).toEqual([{ id: userId }])
+    })
+
+    it('is not shown at the link of the invitation', async () => {
+      await account(email, LATER)
+      const invitationId = await invitation(null)
+
+      expect(await preview(invitationId)).toMatchObject({
+        id: invitationId,
+        status: 'accepted',
+        userId: null,
+        passwordPending: true,
+        lifecycleState: null,
+      })
+    })
+
+    it('is shown at the link of an invitation that is open', async () => {
+      const userId = await account(email, LATER)
+      const invitationId = await insert(
+        `INSERT INTO invitations (team_id, email, role) VALUES ($1, $2, 'admin') RETURNING id`,
+        [teamId, email]
+      )
+
+      expect(await preview(invitationId)).toMatchObject({ status: 'pending', userId })
     })
 
     it('signs in without the membership of the invitation', async () => {

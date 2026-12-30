@@ -9,6 +9,7 @@ import {
   type InvitationTeamRow,
   type InvitationUserRow,
   type InvitationWithTeams,
+  acceptedByAccountSql,
   acceptedInvitationOfAccountSql,
   activateDraftInvitation,
   claimAcceptedInvitation,
@@ -843,6 +844,11 @@ export async function revokePendingInvitation(
   return (result.rows[0] as { id: string; email: string } | undefined) || null
 }
 
+/**
+ * What the page of an invitation link shows: the invitation and its account. An
+ * accepted invitation shows only the account that accepted it. An open one,
+ * which has no `accepted_at`, shows the account of its address.
+ */
 export async function getInvitationByToken(token: string) {
   const invitation = await getInvitationRecordByToken(pool, token.trim())
   if (!invitation) return null
@@ -862,11 +868,13 @@ export async function getInvitationByToken(token: string) {
       ).rows[0] as InvitationUserRow | undefined) || null
     : ((
         await pool.query(
-          `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
-           FROM users
-          WHERE email = $1
+          `SELECT u.id, u.email, u.name, u.picture, u.password_hash, u.lifecycle_state, u.lifecycle_version
+           FROM users u
+           JOIN invitations i ON i.id = $2
+          WHERE u.email = $1
+            AND ${acceptedByAccountSql('i', 'u')}
           LIMIT 1`,
-          [invitation.email.toLowerCase()]
+          [invitation.email.toLowerCase(), invitation.id]
         )
       ).rows[0] as InvitationUserRow | undefined) || null
   const teams = await loadInvitationTeams(pool, invitation.id, invitation)

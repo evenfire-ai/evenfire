@@ -174,23 +174,6 @@ export async function lockInvitationUserForPasswordSetup(
 }
 
 /**
- * Returns the invitation user for `email`, locked for the rest of the
- * caller's transaction, and makes sure it has a profile row.
- *
- * The existing user is read `FOR NO KEY UPDATE`; a user this call inserts is
- * already held by the inserting transaction. The profile insert therefore runs
- * with the user lock held, in the same users -> profiles order as
- * `provisionMemberFromAdmin`. The reverse order deadlocks: provisioning holds
- * the user row lock and its `INSERT INTO profiles ... ON CONFLICT (user_id)`
- * waits on this transaction's uncommitted `profiles(user_id)` key, while this
- * transaction waits on the user row lock that provisioning holds. The profile
- * insert's foreign-key KEY SHARE lock on the user is not the conflict: it does
- * not conflict with the NO KEY UPDATE lock that provisioning takes.
- *
- * A user this call inserts also gets the agents of the channels open to
- * everyone, so a caller that rolls the insert back rolls those grants back too.
- */
-/**
  * SQL condition: `account` (a `users` alias) is the account that accepted
  * `invitation` (an `invitations` alias). An accepted invitation that names no
  * account belongs to the one that existed when it was accepted. An account
@@ -243,6 +226,23 @@ export async function claimAcceptedInvitation(
   return (claimed.rowCount ?? 0) > 0
 }
 
+/**
+ * Returns the invitation user for `email`, locked for the rest of the
+ * caller's transaction, and makes sure it has a profile row.
+ *
+ * The existing user is read `FOR NO KEY UPDATE`; a user this call inserts is
+ * already held by the inserting transaction. The profile insert therefore runs
+ * with the user lock held, in the same users -> profiles order as
+ * `provisionMemberFromAdmin`. The reverse order deadlocks: provisioning holds
+ * the user row lock and its `INSERT INTO profiles ... ON CONFLICT (user_id)`
+ * waits on this transaction's uncommitted `profiles(user_id)` key, while this
+ * transaction waits on the user row lock that provisioning holds. The profile
+ * insert's foreign-key KEY SHARE lock on the user is not the conflict: it does
+ * not conflict with the NO KEY UPDATE lock that provisioning takes.
+ *
+ * A user this call inserts also gets the agents of the channels open to
+ * everyone, so a caller that rolls the insert back rolls those grants back too.
+ */
 export async function ensureInvitationUser(
   db: Pick<DbClient, 'query'>,
   openChannelAgents: OpenChannelAgentsInput,
