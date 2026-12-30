@@ -377,7 +377,7 @@ volume](#go-back-to-the-old-volume).
      ERRORS=
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
-     if [ "$TABLES" = 0 ]; then
+     if [ -n "$PV" ] && [ "$TABLES" = 0 ]; then
        ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
        ERRORS=$({ cat "$BACKUP/roles.sql"; printf '\n\\warn roles-complete\n'; } |
          pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
@@ -406,7 +406,7 @@ volume](#go-back-to-the-old-volume).
    {
      : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
-     if [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
+     if [ -n "$PV" ] && [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
        pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
        pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error && echo restore-complete' \
          <"$BACKUP/database.dump" | grep -Fxq restore-complete; then
