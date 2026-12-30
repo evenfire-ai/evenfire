@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { transactionOfActiveAccount } from '../../../test/helpers/personalGrantConsent.js'
 import type { PinnedRawResponse, PinnedTransport } from '../../http/pinnedFetch.js'
 import type { DnsResolver } from '../../http/validateMcpServerSpec.js'
 import {
@@ -121,6 +122,7 @@ function buildDeps(
     } as unknown as CallbackDeps['db'])
   return {
     db,
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader: { read: vi.fn(async () => null) },
     secretReader: {
       // Public client ⇒ never read; a call here would be a regression.

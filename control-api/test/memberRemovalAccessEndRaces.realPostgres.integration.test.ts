@@ -34,6 +34,7 @@ import {
   type RemovalOutcome,
   createMemberAccessFixture,
 } from './helpers/memberAccessFixture.js'
+import { CONSENT_CLIENT, CONSENT_RECIPE, consentToRecipe } from './helpers/personalGrantConsent.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
@@ -553,6 +554,77 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
       expect(ids.length).toBeGreaterThan(1)
       expect(valueOf(removed)).toMatchObject({ outcome })
       await expectRemoved(member, outcome)
+    })
+
+    describe('and the member finishes a connector consent', () => {
+      const consent = (member: FixtureUser) =>
+        consentToRecipe({ db: testPool, runInTransaction: withTransaction }, member.id, {
+          background: true,
+        })
+      const personalConnectors = async (member: FixtureUser) =>
+        (await fixture.snapshot(member)).connectors.filter(row => row.grant_kind === 'user')
+
+      it('deletes a grant that is written first', async () => {
+        const member = await fixture.seedMember('consent-first', outcome, await seedTeams())
+
+        const [consented, removed] = await inOrder(
+          // An open insert of the same grant stops the consent at its write.
+          client =>
+            client.query(
+              `INSERT INTO oauth_grants
+                 (owner_kind, recipe_namespace, recipe_name, user_id, oauth_client_id, grant_kind,
+                  provider, access_token_encrypted)
+               VALUES ('recipe', $1, $2, $3, $4, 'user', 'google', 'fixture-open-insert')`,
+              [CONSENT_RECIPE.recipeNamespace, CONSENT_RECIPE.recipeName, member.id, CONSENT_CLIENT]
+            ),
+          () => consent(member),
+          () => removeByAdministrator(member.id)
+        )
+
+        expect(valueOf(consented).result).toMatchObject({ kind: 'ok', backgroundEnabled: true })
+        expect(valueOf(removed)).toMatchObject({ outcome })
+        await expectRemoved(member, outcome)
+        expect(await personalConnectors(member)).toEqual([])
+      })
+
+      it.each([
+        ['a first consent', false],
+        ['another consent for a stored grant', true],
+      ])('refuses %s that starts during the removal', async (_label, stored) => {
+        const member = await fixture.seedMember('consent-late', outcome, await seedTeams())
+        if (stored) expect((await consent(member)).result.kind).toBe('ok')
+
+        const [removed, consented] = await inOrder(
+          holdGfsGrant(member),
+          () => removeByAdministrator(member.id),
+          () => consent(member)
+        )
+
+        expect(valueOf(removed)).toMatchObject({ outcome })
+        expect(valueOf(consented)).toEqual({
+          result: { kind: 'context_membership_denied' },
+          exchanges: 1,
+        })
+        expect(await personalConnectors(member)).toEqual([])
+      })
+
+      it('refuses another consent when the removal still waits for an earlier lock', async () => {
+        const member = await fixture.seedMember('consent-between', outcome, await seedTeams())
+        expect((await consent(member)).result.kind).toBe('ok')
+
+        const [removed, consented] = await inOrder(
+          client =>
+            lockRow(client, 'workflow_approval_requests', 'id = $1::uuid', [
+              member.approvals.pending,
+            ]),
+          () => removeByAdministrator(member.id),
+          () => consent(member)
+        )
+
+        expect(valueOf(removed)).toMatchObject({ outcome })
+        expect(valueOf(consented).result).toEqual({ kind: 'context_membership_denied' })
+        expect(await personalConnectors(member)).toEqual([])
+      })
     })
 
     it('waits for a conditional save of the Hosts of the team admin who removes', async () => {

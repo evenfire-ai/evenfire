@@ -22,6 +22,7 @@ import {
   dcrPilot,
   makeInMemoryDynamicClientsDb,
 } from './fixtures/remoteOAuthDiscovery.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -43,19 +44,22 @@ const dbHolder = vi.hoisted(() => ({
 
 vi.mock('../src/db.js', async importActual => {
   const actual = await importActual<typeof import('../src/db.js')>()
+  const pool = {
+    query: (text: string, values?: unknown[]) => {
+      // Membership is the only non-OAuth read on these paths.
+      const member = membershipResult(text, values, {
+        contexts: { 'user-9': [dbHolder.context] },
+      })
+      if (member) return Promise.resolve(member)
+      if (!dbHolder.db) throw new Error('test db not initialised')
+      return dbHolder.db.query(text, values)
+    },
+  }
   return {
     ...actual,
-    pool: {
-      query: (text: string, values?: unknown[]) => {
-        // Membership is the only non-OAuth read on these paths.
-        const member = membershipResult(text, values, {
-          contexts: { 'user-9': [dbHolder.context] },
-        })
-        if (member) return Promise.resolve(member)
-        if (!dbHolder.db) throw new Error('test db not initialised')
-        return dbHolder.db.query(text, values)
-      },
-    },
+    pool,
+    withTransaction: (work: Parameters<ReturnType<typeof transactionOfActiveAccount>>[0]) =>
+      transactionOfActiveAccount(pool as never)(work),
   }
 })
 

@@ -35,6 +35,7 @@ import { signOAuthState } from '../../src/oauth/state.js'
 import type { OAuthGrantKey } from '../../src/oauth/store.js'
 import { buildGenericOAuthSpec } from '../../src/routes/admin/registryGenericOauth.js'
 import { buildRemoteOAuthSpec } from '../../src/routes/admin/remoteMcp.js'
+import { transactionOfActiveAccount } from '../helpers/personalGrantConsent.js'
 import type { MockGateway } from '../mockGateway.js'
 import { PILOTS, makeDiscoveryTransport } from './remoteOAuthDiscovery.js'
 
@@ -220,6 +221,7 @@ export async function legacyConsent(
   const current = (await gateway.getResource('mcpservers', name, NS)) as ServerCR
   const result = await handleOAuthCallback(consentInput(name, userId, current), {
     db,
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader: { read: async () => null },
     secretReader: { read: async () => ({ 'client-id': 'CID', 'client-secret': 'CSEC' }) },
     mcpServerReader: {
@@ -266,6 +268,7 @@ export async function currentConsent(
     { ...consentInput(name, userId, cr, target), iss },
     {
       db,
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader: { read: async () => null },
       secretReader: { read: async () => ({}) },
       mcpServerReader: {
