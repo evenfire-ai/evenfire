@@ -1303,6 +1303,11 @@ grep -q 'WARNING.*target_unreadable' "$TMP/stderr" && grep -q '^build$' "$STATE/
 refused_after_the_build "a build for a database that cannot be read"
 grep -q 'ERROR.*the control database could not be read' "$TMP/stderr" \
   || fail "the second check does not say that the database could not be read"
+# The same with a floor that cannot be read: a warning before the build, a stop after it.
+profile identity-foundation; : >"$STATE/floor-error"
+pre_gate capable
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "a floor that cannot be read stops pre-gate-sync before the build"
+refused_after_the_build "a build under a floor that cannot be read"
 pass "pre_gate_sync_starts_nothing_while_the_database_is_unreadable"
 
 # A run can also end between its build and the answer of the check. Nobody has

@@ -829,12 +829,14 @@ kubectl --context clerum-test -n control-plane delete configmap control-api-rele
 
 A damaged floor stops the same commands at the same point:
 `requiredCapabilities` is there but empty or malformed, or the ConfigMap cannot be
-parsed. Before a wipe, and before the restart of `control-api` alone, they also stop
-when the ConfigMap cannot be read at all. The message names the cause. If the cluster
-did not answer, bring it back and run the command again. If the floor itself is
-damaged, delete the ConfigMap as above and run the command again: a wipe then goes
-ahead, and an apply or a restart is judged by the database instead. Keep a floor that
-the message calls in order: what it records is still needed.
+parsed. Before a wipe, before the restart of `control-api` alone, and at the second
+check of `make minikube-pre-gate-sync`, they also stop when the ConfigMap cannot be read
+at all. That second check then leaves `control-api` and `workflow-recipes` at 0
+replicas, like a refusal. The message names the cause. If the cluster did not answer,
+bring it back and run the command again. If the floor itself is damaged, delete the
+ConfigMap as above and run the command again: a wipe then goes ahead, and an apply or a
+restart is judged by the database instead. Keep a floor that the message calls in order:
+what it records is still needed.
 
 Do not do this on a cluster with data you need: going back below a recorded
 floor is not supported there.
