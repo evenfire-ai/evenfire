@@ -86,7 +86,7 @@ export async function findRecipeNamespace(
   return null
 }
 
-async function listWorkflowRecipeResources(
+export async function listWorkflowRecipeResources(
   gateway: K8sGateway
 ): Promise<Record<string, unknown>[]> {
   const byNamespace = await Promise.all(

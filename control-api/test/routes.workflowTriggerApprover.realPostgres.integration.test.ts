@@ -420,6 +420,83 @@ describeRealPostgres('Approver of a workflow trigger (real Postgres)', () => {
     })
   })
 
+  describe('who decides', () => {
+    async function external(
+      method: 'get' | 'post',
+      path: string,
+      user: User,
+      sessionTeam: string | null,
+      body?: object
+    ) {
+      const response = await request(app)
+        [method](`/api/v1/external${path}`)
+        .set({
+          authorization: `Bearer ${config.internalServiceTokens['external-rest-api']}`,
+          'x-service-token': 'external-rest-api',
+          'x-user-session-token': await issueV1Session(user, sessionTeam),
+          'idempotency-key': randomUUID(),
+        })
+        .send(body)
+      return { status: response.status, body: response.body as Record<string, unknown> }
+    }
+
+    it('sees and decides the request of any of their teams, whatever team the session names', async () => {
+      const [sessionTeam, asked] = [await team(), await team()]
+      const requester = await seedUser()
+      await join(asked, requester)
+      const name = recipe()
+      await grantTeams(name, [asked])
+      await allow(name, asked)
+
+      for (const session of [sessionTeam, null]) {
+        const decider = await seedUser()
+        await join(sessionTeam, decider)
+        await join(asked, decider)
+        const { body } = await external(
+          'post',
+          `/workflows/${NS}/${name}/trigger`,
+          requester,
+          null,
+          {}
+        )
+        const { approvalRequestId } = body
+
+        const pending = await external('get', '/workflow-approvals/pending', decider, session)
+        expect(pending).toMatchObject({
+          status: 200,
+          body: { items: [{ id: approvalRequestId, target: { teamId: asked } }] },
+        })
+        const decision = await external(
+          'post',
+          `/workflow-approvals/${approvalRequestId}/decide`,
+          decider,
+          session,
+          { decision: 'approve' }
+        )
+        expect(decision).toMatchObject({ status: 200, body: { ok: true, run: {} } })
+      }
+      const run = { actor: requester.userId, team: asked, usageTeam: asked }
+      expect(await runsOf(name)).toEqual([run, run])
+    })
+
+    it('neither sees nor decides the request of a team they left', async () => {
+      const { user, teams, name } = await memberOf(1)
+      const former = await seedUser()
+      await join(teams[0]!, former)
+      await leave(teams[0]!, former)
+      const { body } = await external('post', `/workflows/${NS}/${name}/trigger`, user, null, {})
+
+      const pending = await external('get', '/workflow-approvals/pending', former, teams[0]!)
+      expect(pending).toMatchObject({ status: 200, body: { items: [] } })
+      const path = `/workflow-approvals/${String(body.approvalRequestId)}/decide`
+      expect(await external('post', path, former, teams[0]!, { decision: 'approve' })).toEqual({
+        status: 403,
+        body: { error: 'Forbidden' },
+      })
+      expect(await runsOf(name)).toEqual([])
+    })
+  })
+
   describe('named by an mcp-host', () => {
     type Target = { userId: string } | { teamId: string }
     const RUN_INTENT = { inputs: {}, intermediateParameters: null, outputOverrides: null }
