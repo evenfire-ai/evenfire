@@ -73,9 +73,12 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-Once `dev`'s merge queue is switched on, a pull request into `dev` merges
-through the queue by default. Merging past the queue with the admin bypass is
-kept for a hotfix and for a queue that is broken.
+`dev` merges through GitHub's merge queue (on since 2026-12-30). A pull
+request into `dev` no longer has to be up to date with `dev`: once it has its
+approval and its required checks pass, it is added to the queue, which tests it
+on top of `dev` and the pull requests queued ahead of it and merges it with a
+merge commit. Merging past the queue with the admin bypass is kept for a hotfix
+and for a queue that is broken.
 
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
@@ -294,9 +297,9 @@ Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
   repository secrets, the ones merge announcements use. Without them it prints
   the message as a warning in the run log and posts nothing.
 
-Once `dev`'s merge queue is on, push runs on `dev` belong to
-`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
-this message is the report.
+Push runs on `dev` belong to `github-merge-queue[bot]`, because `dev` merges
+through the merge queue, so GitHub's own failure email reaches nobody and this
+message is the report.
 
 ### What is fixed and what moves
 
