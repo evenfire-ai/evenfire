@@ -1895,8 +1895,10 @@ if [ "$RESET_DB" = true ]; then
 elif [ "$WRITER_RECOVERY" = true ]; then
   log "Deferring the full kustomize overlay until control-api/runtime roles converge"
 else
-  # The reset and writer-recovery paths run the migration script, and so its
-  # release-floor check, before their full apply. This path does not.
+  # The check before the CRDs covers every path, but images that this run built
+  # only by their deploy tooling. The reset path asks again in the migration
+  # script, before its full apply. A writer recovery does too, unless it resumes
+  # after its migrations. This path runs no migration first, so it asks here.
   bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
     --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE"
   check_profile_ui_origin_patch

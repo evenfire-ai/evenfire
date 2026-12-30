@@ -1237,6 +1237,77 @@ grep -q 'ERROR.*the control database could not be read' "$TMP/stderr" \
   || fail "the second check does not say that the database could not be read"
 pass "pre_gate_sync_starts_nothing_while_the_database_is_unreadable"
 
+# ---- make minikube-deploy-service SVC=control-api ----
+
+# The recipe as written, with a build that puts what $STATE/built says into the
+# profile's daemon, under the tag the Deployment uses.
+cat >"$REPO/scripts/minikube/build-images.sh" <<'STUB'
+#!/usr/bin/env bash
+printf 'build %s\n' "$*" >>"$FLOOR_STATE/calls.log"
+cp "$FLOOR_STATE/built" "$FLOOR_STATE/daemon/clerum_control-api_test"
+STUB
+chmod 755 "$REPO/scripts/minikube/build-images.sh"
+# deploy_service <old|capable tooling> [service] [make option]; sets RC.
+deploy_service() {
+  RC=0
+  : >"$STATE/calls.log"
+  local tooling="$OLD_TOOLING"
+  [ "$1" = old ] || tooling="$CAPABLE_TOOLING"
+  cp "$tooling/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" make ${3:+"$3"} -C "$REPO" MAKE=: MINIKUBE_PROFILE=test-context \
+    SVC="${2:-control-api}" NS=control-plane minikube-deploy-service-body >"$TMP/stderr" 2>&1 || RC=$?
+  cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+}
+restarted() { grep -q '^kubectl .*rollout restart deployment/control-api' "$STATE/calls.log"; }
+
+for floor in recorded none; do
+  profile
+  [ "$floor" = none ] || write_floor control-api:identity-foundation
+  deploy_service old
+  [ "$RC" != 0 ] && grep -q 'release_below_floor' "$TMP/stderr" \
+    || fail "deploy-service accepted an older checkout, floor $floor"
+  ! grep -q '^build' "$STATE/calls.log" && ! restarted \
+    || fail "deploy-service of an older checkout changed something, floor $floor"
+done
+
+profile; write_floor control-api:identity-foundation
+deploy_service capable
+[ "$RC" != 0 ] && grep -q 'image clerum/control-api:test lacks identity-foundation' "$TMP/stderr" \
+  || fail "deploy-service does not judge the image that it built"
+! restarted || fail "deploy-service started an image that was refused"
+grep -q 'a new control-api pod would start the image that was just built and not accepted' "$TMP/stderr" \
+  || fail "deploy-service does not say that the refused image is on the profile"
+
+for unusable in query-error floor-error; do
+  profile; : >"$STATE/$unusable"
+  deploy_service old
+  [ "$RC" != 0 ] && ! grep -q '^build' "$STATE/calls.log" && ! restarted \
+    || fail "deploy-service went on without an answer ($unusable)"
+  grep -q 'ERROR.*could not be read.* Stopping before the restart' "$TMP/stderr" \
+    || fail "deploy-service does not say why it stopped ($unusable)"
+done
+
+profile identity-foundation; write_floor control-api:identity-foundation
+deploy_service capable
+[ "$RC" = 0 ] && restarted || fail "deploy-service refused a capable checkout"
+profile; database absent
+deploy_service old
+[ "$RC" = 0 ] && restarted || fail "deploy-service refused a profile without the schema"
+profile; write_floor control-api:identity-foundation
+deploy_service old control-ui
+[ "$RC" = 0 ] && ! grep -q 'control-api-release-floor' "$STATE/calls.log" \
+  || fail "deploy-service asks the control-api floor for another service"
+pass "deploy_service_checks_control_api_before_its_build_and_before_its_restart"
+
+# make -n runs a recipe line all the same when the line names $(MAKE), so the
+# check must not share a line with one.
+profile; write_floor control-api:identity-foundation
+deploy_service old control-api -n
+[ "$RC" = 0 ] && [ ! -s "$STATE/calls.log" ] \
+  || fail "a dry run of deploy-service ran something: $(cat "$STATE/calls.log")"
+grep -q 'preflight-release-floor.sh' "$TMP/stderr" || fail "a dry run of deploy-service does not show the check"
+pass "a_dry_run_of_deploy_service_runs_nothing"
+
 # ---- what docs/deploy/production.md says to apply without the check ----
 
 # A database that does not start is repaired with an apply of its own. The label

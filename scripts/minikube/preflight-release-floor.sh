@@ -3,8 +3,8 @@
 # the CRDs and a full overlay apply, so that an older release never reaches the
 # cluster, and before a database reset, so that a refused release leaves the data
 # intact.
-# Used by full-setup.sh, pre-gate-sync.sh, make minikube-deploy-all and make
-# minikube-db-reset.
+# Used by full-setup.sh, pre-gate-sync.sh, make minikube-deploy-all, make
+# minikube-db-reset and, for control-api, make minikube-deploy-service.
 #
 # --before apply (default): the guard judges the recorded floor, or the database
 # when none is recorded. It continues unchecked when the cluster does not show
@@ -14,6 +14,7 @@
 # unchecked: a floor that cannot be read or used stops it before the wipe.
 # --before migration: like apply, but it never continues unchecked. The caller has
 # stopped the services already and starts them again only when this passes.
+# --before restart: the same, for control-api alone. Its restart repairs nothing.
 #
 # --image-source unbuilt: for a check before a build. The tag still names the
 # previous build, so no image is read, and only the deploy tooling of this
@@ -30,7 +31,7 @@ while [ "$#" -gt 0 ]; do
     --context) CONTEXT="${2:?--context requires a value}" ;;
     --overlay) OVERLAY="${2:?--overlay requires a path}" ;;
     --image-source) IMAGE_SOURCE="${2:?--image-source requires local, ghcr or unbuilt}" ;;
-    --before) BEFORE="${2:?--before requires apply, migration or database-reset}" ;;
+    --before) BEFORE="${2:?--before requires apply, migration, restart or database-reset}" ;;
     *)
       printf '[release-floor] ERROR: unknown argument: %s\n' "$1" >&2
       exit 2
@@ -55,9 +56,10 @@ esac
 case "$BEFORE" in
   apply) step='the apply' ;;
   migration) step='the migration' ;;
+  restart) step='the restart' ;;
   database-reset) step='the database reset' ;;
   *)
-    printf "[release-floor] ERROR: --before must be apply, migration or database-reset, got '%s'\n" "$BEFORE" >&2
+    printf "[release-floor] ERROR: --before must be apply, migration, restart or database-reset, got '%s'\n" "$BEFORE" >&2
     exit 2
     ;;
 esac
@@ -156,7 +158,7 @@ if [ "$status" = 3 ] && [ "$reason" = target_unreadable ]; then
       printf '[release-floor] WARNING: target_unreadable: the release floor was NOT checked; continuing so the profile can be repaired. The next control-api migration checks it again.\n' >&2
       exit 0
       ;;
-    migration:none)
+    migration:none | restart:none)
       printf '[release-floor] ERROR: target_unreadable: no release floor is recorded and the control database could not be read, so nobody knows whether this release may run on it. Stopping before %s.\n' "$step" >&2
       exit 3
       ;;

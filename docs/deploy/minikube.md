@@ -779,9 +779,11 @@ floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
 branch with a newer database schema, an older branch is refused with
 `release_below_floor` (or `pin_missing`): `make minikube-setup` and
 `make minikube-pre-gate-sync` refuse before they change the cluster,
-`make minikube-db-reset` refuses before anything is wiped, and
-`make minikube-deploy-all` refuses before the overlay is applied. A setup that
-builds the images itself checks them once more, before the wipe or the overlay.
+`make minikube-db-reset` refuses before anything is wiped,
+`make minikube-deploy-all` refuses before the overlay is applied, and
+`make minikube-deploy-service SVC=control-api` refuses before the build. A setup or
+a service deploy that builds the images itself checks them once more, before the
+wipe, the overlay or the restart.
 
 `make minikube-pre-gate-sync` checks a second time, when its images are built. If
 that check refuses them, `control-api` and `workflow-recipes` stay at 0 replicas: the
@@ -823,12 +825,13 @@ kubectl --context clerum-test -n control-plane delete configmap control-api-rele
   CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
 ```
 
-A damaged floor stops the same four commands at the same point:
+A damaged floor stops the same commands at the same point:
 `requiredCapabilities` is there but empty or malformed, or the ConfigMap cannot be
-parsed. Before a wipe they also stop when the ConfigMap cannot be read at all. The message names the cause. If the cluster did not
-answer, bring it back and run the command again. If the floor itself is damaged,
-delete the ConfigMap as above and run the command again: a wipe then goes ahead,
-and an apply is judged by the database instead.
+parsed. Before a wipe, and before the restart of `control-api` alone, they also stop
+when the ConfigMap cannot be read at all. The message names the cause. If the cluster
+did not answer, bring it back and run the command again. If the floor itself is
+damaged, delete the ConfigMap as above and run the command again: a wipe then goes
+ahead, and an apply or a restart is judged by the database instead.
 
 Do not do this on a cluster with data you need: going back below a recorded
 floor is not supported there.
