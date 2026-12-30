@@ -18,6 +18,10 @@ export const REMOTE_OAUTH_SLOT_LABELS: Record<RegistryRemoteOAuthGrantScope, str
   context: 'Shared account',
 }
 
+/** Who a shared account covers and who authorizes it, wherever that grant scope is picked or shown. */
+export const SHARED_ACCOUNT_EXPLANATION =
+  'A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it.'
+
 /**
  * The form control-api compares remote base URLs in: lowercase scheme and host (the
  * URL parser does both), no default port, no trailing slash, null for anything that

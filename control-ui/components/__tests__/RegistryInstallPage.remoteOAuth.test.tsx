@@ -114,7 +114,13 @@ describe('RegistryInstallPage — remote-OAuth entries', () => {
   it('a two-slot entry asks which slot to install and opens the wizard for that one', async () => {
     renderFor(CURATOR_CIMD_ENTRY)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Install with a shared account' }))
+    const sharedSlot = await screen.findByRole('button', { name: 'Install with a shared account' })
+    expect(
+      screen.getByText(
+        'A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it.'
+      )
+    ).toBeInTheDocument()
+    fireEvent.click(sharedSlot)
     expect(mockPush).toHaveBeenCalledWith(
       CONTROL_ROUTES.connectors.remoteNew({
         entry: '@evenfire/linear-remote',

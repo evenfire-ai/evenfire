@@ -185,6 +185,32 @@ describe('AddRemoteServerWizard — Marketplace catalog mode', () => {
     expect(installBody).not.toHaveProperty('serverName')
   })
 
+  it.each([
+    {
+      scope: 'context' as const,
+      description:
+        'Fixed by the Marketplace slot you are installing. A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it.',
+    },
+    {
+      scope: 'user' as const,
+      description: 'Fixed by the Marketplace slot you are installing.',
+    },
+  ])(
+    'says who shares the account only on the shared slot ($scope)',
+    async ({ scope, description }) => {
+      serveApi({ discover: [{ resolve: CATALOG_CIMD_DISCOVER }] })
+      openPage(CURATOR_CIMD_ENTRY, catalogQuery(CURATOR_CIMD_ENTRY, scope))
+
+      await waitFor(() => expect(nameField().value).toBe(CATALOG_CIMD_DISCOVER.serverName))
+      await continueTo()
+
+      await screen.findByLabelText('Scopes')
+      expect(screen.getByText(/^Fixed by the Marketplace slot/)).toHaveTextContent(
+        new RegExp(`^${description.replaceAll('.', '\\.')}$`)
+      )
+    }
+  )
+
   it('names the publisher of an org entry instead of any badge it claimed', async () => {
     serveApi({ discover: [{ pending: true }] })
     openPage(ORG_DCR_ENTRY, catalogQuery(ORG_DCR_ENTRY, 'user'))

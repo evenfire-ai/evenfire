@@ -46,6 +46,7 @@ import type {
   RemoteTenantRequiredDetail,
   RemoteTransportProbe,
 } from '@lib/remoteMcp.types'
+import { SHARED_ACCOUNT_EXPLANATION } from '@lib/remoteOAuthSlots'
 import {
   CATALOG_EXPECTED_REGISTRATION_LABEL,
   GRANT_SCOPE_OPTIONS,
@@ -755,7 +756,11 @@ export function AddRemoteServerWizard({
 
               {catalog ? (
                 <Field
-                  description="Fixed by the Marketplace slot you are installing."
+                  description={
+                    grantScope === 'context'
+                      ? `Fixed by the Marketplace slot you are installing. ${SHARED_ACCOUNT_EXPLANATION}`
+                      : 'Fixed by the Marketplace slot you are installing.'
+                  }
                   label="Grant scope"
                   htmlFor="remote-grant-scope"
                 >
@@ -763,7 +768,7 @@ export function AddRemoteServerWizard({
                 </Field>
               ) : (
                 <Field
-                  description="Whether each user authorizes their own account or shares one. A shared account is authorized once per agent, or once for all agents that share one connector set: one user authorizes it, and the others act with it."
+                  description={`Whether each user authorizes their own account or shares one. ${SHARED_ACCOUNT_EXPLANATION}`}
                   label="Grant scope"
                   htmlFor="remote-grant-scope"
                 >

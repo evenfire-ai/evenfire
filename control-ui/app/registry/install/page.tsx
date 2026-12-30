@@ -32,6 +32,7 @@ import {
 } from '@lib/oauthInstall'
 import type { RemoteOAuthCatalogView } from '@lib/oauthInstall.types'
 import { validateRecipe } from '@lib/recipeValidator'
+import { SHARED_ACCOUNT_EXPLANATION } from '@lib/remoteOAuthSlots'
 
 type TransportWorkloadEditorTarget = {
   index: number
@@ -640,6 +641,9 @@ function RemoteOAuthInstallRedirect({
         {getConnectorPresentation(entry.name).name} can be installed once per grant scope. Choose
         the slot to install; each slot is a separate connector.
       </p>
+      {view.block.allowedGrantScopes.includes('context') ? (
+        <p className="cu-field__hint">{SHARED_ACCOUNT_EXPLANATION}</p>
+      ) : null}
       <div className="cu-create-actions">
         <Button onClick={onCancel} size="sm" variant="ghost">
           Cancel
