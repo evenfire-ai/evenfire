@@ -115,7 +115,10 @@ export function createSessionCoordinator(deps: SessionDeps) {
     accountSwitch.reload()
   }
 
-  /** Every `/me` a page reads ends here: another person's data never reaches the page. */
+  /**
+   * Every `/me` a page reads ends here, and one that names another person never reaches the page.
+   * That holds for `/me` alone: other answers do not say whose data they bring.
+   */
   function receiveMe(answer: Answer, sentEpoch: number): RequestOutcome {
     if (reloading || epoch !== sentEpoch) return DROPPED
     const me = userIn(answer.body)
@@ -440,7 +443,6 @@ export function createSessionCoordinator(deps: SessionDeps) {
     changePassword,
     logout,
     clearUnconfirmedLogout: fence.lower,
-    identity: () => identity,
     isReloading: () => reloading,
   }
 }

@@ -790,7 +790,7 @@ export class World {
       op.outcomeSeq = ++this.seq
       op.outcomeMono = this.mono
       op.outcomeWall = this.wall()
-      this.show(tab, kind, outcome)
+      this.show(op)
       op.viewAfter = tab.view
     })
     return op
@@ -800,12 +800,30 @@ export class World {
     return this.ops.some(op => op.tab === tab && op.kind === kind && !op.outcome)
   }
 
-  /** The page paints the coordinator's identity. */
-  private show(tab: Tab, kind: string, outcome: any): void {
+  /** Who a page takes itself to belong to after an answer, which is all the coordinator tells it. */
+  private ownerAfter(op: Op): SessionUser | null {
+    const { tab, kind, outcome } = op
+    const answered = (o: Op) => o.outcome?.kind === 'response' && o.outcome.status === 200
+    const leaves = (o: Op) =>
+      ['accept', 'reset', 'invitation-password'].includes(o.kind) &&
+      answered(o) &&
+      !o.outcome.body.replay
+    if (!answered(op)) return tab.shown
+    if (leaves(op)) return null
+    if (kind === 'check' || kind === 'me') return outcome.body
+    if (kind !== 'login') return tab.shown
+    // The pages send one form at a time. Here two can overlap, and the other one had the last word.
+    const left = this.ops.some(o => o.tab === tab && leaves(o) && o.outcomeSeq! > op.seq)
+    return left ? tab.shown : (outcome.me ?? outcome.body.me)
+  }
+
+  private show(op: Op): void {
+    const { tab, kind, outcome } = op
     // Signing in supersedes a check on its way, as the provider does today: its answer does not
     // replace the form, or the page would offer to sign out with a sign-in still in flight.
     if (tab.view === 'signin' && kind !== 'login' && this.pending(tab, 'login')) return
-    const now = tab.coordinator.identity()
+    const before = tab.shown
+    const now = this.ownerAfter(op)
     if (now && now.id !== tab.shown?.id) {
       this.note({
         type: 'shown',
@@ -819,7 +837,7 @@ export class World {
     if (now) {
       tab.view = 'in'
       if (kind === 'me' && outcome.status === 200) {
-        this.note({ type: 'painted', tab, page: tab.shown, me: outcome.body })
+        this.note({ type: 'painted', tab, page: before ?? now, me: outcome.body })
         tab.profile = outcome.body
       }
       return

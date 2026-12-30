@@ -23,6 +23,21 @@ describe('guards of the session coordinator', () => {
   })
   /** Luis enters in the other page and Ana's page has not noticed. */
   const luisElsewhere = () => b.run(act.logout(1), act.rest(), act.login(1, 'luis'), act.rest())
+  /** A page that forgot who it was takes the next person; one that did not would load again. */
+  const belongsToNobody = async () => {
+    expect(b.w.tabs[0]!.shown).toBeNull()
+    await luisElsewhere()
+    await b.run(act.check(0), act.rest())
+    expect(b.count('reload')).toBe(0)
+    expect(b.w.tabs[0]!.shown).toEqual(LUIS)
+  }
+  /** A page only sends a click again for the person it knows it belongs to. */
+  const stillBelongsToAna = async () => {
+    expect(b.w.tabs[0]!.shown).toEqual(ANA)
+    await b.run(act.expire(), act.mutate(0), act.rest())
+    expect(b.op('mutate').outcome).toMatchObject({ kind: 'response', status: 200 })
+    expect(b.w.server.effects.at(-1)).toMatchObject({ kind: 'mutation', user: ANA })
+  }
 
   // ── An answer that belongs to the session before ─────────────────────────
 
@@ -246,15 +261,12 @@ describe('guards of the session coordinator', () => {
   })
 
   it.each([
-    ['accept', () => act.accept(0), INES],
-    ['reset', () => act.reset(0, 'luis'), null],
-  ])('after %s the page forgets who it was', async (_n, click, next) => {
+    ['accept', () => act.accept(0)],
+    ['reset', () => act.reset(0, 'luis')],
+  ])('after %s the page forgets who it was', async (_n, click) => {
     await open()
     await b.run(click(), act.rest())
-    expect(b.w.tabs[0]!.coordinator.identity()).toBeNull()
-    await b.run(act.check(0), act.rest())
-    expect(b.w.tabs[0]!.shown).toEqual(next)
-    expect(b.count('reload')).toBe(0)
+    await belongsToNobody()
   })
 
   it('after setting the invited password the page forgets who it was', async () => {
@@ -262,7 +274,18 @@ describe('guards of the session coordinator', () => {
     await b.run(act.accept(0), act.rest(), act.check(0), act.rest())
     expect(b.w.tabs[0]!.shown).toEqual(INES)
     await b.run(act.invitationPassword(0), act.rest())
-    expect(b.w.tabs[0]!.coordinator.identity()).toBeNull()
+    await belongsToNobody()
+  })
+
+  it('a sign-in belongs to who /me says, if somebody entered outside in between', async () => {
+    await open({ cookie: 'none' })
+    await b.run(act.login(0, 'luis'))
+    await b.f.until(b.w, /password-login #\d+ body/)
+    b.w.oidc(b.w.tabs[1]!, ANA)
+    await b.f.only(b.w, /oidc ana answers/)
+    await b.run(act.rest(), act.check(0), act.rest())
+    expect(b.w.tabs[0]!.shown).toEqual(ANA)
+    expect(b.count('reload')).toBe(0)
   })
 
   it('a sign-in shows what /me says, asked in the same turn', async () => {
@@ -609,7 +632,7 @@ describe('guards of the session coordinator', () => {
     expect(b.w.tabs[0]!.shown).toEqual(INES)
     await b.run(act.invitationPassword(0), act.rest())
     expect(b.op('invitation-password').outcome).toEqual({ kind: 'ended' })
-    expect(b.w.tabs[0]!.coordinator.identity()).toBeNull()
+    await belongsToNobody()
   })
 
   it('a /me from before the session ended does not bring its person back', async () => {
@@ -778,7 +801,7 @@ describe('guards of the session coordinator', () => {
     const page = b.w.tabs[0]!
     b.w.run('login', page, () => page.coordinator.login(LUIS.email, 'wrong'))
     await b.run(act.rest())
-    expect(page.coordinator.identity()).toEqual(ANA)
+    await stillBelongsToAna()
   })
 
   it.each([
@@ -1231,7 +1254,7 @@ describe('guards of the session coordinator', () => {
     await open({ edgeAhead: -8, cookie: 'none' })
     await b.run(act.login(0, 'ana'), act.rest())
     expect(b.sent('/me').at(-1)!.status).toBe(401)
-    expect(b.w.tabs[0]!.coordinator.identity()).toEqual(ANA)
+    expect(b.w.tabs[0]!.shown).toEqual(ANA)
     expect(b.w.tabs[0]!.view).toBe('in')
   })
 
@@ -1241,8 +1264,8 @@ describe('guards of the session coordinator', () => {
       await open({ tabs: 1, cookie: 'none' })
       await b.run(act.fault('/me', fault), act.login(0, 'ana'), act.rest())
       expect(b.sent('/me').at(-1)!.status).not.toBe(200)
-      expect(b.w.tabs[0]!.coordinator.identity()).toEqual(ANA)
       expect(b.w.tabs[0]!.view).toBe('in')
+      await stillBelongsToAna()
     }
   )
 
@@ -1287,7 +1310,9 @@ describe('guards of the session coordinator', () => {
     await open()
     await b.run(act.accept(1), act.rest(), act.accept(0), act.rest())
     expect(b.op('accept').outcome.body).toEqual({ replay: true })
-    expect(b.w.tabs[0]!.coordinator.identity()).toEqual(ANA)
+    expect(b.w.tabs[0]!.shown).toEqual(ANA)
+    await b.run(act.check(0), act.rest())
+    expect(b.count('reload')).toBe(1)
   })
 
   it('with V2 off an invitation is refused, not spent, and nobody is signed out', async () => {
@@ -1295,8 +1320,9 @@ describe('guards of the session coordinator', () => {
     await b.run(act.v2Off(), act.accept(0), act.rest())
     expect(b.op('accept').outcome).toMatchObject({ kind: 'response', status: 400 })
     expect(b.w.server.alive(b.w.jar)).toEqual(ANA)
-    expect(b.w.tabs[0]!.coordinator.identity()).toEqual(ANA)
-    await b.run(act.v2On(), act.accept(0), act.rest())
+    await b.run(act.v2On())
+    await stillBelongsToAna()
+    await b.run(act.accept(0), act.rest())
     expect(b.op('accept').outcome.body).toEqual({ me: INES })
   })
 
