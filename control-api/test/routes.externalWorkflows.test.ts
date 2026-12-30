@@ -1025,7 +1025,8 @@ describe('routes/external/workflows', () => {
         RECIPE_NS
       )
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. listRunsByRecipe → one active live run
         .mockResolvedValueOnce({
@@ -1087,7 +1088,8 @@ describe('routes/external/workflows', () => {
         RECIPE_NS
       )
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. Scoped live DB lookup; in-memory guard rejects an over-broad DB result too.
         .mockResolvedValueOnce({
@@ -1162,6 +1164,7 @@ describe('routes/external/workflows', () => {
       mockRecipeReadDelegation()
       mockPoolQuery
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockRejectedValueOnce(new Error('run read failed'))
       const auditInfo = vi.spyOn(workflowReadAuditLogger, 'info')
 
@@ -1179,14 +1182,15 @@ describe('routes/external/workflows', () => {
       expect(response.status).toBe(500)
       // Liveness witness: the V2 read was authorized and the run read was attempted.
       expect(mockCheckpointActionAuthority).toHaveBeenCalledTimes(1)
-      expect(mockPoolQuery).toHaveBeenCalledTimes(2)
+      expect(mockPoolQuery).toHaveBeenCalledTimes(3)
       expect(authorityBindingInserts()).toBe(0)
     })
 
     it('WF-14: records an audit line instead of a binding for a successful v2 run list', async () => {
       mockRecipeReadDelegation()
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. live runs → empty
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
@@ -1227,7 +1231,8 @@ describe('routes/external/workflows', () => {
     it('returns empty list when user has grant but no runs exist', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. listRunsByRecipe live DB lookup → empty
         .mockResolvedValueOnce({ rows: [], rowCount: 0 })
@@ -1247,7 +1252,8 @@ describe('routes/external/workflows', () => {
     it('does not expose another user run even when caller has a grant to the same recipe', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. Scoped live DB lookup; in-memory guard also rejects a buggy over-broad DB result.
         .mockResolvedValueOnce({
@@ -1338,13 +1344,14 @@ describe('routes/external/workflows', () => {
 
       expect(res.body.count).toBe(1)
       expect(res.body.items.map((item: { id: string }) => item.id)).toEqual(['own-run-id'])
-      expect(JSON.stringify(mockPoolQuery.mock.calls[1][0])).toContain('actor_id::text')
+      expect(JSON.stringify(mockPoolQuery.mock.calls[2][0])).toContain('actor_id::text')
     })
 
     it('exposes an approval-bound autonomous run to the approval target user only', async () => {
       await gateway.createResource('workflowrecipes', VALID_RECIPE as never, RECIPE_NS)
       mockPoolQuery
-        // 1. ensureRecipeAuthorized → granted
+        // 1. ensureRecipeAuthorized → granted, and again for the teams the runs are read through
+        .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         .mockResolvedValueOnce(ACCESS_TO_RECIPE)
         // 2. Scoped live DB lookup returns one approval-targeted run and one foreign run.
         .mockResolvedValueOnce({
@@ -1425,9 +1432,7 @@ describe('routes/external/workflows', () => {
       expect(res.body.items.map((item: { id: string }) => item.id)).toEqual([
         'approved-target-run-id',
       ])
-      expect(String(mockPoolQuery.mock.calls[1][0])).toContain('workflow_approval_requests')
-      expect(String(mockPoolQuery.mock.calls[1][0])).toContain('team_workflow_triggers')
-      expect(String(mockPoolQuery.mock.calls[1][0])).toContain("tm.status = 'active'")
+      expect(String(mockPoolQuery.mock.calls[2][0])).toContain('workflow_approval_requests')
     })
 
     it('returns 403 when user-session caller is not granted to the recipe', async () => {

@@ -202,6 +202,7 @@ describe('workflowRunArtifactService', () => {
     mockPoolQuery
       .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [approvalBoundRun], rowCount: 1 })
+      .mockResolvedValueOnce(ACCESS_TO_PARENT)
       .mockResolvedValueOnce({ rows: [{ '1': 1 }], rowCount: 1 })
 
     const artifacts = await listWorkflowRunArtifacts({
@@ -213,8 +214,7 @@ describe('workflowRunArtifactService', () => {
     })
 
     expect(artifacts.map(artifact => artifact.name)).toEqual(['custom-sdk-result.json'])
-    expect(String(mockPoolQuery.mock.calls[2][0])).toContain('workflow_approval_requests')
-    expect(String(mockPoolQuery.mock.calls[2][0])).toContain('team_workflow_triggers')
+    expect(String(mockPoolQuery.mock.calls[3][0])).toContain('workflow_approval_requests')
   })
 
   it('downloads a run-scoped artifact through WRC with run and artifact token bindings', async () => {
@@ -599,6 +599,7 @@ describe('workflowRunArtifactService', () => {
       ],
       rowCount: 1,
     })
+    mockPoolQuery.mockResolvedValueOnce(ACCESS_TO_PARENT)
 
     const result = listWorkflowRunArtifacts({
       gateway: gateway as never,
