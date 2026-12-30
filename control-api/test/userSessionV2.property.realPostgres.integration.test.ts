@@ -12,6 +12,7 @@ import {
   differences,
   elapseStep,
   explain,
+  loginChoose,
   loginStep,
   logoutJudge,
   logoutRevoke,
@@ -42,13 +43,6 @@ import './realPostgres.requirement.ts'
 // Reference model and the search that explains concurrent replies: helpers/userSessionV2Model.ts.
 // On top of it, each invariant of the contract is checked on what the requests answered and on the
 // rows at rest, so that a failure names the promise that broke.
-//
-// Issuance is off by default, so the policy is compiled with it on.
-
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => {
-  const { v2IssuancePolicyModule } = await import('./helpers/userSessionV2World.js')
-  return v2IssuancePolicyModule(importOriginal as never)
-})
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -264,7 +258,14 @@ describeRealPostgres('V2 user session model', () => {
     if (o.kind === 'elapse') return whole(elapseStep(o.seconds!))
     if (o.kind === 'retire') return whole(retireStep(o.keepRow!))
     if (o.kind === 'revokeAll') return whole(revokeAllStep)
-    if (o.kind === 'login') return whole(loginStep(o.issued!.sid, o.issued!.jti))
+    if (o.kind === 'login') {
+      const { sid, jti } = o.issued!
+      return {
+        name,
+        observed,
+        steps: [loginChoose(sid), loginStep(sid, jti)].map(run => ({ ...o.stamps, run })),
+      }
+    }
     const p = o.presented!
     if (refusedByAge(o)) {
       return whole((st, local) => [{ st, local, reply: { status: 401 } }])
@@ -422,6 +423,14 @@ describeRealPostgres('V2 user session model', () => {
           w.claimsOf(o.reply!.body.token).jti === before.find(r => r.sid === p.sid)?.current_jti
         ) {
           hit('renew 200: same successor in the overlap')
+        }
+        const closed = after.find(r => r.sid === p.sid && r.revocation_reason === 'session_limit')
+        if (
+          reason(before, p.sid) === null &&
+          closed &&
+          after.some(r => r.used_ago > closed.used_ago + 2.5)
+        ) {
+          hit('login: closed the session it had chosen, renewed meanwhile')
         }
       }
       if (
@@ -874,6 +883,24 @@ describeRealPostgres('V2 user session model', () => {
       renew('current'),
       calm,
     ],
+    // The 21st login chooses the session used longest ago while its renewal is first in the queue
+    // for the row, and a close-all waits behind the login.
+    [
+      at(5),
+      new LoginCmd(true),
+      calm,
+      at(13),
+      new HoldCmd(),
+      renew('current', true),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new RevokeAllCmd(),
+      new StepCmd(1),
+      at(13),
+      new ReleaseCmd(),
+      calm,
+    ],
     [
       at(8 * DAY),
       use('current'),
@@ -971,6 +998,7 @@ describeRealPostgres('V2 user session model', () => {
   }, 1_800_000)
 
   const PATHS = [
+    'login: closed the session it had chosen, renewed meanwhile',
     'renew 200: valid current',
     'renew 200: expired current',
     'renew 200: valid prior',

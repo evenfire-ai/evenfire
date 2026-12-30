@@ -31,6 +31,8 @@ export type MState = {
   off: number
   user: 'active' | 'retired' | 'deleted'
   s: Record<string, MSession>
+  /** A login between choosing the session it closes and closing it. It holds the user's lock. */
+  login?: { sid: string; victim: string | null; renewed: boolean }
 }
 
 export type Presented = { sid: string; jti: string; sv: number; expired: boolean }
@@ -113,21 +115,26 @@ export const renewStep =
     judge(st, p, t, local.active!).flatMap((v): Next[] => {
       if (!v.as) return [{ st: v.st, local, reply: { status: 401 } }]
       const s = v.st.s[p.sid]!
+      const { login } = v.st
+      const chosen = login?.victim === p.sid ? { login: { ...login, renewed: true } } : {}
       if (v.as === 'prior') return [{ st: v.st, local, reply: { status: 200, jti: s.cur } }]
       return overlapOver(s, t).map(over =>
         over
           ? {
-              st: put(v.st, p.sid, {
-                prior: s.cur,
-                cur: successor ?? 'unknown',
-                rotatedAt: t,
-                used: t,
-              }),
+              st: {
+                ...put(v.st, p.sid, {
+                  prior: s.cur,
+                  cur: successor ?? 'unknown',
+                  rotatedAt: t,
+                  used: t,
+                }),
+                ...chosen,
+              },
               local,
               reply: { status: 200, jti: successor ?? 'unknown' },
             }
           : {
-              st: put(v.st, p.sid, { used: t }),
+              st: { ...put(v.st, p.sid, { used: t }), ...chosen },
               local,
               reply: { status: 200, jti: s.cur },
             }
@@ -144,23 +151,59 @@ export const logoutJudge =
       ...(v.as ? {} : { reply: { status: 401 } }),
     }))
 
-/** The second one judges again under the user's lock and revokes. */
-export const logoutRevoke =
-  (p: Presented): Step['run'] =>
+/** Such a step waits while a login holds the user's lock. */
+const underUserLock =
+  (run: Step['run']): Step['run'] =>
   (st, local, t) =>
+    st.login ? [] : run(st, local, t)
+
+/** The second one judges again under the user's lock and revokes. */
+export const logoutRevoke = (p: Presented): Step['run'] =>
+  underUserLock((st, local, t) =>
     judge(st, p, t, st.user === 'active').map(v => ({
       st: v.as ? revoke(v.st, p.sid, 'logout') : v.st,
       local,
       reply: { status: 200, revoked: v.as !== null },
     }))
+  )
 
+const unpurged = (st: MState, t: number) =>
+  Object.fromEntries(
+    Object.entries(st.s).filter(([, s]) => !s.revoked && !past(t, s.born + ABSOLUTE)[0])
+  )
+
+/** The sessions used longest ago: within one second any of them may be the one. */
+function leastUsed(sessions: Record<string, MSession>): string[] {
+  const oldest = Math.min(...Object.values(sessions).map(s => s.used))
+  return Object.keys(sessions).filter(sid => sessions[sid]!.used <= oldest + SLACK)
+}
+
+/** At the limit a login first chooses the session to close, and then waits for its row. */
+export const loginChoose = (sid: string): Step['run'] =>
+  underUserLock((st, local, t) => {
+    const live = unpurged(st, t)
+    const victims = Object.keys(live).length < MAX_SESSIONS ? [null] : leastUsed(live)
+    return victims.map(victim => ({
+      st: { ...st, login: { sid, victim, renewed: false } },
+      local,
+    }))
+  })
+
+/**
+ * It closes the one it chose, even if a renewal got to the row first and the session is no longer
+ * the least used.
+ */
 export const loginStep =
   (sid: string, jti: string): Step['run'] =>
-  (st, local, t) => {
-    const kept = Object.fromEntries(
-      Object.entries(st.s).filter(([, s]) => !s.revoked && !past(t, s.born + ABSOLUTE)[0])
-    )
-    const live = Object.entries(kept)
+  ({ login, ...st }, local, t) => {
+    if (login?.sid !== sid) return []
+    const live = unpurged(st, t)
+    const { victim, renewed } = login
+    if (Object.keys(live).length < MAX_SESSIONS !== (victim === null)) return []
+    if (victim !== null && !(live[victim] && (renewed || leastUsed(live).includes(victim)))) {
+      return []
+    }
+    const kept = { ...st, s: live }
     const fresh: MSession = {
       sv: 1,
       cur: jti,
@@ -170,37 +213,27 @@ export const loginStep =
       born: t,
       revoked: null,
     }
-    const add = (s: Record<string, MSession>): Next => ({
-      st: { ...st, s: { ...s, [sid]: fresh } },
-      local,
-      reply: { status: 200 },
-    })
-    if (live.length < MAX_SESSIONS) return [add(kept)]
-    // The session used longest ago is closed; within one second any of them may be.
-    const oldest = Math.min(...live.map(([, s]) => s.used))
-    return live
-      .filter(([, s]) => s.used <= oldest + SLACK)
-      .map(([victim]) => add(revoke({ ...st, s: kept }, victim, 'session_limit').s))
+    const { s } = victim === null ? kept : revoke(kept, victim, 'session_limit')
+    return [{ st: { ...st, s: { ...s, [sid]: fresh } }, local, reply: { status: 200 } }]
   }
 
-export const revokeAllStep: Step['run'] = (st, local) => {
+export const revokeAllStep: Step['run'] = underUserLock((st, local) => {
   if (st.user === 'deleted') return [{ st, local, reply: { status: 200 } }]
   let next = st
   for (const [sid, s] of Object.entries(st.s)) {
     if (!s.revoked) next = revoke(next, sid, 'security_event')
   }
   return [{ st: next, local, reply: { status: 200 } }]
-}
+})
 
-export const retireStep =
-  (keepRow: boolean): Step['run'] =>
-  (st, local) => [
+export const retireStep = (keepRow: boolean): Step['run'] =>
+  underUserLock((st, local) => [
     {
       st: keepRow ? { ...st, user: 'retired' } : { ...st, user: 'deleted', s: {} },
       local,
       reply: { status: 200 },
     },
-  ]
+  ])
 
 export const elapseStep =
   (seconds: number): Step['run'] =>
