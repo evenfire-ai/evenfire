@@ -1008,8 +1008,9 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     })
   }
 
-  function resolve(key: Key, bot: Bot) {
-    return resolveExternalChannelSender(
+  /** The answer for the model; an accepted sender must carry the receiving channel. */
+  async function resolve(key: Key, bot: Bot): Promise<Outcome> {
+    const result = await resolveExternalChannelSender(
       {
         providerUserId: PROVIDER_USER[key],
         providerWorkspaceId: WORKSPACE,
@@ -1026,6 +1027,9 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       { gateway },
       slackChannelMediumAdapter
     )
+    if (!result.ok) return result
+    expect(result.channel.metadata).toMatchObject({ name: CHANNEL_NAME[bot], namespace: NS })
+    return { ok: true, userId: result.userId }
   }
 
   async function runCompanion(cmd: Companion, newUserId: string): Promise<unknown> {

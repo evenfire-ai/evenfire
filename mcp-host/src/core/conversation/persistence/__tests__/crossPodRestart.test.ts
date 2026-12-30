@@ -146,7 +146,11 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
         completeSingleTurnWithTools: async () => ({ type: 'response', content: 'done' }),
         getProviderType: () => 'openai',
       } as never)
-      podBAgent.setMcpManager({ getAllTools: () => [], callTool: async () => ({}) } as never)
+      podBAgent.setMcpManager({
+        configuredConnectors: () => [],
+        getAllTools: () => [],
+        callTool: async () => ({}),
+      } as never)
       podBAgent.setConversationStore(podB.store)
       podBAgent.setColdStartLoader(loader)
       await podBAgent.bootstrap()
@@ -228,7 +232,11 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
         completeSingleTurnWithTools: async () => ({ type: 'response', content: 'done' }),
         getProviderType: () => 'openai',
       } as never)
-      agent.setMcpManager({ getAllTools: () => [], callTool: async () => ({}) } as never)
+      agent.setMcpManager({
+        configuredConnectors: () => [],
+        getAllTools: () => [],
+        callTool: async () => ({}),
+      } as never)
       agent.setConversationStore(podB.store)
       agent.setColdStartLoader(loader)
       await agent.bootstrap()
@@ -383,7 +391,11 @@ describe('Cross-pod-restart resume — P.3 invariant #3', () => {
       completeSingleTurnWithTools: async () => ({ type: 'response', content: 'done' }),
       getProviderType: () => 'openai',
     } as never)
-    agent.setMcpManager({ getAllTools: () => [], callTool: async () => ({}) } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: async () => ({}),
+    } as never)
     agent.setConversationStore(pod.store)
     agent.setColdStartLoader(new SqliteColdStartLoader(pod.store))
     const log = vi.spyOn(logger, 'error').mockImplementation(() => undefined)

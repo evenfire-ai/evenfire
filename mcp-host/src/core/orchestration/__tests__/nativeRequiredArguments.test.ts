@@ -39,7 +39,7 @@ beforeEach(async () => {
   tools = {
     file_write: new FileWriteTool(root),
     file_read: new FileReadTool(root),
-    memory_write: new PersistentMemoryWriteTool(workspace),
+    memory_write: new PersistentMemoryWriteTool(workspace, () => false),
     memory_search: new MemorySearchTool(workspace),
   }
   events = []

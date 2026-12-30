@@ -331,6 +331,7 @@ async function runShellTask(command: string, cron: boolean): Promise<TaskRun> {
       modeCeiling: 'manual',
       channels: {},
     },
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: {
         defaultPolicy: 'channel_users',

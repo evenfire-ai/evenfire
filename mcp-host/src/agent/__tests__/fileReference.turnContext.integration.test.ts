@@ -97,6 +97,7 @@ async function runTask(fileReferenceResolutions: FileReferenceResolution[] | und
     workspaceService: undefined,
     modelName: 'test-model',
     approvalConfig: undefined,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: undefined,
       hostSpec: undefined,

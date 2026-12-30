@@ -3,7 +3,7 @@ import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import type {
   CommunicationChannelAccessRefusal,
-  CommunicationChannelAccessResult,
+  CommunicationChannelAccessWithChannel,
 } from './communicationChannelAccess.js'
 import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
 import { recheckEmailLinkIfDue } from './externalChannelEmailLinkRecheck.js'
@@ -15,6 +15,7 @@ import {
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import { enterLookupGate, settleLookup } from './externalChannelLookupPause.js'
 import type {
+  ChannelResource,
   ExternalChannelIdentityKey,
   ExternalChannelLookupOutcome,
   ExternalChannelMediumAdapter,
@@ -68,7 +69,8 @@ export type ResolveExternalChannelSenderInput = {
 export type ResolveExternalChannelSenderDeps = { gateway: K8sGateway }
 
 export type ResolveExternalChannelSenderResult =
-  | { ok: true; userId: string }
+  /** `channel`: the receiving channel, as the access check of this resolve read it. */
+  | { ok: true; userId: string; channel: ChannelResource }
   | {
       ok: false
       status: 403 | 404 | 502
@@ -333,7 +335,7 @@ export async function resolveExternalChannelSender(
               `${adapter.medium} email link created`
             )
           }
-          return { ok: true, userId: matchedUserId }
+          return { ok: true, userId: matchedUserId, channel: access.channel }
         case 'held':
           return finishResolve(input, deps, adapter, link.userId, null)
         case 'refused':
@@ -361,7 +363,7 @@ function readReceivingChannelAccess(
   userId: string,
   channel: ReceivingChannel,
   providerScopeId: string | null
-): Promise<CommunicationChannelAccessResult> {
+): Promise<CommunicationChannelAccessWithChannel<ChannelResource>> {
   return adapter.readChannelAccess({
     gateway,
     userId,
@@ -389,7 +391,7 @@ async function finishResolve(
     input.providerWorkspaceId
   )
   if (!access.allowed) return accessDenied(access.accessRefusal)
-  if (stepOneRef === channel.ref) return { ok: true, userId }
+  if (stepOneRef === channel.ref) return { ok: true, userId, channel: access.channel }
   const key = adapter.identityKey({
     providerWorkspaceId: input.providerWorkspaceId,
     providerUserId: input.providerUserId,
@@ -412,12 +414,13 @@ async function finishResolve(
     providerChannelId: input.providerChannelId,
     communicationChannelRef: channel.ref,
   })
-  if (projected) return { ok: true, userId }
+  if (projected) return { ok: true, userId, channel: access.channel }
   const linkState = await readKeyLinkState(pool, { medium: adapter.medium, ...key })
   return linkState.excluded ? accessDenied('excluded') : NOT_FOUND
 }
 
-async function findActiveIdentityUser(
+/** The active user of the key's active identity, read only: no recheck and no email lookup. */
+export async function findActiveIdentityUser(
   db: DbClient,
   adapter: ExternalChannelMediumAdapter,
   key: ExternalChannelIdentityKey

@@ -20,7 +20,7 @@ function names(users: Array<[string, string | null]>, order = users.map(([id]) =
     channels: new Map(),
     selfUserId: null,
   }
-  return new SlackDeliveryNames(order, facts, null)
+  return new SlackDeliveryNames(order, facts, 'D0DIRECT001')
 }
 
 function codePoints(text: string): number {

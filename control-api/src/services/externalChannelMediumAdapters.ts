@@ -1,5 +1,5 @@
 import type { K8sGateway } from '../k8s.js'
-import type { CommunicationChannelAccessResult } from './communicationChannelAccess.js'
+import type { CommunicationChannelAccessWithChannel } from './communicationChannelAccess.js'
 import { lookupSlackSenderEmail } from './externalChannelIdentityService.js'
 import { lookupTeamsMemberEmail } from './teamsMemberLookup.js'
 import {
@@ -39,6 +39,24 @@ export type ExternalChannelChannelAccessParams = {
   channelNamespace: string
   /** The workspace or tenant the message or the button came from. */
   providerScopeId: string | null
+}
+
+/** The parts of a CommunicationChannel the shared external-channel functions use. */
+export type ChannelResource = {
+  metadata?: {
+    annotations?: Record<string, string>
+    name?: string
+    namespace?: string
+  }
+  spec?: {
+    access?: unknown
+    credentialsSecretRef?: { name?: string }
+    hostRef?: unknown
+    slack?: unknown
+    slackSettings?: unknown
+    teams?: unknown
+    teamsSettings?: unknown
+  }
 }
 
 /** The inputs of member 5 (`lookupSenderEmail`). */
@@ -82,9 +100,14 @@ export type ExternalChannelMediumAdapter = {
   medium: ExternalChannelMedium
   identityKey(input: ExternalChannelIdentityInput): ExternalChannelIdentityKey | null
   accountRowKey: ExternalChannelAccountRowKey
+  /**
+   * Reads the channel once and says whether the person may talk to its agent.
+   * A yes carries that channel. The refusal is `null` when the channel is
+   * missing or serves another medium or Host. Every other read error propagates.
+   */
   readChannelAccess(
     params: ExternalChannelChannelAccessParams
-  ): Promise<CommunicationChannelAccessResult>
+  ): Promise<CommunicationChannelAccessWithChannel<ChannelResource>>
   lookupSenderEmail(ctx: ExternalChannelLookupContext): Promise<ExternalChannelLookupOutcome>
   removeChannelAssociations(params: ExternalChannelRemoveChannelAssociationsParams): Promise<void>
   claimsReflessBindingsByRow: boolean

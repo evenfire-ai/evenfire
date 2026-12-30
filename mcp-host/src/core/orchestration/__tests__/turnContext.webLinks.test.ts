@@ -136,6 +136,7 @@ async function unavailableLines() {
 
 function block(extra: Partial<TurnContextInput>) {
   return buildTurnContextBlock({
+    channelProfile: undefined,
     date: new Date('2026-12-01T10:00:00Z'),
     channel: { type: 'slack', sender: 'user-1' },
     ...extra,

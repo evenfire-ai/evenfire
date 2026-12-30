@@ -21,6 +21,7 @@ import { createTeamForUser } from '../src/services/directory/teams.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import { resolveExternalChannelSender } from '../src/services/externalChannelIdentityService.js'
 import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { type TeamsGatewayFake, createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import { TEAMS_FIXTURE, slackFixtureChannel } from './helpers/teamsIdentityFixtures.js'
@@ -330,11 +331,12 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
 
     expect(await holdsAgent(excluded)).toBe(true)
     await expect(message(excluded, COVERED)).resolves.toEqual(DENIED)
-    await expect(message(excluded, ELSEWHERE)).resolves.toEqual({
-      ok: true,
-      userId: excluded.userId,
-    })
-    await expect(message(other, COVERED)).resolves.toEqual({ ok: true, userId: other.userId })
+    await expect(message(excluded, ELSEWHERE)).resolves.toEqual(
+      admittedSender(excluded.userId, ELSEWHERE.channelName)
+    )
+    await expect(message(other, COVERED)).resolves.toEqual(
+      admittedSender(other.userId, COVERED.channelName)
+    )
     expect(await exclusionStates(excluded)).toEqual(['active'])
   })
 
@@ -361,11 +363,12 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
     }
 
     await expect(message(excluded, COVERED)).resolves.toEqual(DENIED)
-    await expect(message(excluded, ELSEWHERE)).resolves.toEqual({
-      ok: true,
-      userId: excluded.userId,
-    })
-    await expect(message(other, COVERED)).resolves.toEqual({ ok: true, userId: other.userId })
+    await expect(message(excluded, ELSEWHERE)).resolves.toEqual(
+      admittedSender(excluded.userId, ELSEWHERE.channelName)
+    )
+    await expect(message(other, COVERED)).resolves.toEqual(
+      admittedSender(other.userId, COVERED.channelName)
+    )
   })
 
   it('a deleted member takes the exclusion along, and the account serves its next owner', async () => {
@@ -376,6 +379,8 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
     // The removal ended the links of this account, so a new member can link it.
     const next = await createLinkedMember('next', excluded.slackId)
     await setUserAgents(next.userId, [HOST], controlAdminId)
-    await expect(message(next, COVERED)).resolves.toEqual({ ok: true, userId: next.userId })
+    await expect(message(next, COVERED)).resolves.toEqual(
+      admittedSender(next.userId, COVERED.channelName)
+    )
   })
 })

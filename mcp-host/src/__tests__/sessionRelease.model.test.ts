@@ -594,6 +594,7 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
     'gpt-4o'
   )
   agent.setMcpManager({
+    configuredConnectors: () => [],
     getAllTools: () => [
       {
         name: GATED_TOOL,

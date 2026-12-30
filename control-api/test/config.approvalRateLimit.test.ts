@@ -44,6 +44,7 @@ function expectAdvisory(values: readonly number[], sources: readonly string[]) {
 const RATE_LIMIT_KEYS = [
   'APPROVAL_RL_REQUEST_PER_MIN',
   'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN',
+  'APPROVAL_RL_CHANNEL_DIRECTORY_PER_MIN',
   'APPROVAL_RL_EXTERNAL_PER_MIN',
   'APPROVAL_RL_EXTERNAL_EDGE_PER_MIN',
   'APPROVAL_RL_EXTERNAL_CLIENT_IP_PER_MIN',
@@ -116,6 +117,19 @@ describe('control-api approval rate limit config', () => {
       ).rejects.toThrow(
         'APPROVAL_RL_TELEGRAM_CODE_CONFIRM_SENDER_PER_MIN must be a positive integer'
       )
+    }
+  })
+
+  it('reads the channel directory limit', async () => {
+    expect((await loadConfigWith({})).approvalRlChannelDirectoryPerMin).toBe(60)
+    expect(
+      (await loadConfigWith({ APPROVAL_RL_CHANNEL_DIRECTORY_PER_MIN: '7' }))
+        .approvalRlChannelDirectoryPerMin
+    ).toBe(7)
+    for (const value of ['0', 'abc', '1.5']) {
+      await expect(
+        loadConfigWith({ APPROVAL_RL_CHANNEL_DIRECTORY_PER_MIN: value })
+      ).rejects.toThrow('APPROVAL_RL_CHANNEL_DIRECTORY_PER_MIN must be a positive integer')
     }
   })
 

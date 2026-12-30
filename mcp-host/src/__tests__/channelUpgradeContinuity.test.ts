@@ -160,7 +160,11 @@ function buildRuntime(opts: { dbPath: string; kind: StoreKind; liveUser: { curre
     } as never,
     'gpt-4o'
   )
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as never)
   const sessionProcessor = new SessionProcessor({
     maxConcurrent: 4,
     lifecycle,
@@ -296,7 +300,11 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
       } as never,
       'gpt-4o'
     )
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as never)
     const sessionProcessor = new SessionProcessor({
       maxConcurrent: 4,
       lifecycle,
@@ -307,9 +315,11 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
     mainRpcTestSeams.setMessageQueue(queue)
     mainRpcTestSeams.setTaskLifecycle(lifecycle)
     vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValue({
-      targetUserId: 'linked-700100',
-      conversationId: CHAT,
-    } as never)
+      callerContext: {
+        targetUserId: 'linked-700100',
+        conversationId: CHAT,
+      } as never,
+    })
 
     const rpcServer = await mainRpcTestSeams.startRPCServer()
     try {

@@ -12,7 +12,7 @@ describe('PersistentMemoryWriteTool — admin-managed file guard', () => {
   beforeEach(async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'memwrite-'))
     workspace = new WorkspaceService(dir)
-    tool = new PersistentMemoryWriteTool(workspace)
+    tool = new PersistentMemoryWriteTool(workspace, () => false)
   })
 
   for (const target of ['IDENTITY.md', 'SOUL.md', 'AGENTS.md', 'USER.md']) {

@@ -54,6 +54,26 @@ export function newSlackUserLookupBudget(): SlackUserLookupBudget {
 export interface SlackChannelNameFact {
   name: string | null
   isPrivate: boolean
+  /** A group direct message. Slack names it after the accounts in it, so that name is not where the message was sent. */
+  isGroupDirect: boolean
+}
+
+/**
+ * The conversation a message was sent in, for the agent. mcp-host refuses a kind
+ * it does not know, so a release that adds one deploys mcp-host first.
+ */
+export type SlackConversation =
+  | { kind: 'direct' }
+  | { kind: 'group_direct' }
+  | { kind: 'channel'; name: string }
+
+/**
+ * Slack gives a 1:1 direct message a conversation id that starts with `D`; the
+ * approval reader tells DMs apart the same way (`slackCanUseEvent` in
+ * `workflow-approval-request-reader/src/server.ts`).
+ */
+export function isSlackDirectMessageChannel(channelId: string): boolean {
+  return channelId.startsWith('D')
 }
 
 /** What Slack says an account is. */
@@ -62,8 +82,9 @@ export type SlackUserKind = 'person' | 'bot'
 export type SlackMentionKind = SlackUserKind | 'self' | 'channel' | 'user_group' | 'unknown'
 
 /**
- * One replaced mention. `text` is exactly what its token is shown as, with the
- * `@` or `#`. `self` is the account the adapter posts as; `unknown` is an
+ * One replaced mention. `text` is exactly what its token is shown as: a name
+ * with its `@` or `#`, or the text for a channel or group without a name, such
+ * as `a private channel`. `self` is the account the adapter posts as; `unknown` is an
  * account Slack did not say the kind of, which is never called a person.
  * mcp-host refuses a kind it does not know, so a release that adds one deploys
  * mcp-host first.
@@ -154,13 +175,14 @@ export function slackUserKind(user: unknown): SlackUserKind | null {
 }
 
 /**
- * Slack's mention tokens: a person or app `<@U…>`, a channel `<#C…>` and a user
- * group `<!subteam^S…>`, each with an optional `|label`. An id has at most 30
- * characters and a label holds neither `<` nor `>`, so an unclosed opening ends
- * at the next `<` and a scan is linear in the length of the text.
+ * Slack's mention tokens: a person or app `<@U…>`, a channel `<#C…>`, a user
+ * group `<!subteam^S…>` and the mentions of everyone in a channel, `<!here>`,
+ * `<!channel>` and `<!everyone>`, each with an optional `|label`. An id has at
+ * most 30 characters and a label holds neither `<` nor `>`, so an unclosed
+ * opening ends at the next `<` and a scan is linear in the length of the text.
  */
 const MENTION_TOKEN =
-  /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
+  /<(?:@([UW][A-Z0-9]{1,29})|#([CDG][A-Z0-9]{1,29})|!(here|channel|everyone)|!subteam\^S[A-Z0-9]{1,29})(?:\|([^<>]*))?>/g
 
 /** The label of a channel token as it is shown, or null when it has none to show. */
 function channelTokenLabel(tokenLabel: string | undefined): string | null {
@@ -178,7 +200,7 @@ export function slackMentionedIds(texts: Iterable<string>): {
   const userIds = new Set<string>()
   const channelIds = new Set<string>()
   for (const text of texts) {
-    for (const [, userId, channelId, tokenLabel] of text.matchAll(MENTION_TOKEN)) {
+    for (const [, userId, channelId, , tokenLabel] of text.matchAll(MENTION_TOKEN)) {
       if (userId) userIds.add(userId)
       if (channelId && !channelTokenLabel(tokenLabel)) channelIds.add(channelId)
     }
@@ -202,15 +224,14 @@ export class SlackDeliveryNames {
   private readonly lastNumber = new Map<string, number>()
 
   /**
-   * `userIds` get their labels in the order given. `readChannelId` is the channel
-   * a context read is reading, or null when the delivery reads none: the name
-   * Slack gives for a private channel is shown only in a read of that channel.
-   * A label inside the mention token is shown anywhere: Slack put it there.
+   * `userIds` get their labels in the order given. `conversationId` is where the
+   * message was sent: the name Slack gives for a private channel is shown only
+   * there. A label inside the mention token is shown anywhere: Slack put it there.
    */
   constructor(
     userIds: Iterable<string>,
     private readonly facts: SlackNameFacts,
-    private readonly readChannelId: string | null
+    private readonly conversationId: string
   ) {
     for (const userId of userIds) this.labelOf(userId)
   }
@@ -243,8 +264,19 @@ export class SlackDeliveryNames {
     if (label) return `#${label}`
     const fact = this.facts.channels.get(channelId)
     if (!fact) return 'a channel'
-    if (fact.name && (channelId === this.readChannelId || !fact.isPrivate)) return `#${fact.name}`
+    if (fact.name && (channelId === this.conversationId || !fact.isPrivate)) return `#${fact.name}`
     return fact.isPrivate ? 'a private channel' : 'a channel'
+  }
+
+  /**
+   * Where the message was sent, or null when Slack did not say it or gave a
+   * channel without a name: nothing is guessed.
+   */
+  conversation(): SlackConversation | null {
+    if (isSlackDirectMessageChannel(this.conversationId)) return { kind: 'direct' }
+    const fact = this.facts.channels.get(this.conversationId)
+    if (fact?.isGroupDirect) return { kind: 'group_direct' }
+    return fact?.name ? { kind: 'channel', name: fact.name } : null
   }
 
   private kindOf(userId: string): SlackMentionKind {
@@ -254,27 +286,25 @@ export class SlackDeliveryNames {
   }
 
   /**
-   * What one mention token is shown as, and its kind. An account always has a
-   * kind; a channel or a user group has none when it is shown without a name.
+   * What one mention token is shown as, and its kind. The token says that it is
+   * a channel or a user group, so one without a name has its kind too.
    */
   private shown(
     userId: string | undefined,
     channelId: string | undefined,
     tokenLabel: string | undefined
-  ): { text: string; kind: SlackMentionKind | null } {
+  ): SlackMention {
     if (userId) return { text: `@${this.labelOf(userId)}`, kind: this.kindOf(userId) }
-    if (channelId) {
-      const text = this.channelText(channelId, tokenLabel)
-      // `#name`, or `a channel` or `a private channel`, which have no name.
-      return { text, kind: text.startsWith('#') ? 'channel' : null }
-    }
+    if (channelId) return { text: this.channelText(channelId, tokenLabel), kind: 'channel' }
     const group = tokenLabel ? normalizeSlackName(tokenLabel.replace(/^@/, '')) : null
-    return group ? { text: `@${group}`, kind: 'user_group' } : { text: 'a group', kind: null }
+    return { text: group ? `@${group}` : 'a group', kind: 'user_group' }
   }
 
   /**
    * `text` with every mention token replaced, in one pass: the text a token is
-   * replaced with is not scanned again. Everything else stays as Slack sent it.
+   * replaced with is not scanned again. `<!here>`, `<!channel>` and
+   * `<!everyone>` are shown as people see them, whatever their label is.
+   * Everything else stays as Slack sent it.
    * A result longer than the original and than SLACK_READABLE_TEXT_MAX_CHARS is
    * cut to at most that length and ends with ` [cut]`.
    */
@@ -285,8 +315,9 @@ export class SlackDeliveryNames {
         _token: string,
         userId: string | undefined,
         channelId: string | undefined,
+        everyone: string | undefined,
         tokenLabel: string | undefined
-      ) => this.shown(userId, channelId, tokenLabel).text
+      ) => (everyone ? `@${everyone}` : this.shown(userId, channelId, tokenLabel).text)
     )
     return readable.length > text.length && readable.length > SLACK_READABLE_TEXT_MAX_CHARS
       ? cutToLimit(readable)
@@ -295,16 +326,18 @@ export class SlackDeliveryNames {
 
   /**
    * What each mention of `texts` is, given the texts as Slack sent them: the
-   * mentions `replaceMentions` shows by name, each kind and text once, in the
-   * order they appear, the first SLACK_MENTIONS_MAX.
+   * mentions `replaceMentions` replaces, each kind and text once, in the order
+   * they appear, the first SLACK_MENTIONS_MAX. `@here`, `@channel` and
+   * `@everyone` name no account and are not listed.
    */
   mentionsIn(texts: Iterable<string>): SlackMention[] {
     const found = new Map<string, SlackMention>()
     for (const original of texts) {
-      for (const [, userId, channelId, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
+      for (const [, userId, channelId, everyone, tokenLabel] of original.matchAll(MENTION_TOKEN)) {
+        if (everyone) continue
         const { text, kind } = this.shown(userId, channelId, tokenLabel)
         const key = `${kind} ${text}`
-        if (kind && !found.has(key) && found.size < SLACK_MENTIONS_MAX) {
+        if (!found.has(key) && found.size < SLACK_MENTIONS_MAX) {
           found.set(key, { kind, text })
         }
       }
@@ -316,17 +349,23 @@ export class SlackDeliveryNames {
 export interface SlackDeliveryNamesInput {
   /** The sender of the delivery. */
   senderId: string
-  /** The authors of the included messages, in the order their names are asked. */
+  /** The authors of the included messages, in the order they get their labels and are asked for. */
   authorIds: readonly string[]
   /** The delivery's own text, then the texts of the included messages in that order. */
   texts: readonly string[]
-  /** See SlackDeliveryNames. */
-  readChannelId: string | null
+  /** The conversation the message was sent in. */
+  conversationId: string
 }
 
 /**
  * Look up the names one delivery shows and label its ids. Names are asked for
- * the sender first, then the authors, then the people the texts mention.
+ * the sender first, then the people the delivery's own text mentions, then the
+ * authors, then the people only the other texts mention: when the calls run
+ * out, the people the sender asks about are the last to stay without a name.
+ * Labels are given to the authors before the mentions, so the order of the
+ * calls does not decide who is numbered ` (2)`. The conversation of the
+ * message, unless it is a 1:1 DM, is asked for before the channels the texts
+ * mention.
  */
 export async function nameSlackDelivery(
   input: SlackDeliveryNamesInput,
@@ -334,13 +373,17 @@ export async function nameSlackDelivery(
   budget: SlackUserLookupBudget
 ): Promise<SlackDeliveryNames> {
   const mentioned = slackMentionedIds(input.texts)
-  const userIds = [...new Set([input.senderId, ...input.authorIds, ...mentioned.userIds])]
+  const labelled = [...new Set([input.senderId, ...input.authorIds, ...mentioned.userIds])]
+  const ownMentions = slackMentionedIds(input.texts.slice(0, 1)).userIds
+  const asked = new Set([input.senderId, ...ownMentions, ...labelled])
   const facts = await lookUpNames(
     {
-      userIds: userIds.filter(id => id !== SLACK_SLACKBOT_USER_ID),
-      channelIds: mentioned.channelIds,
+      userIds: [...asked].filter(id => id !== SLACK_SLACKBOT_USER_ID),
+      channelIds: isSlackDirectMessageChannel(input.conversationId)
+        ? mentioned.channelIds
+        : [input.conversationId, ...mentioned.channelIds],
     },
     budget
   )
-  return new SlackDeliveryNames(userIds, facts, input.readChannelId)
+  return new SlackDeliveryNames(labelled, facts, input.conversationId)
 }

@@ -182,6 +182,7 @@ async function start(
     workspaceService: undefined,
     modelName: 'claude-test',
     approvalConfig: policy,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({ effective: policy, hostSpec: policy, hostLoaded: true }),
     guardrailsConfig: guardrails,
     ...(options.spilloverStorage ? { spilloverStorage: options.spilloverStorage } : {}),

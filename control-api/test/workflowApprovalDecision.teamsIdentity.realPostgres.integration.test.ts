@@ -13,6 +13,7 @@ import { DirectRunAttributionBindingService } from '../src/services/tracing/dire
 import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import type { McpHostControlClaims } from '../src/utils/auth/mcpHostJwtToken.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   type TeamsGatewayFake,
@@ -289,7 +290,7 @@ describeRealPostgres('Teams approval decisions and can-approve (real PostgreSQL)
       { gateway: gatewayFake.gateway },
       teamsChannelMediumAdapter
     )
-    expect(resolved).toEqual({ ok: true, userId })
+    expect(resolved).toEqual(admittedSender(userId, F_T))
     const rows = await pool.query(
       `SELECT provider_user_id, provider_directory_user_id, provider_workspace_id,
               provider_channel_id, communication_channel_ref, projected, disabled_at

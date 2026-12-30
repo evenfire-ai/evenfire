@@ -156,7 +156,11 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
       completeSingleTurnWithTools: vi.fn(),
       getProviderType: () => 'openai' as const,
     } as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start()
     pendingCronResults = new Map()
 
@@ -250,7 +254,11 @@ describe('Cron approval scope — differential contract (issue #529)', () => {
       completeSingleTurnWithTools: vi.fn(),
       getProviderType: () => 'openai' as const,
     } as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
     agent.start()
     sessionProcessor = new SessionProcessor({
       maxConcurrent: 3,

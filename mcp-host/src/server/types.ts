@@ -139,7 +139,8 @@ export type ChannelMentionKind = 'person' | 'bot' | 'self' | 'channel' | 'user_g
 
 /**
  * One mention channel-reader replaced: `text` is what the model reads in its
- * place, such as `@Ana` or `#general`. Other people choose it: quote it.
+ * place, such as `@Ana`, `#general` or, for a channel without a name, `a private
+ * channel`. Other people choose the names: quote it.
  */
 export interface ChannelMention {
   kind: ChannelMentionKind
@@ -169,6 +170,15 @@ export interface ChannelContext {
   unmentioned?: true
 }
 
+/**
+ * Where a channel message was sent, as the provider reports it. Other people
+ * choose the name of a channel: quote it.
+ */
+export type ChannelConversation =
+  | { kind: 'direct' }
+  | { kind: 'group_direct' }
+  | { kind: 'channel'; name: string }
+
 export interface IncomingMessage {
   content: string
   /**
@@ -182,13 +192,19 @@ export interface IncomingMessage {
    * reads it. Accepted under the same condition as `channelContext`.
    */
   mentions?: ChannelMention[]
+  /**
+   * Where the message was sent, for the model only: no check reads it. Accepted
+   * under the same condition as `channelContext`.
+   */
+  channelConversation?: ChannelConversation
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
   channelId: string
   sender: string
   /**
    * The name channel-reader shows for `sender`, which stays the identity. The
    * person chooses it: quote it. Accepted under the same condition as
-   * `channelContext`.
+   * `channelContext`. A scheduled turn has the name of who created its job
+   * (`CronJob.origin.senderName`).
    */
   senderName?: string
   timestamp: string

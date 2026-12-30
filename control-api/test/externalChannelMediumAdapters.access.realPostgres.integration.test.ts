@@ -9,6 +9,7 @@ import {
 } from '../src/services/communicationChannelAccess.js'
 import { resolveExternalChannelSender } from '../src/services/externalChannelIdentityService.js'
 import {
+  type ChannelResource,
   slackChannelMediumAdapter,
   teamsChannelMediumAdapter,
 } from '../src/services/externalChannelMediumAdapters.js'
@@ -22,6 +23,7 @@ import {
   addTeamsTargetAssociation,
   resolveTeamsCommunicationChannelTarget,
 } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { type TeamsGatewayFake, createTeamsGatewayFake } from './helpers/teamsIdentityFakes.js'
 import {
@@ -346,8 +348,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       await grantUserHost(user, HOST)
       setSlackChannel({ accessUsers: [user] })
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toMatchObject({
         allowed: true,
+        channel: { metadata: { name: F_S } },
       })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
@@ -359,8 +362,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const teamId = await grantTeamHost(user, HOST)
       setSlackChannel({ accessTeams: [teamId] })
 
-      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toEqual({
+      await expect(slackAccess({ userId: user, channelName: F_S })).resolves.toMatchObject({
         allowed: true,
+        channel: { metadata: { name: F_S } },
       })
 
       expect(gatewayFake.resourceReads(F_S)).toBe(1)
@@ -592,8 +596,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       await grantUserHost(user, HOST)
       setTeamsChannel({ accessUsers: [user] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toMatchObject({
         allowed: true,
+        channel: { metadata: { name: F_T } },
       })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
@@ -605,8 +610,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const teamId = await grantTeamHost(user, HOST)
       setTeamsChannel({ accessTeams: [teamId] })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toMatchObject({
         allowed: true,
+        channel: { metadata: { name: F_T } },
       })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
@@ -622,8 +628,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
         accessUsers: [user],
       })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toMatchObject({
         allowed: true,
+        channel: { metadata: { name: F_T } },
       })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
@@ -639,8 +646,9 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
         accessTeams: [teamId],
       })
 
-      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toEqual({
+      await expect(teamsAccess({ userId: user, channelName: F_T })).resolves.toMatchObject({
         allowed: true,
+        channel: { metadata: { name: F_T } },
       })
 
       expect(gatewayFake.resourceReads(F_T)).toBe(1)
@@ -829,7 +837,10 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       await grantUserHost(user, HOST)
       setOpenChannel({ accessUsers: [randomUUID()], accessTeams: [randomUUID()] })
 
-      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
+      await expect(access({ userId: user })).resolves.toMatchObject({
+        allowed: true,
+        channel: { metadata: { name: channelName } },
+      })
 
       expect(gatewayFake.resourceReads(channelName)).toBe(1)
       expectGrantsReadOnce()
@@ -841,7 +852,10 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       await grantTeamHost(user, HOST)
       setOpenChannel()
 
-      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
+      await expect(access({ userId: user })).resolves.toMatchObject({
+        allowed: true,
+        channel: { metadata: { name: channelName } },
+      })
 
       expectGrantsReadOnce({ teamAgents: 1 })
       await expect(refusal(user)).resolves.toBeNull()
@@ -852,7 +866,10 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const teamId = await grantTeamHost(user, OTHER_HOST)
       await grantUserHost(user, HOST)
       setOpenChannel({ accessUsers: [user], accessTeams: [teamId] })
-      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
+      await expect(access({ userId: user })).resolves.toMatchObject({
+        allowed: true,
+        channel: { metadata: { name: channelName } },
+      })
 
       await pool.query(`DELETE FROM user_agents WHERE user_id = $1`, [user])
       recordedStatements.length = 0
@@ -870,7 +887,10 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       const teamId = await grantTeamHost(user, HOST)
       await grantUserHost(user, HOST)
       setOpenChannel({ accessUsers: [user], accessTeams: [teamId] })
-      await expect(access({ userId: user })).resolves.toEqual({ allowed: true })
+      await expect(access({ userId: user })).resolves.toMatchObject({
+        allowed: true,
+        channel: { metadata: { name: channelName } },
+      })
 
       await retireUser(user)
       recordedStatements.length = 0
@@ -910,7 +930,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
 
       await grantUserHost(user, HOST)
 
-      await expect(sendMessage()).resolves.toEqual({ ok: true, userId: user })
+      await expect(sendMessage()).resolves.toEqual(admittedSender(user, channelName))
       expect(await accountUsers()).toEqual([user])
       await confirmConversation(user)
       expect(gatewayFake.mutateResourceCalls).toHaveLength(1)
@@ -934,7 +954,7 @@ describeRealPostgres('external channel medium adapter access (real PostgreSQL)',
       expect(gatewayFake.mutateResourceCalls).toEqual([])
 
       grantsFailure = null
-      await expect(sendMessage()).resolves.toEqual({ ok: true, userId: user })
+      await expect(sendMessage()).resolves.toEqual(admittedSender(user, channelName))
       expect(await accountUsers()).toEqual([user])
     })
   })

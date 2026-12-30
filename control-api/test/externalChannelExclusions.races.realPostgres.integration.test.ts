@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { Pool, type PoolClient } from 'pg'
 import type { DbClient } from '../src/db.js'
 import { lockExternalChannelIdentityKey } from '../src/services/externalChannelIdentityKeyLock.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import {
   ACCESS_DENIED,
   type ExclusionDatabase,
@@ -192,7 +193,7 @@ describeRealPostgres('exclusions against concurrent links (real PostgreSQL)', ()
     const rolledBack = await duringExclusion(free.userId, 'rollback', () =>
       scenario.message(free.account, 'one')
     )
-    expect(rolledBack.result).toEqual({ ok: true, userId: free.userId })
+    expect(rolledBack.result).toEqual(admittedSender(free.userId, 'one'))
 
     const committed = await duringExclusion(excluded.userId, 'commit', () =>
       scenario.message(excluded.account, 'one')
@@ -251,7 +252,7 @@ describeRealPostgres('exclusions against concurrent links (real PostgreSQL)', ()
     const rolledBack = await duringExclusion(free.userId, 'rollback', () =>
       scenario.message(free.account, 'one')
     )
-    expect(rolledBack.result).toEqual({ ok: true, userId: free.userId })
+    expect(rolledBack.result).toEqual(admittedSender(free.userId, 'one'))
 
     const committed = await duringExclusion(excluded.userId, 'commit', () =>
       scenario.message(excluded.account, 'one')
@@ -288,13 +289,13 @@ describeRealPostgres('exclusions against concurrent links (real PostgreSQL)', ()
 
   it('a message that read the exclusions before one commits is answered once; the next is refused', async () => {
     const { userId, account } = await scenario.member()
-    expect(await scenario.message(account, 'one')).toEqual({ ok: true, userId })
+    expect(await scenario.message(account, 'one')).toEqual(admittedSender(userId, 'one'))
 
     const exclusion = await openTransaction()
     try {
       await excludeInTransaction(exclusion.client, userId, THIS_WORKSPACE)
       // The account row of this conversation exists, so the message takes no lock.
-      expect(await scenario.message(account, 'one')).toEqual({ ok: true, userId })
+      expect(await scenario.message(account, 'one')).toEqual(admittedSender(userId, 'one'))
       await exclusion.commit()
     } finally {
       await exclusion.rollback()

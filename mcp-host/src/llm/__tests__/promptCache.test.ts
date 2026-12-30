@@ -25,6 +25,7 @@ function makeParts(): SystemPromptParts {
   const builder = new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
   return builder.buildParts({
     identityFiles: { identity: 'I', soul: 'S', agents: 'A', user: 'U' },
+    agentFacts: '',
     dailyLogSnapshot: '## Today\nentry',
     model: 'claude-sonnet-4-6',
     provider: 'claude',

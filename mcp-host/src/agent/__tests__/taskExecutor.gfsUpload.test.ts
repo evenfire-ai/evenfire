@@ -115,6 +115,7 @@ async function taskRegistry(task: Task): Promise<ToolRegistry> {
     secretEntriesProvider: () => [{ name: 'FIXTURE_KEY', value: 'fixture-key-7c1d' }],
     modelName: 'fixture-model',
     approvalConfig: { defaultPolicy: 'channel_users', channels: {} },
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,

@@ -229,6 +229,7 @@ it('keeps the exact workspace receipt through same-batch image suspension, SQLit
     imageInput: () => ({}),
     modelName: 'fixture-model',
     approvalConfig: { defaultPolicy: 'channel_users', channels: {} },
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,

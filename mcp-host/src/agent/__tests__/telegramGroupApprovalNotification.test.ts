@@ -147,7 +147,11 @@ function newAgent(): AgentStateMachine {
     completeSingleTurnWithTools: vi.fn(),
     getProviderType: () => 'openai' as const,
   } as never)
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as never)
   agent.start()
   return agent
 }

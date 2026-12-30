@@ -225,6 +225,14 @@ describe('approval producer fixtures for Control UI', () => {
           : null
       )
     )
+    expect(tools.clerum__channel_directory).toEqual(
+      contexts.map(context =>
+        context.workflowTools &&
+        (context.channelType === 'slack' || context.channelType === 'teams')
+          ? false
+          : null
+      )
+    )
     expect(tools.memory_search).toEqual(contexts.map(() => false))
     expect(tools.clerum__gfs_write).toEqual(
       contexts.map(context =>

@@ -75,6 +75,7 @@ import type { LoopController, NativeToolConfig } from '../../interfaces'
 import { DefaultLoopController } from '../../orchestration/loopConfig'
 import { SessionSearchService } from '../../sessionSearch'
 import { SpilloverStorage } from '../../spillover'
+import type { ChannelDirectoryTurn } from '../../tools/channelDirectory'
 import { registerDesktopTools } from '../../tools/desktopTools'
 import { gitReadReturnsContent } from '../../tools/gitRead/definition'
 import { type GitReadAvailability, probeGitReadWith } from '../../tools/gitRead/probe'
@@ -468,6 +469,27 @@ function workflowCallerContext(channelType: ChannelType): WorkflowCallerContext 
 }
 
 /**
+ * The directory turn TaskExecutor passes (`channelDirectoryTurn`): on Slack and
+ * Teams, for a sender that resolved to a user, which needs the workflow gateway.
+ */
+function channelDirectoryTurn(inputs: RegistryInputs): ChannelDirectoryTurn | undefined {
+  const { channelType, workflowTools } = inputs
+  if (!workflowTools || (channelType !== 'slack' && channelType !== 'teams')) return undefined
+  return {
+    providerIdentity: {
+      medium: channelType,
+      providerUserId: 'approval-fixture-provider-user',
+      providerWorkspaceId: 'approval-fixture-workspace',
+      providerChannelId: 'approval-fixture-provider-channel',
+    },
+    admittedUserId: 'approval-fixture-user',
+    onLookup: () => {
+      throw new Error('a lookup ran while the registry was built')
+    },
+  }
+}
+
+/**
  * Registration only stores the service; a call on this queue while the
  * registry is built would be a bug, so it throws.
  */
@@ -586,7 +608,10 @@ async function buildChatRegistry(
     // The active provider only steers shell_exec's child environment.
     'claude',
     gfsWorkspace ? { ...gfsWorkspace, deliveryAvailable } : undefined,
-    generatedOutputsRoot(message, callerWorkspacePath)
+    generatedOutputsRoot(message, callerWorkspacePath),
+    undefined,
+    channelDirectoryTurn(task.inputs),
+    () => false
   )
   await registerDesktopToolsChecked(registry)
   return { registry, gfsWorkspace }

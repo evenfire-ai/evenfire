@@ -5,6 +5,7 @@ import { createApp } from '../src/app.js'
 import type { DbClient } from '../src/db.js'
 import type { Logger } from '../src/observability/logger.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
+import { admittedSender } from './helpers/admittedSender.js'
 import {
   ACCESS_DENIED,
   type ExclusionDatabase,
@@ -131,7 +132,9 @@ describeRealPostgres('messages of excluded senders (real PostgreSQL)', () => {
     await scenario.exclude(excluded.userId, THIS_WORKSPACE)
 
     expect(await scenario.message(excluded.account, 'one')).toEqual(ACCESS_DENIED)
-    expect(await scenario.message(other.account, 'one')).toEqual({ ok: true, userId: other.userId })
+    expect(await scenario.message(other.account, 'one')).toEqual(
+      admittedSender(other.userId, 'one')
+    )
 
     // Both senders were looked up; only one was linked.
     expect(scenario.slack.usersInfoCalls).toBe(2)
@@ -155,10 +158,9 @@ describeRealPostgres('messages of excluded senders (real PostgreSQL)', () => {
 
     // A remembered denial checks the access again, so a revert needs no cleanup.
     await scenario.revert(excluded.userId)
-    expect(await scenario.message(excluded.account, 'one')).toEqual({
-      ok: true,
-      userId: excluded.userId,
-    })
+    expect(await scenario.message(excluded.account, 'one')).toEqual(
+      admittedSender(excluded.userId, 'one')
+    )
   })
 
   it('an excluded member whose Slack email matches nobody cannot be recognised and is answered as unlinked', async () => {
@@ -195,10 +197,9 @@ describeRealPostgres('messages of excluded senders (real PostgreSQL)', () => {
     scenario.addChannel('later', OTHER_WORKSPACE)
 
     expect(await scenario.message(excluded.account, 'later')).toEqual(ACCESS_DENIED)
-    expect(await scenario.message(other.account, 'later')).toEqual({
-      ok: true,
-      userId: other.userId,
-    })
+    expect(await scenario.message(other.account, 'later')).toEqual(
+      admittedSender(other.userId, 'later')
+    )
     expect(await scenario.identities()).toEqual([
       { ...linked(excluded.userId, excluded.account), ended: 'admin_removal' },
       linked(other.userId, other.account),
@@ -297,10 +298,9 @@ describeRealPostgres('messages of excluded senders (real PostgreSQL)', () => {
     expect(await scenario.message(removed.account, 'one')).toEqual(ACCESS_DENIED)
 
     await scenario.revert(removed.userId)
-    expect(await scenario.message(removed.account, 'one')).toEqual({
-      ok: true,
-      userId: removed.userId,
-    })
+    expect(await scenario.message(removed.account, 'one')).toEqual(
+      admittedSender(removed.userId, 'one')
+    )
     expect(await scenario.identities()).toEqual([
       { ...linked(removed.userId, removed.account), ended: 'admin_removal' },
       linked(removed.userId, removed.account),
@@ -325,10 +325,9 @@ describeRealPostgres('messages of excluded senders (real PostgreSQL)', () => {
       expect(await scenario.message(removed.account, 'one')).toEqual(NOT_FOUND)
       expect(scenario.slack.usersInfoCalls).toBe(0)
       expect((await scenario.confirmCode(removed.userId, key)).result).toMatchObject({ ok: true })
-      expect(await scenario.message(removed.account, 'one')).toEqual({
-        ok: true,
-        userId: removed.userId,
-      })
+      expect(await scenario.message(removed.account, 'one')).toEqual(
+        admittedSender(removed.userId, 'one')
+      )
     }
   )
 

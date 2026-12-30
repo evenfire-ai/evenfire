@@ -21,17 +21,21 @@
 //     received it, each answered 2xx with `success: true`; expectContext, from
 //     the `[lane-witness]` lines of slack-api-redirect.mjs), that no Slack
 //     mention token is left in the texts it forwarded, the names it forwarded,
-//     what it says each mention is and the channels whose name it asked for
-//     (expectNames), the Slack reads
+//     what it says each mention is, where it says the message was sent
+//     (`conversation`, null when it says nothing), the accounts (`lookups`) and
+//     the channels whose name it asked for (expectNames), the Slack reads
 //     and account checks the fake served (expectSlackCalls), the failure
 //     reply as the only post in the scenario's channel (expectReadFailure) and
 //     whether it asks for the message again (expectReplyAsk), and
 //     that no context_read_failed reply was sent in the channel of a scenario
 //     that must forward. Every
 //     channel-reader users.info lookup (POST) must be an expected account check
-//     or ask for the name of an author some scenario includes. Prints one line per check and exits 0 (every scenario
-//     green), 1 (a scenario or a run-wide check is red) or 2 (the harness
-//     itself failed).
+//     or ask for a name some scenario lists in `lookups`. The fake cannot tell
+//     the two apart, so asking for the name of an account that was also checked
+//     is not seen here. A name is asked for once and kept, so a listed account
+//     may have been asked for by an earlier scenario. Prints one line per check
+//     and exits 0 (every scenario green), 1 (a scenario or a run-wide check is
+//     red) or 2 (the harness itself failed).
 //   node evaluate.cjs admission <message.json> <channel-reader.log>
 //     prints what channel-reader did with one message of `server.cjs admission`:
 //     admitted, refused, read-failed (the sender was let in, but the context
@@ -210,6 +214,12 @@ function contextFailures(results, scenario, witness, fakeRecords) {
           `forward of ${forward.target}: expected mentions ${JSON.stringify(mentions)}, saw ${JSON.stringify(forward.mentions)}`
         )
       }
+      const { conversation } = scenario.expectNames
+      if (!sameJson(forward.channelConversation, conversation)) {
+        failures.push(
+          `forward of ${forward.target}: expected conversation ${JSON.stringify(conversation)}, saw ${JSON.stringify(forward.channelConversation)}`
+        )
+      }
     }
   }
   if (!scenario.expectReadFailure && forwards.length === scenario.expectForwards) {
@@ -247,6 +257,11 @@ function contextFailures(results, scenario, witness, fakeRecords) {
   for (const channel of (scenario.expectNames || {}).channels || []) {
     if (!fakeRecords.some(record => record.event === 'conversations.info' && record.channel === channel && record.ok)) {
       failures.push(`expected a conversations.info answer for ${channel}, saw none`)
+    }
+  }
+  for (const user of (scenario.expectNames || {}).lookups || []) {
+    if (!fakeRecords.some(record => record.event === 'users.info' && record.method === 'POST' && record.user === user && record.ok)) {
+      failures.push(`expected a users.info (POST) answer for the name of ${user}, saw none`)
     }
   }
   const calls = scenario.expectSlackCalls
@@ -395,17 +410,14 @@ function evaluate(results, logText, fakeLogText) {
   }
   lines.push(`scenarios: ${results.scenarios.length - red} passed, ${red} failed`)
   // Every users.info lookup channel-reader made (POST; control-api's are GET)
-  // is an account check a scenario expects, or asks for the name of an author
-  // whose messages a scenario includes. A sender past the lookup cap is
-  // neither. Paired with the per-scenario sets above, which require the account
-  // checks to exist, and with the expected names, which need the name lookups.
+  // is an account check a scenario expects, or asks for a name a scenario lists.
+  // A sender past the lookup cap is neither. Paired with the per-scenario checks
+  // above, which require both kinds to exist.
   const expectedLookups = new Set(
     results.scenarios.flatMap(scenario => (scenario.expectSlackCalls ? scenario.expectSlackCalls.usersInfo : []))
   )
-  const namedAuthors = new Set(
-    results.scenarios
-      .flatMap(scenario => ((scenario.expectContext || {}).authors || []).map(author => author[1]))
-      .filter(id => !expectedLookups.has(id))
+  const namedAccounts = new Set(
+    results.scenarios.flatMap(scenario => (scenario.expectNames || {}).lookups || [])
   )
   const stray = fakeRecords
     .filter(
@@ -413,13 +425,13 @@ function evaluate(results, logText, fakeLogText) {
         record.event === 'users.info' &&
         record.method === 'POST' &&
         !expectedLookups.has(record.user) &&
-        !namedAuthors.has(record.user)
+        !namedAccounts.has(record.user)
     )
     .map(record => record.user)
   if (stray.length) {
     lines.push(`CHECK FAIL: users.info (POST) for ids no scenario expects: ${JSON.stringify(stray)}`)
   } else {
-    lines.push(`CHECK PASS: every users.info (POST) lookup is an expected account check (${expectedLookups.size} ids) or a name of an included author (${namedAuthors.size} ids)`)
+    lines.push(`CHECK PASS: every users.info (POST) lookup is an expected account check (${expectedLookups.size} ids) or a listed name lookup (${namedAccounts.size} ids)`)
   }
   return { exitCode: red || stray.length ? 1 : 0, lines }
 }

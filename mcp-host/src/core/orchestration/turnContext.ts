@@ -14,6 +14,8 @@
  *
  *     <original user message>
  *
+ * On Slack and Teams, up to three lines say who writes, what the agent is called
+ * there and who can use the channel (`channelProfileLines`).
  * For cron-originated turns we append two extra lines (`cron_job` /
  * `scheduled_for`) — see P1-004. Turns with `kind:'file'` attachments list
  * one `attached_file` line per file plus a fixed read instruction (#666);
@@ -38,6 +40,19 @@ import type { Attachment } from '../types'
 export interface TurnContextChannel {
   type: string
   sender?: string | null
+}
+
+/**
+ * What control-api says about the channel of a Slack or Teams turn. Every field
+ * is optional: one that control-api could not give is absent.
+ */
+export interface ChannelProfile {
+  /** The Evenfire name of the person who writes. */
+  personName?: string
+  /** The name of the agent's app in this chat. */
+  appName?: string
+  /** Who can use the channel. */
+  audience?: 'organization' | 'selected'
 }
 
 export interface TurnContextCron {
@@ -127,6 +142,8 @@ export interface TurnContextFolderTools {
 export interface TurnContextInput {
   date: Date
   channel: TurnContextChannel
+  /** Required, so that a caller without a profile says so. */
+  channelProfile: ChannelProfile | undefined
   cron?: TurnContextCron
   attachedFiles?: TurnContextAttachedFile[]
   attachmentSave?: { images: TurnContextAttachedImage[] }
@@ -393,12 +410,41 @@ export function attachedImagesForTurnContext(
     }))
 }
 
+const CHANNEL_PROFILE_KEYS = {
+  personName: 'evenfire_user: ',
+  appName: 'your_name_here: ',
+  audience: 'channel_access: ',
+} as const
+
+const CHANNEL_ACCESS_TEXT = {
+  organization: 'everyone in the organization who has this agent',
+  selected: 'selected people and teams only',
+} as const
+
+/** The turn-context lines of a channel profile; a field it lacks has no line. */
+export function channelProfileLines(profile: ChannelProfile | undefined): string[] {
+  const lines: string[] = []
+  if (profile?.personName !== undefined)
+    lines.push(CHANNEL_PROFILE_KEYS.personName + quotePromptValue(profile.personName))
+  if (profile?.appName !== undefined)
+    lines.push(CHANNEL_PROFILE_KEYS.appName + quotePromptValue(profile.appName))
+  if (profile?.audience !== undefined)
+    lines.push(CHANNEL_PROFILE_KEYS.audience + CHANNEL_ACCESS_TEXT[profile.audience])
+  return lines
+}
+
+/** Whether a line of a turn-context block is one of `channelProfileLines`. */
+export function isChannelProfileLine(line: string): boolean {
+  return Object.values(CHANNEL_PROFILE_KEYS).some(key => line.startsWith(key))
+}
+
 export function buildTurnContextBlock(input: TurnContextInput): string {
   const linkBase = normalizeProfileUiOrigin(input.profileUiBaseUrl)
   const lines: string[] = [`date: ${input.date.toISOString()}`, `channel: ${input.channel.type}`]
   if (input.channel.sender) {
     lines.push(`sender: ${input.channel.sender}`)
   }
+  lines.push(...channelProfileLines(input.channelProfile))
   if (input.cron) {
     lines.push(`cron_job: ${input.cron.jobId}`)
     lines.push(`scheduled_for: ${input.cron.scheduledFor}`)

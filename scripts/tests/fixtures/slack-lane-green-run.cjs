@@ -61,8 +61,7 @@ function greenRunEvidence(fixture, results, apps) {
     const authors = scenario.expectContext.authors
     const names = scenario.expectNames
     if (names) {
-      const named = [...new Set(authors.map(author => author[1]))].filter(id => !calls.usersInfo.includes(id))
-      for (const user of named) log({ event: 'users.info', app: 'A', ok: true, method: 'POST', user })
+      for (const user of names.lookups) log({ event: 'users.info', app: 'A', ok: true, method: 'POST', user })
       for (const channel of names.channels) log({ event: 'conversations.info', app: 'A', channel, ok: true })
     }
     if (authors.length) {
@@ -89,6 +88,7 @@ function greenRunEvidence(fixture, results, apps) {
         senderName: names ? names.sender : null,
         authorNames: names ? names.authors : authors.map(() => null),
         mentions: names ? names.mentions : { own: [], read: [] },
+        channelConversation: names ? names.conversation : null,
         mentionTokens: 0,
         context: scenario.expectContext,
       })

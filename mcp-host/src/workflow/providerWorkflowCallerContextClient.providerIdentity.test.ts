@@ -49,8 +49,9 @@ describe('resolveProviderWorkflowCallerContext provider identity forwarding', ()
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    const result = await resolveProviderWorkflowCallerContext(
+    const { callerContext: result } = await resolveProviderWorkflowCallerContext(
       teamsMessage({ providerDirectoryUserId: OBJECT_ID, serviceUrl: SERVICE_URL }),
+      { channelProfile: false },
       getEnv
     )
 
@@ -83,7 +84,11 @@ describe('resolveProviderWorkflowCallerContext provider identity forwarding', ()
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    const result = await resolveProviderWorkflowCallerContext(teamsMessage(), getEnv)
+    const { callerContext: result } = await resolveProviderWorkflowCallerContext(
+      teamsMessage(),
+      { channelProfile: false },
+      getEnv
+    )
 
     expect(result).not.toBeNull()
     expect(result).not.toHaveProperty('serviceUrl')

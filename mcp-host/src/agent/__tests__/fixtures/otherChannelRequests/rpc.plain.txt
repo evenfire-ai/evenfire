@@ -113,6 +113,14 @@
   ],
   "systemPrompts": [
     [
+      "## About You",
+      "",
+      "When you explain how you can help, use everyday words and talk about what people can get done, based on your identity, your connectors and your tools. Explain your identity files in your own words. Never show internal codes.",
+      "",
+      "Limits, policies and connector settings are not visible to you, and you cannot change them. For those, refer people to the administrator.",
+      "",
+      "---",
+      "",
       "You are an AI assistant powered by the claude-test model (provider: claude). Use the available tools when needed to help the user.",
       "",
       "Available tools:",

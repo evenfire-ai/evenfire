@@ -23,7 +23,7 @@ an agent is a separate edit of that agent's Context.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `spec.description` | string | no | -- | Human-readable description of what this MCP server does. |
+| `spec.description` | string | no | -- | Human-readable description of what this MCP server does. The agents that have the connector are given this text and can repeat it. |
 | `spec.image` | string | yes | -- | Docker image for the MCP server container (e.g. `mongodb/mongodb-mcp-server:latest`). |
 | `spec.imagePullPolicy` | string | no | _(none)_ | Image pull policy. One of: `Always`, `IfNotPresent`, `Never`. The schema sets no default; if omitted, HCC applies `CONTEXT_MAPPER_MCPSERVER_IMAGE_PULL_POLICY` (default `IfNotPresent`). |
 | `spec.command` | string[] | no | -- | Override the container entrypoint (Docker ENTRYPOINT). |

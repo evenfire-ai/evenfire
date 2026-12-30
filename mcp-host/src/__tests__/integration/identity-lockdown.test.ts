@@ -50,7 +50,7 @@ describe('identity-files lockdown — agent write surfaces', () => {
     workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lockdown-'))
     workspace = new WorkspaceService(workspaceDir)
     fileWrite = new FileWriteTool(workspaceDir)
-    memoryWrite = new PersistentMemoryWriteTool(workspace)
+    memoryWrite = new PersistentMemoryWriteTool(workspace, () => false)
 
     // Privileged seed of the four locked files. After this each file is 0o444.
     await workspace.applyAdminIdentityFiles(BASELINE)

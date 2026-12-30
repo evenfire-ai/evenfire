@@ -64,7 +64,11 @@ function setupAgent() {
     completeSingleTurnWithTools: vi.fn(),
     getProviderType: () => 'openai' as const,
   } as any)
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as any)
   agent.start()
   return { agent, queue }
 }

@@ -179,6 +179,7 @@ function makeScenario(options: {
       defaultPolicy: 'channel_users',
       channels: {},
     },
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,

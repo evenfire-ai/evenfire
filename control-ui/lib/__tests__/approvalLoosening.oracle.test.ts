@@ -452,15 +452,15 @@ describe('looseningItems against the oracle, single path', () => {
     expect(malformed).toEqual([])
     expect(missing).toEqual([])
     expect(unexplained).toEqual([])
-    // Partners: 61 tools × 6 changes × 12 Hosts were compared; on each
-    // changed path the function and the oracle agree on 1,476 loosening
+    // Partners: 62 tools × 6 changes × 12 Hosts were compared; on each
+    // changed path the function and the oracle agree on 1,500 loosening
     // cases, and 60 items are excused. git_read added its 72 changes and 32
     // agreed cases: Required or Default to Skip on every Host (24), and
     // Required to Default on the 8 Hosts above Manual. The two workspace
-    // uploads, Skip by default, added 24 each: Required to Default or Skip on
-    // every Host.
-    expect(outcomes).toHaveLength(4392)
-    expect(agreed).toBe(1476)
+    // uploads and the channel directory, Skip by default, added 24 each:
+    // Required to Default or Skip on every Host.
+    expect(outcomes).toHaveLength(4464)
+    expect(agreed).toBe(1500)
     expect(excused).toBe(60)
   })
 

@@ -21,6 +21,7 @@ export const MCP_HOST_NATIVE_TOOL_NAMES: readonly string[] = [
   'browser_screenshot',
   'browser_type',
   'clerum__attachment_read',
+  'clerum__channel_directory',
   'clerum__context_files_list',
   'clerum__context_files_read',
   'clerum__document_read',

@@ -875,6 +875,9 @@ describe('network/gateway intent (manifest-level)', () => {
     expect(workflowGatewayConf).toContain('location ~ ^/api/v1/workflows/[^/]+/[^/]+/trigger$')
     expect(workflowGatewayConf).toContain('location = /api/v1/workflow-approval-mediums/resolve')
     expect(workflowGatewayConf).toContain(
+      'location = /api/v1/workflow-approval-mediums/channel-directory'
+    )
+    expect(workflowGatewayConf).toContain(
       'location = /api/v1/workflow-approval-mediums/slack/context-senders'
     )
     expect(workflowGatewayConf).toContain(

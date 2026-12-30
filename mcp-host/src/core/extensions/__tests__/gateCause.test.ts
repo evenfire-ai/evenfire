@@ -267,6 +267,7 @@ function executorDeps(
     },
     modelName: 'claude-test',
     approvalConfig: approval,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: provider,
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,

@@ -153,6 +153,10 @@ async function expectCredentialFailure(
   )
 }
 
+async function listServers(service: McpAuthorizationService, principal: VerifiedMcpHostPrincipal) {
+  return (await service.readInventory(principal)).servers
+}
+
 describe('McpAuthorizationService', () => {
   it('keeps two Host/Context grant sets disjoint in both directions', async () => {
     const hostB: AuthorityHost = {
@@ -190,10 +194,10 @@ describe('McpAuthorizationService', () => {
     ])
 
     const service = new McpAuthorizationService(store)
-    await expect(service.listServers(principal)).resolves.toEqual([
+    await expect(listServers(service, principal)).resolves.toEqual([
       expect.objectContaining({ name: 'server-a' }),
     ])
-    await expect(service.listServers(principalB)).resolves.toEqual([
+    await expect(listServers(service, principalB)).resolves.toEqual([
       expect.objectContaining({ name: 'server-b' }),
     ])
     const readsBeforeForeignRequests = {
@@ -228,7 +232,7 @@ describe('McpAuthorizationService', () => {
   it('returns only the current Context inventory and an opaque Secret-aware revision', async () => {
     const store = new FakeStore()
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory).toEqual([
       expect.objectContaining({
         name: 'server-a',
@@ -247,7 +251,7 @@ describe('McpAuthorizationService', () => {
   it('authorizes before Secret read and returns the same revision for a stable credential', async () => {
     const store = new FakeStore()
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     const credential = await service.getCredential(principal, 'server-a')
     expect(credential).toEqual({
       token: 'credential-value',
@@ -340,7 +344,7 @@ describe('McpAuthorizationService', () => {
     const store = new FakeStore()
     store.serverObject = { ...server, enabled: false }
     const service = new McpAuthorizationService(store)
-    await expect(service.listServers(principal)).resolves.toEqual([])
+    await expect(listServers(service, principal)).resolves.toEqual([])
     await expect(service.getCredential(principal, 'server-a')).rejects.toMatchObject({
       code: 'not_found',
     })
@@ -396,7 +400,7 @@ describe('McpAuthorizationService', () => {
     store.contextObject = { ...context, mcpServers: [] }
     const service = new McpAuthorizationService(store)
 
-    await expect(service.listServers(principal)).resolves.toEqual([])
+    await expect(listServers(service, principal)).resolves.toEqual([])
     expect(store.secretMetadataReads).toBe(0)
     expect(store.secretValueReads).toBe(0)
   })
@@ -447,7 +451,7 @@ describe('McpAuthorizationService', () => {
     store.hostSequence = [host, { ...host, metadata: meta('host-uid-a', '11') }]
     const service = new McpAuthorizationService(store)
 
-    await expect(service.listServers(principal)).rejects.toMatchObject({
+    await expect(listServers(service, principal)).rejects.toMatchObject({
       code: 'authorization_unavailable',
     })
     expect(store.secretMetadataReads).toBe(1)
@@ -462,7 +466,7 @@ describe('McpAuthorizationService', () => {
     ]
     const service = new McpAuthorizationService(store)
 
-    await expect(service.listServers(principal)).rejects.toMatchObject({
+    await expect(listServers(service, principal)).rejects.toMatchObject({
       code: 'authorization_unavailable',
     })
     expect(store.secretMetadataReads).toBe(1)
@@ -615,7 +619,7 @@ describe('deriveAuthKind (mini-spec 10 §3.1)', () => {
   })
 })
 
-describe('listServers authKind emission (mini-spec 10 §3.2, T1)', () => {
+describe('inventory authKind emission (mini-spec 10 §3.2, T1)', () => {
   it.each([
     ['oauth-user', { type: 'oauth' as const }, fullOAuth('user'), 'oauth-user'],
     ['oauth-context', { type: 'oauth' as const }, fullOAuth('context'), 'oauth-context'],
@@ -633,7 +637,7 @@ describe('listServers authKind emission (mini-spec 10 §3.2, T1)', () => {
       ...(oauth ? { oauth } : {}),
     }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0].authKind).toBe(expected)
     // I1: the wire projection never leaks context/auth identity.
     expect(inventory[0]).not.toHaveProperty('contextRef')
@@ -645,12 +649,12 @@ describe('listServers authKind emission (mini-spec 10 §3.2, T1)', () => {
     const store = new FakeStore()
     store.serverObject = { ...server, auth: { type: 'none' } }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0]).not.toHaveProperty('authKind')
   })
 })
 
-describe('listServers remote projection (C3, orthogonal transport axis)', () => {
+describe('inventory remote projection (C3, orthogonal transport axis)', () => {
   it('emits remote:true for a remote oauth server while authKind stays oauth-user (no remote rama)', async () => {
     const store = new FakeStore()
     store.serverObject = {
@@ -660,7 +664,7 @@ describe('listServers remote projection (C3, orthogonal transport axis)', () => 
       remote: true,
     }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0].remote).toBe(true)
     expect(inventory[0].authKind).toBe('oauth-user')
     // No authority leaks onto the wire item regardless of the transport axis.
@@ -677,7 +681,7 @@ describe('listServers remote projection (C3, orthogonal transport axis)', () => 
       oauth: fullOAuth('context'),
     }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0]).not.toHaveProperty('remote')
     expect(inventory[0].authKind).toBe('oauth-context')
   })
@@ -690,13 +694,13 @@ describe('listServers remote projection (C3, orthogonal transport axis)', () => 
       remote: true,
     }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0].remote).toBe(true)
     expect(inventory[0].authKind).toBe('static')
   })
 })
 
-describe('listServers bearerInBody projection (mini-spec 19 §D-8, DEC-24)', () => {
+describe('inventory bearerInBody projection (mini-spec 19 §D-8, DEC-24)', () => {
   it('emits bearerInBody:true for a remote oauth server that carries the quirk', async () => {
     const store = new FakeStore()
     store.serverObject = {
@@ -707,7 +711,7 @@ describe('listServers bearerInBody projection (mini-spec 19 §D-8, DEC-24)', () 
       bearerInBody: true,
     }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0].bearerInBody).toBe(true)
     // Orthogonal to authKind, and no authority leaks alongside the quirk.
     expect(inventory[0].authKind).toBe('oauth-user')
@@ -723,7 +727,7 @@ describe('listServers bearerInBody projection (mini-spec 19 §D-8, DEC-24)', () 
       remote: true,
     }
     const service = new McpAuthorizationService(store)
-    const inventory = await service.listServers(principal)
+    const inventory = await listServers(service, principal)
     expect(inventory[0]).not.toHaveProperty('bearerInBody')
   })
 })

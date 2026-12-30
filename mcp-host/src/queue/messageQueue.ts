@@ -146,6 +146,7 @@ export class MessageQueue extends EventEmitter {
             channelType: origin.channelType,
             channelId: origin.channelId,
             sender: origin.sender,
+            ...(origin.senderName === undefined ? {} : { senderName: origin.senderName }),
             content: '',
             timestamp: new Date().toISOString(),
             messageId: `cron-${cronJobId}-${Date.now()}`,

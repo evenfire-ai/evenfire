@@ -147,6 +147,7 @@ describe('U5 — connect_required durable round-trip', () => {
       workspaceService: undefined,
       modelName: 'fixture-model',
       approvalConfig: { defaultPolicy: 'channel_users', channels: {} },
+      agentNameProvider: () => undefined,
       approvalConfigProvider: () => ({
         effective: deps.approvalConfig,
         hostSpec: deps.approvalConfig,

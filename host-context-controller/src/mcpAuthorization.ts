@@ -19,6 +19,8 @@ export interface AuthorityContext {
   name: string
   namespace: string
   metadata: AuthorityMetadata
+  /** `spec.description` as stored: free text for people, no authority. */
+  description?: string
   mcpServers: readonly string[]
 }
 
@@ -78,6 +80,13 @@ export interface AuthorizedMcpServerInfo {
   remote?: boolean
   /** True iff the resource wants the bearer in the request body (mini-spec 19 §D-8). Absent → header (fail-safe). Non-secret transport quirk; carries no authority. */
   bearerInBody?: boolean
+}
+
+/** What an authenticated Host learns from its live Context. */
+export interface AuthorizedMcpInventory {
+  servers: AuthorizedMcpServerInfo[]
+  /** The Context's trimmed description. Absent when it is missing or blank. */
+  contextDescription?: string
 }
 
 export type AuthorizedMcpAuthKind = 'static' | 'oauth-user' | 'oauth-context'
@@ -317,7 +326,7 @@ export class McpAuthorizationService {
     }
   }
 
-  async listServers(principal: VerifiedMcpHostPrincipal): Promise<AuthorizedMcpServerInfo[]> {
+  async readInventory(principal: VerifiedMcpHostPrincipal): Promise<AuthorizedMcpInventory> {
     const binding = await this.resolveHostContext(principal)
     const names = [...new Set(binding.context.mcpServers)]
     const servers: AuthorizedMcpServerInfo[] = []
@@ -354,7 +363,8 @@ export class McpAuthorizationService {
     if (!sameHostContext(binding, revalidated)) {
       throw new McpAuthorizationError('authorization_unavailable')
     }
-    return servers
+    const contextDescription = binding.context.description?.trim()
+    return { servers, ...(contextDescription ? { contextDescription } : {}) }
   }
 
   async getCredential(

@@ -89,6 +89,11 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     description: 'Read a file attached to the chat message.',
   },
   {
+    name: 'clerum__channel_directory',
+    codeDefault: 'skip',
+    description: 'List the people and teams that can use the agent in a Slack or Teams channel.',
+  },
+  {
     name: 'clerum__context_files_list',
     codeDefault: 'skip',
     description: 'List the files in the agent context-files mount.',

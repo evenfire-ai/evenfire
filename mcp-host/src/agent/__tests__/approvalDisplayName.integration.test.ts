@@ -189,6 +189,7 @@ async function runApproval(options: {
     workspaceService: undefined,
     modelName: 'approval-display-test',
     approvalConfig: approvalPolicy(TOOL_NAME, options.modeCeiling),
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => {
       const policy = approvalPolicy(TOOL_NAME, options.modeCeiling)
       return { effective: policy, hostSpec: policy, hostLoaded: true }

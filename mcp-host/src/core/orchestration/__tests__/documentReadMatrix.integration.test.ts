@@ -374,6 +374,7 @@ describe('document read provider matrix (#656)', () => {
       const block = buildTurnContextBlock({
         date: new Date('2026-10-13T10:00:00.000Z'),
         channel: { type: 'desktop' },
+        channelProfile: undefined,
         attachedFiles: [
           {
             attachmentId: attachment.id,

@@ -218,6 +218,29 @@ describe('empty shares', () => {
     }
   )
 
+  it.each([
+    ['<@U0PERSON001>', '@U0PERSON001'],
+    ['Ana <!channel> <#C0OTHER0001|x>', 'Ana !channel #C0OTHER0001|x'],
+    ['Ana &lt;ops&gt;', 'Ana &lt;ops&gt;'],
+  ])('a name with brackets, %j, holds no mention', (authorName, shown) => {
+    const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [{ ...SHARE, author_name: authorName }])
+    expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
+      `Forwarded message from ${shown}:\nBUG-344 original`
+    )
+  })
+
+  it.each([
+    ['with an author id', {}, `Forwarded message from <@${SHARE_CAPTURE_HUMAN_USER_ID}>:`],
+    ['without one', { author_id: '' }, 'Forwarded message:'],
+  ])('a name made only of brackets and blanks is no name, %s', (_label, more, header) => {
+    const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [
+      { ...SHARE, author_name: ' <> > ', ...more },
+    ])
+    expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
+      `${header}\nBUG-344 original`
+    )
+  })
+
   it('R194: empty shares are dropped and the others keep their order', () => {
     const payload = withShares(CAPTURE_A_SHARE_NO_COMMENT, [
       EMPTY_SHARE,

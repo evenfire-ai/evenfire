@@ -167,8 +167,9 @@ describe('Slack delivery claim round trip: provider binding', () => {
       json: async () => ({ userId: USER_ID }),
     })
     const message = JSON.parse(JSON.stringify(SLACK_CHANNEL_TOP_LEVEL_MESSAGE)) as IncomingMessage
-    const context: WorkflowCallerContext | null = await resolveProviderWorkflowCallerContext(
+    const { callerContext: context } = await resolveProviderWorkflowCallerContext(
       message,
+      { channelProfile: false },
       getEnv
     )
     if (!context) throw new Error('caller context was not resolved')

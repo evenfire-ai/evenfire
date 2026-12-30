@@ -28,6 +28,18 @@ describe('MessageQueue — createTaskFromCron with origin', () => {
     expect(task.sourceMessage!.hostRef).toBe('')
   })
 
+  it('should carry the name of the creator only when the origin has it', () => {
+    const queue = new MessageQueue()
+    const origin = { channelType: 'slack' as const, channelId: 'C0CONTEXT', sender: 'U0SENDER' }
+
+    const named = queue.createTaskFromCron('job-1', 'Report', { ...origin, senderName: 'Ana' })
+    const unnamed = queue.createTaskFromCron('job-2', 'Report', origin)
+
+    expect(named.sourceMessage).toMatchObject({ sender: 'U0SENDER', senderName: 'Ana' })
+    expect(unnamed.sourceMessage).toMatchObject({ sender: 'U0SENDER' })
+    expect(unnamed.sourceMessage).not.toHaveProperty('senderName')
+  })
+
   it('should not set sourceMessage when origin is undefined', () => {
     const queue = new MessageQueue()
     const task = queue.createTaskFromCron('job-456', 'Run task', undefined, 'normal')

@@ -303,6 +303,7 @@ describe('resolve client callers over the recorded resolve answers', () => {
       workspaceService: undefined,
       modelName: 'fixture-model',
       approvalConfig: { defaultPolicy: 'channel_users', channels: {} },
+      agentNameProvider: () => undefined,
       approvalConfigProvider: () => ({
         effective: deps.approvalConfig,
         hostSpec: deps.approvalConfig,

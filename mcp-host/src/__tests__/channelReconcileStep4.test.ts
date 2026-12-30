@@ -85,7 +85,11 @@ function buildPod(dbPath: string, resolver: Resolver) {
     } as never,
     'gpt-4o'
   )
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as never)
   const sessionProcessor = new SessionProcessor({
     maxConcurrent: 4,
     lifecycle,
@@ -364,6 +368,7 @@ function buildApprovalPod(
     'gpt-4o'
   )
   agent.setMcpManager({
+    configuredConnectors: () => [],
     getAllTools: () => [
       {
         name: W_GATED_TOOL,

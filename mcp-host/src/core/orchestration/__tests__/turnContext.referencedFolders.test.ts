@@ -48,6 +48,7 @@ async function blockFor(
   const resolved = await resolveMessageReferences([], [reference], client)
   if (!resolved.ok) throw new Error(`fixture resolution failed: ${resolved.failure}`)
   return buildTurnContextBlock({
+    channelProfile: undefined,
     date: new Date('2026-11-21T10:00:00Z'),
     channel: { type: 'rpc' },
     referencedFolders: referencedFoldersForTurnContext(resolved.locationResolutions),
@@ -161,6 +162,7 @@ describe('referenced_folder lines', () => {
     const resolved = await resolveMessageReferences([], [ref], null)
     if (!resolved.ok) throw new Error('unexpected failure')
     const block = buildTurnContextBlock({
+      channelProfile: undefined,
       date: new Date('2026-11-21T10:00:00Z'),
       channel: { type: 'rpc' },
       referencedFolders: referencedFoldersForTurnContext(resolved.locationResolutions),
@@ -222,6 +224,7 @@ describe('referenced_folder lines', () => {
 
   it('adds no folder line or instruction without folders', () => {
     const block = buildTurnContextBlock({
+      channelProfile: undefined,
       date: new Date('2026-11-21T10:00:00Z'),
       channel: { type: 'rpc' },
       referencedFolders: referencedFoldersForTurnContext(undefined),

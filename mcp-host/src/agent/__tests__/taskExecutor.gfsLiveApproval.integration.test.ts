@@ -188,6 +188,7 @@ async function scenario(
       channels: {},
       ...(options.requireDownloadApproval ? { tools: { clerum__gfs_download: true } } : {}),
     },
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,

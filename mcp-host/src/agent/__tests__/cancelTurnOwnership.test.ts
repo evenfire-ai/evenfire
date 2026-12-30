@@ -142,7 +142,11 @@ function buildAgent(store: StoreHandle): AgentStateMachine {
     completeSingleTurnWithTools: vi.fn(),
     getProviderType: () => 'openai' as const,
   } as never)
-  built.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  built.setMcpManager({
+    getAllTools: () => [],
+    configuredConnectors: () => [],
+    callTool: vi.fn(),
+  } as never)
   built.setApprovalConfig(
     { defaultPolicy: 'channel_users', channels: {} } as never,
     undefined,

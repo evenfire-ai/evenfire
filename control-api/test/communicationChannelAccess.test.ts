@@ -115,9 +115,13 @@ function channelFixture(provider: (typeof PROVIDERS)[number], spec: Record<strin
   }
 }
 
-function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string, unknown>) {
+/** The answer of the provider's read. The channel that Slack and Teams add to a yes is left out. */
+async function channelAccess(
+  provider: (typeof PROVIDERS)[number],
+  spec: Record<string, unknown>
+): Promise<CommunicationChannelAccessResult> {
   const getResource = vi.fn(async () => channelFixture(provider, spec))
-  return provider.readAccess({
+  const access: CommunicationChannelAccessResult = await provider.readAccess({
     gateway: { getResource } as never,
     userId: USER,
     hostRef: String(spec.hostRef ?? ''),
@@ -125,6 +129,7 @@ function channelAccess(provider: (typeof PROVIDERS)[number], spec: Record<string
     channelNamespace: 'channels',
     providerScopeId: provider.providerScopeId,
   })
+  return access.allowed ? { allowed: true } : access
 }
 
 /** A channel that names no agent belongs to no Host, so its refusal says nothing about the person. */

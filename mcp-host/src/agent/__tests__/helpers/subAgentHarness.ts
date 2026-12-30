@@ -489,6 +489,7 @@ export function createSubAgentHarness(opts: SubAgentHarnessOptions) {
   const mcpCalls: Array<{ name: string; args: Record<string, unknown>; userId?: string }> = []
   const mcpTools = opts.mcpTools ?? []
   const mcp = {
+    configuredConnectors: () => [],
     getAllTools: () =>
       mcpTools.map(tool => ({
         name: tool.name,

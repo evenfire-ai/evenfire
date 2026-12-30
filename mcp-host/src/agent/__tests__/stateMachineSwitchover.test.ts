@@ -74,7 +74,11 @@ describe('AgentStateMachine — executeTask result handling', () => {
       getProviderType: () => 'openai' as const,
     }
     agent.setLLMProvider(mockProvider as any)
-    agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+    agent.setMcpManager({
+      configuredConnectors: () => [],
+      getAllTools: () => [],
+      callTool: vi.fn(),
+    } as any)
   })
 
   it('should fire responseCallback on LoopResult.response (Risk 5.3a)', async () => {

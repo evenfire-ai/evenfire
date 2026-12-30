@@ -118,7 +118,11 @@ function buildRuntime(opts: { dbPath: string; tmpDir: string; responder: Respond
     } as never,
     'gpt-4o'
   )
-  agent.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as never)
+  agent.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as never)
   const sessionProcessor = new SessionProcessor({
     maxConcurrent: 4,
     lifecycle,

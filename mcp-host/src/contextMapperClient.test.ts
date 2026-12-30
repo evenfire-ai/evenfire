@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { hccAnswers } from './__tests__/hccInventoryAnswers'
 import {
   type ContextMapperAuthentication,
   ContextMapperClient,
@@ -74,7 +75,7 @@ describe('ContextMapperClient Host-scoped v2 inventory', () => {
       authentication: authentication(),
     })
 
-    await expect(client.listServersForHost()).resolves.toEqual([authorizedServer()])
+    await expect(client.listServersForHost()).resolves.toEqual(inventory())
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
@@ -105,7 +106,55 @@ describe('ContextMapperClient Host-scoped v2 inventory', () => {
       authentication: authentication(),
     })
 
-    await expect(client.listServersForHost()).resolves.toEqual([server])
+    await expect(client.listServersForHost()).resolves.toEqual(inventory([server]))
+  })
+
+  describe('context description', () => {
+    /** The real client over a route that answers with this body. */
+    function clientAnswering(body: unknown) {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), { status: 200 }))
+      vi.stubGlobal('fetch', fetchMock)
+      const client = new ContextMapperClient('http://context-mapper.test', {
+        authentication: authentication(),
+      })
+      return { client, fetchMock }
+    }
+
+    it.each(hccAnswers.cases.map(recorded => [recorded.case, recorded.body] as const))(
+      'reads the recorded HCC answer in one request: %s',
+      async (_case, body) => {
+        const { client, fetchMock } = clientAnswering(body)
+
+        const booted = await client.listServersForHost()
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        const polled = await client.pollServers()
+        expect(fetchMock).toHaveBeenCalledTimes(2)
+
+        for (const answer of [booted, polled]) {
+          expect(answer.servers.map(server => server.name)).toEqual(['server-a'])
+          expect(answer.contextDescription).toBe(body.contextDescription)
+        }
+      }
+    )
+
+    it('the recorded answers include one with a description and one without', () => {
+      const recorded = hccAnswers.cases.map(({ body }) => typeof body.contextDescription)
+      expect(recorded).toContain('string')
+      expect(recorded).toContain('undefined')
+    })
+
+    it.each([[null], [7], [true], [['text']], [{ text: 'text' }]])(
+      'ignores %j and still accepts the inventory',
+      async contextDescription => {
+        const [recorded] = hccAnswers.cases
+        const { client } = clientAnswering({ ...recorded.body, contextDescription })
+
+        for (const answer of [await client.listServersForHost(), await client.pollServers()]) {
+          expect(answer.servers.map(server => server.name)).toEqual(['server-a'])
+          expect(answer).not.toHaveProperty('contextDescription')
+        }
+      }
+    )
   })
 
   it.each([0, -1, 1.5, 65_536, '3443', null])(

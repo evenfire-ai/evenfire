@@ -164,6 +164,7 @@ async function setup(options: Options = {}) {
     ...(options.promptCache ? { promptCache: new PromptCache() } : {}),
     modelName: 'claude-test',
     approvalConfig: approval,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({ effective: approval, hostSpec: approval, hostLoaded: true }),
     config: {
       maxTaskDuration: 300_000,
@@ -329,6 +330,7 @@ describe('clerum__spawn_agent registration', () => {
   it('a parent batch with a spawn and another tool runs the other tool only after the spawn returns', async () => {
     const order: string[] = []
     const mcp = {
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: 'jira__search',
@@ -410,6 +412,7 @@ describe('helper approval cards on the executor', () => {
     callTool = vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }], isError: false }))
   ) {
     return {
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: 'jira__search',

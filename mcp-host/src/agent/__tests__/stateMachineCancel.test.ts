@@ -79,7 +79,11 @@ function setupAgent(): { sm: AgentStateMachine; lc: TaskLifecycle } {
     getProviderType: () => 'openai' as const,
   }
   sm.setLLMProvider(mockProvider as any)
-  sm.setMcpManager({ getAllTools: () => [], callTool: vi.fn() } as any)
+  sm.setMcpManager({
+    configuredConnectors: () => [],
+    getAllTools: () => [],
+    callTool: vi.fn(),
+  } as any)
   sm.start() // Required for getState() to aggregate executor states
   return { sm, lc }
 }

@@ -89,6 +89,7 @@ describe('M8-T2 · Teams-thread cron origin releases its session after a connect
       isError: false,
     })
     agent.setMcpManager({
+      configuredConnectors: () => [],
       getAllTools: () => [
         {
           name: TOOL,

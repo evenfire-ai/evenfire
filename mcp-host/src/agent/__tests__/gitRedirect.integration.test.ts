@@ -177,6 +177,7 @@ async function run(options: {
     workspaceService: undefined,
     modelName: 'claude-test',
     approvalConfig,
+    agentNameProvider: () => undefined,
     approvalConfigProvider: () => ({
       effective: approvalConfig,
       hostSpec: approvalConfig,
