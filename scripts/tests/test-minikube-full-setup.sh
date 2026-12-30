@@ -1714,6 +1714,410 @@ assert_control_db_freshness_is_derived_fail_closed() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# MINIKUBE_MIGRATION_FROM_DEPLOY_TREE
+# ---------------------------------------------------------------------------
+#
+# The migration script comes from the deploy tree that is being installed. Both
+# blocks below are the real ones of full-setup.sh. They run with `bash` and the
+# recovery helpers replaced by recorders, so what they print is what the script
+# would run.
+FULL_SETUP_UNDER_TEST="${FULL_SETUP_UNDER_TEST:-$REPO_ROOT/scripts/minikube/full-setup.sh}"
+
+# run_migration_block <WRITER_RECOVERY> [assignments...]: the migration step.
+run_migration_block() {
+  local recovery="$1" block refusal
+  shift
+  block="$(awk '/^  if \[ "\$WRITER_RECOVERY_MIGRATIONS_COMPLETE" != true \]; then$/{s=1} s{print} s && /^  fi$/{exit}' \
+    "$FULL_SETUP_UNDER_TEST")"
+  refusal="$(sed -n '/^refuse_deploy_tree_migration_in_recovery() {/,/^}/p' "$FULL_SETUP_UNDER_TEST")"
+  [ -n "$block" ] || { echo "no migration block"; return 0; }
+  env "$@" /bin/bash -c '
+    set -euo pipefail
+    log() { echo "LOG $*"; }; ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; err() { echo "ERR $*"; }
+    ensure_control_postgres_ready() { echo "RUN ensure_control_postgres_ready"; }
+    writer_recovery_state_phase() { echo "RUN writer_recovery_state_phase $*"; }
+    bash() {
+      echo "RUN CONTEXT=${CONTEXT-unset} ALLOWED_CONTEXTS=${ALLOWED_CONTEXTS-unset}" \
+        "CONTROL_API_IMAGE_LABEL_SOURCE=${CONTROL_API_IMAGE_LABEL_SOURCE-unset} bash $*"
+    }
+    PROFILE=fixture PROJECT_DIR=/checkout MIGRATION_LABEL_SOURCE=registry
+    ACTIVE_MINIKUBE_DEPLOY_DIR="$2" ACTIVE_MINIKUBE_RENDER_DIR=/render
+    WRITER_RECOVERY="$1" WRITER_RECOVERY_MIGRATIONS_COMPLETE=false PARTIAL_CONTROL_API_FENCED=false
+    MIGRATION_FROM_DEPLOY_TREE="${MIGRATION_FROM_DEPLOY_TREE:-false}"
+    eval "$3"
+    eval "$4"
+    echo DONE' _ "$recovery" "${RELEASE_DEPLOY_DIR:-/release/deploy}" "$refusal" "$block" 2>&1 || true
+}
+
+assert_the_migration_step_is_unchanged_without_the_deploy_tree_variable() {
+  local got expected recovery problems=""
+  expected="RUN ensure_control_postgres_ready
+LOG Applying control-api database migrations and runtime roles...
+RUN CONTEXT=fixture ALLOWED_CONTEXTS=fixture CONTROL_API_IMAGE_LABEL_SOURCE=registry bash /checkout/deploy/scripts/run-control-api-db-migration.sh --overlay /render
+RUN CONTEXT=fixture ALLOWED_CONTEXTS=fixture CONTROL_API_IMAGE_LABEL_SOURCE=unset bash /checkout/deploy/scripts/provision-control-api-runtime-roles.sh
+OK Control-api database migrations and runtime roles applied
+DONE"
+  for recovery in false true; do
+    got="$(run_migration_block "$recovery")"
+    [ "$got" = "$expected" ] || problems+="WRITER_RECOVERY=${recovery}: ${got}; "
+  done
+  if [ -z "$problems" ]; then
+    pass "without MINIKUBE_MIGRATION_FROM_DEPLOY_TREE the migration step runs this checkout's scripts, unchanged"
+  else
+    fail "the migration step changed: ${problems}"
+  fi
+}
+
+assert_the_deploy_tree_variable_runs_the_migration_script_of_that_tree() {
+  local tmp got problems=""
+  tmp="$(mktemp -d)"
+  mkdir -p "$tmp/old/scripts" "$tmp/new/scripts"
+  echo '# no such check' >"$tmp/old/scripts/run-control-api-db-migration.sh"
+  echo '# --check-release-floor' >"$tmp/new/scripts/run-control-api-db-migration.sh"
+  got="$(RELEASE_DEPLOY_DIR="$tmp/old" run_migration_block false MIGRATION_FROM_DEPLOY_TREE=true)"
+  grep -Fxq "RUN CONTEXT=fixture ALLOWED_CONTEXTS=fixture CONTROL_API_IMAGE_LABEL_SOURCE=unset bash $tmp/old/scripts/run-control-api-db-migration.sh --overlay /render" <<<"$got" ||
+    problems+="the tree's script did not run: ${got}; "
+  ! grep -Fq '/checkout/deploy/scripts/run-control-api-db-migration.sh' <<<"$got" ||
+    problems+="this checkout's script ran too; "
+  grep -Fq '/checkout/deploy/scripts/provision-control-api-runtime-roles.sh' <<<"$got" ||
+    problems+="the runtime roles were not provisioned; "
+  grep -q '^WARN .*has no release floor check' <<<"$got" ||
+    problems+="the log does not say that the older script has no floor check; "
+  got="$(RELEASE_DEPLOY_DIR="$tmp/new" run_migration_block false MIGRATION_FROM_DEPLOY_TREE=true)"
+  ! grep -q 'has no release floor check' <<<"$got" ||
+    problems+="a script with the check is reported as one without it; "
+  rm -rf "$tmp"
+  if [ -z "$problems" ]; then
+    pass "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE runs the installed tree's migration script and says what it does not check"
+  else
+    fail "$problems"
+  fi
+}
+
+assert_the_deploy_tree_variable_is_refused_in_the_writer_recovery() {
+  local got block refusal problems="" flag
+  # The last guard: the migration step itself never runs that script in a recovery.
+  got="$(run_migration_block true MIGRATION_FROM_DEPLOY_TREE=true)"
+  if grep -q 'run-control-api-db-migration.sh' <<<"$got" || grep -Fxq DONE <<<"$got"; then
+    problems+="the migration step ran in a recovery: ${got}; "
+  fi
+  # The first guards: the classification refuses before any writer is fenced,
+  # for a recovery it resumes and for one it would start.
+  block="$(awk '/^writer_recovery_state_load \|\| exit 1$/{s=1} /^# A diagnostic before each full apply/{exit} s{print}' \
+    "$FULL_SETUP_UNDER_TEST")"
+  refusal="$(sed -n '/^refuse_deploy_tree_migration_in_recovery() {/,/^}/p' "$FULL_SETUP_UNDER_TEST")"
+  classify() { # <MIGRATION_FROM_DEPLOY_TREE> <recorded state: true|false>
+    /bin/bash -c '
+      set -euo pipefail
+      log() { :; }; err() { echo "ERR $*"; }
+      writer_recovery_state_load() { [ "$RECORDED" = false ] || { WRITER_RECOVERY=true; WRITER_RECOVERY_STATE_LOADED=true; WRITER_RECOVERY_FENCE_PENDING=true; }; }
+      prepare_refreshed_k8s_api_network_policy() { :; }
+      ruby() { :; }
+      bash() { echo "RUN bash $*"; }
+      kc_stub() { echo recorded-writer; }
+      control_api_is_ready() { return 1; }
+      runtime_role_secret_is_missing() { return 1; }
+      fence_partial_bootstrap_writers() { echo FENCED; }
+      apply_refreshed_k8s_api_network_policies() { :; }
+      writer_recovery_state_clear() { :; }
+      KC=kc_stub PROFILE=fixture PROJECT_DIR=/checkout SCRIPT_DIR=/checkout/scripts/minikube
+      ACTIVE_MINIKUBE_RENDER_DIR=/render RESET_DB=false K8S_API_EGRESS_POLICY_DRIFT=false
+      WRITER_RECOVERY=false WRITER_RECOVERY_STATE_LOADED=false WRITER_RECOVERY_STATE_PHASE=""
+      WRITER_RECOVERY_FENCE_PENDING=false
+      MIGRATION_FROM_DEPLOY_TREE="$1" RECORDED="$2"
+      eval "$3"
+      eval "$4"
+      echo DONE' _ "$1" "$2" "$refusal" "$block" 2>&1 || true
+  }
+  for flag in false true; do
+    got="$(classify false "$flag")"
+    { grep -Fxq FENCED <<<"$got" && grep -Fxq DONE <<<"$got"; } ||
+      problems+="witness, recorded=${flag}: the recovery did not start without the variable: ${got}; "
+    got="$(classify true "$flag")"
+    { grep -q '^ERR .*writer recovery' <<<"$got" && ! grep -q 'FENCED\|DONE' <<<"$got"; } ||
+      problems+="recorded=${flag}: not refused before the fence: ${got}; "
+  done
+  if [ -z "$problems" ]; then
+    pass "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE is refused in the writer recovery, before any writer is fenced"
+  else
+    fail "$problems"
+  fi
+}
+
+assert_the_deploy_tree_variable_is_refused_outside_a_release_install() {
+  local d tree out rc label want problems=""
+  d="$(mktemp -d)"
+  make_full_setup_copy "$d"
+  tree="$d/release/deploy"
+  mkdir -p "$d/release" "$d/empty/deploy" "$d/bin"
+  cp -R "$REPO_ROOT/deploy" "$tree"
+  # The tag override copies the tree to `mktemp -d`; keep that copy in here.
+  printf '#!/bin/sh\nexec /usr/bin/mktemp "$@" "%s/override.XXXXXX"\n' "$d" >"$d/bin/mktemp"
+  chmod +x "$d/bin/mktemp"
+  # check <label> <expected text, or OK> [assignments and flags]
+  check() {
+    label="$1" want="$2"
+    shift 2
+    out="$(env MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true IMAGE_SOURCE=ghcr MINIKUBE_IMAGE_TAG=v0.14.0 \
+      REUSE_DB=true BRANCH_PROFILE_DEPLOY_DIR="$tree" \
+      PATH="$d/bin:$FULL_SETUP_STUB_DIR:$PATH" MINIKUBE_FULL_SETUP_CONFIG_ONLY=true \
+      "$@" 2>&1)"
+    rc=$?
+    if [ "$want" = OK ]; then
+      [ "$rc" = 0 ] || problems+="${label}: refused with ${rc}: $(tail -n 2 <<<"$out"); "
+    elif [ "$rc" != 1 ] || ! grep -Fq "$want" <<<"$out"; then
+      problems+="${label}: rc=${rc}, expected a refusal with '${want}': $(tail -n 2 <<<"$out"); "
+    fi
+  }
+  local setup="$d/repo/scripts/minikube/full-setup.sh"
+  check 'a release install' OK bash "$setup"
+  check 'local images' 'IMAGE_SOURCE=ghcr' IMAGE_SOURCE=local bash "$setup"
+  check 'no tag' 'MINIKUBE_IMAGE_TAG=vX.Y.Z' MINIKUBE_IMAGE_TAG= bash "$setup"
+  check 'a moving tag' 'MINIKUBE_IMAGE_TAG=vX.Y.Z' MINIKUBE_IMAGE_TAG=latest bash "$setup"
+  check '--reset-db' 'database reset' bash "$setup" --reset-db
+  check 'the default database reset' 'database reset' REUSE_DB=false bash "$setup"
+  check 'no deploy tree' 'BRANCH_PROFILE_DEPLOY_DIR' BRANCH_PROFILE_DEPLOY_DIR= bash "$setup"
+  check 'a tree without the script' 'run-control-api-db-migration.sh' BRANCH_PROFILE_DEPLOY_DIR="$d/empty/deploy" bash "$setup"
+  check 'an unknown value' 'expected: true | false' MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=maybe bash "$setup"
+  # Witness: each combination is fine without the variable.
+  check 'variable off, local images' OK MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=false IMAGE_SOURCE=local MINIKUBE_IMAGE_TAG= bash "$setup"
+  check 'variable off, --reset-db' OK MINIKUBE_MIGRATION_FROM_DEPLOY_TREE= bash "$setup" --reset-db
+  rm -rf "$d"
+  if [ -z "$problems" ]; then
+    pass "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE is refused without a release tag, ghcr images, a kept database and a script in the tree"
+  else
+    fail "$problems"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# The release floor before the pull
+# ---------------------------------------------------------------------------
+#
+# The real step 5 of full-setup.sh with the real preflight-release-floor.sh,
+# followed by the real step that asks whether control-api is ready. What they
+# start is replaced by recorders. Whether a release is below the floor is the
+# business of test-control-api-release-floor.sh; here a stub answers, except
+# after use_the_real_floor_check.
+#
+# TEST_SCHEMA=present: the database has a schema that the release is too old
+# for. TEST_FLOOR=recorded: the ConfigMap with the floor is there. Its other
+# values are a record that is damaged, or a cluster that does not answer.
+prepare_release_floor_project() { # <dir>
+  local d="$1" name
+  mkdir -p "$d/bin" "$d/project/scripts/minikube" "$d/project/deploy/scripts"
+  cp "$REPO_ROOT/scripts/minikube/preflight-release-floor.sh" "$d/project/scripts/minikube/"
+  for name in scripts/minikube/build-images.sh scripts/minikube/pull-images.sh \
+    scripts/minikube/render-profile-ui-origin-patch.sh deploy/scripts/minikube-detect-k8s-api-ip.sh; do
+    printf '#!/usr/bin/env bash\necho "${0##*/}${*:+ $*}" >>"$TEST_LOG_FILE"\n' >"$d/project/$name"
+    chmod +x "$d/project/$name"
+  done
+  cat >"$d/project/deploy/scripts/run-control-api-db-migration.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "floor-check $* labels=${CONTROL_API_IMAGE_LABEL_SOURCE:-}" >>"$TEST_LOG_FILE"
+[ "${TEST_SCHEMA:-absent}" = present ] || { echo floor_not_crossed; exit 0; }
+echo release_below_floor
+exit 3
+STUB
+  cat >"$d/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *'get configmap control-api-release-floor'*)
+    case "${TEST_FLOOR:-none}" in
+      recorded) echo '{"data":{"requiredCapabilities":"control-api:identity-foundation"}}' ;;
+      empty) echo '{"data":{"requiredCapabilities":""}}' ;;
+      malformed) echo '{"data":{"requiredCapabilities":"identity foundation"}}' ;;
+      unparsable) printf '{"data":' ;;
+      unreachable)
+        echo 'Unable to connect to the server' >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  'kustomize '*) cat "$2/render.yaml" ;;
+  *'get deployment/control-api'*) printf '%s' "${TEST_REPLICAS:-1|1}" ;;
+  *'get secret gfs-controller-db'*) printf recorded-writer ;;
+esac
+STUB
+  chmod +x "$d/bin/kubectl"
+}
+
+# From here on the migration script and the floor check of this repository
+# decide. Only the cluster and the registry stay replaced. The release has what
+# the floor asks for, unless TEST_LABELS says something else.
+use_the_real_floor_check() { # <dir>
+  local d="$1" stub=deploy/scripts/minikube-detect-k8s-api-ip.sh
+  cp "$d/project/$stub" "$d/kept-stub"
+  cp -R "$REPO_ROOT/deploy/scripts/." "$d/project/deploy/scripts/"
+  cp "$d/kept-stub" "$d/project/$stub"
+  echo '{"capabilities": ["identity-foundation"]}' >"$d/project/deploy/scripts/control-api-release-capabilities.json"
+  mkdir "$d/render"
+  cat >"$d/render/render.yaml" <<'YAML'
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: control-api, namespace: control-plane}
+spec:
+  template:
+    spec:
+      containers:
+        - name: control-api
+          image: example/control-api:test
+YAML
+  cat >"$d/bin/crane" <<'STUB'
+#!/usr/bin/env bash
+echo "crane $*" >>"$TEST_LOG_FILE"
+printf '{"config":{"Labels":{"ai.evenfire.capabilities":"%s"}}}\n' "${TEST_LABELS-identity-foundation}"
+STUB
+  chmod +x "$d/bin/crane"
+}
+
+# Leaves the output in <dir>/out and what was started in <dir>/ops.log.
+run_images_and_classification() { # <dir> [assignments...]
+  local d="$1" script="$1/steps.sh" render="$1/render"
+  shift
+  [ -d "$render" ] || render=/render
+  {
+    echo 'set -euo pipefail'
+    echo 'log() { :; }; ok() { :; }; warn() { :; }; err() { echo "ERR $*"; }'
+    echo 'reconcile_existing_gfs_credentials() { echo reconcile-gfs >>"$TEST_LOG_FILE"; }'
+    printf 'PROJECT_DIR=%q\n' "$d/project"
+    echo 'SCRIPT_DIR="$PROJECT_DIR/scripts/minikube" PROFILE=fixture KC="kubectl --context=fixture"'
+    echo 'SKIP_BUILD=false SKIP_UIS=false EFFECTIVE_IMAGE_TAG=v0.0.0-test WRITER_RECOVERY=false'
+    printf 'ACTIVE_MINIKUBE_KUSTOMIZE_DIR=/kustomize ACTIVE_MINIKUBE_RENDER_DIR=%q\n' "$render"
+    awk '/^step_header 5 /{s=1; next} s{print} s && /^fi$/{exit}' "$FULL_SETUP_UNDER_TEST"
+    sed -n '/^control_api_is_ready() {/,/^}/p' "$FULL_SETUP_UNDER_TEST"
+    awk '/^if \[ "\$RESET_DB" = true \]; then$/{s=1; block=""}
+      s{block=block $0 "\n"}
+      /HCC cutover deferred until post-convergence/{found=1}
+      s && /^fi$/{if (found) {printf "%s", block; exit} s=0}' "$FULL_SETUP_UNDER_TEST"
+    echo 'echo DONE'
+  } >"$script"
+  : >"$d/ops.log"
+  env -u CONTROL_API_IMAGE_LABEL_SOURCE PATH="$d/bin:$PATH" TEST_LOG_FILE="$d/ops.log" \
+    IMAGE_SOURCE=ghcr RESET_DB=false "$@" /bin/bash "$script" >"$d/out" 2>&1
+}
+
+assert_a_release_below_the_floor_is_refused_before_any_image_is_pulled() {
+  local d rc label problems=""
+  d="$(mktemp -d)"
+  prepare_release_floor_project "$d"
+  # refused <label> [assignments...]
+  refused() {
+    label="$1"
+    shift
+    run_images_and_classification "$d" TEST_SCHEMA=present "$@"
+    rc=$?
+    [ "$rc" = 3 ] || problems+="${label}: rc=${rc} instead of 3: $(tail -n 2 "$d/out"); "
+    grep -Fq 'refusing to continue with /render: release_below_floor' "$d/out" ||
+      problems+="${label}: the reason is missing: $(tail -n 2 "$d/out"); "
+    grep -Fxq 'floor-check --check-release-floor --overlay /render labels=registry' "$d/ops.log" ||
+      problems+="${label}: the overlay of the release was not checked: $(cat "$d/ops.log"); "
+    ! grep -q '^build-images\|^pull-images' "$d/ops.log" ||
+      problems+="${label}: images were changed before the refusal: $(cat "$d/ops.log"); "
+  }
+  refused 'a recorded floor' TEST_FLOOR=recorded
+  refused 'a recorded floor and a database reset' TEST_FLOOR=recorded RESET_DB=true
+  refused 'the schema without a recorded floor'
+  refused 'the migration script of the release' TEST_FLOOR=recorded MIGRATION_FROM_DEPLOY_TREE=true
+
+  # After a restore control-api has no replicas. The setup must not stop for that
+  # reason, which says nothing about the release.
+  refused 'control-api without replicas' TEST_FLOOR=recorded 'TEST_REPLICAS=0|'
+  ! grep -q 'control-api readiness' "$d/out" ||
+    problems+="the readiness of control-api came before the release floor; "
+  run_images_and_classification "$d" 'TEST_REPLICAS=0|'
+  grep -q 'ERR Unable to determine control-api readiness' "$d/out" ||
+    problems+="witness: the step after the images was not reached: $(tail -n 2 "$d/out"); "
+  rm -rf "$d"
+  if [ -z "$problems" ]; then
+    pass "a published release below the floor is refused before any image is pulled or renamed, also with control-api at zero replicas"
+  else
+    fail "$problems"
+  fi
+}
+
+assert_a_damaged_release_floor_stops_the_setup_before_any_image_is_pulled() {
+  local d rc floor reset step label problems=""
+  d="$(mktemp -d)"
+  prepare_release_floor_project "$d"
+  use_the_real_floor_check "$d"
+  # ends <exit code> <untouched|pulled> <text in the output> [assignments...]
+  ends() {
+    local expected="$1" images=untouched text="$3" expected_images="$2"
+    shift 3
+    label="$*"
+    run_images_and_classification "$d" "$@"
+    rc=$?
+    ! grep -q '^build-images\|^pull-images' "$d/ops.log" || images=pulled
+    [ "$rc" = "$expected" ] && [ "$images" = "$expected_images" ] && grep -Fq -- "$text" "$d/out" ||
+      problems+="${label}: rc=${rc}, images ${images}: $(tail -n 3 "$d/out"); "
+  }
+  for reset in false true; do
+    step='the apply'
+    [ "$reset" = false ] || step='the database reset'
+    for floor in empty malformed; do
+      ends 3 untouched "could not be read or used; the error above says why. Stopping before $step." \
+        TEST_FLOOR="$floor" RESET_DB="$reset"
+    done
+    ends 3 untouched "could not be parsed; the error above says why. Stopping before $step." \
+      TEST_FLOOR=unparsable RESET_DB="$reset"
+    # Witnesses: the same release passes a floor that can be read, and it is the
+    # real check that reads it.
+    ends 0 pulled DONE TEST_FLOOR=recorded RESET_DB="$reset"
+    grep -q '^crane config' "$d/ops.log" || problems+="${label}: the labels of the release were not read; "
+    ends 3 untouched release_below_floor TEST_FLOOR=recorded RESET_DB="$reset" TEST_LABELS=
+  done
+  # A cluster that does not answer may get the apply that repairs it, but no reset.
+  ends 3 untouched 'could not be read; the error above says why. Stopping before the database reset.' \
+    TEST_FLOOR=unreachable RESET_DB=true
+  ends 0 pulled 'WARNING: target_unreadable: the release floor was NOT checked' TEST_FLOOR=unreachable RESET_DB=false
+  rm -rf "$d"
+  if [ -z "$problems" ]; then
+    pass "a damaged release floor stops the setup before any image is pulled, and a cluster that does not answer stops only a reset"
+  else
+    fail "$problems"
+  fi
+}
+
+assert_the_floor_check_before_the_pull_stops_nothing_else() {
+  local d rc got expected problems=""
+  d="$(mktemp -d)"
+  prepare_release_floor_project "$d"
+  # ran <label> <expected operations> [assignments...]
+  ran() {
+    local label="$1"
+    expected="$2"
+    shift 2
+    run_images_and_classification "$d" "$@"
+    rc=$?
+    got="$(cat "$d/ops.log")"
+    { [ "$rc" = 0 ] && grep -Fxq DONE "$d/out"; } ||
+      problems+="${label}: rc=${rc}: $(tail -n 2 "$d/out"); "
+    [ "$got" = "$expected" ] || problems+="${label}: ran ${got}; "
+  }
+  local patches='render-profile-ui-origin-patch.sh ensure --context fixture --overlay-dir /kustomize
+minikube-detect-k8s-api-ip.sh'
+  ran 'no floor and no schema' "$patches
+floor-check --check-release-floor --overlay /render labels=registry
+build-images.sh --public-only
+pull-images.sh
+reconcile-gfs"
+  # The reset removes the schema, so without a recorded floor it does not count:
+  # deleting the record and resetting is the documented way back.
+  ran 'a database reset without a recorded floor' "$patches
+build-images.sh --public-only
+pull-images.sh" TEST_SCHEMA=present RESET_DB=true
+  ran 'images that are built here' "build-images.sh --skip-public
+reconcile-gfs" TEST_SCHEMA=present TEST_FLOOR=recorded IMAGE_SOURCE=local
+  rm -rf "$d"
+  if [ -z "$problems" ]; then
+    pass "without a floor, before a reset without a recorded floor, and with images built here the setup goes on as before"
+  else
+    fail "$problems"
+  fi
+}
+
 assert_every_defined_case_is_invoked() {
   local self defined invoked missing
   self="$REPO_ROOT/scripts/tests/test-minikube-full-setup.sh"
@@ -1776,6 +2180,13 @@ assert_the_effective_tag_precedence_is_override_then_record_then_pin
 assert_the_pull_path_forwards_skip_uis
 assert_control_db_freshness_is_derived_fail_closed
 assert_profile_ui_origin_follows_every_full_apply
+assert_the_migration_step_is_unchanged_without_the_deploy_tree_variable
+assert_the_deploy_tree_variable_runs_the_migration_script_of_that_tree
+assert_the_deploy_tree_variable_is_refused_in_the_writer_recovery
+assert_the_deploy_tree_variable_is_refused_outside_a_release_install
+assert_a_release_below_the_floor_is_refused_before_any_image_is_pulled
+assert_a_damaged_release_floor_stops_the_setup_before_any_image_is_pulled
+assert_the_floor_check_before_the_pull_stops_nothing_else
 assert_every_defined_case_is_invoked
 
 exit $FAIL

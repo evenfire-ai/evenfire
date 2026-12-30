@@ -9,7 +9,10 @@
 # another repository. Do not source other repository files from it.
 #
 # Prints exactly one reason code on stdout; diagnostics go to stderr.
-# Exit 0: the release may be applied. Exit 3: refused. Exit 2: usage.
+# Exit 0: the release may be applied. Exit 2: usage.
+# Exit 3: do not go on. The code says why: the release is refused, or something
+# could not be read, so nobody knows. With --record-floor the migration is done
+# already, and the floor is not recorded.
 set -euo pipefail
 
 CAPABILITY_LABEL='ai.evenfire.capabilities'
@@ -309,7 +312,7 @@ pins_are_capable "$SCHEMA_FLOOR_ENTRY" || finish release_below_floor
 if [ "$database" = present ] && [ "$RECORD_FLOOR" = true ]; then
   if ! record_floor "$floor_configmap"; then
     note "could not write ConfigMap ${NAMESPACE}/${FLOOR_CONFIGMAP}"
-    finish target_unreadable
+    finish floor_not_recorded
   fi
   finish floor_recorded
 fi

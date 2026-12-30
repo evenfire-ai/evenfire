@@ -633,11 +633,18 @@ run_release_floor_guard() {
     "${RELEASE_IMAGE_ARGS[@]}" "$@"
 }
 
-# Refuses a release that lacks a capability the target already requires.
+# Before the migration: refuses a release that lacks a capability the target
+# already requires. With --record-floor, after the verified migration: writes the
+# floor. Whatever goes wrong then, the schema is in place and only the floor is
+# missing, so the message must not read as a refusal.
 check_release_floor() {
   local reason
   if ! reason="$(run_release_floor_guard "$@")"; then
-    die "release floor check refused this release: ${reason:-no reason reported}"
+    reason="${reason:-no reason reported}"
+    if [ "${1:-}" = --record-floor ]; then
+      die "the migration is applied and verified, but its release floor is not recorded ($reason). Fix the error above, then run this script again"
+    fi
+    die "release floor check refused this release: $reason"
   fi
   log "Release floor: $reason"
 }

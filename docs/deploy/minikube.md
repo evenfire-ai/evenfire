@@ -90,6 +90,7 @@ to it.)
 | `make minikube-setup-e2e`                                               | —             | `minikube-setup SEED_PROFILE=e2e`, then, on a ghcr cluster, builds the two unpublished E2E coordinator fixtures (`make minikube-build-e2e-fixtures`). Use this rather than `--seed-profile=e2e` alone on a ghcr cluster.                                                                                    |
 | `IMAGE_SOURCE=ghcr\|local` or `make minikube-setup-local`               | `ghcr`        | `ghcr` pulls published images and renders the `minikube-ghcr` overlay. `local` builds every image from source and renders `minikube`.                                                                                                                                                                       |
 | `MINIKUBE_IMAGE_TAG=<tag>`                                              | committed pin | Render-time override of the ghcr tag in `deploy/components/ghcr-images/kustomization.yaml`; never committed.                                                                                                                                                                                                |
+| `MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true`                              | `false`       | For installing an older release: runs that release's own database migration script. Needs `BRANCH_PROFILE_DEPLOY_DIR=<its deploy/ directory>`, `IMAGE_SOURCE=ghcr`, `MINIKUBE_IMAGE_TAG=vX.Y.Z` and `REUSE_DB=true`. Scripts up to v0.14.0 do not check the release floor; setup does, before it runs them. |
 | `SKIP_UIS=true` or `ARGS="--skip-uis"`                                  | `false`       | Skips the Control UI, Profile UI, and Desktop App image builds and the Control UI / Profile UI Deployments, by rendering `minikube-no-uis` (or `minikube-no-uis-ghcr`). Run the frontends locally with `npm run ui`.                                                                                        |
 | `ARGS="--skip-build"`                                                   | off           | Re-deploys without acquiring images (~1 min). The overlay follows the mode recorded in `deploy/minikube/.image-manifest.json`, not `IMAGE_SOURCE`. It does not change the DB default: on an existing cluster pair it with `REUSE_DB=true` unless you want the DB rebuilt too.                               |
 | `REUSE_DB=true` or `ARGS="--keep-db"`                                   | off           | Keeps the existing `control-postgres-data` volume instead of rebuilding the DB.                                                                                                                                                                                                                             |
@@ -176,6 +177,13 @@ Deployment already references, which `imagePullPolicy: IfNotPresent` then picks
 up. Everything else stays on the release digest, and the run ends with an
 explicit `SHADOWED:` list of what is local and what is not. The next
 `make minikube-setup` re-pulls and discards the shadow set.
+
+If your tree brings a newer database schema than the published release, that
+setup is refused with `release_below_floor` after the pre-gate, and so is
+`make minikube-deploy-all` when you run it yourself: both check the published
+control-api, which is older than the database now. Keep using
+`make minikube-pre-gate-sync`, which checks the images it built, or see
+[Going back to an older branch](#going-back-to-an-older-branch).
 
 Two changes it cannot cover in that mode, both of which stop the gate instead of
 passing it: a changed path that maps to no image at all, and a cluster whose
@@ -772,7 +780,12 @@ floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
 branch with a newer database schema, an older branch is refused with
 `release_below_floor` (or `pin_missing`): `make minikube-db-reset` and
 `ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
-and `make minikube-deploy-all` refuse before the overlay is applied.
+and `make minikube-deploy-all` refuse before the overlay is applied. With
+published images, `make minikube-setup` refuses before it pulls them.
+
+A refused `make minikube-setup` is not without effect: like every setup, it has
+already applied the CRDs of this checkout and the Secrets, with the keys from
+`.env`.
 
 To move such a profile back, check out the older branch and rebuild its images
 first. The images already on the profile come from the newer branch, and the

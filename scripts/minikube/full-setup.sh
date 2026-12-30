@@ -28,6 +28,9 @@
 #   MINIKUBE_IMAGE_TAG=<tag>           Render-time override of the committed
 #                                      ghcr pin. Never committed. Use `latest`
 #                                      before a release tag exists.
+#   MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true
+#                                      Install a published release with its own
+#                                      migration script, see --help.
 #
 # Loads .env from project root if present (API keys, credentials).
 # ======================================================================
@@ -233,6 +236,14 @@ Environment:
                          and never committed. Without it the tag is whatever the
                          last acquisition recorded, else the committed pin. Use
                          'latest' before a release tag exists
+  MINIKUBE_MIGRATION_FROM_DEPLOY_TREE
+                         Set true to run the control-api migration script of the
+                         deploy tree that is being installed, not this
+                         checkout's. For installing an older release. Needs
+                         BRANCH_PROFILE_DEPLOY_DIR=<that release's deploy/>,
+                         IMAGE_SOURCE=ghcr, MINIKUBE_IMAGE_TAG=vX.Y.Z and
+                         REUSE_DB=true. The older script may have no release
+                         floor check
 
   Loads .env from project root if present. Supported variables:
     OPENAI_API_KEY, CLAUDE_API_KEY, ZAI_API_KEY, BAILIAN_API_KEY
@@ -431,6 +442,46 @@ apply_image_tag_override() {
 
   export BRANCH_PROFILE_DEPLOY_DIR="${override_root}/deploy"
 }
+
+# MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true runs the control-api migration script
+# of the deploy tree that is being installed instead of this checkout's. An older
+# release needs that: the script compares the database with the access lists next
+# to it, and this checkout's lists name tables the older release does not create.
+#
+# AN OLDER SCRIPT HAS NO RELEASE FLOOR CHECK (the first one came after v0.14.0).
+# The ordinary path does not depend on it: preflight-release-floor.sh of this
+# checkout runs before the images are pulled and before the overlay is applied.
+# The first of the two goes on when it cannot read the database, and --skip-build
+# leaves it out; the writer recovery then has no other check than the migration
+# script's. The database reset always runs this checkout's script. So both refuse
+# the variable.
+case "${MINIKUBE_MIGRATION_FROM_DEPLOY_TREE:-false}" in
+  true|1|yes) MIGRATION_FROM_DEPLOY_TREE=true ;;
+  false|0|no) MIGRATION_FROM_DEPLOY_TREE=false ;;
+  *) err "Unknown MINIKUBE_MIGRATION_FROM_DEPLOY_TREE: '${MINIKUBE_MIGRATION_FROM_DEPLOY_TREE}' (expected: true | false)"; exit 1 ;;
+esac
+if [ "$MIGRATION_FROM_DEPLOY_TREE" = true ]; then
+  if [ "$IMAGE_SOURCE" != ghcr ] || ! [[ "$MINIKUBE_IMAGE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    err "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true installs a published release: it needs IMAGE_SOURCE=ghcr and MINIKUBE_IMAGE_TAG=vX.Y.Z."
+    exit 1
+  fi
+  if [ "$RESET_DB" = true ]; then
+    err "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true cannot be combined with a database reset, which runs this checkout's migration script. Set REUSE_DB=true; a cluster without a database then gets a new one."
+    exit 1
+  fi
+  # Before apply_image_tag_override, which points the variable at a copy.
+  if [ ! -f "${BRANCH_PROFILE_DEPLOY_DIR:-}/scripts/run-control-api-db-migration.sh" ]; then
+    err "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true needs BRANCH_PROFILE_DEPLOY_DIR=<the release's deploy directory> with scripts/run-control-api-db-migration.sh in it."
+    exit 1
+  fi
+fi
+
+refuse_deploy_tree_migration_in_recovery() {
+  [ "$MIGRATION_FROM_DEPLOY_TREE" = true ] || return 0
+  err "MINIKUBE_MIGRATION_FROM_DEPLOY_TREE=true is refused in the writer recovery: there the migration script has to check the release floor, and an older one does not. Finish the recovery without the variable first."
+  return 1
+}
+
 apply_image_tag_override
 
 ACTIVE_MINIKUBE_DEPLOY_DIR="${BRANCH_PROFILE_DEPLOY_DIR:-${PROJECT_DIR}/deploy}"
@@ -1089,6 +1140,28 @@ if [ "$SKIP_BUILD" = true ]; then
     fi
   fi
 elif [ "$IMAGE_SOURCE" = ghcr ]; then
+  # A release below the release floor is refused here, before the first image is
+  # pulled: the pull gives its images the clerum/*:test names that the running
+  # pods of a local build use, and build-images.sh and pull-images.sh both
+  # rewrite the image record. Step 6 checks again, after the pull and not on
+  # every path.
+  #
+  # The check renders the overlay, which needs both generated patches. Step 6b
+  # writes them again (idempotent).
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
+  CONTEXT="${PROFILE}" OVERLAY_DIR="${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}" \
+    "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+  # A database reset removes the schema, so before one only a recorded floor
+  # counts. Deleting that record is the documented way back to an older branch.
+  RELEASE_FLOOR_ARGS=()
+  if [ "$RESET_DB" = true ]; then
+    RELEASE_FLOOR_ARGS+=(--before database-reset)
+  fi
+  bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
+    --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE" \
+    ${RELEASE_FLOOR_ARGS[@]+"${RELEASE_FLOOR_ARGS[@]}"}
+
   # ORDER MATTERS. build-images.sh regenerates
   # deploy/minikube/.image-manifest.json on EVERY invocation, including
   # --only= runs (its header comment claims otherwise; the code at the bottom
@@ -1777,6 +1850,7 @@ apply_fenced_recovery_overlay() {
 }
 
 writer_recovery_state_load || exit 1
+[ "$WRITER_RECOVERY_STATE_LOADED" != true ] || refuse_deploy_tree_migration_in_recovery || exit 1
 prepare_refreshed_k8s_api_network_policy || exit 1
 RUBYOPT=--disable=gems ruby "${SCRIPT_DIR}/assert-rpc-proxy-edge-apply-safe.rb" \
   --context "${PROFILE}" --overlay "${ACTIVE_MINIKUBE_RENDER_DIR}" || exit 1
@@ -1797,6 +1871,7 @@ else
         err "Unable to determine control-api readiness; refusing to classify the GFS upgrade path"
         exit 1
       fi
+      refuse_deploy_tree_migration_in_recovery || exit 1
       if runtime_role_secret_is_missing; then
         runtime_secret_status=0
       else
@@ -1916,10 +1991,22 @@ else
   if [ "$WRITER_RECOVERY_MIGRATIONS_COMPLETE" != true ]; then
     ensure_control_postgres_ready
     log "Applying control-api database migrations and runtime roles..."
-    CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \
-      CONTROL_API_IMAGE_LABEL_SOURCE="$MIGRATION_LABEL_SOURCE" \
-      bash "${PROJECT_DIR}/deploy/scripts/run-control-api-db-migration.sh" \
-      --overlay "$ACTIVE_MINIKUBE_RENDER_DIR"
+    if [ "$MIGRATION_FROM_DEPLOY_TREE" = true ]; then
+      [ "$WRITER_RECOVERY" != true ] || refuse_deploy_tree_migration_in_recovery || exit 1
+      warn "The migration script comes from the deploy tree that is being installed: ${ACTIVE_MINIKUBE_DEPLOY_DIR}/scripts"
+      grep -q -- '--check-release-floor' "${ACTIVE_MINIKUBE_DEPLOY_DIR}/scripts/run-control-api-db-migration.sh" ||
+        warn "That older script has no release floor check. Only this checkout's check, before the overlay was applied, has looked at the floor."
+      # Published images only, so a script with the check reads their labels from
+      # the registry, which is its default.
+      CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \
+        bash "${ACTIVE_MINIKUBE_DEPLOY_DIR}/scripts/run-control-api-db-migration.sh" \
+        --overlay "$ACTIVE_MINIKUBE_RENDER_DIR"
+    else
+      CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \
+        CONTROL_API_IMAGE_LABEL_SOURCE="$MIGRATION_LABEL_SOURCE" \
+        bash "${PROJECT_DIR}/deploy/scripts/run-control-api-db-migration.sh" \
+        --overlay "$ACTIVE_MINIKUBE_RENDER_DIR"
+    fi
     CONTEXT="${PROFILE}" ALLOWED_CONTEXTS="${PROFILE}" \
         bash "${PROJECT_DIR}/deploy/scripts/provision-control-api-runtime-roles.sh"
     ok "Control-api database migrations and runtime roles applied"

@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # The release-floor check that runs before a minikube profile is changed: before
-# a full overlay apply, so that an older release never reaches the cluster, and
-# before a database reset, so that a refused release leaves the data intact.
+# full-setup.sh pulls published images, so that a refused release does not
+# replace those the profile has; before a full overlay apply, so that an older
+# release never reaches the cluster; and before a database reset, so that a
+# refused release leaves the data intact.
 # Used by full-setup.sh, make minikube-deploy-all and make minikube-db-reset.
 #
 # --before apply (default): the guard judges the recorded floor, or the database
 # when none is recorded. It continues unchecked when the cluster does not show
 # the floor, or when none is recorded and the database cannot be read.
 # --before database-reset: only a recorded floor counts, because the reset
-# removes the schema the guard would otherwise look at. It never continues
-# unchecked: a floor that cannot be read or used stops it before the wipe.
+# removes the schema the guard would otherwise look at. A setup that will reset
+# the database uses it before its pull as well. It never continues unchecked: a
+# floor that cannot be read or used stops it before the wipe.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -31,9 +34,11 @@ while [ "$#" -gt 0 ]; do
   shift 2
 done
 # Local builds exist only in the profile's daemon, ghcr images in the registry.
+# pre-gate-sync.sh puts its own builds into the daemon under the ghcr refs, and
+# sets CONTROL_API_IMAGE_LABEL_SOURCE=docker so that those are judged.
 case "$IMAGE_SOURCE" in
   local) label_source=docker ;;
-  ghcr) label_source=registry ;;
+  ghcr) label_source="${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" ;;
   *)
     printf "[release-floor] ERROR: --image-source must be local or ghcr, got '%s'\n" \
       "$IMAGE_SOURCE" >&2
