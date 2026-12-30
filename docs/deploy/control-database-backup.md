@@ -365,23 +365,25 @@ volume](#go-back-to-the-old-volume).
    help, begin step 2 again from its first block.
 
 3. Restore the roles first, then the database. The first block refuses a volume that
-   has any tables. One error is expected from the roles, because the superuser already
-   exists: the block leaves that one out and shows every other. `OK` needs the line
-   `roles-complete`, which comes only after the last role. Paste the block alone, with
-   its outer braces, as in step 2:
+   has any tables. It labels an empty one with `clerum.io/seen-empty`: the block that
+   deletes a kept volume needs that. One error is expected from the roles, because the
+   superuser already exists: the block leaves that one out and shows every other. `OK`
+   needs the line `roles-complete`, which comes only after the last role. Paste the block
+   alone, with its outer braces, as in step 2:
 
    ```bash
    {
-     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     : "${KCTX:?}" "${NS:?}"
      ROLES_RESTORED=no
      ERRORS=
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
-     if [ -n "$PV" ] && [ "$TABLES" = 0 ]; then
+     if [ -n "$PV" ] && [ "$TABLES" = 0 ] &&
+       kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite; then
        ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
        ERRORS=$({ cat "$BACKUP/roles.sql"; printf '\n\\warn roles-complete\n'; } |
          pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
-         sed 's/^psql:<stdin>:[0-9]*: //' |
+         sed 's/^psql:[^ ]* //' |
          grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
        [ "$ERRORS" = roles-complete ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
      fi
@@ -392,9 +394,14 @@ volume](#go-back-to-the-old-volume).
 
    Go on only after `OK`. After `STOP`, repair what the errors name and run the block
    again. If it stops because there are tables or other roles, or no database at all, the
-   volume is not empty: it has what a try before this one left, or it is the old one.
-   Give Postgres an empty volume again, with step 2 from its first block, and repeat this
-   step. Every volume is kept. If you cannot repair it, [go back to the old
+   volume is not empty. Look at its name in the line:
+   - It is the old volume, or a try before this one has used it: give Postgres an empty
+     volume again, with step 2 from its first block, and repeat this step.
+   - It is a new volume that no try has used: it is the old directory under another name.
+     Do not begin step 2 again. Go on as after `SAME PLACE` in step 2, and never delete a
+     volume of this claim.
+
+   Every volume is kept. If you cannot repair it, [go back to the old
    volume](#go-back-to-the-old-volume).
 
    The dump creates the database with its grants and settings. This block does
@@ -637,8 +644,13 @@ so let the cluster delete both. **This cannot be undone.** Do it for each volume
 the list in [Go back to the old volume](#go-back-to-the-old-volume) shows as
 `Released`, and only when you are sure that you do not need it any more.
 
-Run the last block of step 2 again first, in the same terminal: without its `OK` the
-block below does nothing. Then set the name:
+**Some storage gives every claim the same directory.** Deleting the volume that is left
+over then deletes the database that you use. The block below refuses this: it needs the
+`OK` of the last block of step 2, so run that one again first, in the same terminal. It
+also needs the label from step 3 on the newer one of the two volumes, and says `never
+seen empty` without it. Only when your storage provider shows that the two are different
+places, put the label on yourself, with `kubectl --context "$KCTX" label pv`, and run the
+block again.
 
 ```bash
 DELETE_PV='<name of the volume to delete>'
@@ -646,18 +658,18 @@ DELETE_PV='<name of the volume to delete>'
 
 ```bash
 {
-  : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${DELETE_PV:?set it first}"
+  : "${KCTX:?}" "${NS:?}" "${DELETE_PV:?set it first}"
   PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
-  FOUND=$(kubectl --context "$KCTX" get pv "$DELETE_PV" \
-    -o jsonpath='{.status.phase} {.spec.claimRef.namespace}/{.spec.claimRef.name}')
-  kubectl --context "$KCTX" get pv "$DELETE_PV" \
-    -o jsonpath='Its disk: {.spec.csi.volumeHandle}{.spec.hostPath.path}{.spec.local.path}{"\n"}'
-  if [ "$OWN_PLACE" = "yes $KCTX/$NS/$PV" ] && [ "$FOUND" = "Released $NS/control-postgres-data" ]; then
-    kubectl --context "$KCTX" patch pv "$DELETE_PV" \
-      -p '{"spec": {"persistentVolumeReclaimPolicy": "Delete"}}'
-  else
-    echo "STOP: nothing was changed. Volume: '$FOUND', own place: $OWN_PLACE"
-  fi
+  kubectl --context "$KCTX" get pv "$PV" "$DELETE_PV" -o json | ruby -rjson -e '
+    used, old = JSON.parse(STDIN.read)["items"]
+    puts "Its disk: #{old["spec"].slice("csi", "hostPath", "local", "nfs")}"
+    claim = old["spec"]["claimRef"].values_at("namespace", "name")
+    abort("not a Released volume of this claim") if [old["status"]["phase"], *claim] != ["Released", ARGV[0], "control-postgres-data"]
+    newer = [used, old].map { |v| v["metadata"] }.max_by { |m| m["creationTimestamp"] }
+    abort("never seen empty: #{newer["name"]}") if newer.dig("labels", "clerum.io/seen-empty") != "yes"
+  ' "$NS" && [ "$OWN_PLACE" = "yes $KCTX/$NS/$PV" ] &&
+    kubectl --context "$KCTX" patch pv "$DELETE_PV" -p '{"spec": {"persistentVolumeReclaimPolicy": "Delete"}}' ||
+    echo "STOP: nothing was changed. Own place: $OWN_PLACE"
 }
 ```
 
