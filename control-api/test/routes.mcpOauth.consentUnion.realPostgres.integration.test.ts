@@ -84,7 +84,7 @@ function databaseUrl(baseUrl: string, database: string): string {
 const PERSONAL = 'personal-drive'
 const SHARED = 'shared-drive'
 const CLIENT = 'google-drive'
-const SECRET = 'google-creds'
+const SECRET_NAME = 'google-creds'
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 
 /** `ctx` enables both servers and `ctx-other` none. */
@@ -155,8 +155,8 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
           oauth: {
             id: CLIENT,
             provider: 'google',
-            clientIdRef: { name: SECRET, key: 'client-id' },
-            clientSecretRef: { name: SECRET, key: 'client-secret' },
+            clientIdRef: { name: SECRET_NAME, key: 'client-id' },
+            clientSecretRef: { name: SECRET_NAME, key: 'client-secret' },
             scopes: ['https://www.googleapis.com/auth/drive.readonly'],
             grantScope,
           },
@@ -166,7 +166,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       if (name === PERSONAL) personalServer = server
     }
     kube.put('secrets', config.mcpServersNamespace, {
-      metadata: { name: SECRET, namespace: config.mcpServersNamespace },
+      metadata: { name: SECRET_NAME, namespace: config.mcpServersNamespace },
       data: {
         'client-id': Buffer.from('GOOGLE_CLIENT_ID').toString('base64'),
         'client-secret': Buffer.from('GOOGLE_CLIENT_SECRET').toString('base64'),
@@ -411,7 +411,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
         expect(await ask()).toEqual({ status: 500, error: 'Internal Server Error' })
       }
       kube.resetAnswers()
-      kube.answerReadOf('secrets', SECRET, fails(status))
+      kube.answerReadOf('secrets', SECRET_NAME, fails(status))
       for (const ask of [url, callback]) {
         expect(await ask()).toEqual({ status: 500, error: 'Internal Server Error' })
       }
@@ -429,7 +429,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
         expect(await ask()).toEqual({ status: 404, error: 'server_not_found' })
       }
       kube.resetAnswers()
-      kube.answerReadOf('secrets', SECRET, fails(404))
+      kube.answerReadOf('secrets', SECRET_NAME, fails(404))
       for (const ask of [url, callback]) {
         expect(await ask()).toEqual({ status: 503, error: 'integration_not_configured' })
       }
@@ -517,7 +517,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
     it('fails with 500 once the Secret is past its deadline, for the URL and the callback', async () => {
       const { userId } = await seedUser({ agents: ['agent'] })
       const callback = await pendingCallback(userId, 'personal')
-      kube.answerReadOf('secrets', SECRET, neverAnswers)
+      kube.answerReadOf('secrets', SECRET_NAME, neverAnswers)
       await Promise.all([() => mint(userId, 'personal'), callback].map(expectFailsAtTheDeadline))
       await expectNothingConnected()
     }, 30_000)
