@@ -94,8 +94,10 @@ import {
 import {
   type GfsWatchClient,
   type GfsWatchClientDeps,
+  type GfsWatchSessionVerdict,
   createGfsWatchClient,
 } from './gfs/watchClient.js'
+import { bindingOf } from './gfs/watchProtocol.js'
 import {
   ApiError,
   type SessionSend,
@@ -1240,14 +1242,9 @@ export class AppService {
     this.gfsWatch = createGfsWatchClient({
       ...options.gfsWatch,
       baseUrl: () => config.externalRestApiBaseUrl,
+      sendWithSession: request => this.sendWithSession(request),
       readHopDepth: () => this.gfsTransientTeamHopDepth,
-      onSessionExpiredVerdict: () =>
-        this.confirmCommittedSessionWithMe().catch(error => {
-          console.warn(
-            '[AppService] Could not check the session after the GFS watch expired:',
-            error
-          )
-        }),
+      checkSession: () => this.confirmCommittedSessionWithMe(),
     })
   }
 
@@ -1257,11 +1254,14 @@ export class AppService {
 
   /**
    * Every writer installs a token while its own environment is the active one, so the environment
-   * is recorded here and no writer can leave it out.
+   * is recorded here and no writer can leave it out. The GFS watch learns of the change here for
+   * the same reason. It may open its stream at once, so it is told last.
    */
   private set sessionToken(value: string | null) {
+    const changed = value !== this.sessionTokenValue
     this.sessionTokenValue = value
     this.sessionEnvironment = value === null ? null : activeSessionEnvironment()
+    if (changed) this.gfsWatch.onSession(value === null ? null : { binding: bindingOf(value) })
   }
 
   /** V1, the session generation. */
@@ -1585,9 +1585,7 @@ export class AppService {
       if (released) return
       released = true
       this.gfsTransientTeamHopDepth = Math.max(0, this.gfsTransientTeamHopDepth - 1)
-      // A hop that does not restore the original team commits its token without
-      // publishing it; the watch learns it here, once the last hop is released.
-      this.gfsWatch.onHopRelease(this.sessionToken)
+      this.gfsWatch.onHopRelease()
     }
   }
 
@@ -1779,9 +1777,8 @@ export class AppService {
                 }
               }
             }
-            if (restoredOriginalTeam && this.sessionToken) {
-              this.gfsWatch.onSessionToken(this.sessionToken)
-            } else if (
+            if (
+              !restoredOriginalTeam &&
               shouldRestore &&
               hopSessionToken &&
               this.sessionToken === hopSessionToken &&
@@ -1789,12 +1786,10 @@ export class AppService {
               String(this.me.teamId || '').trim() !== originalTeamId
             ) {
               // A failed restore leaves the hop team as the actual committed
-              // session. Publish it as a new session before releasing the owner,
-              // then rebind session-scoped consumers to the token that remains.
+              // session. Mark it as a new session before releasing the owner.
               this.sessionGeneration += 1
               // The wake cache belongs to the outgoing team's session.
               this.resetWakeCache()
-              this.gfsWatch.onSessionToken(this.sessionToken)
             }
             if (restoreFailed && !operationFailed) throw restoreFailure
           }
@@ -2355,13 +2350,12 @@ export class AppService {
 
   private clearAuthenticatedSessionState(): void {
     this.sessionGeneration += 1
-    this.gfsWatch.onSessionToken(null)
+    this.sessionToken = null
     this.gfsAuthEpoch += 1
     this.gfsDispatchBlocked = true
     this.gfsScopeIdentity = null
     this.resetWakeCache()
     this.stopAllStreams()
-    this.sessionToken = null
     this.me = null
     this.clearEffectiveRuntimeRpcEndpoint()
     this.profileUiBaseUrlCache = null
@@ -2431,22 +2425,27 @@ export class AppService {
    * Asks `/me` whether the committed session is still valid after another call
    * answered 401. A 401, 403 or 410 from `/me` ends the session (any 401 body:
    * see `isSessionEndedByMe`); any other failure gives no verdict and leaves it
-   * in place.
+   * in place. `ended` is answered only once the session is gone from this app.
    */
-  private async confirmCommittedSessionWithMe(): Promise<void> {
-    if (!this.sessionToken) return
+  private async confirmCommittedSessionWithMe(): Promise<GfsWatchSessionVerdict> {
+    if (!this.sessionToken) return 'ended'
     let presentedToken = ''
     try {
       await this.sendWithSession(token => {
         presentedToken = token
         return this.authClient.getMe(token)
       })
+      return 'alive'
     } catch (error) {
       if (!AppService.isSessionEndedByMe(error)) {
         console.warn('[AppService] Session check returned no verdict:', error)
-        return
+        return 'inconclusive'
       }
-      await this.withNativeAuthEnvironmentCommit(() => this.endSessionRejectedByMe(presentedToken))
+      return this.withNativeAuthEnvironmentCommit(async () => {
+        await this.endSessionRejectedByMe(presentedToken)
+        // Still there: a login in progress decides, or another token replaced the rejected one.
+        return this.sessionToken === null ? 'ended' : 'inconclusive'
+      })
     }
   }
 
@@ -2685,7 +2684,6 @@ export class AppService {
         })
         this.me = restoredMe
         this.savedSessionRestoreAttemptedEnvKey = environmentKey
-        this.gfsWatch.onSessionToken(token)
         this.accessCatalog = null
         this.teamDirectoryCache = null
         this.workflowTeamByKey.clear()
@@ -2815,9 +2813,9 @@ export class AppService {
       // A login over a live session replaces it without a logout, so nothing
       // else retires the outgoing user's embed, refresh loop or in-flight open.
       if (hadAuthenticatedScope) this.invalidateSandboxUiSession()
-      this.sessionToken = result.token
+      // The principal first: the GFS watch opens its stream as soon as the token is installed.
       this.me = result.me
-      this.gfsWatch.onSessionToken(result.token)
+      this.sessionToken = result.token
       await this.bindCurrentChatStore(result.me.id)
       this.accessCatalog = null
       this.teamDirectoryCache = null
@@ -5456,7 +5454,6 @@ export class AppService {
             throw error
           }
           this.activateGfsAuthScope()
-          this.gfsWatch.onSessionToken(this.sessionToken)
           this.stopAllStreams()
           // Grants are keyed by userId, not by team, so they carry over — but every
           // cached org/agents/contexts answer is now about the wrong team. Drop the

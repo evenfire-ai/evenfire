@@ -1,28 +1,30 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { randomUUID } from 'node:crypto'
 import { FakeOwner } from '../../testSupport/gfsWatch/fakeOwner.js'
 import type { Decision } from '../../testSupport/gfsWatch/fakeWatchServer.js'
 import { type MConn, MemoryWatch } from '../../testSupport/gfsWatch/memoryWatch.js'
-import {
-  USER_A,
-  USER_B,
-  key,
-  signV1SessionToken,
-} from '../../testSupport/gfsWatch/sessionTokens.js'
+import { USER_A, USER_B, key } from '../../testSupport/gfsWatch/sessionTokens.js'
 import {
   VirtualClock,
   type VirtualTimer,
   seededRandom,
 } from '../../testSupport/gfsWatch/virtualClock.js'
-import { type GfsWatchClient, createGfsWatchClient } from './watchClient.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import {
+  type GfsWatchClient,
+  type GfsWatchSessionVerdict,
+  createGfsWatchClient,
+} from './watchClient.js'
+import { bindingChanged, bindingOf } from './watchProtocol.js'
 
 /**
  * Model-based oracle of the main-process watch client.
  *
  * `fc.commands` drives the events main receives (renderer lists and owner
- * lifecycle, token publications with and without `stopAllStreams` in the same
- * tick, team hops, environment switches, every answer of the GET and the PUT,
- * every frame, timers), and `fc.scheduler()` decides the order in which
+ * lifecycle, sign-ins, renewals and sign-outs with and without `stopAllStreams`
+ * in the same tick, team hops, environment switches, every answer of the GET and
+ * the PUT, every answer to a session check, every frame, timers), and `fc.scheduler()` decides the order in which
  * responses and frames reach the client. The client is the real one, with the
  * real `requestJson` and stream reader; only the network is in memory.
  *
@@ -39,6 +41,15 @@ const KEYS = [key('file', 1), key('file', 2), key('dir', 3), key('dir', 4), key(
 const RUNS = Number(process.env.GFS_WATCH_MODEL_RUNS ?? 300)
 // Fixed by default so CI explores the same sequences; override to search further.
 const SEED = Number(process.env.GFS_WATCH_MODEL_SEED ?? 20261113)
+
+type Check = {
+  token: string | null
+  at: number
+  answered: boolean
+  delivered: boolean
+  resolve: (verdict: GfsWatchSessionVerdict) => void
+  reject: (error: Error) => void
+}
 
 type RefOwner = { id: number; regOrder: number | null; doc: string | null; keys: string[] }
 
@@ -65,9 +76,13 @@ class System {
     regCounter: 0,
     token: null as string | null,
     user: null as string | null,
-    generation: 0,
-    appToken: null as string | null,
-    authGen: 1,
+    sid: '',
+    sv: 1,
+    /**
+     * The last refusal of the current token, until an answer or a new token lifts it. A PUT whose
+     * link closed while the client was reading its answer was never refused for the client.
+     */
+    refused: null as { token: string; dropped: () => boolean } | null,
     hop: 0,
     env: false,
     /** The open's 400 reached the current GET and the merge has not changed since. */
@@ -82,6 +97,12 @@ class System {
   events: Array<{ type: string; keys?: string[]; g: number | undefined }> = []
   /** Index in `events` where the current link's ready started emitting. */
   readyMark = new Map<number, number>()
+  /** Every session check the client asked the app for. */
+  checks: Check[] = []
+  /** The door to the token makes its callers wait. */
+  doorHeld = false
+  /** `sessionExpired` that some window had to receive. */
+  expectedExpiries = 0
   private nextOwnerId = 1
   private opaque = 0
 
@@ -97,13 +118,44 @@ class System {
       random: seededRandom(seed),
       log: { warn: () => {}, error: () => {} },
       readHopDepth: () => this.ref.hop,
-      onSessionExpiredVerdict: () => {},
+      sendWithSession: async request => {
+        if (this.doorHeld) await this.s.schedule(Promise.resolve(), 'door')
+        if (this.ref.token === null) throw new Error('Not authenticated')
+        return request(this.ref.token)
+      },
+      checkSession: () =>
+        new Promise((resolve, reject) => {
+          const { token } = this.ref
+          this.checks.push({
+            token,
+            at: this.clock.elapsed,
+            answered: false,
+            delivered: false,
+            resolve,
+            reject,
+          })
+        }),
     })
+    const network = this.net.fetch
+    this.net.fetch = (input, init) => {
+      const token = new Headers(init?.headers).get('authorization')?.replace(/^Bearer /, '') ?? null
+      if (token !== this.ref.token) this.violations.push('I47: a request without the current token')
+      const { refused } = this.ref
+      if (refused && token === refused.token && !refused.dropped())
+        this.violations.push('I47: a refused token presented again before any answer')
+      return network(input, init)
+    }
     this.net.onDeliver = d => {
       if (d.kind === 'get' && d.status === 400 && d.rec === this.net.gets.at(-1))
         this.ref.empty = true
       if (d.kind === 'put' && d.status === 400)
         this.ref.poison = { connId: d.rec.connId, keys: new Set(d.rec.keys) }
+      const refused =
+        d.status === 401 || / (403 desktop_user|426 |409 session)/.test(this.net.lastDelivered)
+      if (refused && d.rec.token === this.ref.token) {
+        const { token, signal } = d.rec
+        this.ref.refused = { token, dropped: () => d.kind === 'put' && signal.aborted }
+      }
       const retryable =
         d.status === 'network' ||
         d.status === 404 ||
@@ -137,7 +189,6 @@ class System {
     const o = new FakeOwner(this.nextOwnerId++)
     const send = o.send.bind(o)
     o.send = ev => {
-      if (ev.type === 'sessionExpired') this.checkExpiry()
       this.recordEvent(ev)
       send(ev)
     }
@@ -145,8 +196,6 @@ class System {
     return o
   }
 
-  /** Expiries for an older token that the spec accepts: a retired user (F-28, MC-M6). */
-  retiredOldExpiry = 0
   expiries = 0
   private lastDeliveredEvent: unknown = null
 
@@ -158,6 +207,7 @@ class System {
   private recordEvent(ev: { type: string; keys?: string[] }): void {
     if (ev === this.lastDeliveredEvent) return
     this.lastDeliveredEvent = ev
+    if (ev.type === 'sessionExpired') this.expiries += 1
     const link = this.client.inspect().link as { kind: string; g?: number }
     const g = link.kind === 'Ready' ? link.g : undefined
     if (g !== undefined && !this.readyMark.has(g)) {
@@ -172,52 +222,62 @@ class System {
     this.events.push({ type: ev.type, keys: ev.keys, g })
   }
 
-  /**
-   * A purge only for the current session, never for an older token. The one
-   * accepted exception is the 403 `desktop_user_retired` row, which has no
-   * newer-session gate: the user itself is retired, whatever the token.
-   */
-  private checkExpiry(): void {
-    this.expiries += 1
-    const latch = this.client.inspect().latch
-    if (!latch || latch.deferred) this.violations.push('sessionExpired without an active latch')
-    else if (latch.generation < this.ref.generation) {
-      if (/ 403 desktop_user_retired$/.test(this.net.lastDelivered)) this.retiredOldExpiry += 1
-      else this.violations.push(`sessionExpired for an older token after ${this.net.lastDelivered}`)
-    }
+  /** Answers the oldest open check as the app does: `ended` once the session is gone from it. */
+  answerCheck(verdict: GfsWatchSessionVerdict | 'throws'): void {
+    const check = this.checks.find(c => !c.answered)
+    if (!check) return
+    check.answered = true
+    let answer = verdict
+    if (verdict === 'ended' && this.ref.token !== null && this.ref.token !== check.token)
+      answer = 'inconclusive'
+    if (answer === 'ended') this.install(null, null)
+    void this.s.schedule(Promise.resolve(), `check ${answer}`).then(() => {
+      check.delivered = true
+      if (answer === 'throws') return check.reject(new Error('check failed'))
+      if (answer === 'alive' && this.ref.token === check.token) this.ref.refused = null
+      check.resolve(answer)
+    })
   }
 
   // ── events ──
   publish(
-    kind: 'refresh' | 'otherGen' | 'otherUser' | 'logout' | 'opaque' | 'login',
+    kind: 'renew' | 'otherVersion' | 'otherUser' | 'logout' | 'opaque' | 'login',
     withStop: boolean
   ): void {
-    let token: string | null
     let user = this.ref.user
-    if (kind === 'logout') {
-      token = null
-      user = null
-    } else if (kind === 'opaque') {
-      token = `opaque-${++this.opaque}`
-      user = null
-    } else {
+    if (kind === 'logout') this.install(null, null)
+    else if (kind === 'opaque') this.install(`opaque-${++this.opaque}`, null)
+    else {
       if (kind === 'otherUser' || user === null) user = user === USER_A ? USER_B : USER_A
-      if (kind === 'otherGen') this.ref.authGen += 1
-      token = signV1SessionToken({ userId: user, authGeneration: this.ref.authGen })
+      if (kind === 'otherVersion') this.ref.sv += 1
+      if (kind !== 'renew' && kind !== 'otherVersion') this.ref.sid = randomUUID()
+      this.install(this.token(user), user)
     }
-    this.applyRefToken(token, user)
-    this.ref.appToken = token
-    this.client.onSessionToken(token)
     if (withStop) this.client.onStopAllStreams()
     this.syncRefFuse()
   }
 
-  private applyRefToken(token: string | null, user: string | null): void {
-    if (token !== this.ref.token) this.ref.generation += 1
+  private token(userId: string): string {
+    const { sid, sv } = this.ref
+    return testSessionToken('model', { userId, sid, sv, jti: randomUUID() })
+  }
+
+  /** The app's session token setter: it reports every change, and only a change. */
+  private install(token: string | null, user: string | null): void {
+    if (token === this.ref.token) return
     const userChanged = this.ref.user === null || user === null || this.ref.user !== user
+    const same = !bindingChanged(bindingOf(this.ref.token), bindingOf(token))
     this.ref.token = token
     this.ref.user = user
+    this.ref.refused = null
     if (token === null || userChanged) this.clearRefLists()
+    const { link, stop } = this.client.inspect()
+    // However it ends: a session that ends with the watch stopped is told once.
+    const heard = [...this.ref.owners.values()].some(o => o.regOrder !== null && o.doc !== null)
+    if (token === null && stop && heard) this.expectedExpiries += 1
+    this.client.onSession(token === null ? null : { binding: bindingOf(token) })
+    if (same && link.kind !== 'Idle' && this.client.inspect().link !== link)
+      this.violations.push(`I48: a renewal replaced a link in ${link.kind}`)
   }
 
   private clearRefLists(): void {
@@ -273,24 +333,17 @@ class System {
     this.syncRefFuse()
   }
 
-  hop(enter: boolean, commitUnpublished: boolean): void {
+  hop(enter: boolean, exchange: boolean): void {
     if (enter) {
       this.ref.hop += 1
       this.client.onHopEnter()
-      if (commitUnpublished && this.ref.user) {
-        // A hop without restore commits its own token without publishing it.
-        this.ref.appToken = signV1SessionToken({
-          userId: this.ref.user,
-          authGeneration: this.ref.authGen,
-        })
-      }
+      // The exchange installs another token of the same session.
+      if (exchange && this.ref.user) this.install(this.token(this.ref.user), this.ref.user)
       return
     }
     if (this.ref.hop === 0) return
     this.ref.hop -= 1
-    if (this.ref.hop === 0 && this.ref.appToken !== this.ref.token)
-      this.applyRefToken(this.ref.appToken, this.ref.user)
-    this.client.onHopRelease(this.ref.appToken)
+    this.client.onHopRelease()
     this.syncRefFuse()
   }
 
@@ -302,17 +355,15 @@ class System {
       if (!this.ref.env) return
       this.ref.env = false
       if (changed) {
-        // The client drops the old environment's session: a new one must be published.
-        this.applyRefToken(null, null)
-        this.ref.appToken = null
-        this.clearRefLists()
+        // The app ends the old environment's session before the switch does.
+        this.install(null, null)
       }
       this.client.onEnvSwitchEnd(changed)
       this.syncRefFuse()
     }
   }
 
-  /** `progress` fires only timers that move a waiting state forward (backoff, deferred, PUT retry). */
+  /** `progress` fires only timers that move a waiting state forward (backoff, deferred, PUT retry, recheck). */
   fireNext(kind: string): void {
     const s = this.client.inspect()
     const link = s.link as { kind: string; timer?: unknown }
@@ -320,6 +371,7 @@ class System {
       link.kind === 'Backoff' ? link.timer : null,
       s.deferredTimer,
       s.put?.retryTimer ?? null,
+      s.stop?.timer ?? null,
     ]
     const t = this.clock.pending().find(x => kind === 'any' || progress.includes(x))
     if (t) this.clock.fire(t)
@@ -349,6 +401,9 @@ class System {
     if (link.kind === 'Ready' && !this.net.conns.some(c => c.connId === link.connId && c.alive)) {
       v('I32: Ready with a dead stream')
     }
+    // A ready while every window was reloading reached nobody: later events are not its batch.
+    if (link.kind === 'Ready' && !this.readyMark.has(link.g!))
+      this.readyMark.set(link.g!, this.events.length)
     if (link.kind === 'Opening' && !this.clock.isPending((link as { tOpen?: unknown }).tOpen))
       v('I32: Opening without tOpen')
     // A retryable failure keeps the PUT in retry on its link, if nothing reached the client after it.
@@ -363,8 +418,18 @@ class System {
     ) {
       v(`I34: retryable PUT failure left ${s.put ? `phase ${s.put.phase}` : 'no PUT'}`)
     }
-    if (s.session && s.session.generation !== this.ref.generation)
-      v(`I29: generation ${s.session.generation} ≠ ${this.ref.generation}`)
+    if ((s.session === null) !== (this.ref.token === null)) v('I29: session ≠ app session')
+    if (JSON.stringify(s.session?.binding ?? null) !== JSON.stringify(bindingOf(this.ref.token)))
+      v('I29: binding ≠ app binding')
+    if (this.expiries !== this.expectedExpiries)
+      v(`I46: ${this.expiries} sessionExpired for ${this.expectedExpiries} ended sessions`)
+    if (s.stop) {
+      const waiting =
+        s.stop.deferred || this.clock.isPending(s.stop.timer) || this.checks.some(c => !c.delivered)
+      if (!waiting) v('I46: stopped with nothing to lift it')
+      if (s.stop.deferred && this.ref.hop === 0) v('I46: deferred without a hop')
+      if (link.kind !== 'Idle') v('I46: a link under a stop')
+    }
     if (s.deferredTimer !== null && !this.clock.isPending(s.deferredTimer))
       v('I38: deferredTimer handle not pending')
     const sentSet = new Set(s.sent)
@@ -376,15 +441,13 @@ class System {
     const s = this.client.inspect()
     const v = (m: string) => this.violations.push(`rest: ${m}`)
     const link = s.link as Record<string, unknown> & { kind: string }
-    // MC-M6 (F-28): after a retired terminal on an older generation the latch
-    // does not block, and nothing calls ensureOpen until the next event.
-    const retiredIdle = this.retiredOldExpiry > 0 && s.latch !== null && link.kind === 'Idle'
-    const blocked =
-      retiredIdle ||
-      !s.session?.token ||
-      s.envSwitching ||
-      (s.latch !== null && s.latch.generation >= s.session.generation) ||
-      (s.unsupportedGeneration !== null && s.unsupportedGeneration >= s.session.generation)
+    const blocked = s.session === null || s.envSwitching
+    if (s.stop) v('I46: still stopped with a live session')
+    for (const { token, at } of this.checks) {
+      // A millisecond short, for the rounding of the virtual clock's fractions.
+      const near = this.checks.filter(c => c.token === token && c.at >= at && c.at < at + 29_999)
+      if (near.length > 4) v(`cost: ${near.length} checks of one token in 30 s`)
+    }
     if (!blocked) {
       if (link.kind === 'Idle') v('I45: Idle with a session')
       if (link.kind === 'Backoff' && !this.clock.isPending(link.timer))
@@ -394,8 +457,6 @@ class System {
       if (link.kind === 'Ready' && !this.clock.isPending(link.watchdog))
         v('I45: Ready without watchdog')
     }
-    if (this.ref.hop === 0 && (s.session?.token ?? null) !== this.ref.appToken)
-      v('I41: session token ≠ app token')
     const expectedSent = this.expectedSent()
     if (JSON.stringify(s.sent) !== JSON.stringify(expectedSent))
       v(`I27: sent ${JSON.stringify(s.sent)} ≠ ${JSON.stringify(expectedSent)}`)
@@ -449,6 +510,11 @@ class System {
       await flush()
       if (this.s.count() > 0) {
         await this.s.waitAll()
+        continue
+      }
+      this.doorHeld = false
+      if (this.checks.some(c => !c.answered)) {
+        this.answerCheck('alive')
         continue
       }
       const g = this.net.pendingGets()[0]
@@ -632,10 +698,10 @@ const baseCommands = [
     .map(([o, e]) => cmd(`owner(${o},${e})`, s => s.ownerEvent(o, e))),
   fc
     .tuple(
-      fc.constantFrom<'refresh' | 'otherGen' | 'otherUser' | 'logout' | 'opaque' | 'login'>(
-        'refresh',
-        'refresh',
-        'otherGen',
+      fc.constantFrom<'renew' | 'otherVersion' | 'otherUser' | 'logout' | 'opaque' | 'login'>(
+        'renew',
+        'renew',
+        'otherVersion',
         'otherUser',
         'logout',
         'opaque',
@@ -647,7 +713,7 @@ const baseCommands = [
   fc
     .tuple(fc.boolean(), fc.boolean())
     .map(([enter, commit]) =>
-      cmd(`hop(${enter ? 'enter' : 'release'}${commit ? ',commit' : ''})`, s =>
+      cmd(`hop(${enter ? 'enter' : 'release'}${commit ? ',exchange' : ''})`, s =>
         s.hop(enter, commit)
       )
     ),
@@ -788,14 +854,14 @@ const baseCommands = [
   fc
     .constantFrom('progress', 'progress', 'progress', 'any')
     .map(k => cmd(`fire(${k})`, s => s.fireNext(k))),
-  // The race behind every newer-session gate: the app refreshes the token
+  // The race behind every newer-token gate: the app renews the token
   // (same binding) while an answer or frame for the old one is on its way.
   fc.constantFrom('closingExpired', 'get401', 'put401', 'get426', 'put409').map(k =>
-    cmd(`race(refresh,${k})`, s => {
+    cmd(`race(renew,${k})`, s => {
       const g = s.net.pendingGets()[0]
       const p = s.net.pendingPuts()[0]
       const c = s.currentConn()
-      s.publish('refresh', false)
+      s.publish('renew', false)
       if (k === 'closingExpired' && c)
         s.net.frame(c, { type: 'stream.closing', reason: 'session_expired' })
       if (k === 'get401' && g) s.net.answerGet(g, { status: 401, code: 'session_invalid' })
@@ -803,6 +869,25 @@ const baseCommands = [
       if (k === 'put401' && p) s.net.answerPut(p, { status: 401, code: 'session_invalid' })
       if (k === 'put409' && p)
         s.net.answerPut(p, { status: 409, code: 'session_contract_unsupported' })
+    })
+  ),
+  fc
+    .constantFrom<
+      GfsWatchSessionVerdict | 'throws'
+    >('alive', 'alive', 'ended', 'inconclusive', 'inconclusive', 'throws')
+    .map(verdict => cmd(`answerCheck(${verdict})`, s => s.answerCheck(verdict))),
+  fc.boolean().map(held => cmd(`door(${held ? 'held' : 'free'})`, s => void (s.doorHeld = held))),
+  // A server that goes on refusing a token the app finds alive.
+  fc.constantFrom('401', '426').map(status =>
+    cmd(`refuse(${status})`, s => {
+      const g = s.net.pendingGets()[0]
+      if (!g) return s.fireNext('progress')
+      s.net.answerGet(
+        g,
+        status === '401'
+          ? { status: 401, code: 'session_invalid' }
+          : { status: 426, code: 'upgrade_required' }
+      )
     })
   ),
   fc.constant(
@@ -820,8 +905,8 @@ const coverage = {
   ready: 0,
   restReady: 0,
   expiries: 0,
+  checks: 0,
   putRuns: 0,
-  acceptedRetiredOldExpiry: 0,
 }
 afterAll(() => {
   if (process.env.GFS_WATCH_MODEL_COVERAGE) console.log(JSON.stringify(coverage))
@@ -829,7 +914,7 @@ afterAll(() => {
 // Weights, in the order of `baseCommands`: list changes, PUT answers and
 // command application are the most frequent, so that most runs contain PUT
 // episodes; one command in four leaves its deliveries in flight.
-const W = [10, 2, 2, 1, 1, 6, 8, 7, 3, 4, 2, 2]
+const W = [10, 2, 2, 1, 1, 6, 8, 7, 3, 4, 2, 4, 1, 3, 2]
 const commands = baseCommands.flatMap((c, i) =>
   Array.from({ length: W[i]! }, () =>
     fc
@@ -883,7 +968,7 @@ describe('GFS watch client: model-based oracle', () => {
             coverage.puts += sys.net.puts.length
             if (sys.net.puts.length > 0) coverage.putRuns += 1
             coverage.expiries += sys.expiries
-            coverage.acceptedRetiredOldExpiry += sys.retiredOldExpiry
+            coverage.checks += sys.checks.length
             coverage.ready += sys.net.conns.length
             coverage.cmds += [...cmds].length
             if (sys.client.inspect().link.kind === 'Ready') coverage.restReady += 1

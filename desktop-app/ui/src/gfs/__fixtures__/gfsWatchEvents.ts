@@ -112,9 +112,10 @@ export class GfsWatchEventSource {
     })
   }
 
-  /** The session the stream was opened with expired. */
+  /** The server closes the stream and the app finds out that the session ended. */
   async sessionExpired(keys: string[] = []): Promise<GfsWatchEvent[]> {
     await this.watch(keys)
+    this.harness.verdict = 'ended'
     return this.capture(async () => {
       this.harness.server.frame({ type: 'stream.closing', reason: 'session_expired' })
       await this.harness.settle()

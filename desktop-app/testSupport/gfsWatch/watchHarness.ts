@@ -1,13 +1,17 @@
+import { randomUUID } from 'node:crypto'
 import {
   type GfsWatchClient,
   type GfsWatchLogger,
+  type GfsWatchSessionVerdict,
   createGfsWatchClient,
 } from '../../src/gfs/watchClient.js'
+import { bindingOf, decodeJwtPayload } from '../../src/gfs/watchProtocol.js'
 import { requestJson } from '../../src/httpClient.js'
+import { sessionUuid, testSessionToken } from '../sessionTokens.js'
 import { currentTest } from './currentTest.js'
 import { FakeOwner } from './fakeOwner.js'
 import { FakeWatchServer } from './fakeWatchServer.js'
-import { USER_A, signV1SessionToken } from './sessionTokens.js'
+import { USER_A } from './sessionTokens.js'
 import { VirtualClock, type VirtualTimer, seededRandom } from './virtualClock.js'
 import { settle, wireLedger } from './wireLedger.js'
 
@@ -25,10 +29,15 @@ export class WatchHarness {
   client!: GfsWatchClient
   owners = new Map<number, FakeOwner>()
   hopDepth = 0
+  /** Session checks the client asked for, and what the app answers to each. */
   verdicts = 0
+  verdict: GfsWatchSessionVerdict | (() => Promise<GfsWatchSessionVerdict>) = 'alive'
+  /** What a request waits for before it gets the token. */
+  tokenGate: Promise<void> | null = null
   logs: Array<{ level: 'warn' | 'error'; message: string; meta?: Record<string, unknown> }> = []
   unhandled: unknown[] = []
   private onUnhandled = (reason: unknown) => this.unhandled.push(reason)
+  /** The session token as the app holds it: the client is told of a change, never of the token. */
   appToken: string | null = null
   /** Runs between a GET's response arriving and the client's handler seeing it. */
   beforeGetResponse: (() => void) | null = null
@@ -80,9 +89,19 @@ export class WatchHarness {
       clock: this.clock,
       random: opts.random ?? seededRandom(this.seed),
       log,
+      sendWithSession: async request => {
+        if (this.tokenGate) await this.tokenGate
+        if (this.appToken === null) throw new Error('Not authenticated')
+        return request(this.appToken)
+      },
       readHopDepth: () => this.hopDepth,
-      onSessionExpiredVerdict: () => {
+      checkSession: async () => {
         this.verdicts += 1
+        const asked = this.appToken
+        const verdict = typeof this.verdict === 'function' ? await this.verdict() : this.verdict
+        // The app answers `ended` once it has ended the session it asked about.
+        if (verdict === 'ended' && this.appToken === asked) this.install(null)
+        return verdict
       },
     })
     return this
@@ -99,23 +118,38 @@ export class WatchHarness {
     }
   }
 
-  /** A V1 token for `userId` at `authGeneration`; every call is a distinct token. */
-  token(userId = USER_A, authGeneration = 1, teamId: string | null = null): string {
-    return signV1SessionToken({ userId, authGeneration, teamId })
+  /**
+   * Another token of the session `sid` of `userId`, as a renewal issues it:
+   * every call is a distinct token, and the same user has one `sid` by default.
+   */
+  token(userId = USER_A, sv = 1, sid = sessionUuid(`watch session of ${userId}`)): string {
+    return testSessionToken('watch', { userId, sv, sid, jti: randomUUID() })
   }
 
-  /** E15 with a fresh token, as the app service publishes it. */
-  async login(userId = USER_A, authGeneration = 1, teamId: string | null = null): Promise<string> {
-    const token = this.token(userId, authGeneration, teamId)
+  /** The app's session token setter: the client learns of every change of token. */
+  install(token: string | null): void {
+    if (token === this.appToken) return
     this.appToken = token
-    this.client.onSessionToken(token)
-    await this.settle()
+    this.client.onSession(token === null ? null : { binding: bindingOf(token) })
+  }
+
+  /** A sign-in: a session of its own, also when the user is the same. */
+  async login(userId = USER_A): Promise<string> {
+    const token = this.token(userId, 1, randomUUID())
+    await this.publish(token)
+    return token
+  }
+
+  /** The session's token is replaced by a renewal: same user, `sid` and `sv`. */
+  async renew(): Promise<string> {
+    const claims = decodeJwtPayload(this.appToken)
+    const token = this.token(String(claims?.sub), Number(claims?.sv), String(claims?.sid))
+    await this.publish(token)
     return token
   }
 
   async publish(token: string | null): Promise<void> {
-    this.appToken = token
-    this.client.onSessionToken(token)
+    this.install(token)
     await this.settle()
   }
 
@@ -165,6 +199,8 @@ export class WatchHarness {
       this.server.conns.map(c => [c.alive, c.lastSeq]),
       [...this.owners.values()].map(o => o.events.length),
       this.clock.pending().length,
+      this.verdicts,
+      st.stop?.cause,
     ])
   }
 

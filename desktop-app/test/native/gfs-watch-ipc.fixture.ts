@@ -13,9 +13,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { type GfsWatchLogger, createGfsWatchClient } from '../../src/gfs/watchClient.js'
+import { bindingOf } from '../../src/gfs/watchProtocol.js'
 import { registerGfsWatchIpcHandlers } from '../../src/ipc.js'
 import { FakeWatchServer } from '../../testSupport/gfsWatch/fakeWatchServer.js'
-import { USER_A, key, signV1SessionToken } from '../../testSupport/gfsWatch/sessionTokens.js'
+import { USER_A, key } from '../../testSupport/gfsWatch/sessionTokens.js'
+import { testSessionToken } from '../../testSupport/sessionTokens.js'
 
 const PRELOAD = path.join(__dirname, '..', 'preload.js')
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
@@ -97,14 +99,16 @@ async function main() {
     warn: m => logs.push(`warn ${m}`),
     error: m => logs.push(`error ${m}`),
   }
+  const sessionToken = testSessionToken('native', { userId: USER_A })
   const client = createGfsWatchClient({
     baseUrl: () => server.baseUrl,
     log,
     readHopDepth: () => 0,
-    onSessionExpiredVerdict: () => undefined,
+    sendWithSession: request => request(sessionToken),
+    checkSession: async () => 'alive',
   })
   registerGfsWatchIpcHandlers(client)
-  client.onSessionToken(signV1SessionToken({ userId: USER_A, authGeneration: 1 }))
+  client.onSession({ binding: bindingOf(sessionToken) })
   await until('ready', () => client.inspect().link.kind === 'Ready')
 
   const sent = () => [...client.inspect().sent]

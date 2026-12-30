@@ -46,8 +46,11 @@ export function sessionUuid(name: string): string {
 export function signJwt(claims: Record<string, unknown>): string {
   const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
   const signed = `${part({ alg: 'RS256', typ: 'JWT' })}.${part(claims)}`
-  const signature = createHash('shake256', { outputLength: 256 }).update(signed)
-  return `${signed}.${signature.digest('base64url')}`
+  // Four digests and not one long one: Electron's crypto has no extendable-output hash.
+  const signature = Buffer.concat(
+    [0, 1, 2, 3].map(n => createHash('sha512').update(`${n}.${signed}`).digest())
+  )
+  return `${signed}.${signature.toString('base64url')}`
 }
 
 type MintedToken = { token: string; iat: number; exp: number }

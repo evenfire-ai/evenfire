@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import * as server from '../../../control-api/src/services/gfsWatch/keys.js'
-import { USER_A, signV1SessionToken } from '../../testSupport/gfsWatch/sessionTokens.js'
+import {
+  TEAM_1,
+  USER_A,
+  USER_B,
+  signV1SessionToken,
+} from '../../testSupport/gfsWatch/sessionTokens.js'
+import { sessionUuid, signJwt, testSessionToken } from '../../testSupport/sessionTokens.js'
 import {
   MAX_DRIVES,
   MAX_FRAME_CHARS,
@@ -123,13 +129,34 @@ describe('watch protocol helpers', () => {
     )
   })
 
-  it('bindingOf reads the V1 claims the session producer signs, and nothing else', () => {
-    const token = signV1SessionToken({
-      userId: USER_A.toUpperCase(),
-      authGeneration: 3,
-      teamId: null,
-    })
-    expect(bindingOf(token)).toEqual({ userId: USER_A, authGeneration: 3 })
+  it('bindingOf is the user, sid and sv of a session token: a renewal keeps it, another session does not', () => {
+    const token = (label: string, sid: string, sv = 1, userId = USER_A) =>
+      testSessionToken(label, { userId, sid: sessionUuid(sid), sv })
+    const binding = bindingOf(token('first', 's1'))
+    expect(binding).toEqual({ userId: USER_A, session: `${sessionUuid('s1')}:1` })
+    expect(token('renewed', 's1')).not.toBe(token('first', 's1'))
+    expect(bindingOf(token('renewed', 's1'))).toEqual(binding)
+    for (const other of [
+      token('first', 's2'),
+      token('first', 's1', 2),
+      token('first', 's1', 1, USER_B),
+    ])
+      expect(bindingChanged(binding, bindingOf(other))).toBe(true)
+    // The claims alone do not make a session token of another version.
+    const claims = decodeJwtPayload(token('first', 's1'))!
+    expect(bindingOf(signJwt({ ...claims, ver: 3 }))).toBeNull()
+    expect(bindingOf(signJwt({ ...claims, sid: undefined }))).toBeNull()
+  })
+
+  it('bindingOf takes the user and authorization generation of a V1 token, never its team', () => {
+    const v1 = (authGeneration: number, teamId: string | null, userId = USER_A) =>
+      bindingOf(signV1SessionToken({ userId, authGeneration, teamId }))
+    expect(v1(3, null, USER_A.toUpperCase())).toEqual({ userId: USER_A, session: 'v1:3' })
+    expect(v1(3, TEAM_1)).toEqual(v1(3, null))
+    expect(bindingChanged(v1(3, null), v1(4, null))).toBe(true)
+  })
+
+  it('bindingOf gives no binding to anything else', () => {
     expect(bindingOf('opaque-session-token')).toBeNull()
     expect(bindingOf(null)).toBeNull()
     expect(bindingOf('a.%%%.c')).toBeNull()
@@ -138,12 +165,12 @@ describe('watch protocol helpers', () => {
   })
 
   it('bindingChanged compares fields, and null differs from everything', () => {
-    expect(
-      bindingChanged({ userId: 'u', authGeneration: 1 }, { userId: 'u', authGeneration: 1 })
-    ).toBe(false)
-    expect(
-      bindingChanged({ userId: 'u', authGeneration: 1 }, { userId: 'u', authGeneration: 2 })
-    ).toBe(true)
+    expect(bindingChanged({ userId: 'u', session: 's:1' }, { userId: 'u', session: 's:1' })).toBe(
+      false
+    )
+    expect(bindingChanged({ userId: 'u', session: 's:1' }, { userId: 'u', session: 's:2' })).toBe(
+      true
+    )
     expect(bindingChanged(null, null)).toBe(true)
   })
 

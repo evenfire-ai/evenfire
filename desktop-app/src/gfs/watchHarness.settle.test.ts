@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
-import { AppServiceWatchHarness } from '../../testSupport/gfsWatch/appServiceHarness.js'
 import {
-  TEAM_1,
-  USER_A,
-  key,
-  signV1SessionToken,
-} from '../../testSupport/gfsWatch/sessionTokens.js'
+  AppServiceWatchHarness,
+  sessionTokenFor,
+} from '../../testSupport/gfsWatch/appServiceHarness.js'
+import { TEAM_1, USER_A, key } from '../../testSupport/gfsWatch/sessionTokens.js'
 import { WatchHarness } from '../../testSupport/gfsWatch/watchHarness.js'
 import { settle, wireLedger } from '../../testSupport/gfsWatch/wireLedger.js'
 
@@ -177,7 +175,7 @@ describe('watch harness settle() waits for I/O in flight', () => {
   it('d: a saved session restored at startup opens the watch over a late GET', async () => {
     const stub = slowWatch('firstGet')
     app = await new AppServiceWatchHarness().start()
-    const saved = signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId: TEAM_1 })
+    const saved = sessionTokenFor(USER_A, TEAM_1)
     app.service.tokenStore.getSessionToken!.mockResolvedValue(saved)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     vi.spyOn(console, 'info').mockImplementation(() => undefined)
@@ -193,7 +191,7 @@ describe('watch harness settle() waits for I/O in flight', () => {
     app = await new AppServiceWatchHarness().start()
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     vi.spyOn(console, 'info').mockImplementation(() => undefined)
-    const token = signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId: TEAM_1 })
+    const token = sessionTokenFor(USER_A, TEAM_1)
     const state = await app.login(token)
     const keys = [key('file', 1), key('dir', 2)]
     await app.subscribe(keys, state.me?.id ?? null)
@@ -205,7 +203,7 @@ describe('watch harness settle() waits for I/O in flight', () => {
   it('f: settle() throws, naming the request, when a GET never reaches the server', async () => {
     const stub = slowWatch('getNeverSent')
     watch = await new WatchHarness().start()
-    watch.client.onSessionToken(watch.token())
+    watch.install(watch.token())
     await expect(watch.settle(100)).rejects.toThrow(
       /not quiet after 100 ms.*GET \/api\/v1\/me\/gfs\/watch \(not received/
     )
@@ -220,7 +218,7 @@ describe('watch harness settle() waits for I/O in flight', () => {
   it('g: the AppService harness settle timeout names the session token only by its digest', async () => {
     const stub = slowWatch('getNeverSent')
     app = await new AppServiceWatchHarness().start()
-    const saved = signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId: TEAM_1 })
+    const saved = sessionTokenFor(USER_A, TEAM_1)
     app.service.tokenStore.getSessionToken!.mockResolvedValue(saved)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     vi.spyOn(console, 'info').mockImplementation(() => undefined)

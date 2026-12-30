@@ -1,10 +1,25 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { FakeWatchServer, type PutRec } from '../../testSupport/gfsWatch/fakeWatchServer.js'
-import { TEAM_1, TEAM_2, USER_A, USER_B, key } from '../../testSupport/gfsWatch/sessionTokens.js'
+import { MeasuredSessions } from '../../testSupport/gfsWatch/measuredSessions.js'
+import {
+  TEAM_1,
+  USER_A,
+  USER_B,
+  key,
+  signV1SessionToken,
+} from '../../testSupport/gfsWatch/sessionTokens.js'
 import type { VirtualTimer } from '../../testSupport/gfsWatch/virtualClock.js'
 import { WatchHarness } from '../../testSupport/gfsWatch/watchHarness.js'
 import { config } from '../config.js'
-import { MAX_KEYS, PUT_MAX_ATTEMPTS, T_ACK_MS, T_OPEN_MS, T_PUT_MS } from './watchProtocol.js'
+import type { GfsWatchSessionVerdict } from './watchClient.js'
+import {
+  MAX_KEYS,
+  PUT_MAX_ATTEMPTS,
+  T_ACK_MS,
+  T_OPEN_MS,
+  T_PUT_MS,
+  bindingOf,
+} from './watchProtocol.js'
 
 // Scenarios of the main-process watch client: the real client, the real
 // `fetch` and `requestJson`, a watch over real HTTP and a virtual clock.
@@ -49,11 +64,18 @@ async function start(opts: { keys?: string[] } = {}): Promise<void> {
   expect(h.linkKind()).toBe('Ready')
 }
 
+/** A session check the test answers when it wants. */
+function deferredVerdict() {
+  let answer!: (verdict: GfsWatchSessionVerdict) => void
+  const verdict = new Promise<GfsWatchSessionVerdict>(resolve => (answer = resolve))
+  return { ask: () => verdict, answer: (value: GfsWatchSessionVerdict) => answer(value) }
+}
+
 /** The link's timed exit exists for its state (I45, read as pending timers). */
 function assertTimedExit(): void {
   const s = st()
   const l = linkOf()
-  if (!s.session?.token || s.envSwitching || s.latch || s.unsupportedGeneration !== null) return
+  if (!s.session || s.envSwitching || s.stop) return
   expect(l.kind).not.toBe('Idle')
   if (l.kind === 'Backoff') expect(h.isPending(l.timer)).toBe(true)
   if (l.kind === 'Opening') expect(h.isPending(l.tOpen)).toBe(true)
@@ -640,11 +662,12 @@ describe('frames and stream end', () => {
       fetch: () => (++n === 1 ? late : new Promise<Response>(() => {})),
       clock: new (await import('../../testSupport/gfsWatch/virtualClock.js')).VirtualClock(),
       readHopDepth: () => 0,
-      onSessionExpiredVerdict: () => {},
+      sendWithSession: request => request('token'),
+      checkSession: async () => 'alive',
       log: { warn: () => {}, error: () => {} },
     })
-    client.onSessionToken(new WatchHarness().token(USER_A))
-    client.onSessionToken(new WatchHarness().token(USER_B))
+    for (const userId of [USER_A, USER_B])
+      client.onSession({ binding: bindingOf(new WatchHarness().token(userId)) })
     const before = client.inspect().link
     release(
       new Response(new ReadableStream({ cancel: () => void (cancelled = true) }), { status: 200 })
@@ -888,15 +911,14 @@ describe('PUT retries', () => {
 
     h.server.putPolicy = () => ({ kind: 'hold' })
     await h.subscribe([A, B])
-    const refreshed = h.token(USER_A, 1)
-    await h.publish(refreshed)
+    const refreshed = await h.renew()
     h.server.putPolicy = () => ({ kind: 'accept' })
     h.server.answerPut(openPut(), { kind: 'error', status: 401, code: 'session_invalid' })
     await h.settle()
     expect(puts().at(-1)!.token).toBe(refreshed)
     expect(puts().at(-1)!.seq).toBe(2)
     expect(h.owner().ofType('sessionExpired')).toEqual([])
-    expect(st().latch).toBeNull()
+    expect(st().stop).toBeNull()
   })
 
   it('T-CB39: closing the link with a PUT in flight aborts it and reopens; a subscriptions before the 202 never leaves two PUTs open', async () => {
@@ -904,7 +926,7 @@ describe('PUT retries', () => {
     h.server.putPolicy = () => ({ kind: 'hold' })
     await h.subscribe([A])
     expect(st().put?.phase).toBe('sending')
-    h.client.onSessionToken(h.token(USER_B))
+    h.install(h.token(USER_B))
     expect(st().put).toBeNull()
     expect(linkOf().kind).toBe('Opening')
     await h.settle()
@@ -1021,7 +1043,7 @@ describe('session, binding and latch', () => {
     await h.settle()
     // The old environment's token never reaches the new one.
     expect(fresh.gets).toHaveLength(0)
-    expect(st().session?.token).toBeNull()
+    expect(st().session).toBeNull()
     await h.login(USER_B)
     expect(fresh.gets).toHaveLength(1)
     expect(fresh.gets[0]!.keys).toEqual([])
@@ -1052,19 +1074,18 @@ describe('session, binding and latch', () => {
     expect(gets().at(-1)!.keys).toEqual([A])
   })
 
-  it('T-CB61/T-CB62: a new token with the same binding (refresh, team switch, hop restore) keeps the stream; another user or generation reopens', async () => {
+  it('T-CB61/T-CB62: a new token with the same binding (refresh, team switch, hop restore) keeps the stream; another user or session version reopens', async () => {
     await start({ keys: [A] })
     const access = () => h.owner().ofType('accessChanged').length
     const a0 = access()
-    for (const team of [TEAM_1, TEAM_2, null]) {
-      await h.publish(h.token(USER_A, 1, team))
+    for (let i = 0; i < 3; i++) {
+      await h.renew()
       h.client.onStopAllStreams()
       await h.settle()
     }
     expect(gets()).toHaveLength(1)
     expect(access()).toBe(a0)
-    const switched = h.token(USER_A, 1, TEAM_2)
-    await h.publish(switched)
+    const switched = await h.renew()
     h.client.onStopAllStreams()
     await h.subscribe([A, B])
     expect(puts().at(-1)!.token).toBe(switched)
@@ -1085,15 +1106,16 @@ describe('session, binding and latch', () => {
   it('T-CB54: the open error rows are chosen by code; a response for a link replaced in the same tick is dropped', async () => {
     h = await new WatchHarness().start()
     h.server.getPolicy = () => ({ kind: 'error', status: 403, code: 'desktop_user_retired' })
+    h.verdict = 'inconclusive'
     await h.login()
-    expect(st().latch).not.toBeNull()
+    expect(st().stop).toMatchObject({ cause: 'unauthorized' })
     expect(linkOf().kind).toBe('Idle')
     await h.stop()
 
     h = await new WatchHarness().start()
     h.server.getPolicy = () => ({ kind: 'error', status: 403 })
     await h.login()
-    expect(st().latch).toBeNull()
+    expect(st().stop).toBeNull()
     expect(backoffMs()).toBeGreaterThanOrEqual(60_000)
     await h.stop()
 
@@ -1112,10 +1134,10 @@ describe('session, binding and latch', () => {
     h = await new WatchHarness().start()
     h.server.getPolicy = rec =>
       rec.n === 1 ? { kind: 'error', status: 403, code: 'desktop_user_retired' } : { kind: 'ready' }
-    h.beforeGetResponse = () => h.client.onSessionToken(h.token(USER_B))
+    h.beforeGetResponse = () => h.install(h.token(USER_B))
     await h.login()
     await h.settle()
-    expect(st().latch).toBeNull()
+    expect(st().stop).toBeNull()
     expect(h.verdicts).toBe(0)
     expect(linkOf().kind).toBe('Ready')
     expect(gets()).toHaveLength(2)
@@ -1126,20 +1148,20 @@ describe('session, binding and latch', () => {
     h.server.getPolicy = rec => (rec.n === 1 ? { kind: 'hold' } : { kind: 'ready' })
     await h.login()
     await h.subscribe([])
-    const refreshed = h.token(USER_A, 1)
-    await h.publish(refreshed)
+    const refreshed = await h.renew()
     h.server.answerGet(gets()[0]!, { kind: 'error', status: 401, code: 'session_invalid' })
     await h.settle()
     expect(h.owner().ofType('sessionExpired')).toEqual([])
-    expect(st().latch).toBeNull()
+    expect(st().stop).toBeNull()
     expect(gets().at(-1)!.token).toBe(refreshed)
     expect(linkOf().kind).toBe('Ready')
   })
 
-  it('T-CB64 (watch side): every sessionExpired asks /me once; a newer session asks nothing', async () => {
+  it('T-CB64 (watch side): every sessionExpired follows one check that found the session ended; a newer token asks nothing', async () => {
     await start()
     const owner = h.owner()
     h.client.setSubscriptions(owner, { keys: [], userId: USER_A }, owner.frameToken)
+    h.verdict = 'ended'
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
     expect(owner.ofType('sessionExpired')).toHaveLength(1)
@@ -1161,8 +1183,7 @@ describe('session, binding and latch', () => {
     const opened = gets().length
     // An expiry of the token the stream was opened with, after a newer one was published.
     h.beforeGetResponse = null
-    const newer = h.token(USER_A, 1)
-    h.client.onSessionToken(newer)
+    await h.renew()
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
     expect(h.verdicts).toBe(2)
@@ -1173,17 +1194,19 @@ describe('session, binding and latch', () => {
     await start()
     const owner = h.owner()
     h.client.setSubscriptions(owner, { keys: [], userId: USER_A }, owner.frameToken)
+    h.verdict = 'ended'
     h.hopDepth = 1
     h.client.onHopEnter()
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
     expect(owner.ofType('sessionExpired')).toEqual([])
-    expect(st().latch?.deferred).toBe(true)
+    expect(st().stop?.deferred).toBe(true)
+    expect(h.verdicts).toBe(0)
     await h.advance(120_000)
     expect(gets()).toHaveLength(1)
     h.hopDepth = 0
-    h.client.onHopRelease(h.appToken)
-    h.client.onHopRelease(h.appToken)
+    h.client.onHopRelease()
+    h.client.onHopRelease()
     await h.settle()
     expect(owner.ofType('sessionExpired')).toHaveLength(1)
     expect(h.verdicts).toBe(1)
@@ -1195,7 +1218,7 @@ describe('session, binding and latch', () => {
     expect(gets()).toHaveLength(1)
   })
 
-  it('T-CB65: 426 upgrade_required / 409 session_contract_unsupported stop the watch until a newer token', async () => {
+  it('T-CB65: 426 upgrade_required / 409 session_contract_unsupported stop the watch: nothing but a verdict, a newer token or a new session opens it', async () => {
     for (const [status, code, where] of [
       [426, 'upgrade_required', 'GET'],
       [409, 'session_contract_unsupported', 'GET'],
@@ -1203,26 +1226,513 @@ describe('session, binding and latch', () => {
       [409, 'session_contract_unsupported', 'PUT'],
     ] as const) {
       h = await new WatchHarness().start()
-      if (where === 'GET')
-        h.server.getPolicy = rec =>
-          rec.n === 1 ? { kind: 'error', status, code } : { kind: 'ready' }
-      else
-        h.server.putPolicy = rec =>
-          rec.n === 1 ? { kind: 'error', status, code } : { kind: 'accept' }
+      h.verdict = 'inconclusive'
+      const refuse = () => {
+        if (where === 'GET') h.server.getPolicy = () => ({ kind: 'error', status, code })
+        else h.server.putPolicy = () => ({ kind: 'error', status, code })
+      }
+      refuse()
       const token = await h.login()
       if (where === 'PUT') await h.subscribe([A])
       expect(linkOf().kind).toBe('Idle')
+      expect(st().stop).toMatchObject({ cause: 'unsupported' })
       const n = gets().length
       await h.publish(token)
       await h.subscribe([A, B])
       await h.advance(600_000)
       expect(gets()).toHaveLength(n)
       expect(h.owner().ofType('sessionExpired')).toEqual([])
-      await h.login()
+
+      h.server.getPolicy = () => ({ kind: 'ready' })
+      h.server.putPolicy = () => ({ kind: 'accept' })
+      await h.renew()
       expect(gets()).toHaveLength(n + 1)
+      expect(linkOf().kind).toBe('Ready')
+      expect(st().sent).toEqual([A, B])
       await h.stop()
     }
     h = await new WatchHarness().start()
+  })
+})
+
+describe('a renewed session and a refused token', () => {
+  const HOUR = 3_600_000
+  let sessions: MeasuredSessions
+  /** User A signed in on a server that keeps sessions as the real one does. */
+  async function signedIn(keys: string[] = [A]): Promise<string> {
+    h = await new WatchHarness().start()
+    sessions = new MeasuredSessions(() => h.clock.now()).guard(h.server)
+    h.verdict = async () => (sessions.me(h.appToken!) ? 'alive' : 'ended')
+    const token = sessions.signIn(USER_A)
+    await h.publish(token)
+    await h.subscribe(keys)
+    expect(linkOf().kind).toBe('Ready')
+    return token
+  }
+  const renew = async () => {
+    const token = sessions.renew(h.appToken!)
+    await h.publish(token)
+    return token
+  }
+  const expired = (id = 1) => h.owner(id).ofType('sessionExpired')
+  /** Checks made in the busiest 30 s. */
+  const busiest = (at: number[]) =>
+    Math.max(0, ...at.map(t => at.filter(x => x >= t && x < t + 30_000).length))
+  /** Records when each session check is made. */
+  const recordChecks = (answer: GfsWatchSessionVerdict) => {
+    const at: number[] = []
+    h.verdict = async () => {
+      at.push(h.clock.elapsed)
+      return answer
+    }
+    return at
+  }
+
+  it('a renewal keeps the stream, its keys and its events, past the overlap; the next PUT carries the new token', async () => {
+    await signedIn()
+    const events = h.owner().events.length
+    const renewed = await renew()
+    await h.advance(60_000, { heartbeats: true })
+    expect(gets()).toHaveLength(1)
+    expect(st().sent).toEqual([A])
+    expect(h.owner().events).toHaveLength(events)
+
+    await h.subscribe([A, B])
+    expect(puts().at(-1)!.token).toBe(renewed)
+    expect([...h.server.current()!.keys]).toEqual([A, B])
+    expect(sessions.reused).toEqual([])
+  })
+
+  it('a renewal during an open in flight, a backoff or a PUT retry reaches the next request', async () => {
+    await signedIn()
+    h.server.eof()
+    await h.settle()
+    expect(linkOf().kind).toBe('Backoff')
+    const inBackoff = await renew()
+    await h.advance(11_000)
+    expect(gets().at(-1)!.token).toBe(inBackoff)
+    expect(linkOf().kind).toBe('Ready')
+
+    const accept = h.server.putPolicy
+    h.server.putPolicy = () => ({ kind: 'error', status: 503, retryAfter: '20' })
+    await h.subscribe([A, B])
+    expect(st().put?.phase).toBe('retry')
+    const inRetry = await renew()
+    h.server.putPolicy = accept
+    await fire(st().put!.retryTimer)
+    expect(puts().at(-1)!.token).toBe(inRetry)
+    expect([...h.server.current()!.keys]).toEqual([A, B])
+
+    // The answer to an open sent just before the renewal is as good as any.
+    const guard = h.server.getPolicy
+    h.server.getPolicy = () => ({ kind: 'hold' })
+    h.server.eof()
+    await h.settle()
+    await fire(linkOf().timer)
+    await renew()
+    h.server.answerGet(gets().at(-1)!, guard(gets().at(-1)!))
+    await h.settle()
+    expect(linkOf().kind).toBe('Ready')
+    expect(sessions.reused).toEqual([])
+  })
+
+  it('a request that waited for its token goes out with the one of that moment, and not at all once superseded', async () => {
+    await signedIn()
+    let open!: () => void
+    h.tokenGate = new Promise(resolve => (open = resolve))
+    await h.subscribe([B])
+    expect(st().put?.phase).toBe('sending')
+    expect(puts()).toHaveLength(1)
+    const renewed = await renew()
+    open()
+    await h.settle()
+    expect(puts().at(-1)).toMatchObject({ token: renewed, keys: [B] })
+
+    // The link closes while its PUT waits, then the reopening is superseded by a sign-out.
+    h.tokenGate = new Promise(resolve => (open = resolve))
+    await h.subscribe([C])
+    h.server.eof()
+    await h.settle()
+    await fire(linkOf().timer)
+    expect(linkOf().kind).toBe('Opening')
+    const [g, p] = [gets().length, puts().length]
+    await h.publish(sessions.signIn(USER_B))
+    open()
+    h.tokenGate = null
+    await h.settle()
+    expect(puts()).toHaveLength(p)
+    expect(
+      gets()
+        .slice(g)
+        .map(r => r.token)
+    ).toEqual([h.appToken])
+    expect(gets().at(-1)!.keys).toEqual([])
+  })
+
+  it('a request that waited over a renewal and is refused asks once, without presenting the token again', async () => {
+    for (const where of ['GET', 'PUT'] as const) {
+      await start({ keys: [A] })
+      const refuse = { kind: 'error', status: 401, code: 'session_invalid' } as const
+      h.verdict = 'inconclusive'
+      if (where === 'GET') {
+        h.server.eof()
+        await h.settle()
+      }
+      let open!: () => void
+      h.tokenGate = new Promise(resolve => (open = resolve))
+      if (where === 'GET') await fire(linkOf().timer)
+      else await h.subscribe([B])
+      await h.renew()
+      h.server.getPolicy = () => refuse
+      h.server.putPolicy = () => refuse
+      const [g, p] = [gets().length, puts().length]
+      open()
+      await h.settle()
+      expect([gets().length - g, puts().length - p]).toEqual(where === 'GET' ? [1, 0] : [0, 1])
+      expect(h.verdicts).toBe(1)
+      await h.stop()
+    }
+    h = await new WatchHarness().start()
+  })
+
+  it('a refusal of a token that was replaced while its request was in flight asks nothing', async () => {
+    await signedIn()
+    h.server.putPolicy = () => ({ kind: 'hold' })
+    await h.subscribe([A, B])
+    const held = openPut()
+    const renewed = await renew()
+    h.server.putPolicy = () => ({ kind: 'accept' })
+    h.server.answerPut(held, { kind: 'error', status: 403, code: 'desktop_user_retired' })
+    await h.settle()
+    expect(h.verdicts).toBe(0)
+    expect(gets().at(-1)!.token).toBe(renewed)
+    expect(gets().at(-1)!.keys).toEqual([A, B])
+  })
+
+  it('the server closes at the exp of the opening token: with a renewed one the watch reopens at once and tells nobody', async () => {
+    await signedIn()
+    await h.advance(HOUR - 600_000, { heartbeats: true })
+    const renewed = await renew()
+    await h.advance(600_000, { heartbeats: true })
+    expect(sessions.closeExpired(h.server)).toHaveLength(1)
+    await h.settle()
+    expect(linkOf().kind).toBe('Ready')
+    expect(gets().at(-1)).toMatchObject({ token: renewed, keys: [A] })
+    expect(h.verdicts).toBe(0)
+    expect(expired()).toEqual([])
+    expect(sessions.reused).toEqual([])
+  })
+
+  it('without a renewed token yet, the live session is asked about and nobody is told; the renewal then reopens at once', async () => {
+    const token = await signedIn()
+    await h.advance(HOUR, { heartbeats: true })
+    // `/me` still accepts the expired token here: the session is alive and the watch says 401.
+    h.verdict = async () => (sessions.me(token) ? 'alive' : 'inconclusive')
+    sessions.closeExpired(h.server)
+    await h.settle()
+    expect(h.verdicts).toBe(1)
+    await h.advance(20_000)
+    expect(gets().length).toBeGreaterThan(1)
+    expect(st().stop).toMatchObject({ cause: 'unauthorized' })
+    expect(expired()).toEqual([])
+    expect(h.owner().ofType('rejected')).toEqual([])
+    expect(st().sent).toEqual([A])
+
+    const recheck = st().stop!.timer
+    const at = h.clock.elapsed
+    const renewed = await renew()
+    expect(h.clock.elapsed).toBe(at)
+    expect(h.isPending(recheck)).toBe(false)
+    expect(linkOf().kind).toBe('Ready')
+    expect(gets().at(-1)).toMatchObject({ token: renewed, keys: [A] })
+    expect(expired()).toEqual([])
+  })
+
+  it.each([
+    ['a session_expired close', 'frame'],
+    ['a 401 on the open', 'get'],
+    ['a 401 on a PUT', 'put'],
+  ])(
+    'a revoked session, learned by %s, tells every window once, after the session ended',
+    async (_label, how) => {
+      const token = await signedIn()
+      await h.subscribe([B], 2)
+      const atEvent: unknown[] = []
+      const send = h.owner().send.bind(h.owner())
+      h.owner().send = event => {
+        if (event.type === 'sessionExpired') atEvent.push(st().session)
+        send(event)
+      }
+      sessions.revoke(token)
+      if (how === 'frame') h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+      if (how === 'get') h.server.eof()
+      if (how === 'put') await h.subscribe([A, C])
+      await h.settle()
+      await h.advance(600_000)
+      expect(h.verdicts).toBe(1)
+      expect(atEvent).toEqual([null])
+      expect(expired(2)).toHaveLength(1)
+      expect(st().sent).toEqual([])
+      expect(h.clock.pending()).toEqual([])
+      // A window that mounts now learns it from its first answer, until someone signs in.
+      expect(await h.subscribe([], 3)).toEqual({ sessionExpired: true })
+      await h.publish(sessions.signIn(USER_A))
+      expect(await h.subscribe([A], 3)).toEqual({ sessionExpired: false })
+    }
+  )
+
+  it('desktop_user_retired waits for the verdict like a 401', async () => {
+    await signedIn()
+    const check = deferredVerdict()
+    h.verdict = check.ask
+    h.server.putPolicy = () => ({ kind: 'error', status: 403, code: 'desktop_user_retired' })
+    await h.subscribe([B])
+    expect(h.verdicts).toBe(1)
+    expect(expired()).toEqual([])
+    check.answer('ended')
+    await h.settle()
+    expect(expired()).toHaveLength(1)
+  })
+
+  it('a live session with the same token reopens the watch', async () => {
+    await start({ keys: [A] })
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    expect(h.verdicts).toBe(1)
+    await h.advance(6_000)
+    expect(linkOf().kind).toBe('Ready')
+    expect(gets().map(g => g.token)).toEqual([h.appToken, h.appToken])
+    expect(gets()[1]!.keys).toEqual([A])
+    expect(expired()).toEqual([])
+  })
+
+  it('an inconclusive check is repeated from 5 s up to 60 s, and the first live one reopens', async () => {
+    await start({ keys: [A] })
+    const at = recordChecks('inconclusive')
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    await h.advance(400_000)
+    const gaps = at.slice(1).map((t, i) => t - at[i]!)
+    for (const [i, base] of [5_000, 10_000, 20_000, 40_000].entries()) {
+      expect(gaps[i]).toBeGreaterThanOrEqual(base)
+      expect(gaps[i]).toBeLessThanOrEqual(base * 1.2)
+    }
+    expect(gaps.length).toBeGreaterThan(5)
+    expect(gaps.slice(4).every(gap => gap === 60_000)).toBe(true)
+    expect(gets()).toHaveLength(1)
+    expect(expired()).toEqual([])
+
+    h.verdict = 'alive'
+    await h.advance(66_000)
+    expect(linkOf().kind).toBe('Ready')
+    expect(gets().at(-1)!.keys).toEqual([A])
+  })
+
+  it('a renewed token has checks of its own: the ones spent on the last token do not delay it', async () => {
+    h = await new WatchHarness().start({ random: () => 0 })
+    h.server.getPolicy = () => ({ kind: 'error', status: 401, code: 'session_invalid' })
+    await h.login()
+    while (h.verdicts < 4) await h.fireNext()
+    // Refused again within the 30 s: the fifth check of this token has to wait.
+    while (!st().stop) await h.fireNext()
+    expect(h.clock.elapsed).toBeLessThan(30_000)
+    expect(h.verdicts).toBe(4)
+
+    const at = h.clock.elapsed
+    await h.renew()
+    expect(h.clock.elapsed).toBe(at)
+    expect(h.verdicts).toBe(5)
+  })
+
+  it('a check that throws counts as inconclusive', async () => {
+    await start()
+    h.verdict = async () => {
+      throw new Error('check failed')
+    }
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    expect(st().stop).toMatchObject({ rechecks: 1 })
+    expect(h.isPending(st().stop!.timer)).toBe(true)
+  })
+
+  it('a watch that refuses a token `/me` accepts makes at most 4 checks in any 30 s, also when each open succeeds first', async () => {
+    for (const where of ['GET', 'PUT'] as const) {
+      h = await new WatchHarness().start({ random: () => 0 })
+      const at = recordChecks('alive')
+      const refuse = { kind: 'error', status: 401, code: 'session_invalid' } as const
+      if (where === 'GET') h.server.getPolicy = () => refuse
+      else h.server.putPolicy = () => refuse
+      await h.login()
+      if (where === 'PUT') {
+        await h.subscribe([A])
+        // Every reopen carries the keys, so only a further change makes a PUT.
+        for (let i = 0; i < 40; i++) {
+          await h.advance(2_000)
+          await h.subscribe([i % 2 ? A : B])
+        }
+      } else await h.advance(300_000)
+      expect(at.length).toBeGreaterThan(4)
+      expect(busiest(at)).toBeLessThanOrEqual(4)
+      expect(expired()).toEqual([])
+      await h.stop()
+    }
+    h = await new WatchHarness().start()
+  })
+
+  it.each([
+    [426, 'upgrade_required'],
+    [409, 'session_contract_unsupported'],
+  ])(
+    'a %i of a live session reopens from 5 s up to 60 s; a live answer does not restart that, a ready does',
+    async (status, code) => {
+      h = await new WatchHarness().start()
+      const at = recordChecks('alive')
+      h.server.getPolicy = () => ({ kind: 'error', status, code })
+      await h.login()
+      await h.advance(30_000)
+      expect(at.length).toBeGreaterThan(1)
+      expect(busiest(at)).toBeLessThanOrEqual(4)
+      await h.advance(400_000)
+      const gaps = at.slice(1).map((t, i) => t - at[i]!)
+      for (const [i, base] of [5_000, 10_000, 20_000, 40_000, 60_000].entries())
+        expect(gaps[i]).toBeGreaterThanOrEqual(base)
+      expect(Math.max(...gaps)).toBe(60_000)
+      expect(expired()).toEqual([])
+
+      // The configuration is reverted: the watch comes back without a new token.
+      h.server.getPolicy = () => ({ kind: 'ready' })
+      await h.advance(60_000)
+      expect(linkOf().kind).toBe('Ready')
+      h.server.getPolicy = () => ({ kind: 'error', status, code })
+      h.server.eof()
+      await h.settle()
+      await fire(linkOf().timer)
+      expect(backoffMs()).toBeLessThanOrEqual(6_000)
+    }
+  )
+
+  it('another session starts its own backoff after a 426', async () => {
+    h = await new WatchHarness().start()
+    h.server.getPolicy = () => ({ kind: 'error', status: 426, code: 'upgrade_required' })
+    await h.login()
+    await h.advance(100_000)
+    expect(st().unsupportedAttempt).toBeGreaterThan(2)
+    await h.renew()
+    expect(st().unsupportedAttempt).toBeGreaterThan(2)
+    await h.login()
+    expect(backoffMs()).toBeLessThanOrEqual(6_000)
+  })
+
+  it('a verdict that arrives after a sign-in, a sign-out or a renewal changes nothing', async () => {
+    for (const late of ['ended', 'alive', 'inconclusive'] as const) {
+      for (const change of ['sign-in', 'other user', 'renewal'] as const) {
+        await start({ keys: [A] })
+        const check = deferredVerdict()
+        h.verdict = check.ask
+        h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+        await h.settle()
+        if (change === 'renewal') await h.renew()
+        else {
+          await h.publish(null)
+          await h.login(change === 'sign-in' ? USER_A : USER_B)
+        }
+        expect(linkOf().kind).toBe('Ready')
+        const opened = gets().length
+        // The sign-out itself told the windows: the session ended with the watch stopped.
+        const told = change === 'renewal' ? 0 : 1
+        expect(expired()).toHaveLength(told)
+        check.answer(late)
+        await h.settle()
+        await h.advance(30_000, { heartbeats: true })
+        expect(gets()).toHaveLength(opened)
+        expect(expired()).toHaveLength(told)
+        await h.stop()
+      }
+    }
+    await start({ keys: [A] })
+    const check = deferredVerdict()
+    h.verdict = check.ask
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    await h.publish(null)
+    check.answer('alive')
+    await h.settle()
+    await h.advance(600_000)
+    expect(gets()).toHaveLength(1)
+    expect(h.clock.pending()).toEqual([])
+  })
+
+  it('a check that comes due during a team hop waits for its end', async () => {
+    await start({ keys: [A] })
+    h.verdict = 'inconclusive'
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    expect(h.verdicts).toBe(1)
+    h.hopDepth = 1
+    await h.advance(120_000)
+    expect(h.verdicts).toBe(1)
+    h.verdict = 'alive'
+    h.hopDepth = 0
+    h.client.onHopRelease()
+    await h.settle()
+    expect(h.verdicts).toBe(2)
+    await h.advance(6_000)
+    expect(linkOf().kind).toBe('Ready')
+  })
+
+  it('a live answer during an environment switch waits for the switch', async () => {
+    await start({ keys: [A] })
+    const check = deferredVerdict()
+    h.verdict = check.ask
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    h.client.onEnvSwitchStart()
+    check.answer('alive')
+    await h.settle()
+    await h.advance(10_000)
+    expect(gets()).toHaveLength(1)
+    h.client.onEnvSwitchEnd(false)
+    await h.settle()
+    expect(linkOf().kind).toBe('Ready')
+  })
+
+  it('no timer outlives the session or the client', async () => {
+    for (const end of ['sign-out', 'dispose'] as const) {
+      for (const cause of ['unauthorized', 'unsupported'] as const) {
+        await start({ keys: [A] })
+        h.verdict = 'inconclusive'
+        h.server.getPolicy = () =>
+          cause === 'unauthorized'
+            ? { kind: 'error', status: 401, code: 'session_invalid' }
+            : { kind: 'error', status: 426, code: 'upgrade_required' }
+        h.server.eof()
+        await h.settle()
+        await fire(linkOf().timer)
+        expect(st().stop).toMatchObject({ cause })
+        expect(h.clock.pending()).toHaveLength(1)
+        if (end === 'sign-out') await h.publish(null)
+        else h.client.dispose()
+        expect(h.clock.pending()).toEqual([])
+        await h.stop()
+      }
+    }
+    h = await new WatchHarness().start()
+  })
+
+  it('a V1 token still opens the watch, and a team exchange keeps its stream', async () => {
+    h = await new WatchHarness().start()
+    const v1 = (teamId: string | null) =>
+      signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId })
+    await h.publish(v1(null))
+    await h.subscribe([A])
+    const exchanged = v1(TEAM_1)
+    await h.publish(exchanged)
+    expect(gets()).toHaveLength(1)
+    await h.subscribe([A, B])
+    expect(puts().at(-1)!.token).toBe(exchanged)
+    await h.publish(signV1SessionToken({ userId: USER_A, authGeneration: 2 }))
+    expect(gets()).toHaveLength(2)
+    expect(gets()[1]!.keys).toEqual([A, B])
   })
 })
 
@@ -1239,6 +1749,7 @@ describe('owners', () => {
     expect(st().sent).toEqual([])
     await h.subscribe([C], 1)
     expect(st().sent).toEqual([C])
+    h.verdict = 'ended'
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
     expect(h.owner(1).ofType('sessionExpired')).toHaveLength(1)
@@ -1301,14 +1812,13 @@ describe('second-round hardening', () => {
           h.server.putPolicy = () => ({ kind: 'hold' })
           await h.subscribe([A])
         }
-        const refreshed = h.token(USER_A, 1)
-        await h.publish(refreshed)
+        const refreshed = await h.renew()
         const held = where === 'GET' ? null : openPut()
         h.server.putPolicy = () => ({ kind: 'accept' })
         if (where === 'GET') h.server.answerGet(gets()[0]!, { kind: 'error', status, code })
         else h.server.answerPut(held!, { kind: 'error', status, code })
         await h.settle()
-        expect(st().unsupportedGeneration).toBeNull()
+        expect(st().stop).toBeNull()
         expect(linkOf().kind).toBe('Ready')
         expect(gets().at(-1)!.token).toBe(refreshed)
         await h.stop()

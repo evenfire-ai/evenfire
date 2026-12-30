@@ -200,9 +200,10 @@ describe('gfsWatch IPC', () => {
     expect(h.server.current()?.keys).toEqual(new Set(keys2))
   })
 
-  it('answers sessionExpired to a window mounted after a terminal', async () => {
+  it('answers sessionExpired to a window mounted after the session ended', async () => {
     const w1 = new FakeWebContents(261)
     await setSubscriptions(w1.ipcEvent(), { keys: keys1, userId: USER_A })
+    h.verdict = 'ended'
     h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
     await h.settle()
     expect(w1.events()).toContainEqual({ type: 'sessionExpired' })

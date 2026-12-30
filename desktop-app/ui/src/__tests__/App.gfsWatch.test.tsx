@@ -7,6 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { GFS_WATCH_DEBOUNCE_MS } from '@constants/gfsWatch'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { desktopQueryKeys } from '@hooks/domain/queryKeys'
 import { desktopQueryClient } from '@lib/queryClient'
 import { App } from '@/App'
 import {
@@ -33,13 +34,8 @@ import {
 } from '@/gfs/__fixtures__/mainWatchHarness'
 import { config } from '../../../src/config'
 import { delegationAffordances } from '../../../src/gfs/delegation.js'
-import {
-  TEAM_1,
-  TEAM_2,
-  USER_A,
-  USER_B,
-  signV1SessionToken,
-} from '../../../testSupport/gfsWatch/sessionTokens'
+import { ApiError } from '../../../src/httpClient.js'
+import { TEAM_1, TEAM_2, USER_A, USER_B } from '../../../testSupport/gfsWatch/sessionTokens'
 
 vi.mock('electron', () => ({
   app: {
@@ -73,8 +69,8 @@ const SKETCH = resolvedFile(SKETCH_RID, 'sketch.png', {
 // The preview's transient-failure backoff: 5 s doubling, capped at 60 s.
 const PREVIEW_RETRY_DELAYS = new Set([5000, 10000, 20000, 40000, 60000])
 
-const tokenA = (teamId: string | null = TEAM_1, authGeneration = 1) =>
-  signV1SessionToken({ userId: USER_A, authGeneration, teamId })
+/** A sign-in of user A: every call is a session of its own. */
+const tokenA = (teamId: string | null = TEAM_1) => h.sessionTokenFor(USER_A, teamId)
 
 const frames: FrameRequestCallback[] = []
 
@@ -345,7 +341,7 @@ describe('App GFS watch subscription', () => {
     const bridge = await overlayOpenForUserA()
     // A switches the overlay to another file: that list waits in the debounce.
     await bridge.open(await openGfsResourcePayload(SKETCH))
-    const tokenB = signV1SessionToken({ userId: USER_B, authGeneration: 1, teamId: TEAM_1 })
+    const tokenB = h.sessionTokenFor(USER_B, TEAM_1)
     await act(async () => {
       await h.login(tokenB)
     })
@@ -743,6 +739,69 @@ describe('App GFS watch: what the window watches and how it reacts', () => {
     } finally {
       await source.stop()
     }
+  })
+
+  /** User A with the folder `Legal` open and watched, over main's real AppService. */
+  async function legalFolderOpen() {
+    await h.login(tokenA())
+    const bridge = installBridge()
+    const legal = resolvedDirectory(FOLDER_ID, 'Legal', {
+      gfsUri: FOLDER_URI,
+      path: '/Reports/Q3/Legal',
+      parentResourceId: '7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d',
+    })
+    bridge.gfs.listChildren = vi.fn(async () => listChildrenPage([]))
+    bridge.resolveImpl.mockImplementation(async (uri: string) => {
+      if (uri === FOLDER_URI) return resolveResource(legal)
+      throw new Error(`unexpected resolve of ${uri}`)
+    })
+    renderApp()
+    await waitForAuthenticatedShell()
+    await bridge.open(await openGfsResourcePayload(legal))
+    const location = () =>
+      screen.queryByRole('navigation', { name: 'File location' })?.textContent ?? ''
+    await waitFor(() => expect(location()).toContain('Legal'))
+    expect((await settledRequest(bridge.watch))?.keys).toEqual([mainDriveKey('dir', FOLDER_RID)])
+    return { bridge, location }
+  }
+  const cachedGfs = () =>
+    desktopQueryClient.getQueryCache().findAll({ queryKey: desktopQueryKeys.gfsRoot })
+
+  it('a stream closed by an expired token of a live session leaves the open folder and its cache alone', async () => {
+    const { bridge, location } = await legalFolderOpen()
+    const cached = cachedGfs().map(query => query.queryHash)
+    expect(cached.length).toBeGreaterThan(0)
+    await act(async () => {
+      h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+      await h.settle()
+    })
+    await wait(50)
+    expect(bridge.watch.owner.ofType('sessionExpired')).toEqual([])
+    expect(location()).toContain('Legal')
+    expect(cachedGfs().map(query => query.queryHash)).toEqual(expect.arrayContaining(cached))
+  })
+
+  it('a session that really ended clears the open folder through the session notice alone', async () => {
+    const { bridge, location } = await legalFolderOpen()
+    // The watch notice never reaches the window: only `auth:sessionCleared` is left.
+    bridge.watch.owner.listeners.clear()
+    const cleared = vi.fn()
+    h.onSessionCleared.mockImplementation(cleared)
+    h.meAnswer = async () => {
+      throw new ApiError('401', 401, '{"error":"invalid_session"}')
+    }
+    await act(async () => {
+      h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+      await h.settle()
+    })
+    expect(cleared).toHaveBeenCalledTimes(1)
+    await bridge.notifySessionChanged()
+    await waitFor(() => expect(location()).toBe(''))
+    await waitFor(() => expect(screen.queryByTestId('nav-files')).toBeNull())
+    expect(document.body.textContent).not.toContain('Legal')
+    expect(
+      cachedGfs().filter(query => JSON.stringify(query.state.data)?.includes('Legal'))
+    ).toEqual([])
   })
 
   it('watches the folders expanded in the sidebar, and stops when they collapse', async () => {

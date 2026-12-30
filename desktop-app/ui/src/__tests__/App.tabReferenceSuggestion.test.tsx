@@ -33,7 +33,7 @@ import {
 } from '@/gfs/__fixtures__/navigationResolutionFixtures'
 import { delegationAffordances } from '../../../src/gfs/delegation.js'
 import type { GfsWatchEvent } from '../../../src/types'
-import { TEAM_1, USER_A, signV1SessionToken } from '../../../testSupport/gfsWatch/sessionTokens'
+import { TEAM_1, USER_A } from '../../../testSupport/gfsWatch/sessionTokens'
 
 vi.mock('electron', () => ({
   app: {
@@ -56,7 +56,7 @@ vi.mock('../../../src/chatStoreBinding.js', () => ({
 
 type GfsResourceView = Awaited<ReturnType<typeof gfscResourceView>>
 
-const tokenA = () => signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId: TEAM_1 })
+const tokenA = () => h.sessionTokenFor(USER_A, TEAM_1)
 
 const frames: FrameRequestCallback[] = []
 let h: AppServiceWatchHarnessLike

@@ -1,4 +1,4 @@
-import type { GfsWatchClient } from '../../../../src/gfs/watchClient.js'
+import type { GfsWatchClient, GfsWatchSessionVerdict } from '../../../../src/gfs/watchClient.js'
 import type { SessionMe, SessionState } from '../../../../src/types.js'
 import type { FakeOwner } from '../../../../testSupport/gfsWatch/fakeOwner.js'
 
@@ -25,7 +25,9 @@ export interface WatchHarnessLike {
   owners: Map<number, FakeOwner>
   start(): Promise<WatchHarnessLike>
   stop(): Promise<void>
-  login(userId?: string, authGeneration?: number, teamId?: string | null): Promise<string>
+  /** What the app answers when the client asks whether the session ended. */
+  verdict: GfsWatchSessionVerdict | (() => Promise<GfsWatchSessionVerdict>)
+  login(userId?: string): Promise<string>
   publish(token: string | null): Promise<void>
   owner(id?: number): FakeOwner
   subscribe(keys: string[], id?: number, userId?: string): Promise<{ sessionExpired: boolean }>
@@ -52,6 +54,7 @@ export interface AppServiceWatchHarnessLike {
   start(): Promise<AppServiceWatchHarnessLike>
   stop(): Promise<void>
   login(token: string, me?: SessionMe): Promise<SessionState>
+  sessionTokenFor(userId: string, teamId?: string | null): string
   settle(maxMs?: number): Promise<void>
 }
 

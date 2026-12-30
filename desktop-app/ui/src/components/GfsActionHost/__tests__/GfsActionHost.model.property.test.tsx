@@ -151,6 +151,8 @@ let myAgents: unknown[] = []
 async function myAgentsListing() {
   const service = Object.create(AppService.prototype) as AppService
   Object.assign(service, {
+    // Installing the token tells the watch, which this service was built without.
+    gfsWatch: { onSession: () => undefined },
     sessionToken: testSessionToken('fixture-session-token'),
     authClient: {
       getMyAgents: async () => ({
@@ -179,6 +181,8 @@ async function uploadReceipt(
   const service = Object.create(AppService.prototype) as AppService
   const identity = { ownerId: 'user-a', teamId: 'team-a', envKey: '' }
   Object.assign(service, {
+    // Installing the token tells the watch, which this service was built without.
+    gfsWatch: { onSession: () => undefined },
     sessionToken: testSessionToken('fixture-session-token'),
     me: { id: 'user-a' },
     gfsDispatchBlocked: false,
