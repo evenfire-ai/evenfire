@@ -51,6 +51,10 @@ Ready before E2E results are interpreted.
 - **python3** (for JWT key sync)
 - **Node.js** 24.22.3 or later (Node 24 is required for Desktop and the validation harness)
 - **git**, **make**, and **ruby** (ruby renders the control-api DB migration overlay)
+- **crane** (`brew install crane`; on Linux, `make prereqs` prints the command) on a
+  cluster that runs published images, the default. The
+  [release floor check](#going-back-to-an-older-branch) reads their labels with it.
+  `make minikube-setup-local` does not need it.
 - `.env` file at project root with LLM API keys (optional — uses placeholders if missing)
 
 > Tip: run `make prereqs` (alias `make doctor`) to verify all of the above at

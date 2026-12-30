@@ -35,7 +35,11 @@ case "$*" in
   *NCPU*) printf '8\n' ;;
 esac
 STUB
-chmod +x "$bin/kubectl" "$bin/minikube" "$bin/ruby" "$bin/docker"
+cat > "$bin/crane" <<'STUB'
+#!/bin/bash
+printf 'v0.20.2\n'
+STUB
+chmod +x "$bin/kubectl" "$bin/minikube" "$bin/ruby" "$bin/docker" "$bin/crane"
 
 run_check() {
   env -i HOME="$HOME" PATH="$bin:$PATH" "$@" bash "$repo/scripts/check-prereqs.sh" > "$tmp/output" 2>&1
@@ -76,3 +80,57 @@ else
   printf 'FAIL: default prereqs did not use the canonical .env\n' >&2
   exit 1
 fi
+
+# Published images carry the label that the release floor check reads with
+# crane; images built here are read with docker. The host may have a real crane,
+# so the runs without one get a PATH that holds only links to the other tools.
+no_crane="$tmp/no-crane"
+mkdir -p "$no_crane"
+for tool in awk bash cat dirname docker env git grep head jq kubectl make minikube node \
+  python3 ruby sed sort tail tr uname; do
+  path="$(PATH="$bin:$PATH" command -v "$tool")"
+  ln -s "$path" "$no_crane/$tool"
+done
+run_without_crane() { run_check PATH="$no_crane" "$@"; }
+
+if run_check IMAGE_SOURCE=ghcr && grep -Fq 'crane    v0.20.2' "$tmp/output"; then
+  printf 'PASS: prereqs find crane\n'
+else
+  cat "$tmp/output" >&2
+  printf 'FAIL: prereqs do not report an installed crane\n' >&2
+  exit 1
+fi
+
+# No IMAGE_SOURCE means ghcr, as in the Makefile.
+for mode in '' IMAGE_SOURCE=ghcr; do
+  if run_without_crane ${mode:+"$mode"}; then
+    cat "$tmp/output" >&2
+    printf 'FAIL: prereqs accepted published images without crane (%s)\n' "${mode:-default}" >&2
+    exit 1
+  fi
+  if ! grep -Fq 'crane    not found' "$tmp/output" ||
+     ! grep -Fq '1 required prerequisite(s) missing' "$tmp/output"; then
+    cat "$tmp/output" >&2
+    printf 'FAIL: crane is not the one thing reported missing (%s)\n' "${mode:-default}" >&2
+    exit 1
+  fi
+done
+printf 'PASS: prereqs require crane for published images\n'
+
+if run_without_crane IMAGE_SOURCE=local && ! grep -Fq 'crane    not found' "$tmp/output"; then
+  printf 'PASS: prereqs do not require crane for local builds\n'
+else
+  cat "$tmp/output" >&2
+  printf 'FAIL: prereqs require crane for local builds\n' >&2
+  exit 1
+fi
+
+# setup-local reaches the check through two nested makes.
+for target in minikube-setup:ghcr minikube-setup-local:local; do
+  recipe="$(make -n -C "$root" "${target%%:*}" 2>/dev/null)"
+  if [[ "$recipe" != *"IMAGE_SOURCE=\"${target##*:}\" bash scripts/check-prereqs.sh"* ]]; then
+    printf 'FAIL: make %s does not tell prereqs where the images come from\n' "${target%%:*}" >&2
+    exit 1
+  fi
+done
+printf 'PASS: make tells prereqs where the images come from\n'
