@@ -1,1 +1,1 @@
-{ "capabilities": ["runtime-role-login"] }
+{ "capabilities": ["runtime-role-login", "identity-foundation"] }

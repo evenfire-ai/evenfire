@@ -116,7 +116,15 @@ describe('deploy/scripts/provision-gfs-db.sh', () => {
       "has_column_privilege(:'role_name', 'team_members', 'status', 'SELECT')"
     )
     expect(script).toContain("column_name NOT IN ('id', 'status', 'session_version')")
-    expect(script).toContain("column_name NOT IN ('id', 'lifecycle_state', 'lifecycle_version')")
+    expect(script).toContain(
+      "column_name NOT IN ('id', 'lifecycle_state', 'lifecycle_version', 'is_administrator', 'admin_authority_generation')"
+    )
+    // Asked only of the columns that exist, so the check also passes on a
+    // database that 0174_identity_migration_foundation has not reached yet.
+    expect(script).toContain(
+      `AND column_name IN ('is_administrator', 'admin_authority_generation')
+       AND NOT has_column_privilege(:'role_name', 'users', column_name, 'SELECT')`
+    )
     expect(script).toContain(
       "column_name NOT IN ('id', 'lineage_id', 'generation', 'user_id', 'control_admin_id', 'state', 'source')"
     )

@@ -189,8 +189,19 @@ SELECT (
       FROM information_schema.columns
      WHERE table_schema = 'public'
        AND table_name = 'users'
-       AND column_name NOT IN ('id', 'lifecycle_state', 'lifecycle_version')
+       AND column_name NOT IN ('id', 'lifecycle_state', 'lifecycle_version', 'is_administrator', 'admin_authority_generation')
        AND has_column_privilege(:'role_name', 'users', column_name, 'SELECT')
+  )
+  -- The columns of 0174_identity_migration_foundation. A database that has not
+  -- run it yet has neither, and has_column_privilege fails for a missing column,
+  -- so only the columns that exist are asked for.
+  AND NOT EXISTS (
+    SELECT 1
+      FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'users'
+       AND column_name IN ('is_administrator', 'admin_authority_generation')
+       AND NOT has_column_privilege(:'role_name', 'users', column_name, 'SELECT')
   )
   AND NOT has_any_column_privilege(:'role_name', 'users',
     'INSERT,UPDATE,REFERENCES')

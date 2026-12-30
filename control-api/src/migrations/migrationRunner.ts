@@ -11,6 +11,7 @@ import { EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION } from './externalChannelRe
 import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from './externalChannelRememberedSenders.js'
 import { GOVERNED_TRACE_RETENTION_MIGRATION } from './governedTraceRetention.js'
 import { GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION } from './governedTraceRetentionHardening.js'
+import { IDENTITY_MIGRATION_FOUNDATION_MIGRATION } from './identityMigrationFoundation.js'
 import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
 import { NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION } from './notificationChannelFallbackDefaultOff.js'
 import { NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION } from './notificationPreferredMediumAllowsTeams.js'
@@ -108,6 +109,7 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   EXTERNAL_CHANNEL_LINK_REVALIDATION_MIGRATION,
   EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
   EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
+  IDENTITY_MIGRATION_FOUNDATION_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

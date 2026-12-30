@@ -38,6 +38,10 @@ import {
   GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION,
   applyGovernedTraceRetentionHardening,
 } from './migrations/governedTraceRetentionHardening.js'
+import {
+  IDENTITY_MIGRATION_FOUNDATION_MIGRATION,
+  applyIdentityMigrationFoundation,
+} from './migrations/identityMigrationFoundation.js'
 import { migrationSessionBoundsSql } from './migrations/migrationExecutionPolicy.js'
 import {
   EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
@@ -7148,6 +7152,13 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     version: EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
     apply: applyExternalChannelRefusedMessages,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on users, which every sign-in
+    // reads and updates.
+    version: IDENTITY_MIGRATION_FOUNDATION_MIGRATION,
+    apply: applyIdentityMigrationFoundation,
+    lockRetries: 2,
   },
 ]
 
