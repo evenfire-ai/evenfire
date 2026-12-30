@@ -42,7 +42,10 @@ kubectl apply -f charts/clerum-crds/examples/
 ## Upgrade / Uninstall
 
 - **Upgrade:** Helm 3 does **not** upgrade manifests in the chart’s `crds/`
-  directory on `helm upgrade`. Re-apply CRD YAML after chart changes:
+  directory on `helm upgrade`. Re-apply CRD YAML after chart changes. On a
+  cluster that runs control-api, run the
+  [release-floor check](../../docs/deploy/releases-and-upgrades.md#general-order)
+  first, and go on only if it exits 0:
 
   ```bash
   helm upgrade --install clerum-crds ./charts/clerum-crds
@@ -60,8 +63,9 @@ kubectl apply -f charts/clerum-crds/examples/
 When a release adds a new optional field to a CRD (e.g. `context.spec.displayName`),
 apply components in this order so the apiserver never prunes the new field:
 
-1. **CRDs first** — `kubectl apply -f ./charts/clerum-crds/crds/` (Helm 3 will not
-   do this on `helm upgrade`; see above). Until the CRD declares the field, the
+1. **CRDs first**, after the release-floor check (see above) —
+   `kubectl apply -f ./charts/clerum-crds/crds/` (Helm 3 will not do this on
+   `helm upgrade`). Until the CRD declares the field, the
    apiserver **silently prunes** it on every write and returns 200.
 2. **control-api next** — it carries the read-after-write guard that turns a prune
    into a `*_crd_outdated` 409 instead of silent data loss, plus the write path.
