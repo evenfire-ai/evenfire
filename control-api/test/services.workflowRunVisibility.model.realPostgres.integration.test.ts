@@ -51,6 +51,9 @@ function databaseUrl(baseUrl: string, database: string): string {
   return url.toString()
 }
 
+// Shorter than the lists, and longer than any.
+const LIMITS = [1, 2, 3, 50]
+
 interface Run {
   id: string
   archived: boolean
@@ -58,6 +61,7 @@ interface Run {
   /** Null also for a user: old rows, and archived runs of a deleted user. */
   actor: string | null
   team: string | null
+  /** Not always a team: the runs of the admin panel are attributed to it. */
   usageTeam: string | null
   approval: { user: string } | { team: string } | null
   active: boolean
@@ -85,7 +89,7 @@ const stateArb: fc.Arbitrary<State> = workflowAccessStateArb.chain(state => {
     ),
     actor: fc.option(user, { freq: 3 }),
     team,
-    usageTeam: team,
+    usageTeam: fc.oneof({ weight: 4, arbitrary: team }, fc.constant('control-plane-admin-ui')),
     approval: fc.oneof(...approvals),
     active: fc.boolean(),
   })
@@ -232,7 +236,7 @@ describeRealPostgres('Runs a user session sees (real Postgres)', () => {
     session: {} as never,
   })
 
-  async function observe(db: DbClient, caller: WorkflowRouteCaller) {
+  async function observe(db: DbClient, caller: WorkflowRouteCaller, limits: number[]) {
     const { namespace, name } = RECIPE
     const health = await getWorkflowHealth(namespace, name, caller)
     const { rows } = await db.query('SELECT * FROM workflow_runs ORDER BY created_at DESC')
@@ -240,28 +244,44 @@ describeRealPostgres('Runs a user session sees (real Postgres)', () => {
     for (const row of rows as WorkflowRunRow[]) {
       if (await canCallerReadWorkflowRunWithApprovalTarget(caller, row)) single.push(row.run_id)
     }
+    const pages: Record<number, { list: string[]; audit: string[] }> = {}
+    for (const limit of limits) {
+      pages[limit] = {
+        list: (await listCanonicalRuns(namespace, name, limit, caller)).map(run => run.id),
+        audit: (await listAuditRunsByRecipe(namespace, name, limit, caller)).map(run => run.id),
+      }
+    }
     return {
-      list: (await listCanonicalRuns(namespace, name, 50, caller)).map(run => run.id),
+      pages,
       latest: (await getLatestRun(namespace, name, caller))?.id ?? null,
       health: { activeRuns: health.activeRuns, lastRun: health.lastRun?.id ?? null },
-      audit: (await listAuditRunsByRecipe(namespace, name, 50, caller)).map(run => run.id),
       single,
     }
   }
 
   it('agrees with the reference model in the five readers, whatever team the session names', async () => {
-    const seen = { listed: 0, hidden: 0, onlySingle: 0 }
+    const seen = { listed: 0, hidden: 0, onlySingle: 0, paged: 0 }
     await fc.assert(
       fc.asyncProperty(stateArb, async state => {
         await withState(state, async db => {
           for (const { id: reader } of state.users) {
-            const expected = reference(state, reader)
-            for (const sessionTeam of [null, ...state.teams.slice(0, 2)]) {
-              expect(await observe(db, sessionOf(reader, sessionTeam))).toEqual(expected)
+            const { list, audit, ...others } = reference(state, reader)
+            const page = (limit: number) => ({
+              list: list.slice(0, limit),
+              audit: audit.slice(0, limit),
+            })
+            for (const [i, sessionTeam] of [null, ...state.teams.slice(0, 2)].entries()) {
+              // The limit does not depend on the session: the short pages are read in one.
+              const limits = i === 0 ? LIMITS : LIMITS.slice(-1)
+              expect(await observe(db, sessionOf(reader, sessionTeam), limits)).toEqual({
+                ...others,
+                pages: Object.fromEntries(limits.map(limit => [limit, page(limit)])),
+              })
             }
-            seen.listed += expected.list.length
-            seen.hidden += state.runs.length - expected.list.length
-            seen.onlySingle += expected.single.filter(id => !expected.list.includes(id)).length
+            seen.listed += list.length
+            seen.hidden += state.runs.length - list.length
+            seen.onlySingle += others.single.filter(id => !list.includes(id)).length
+            seen.paged += list.length > Math.min(...LIMITS) ? 1 : 0
           }
         })
       }),
