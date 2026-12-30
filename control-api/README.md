@@ -57,6 +57,8 @@ Validation behavior:
 - `iss` / `aud` checks
 - required claims: `userId`, `email`, `teamId`, `role`, `exp`
 
+These are V1 sessions. A sign-in that asks for `sessionContract: "v2"` gets a V2 session instead: `userSessionV2Token.ts` signs a token of one hour that names the session (`sid`, `sv`) and no team or role, and `POST /external/auth/session/renew` replaces it while the session row lives. `CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE` (default `true`) turns issuing and renewing off; see [V2 user sessions](../docs/deploy/releases-and-upgrades.md#v2-user-sessions).
+
 ### 3) RPC access JWT for `rpc-proxy`
 
 `rpcAuthToken.ts` issues short-lived RPC tokens for first-party app RPC access (RS256-signed):

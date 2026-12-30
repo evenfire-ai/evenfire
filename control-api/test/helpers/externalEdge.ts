@@ -27,14 +27,14 @@ export async function startExternalEdge(controlApiBaseUrl: string, serviceToken:
   const { createApp } = await import('../../../external-rest-api/src/app.js')
   const server: Server = createServer(createApp()).listen(0, '127.0.0.1')
   await once(server, 'listening')
-  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 
   async function send(
     method: string,
     path: string,
     o: { token?: string; body?: unknown; headers?: Record<string, string> } = {}
   ): Promise<EdgeReply> {
-    const res = await fetch(`${base}${path}`, {
+    const res = await fetch(`${url}/api/v1${path}`, {
       method,
       headers: {
         ...(o.token ? { authorization: `Bearer ${o.token}` } : {}),
@@ -53,6 +53,7 @@ export async function startExternalEdge(controlApiBaseUrl: string, serviceToken:
   }
 
   return {
+    url,
     send,
     /** The service credential the edge presents from now on. */
     presentServiceToken(token: string): void {

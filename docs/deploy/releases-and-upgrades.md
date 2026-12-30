@@ -2075,8 +2075,8 @@ rpc-proxy no longer reads six variables:
 
 Because of the first two, the order matters:
 
-1. Roll out the new images with the values you have still set. The order between
-   services does not matter.
+1. Roll out the new images with the values you have still set. This removal needs no
+   order between services, but [V2 user sessions](#v2-user-sessions) does.
 2. Restart `host-context-controller-api-gateway`. Applying the release restarts
    it only if its Deployment changed since the release you run, and this removal
    does not change it. Its pods mount `nginx.conf` with `subPath` and never see a
@@ -2154,13 +2154,91 @@ access token of `POST /api/v1/rpc/token` keeps working.
   as before. Keep each token lifetime at least 10 s above that timeout: with less,
   the stream can end before it delivers a status.
 
-The order matters:
-
-1. Roll out control-api and wait until every pod runs the new image.
-2. Roll out rpc-proxy, external-rest-api and mcp-host, in any order.
+Roll out control-api and wait until every pod runs the new image before you roll out
+rpc-proxy and mcp-host. [V2 user sessions](#v2-user-sessions) gives the whole order,
+with external-rest-api first.
 
 With the new rpc-proxy and the earlier control-api, a request whose token expires
 on the way does not answer 401, and the Desktop App does not ask for another token:
-the Host routes answer 503 `authority_unavailable` and the OAuth routes 502. To go back, roll back rpc-proxy before control-api.
+the Host routes answer 503 `authority_unavailable` and the OAuth routes 502. To go
+back, roll back rpc-proxy and mcp-host before control-api.
+
+There is no migration and no CRD change.
+
+### V2 user sessions
+
+control-api now issues V2 user sessions. A V1 session is one token of 30 days that
+belongs to a team. A V2 session belongs to the user, reaches what all their teams
+grant, and has a token of one hour that the client renews.
+
+- **Who gets one.** A client that signs in with the header
+  `x-evenfire-session-contract: v2`: with a password, with an external provider, or
+  by accepting an invitation. Without the header it still gets a V1 session. V1
+  sessions stay valid and do not change.
+- **What the client sees.** `teamId`, `teamName` and `role` are null in the profile
+  of the user, and the routes that act on the team of the session do not work. A
+  client of your own that asks for V2 uses `/api/v1/teams/:teamId` to read the team
+  and the role of the user in it, rename it, invite, change or remove a member, and
+  search its members. No route replaces the lists of `/api/v1/team/members`,
+  `/api/v1/team/contexts` and `/api/v1/team/agents`: `GET /api/v1/me/access/catalog`
+  gives what the user reaches directly and through all their teams together.
+- **Renewal.** `POST /api/v1/auth/session/renew` returns a new token, also when the
+  one presented has expired. The session ends after 14 days without use, and 30
+  days after the sign-in in any case. These limits have no variable. A user keeps up
+  to 20 sessions: one more ends the one used least recently.
+- **Revocation.** Signing out ends the session on the server, also with an expired
+  token. A password change or reset, and retiring the user, end every session of
+  the user. A renewed token replaces the earlier one, which still renews for about
+  10 s. Presented later, the earlier one is taken for a stolen copy and ends the
+  session. A client that loses the answer to a renewal and tries again after that
+  time must sign in again.
+- **GFS watch.** The watch now accepts a V2 session. It closes when every session of
+  the user ends. After signing out of a single session, a stream already open can
+  last until the token it was opened with expires, one hour at most.
+- **Database.** Each request with a V2 session writes the row of that session in
+  `control-postgres`, so requests of one session wait for each other there.
+
+Before you upgrade:
+
+- `CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE` now defaults to `true`. If you set
+  `CONTROL_API_USER_ACCESS_SESSION_V2_ACCEPTANCE` to `false`, control-api does not
+  start unless you set the first one to `false` too. No manifest of this repository
+  sets either.
+- Keep `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` and
+  `CONTROL_API_USER_ACCESS_RPC_DELEGATION_V2` unset. V2 sessions do not need them.
+- Keep the clocks of `control-postgres`, control-api and external-rest-api within 5 s
+  of each other. With more, a token just issued can be refused.
+- Every `users.id` must be a UUID of version 1 to 5, as the product creates them. A
+  user with another id cannot sign in with V2: a password sign-in answers 500, and one
+  with an external provider 503.
+
+The order matters. It also covers [Access token for one resource](#access-token-for-one-resource):
+
+1. Roll out external-rest-api. It works with the earlier control-api.
+2. Roll out control-api and wait until every pod runs the new image.
+3. Roll out rpc-proxy and mcp-host, in any order.
+4. Roll out the clients that ask for V2.
+
+To go back, follow it in reverse.
+
+To stop issuing V2 sessions without changing images, set
+`CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE` to `false` on control-api:
+
+- A client that asks for V2 cannot sign in, and does not get a V1 session instead: go
+  back to an earlier version of that client as well. A password sign-in and the
+  sign-in of the Desktop App with an external provider answer 426 `upgrade_required`.
+  The sign-in of Profile UI with an external provider answers 503. Accepting an
+  invitation, or setting the first password with its link, answers 400
+  `Invitation is not pending`, although the invitation stays pending.
+- `POST /api/v1/auth/session/renew` answers 401 from that moment, even for a token that
+  has not expired. An open V2 session works until its token expires, one hour at most.
+  The session is not revoked: if you turn issuance on again before it ends, its token
+  renews.
+- V1 sessions, and clients that do not ask for V2, notice nothing.
+
+To turn it on again, remove the variable; do not set it to `true`. An earlier
+control-api image does not start with `true` (`session_v2_issuance_unavailable`), so
+remove it or set it to `false` before you go back to one. That image does not issue or
+renew V2 sessions either, and can refuse the open ones at once.
 
 There is no migration and no CRD change.

@@ -7,7 +7,6 @@ import request from 'supertest'
 import { initDb } from '../src/db.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
-import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { createControlAdminInvitation } from '../src/services/adminAuthService.js'
 import { authenticateExternalUserSession } from '../src/services/auth/externalSessionAuthentication.js'
 import { createUserSession } from '../src/services/auth/userSessionService.js'
@@ -22,12 +21,9 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
-const accessPolicy = vi.hoisted(() => ({ resolveEffectiveUserAccessPolicy: vi.fn() }))
 const registration = vi.hoisted(() => ({
   validateControlAdminInvitationToken: vi.fn(),
 }))
-
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', () => accessPolicy)
 
 vi.mock('../src/services/controlAdminInvitationRegistrationService.js', async importOriginal => {
   const real =
@@ -60,19 +56,6 @@ vi.mock('../src/db.js', async importOriginal => {
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
-
-const policy = {
-  policyVersion: '1',
-  policyRevision: 'invitation-password-first-set-test',
-  acceptV1: false,
-  issueV1: false,
-  acceptV2: true,
-  issueV2: true,
-  renewV2: true,
-  switchCompatibility: false,
-  minimumClientVersion: null,
-  enforceMinimumClient: false,
-} as EffectiveUserAccessPolicy
 
 type StoredUser = {
   id: string
@@ -233,7 +216,6 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
     await holder.pool.query(`INSERT INTO teams(id, name) VALUES ($1, 'Password Setup Team')`, [
       teamId,
     ])
-    accessPolicy.resolveEffectiveUserAccessPolicy.mockResolvedValue(policy)
   }, 60_000)
 
   afterAll(async () => {
@@ -323,7 +305,6 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
     await expect(
       authenticateExternalUserSession(existingSession.token, {
         purpose: 'protected',
-        policy,
       })
     ).resolves.toMatchObject({ status: 'authenticated' })
 
@@ -366,7 +347,6 @@ describeRealPostgres('external invitation password setup on real PostgreSQL', ()
     await expect(
       authenticateExternalUserSession(existingSession.token, {
         purpose: 'protected',
-        policy,
       })
     ).resolves.toMatchObject({
       status: 'authenticated',

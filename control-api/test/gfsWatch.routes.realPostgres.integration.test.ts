@@ -366,11 +366,7 @@ describeRealPostgres('GFS watch routes on real Postgres', () => {
   })
 
   it('opens a stream for a V2 session and applies its command', async () => {
-    const policy = await policyWith({ acceptV1: true, acceptV2: true, issueV2: true })
-    const url = await mount({
-      authenticate: (token, options) =>
-        authn.authenticateExternalUserSession(token, { ...options, policy }),
-    })
+    const url = await mount()
     const user = await h.createUser()
     const v2 = await issuance.issueExternalUserSession(
       {
@@ -381,7 +377,7 @@ describeRealPostgres('GFS watch routes on real Postgres', () => {
         role: 'member',
         authenticationMethods: ['pwd'],
       },
-      { policy }
+      { policy: await accessPolicy.resolveEffectiveUserAccessPolicy() }
     )
     expect(v2.contract).toBe('v2')
     const headers = { 'x-user-session-token': v2.token }

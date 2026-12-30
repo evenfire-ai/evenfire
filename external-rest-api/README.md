@@ -42,7 +42,8 @@
 - `GET /api/v1/directory/search?q=...` - search the members of the team of the session
 
 The routes under `/api/v1/team/` and `/api/v1/directory/search` act on the team of the session. A V2
-session has none, so use `/api/v1/teams/:teamId/` instead.
+session has none, so use `/api/v1/teams/:teamId` instead. The lists of members, contexts and agents
+have no equivalent there.
 
 ## Roles
 

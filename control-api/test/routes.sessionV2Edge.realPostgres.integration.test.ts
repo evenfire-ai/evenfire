@@ -10,9 +10,10 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import * as k8s from '@kubernetes/client-node'
+import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { createPublicKey, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { type Server, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Client, Pool } from 'pg'
@@ -50,6 +51,7 @@ import {
   issueV2Session,
   seedTeamUnionUser,
 } from './fixtures/teamUnionUser.js'
+import { type ExternalEdge, startExternalEdge } from './helpers/externalEdge.js'
 import {
   type Answer,
   CONTENT,
@@ -193,6 +195,7 @@ describeRealPostgres('A V2 session through the edge (real Postgres)', () => {
   let checkpoints = 0
   let adminPool: Pool
   let dbPool: Pool
+  let edge: ExternalEdge | undefined
   let operator: string
   let gateway: K8sGateway
   let fs: Gfs
@@ -252,20 +255,12 @@ describeRealPostgres('A V2 session through the edge (real Postgres)', () => {
       costs.push(cost)
       requests.run(cost, () => controlApi(req, res))
     })
-    vi.stubEnv('EXTERNAL_REST_API_CONTROL_API_BASE_URL', `${urls['control-api']}/api/v1`)
-    vi.stubEnv(
-      'EXTERNAL_REST_API_CONTROL_API_SERVICE_TOKEN',
+    vi.stubEnv('EXTERNAL_REST_API_GFS_UPLOAD_REQUESTS_PER_MINUTE', '100000')
+    edge = await startExternalEdge(
+      `${urls['control-api']}/api/v1`,
       config.internalServiceTokens['external-rest-api']
     )
-    vi.stubEnv('EXTERNAL_REST_API_GFS_UPLOAD_REQUESTS_PER_MINUTE', '100000')
-    vi.stubEnv(
-      'EXTERNAL_REST_API_JWT_PUBLIC_KEY',
-      createPublicKey(config.sessionJwtPrivateKey)
-        .export({ type: 'spki', format: 'pem' })
-        .toString()
-    )
-    const { createApp: createEdge } = await import('../../external-rest-api/src/app.js')
-    urls.edge = await listen(createEdge())
+    urls.edge = edge.url
 
     const kc = new k8s.KubeConfig()
     kc.loadFromFile(kube.kubeconfig())
@@ -304,6 +299,7 @@ describeRealPostgres('A V2 session through the edge (real Postgres)', () => {
     try {
       vi.restoreAllMocks()
       vi.unstubAllEnvs()
+      await edge?.close()
       await Promise.all(
         servers.map(server => {
           server.closeAllConnections()
@@ -386,6 +382,26 @@ describeRealPostgres('A V2 session through the edge (real Postgres)', () => {
       expect(GATE_CODES, `${method} ${path}`).not.toContain(response.body?.error)
     }
     return { status: response.status, body: response.body, text, headers: response.headers }
+  }
+
+  /** The session of a V2 client: the password login of the edge, asked for that contract. */
+  async function signIn(user: TeamUnionUser): Promise<string> {
+    const password = 'fixture-session-v2-edge-password'
+    await dbPool.query('UPDATE users SET password_hash = $2 WHERE id = $1', [
+      user.userId,
+      await bcrypt.hash(password, 12),
+    ])
+    // One verification at a time is paced for the whole service.
+    await dbPool.query(
+      `UPDATE password_verification_pace SET next_permit = clock_timestamp() - interval '1 second'`
+    )
+    const { status, body } = await edge!.send('POST', '/auth/password-login', {
+      headers: { 'x-evenfire-session-contract': 'v2' },
+      body: { email: user.email, password },
+    })
+    expect(status).toBe(200)
+    expect(jwt.decode(body.token)).toMatchObject({ ver: 2, sub: user.userId })
+    return body.token
   }
 
   const gfsOf = (service: Service, delegation?: string) => {
@@ -730,7 +746,7 @@ describeRealPostgres('A V2 session through the edge (real Postgres)', () => {
 
   it('leaves the machinery of delegations asleep, with and without a valid one', async () => {
     const user = await seedTeamUnionUser(db(), operator)
-    const session = await issueV2Session(user)
+    const session = await signIn(user)
     const v1Session = await issueV1Session(user, user.teamA)
     const grantee = await seedActiveMember(db(), {})
     const existing = await bindings()
@@ -810,7 +826,7 @@ describeRealPostgres('A V2 session through the edge (real Postgres)', () => {
   }, 120_000)
 
   it('issues no delegation and checks none', async () => {
-    const session = await issueV2Session(await seedTeamUnionUser(db(), operator))
+    const session = await signIn(await seedTeamUnionUser(db(), operator))
     const { operationId, resource, target } = workflowActions.read(NS, 'any')
     const body = { version: 2, operationId, resource, target }
     const issued = await send('edge', 'post', '/rpc/delegations', session, { body })

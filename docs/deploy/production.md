@@ -495,10 +495,11 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
     change, keep `signed-assertion-v1` until the hold clears or the Host
     wakes, so the list can stay non-empty for them.
 
-- **Keep V2 off.** Leave `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` unset on
-  control-api for the whole life of this release, including through any RPC
-  Proxy rollback. A Host refuses every request that carries V2 authority, and
-  an RPC Proxy older than this release refuses the V2 checkpoint that
+- **Keep action context V2 off.** Leave `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2`
+  unset on control-api for the whole life of this release, including through any RPC
+  Proxy rollback. [V2 user sessions](releases-and-upgrades.md#v2-user-sessions) are a
+  separate setting and do not need it. A Host refuses every request that carries V2
+  authority, and an RPC Proxy older than this release refuses the V2 checkpoint that
   control-api now returns with the edge assertion.
 - **Issuer.** control-api signs with `CONTROL_API_RPC_JWT_ISSUER` from
   ConfigMap `control-api-config` (namespace `control-plane`). Each Host checks
@@ -537,7 +538,7 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   | What you see                                              | Meaning                                                                                                                                                                                         |
   | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
   | `missing`                                                 | An RPC Proxy older than this release, or a V2 request with no assertion.                                                                                                                        |
-  | `v2-refused`                                              | The request carries V2 authority: the V2 policy is on. Turn it off.                                                                                                                             |
+  | `v2-refused`                                              | The request carries V2 authority: `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` is on in control-api. Unset it.                                                                                   |
   | `no-verification-key`                                     | `CLERUM_AUTH_JWT_PUBLIC_KEY` is empty and `CLERUM_ENABLE_AUTH=false`. With auth on (the default), a Host with no key does not start.                                                            |
   | `verify-failed` with `JsonWebTokenError` on every request | The Host's key or issuer differs from control-api's signer.                                                                                                                                     |
   | `verify-failed` with `TokenExpiredError`                  | Clock skew, or a request at the end of its assertion's life.                                                                                                                                    |
