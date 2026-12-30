@@ -463,7 +463,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
-| [Remote desktop view removed](#remote-desktop-view-removed)                              | You run rpc-proxy, or you create its secrets with `gen-jwt-keys.sh`. rpc-proxy no longer needs three settings, but the earlier image does not start without two of them. Delete them only after the rollback window.                                                                                                                                                                                                                                                                                        |
+| [Remote desktop view removed](#remote-desktop-view-removed)                              | You run rpc-proxy, or you create its secrets with `gen-jwt-keys.sh`. rpc-proxy no longer reads six settings, but the earlier image does not start without two of them. Delete them only after the rollback window.                                                                                                                                                                                                                                                                                          |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
 #### Snippet runner Node permissions
@@ -2064,11 +2064,17 @@ Host do not change.
   route and no longer accepts connections from rpc-proxy. The route goes away
   only when you restart the gateway (step 2 below).
 
-rpc-proxy no longer reads `RPC_PROXY_HCC_BASE_URL`,
-`RPC_PROXY_DESKTOP_COOKIE_SECRET` and `RPC_PROXY_DESKTOP_API_TOKEN`. The earlier
-image does not start in production without the first two, so the order matters:
+rpc-proxy no longer reads six variables:
 
-1. Roll out the new images with the three values still set. The order between
+- The earlier image does not start in production without
+  `RPC_PROXY_HCC_BASE_URL` and `RPC_PROXY_DESKTOP_COOKIE_SECRET`.
+- The earlier image starts without `RPC_PROXY_DESKTOP_API_TOKEN` (it logs a
+  warning), `RPC_PROXY_DESKTOP_COOKIE_NAME`,
+  `RPC_PROXY_DESKTOP_COOKIE_MAX_AGE_MS` and `RPC_PROXY_DESKTOP_PORT`.
+
+Because of the first two, the order matters:
+
+1. Roll out the new images with the values you have still set. The order between
    services does not matter.
 2. Restart `host-context-controller-api-gateway`. Applying the release restarts
    it only if its Deployment changed since the release you run, and this removal
@@ -2082,7 +2088,7 @@ image does not start in production without the first two, so the order matters:
    kubectl --context "${KCTX:?}" -n control-plane rollout status deployment/host-context-controller-api-gateway
    ```
 
-3. Delete the three values after the rollback window closes. Leaving them set
+3. Delete the values after the rollback window closes. Leaving them set
    does no harm.
 4. To go back to an earlier rpc-proxy image after you deleted them, set them
    again first. That image then starts, but its desktop view works only if you
@@ -2096,7 +2102,9 @@ image does not start in production without the first two, so the order matters:
    running it again deletes them from `rpc-proxy-secrets`. Do not rotate keys
    with it during the rollback window, or set both values again afterwards. Do
    not use it to install an earlier release.
-6. On minikube, the overlay drops the three variables together with the image
+6. On minikube, the overlay drops the three variables it set
+   (`RPC_PROXY_HCC_BASE_URL`, `RPC_PROXY_DESKTOP_COOKIE_SECRET` and
+   `RPC_PROXY_DESKTOP_API_TOKEN`) together with the image
    change. To go back, apply the earlier overlay too.
 
 Keep the `desktop-api-token` key of `inter-service-tokens`. An installation may
