@@ -83,6 +83,12 @@ const RUNTIME_CONFIG_DIR_NAME = 'runtime-configs'
  * variable and they are all still there.
  */
 const ONBOARDING_PREVIEW = process.env.EVENFIRE_ONBOARDING_PREVIEW?.trim().toLowerCase() === 'true'
+/**
+ * Passed by scripts/start-branded-app.mjs (npm run dev, npm start, make local-app),
+ * which launches a forge-packaged app: `app.isPackaged` is true there, so this flag
+ * is what marks the launch as a local development build.
+ */
+export const DESKTOP_DEV_PACKAGE_FLAG = '--evenfire-desktop-dev-package'
 const ONBOARDING_PREVIEW_DIR_NAME = 'runtime-configs-onboarding-preview'
 const activeRuntimeConfigDirName = ONBOARDING_PREVIEW
   ? ONBOARDING_PREVIEW_DIR_NAME
@@ -673,7 +679,7 @@ const envRuntimeConfig = validateRuntimeConfig({
   appName: requiredOrDefault('DESKTOP_APP_NAME', DEFAULT_APP_NAME),
 })
 const desktopDevPackageRuntimeConfigEnabled =
-  process.argv.includes('--evenfire-desktop-dev-package') &&
+  process.argv.includes(DESKTOP_DEV_PACKAGE_FLAG) &&
   runtimeEndpointsMatch(envRuntimeConfig, localhostRuntimeConfig)
 const canUseEnvRuntimeConfig = !app?.isPackaged || desktopDevPackageRuntimeConfigEnabled
 const envRuntimeConfigured = Boolean(

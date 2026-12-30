@@ -143,7 +143,8 @@ export type DesktopReleaseStatus = {
   releaseTag?: string
   externalRestApiVersion?: string
   rpcProxyVersion?: string
-  reason?: string
+  /** Set when below the minimum but not blocked: a local development build. */
+  reason?: 'local_build_not_enforced'
 }
 
 export type PendingWorkflowApproval = {

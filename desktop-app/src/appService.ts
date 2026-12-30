@@ -23,6 +23,7 @@ import {
 import { sameChatDeletionIdentity } from './chatStore.js'
 import { bindChatStoreForUser, unbindChatStore } from './chatStoreBinding.js'
 import {
+  DESKTOP_DEV_PACKAGE_FLAG,
   clearDesktopRuntimeConfigSelection,
   config,
   deleteDesktopRuntimeConfigOption,
@@ -457,6 +458,21 @@ function readDesktopPackageVersion(): string | null {
     }
   }
   return null
+}
+
+const DESKTOP_UPDATE_ENFORCE_ENV = 'EVENFIRE_ENFORCE_DESKTOP_UPDATE'
+
+function isEnabledFlag(value: string | undefined): boolean {
+  return ['1', 'true'].includes(
+    String(value ?? '')
+      .trim()
+      .toLowerCase()
+  )
+}
+
+/** An unpackaged Electron run, or the branded dev package start-branded-app.mjs launches. */
+function isLocalDesktopBuild(desktopApp: { isPackaged: boolean }): boolean {
+  return !desktopApp.isPackaged || process.argv.includes(DESKTOP_DEV_PACKAGE_FLAG)
 }
 
 function resolveDesktopAppVersion(desktopApp: { isPackaged: boolean; getVersion: () => string }) {
@@ -3748,13 +3764,28 @@ export class AppService {
     const currentVersion = resolveDesktopAppVersion(app)
     const token = this.requireSessionToken()
     const policy = await this.authClient.getDesktopReleasePolicy(token)
-    const updateRequired = compareSemverLike(currentVersion, policy.minimumDesktopVersion) < 0
+    const belowMinimum = compareSemverLike(currentVersion, policy.minimumDesktopVersion) < 0
+    // A local build runs a branch, not a release, so "Download update" cannot help
+    // it: only installed releases are blocked, as electron-updater skips dev builds.
+    // EVENFIRE_ENFORCE_DESKTOP_UPDATE=1 blocks a local build too, to exercise the
+    // update dialog.
+    const enforced =
+      !isLocalDesktopBuild(app) || isEnabledFlag(process.env[DESKTOP_UPDATE_ENFORCE_ENV])
+    const localBuildExempt = belowMinimum && !enforced
+    if (localBuildExempt) {
+      console.warn(
+        `[AppService] local build ${currentVersion} is below the minimum desktop version ` +
+          `${policy.minimumDesktopVersion}; not blocking. Merge dev if backend calls fail, ` +
+          `or set ${DESKTOP_UPDATE_ENFORCE_ENV}=1 to show the update dialog.`
+      )
+    }
     return {
       checked: true,
       currentVersion,
       latestVersion: policy.desktopVersion,
       minimumVersion: policy.minimumDesktopVersion,
-      updateRequired,
+      updateRequired: belowMinimum && enforced,
+      ...(localBuildExempt ? { reason: 'local_build_not_enforced' } : {}),
       releaseUrl: policy.releaseUrl,
       releaseId: policy.releaseId,
       releaseTag: policy.releaseTag,
