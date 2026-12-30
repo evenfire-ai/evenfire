@@ -347,7 +347,7 @@ volume](#go-back-to-the-old-volume).
        abort("the volume of the claim is not known") if used.empty? || place[used[0]].empty?
        same = others.select { |v| place[v] == place[used[0]] }.map { |v| v["metadata"]["name"] }
        abort("SAME PLACE as #{same.join(" ")}") if same.any?
-     ' "$PV" && OWN_PLACE="yes $KCTX/$NS"
+     ' "$PV" && OWN_PLACE="yes $KCTX/$NS/$PV"
      [ "$OWN_PLACE" = no ] && echo "STOP: volume $PV" || echo "OK: volume $PV has its own place."
    }
    ```
@@ -362,59 +362,58 @@ volume](#go-back-to-the-old-volume).
    platform again with steps 5 to 7; there is nothing to repeat in step 7. After any
    other `STOP`, repair what the errors name and run the block again.
 
-3. Restore the roles first, then the database. This must print 0. Anything else is
-   not an empty volume: stop.
-
-   ```bash
-   pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = '\''public'\''"' </dev/null
-   ```
-
-   One error is expected from the roles, because the superuser already exists. This
-   block leaves that one out and shows every other. Paste it alone, with its outer
-   braces, as in step 2:
+3. Restore the roles first, then the database. The first block refuses a volume that
+   has any tables. One error is expected from the roles, because the superuser already
+   exists: the block leaves that one out and shows every other. Paste it alone, with
+   its outer braces, as in step 2:
 
    ```bash
    {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
      ROLES_RESTORED=no
-     ROLES_RAN=yes
-     SUPERUSER=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
-     ROLE_OUTPUT=$(pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' \
-       <"$BACKUP/roles.sql") || ROLES_RAN=no
-     ROLE_ERRORS=$(printf '%s\n' "$ROLE_OUTPUT" | sed 's/^psql:<stdin>:[0-9]*: //' |
-       grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$SUPERUSER\" already exists")
-     if [ "$ROLES_RAN" = yes ] && [ -n "$SUPERUSER" ] && [ -z "$ROLE_ERRORS" ]; then
-       ROLES_RESTORED="yes $KCTX/$NS"
-       echo "OK: the roles are restored."
-     else
-       echo "STOP: the roles are not restored, and the database is NOT restored. Errors, here or above:"
-       printf '%s\n' "$ROLE_ERRORS"
+     ERRORS=
+     PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+     TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
+     if [ "$TABLES" = 0 ]; then
+       ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
+       ERRORS=$(pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null && echo done' \
+         <"$BACKUP/roles.sql" | sed 's/^psql:<stdin>:[0-9]*: //' |
+         grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
+       [ "$ERRORS" = done ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
      fi
+     [ "$ROLES_RESTORED" = no ] && echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS" ||
+       echo "OK: the roles are restored."
    }
    ```
 
    Go on only after `OK`. After `STOP`, repair what the errors name and run the block
-   again. If it then stops because other roles already exist, the first try created
-   them: give Postgres an empty volume again, with step 2 from its first block, and
-   repeat this step. The volume of the failed try is kept too. If you cannot repair
-   it, [go back to the old volume](#go-back-to-the-old-volume).
+   again. If it stops because there are tables or other roles, or no database at all, the
+   volume is not empty: it has what a try before this one left, or it is the old one.
+   Give Postgres an empty volume again, with step 2 from its first block, and repeat this
+   step. Every volume is kept. If you cannot repair it, [go back to the old
+   volume](#go-back-to-the-old-volume).
 
    The dump creates the database with its grants and settings. This block does
-   nothing in a shell where the roles were not restored, or when `KCTX` or `NS` has
-   changed since then:
+   nothing unless the block before ended with `OK` in this shell and Postgres still has
+   the same volume. It never touches the old one:
 
    ```bash
-   if [ "$ROLES_RESTORED" = "yes $KCTX/$NS" ] &&
-     pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
-     pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"; then
-     echo "OK: the database is restored."
-   else
-     echo "STOP: the database is NOT restored. Do not go on to step 4."
-   fi
+   {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+     if [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
+       pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
+       pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"; then
+       echo "OK: the database is restored."
+     else
+       echo "STOP: the database is NOT restored. Do not go on to step 4. Volume $PV, roles restored: $ROLES_RESTORED"
+     fi
+   }
    ```
 
    After `STOP`, repair what the errors name and run this block again. It removes what
-   the failed try left. After `OK`, compare the database with the manifest, before
-   step 4 changes it:
+   the failed try left. If there are no errors, run the block before it. After `OK`,
+   compare the database with the manifest, before step 4 changes it:
 
    ```bash
    {
@@ -423,6 +422,7 @@ volume](#go-back-to-the-old-volume).
      FOUND=$(bash -c '. deploy/scripts/lib/control-db-backup.sh && printf "%s\n" "$FACTS_SQL"' |
        pg 'psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' | sort)
      if [ -n "$WANTED" ] && [ "$FOUND" = "$WANTED" ]; then
+       ROLES_RESTORED=no
        echo "OK: the database matches the manifest."
      else
        printf 'STOP: they differ.\nManifest:\n%s\nDatabase:\n%s\n' "$WANTED" "$FOUND"
@@ -430,7 +430,8 @@ volume](#go-back-to-the-old-volume).
    }
    ```
 
-   Go on only after `OK`. After `STOP`, run the block before this one again. If the
+   Go on only after `OK`. From then on the block before this one does nothing any more,
+   so it cannot drop the restored database. After `STOP`, run that block again. If the
    database still differs, [go back to the old volume](#go-back-to-the-old-volume).
 
 4. If the release that is deployed is newer than the backup, meaning it has
@@ -627,9 +628,10 @@ DELETE_PV='<name of the volume to delete>'
 ```bash
 {
   : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${DELETE_PV:?set it first}"
+  PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
   FOUND=$(kubectl --context "$KCTX" get pv "$DELETE_PV" \
     -o jsonpath='{.status.phase} {.spec.claimRef.namespace}/{.spec.claimRef.name}')
-  if [ "$OWN_PLACE" = "yes $KCTX/$NS" ] && [ "$FOUND" = "Released $NS/control-postgres-data" ]; then
+  if [ "$OWN_PLACE" = "yes $KCTX/$NS/$PV" ] && [ "$FOUND" = "Released $NS/control-postgres-data" ]; then
     kubectl --context "$KCTX" patch pv "$DELETE_PV" \
       -p '{"spec": {"persistentVolumeReclaimPolicy": "Delete"}}'
   else
