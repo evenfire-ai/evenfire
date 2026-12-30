@@ -1,8 +1,9 @@
 import type React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { INVITE_ADMIN_STEPS } from '../../app/control-admins/new/constants'
 import CreateControlAdminInvitationPage from '../../app/control-admins/new/page'
-import { inviteControlAdmin } from '../../lib/api'
+import { getAdminTeams, inviteControlAdmin } from '../../lib/api'
 
 const mockPush = vi.fn()
 const mockShowToast = vi.fn()
@@ -76,5 +77,31 @@ describe('CreateControlAdminInvitationPage', () => {
       })
     })
     expect(mockPush).toHaveBeenCalledWith('/users-and-teams/admins')
+  })
+
+  it('describes each step by its id, whatever its label says', async () => {
+    vi.mocked(getAdminTeams).mockResolvedValue({ items: [] })
+    const steps = Object.values(INVITE_ADMIN_STEPS)
+    const englishLabels = steps.map(({ label }) => label)
+    steps.forEach((step, index) => {
+      step.label = `Paso ${index}`
+    })
+    try {
+      render(<CreateControlAdminInvitationPage />)
+      expect(screen.getByRole('heading', { name: 'Admin email' })).toBeInTheDocument()
+      fireEvent.change(screen.getByLabelText(/Email/), { target: { value: 'a@example.com' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+      expect(screen.getByRole('heading', { name: 'Review invitation' })).toBeInTheDocument()
+      fireEvent.click(screen.getByLabelText(/Create access to Desktop App/))
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+      expect(screen.getByRole('heading', { name: 'Desktop App access' })).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+      expect(screen.getByRole('heading', { name: 'Send invitation' })).toBeInTheDocument()
+      await waitFor(() => expect(getAdminTeams).toHaveBeenCalled())
+    } finally {
+      steps.forEach((step, index) => {
+        step.label = englishLabels[index]
+      })
+    }
   })
 })

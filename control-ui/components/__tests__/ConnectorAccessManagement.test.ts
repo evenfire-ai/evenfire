@@ -3,6 +3,7 @@ import type { ContextResource, HostResource, McpServerResource } from '@lib/api'
 import * as api from '@lib/api'
 import {
   addConnectorToAgentContexts,
+  connectorAccessMutationError,
   connectorAgentBindingsFromContexts,
   connectorAgentTargetsFromHosts,
   loadConnectorAccessState,
@@ -194,6 +195,23 @@ describe('connector access management', () => {
       )
     ).rejects.toThrow(/could not be resolved/)
     expect(api.updateContext).not.toHaveBeenCalled()
+  })
+
+  it('explains a Context without a version, however the error is worded', async () => {
+    const error: Error = await addConnectorToAgentContexts(
+      { name: 'search', namespace: 'mcp-server' },
+      [{ name: 'agent-a', contextRef: 'context-resource' }],
+      [makeContext('context-resource', 'context-alias', [], '')]
+    ).then(
+      () => expect.unreachable('the write must be refused'),
+      caught => caught
+    )
+    error.message = 'Reworded'
+    expect(api.updateContext).not.toHaveBeenCalled()
+    expect(connectorAccessMutationError(error, 'fallback')).toBe(
+      'This connector’s access is missing a server version. Reload the page and try again.'
+    )
+    expect(connectorAccessMutationError(new Error('Reworded'), 'fallback')).toBe('Reworded')
   })
 
   it('removes only the connector from the existing agent context binding', async () => {
