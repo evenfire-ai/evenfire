@@ -103,6 +103,15 @@ The new access discovery endpoints are forwarding-only endpoints that preserve c
   missing from its list. `connectors` lists the servers of the contexts that the user's agents use, so
   it can be `ok` and empty for a user who holds a context without an agent and may still connect an
   account of its servers.
+  How a client reads the answer:
+  - Section `status`: with `partial` the list is valid but something could not be read; `error` and
+    `not_requested` have no list. With any of the three, keep what you last had for whatever
+    is not listed. Delete local data only on `ok`.
+  - `teams` names only the teams that appear in some `access` of the answer, not every team of the user.
+  - Connector `status` `unknown`: its account could not be read. `canConnect: null`: whether the user may
+    connect it could not be decided. Both mean "not known", never "no": do not show them as not
+    connected or not allowed.
+  - `invocable`: the server is enabled and can be called. It says nothing about the account.
 - `/api/v1/teams/:teamId/...` forwards to `control-api` `/api/v1/external/teams/:teamId/...`, and its
   directory search to `/api/v1/external/directory/search?teamId=`. `control-api`'s 4xx and 503 keep
   their status; any other failure of it is a `502`.
