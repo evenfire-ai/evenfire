@@ -125,6 +125,7 @@ function facts(change: Partial<Attestation> = {}): Attestation {
 }
 
 describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
+  /** Creates and drops the database of this suite, and ends connections to it. */
   let serverPool: Pool
   /** The owner of the schema, for fixtures and for looking at the tables. */
   let pool: Pool
@@ -2001,7 +2002,7 @@ describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
         if (count > times) return
         const ended = new Promise(resolve => client.once('end', resolve))
         const { processID } = client as unknown as { processID: number }
-        await pool.query('SELECT pg_terminate_backend($1)', [processID])
+        await serverPool.query('SELECT pg_terminate_backend($1)', [processID])
         await ended
       })
     }
