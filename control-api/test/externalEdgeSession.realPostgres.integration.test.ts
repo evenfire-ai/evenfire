@@ -51,6 +51,14 @@ const describeRealPostgres = adminUrl ? describe : describe.skip
 const PASSWORD = 'fixture-edge-session-password'
 const ASK_V2 = { 'x-evenfire-session-contract': 'v2' }
 
+async function closeServices(edge?: ExternalEdge, world?: UserSessionV2World): Promise<void> {
+  try {
+    await edge?.close()
+  } finally {
+    await world?.close()
+  }
+}
+
 describeRealPostgres('a user session through the edge', () => {
   let w: UserSessionV2World
   let edge: ExternalEdge
@@ -66,9 +74,11 @@ describeRealPostgres('a user session through the edge', () => {
   }, 120_000)
   afterAll(async () => {
     try {
-      await edge?.close()
-      await w?.close()
-      await adminPool?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
+      try {
+        await closeServices(edge, w)
+      } finally {
+        await adminPool?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
+      }
     } finally {
       await adminPool?.end()
     }
@@ -320,12 +330,14 @@ describeRealPostgres('a user session through the edge', () => {
 
   describe('with V2 issuance turned off in the configuration', () => {
     const offDatabase = userSessionV2Database()
-    let byDefault: { w: UserSessionV2World; edge: ExternalEdge }
+    let byDefault: { w: UserSessionV2World; edge: ExternalEdge } | undefined
+    let offAdminPool: Pool | undefined
 
     // The configuration is read once per process, so the services are loaded again.
     beforeAll(async () => {
       byDefault = { w, edge }
-      await adminPool!.query(`CREATE DATABASE "${offDatabase}"`)
+      offAdminPool = new Pool({ connectionString: adminUrl })
+      await offAdminPool.query(`CREATE DATABASE "${offDatabase}"`)
       vi.stubEnv('CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE', 'false')
       vi.resetModules()
       w = await createUserSessionV2World(adminUrl!, offDatabase)
@@ -333,10 +345,19 @@ describeRealPostgres('a user session through the edge', () => {
     }, 120_000)
     afterAll(async () => {
       const off = { w, edge }
-      ;({ w, edge } = byDefault)
-      if (off.edge !== edge) await off.edge.close()
-      if (off.w !== w) await off.w.close()
-      await adminPool!.query(`DROP DATABASE IF EXISTS "${offDatabase}" WITH (FORCE)`)
+      try {
+        if (byDefault) ({ w, edge } = byDefault)
+        try {
+          await closeServices(
+            off.edge === edge ? undefined : off.edge,
+            off.w === w ? undefined : off.w
+          )
+        } finally {
+          await offAdminPool?.query(`DROP DATABASE IF EXISTS "${offDatabase}" WITH (FORCE)`)
+        }
+      } finally {
+        await offAdminPool?.end()
+      }
     })
 
     it('refuses a password login that asks for V2, and still issues V1', async () => {
