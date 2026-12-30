@@ -104,17 +104,18 @@ async function lockReplaceSetWriters(db: DbClient, userId: string): Promise<void
   )
 }
 
-async function deleteDesktopSignInCodes(db: DbClient, userId: string): Promise<void> {
-  await db.query(`DELETE FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`, [userId])
-}
-
 /**
  * The locks a removal needs before the member's `users` row. An approval
  * decision holds the approval row, a redeem the sign-in code, and a save of
  * workflow grants, Hosts or Contexts its advisory lock, while it waits for the
  * `users` row; a removal that took the `users` row first would deadlock with
- * them. The codes are deleted here, because the runtime role may not lock a
- * code row in another way.
+ * them.
+ *
+ * The codes that a redeem can hold are deleted here, because the runtime role
+ * may not lock a code row in another way. The hour covers a code that expired
+ * after a redeem took it. Older codes are deleted under the `users` row: a
+ * sign-in holds that row while its mint deletes codes that expired more than a
+ * day ago.
  *
  * The personal connector grants come first: a refresh holds its row while it
  * calls the provider, and a removal that waits for it must not hold a lock that
@@ -131,7 +132,12 @@ export async function lockMemberAccessWriters(db: DbClient, userId: string): Pro
       FOR UPDATE`,
     [userId]
   )
-  await deleteDesktopSignInCodes(db, userId)
+  await db.query(
+    `DELETE FROM oidc_desktop_sign_in_codes
+      WHERE user_id = $1::uuid
+        AND expires_at > now() - interval '1 hour'`,
+    [userId]
+  )
   await lockReplaceSetWriters(db, userId)
   // A save of Hosts with an expected list locks this whole table, whoever it is
   // for, and then waits for that person's `users` row. A team admin who removes
@@ -415,8 +421,8 @@ export async function endMemberGrantsInTransaction(
     })
   }
 
-  // Again under the `users` row, for a code minted since the first time.
-  await deleteDesktopSignInCodes(db, userId)
+  // Under the `users` row: the older codes, and one minted since the early step.
+  await db.query(`DELETE FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`, [userId])
 
   await appendControlApiPermissionEventsInTransaction(db, {
     operatorSub: actor.operatorSub,

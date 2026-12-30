@@ -5,6 +5,7 @@ import { withTransaction } from '../../src/db.js'
 import { deriveOAuthEncryptionKey } from '../../src/oauth/encryption.js'
 import { bootstrapSharedOAuthGrant, upsertOAuthGrant } from '../../src/oauth/store.js'
 import {
+  hashDesktopSignInCode,
   mintDesktopSignInCode,
   s256Challenge,
 } from '../../src/services/auth/oidcDesktopSignInCode.js'
@@ -225,6 +226,18 @@ export function createMemberAccessFixture(getPool: () => Pool) {
     return { code, codeVerifier }
   }
 
+  /** A sign-in code of the member that expired this long ago, and its hash. */
+  async function mintExpiredDesktopCode(userId: string, ago: string): Promise<string> {
+    const { code } = await mintDesktopCode(userId, null)
+    const hash = hashDesktopSignInCode(code)
+    await db.query(
+      `UPDATE oidc_desktop_sign_in_codes SET expires_at = now() - $2::interval
+        WHERE code_hash = $1`,
+      [hash, ago]
+    )
+    return hash
+  }
+
   async function invite(
     email: string,
     input: {
@@ -368,6 +381,7 @@ export function createMemberAccessFixture(getPool: () => Pool) {
     connectPersonally,
     requestApproval,
     mintDesktopCode,
+    mintExpiredDesktopCode,
     invite,
     seedMember,
     snapshot,

@@ -7,6 +7,11 @@ import {
   completeControlAdminInvitation,
   createControlAdminInvitation,
 } from '../src/services/adminAuthService.js'
+import {
+  hashDesktopSignInCode,
+  mintDesktopSignInCode,
+  s256Challenge,
+} from '../src/services/auth/oidcDesktopSignInCode.js'
 import { redeemDesktopSignInCode } from '../src/services/auth/oidcDesktopSignInRedeem.js'
 import { setAgentUsers, setUserAgents } from '../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
@@ -766,6 +771,66 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
 
       expect(valueOf(removed)).toMatchObject({ outcome })
       expect(valueOf(redeemed)).toEqual({ status: 'invalid_code', verifierMismatch: false })
+      await expectRemoved(member, outcome)
+    })
+
+    it('ends the code of a sign-in that is first and deletes old codes', async () => {
+      const member = await fixture.seedMember('mint-first', outcome, await seedTeams())
+      const old = await fixture.mintExpiredDesktopCode(member.id, '2 days')
+      const codes = async (client: PoolClient) =>
+        (
+          await client.query<{ code_hash: string }>(
+            `SELECT code_hash FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`,
+            [member.id]
+          )
+        ).rows.map(row => row.code_hash)
+      let signIn!: PoolClient
+
+      // The order of a sign-in: the person first, then the clean-up and the code.
+      const removed = await whileWaiting(
+        client => {
+          signIn = client
+          return lockRow(client, 'users', 'id = $1::uuid', [member.id])
+        },
+        () => removeByAdministrator(member.id),
+        async () => {
+          expect(await codes(signIn)).toContain(old)
+          const { code } = await mintDesktopSignInCode(signIn, {
+            userId: member.id,
+            teamId: null,
+            codeChallenge: s256Challenge('race-verifier'),
+            registrationId: DESKTOP_REGISTRATION_ID,
+            configurationGeneration: DESKTOP_CONFIGURATION_GENERATION,
+          })
+          expect(await codes(signIn)).toContain(hashDesktopSignInCode(code))
+          expect(await codes(signIn)).not.toContain(old)
+        }
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+    })
+
+    it('waits for a redeem whose code expired after the redeem took it', async () => {
+      const member = await fixture.seedMember('redeem-expired', outcome, await seedTeams())
+      const code = await fixture.mintExpiredDesktopCode(member.id, '1 minute')
+      let redeeming!: PoolClient
+
+      // The row locks of a redeem, in its order: the code, then the person.
+      const removed = await whileWaiting(
+        async client => {
+          redeeming = client
+          const taken = await client.query(
+            `DELETE FROM oidc_desktop_sign_in_codes WHERE code_hash = $1`,
+            [code]
+          )
+          expect(taken.rowCount).toBe(1)
+        },
+        () => removeByAdministrator(member.id),
+        () => lockRow(redeeming, 'users', 'id = $1::uuid', [member.id])
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
       await expectRemoved(member, outcome)
     })
 

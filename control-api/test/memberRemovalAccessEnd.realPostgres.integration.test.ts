@@ -432,6 +432,18 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       ])
     })
 
+    it('deletes the sign-in codes of the member that expired', async () => {
+      const member = await fixture.seedMember('expired-codes', outcome, await seedTeams())
+      for (const ago of ['1 minute', '2 hours', '2 days']) {
+        await fixture.mintExpiredDesktopCode(member.id, ago)
+      }
+      expect((await fixture.snapshot(member)).desktopCodes).toHaveLength(4)
+
+      await removeByAdministrator(member.id)
+
+      expect((await fixture.snapshot(member)).desktopCodes).toEqual([])
+    })
+
     it('refuses the sessions, the sign-in code and the invitations of the member', async () => {
       const teams = await seedTeams()
       const seeded = async (label: string) => {
