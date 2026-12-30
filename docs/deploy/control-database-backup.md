@@ -648,6 +648,8 @@ DELETE_PV='<name of the volume to delete>'
   PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
   FOUND=$(kubectl --context "$KCTX" get pv "$DELETE_PV" \
     -o jsonpath='{.status.phase} {.spec.claimRef.namespace}/{.spec.claimRef.name}')
+  kubectl --context "$KCTX" get pv "$DELETE_PV" \
+    -o jsonpath='Its disk: {.spec.csi.volumeHandle}{.spec.hostPath.path}{.spec.local.path}{"\n"}'
   if [ "$OWN_PLACE" = "yes $KCTX/$NS/$PV" ] && [ "$FOUND" = "Released $NS/control-postgres-data" ]; then
     kubectl --context "$KCTX" patch pv "$DELETE_PV" \
       -p '{"spec": {"persistentVolumeReclaimPolicy": "Delete"}}'
@@ -658,4 +660,14 @@ DELETE_PV='<name of the volume to delete>'
 ```
 
 It worked when the list no longer shows the volume. If it stays there as `Failed`,
-delete the disk at your storage provider, then the volume with `kubectl delete pv`.
+delete the disk that the block printed at your storage provider. If it printed none,
+`kubectl --context "$KCTX" get pv "$DELETE_PV" -o yaml` shows where it is. Then delete
+the volume:
+
+```bash
+{
+  : "${KCTX:?set it as in step 1}" "${DELETE_PV:?set it first}"
+  PHASE=$(kubectl --context "$KCTX" get pv "$DELETE_PV" -o jsonpath='{.status.phase}')
+  [ "$PHASE" = Failed ] && kubectl --context "$KCTX" delete pv "$DELETE_PV" || echo "STOP: nothing deleted: '$PHASE'"
+}
+```
