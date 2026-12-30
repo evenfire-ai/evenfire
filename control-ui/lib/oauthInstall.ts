@@ -197,6 +197,7 @@ const REMOTE_OAUTH_NOT_INSTALLABLE_HINTS: Readonly<Record<string, string>> = {
   oauth_provider_not_allowed: `${REPORT_TO_CURATOR} The entry names a built-in OAuth provider, which a remote connector cannot use.`,
   remote_endpoint_missing: `${REPORT_TO_CURATOR} The entry lists no server URL.`,
   remote_endpoint_not_https: `${REPORT_TO_CURATOR} The entry's server URL does not use HTTPS.`,
+  remote_endpoint_invalid: `${REPORT_TO_CURATOR} The entry's server URL is not valid.`,
   allowed_grant_scopes_invalid: `${REPORT_TO_CURATOR} The entry's install slots (per user, per context) are missing or invalid.`,
   scopes_invalid: `${REPORT_TO_CURATOR} The entry's OAuth scopes are invalid.`,
   authorization_server_hint_invalid: `${REPORT_TO_CURATOR} The entry's authorization server hint is invalid.`,

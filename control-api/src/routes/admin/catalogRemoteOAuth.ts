@@ -74,6 +74,7 @@ export type RemoteOAuthInvalidReason =
   | 'oauth_provider_not_allowed'
   | 'remote_endpoint_missing'
   | 'remote_endpoint_not_https'
+  | 'remote_endpoint_invalid'
   | 'allowed_grant_scopes_invalid'
   | 'scopes_invalid'
   | 'authorization_server_hint_invalid'
@@ -180,6 +181,13 @@ function providerConsoleUrlReason(value: unknown): RemoteOAuthInvalidReason | nu
   return null
 }
 
+/**
+ * The McpServer CRD's pattern for `spec.remote.baseUrl`, applied to the raw string.
+ * `new URL()` repairs backslashes, newlines and percent-encoded hosts, so an entry
+ * could show one host and mean another, and fail only when the CR is created.
+ */
+export const REMOTE_BASE_URL_PATTERN = /^https:\/\/[a-zA-Z0-9._-]+(:[0-9]+)?(\/[^\n\r; ]*)?$/
+
 function isHttpsUrl(value: unknown): value is string {
   if (typeof value !== 'string') return false
   let parsed: URL
@@ -235,6 +243,7 @@ export function parseRemoteOAuthCatalogBlock(
     return invalid('remote_endpoint_missing')
   }
   if (!isHttpsUrl(first.url)) return invalid('remote_endpoint_not_https')
+  if (!REMOTE_BASE_URL_PATTERN.test(first.url)) return invalid('remote_endpoint_invalid')
 
   const grantScopes = oauth.allowedGrantScopes
   if (

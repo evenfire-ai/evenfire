@@ -27,6 +27,7 @@ import { type DiscoveryResult, discoverRemoteOAuth } from '../../../oauth/discov
 import {
   type CatalogEntryInput,
   type McpServerLike,
+  REMOTE_BASE_URL_PATTERN,
   REMOTE_OAUTH_PRESENTATION_KEYS,
   catalogInstanceIdentityChanges,
   deriveCatalogRemoteServerName,
@@ -142,6 +143,20 @@ describe('parseRemoteOAuthCatalogBlock', () => {
       bad(oauthBlock(), { url: 'http://mcp.x.com/mcp' }),
       'remote_endpoint_not_https',
     ],
+    ...[
+      'https://a.example\\@mcp.notion.com/mcp',
+      'https://mcp.x.com/mcp\n',
+      ' https://mcp.x.com/mcp',
+      'https://%6dcp.x.com/mcp',
+      'https://mcp.x.com?next=/mcp',
+    ].map(
+      url =>
+        [
+          `endpoint the CRD refuses: ${JSON.stringify(url)}`,
+          bad(oauthBlock(), { url }),
+          'remote_endpoint_invalid',
+        ] as const
+    ),
     [
       'empty grant scopes',
       bad(oauthBlock({ allowedGrantScopes: [] })),
@@ -926,6 +941,24 @@ function crdSpecPaths(): string[] {
   }
   return [...paths].sort()
 }
+
+it('checks the endpoint with the same pattern as the McpServer CRD', () => {
+  type Schema = { pattern?: string; properties?: Record<string, Schema> }
+  const crdPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '../../../../../charts/clerum-crds/crds/mcpserver.yaml'
+  )
+  const crd = parse(readFileSync(crdPath, 'utf8')) as {
+    spec: { versions: Array<{ schema: { openAPIV3Schema: Schema } }> }
+  }
+  const patterns = crd.spec.versions.map(
+    v => v.schema.openAPIV3Schema.properties?.spec?.properties?.remote?.properties?.baseUrl?.pattern
+  )
+  expect(patterns.length).toBeGreaterThan(0)
+  for (const pattern of patterns) {
+    expect(new RegExp(pattern ?? '').source).toBe(REMOTE_BASE_URL_PATTERN.source)
+  }
+})
 
 describe('catalog instance identity: everything outside the allowlist is immutable', () => {
   let discovery: DiscoveryResult
