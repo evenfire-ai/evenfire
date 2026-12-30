@@ -119,9 +119,8 @@ owner of the deployment decides and records the actual values.
 
 ## Restore for real
 
-> **Not rehearsed yet.** These steps have not been run against a cluster. Only
-> the commands of step 3 that restore the roles and the database were run, against
-> local containers. Treat the rest as a plan until a restore drill confirms it.
+> **Not rehearsed yet.** These steps have not been run against a cluster. Treat them
+> as a plan until a restore drill confirms them.
 
 A restore returns the database to the moment of the backup:
 
@@ -364,7 +363,8 @@ volume](#go-back-to-the-old-volume).
 
 3. Restore the roles first, then the database. The first block refuses a volume that
    has any tables. One error is expected from the roles, because the superuser already
-   exists: the block leaves that one out and shows every other. Paste it alone, with
+   exists: the block leaves that one out and shows every other. `OK` needs the line
+   `roles-complete`, which comes only after the last role. Paste the block alone, with
    its outer braces, as in step 2:
 
    ```bash
@@ -376,10 +376,11 @@ volume](#go-back-to-the-old-volume).
      TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
      if [ "$TABLES" = 0 ]; then
        ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
-       ERRORS=$(pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null && echo done' \
-         <"$BACKUP/roles.sql" | sed 's/^psql:<stdin>:[0-9]*: //' |
+       ERRORS=$({ cat "$BACKUP/roles.sql"; printf '\n\\warn roles-complete\n'; } |
+         pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
+         sed 's/^psql:<stdin>:[0-9]*: //' |
          grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
-       [ "$ERRORS" = done ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
+       [ "$ERRORS" = roles-complete ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
      fi
      [ "$ROLES_RESTORED" = no ] && echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS" ||
        echo "OK: the roles are restored."
@@ -395,7 +396,8 @@ volume](#go-back-to-the-old-volume).
 
    The dump creates the database with its grants and settings. This block does
    nothing unless the block before ended with `OK` in this shell and Postgres still has
-   the same volume. It never touches the old one:
+   the same volume. It never touches the old one. `OK` needs a last line from the pod,
+   so a connection that breaks is not taken for a complete restore:
 
    ```bash
    {
@@ -403,7 +405,8 @@ volume](#go-back-to-the-old-volume).
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      if [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
        pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
-       pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"; then
+       pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error && echo restore-complete' \
+         <"$BACKUP/database.dump" | grep -Fxq restore-complete; then
        echo "OK: the database is restored."
      else
        echo "STOP: the database is NOT restored. Do not go on to step 4. Volume $PV, roles restored: $ROLES_RESTORED"
