@@ -5,7 +5,7 @@ import {
   auditMutation,
   permissionsDetailRef,
 } from '../../gfs/grantAudit.js'
-import { deleteUserOAuthGrantsForUser } from '../../oauth/store.js'
+import { deleteUserOAuthGrantsForUser, lockUserOAuthGrantsForUser } from '../../oauth/store.js'
 import { linkedItemsLockKey } from '../../shared/generics.js'
 import {
   type ControlApiPermissionChange,
@@ -23,10 +23,10 @@ import { workflowUserGrantsLockKey } from './workflowGrants.js'
  * 3. `endAcceptedInvitationsInTransaction`, only when the row is deleted
  * 4. `endMemberGrantsInTransaction`, under that row lock
  *
- * Lock order: approval requests, sign-in codes, the locks of the replace-set
- * writers, the `users` row, channel identities and medium accounts, teams,
- * invitations, operator links, memberships, grants. Every step throws on a
- * failure, so the removal rolls back as a whole.
+ * Lock order: personal connector grants, approval requests, sign-in codes, the
+ * locks of the replace-set writers, the `users` row, channel identities and
+ * medium accounts, teams, invitations, operator links, memberships, the other
+ * grants. Every step throws on a failure, so the removal rolls back as a whole.
  *
  * Every step takes the member's id in lower case, as GFS subjects and personal
  * connector grants store it.
@@ -115,8 +115,13 @@ async function deleteDesktopSignInCodes(db: DbClient, userId: string): Promise<v
  * `users` row; a removal that took the `users` row first would deadlock with
  * them. The codes are deleted here, because the runtime role may not lock a
  * code row in another way.
+ *
+ * The personal connector grants come first: a refresh holds its row while it
+ * calls the provider, and a removal that waits for it must not hold a lock that
+ * the writers for other people need.
  */
 export async function lockMemberAccessWriters(db: DbClient, userId: string): Promise<void> {
+  await lockUserOAuthGrantsForUser(db, userId)
   await db.query(
     `SELECT id
        FROM workflow_approval_requests

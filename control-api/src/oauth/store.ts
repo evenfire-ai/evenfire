@@ -705,6 +705,25 @@ export async function deleteOAuthGrantsForServer(
   return result.rowCount ?? 0
 }
 
+/**
+ * Lock every personal grant of one user until the transaction ends. A refresh in
+ * flight holds the row of its grant while it calls the provider, so this can wait
+ * for as long as that call takes. Take it before any lock that others share.
+ */
+export async function lockUserOAuthGrantsForUser(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<void> {
+  await db.query(
+    `SELECT id
+       FROM oauth_grants
+      WHERE grant_kind = 'user' AND user_id = $1
+      ORDER BY id
+      FOR UPDATE`,
+    [userId]
+  )
+}
+
 /** A personal grant removed by {@link deleteUserOAuthGrantsForUser}. */
 export interface DeletedUserOAuthGrant {
   ownerKind: string
@@ -719,7 +738,7 @@ export interface DeletedUserOAuthGrant {
  *
  * `shared` grants are left alone: they belong to their Context, and
  * `bootstrapped_by_user_id` is audit only. `service` grants carry no user.
- * A refresh in flight holds the row lock, so the DELETE waits for it.
+ * The caller locked the rows with {@link lockUserOAuthGrantsForUser} before.
  */
 export async function deleteUserOAuthGrantsForUser(
   db: Pick<DbClient, 'query'>,

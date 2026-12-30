@@ -29,6 +29,7 @@ import {
   HOST_NAME,
   type MemberAccessFixture,
   type MemberWithAccess,
+  RECIPE_NAME,
   RECIPE_NAMESPACE,
   type RemovalOutcome,
   createMemberAccessFixture,
@@ -48,6 +49,12 @@ import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 const WAIT_TIMEOUT_MS = 10_000
+
+/** The backends of this database that wait for a lock. */
+const WAITING_BACKENDS = `SELECT count(DISTINCT l.pid)::int AS waiting
+   FROM pg_locks l
+   JOIN pg_stat_activity a ON a.pid = l.pid
+  WHERE NOT l.granted AND a.datname = current_database()`
 
 const SESSION_POLICY: EffectiveUserAccessPolicy = Object.freeze({
   policyVersion: '1',
@@ -120,16 +127,10 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
     }
   })
 
-  /** The backends of this database that wait for a lock, in the order they appeared. */
   async function waitForWaiters(count: number, label: string): Promise<void> {
     const deadline = Date.now() + WAIT_TIMEOUT_MS
     for (;;) {
-      const { rows } = await testPool.query<{ waiting: number }>(
-        `SELECT count(DISTINCT l.pid)::int AS waiting
-           FROM pg_locks l
-           JOIN pg_stat_activity a ON a.pid = l.pid
-          WHERE NOT l.granted AND a.datname = current_database()`
-      )
+      const { rows } = await testPool.query<{ waiting: number }>(WAITING_BACKENDS)
       if (rows[0].waiting >= count) return
       if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
       await new Promise(resolve => setTimeout(resolve, 10))
@@ -175,6 +176,22 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
     } finally {
       await settled
     }
+  }
+
+  /** The result of a writer that must not wait while the hold and the first writer stand. */
+  async function withoutWaiting<T>(writer: () => Promise<T>): Promise<T> {
+    let settled: Settled<T> | undefined
+    void Promise.allSettled([writer()]).then(results => {
+      settled = results[0]
+    })
+    const deadline = Date.now() + WAIT_TIMEOUT_MS
+    while (!settled) {
+      const { rows } = await testPool.query<{ waiting: number }>(WAITING_BACKENDS)
+      if (rows[0].waiting >= 2) throw new Error('the second writer waits for a lock')
+      if (Date.now() > deadline) throw new Error('timed out: the second writer to finish')
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    return valueOf(settled)
   }
 
   const lockRow = (client: PoolClient, table: string, where: string, values: unknown[]) =>
@@ -459,6 +476,81 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
         }
       )
 
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+    })
+
+    // A refresh holds the row of its grant while it calls the provider.
+    it.each([
+      [
+        'a conditional save of Hosts for somebody else',
+        async (other: FixtureUser) => {
+          await fixture.grantHost(other.id, 'race-kept')
+          return () =>
+            setUserAgents(other.id, ['race-kept', 'race-added'], administrator.id, ['race-kept'])
+        },
+        { agentNames: ['race-kept', 'race-added'] },
+      ],
+      [
+        'a save of workflow grants of a shared recipe',
+        async (other: FixtureUser) => {
+          const granted = await listWorkflowGrants(RECIPE_NAMESPACE, RECIPE_NAME)
+          const userIds = [...granted.map(user => user.id), other.id]
+          return () => setWorkflowGrants(RECIPE_NAMESPACE, RECIPE_NAME, userIds, administrator.id)
+        },
+        { removed: [], added: [expect.any(String)] },
+      ],
+    ])('does not hold up %s while it waits for a refresh', async (_label, prepare, expected) => {
+      const member = await fixture.seedMember('refreshing', outcome, await seedTeams())
+      const save = await prepare(await fixture.seedUser('refreshing-other', 'retired'))
+
+      const removed = await whileWaiting(
+        client =>
+          lockRow(client, 'oauth_grants', `grant_kind = 'user' AND user_id = $1`, [member.id]),
+        () => removeByAdministrator(member.id),
+        async () => expect(await withoutWaiting(save)).toMatchObject(expected)
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+      expect((await fixture.snapshot(member)).connectors).toEqual([
+        expect.objectContaining({ grant_kind: 'shared' }),
+      ])
+    })
+
+    it.each([
+      {
+        rows: 'personal connector grants',
+        table: 'oauth_grants',
+        owned: `grant_kind = 'user' AND user_id = $1`,
+        add: (member: FixtureUser) => fixture.connectPersonally(member.id, 'race-second-connector'),
+      },
+    ])('locks the $rows of the member in the order of their ids', async ({ table, owned, add }) => {
+      const member = await fixture.seedMember('row-order', outcome, await seedTeams())
+      await add(member)
+      const ids = (
+        await testPool.query<{ id: string }>(
+          `SELECT id::text AS id FROM ${table} WHERE ${owned} ORDER BY ${table}.id`,
+          [member.id]
+        )
+      ).rows.map(row => row.id)
+      // The table now holds the row with the lowest id last.
+      await testPool.query(`UPDATE ${table} SET updated_at = NOW() WHERE id::text = $1`, [ids[0]])
+
+      const removed = await whileWaiting(
+        client => lockRow(client, table, 'id::text = $1', [ids[0]]),
+        () => removeInRowOrder(member.id),
+        async () => {
+          const free = await testPool.query<{ id: string }>(
+            `SELECT id::text AS id FROM ${table} WHERE ${owned}
+              ORDER BY ${table}.id FOR UPDATE SKIP LOCKED`,
+            [member.id]
+          )
+          expect(free.rows.map(row => row.id)).toEqual(ids.slice(1))
+        }
+      )
+
+      expect(ids.length).toBeGreaterThan(1)
       expect(valueOf(removed)).toMatchObject({ outcome })
       await expectRemoved(member, outcome)
     })

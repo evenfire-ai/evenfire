@@ -156,12 +156,12 @@ export function createMemberAccessFixture(getPool: () => Pool) {
     return (rows[0] as { id: string }).id
   }
 
-  async function connectPersonally(userId: string): Promise<void> {
+  async function connectPersonally(userId: string, serverName = CONNECTOR_SERVER): Promise<void> {
     await upsertOAuthGrant(db, OAUTH_KEY, {
       grantKind: 'user',
       ownerKind: 'mcpserver',
       recipeNamespace: MCP_NAMESPACE,
-      recipeName: CONNECTOR_SERVER,
+      recipeName: serverName,
       userId,
       oauthClientId: CONNECTOR_CLIENT,
       provider: 'google',
@@ -365,6 +365,7 @@ export function createMemberAccessFixture(getPool: () => Pool) {
     grantHost,
     grantContext,
     grantGfs,
+    connectPersonally,
     requestApproval,
     mintDesktopCode,
     invite,

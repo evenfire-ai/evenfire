@@ -50,6 +50,7 @@ const ACCEPTANCE_USER_LOCK =
 const MANAGER_USER_LOCK = 'SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE'
 // The statements of lockMemberAccessWriters (memberAccessEnd.ts).
 const REMOVAL_EARLY_LOCKS = [
+  'FROM oauth_grants',
   'FROM workflow_approval_requests',
   'DELETE FROM oidc_desktop_sign_in_codes',
   'FROM user_workflow_triggers',
