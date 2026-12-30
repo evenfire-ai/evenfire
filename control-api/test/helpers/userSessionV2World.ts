@@ -361,13 +361,14 @@ async function openWorld(connectionString: string, closing: Array<() => Promise<
       [userId, seconds]
     )
 
-  /** Holds the user's session rows from another connection until released. */
-  async function holdRows(userId: string) {
+  /** Holds the user's session rows, or only the ended ones, from another connection. */
+  async function holdRows(userId: string, onlyEnded = false) {
     const client = await side.connect()
     await client.query('BEGIN')
     const held = await client.query(
-      `SELECT sid::text FROM external_user_sessions WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT sid::text FROM external_user_sessions
+        WHERE user_id = $1 AND (revoked_at IS NOT NULL OR NOT $2) FOR UPDATE`,
+      [userId, onlyEnded]
     )
     return {
       client,

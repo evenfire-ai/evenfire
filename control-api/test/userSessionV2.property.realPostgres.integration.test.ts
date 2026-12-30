@@ -13,7 +13,8 @@ import {
   elapseStep,
   explain,
   loginChoose,
-  loginStep,
+  loginClose,
+  loginPurge,
   logoutJudge,
   logoutRevoke,
   overlapOver,
@@ -263,7 +264,10 @@ describeRealPostgres('V2 user session model', () => {
       return {
         name,
         observed,
-        steps: [loginChoose(sid), loginStep(sid, jti)].map(run => ({ ...o.stamps, run })),
+        steps: [loginPurge(sid), loginChoose(sid), loginClose(sid, jti)].map(run => ({
+          ...o.stamps,
+          run,
+        })),
       }
     }
     const p = o.presented!
@@ -417,20 +421,30 @@ describeRealPostgres('V2 user session model', () => {
       if (!p) continue
       const ok = o.reply!.status === 200
       const age = p.expired ? 'expired' : 'valid'
+      const closed = after.find(r => r.sid === p.sid && r.revocation_reason === 'session_limit')
+      if (closed && reason(before, p.sid) === null) {
+        if (closed.session_version === 3) {
+          hit('login: closed the session it had chosen, ended meanwhile')
+        } else if (after.some(r => r.used_ago > closed.used_ago + 2.5)) {
+          hit(`login: closed the session it had chosen, ${o.kind} meanwhile`)
+        }
+      }
+      if (
+        reason(before, p.sid) === null &&
+        reason(after, p.sid) === 'representation_reuse' &&
+        after.length === before.length + 1 - before.filter(r => r.revoked).length &&
+        before.filter(r => !r.revoked).length === 20 &&
+        ops.some(x => x.kind === 'login') &&
+        !after.some(r => r.revocation_reason === 'session_limit')
+      ) {
+        hit('login: closed none, because one ended after the purge')
+      }
       if (o.kind === 'renew' && ok) {
         hit(`renew 200: ${age} ${o.worth === 'prior' ? 'prior' : 'current'}`)
         if (
           w.claimsOf(o.reply!.body.token).jti === before.find(r => r.sid === p.sid)?.current_jti
         ) {
           hit('renew 200: same successor in the overlap')
-        }
-        const closed = after.find(r => r.sid === p.sid && r.revocation_reason === 'session_limit')
-        if (
-          reason(before, p.sid) === null &&
-          closed &&
-          after.some(r => r.used_ago > closed.used_ago + 2.5)
-        ) {
-          hit('login: closed the session it had chosen, renewed meanwhile')
         }
       }
       if (
@@ -673,11 +687,12 @@ describeRealPostgres('V2 user session model', () => {
   }
 
   class HoldCmd implements fc.AsyncCommand<object, Real> {
+    constructor(readonly onlyEnded = false) {}
     check = () => true
     async run(_m: object, real: Real) {
-      real.hold ??= await w.holdRows(real.u.userId)
+      real.hold ??= await w.holdRows(real.u.userId, this.onlyEnded)
     }
-    toString = () => 'hold rows'
+    toString = () => (this.onlyEnded ? 'hold ended rows' : 'hold rows')
   }
   class ReleaseCmd implements fc.AsyncCommand<object, Real> {
     check = () => true
@@ -901,6 +916,77 @@ describeRealPostgres('V2 user session model', () => {
       new ReleaseCmd(),
       calm,
     ],
+    // The same login, when what comes first for that session is an ordinary request.
+    [
+      at(5),
+      new LoginCmd(true),
+      calm,
+      at(13),
+      new HoldCmd(),
+      use('current'),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // The same, when it is a superseded token, which ends that session first.
+    [
+      renew('current'),
+      calm,
+      at(13),
+      renew('current'),
+      calm,
+      at(13),
+      new LoginCmd(true),
+      calm,
+      at(13),
+      new HoldCmd(),
+      renew('old'),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // The same, when that session turns out to have been idle for too long.
+    [
+      at(5),
+      new LoginCmd(true),
+      calm,
+      at(15 * DAY),
+      new HoldCmd(),
+      renew('current'),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // A session ends after the login deleted the ended ones and before it counts the rest, so it
+    // closes none, and the row of the one that ended stays.
+    [
+      new LoginCmd(true),
+      calm,
+      renew('current'),
+      calm,
+      at(13),
+      new LoginCmd(),
+      calm,
+      renew('current'),
+      calm,
+      at(13),
+      renew('current'),
+      calm,
+      at(13),
+      new HoldCmd(true),
+      new LoginCmd(),
+      new StepCmd(1),
+      renew('old'),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
     [
       at(8 * DAY),
       use('current'),
@@ -998,7 +1084,10 @@ describeRealPostgres('V2 user session model', () => {
   }, 1_800_000)
 
   const PATHS = [
-    'login: closed the session it had chosen, renewed meanwhile',
+    'login: closed the session it had chosen, renew meanwhile',
+    'login: closed the session it had chosen, use meanwhile',
+    'login: closed the session it had chosen, ended meanwhile',
+    'login: closed none, because one ended after the purge',
     'renew 200: valid current',
     'renew 200: expired current',
     'renew 200: valid prior',
