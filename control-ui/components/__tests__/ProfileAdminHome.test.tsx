@@ -346,6 +346,7 @@ describe('ProfileAdminHome — members invitations', () => {
     await waitFor(() => {
       expect(screen.getByRole('checkbox', { name: /Delete empty teams too/ })).toBeInTheDocument()
     })
+    expect(screen.getByText(/All of their access ends at once\./)).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('checkbox', { name: /Delete empty teams too/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))

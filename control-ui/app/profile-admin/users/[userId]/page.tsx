@@ -847,8 +847,8 @@ export default function UserDetailsPage() {
                 Danger zone
               </p>
               <p className="cu-muted" style={{ fontSize: '0.8125rem', marginBottom: '0.75rem' }}>
-                Permanently delete this account and personal access mappings. Team memberships are
-                removed before the account is deleted.
+                Permanently delete this account. All of its access ends at once: teams, agents,
+                Contexts, workflows, files, personal connectors and sessions.
               </p>
               <button
                 type="button"
@@ -1382,7 +1382,8 @@ export default function UserDetailsPage() {
               </button>
             </div>
             <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
-              This removes <strong>{userName || emailDraft || userId}</strong> and cannot be undone.
+              This removes <strong>{userName || emailDraft || userId}</strong>, ends all of their
+              access at once and cannot be undone.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>

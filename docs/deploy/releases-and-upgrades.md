@@ -2025,6 +2025,26 @@ If you roll control-api back after the migration, the stored messages stay in
 the database, and the expired ones are deleted only when this release runs
 again.
 
+### Removing a member ends all of their access
+
+From this release, removing a member ends everything they were given, in one
+transaction: team memberships, direct agent access, Context membership, workflow
+grants, file grants and shares, personal connector grants, approval requests
+addressed to them, Desktop sign-in codes, sessions, and the draft and pending
+member and password reset invitations to their address. This holds when an
+administrator or a team admin removes the member, and when a new administrator
+replaces the one who invited them.
+
+**Members removed before.** Their old rows stay, and the upgrade changes none of
+them. The rows give no access, because every check refuses an account that is
+retired or that no longer exists, so there is nothing to clean up. Reports that
+read the tables directly can still show them. An open invitation to the address
+of a member who was hard-deleted stays valid until it expires. Revoke it if you
+do not want that person back.
+
+**Rolling out.** Only control-api changes, and there is no migration. While the
+previous control-api runs, a removal behaves as before.
+
 ### Google ID token sign-in removed
 
 `POST /api/v1/auth/google` of external-rest-api no longer exists. Evenfire no

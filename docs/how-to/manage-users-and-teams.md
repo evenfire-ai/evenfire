@@ -446,11 +446,16 @@ There is no "deactivate" for members. The options are:
 
 - **Remove from a team** (team detail → member row → **Remove member**). This
   ends that one membership. The account stays.
-- **Delete member** (Members tab or member detail). Team memberships are
-  removed first. If the member was the only person on some teams, you can tick
-  **Delete empty teams too**. The account is hard-deleted, or kept as a
-  retired record if it was ever linked to a control admin. Its linked accounts
-  are disabled either way. A hard delete also deletes the person's
+- **Delete member** (Members tab or member detail). This ends all of the
+  member's access at once: their teams, agents, Contexts, workflow grants, file
+  grants and shares, personal connector sign-ins, open approval requests and
+  sessions, and open member and password reset invitations to their address. If
+  one of these cannot be ended, nothing changes and you can try again. If the
+  member was the only person on some teams, you can tick **Delete empty teams
+  too**. The account is hard-deleted, or kept as a retired record if it was
+  ever linked to a control admin, if the person ever signed in through OIDC, or
+  if OIDC member sign-in is on. Its linked accounts are disabled either way. A
+  hard delete also deletes the person's
   [exclusions](#agent-access-through-external-channels): if you invite them
   again, exclude them again.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with

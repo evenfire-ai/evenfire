@@ -1099,7 +1099,7 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
               Permanently delete{' '}
               <strong>{userToDelete.displayName || userToDelete.name || userToDelete.email}</strong>{' '}
               ({userToDelete.email}
-              ). Team memberships are removed before the account is deleted.
+              ). All of their access ends at once.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
