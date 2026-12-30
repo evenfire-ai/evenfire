@@ -4,6 +4,7 @@ import net from 'node:net'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Pool } from 'pg'
+import { createGfsPool } from '../db/pool'
 import { GfsMetrics } from '../metrics'
 import {
   createIdentityMigrationPool,
@@ -34,6 +35,8 @@ describeRealPostgres('identity schema diagnostic on real PostgreSQL', () => {
   let adminPool: Pool
   let owner: Pool
   const serving = new Map<string, Pool>()
+  /** What the pools reported about connections that they lost while idle. */
+  const lost: string[] = []
   let applyMigration: (db: Pool) => Promise<void>
 
   /** A pool whose current_user is a GFS role, which owns none of the tables. */
@@ -96,9 +99,13 @@ describeRealPostgres('identity schema diagnostic on real PostgreSQL', () => {
     }
     await adminPool.query(`CREATE DATABASE "${database}"`)
     const connectionString = databaseUrl(adminUrl as string, database)
-    owner = new Pool({ connectionString })
+    const report = (line: string) => lost.push(line)
+    owner = createGfsPool(connectionString, report)
     for (const role of GFS_ROLES) {
-      serving.set(role, new Pool({ connectionString, options: `-c role=${role}` }))
+      serving.set(
+        role,
+        createGfsPool(connectionString, report, Pool, { options: `-c role=${role}` })
+      )
     }
     await owner.query(`
       CREATE TABLE control_admin_users (
@@ -119,6 +126,8 @@ describeRealPostgres('identity schema diagnostic on real PostgreSQL', () => {
     for (const pool of serving.values()) await pool.end()
     await owner?.end()
     if (!adminPool) return
+    // end() resolves before the connections have closed, so this can still reach
+    // one of them. Its pool then reports 57P01; without a listener the run fails.
     await adminPool.query(
       `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
         WHERE datname = $1 AND pid <> pg_backend_pid()`,
@@ -126,6 +135,7 @@ describeRealPostgres('identity schema diagnostic on real PostgreSQL', () => {
     )
     await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
     await adminPool.end()
+    expect(lost.filter(line => !line.includes(' 57P01 '))).toEqual([])
   })
 
   beforeEach(resetUsers)
