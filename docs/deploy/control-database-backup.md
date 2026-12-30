@@ -381,7 +381,7 @@ volume](#go-back-to-the-old-volume).
      if [ -n "$PV" ] && [ "$TABLES" = 0 ] &&
        kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite; then
        ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
-       ERRORS=$({ cat "$BACKUP/roles.sql"; printf '\n\\warn roles-complete\n'; } |
+       ERRORS=$({ cat "$BACKUP/roles.sql" && printf '\n\\warn roles-complete\n'; } |
          pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
          sed 's/^psql:[^ ]* //' |
          grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
