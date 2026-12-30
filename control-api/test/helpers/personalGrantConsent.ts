@@ -132,6 +132,7 @@ export function consentToServer(
       grantKind: 'user',
       background: false,
       ...(contextId ? { contextId } : {}),
+      crUid: SERVER_UID,
     },
     contextId ? 'context' : 'user'
   )
