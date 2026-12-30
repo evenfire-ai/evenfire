@@ -780,6 +780,20 @@ branch with a newer database schema, an older branch is refused with
 `release_below_floor` (or `pin_missing`): `make minikube-db-reset` and
 `ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
 and `make minikube-deploy-all` refuse before the overlay is applied.
+`make minikube-pre-gate-sync` refuses before it changes anything.
+
+`make minikube-pre-gate-sync` checks a second time, when its images are built. If
+that check refuses them, `control-api` and `workflow-recipes` stay at 0 replicas: the
+refused images have replaced the ones they ran. The last lines of the output say so.
+The next run that passes builds the images again and starts both. A database reset
+does not begin while `control-api` is at 0, and it brings `workflow-recipes` back to
+the count it finds. If you are going to wipe the database anyway, start both right
+before the reset. Do not do that otherwise:
+
+```bash
+kubectl --context clerum-test -n control-plane scale --replicas=1 \
+  deployment/control-api deployment/workflow-recipes
+```
 
 To move such a profile back, check out the older branch and rebuild its images
 first. The images already on the profile come from the newer branch, and the
@@ -808,7 +822,7 @@ kubectl --context clerum-test -n control-plane delete configmap control-api-rele
   CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
 ```
 
-A damaged floor stops the same four commands, before anything is wiped or the
+A damaged floor stops the same five commands, before anything is wiped or the
 overlay is applied: `requiredCapabilities` is there but empty or malformed, or
 the ConfigMap cannot be parsed. The two that wipe also stop when the ConfigMap
 cannot be read at all. The message names the cause. If the cluster did not

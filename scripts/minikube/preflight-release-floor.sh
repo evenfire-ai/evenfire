@@ -2,7 +2,8 @@
 # The release-floor check that runs before a minikube profile is changed: before
 # a full overlay apply, so that an older release never reaches the cluster, and
 # before a database reset, so that a refused release leaves the data intact.
-# Used by full-setup.sh, make minikube-deploy-all and make minikube-db-reset.
+# Used by full-setup.sh, pre-gate-sync.sh, make minikube-deploy-all and make
+# minikube-db-reset.
 #
 # --before apply (default): the guard judges the recorded floor, or the database
 # when none is recorded. It continues unchecked when the cluster does not show
@@ -10,6 +11,12 @@
 # --before database-reset: only a recorded floor counts, because the reset
 # removes the schema the guard would otherwise look at. It never continues
 # unchecked: a floor that cannot be read or used stops it before the wipe.
+# --before migration: like apply, but it never continues unchecked. The caller has
+# stopped the services already and starts them again only when this passes.
+#
+# --image-source unbuilt: for a check before a build. The tag still names the
+# previous build, so no image is read, and only the deploy tooling of this
+# checkout is judged. The caller has to check again after the build.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -21,8 +28,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --context) CONTEXT="${2:?--context requires a value}" ;;
     --overlay) OVERLAY="${2:?--overlay requires a path}" ;;
-    --image-source) IMAGE_SOURCE="${2:?--image-source requires local or ghcr}" ;;
-    --before) BEFORE="${2:?--before requires apply or database-reset}" ;;
+    --image-source) IMAGE_SOURCE="${2:?--image-source requires local, ghcr or unbuilt}" ;;
+    --before) BEFORE="${2:?--before requires apply, migration or database-reset}" ;;
     *)
       printf '[release-floor] ERROR: unknown argument: %s\n' "$1" >&2
       exit 2
@@ -36,8 +43,9 @@ done
 case "$IMAGE_SOURCE" in
   local) label_source=docker ;;
   ghcr) label_source="${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" ;;
+  unbuilt) label_source=registry ;;
   *)
-    printf "[release-floor] ERROR: --image-source must be local or ghcr, got '%s'\n" \
+    printf "[release-floor] ERROR: --image-source must be local, ghcr or unbuilt, got '%s'\n" \
       "$IMAGE_SOURCE" >&2
     exit 2
     ;;
@@ -45,9 +53,10 @@ esac
 
 case "$BEFORE" in
   apply) step='the apply' ;;
+  migration) step='the migration' ;;
   database-reset) step='the database reset' ;;
   *)
-    printf "[release-floor] ERROR: --before must be apply or database-reset, got '%s'\n" "$BEFORE" >&2
+    printf "[release-floor] ERROR: --before must be apply, migration or database-reset, got '%s'\n" "$BEFORE" >&2
     exit 2
     ;;
 esac
@@ -104,6 +113,28 @@ if [ "$BEFORE" = database-reset ]; then
   esac
 fi
 
+# The label that the shim gives to an image that is not built yet: every name the
+# guard may look for. That is what the recorded floor names or, without one, the
+# capability of the schema. A floor that cannot be read or used is reported by
+# the guard before it reads a label.
+unbuilt_label() {
+  { kubectl --context="$CONTEXT" get configmap control-api-release-floor \
+    -n control-plane -o json --ignore-not-found || true; } | ruby -rjson -e '
+    floor = begin
+      JSON.parse($stdin.read).dig("data", "requiredCapabilities").to_s
+    rescue JSON::ParserError
+      ""
+    end
+    puts (["identity-foundation"] + floor.split(",").map { |entry| entry.strip.split(":").last.to_s }).uniq.join(",")
+  '
+}
+
+if [ "$IMAGE_SOURCE" = unbuilt ]; then
+  UNBUILT_IMAGE_CAPABILITIES="$(unbuilt_label)"
+  export UNBUILT_IMAGE_CAPABILITIES
+  PATH="$ROOT/scripts/minikube/unbuilt-image-shim:$PATH"
+fi
+
 status=0
 reason="$(CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
   CONTROL_API_IMAGE_LABEL_SOURCE="$label_source" \
@@ -124,11 +155,18 @@ if [ "$status" = 3 ] && [ "$reason" = target_unreadable ]; then
       printf '[release-floor] WARNING: target_unreadable: the release floor was NOT checked; continuing so the profile can be repaired. The next control-api migration checks it again.\n' >&2
       exit 0
       ;;
+    migration:none)
+      printf '[release-floor] ERROR: target_unreadable: no release floor is recorded and the control database could not be read, so nobody knows whether this release may run on it. Stopping before %s.\n' "$step" >&2
+      exit 3
+      ;;
     *) stop_unusable "$record" ;;
   esac
 fi
 if [ "$status" != 0 ]; then
   printf '[release-floor] ERROR: refusing to continue with %s: %s\n' "$OVERLAY" "${reason:-the check failed}" >&2
   exit "$status"
+fi
+if [ "$IMAGE_SOURCE" = unbuilt ]; then
+  reason="$reason (only the deploy tooling was checked; the images are not built yet)"
 fi
 printf '[release-floor] %s\n' "$reason" >&2

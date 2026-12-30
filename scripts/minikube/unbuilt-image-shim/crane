@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Development harness PATH shim, prepended only by preflight-release-floor.sh
+# --image-source unbuilt. The release-floor guard reads an image label with
+# `crane config`, but before a build there is no image to read: the one under
+# that tag is still the previous build. This answers with the names in
+# UNBUILT_IMAGE_CAPABILITIES, so that the deploy tooling of the checkout decides
+# alone. The caller checks again once the images are built.
+set -euo pipefail
+
+if [ "${1:-}" != config ] || [ -z "${UNBUILT_IMAGE_CAPABILITIES:-}" ]; then
+  printf '[unbuilt-image-shim] only crane config, called by preflight-release-floor.sh, is supported\n' >&2
+  exit 2
+fi
+printf '{"config":{"Labels":{"ai.evenfire.capabilities":"%s"}}}\n' "$UNBUILT_IMAGE_CAPABILITIES"
