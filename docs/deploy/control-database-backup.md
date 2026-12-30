@@ -252,19 +252,18 @@ volume](#go-back-to-the-old-volume).
      CLAIM_FREE=no
      [ "$OLD_DISK_KEPT" = "yes $KCTX/$NS" ] &&
        kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o json | ruby -rjson -e '
-         c = JSON.parse(STDIN.read)
-         abort("not the old claim") unless c["spec"]["volumeName"] == ARGV[0]
-         c["metadata"] = c["metadata"].slice("name", "namespace", "labels")
-         c["spec"] = c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode")
-         c.delete("status")
-         puts c.to_json
+       c = JSON.parse(STDIN.read)
+       abort("not the old claim") unless c["spec"]["volumeName"] == ARGV[0]
+       c["metadata"] = c["metadata"].slice("name", "namespace", "labels")
+       c["spec"] = c["spec"].slice("accessModes", "resources", "storageClassName", "volumeMode")
+       c.delete("status"); puts c.to_json
        ' "$OLD_PV" >claim.new && mv -f claim.new control-postgres-claim.json &&
        kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres && {
        kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
        PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres -o name) &&
          [ -z "$PODS" ] && CLAIM_FREE="yes $KCTX/$NS"
      }
-     [ "$CLAIM_FREE" = no ] && echo "STOP: see the errors above." || echo "OK: Postgres is stopped."
+     [ "$CLAIM_FREE" = no ] && echo "STOP: see above." || echo "OK: Postgres stopped."
    }
    ```
 
@@ -298,18 +297,15 @@ volume](#go-back-to-the-old-volume).
      NEW_CLAIM=no
      CLAIM=$(kubectl --context "${KCTX:?}" -n "${NS:?}" get pvc control-postgres-data --ignore-not-found \
        -o jsonpath='volume={.spec.volumeName} deleting={.metadata.deletionTimestamp}') || CLAIM="not readable"
-     [ -n "$OLD_PV" ] || CLAIM="not known, because OLD_PV is not set"
+     [ -n "$OLD_PV" ] || CLAIM="not known: OLD_PV is not set"
      case "$CLAIM" in
-       "")
-         echo "The old claim is gone: creating the new one."
+       "") echo "The old claim is gone: creating the new one."
          kubectl --context "$KCTX" create -f control-postgres-claim.json && NEW_CLAIM=yes ;;
        "volume=$OLD_PV deleting=")
-         echo "STOP: the old claim is still there and is not being deleted. Run this step again from its first block." ;;
+         echo "STOP: the old claim is there and not being deleted. Run this step again from its first block." ;;
        *" deleting=")
-         echo "The new claim is there: $CLAIM"
-         NEW_CLAIM=yes ;;
-       *)
-         echo "STOP: nothing was changed. Claim: $CLAIM" ;;
+         NEW_CLAIM=yes; echo "The new claim is there: $CLAIM" ;;
+       *) echo "STOP: nothing was changed. Claim: $CLAIM" ;;
      esac
      [ "$NEW_CLAIM" = yes ] &&
        kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
@@ -345,19 +341,18 @@ volume](#go-back-to-the-old-volume).
    ```bash
    {
      : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
-     CLAIM_FREE=no
-     OWN_PLACE=no
+     CLAIM_FREE=no OWN_PLACE=no
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      kubectl --context "$KCTX" get pv -o json | ruby -rjson -e '
-       place = lambda do |v|
-         s = v["spec"]
-         skip = s["local"] ? %w[capacity claimRef] : %w[capacity claimRef nodeAffinity]
-         s.dig("csi", "volumeHandle") || s.select { |k, x| x.is_a?(Hash) && skip.include?(k) == false }
-       end
-       used, others = JSON.parse(STDIN.read)["items"].partition { |v| v["metadata"]["name"] == ARGV[0] }
-       abort("the volume of the claim is not known") if used.empty? || place[used[0]].empty?
-       same = others.select { |v| place[v] == place[used[0]] }.map { |v| v["metadata"]["name"] }
-       abort("SAME PLACE as #{same.join(" ")}") if same.any?
+     place = lambda do |v|
+       s = v["spec"]
+       skip = s["local"] ? %w[capacity claimRef] : %w[capacity claimRef nodeAffinity]
+       s.dig("csi", "volumeHandle") || s.select { |k, x| x.is_a?(Hash) && skip.include?(k) == false }
+     end
+     used, others = JSON.parse(STDIN.read)["items"].partition { |v| v["metadata"]["name"] == ARGV[0] }
+     abort("the volume of the claim is not known") if used.empty? || place[used[0]].empty?
+     same = others.select { |v| place[v] == place[used[0]] }.map { |v| v["metadata"]["name"] }
+     abort("SAME PLACE as #{same.join(" ")}") if same.any?
      ' "$PV" && OWN_PLACE="yes $KCTX/$NS/$PV"
      [ "$OWN_PLACE" = no ] && echo "STOP: volume $PV" || echo "OK: volume $PV has its own place."
    }
@@ -386,21 +381,17 @@ volume](#go-back-to-the-old-volume).
    ```bash
    {
      : "${KCTX:?}" "${NS:?}"
-     ROLES_RESTORED=no
-     ERRORS=
+     ROLES_RESTORED=no ERRORS=
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
-     if [ -n "$PV" ] && [ "$TABLES" = 0 ] &&
-       kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite; then
+     if [ -n "$PV" ] && [ "$TABLES" = 0 ] && kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite; then
        ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
        ERRORS=$({ cat "$BACKUP/roles.sql" && printf '\n\\warn roles-complete\n'; } |
          pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
-         sed 's/^psql:[^ ]* //' |
-         grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
+         sed 's/^psql:[^ ]* //' | grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
        [ "$ERRORS" = roles-complete ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
      fi
-     [ "$ROLES_RESTORED" = no ] && echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS" ||
-       echo "OK: the roles are restored."
+     [ "$ROLES_RESTORED" = no ] && echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS" || echo "OK: roles restored."
    }
    ```
 
@@ -591,16 +582,13 @@ restore is only there.
      : "${KCTX:?}" "${NS:?}" "${GO_BACK_PV:?set it first}" "${GO_BACK_SIZE:?set it first}"
      GO_BACK=no
      kubectl --context "$KCTX" get pv "$GO_BACK_PV" -o json | ruby -rjson -e '
-       s = JSON.parse(STDIN.read)["spec"]
-       owner = (s["claimRef"] || {}).slice("namespace", "name")
-       abort("not a volume of this claim") if owner.values != [ARGV[0], "control-postgres-data"]
-       abort("its policy is not Retain") if s["persistentVolumeReclaimPolicy"] != "Retain"
-       puts({ apiVersion: "v1", kind: "PersistentVolumeClaim",
-         metadata: owner.merge(labels: { app: "control-postgres" }),
-         spec: { accessModes: s["accessModes"], volumeMode: s["volumeMode"], volumeName: ARGV[1],
-           storageClassName: s["storageClassName"].to_s, resources: { requests: { storage: ARGV[2] } } } }.to_json)
-     ' "$NS" "$GO_BACK_PV" "$GO_BACK_SIZE" >old.new && mv -f old.new control-postgres-old-claim.json &&
-       GO_BACK="yes $KCTX/$NS/$GO_BACK_PV"
+     s = JSON.parse(STDIN.read)["spec"]
+     owner = (s["claimRef"] || {}).slice("namespace", "name")
+     abort("not a volume of this claim") if owner.values != [ARGV[0], "control-postgres-data"]
+     abort("its policy is not Retain") if s["persistentVolumeReclaimPolicy"] != "Retain"
+     puts({ apiVersion: "v1", kind: "PersistentVolumeClaim", metadata: owner.merge(labels: { app: "control-postgres" }),
+       spec: { accessModes: s["accessModes"], volumeMode: s["volumeMode"], volumeName: ARGV[1], storageClassName: s["storageClassName"].to_s, resources: { requests: { storage: ARGV[2] } } } }.to_json)
+     ' "$NS" "$GO_BACK_PV" "$GO_BACK_SIZE" >old.new && mv -f old.new control-postgres-old-claim.json && GO_BACK="yes $KCTX/$NS/$GO_BACK_PV"
      [ "$GO_BACK" = no ] && echo "STOP: see above." || echo "OK: $GO_BACK_PV"
    }
    ```
@@ -613,17 +601,14 @@ restore is only there.
 
    ```bash
    {
-     NEW_GONE=no
-     CLAIM=unknown
+     NEW_GONE=no CLAIM=unknown
      [ "$GO_BACK" = "yes $KCTX/$NS/$GO_BACK_PV" ] &&
-       CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
-         -o jsonpath='{.status.phase} {.spec.volumeName}') || CLAIM=unknown
+       CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found -o jsonpath='{.status.phase} {.spec.volumeName}') || CLAIM=unknown
      PV=${CLAIM#* }
      if [ "$PV" = "$GO_BACK_PV" ]; then
        NEW_GONE=$GO_BACK
      elif [ "$CLAIM" != unknown ] &&
-       { [ -z "$PV" ] || kubectl --context "$KCTX" patch pv "$PV" \
-         -p '{"spec": {"persistentVolumeReclaimPolicy": "Retain"}}'; } &&
+       { [ -z "$PV" ] || kubectl --context "$KCTX" patch pv "$PV" -p '{"spec": {"persistentVolumeReclaimPolicy": "Retain"}}'; } &&
        kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/control-postgres; then
        kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=control-postgres --timeout=180s
        PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=control-postgres -o name) && [ -z "$PODS" ] &&
@@ -642,16 +627,13 @@ restore is only there.
    ```bash
    {
      : "${KCTX:?}" "${NS:?}"
-     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
-       -o jsonpath='{.status.phase} {.spec.volumeName}')
+     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found -o jsonpath='{.status.phase} {.spec.volumeName}')
      if [ "$NEW_GONE" = "yes $KCTX/$NS/$GO_BACK_PV" ]; then
        [ -z "$CLAIM" ] && kubectl --context "$KCTX" create -f control-postgres-old-claim.json &&
          CLAIM="Pending $GO_BACK_PV"
        [ "$CLAIM" = "Pending $GO_BACK_PV" ] &&
-         kubectl --context "$KCTX" patch pv "$GO_BACK_PV" \
-           -p '{"spec": {"claimRef": {"uid": null}}}' &&
-         kubectl --context "$KCTX" -n "$NS" wait pvc/control-postgres-data \
-           --for=jsonpath='{.status.phase}'=Bound --timeout=2m && CLAIM="Bound $GO_BACK_PV"
+         kubectl --context "$KCTX" patch pv "$GO_BACK_PV" -p '{"spec": {"claimRef": {"uid": null}}}' &&
+         kubectl --context "$KCTX" -n "$NS" wait pvc/control-postgres-data --for=jsonpath='{.status.phase}'=Bound --timeout=2m && CLAIM="Bound $GO_BACK_PV"
      fi
      [ "$CLAIM" = "Bound $GO_BACK_PV" ] &&
        kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&

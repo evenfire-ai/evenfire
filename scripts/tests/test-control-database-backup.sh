@@ -143,11 +143,14 @@ KEEP_BLOCK="$(guide_block '"persistentVolumeReclaimPolicy":"Retain"')"
 STOP_BLOCK="$(guide_block '>claim.new')"
 DELETE_BLOCK="$(guide_block 'delete pvc control-postgres-data')"
 RESUME_BLOCK="$(guide_block 'NEW_CLAIM=no')"
-# macOS bash 3.2 reads a paste through a terminal queue of 1024 bytes and can
-# garble a longer block.
-for block in "$KEEP_BLOCK" "$STOP_BLOCK" "$DELETE_BLOCK" "$RESUME_BLOCK"; do
-  [ "${#block}" -le 1000 ] || fail "a block of the restore guide has ${#block} characters: ${block:0:60}"
-done
+# macOS bash 3.2 reads a paste through a terminal queue of 1024 bytes and loses
+# the rest of a longer block. Copied from the file, a block has its indentation.
+too_long="$(ruby -e '
+  File.binread(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m) do |_, body|
+    puts "#{body.bytesize} bytes: #{body.strip.lines[0, 3].join(" ").tr("\n", " ")}" if body.bytesize >= 1024
+  end
+' "$GUIDE")"
+[ -z "$too_long" ] || fail "blocks of the guide that a terminal can cut off: $too_long"
 
 mkdir "$TMP/cluster-bin"
 cat >"$TMP/cluster-bin/kubectl" <<'STUB'
