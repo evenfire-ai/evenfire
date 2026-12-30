@@ -198,7 +198,8 @@ const cookieSessionSchema = z
 
 /**
  * For the routes an open app calls with its cookie, which outlives both the
- * session and the access of its user: each call asks for them again.
+ * session and the access of its user: each call asks again for the access, and
+ * for the session when the cookie names one.
  */
 async function requireLiveSandboxOAuthAccess(
   req: Request,

@@ -2136,7 +2136,8 @@ access token of `POST /api/v1/rpc/token` keeps working.
   disabled.
 - A request that waits for a sleeping Host reaches it only if control-api
   confirmed the access in the last 5 s. If the access is lost meanwhile, the wait
-  ends with the refusal.
+  ends with the refusal. With a token for one resource, the same goes for its
+  session; an RPC access token names no session.
 - The activity and progress streams end when their token expires, with the events
   `auth-expired` and `closed`. Before, a progress stream lasted as long as its task,
   and an activity stream up to 10 minutes. A stream does not open with a token that

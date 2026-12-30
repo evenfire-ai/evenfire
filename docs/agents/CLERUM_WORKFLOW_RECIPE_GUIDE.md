@@ -678,7 +678,7 @@ CEL rules: **O1** requires either `spec.ui` OR a `workloads[].oauthClientRefs` c
 | `/api/v1/sandbox-ui/<ns>/<name>/oauth/token` | POST | `{ "oauthClientId": "..." }` | `{ "accessToken": "...", "expiresAt": "..." }` (200) or `{ "error": "no_grant" }` (404) or `{ "error": "integration_not_configured", "integration", "hint" }` (503, see §7.2.1) or `{ "error": "refresh_failed" }` (502), or a refusal of the user (see below) |
 | `/api/v1/sandbox-ui/<ns>/<name>/oauth/grant` | DELETE | `{ "oauthClientId": "..." }` | 204 (idempotent), or a refusal of the user (see below) |
 
-Both check the user again on every call, because the cookie outlives the session and the access it was issued with:
+Both check the user's access again on every call, because the cookie outlives it. They check the session too when the app was opened with a token for the recipe; a cookie issued with an RPC access token names no session:
 
 | Status | Body | Meaning |
 |---|---|---|

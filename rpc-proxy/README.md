@@ -9,7 +9,7 @@ External-facing user-scoped JSON-RPC proxy for MCP servers and MCP hosts.
 - `control-api` issues/signs the RPC JWTs via internal endpoints.
 - `rpc-proxy` validates issuer, audience, signature, scopes, and expiry.
 - A token for one resource (`POST /api/v1/rpc/resource-token`) opens the routes of its Host or recipe, and with a Host the MCP account routes. It carries no scopes: `control-api` checks its session and the access on every request.
-- A sleeping Host is woken by `POST /api/v1/rpc/hosts/:hostRef/wake`, and by the requests that can wait for it (messages, approvals, sessions, models, task result and cancel, artifacts). Those need `?wake=true` with a token for one resource, or the scope `host:wake:write` with an RPC access token; without it they answer `502` when the Host sleeps. While a request waits, losing the session or the access ends it, and it reaches the Host only if `control-api` confirmed both in the last 5 s.
+- A sleeping Host is woken by `POST /api/v1/rpc/hosts/:hostRef/wake`, and by the requests that can wait for it (messages, approvals, sessions, models, task result and cancel, artifacts). Those need `?wake=true` with a token for one resource, or the scope `host:wake:write` with an RPC access token; without it they answer `502` when the Host sleeps. While a request waits, losing the access ends it, and it reaches the Host only if `control-api` confirmed the access in the last 5 s. With a token for one resource, the same goes for its session; an RPC access token names no session, so only the access is checked.
 - Access is enforced by:
   - user-to-context mapping from `control-api` (`userId -> contextIds`)
   - allowed MCP servers returned by `control-api` for each user

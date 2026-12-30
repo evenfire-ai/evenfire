@@ -652,8 +652,9 @@ export function createSandboxUiSessionRouter(): Router {
   // act as the bound user.
   //
   // The cookie outlives the session and the access of its user, so control-api
-  // checks both on every call, here and on the disconnect below. A 401/403 is
-  // answered by `respondOAuthRefusal`.
+  // checks the access on every call, here and on the disconnect below, and the
+  // session when the cookie names one: an RPC access token does not. A 401/403
+  // is answered by `respondOAuthRefusal`.
   router.post(
     '/sandbox-ui/:recipeNs/:recipeName/oauth/token',
     requireSandboxOAuthIdentity,
