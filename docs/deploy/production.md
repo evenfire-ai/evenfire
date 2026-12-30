@@ -805,6 +805,53 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    other release is refused with `target_unreadable`: bring the database back
    first, then check again.
 
+   **When `control-postgres` is deployed but does not start**, the check also
+   refuses the apply that would repair it. That can happen on a first install,
+   for example when your overlay names a StorageClass that the cluster does not
+   have. Repair the database on its own first, in this order:
+
+   1. Find out why it does not start. `kubectl describe` on the claim and the pod
+      that this lists says more:
+
+      ```bash
+      kubectl --context "${KCTX:?set it first}" -n control-plane get pvc,pods -l app=control-postgres
+      ```
+
+      If nothing in your overlay is wrong, repair the cause and go on with 4.
+
+   2. Only when the claim has to change, for example its StorageClass: Kubernetes
+      does not allow that on an existing claim. This deletes a claim that is still
+      `Pending`, so it never had a volume, and leaves every other one alone:
+
+      ```bash
+      if [ "$(kubectl --context "${KCTX:?set it first}" -n control-plane \
+        get pvc control-postgres-data -o jsonpath='{.status.phase}')" = Pending ]; then
+        kubectl --context "$KCTX" -n control-plane delete pvc control-postgres-data
+      else
+        echo 'Not deleted: the claim is not Pending, so it can hold your database.'
+      fi
+      ```
+
+   3. Correct your overlay and apply only its claim, Deployment and Service of
+      `control-postgres`. No control-api is in them, so this does not need the
+      check. On an upgrade, use the checkout and the overlay of the release that is
+      running, not the new one:
+
+      ```bash
+      kubectl --context "${KCTX:?set it first}" apply -k <your-overlay> -l app=control-postgres
+      ```
+
+   4. Wait until the database runs:
+
+      ```bash
+      kubectl --context "${KCTX:?set it first}" -n control-plane \
+        rollout status deployment/control-postgres --timeout=180s
+      ```
+
+   5. Run the check at the top of this step again. When it exits 0, apply the whole
+      overlay and go on with step 5 of the install. On an upgrade, go on with the
+      CRDs.
+
    **Going back to a release below a recorded floor is not supported.** The
    floor is the ConfigMap `control-api-release-floor` in `control-plane`. Do not
    delete it to get an older release through. A restored backup from before the
@@ -833,8 +880,8 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
    The migration script runs the same release-floor check itself, and records
    the floor after a verified migration. If the database cannot be read at that
-   moment, the run fails with `target_unreadable`: bring it back and run the
-   script again.
+   moment, the run fails with `target_unreadable`: bring it back, as step 4
+   describes, and run the script again.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).

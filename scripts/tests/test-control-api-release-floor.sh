@@ -1237,6 +1237,27 @@ grep -q 'ERROR.*the control database could not be read' "$TMP/stderr" \
   || fail "the second check does not say that the database could not be read"
 pass "pre_gate_sync_starts_nothing_while_the_database_is_unreadable"
 
+# ---- what docs/deploy/production.md says to apply without the check ----
+
+# A database that does not start is repaired with an apply of its own. The label
+# in the guide has to select all of control-postgres and nothing else.
+label="$(sed -n 's/^ *kubectl .* apply -k <your-overlay> -l \([^ ]*\)$/\1/p' "$ROOT/docs/deploy/production.md")"
+[ -n "$label" ] || fail "the guide no longer applies control-postgres alone"
+selected="$(ruby -ryaml -e '
+  key, value = ARGV.shift.split("=")
+  ARGV.sort.each do |file|
+    YAML.load_stream(File.read(file)) do |doc|
+      labels = doc.is_a?(Hash) ? doc.dig("metadata", "labels") : nil
+      next unless labels.is_a?(Hash) && labels[key] == value
+      puts "#{doc["kind"]}/#{doc.dig("metadata", "name")}"
+    end
+  end
+' "$label" $(find "$ROOT/deploy/base" -name '*.yaml'))"
+[ "$selected" = "PersistentVolumeClaim/control-postgres-data
+Deployment/control-postgres
+Service/control-postgres" ] || fail "'-l $label' in the guide selects: $selected"
+pass "the_guide_repairs_control_postgres_without_the_rest_of_the_release"
+
 # ---- how long the migration script lets the guard wait for the database ----
 
 guard_wait() { sed -n 's/^kubectl rollout status deployment\/control-postgres .*--timeout=//p' \
