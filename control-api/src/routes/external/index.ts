@@ -43,7 +43,7 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   router.use(createExternalGfsWatchRouter())
   router.use(createExternalGfsRouter(gateway))
   router.use(createExternalNotificationsRouter())
-  router.use(createExternalUserApprovalDecisionsRouter(gateway))
+  router.use(createExternalUserApprovalDecisionsRouter())
   router.use(createExternalWorkflowApprovalMediumsRouter(gateway))
   router.use(createExternalWorkflowsRouter(gateway))
   router.use(createExternalOauthGrantsRouter())

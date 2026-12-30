@@ -3,7 +3,7 @@
  * Without an approval the run carries no team; approved by the team, it carries the team that
  * approved it. The session is issued by `issueExternalUserSession` and authenticated by
  * `authenticateExternalUserSession`; the approval is decided through `recordDecision`.
- * The V2 counterpart, which keeps the team of its selected path, is
+ * A trigger that carries an authority keeps the team of its selected path:
  * `workflowTriggerSelectedPath.realPostgres.integration.test.ts`.
  *
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \

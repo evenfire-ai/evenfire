@@ -33,7 +33,7 @@ import {
 } from '../src/services/workflows/workflowGrantManagementService.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
-import { issueV1Session } from './fixtures/teamUnionUser.js'
+import { issueV1Session, issueV2Session } from './fixtures/teamUnionUser.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
@@ -232,24 +232,28 @@ describeRealPostgres('Approver of a workflow trigger (real Postgres)', () => {
     intentUsageTeam: null,
   })
 
-  describe('of a user who triggers from a V1 session', () => {
-    async function trigger(
-      user: User,
-      sessionTeam: string | null,
-      name: string,
-      key: string = randomUUID()
-    ) {
-      const response = await request(app)
-        .post(`/api/v1/external/workflows/${NS}/${name}/trigger`)
-        .set({
-          authorization: `Bearer ${config.internalServiceTokens['external-rest-api']}`,
-          'x-service-token': 'external-rest-api',
-          'x-user-session-token': await issueV1Session(user, sessionTeam),
-          'idempotency-key': key,
-        })
-        .send({})
-      return { status: response.status, body: response.body as Record<string, unknown> }
-    }
+  async function triggerWith(session: string, name: string, key: string = randomUUID()) {
+    const response = await request(app)
+      .post(`/api/v1/external/workflows/${NS}/${name}/trigger`)
+      .set({
+        authorization: `Bearer ${config.internalServiceTokens['external-rest-api']}`,
+        'x-service-token': 'external-rest-api',
+        'x-user-session-token': session,
+        'idempotency-key': key,
+      })
+      .send({})
+    return { status: response.status, body: response.body as Record<string, unknown> }
+  }
+
+  // A V2 session names no team: the one a case asks for only matters in V1.
+  const SESSIONS = [
+    { contract: 'V1', issue: issueV1Session },
+    { contract: 'V2', issue: (user: User) => issueV2Session(user) },
+  ]
+
+  describe.each(SESSIONS)('of a user who triggers from a $contract session', ({ issue }) => {
+    const trigger = async (user: User, sessionTeam: string | null, name: string, key?: string) =>
+      triggerWith(await issue(user, sessionTeam), name, key)
     const NO_APPROVER = { status: 403, body: { error: 'approval_target_not_allowed' } }
     const NO_ACCESS = { status: 403, body: { error: 'Not authorized to trigger this recipe' } }
     const MISMATCH = { status: 409, body: { error: 'idempotency_key_payload_mismatch' } }
@@ -321,7 +325,9 @@ describeRealPostgres('Approver of a workflow trigger (real Postgres)', () => {
 
       const answer = await trigger(user, teams[0]!, name)
       expect(answer).toMatchObject(NO_APPROVER)
-      expect(String(answer.body.message)).not.toMatch(/current team/i)
+      expect(answer.body.message).toBe(
+        'Neither you nor a team that gives you trigger access is configured as an approval target for this workflow.'
+      )
       expect(await requestsOf(name)).toEqual([])
     })
 
@@ -411,16 +417,30 @@ describeRealPostgres('Approver of a workflow trigger (real Postgres)', () => {
         expect(await trigger(user, teams[0]!, name, key)).toMatchObject(NO_ACCESS)
       })
     })
-
-    it('still refuses a retry from a session of another team, although the approver is the same', async () => {
-      const { user, teams, name } = await memberOf(2)
-      const key = randomUUID()
-      expect((await trigger(user, teams[0]!, name, key)).status).toBe(202)
-      expect(await trigger(user, teams[1]!, name, key)).toMatchObject(MISMATCH)
-    })
   })
 
-  describe('who decides', () => {
+  it.each([0, 1, 2])(
+    'refuses a retry from a session of another team or contract, although the approver is the same (%i)',
+    async first => {
+      const { user, teams, name } = await memberOf(2)
+      const sessions = [
+        await issueV1Session(user, teams[0]!),
+        await issueV1Session(user, teams[1]!),
+        await issueV2Session(user),
+      ]
+      const key = randomUUID()
+      expect((await triggerWith(sessions[first]!, name, key)).status).toBe(202)
+      const retries = []
+      for (const session of sessions) retries.push(await triggerWith(session, name, key))
+      expect(retries.map(({ status, body }) => [status, body.error])).toEqual(
+        sessions.map((_, i) =>
+          i === first ? [200, undefined] : [409, 'idempotency_key_payload_mismatch']
+        )
+      )
+    }
+  )
+
+  describe.each(SESSIONS)('who decides from a $contract session', ({ issue }) => {
     async function external(
       method: 'get' | 'post',
       path: string,
@@ -433,7 +453,7 @@ describeRealPostgres('Approver of a workflow trigger (real Postgres)', () => {
         .set({
           authorization: `Bearer ${config.internalServiceTokens['external-rest-api']}`,
           'x-service-token': 'external-rest-api',
-          'x-user-session-token': await issueV1Session(user, sessionTeam),
+          'x-user-session-token': await issue(user, sessionTeam),
           'idempotency-key': randomUUID(),
         })
         .send(body)
