@@ -2115,3 +2115,22 @@ product used this sign-in by default.
   rollback needs them too.
 - You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
   profile-ui at any time. It does not read them.
+
+### Remote OAuth connectors in the Marketplace
+
+Administrators can install remote OAuth connectors from the Marketplace. No CRD
+changes, and connectors that are already installed keep working. Three answers
+of control-api change:
+
+- **A sign-in to a connector that is in progress during the upgrade is refused
+  once**, with `400 oauth_state_outdated`. The person starts **Connect** again.
+  A sign-in is valid for 10 minutes, so this ends 10 minutes after the upgrade.
+- **Adding a connector to a Context needs an existing McpServer.** `POST` and
+  `PUT` of a Context through control-api answer `422 unknown_mcp_server` when
+  they add a name that has no McpServer. Names already in the Context are not
+  checked. If a script of yours creates the Context first, create the McpServer
+  first instead. Writes with `kubectl` are not checked.
+- **`POST /api/v1/admin/registry/upgrade` refuses two cases** that it accepted
+  before: a remote OAuth connector (`409 remote_oauth_upgrade_unsupported`;
+  uninstall it and install the new version), and an entry with a different name
+  than the installed one (`409 mcp_server_entry_identity_mismatch`).
