@@ -669,7 +669,10 @@ build_job_manifest() {
     pod_spec = tpl["spec"] || {}
     container = (pod_spec["containers"] || []).find { |c| c["name"] == "control-api" }
     abort("control-api container not found in rendered Deployment") unless container
-    migration_env = container.fetch("env", []).reject { |env| env["name"] == "CONTROL_API_PG_CONNECTION_STRING" }
+    # The migrations connect as the owner, so the Job gets neither the login of
+    # the serving container nor its demand for a restricted one.
+    serving_only = %w[CONTROL_API_PG_CONNECTION_STRING CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE]
+    migration_env = container.fetch("env", []).reject { |env| serving_only.include?(env["name"]) }
 
     postgres_secret = lambda do |name|
       {

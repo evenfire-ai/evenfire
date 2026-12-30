@@ -783,6 +783,8 @@ items:
                     secretKeyRef:
                       name: control-api-postgres-runtime
                       key: connection-string
+                - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
+                  value: "true"
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef:
@@ -905,6 +907,15 @@ STUB
     fail "db migration script did not verify DB state after a successful job"
     echo "$out"
     cat "$log_file"
+  fi
+  # The Job connects as the owner on purpose. DATABASE_URL shows that it still
+  # gets the rest of the serving container's environment.
+  if grep -q '"DATABASE_URL"' "$tmp/job.json" && \
+     ! grep -q 'CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE' "$tmp/job.json"; then
+    pass "db migration Job does not get the serving-role requirement of control-api"
+  else
+    fail "db migration Job got CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE, or no copied environment at all"
+    cat "$tmp/job.json"
   fi
 
   rm -rf "$tmp"
