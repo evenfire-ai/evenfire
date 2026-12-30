@@ -63,7 +63,10 @@ describe('routes/desktop', () => {
       .get('/api/v1/desktop/environment')
       .expect(200)
 
-    expect(res.body).toEqual({ ...desktopEnvironmentFixture, profileUiBaseUrl: null })
+    expect(res.body).toEqual({
+      ...desktopEnvironmentFixture,
+      profileUiBaseUrl: 'https://profile.example.com',
+    })
   })
 
   it('defaults the desktop discovery app name when it is not configured', async () => {
@@ -76,7 +79,7 @@ describe('routes/desktop', () => {
     expect(res.body).toEqual({
       ...desktopEnvironmentFixture,
       appName: 'Evenfire',
-      profileUiBaseUrl: null,
+      profileUiBaseUrl: 'https://profile.example.com',
     })
   })
 

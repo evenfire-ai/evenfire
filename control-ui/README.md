@@ -24,7 +24,7 @@ Sidebar destinations map to the public routes in `app/constants/routes.ts` (`com
 | Sidebar label         | Public route                                                                           | Contents                                                                                           |
 | --------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | Users & Teams         | `/users-and-teams/users`                                                               | Users, teams (admin / inviter / member roles), and control admins                                  |
-| Agents                | `/agents`                                                                              | Agent (Host) list, detail tabs, guided creation wizard; creates a private Context per agent        |
+| Agents                | `/agents`                                                                              | Agent (Host) list with a Stateful/Stateless type, detail tabs, guided creation wizard; creates a private Context per agent |
 | Marketplace           | `/marketplace`                                                                         | Catalog plus the org tab `/marketplace/org` (entries, credentials, connection), formerly Publisher |
 | Installed Connectors  | `/connectors`                                                                          | MCP servers: list, create (incl. remote/OAuth), edit, credentials, egress policy                   |
 | Installed Plugins     | `/plugins`                                                                             | Installed plugins by namespace/name: editor, secrets, integrations, runs                           |
@@ -37,6 +37,8 @@ Sidebar destinations map to the public routes in `app/constants/routes.ts` (`com
 | Secrets               | `/secrets/llm`                                                                         | Secrets by scope, LLM subscriptions, recipe secrets (values are write-only from the UI)            |
 | Cost & Usage          | `/cost-and-usage/usage`, `/cost-and-usage/llm-prices`, `/cost-and-usage/token-budgets` | Token usage dashboard, model prices, token budgets                                                 |
 | Settings              | `/settings/ui`                                                                         | Control settings panel                                                                             |
+
+**Settings** is a footer menu, not a direct link. It contains **Settings** (`/settings/ui`) and **Logout**.
 
 Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin; `/control-admins/new` redirects there), `/plugins/sdk` (SDK grants and invocation search), `/traces/*` (hidden Traces section), and the public token flows listed above. Legacy paths such as `/cost/*`, `/registry`, `/publisher/*`, `/mcp-servers`, `/hosts` and `/contexts` redirect to their current locations (`next.config.js`, `components/LegacyContextRedirect`).
 
