@@ -120,7 +120,7 @@ export function HostIdentityTab({ hostName, onActionsChange }: HostIdentityTabPr
       })
     } catch (error) {
       const err = error as { message?: string; status?: number }
-      const isConflict = err.status === 409 || /409/.test(err.message ?? '')
+      const isConflict = err.status === 409
       const message = isConflict
         ? 'Someone else updated these identity files. Reload the latest version and reapply this draft.'
         : err.message || 'Save failed'

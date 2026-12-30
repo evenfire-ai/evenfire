@@ -165,6 +165,44 @@ export class GfsUploadCapabilityError extends Error {
   }
 }
 
+type GfsUploadClientErrorCode =
+  | 'source_changed'
+  | 'upload_part_mismatch'
+  | 'upload_part_outcome_unknown'
+  | 'upload_completion_outcome_unknown'
+  | 'upload_status_changed'
+  | 'upload_state_not_reconcilable'
+
+/**
+ * A failure this client detected by itself. It is a class because writer errors
+ * also carry a `code` and are retried by their status: if the writer ever used
+ * one of these names, its answer must not be taken for a client failure.
+ */
+class GfsUploadClientError extends Error {
+  constructor(
+    readonly code: GfsUploadClientErrorCode,
+    message: string,
+    options?: { cause?: unknown }
+  ) {
+    super(message, options)
+  }
+}
+
+const NON_RETRYABLE_CLIENT_ERRORS: ReadonlySet<GfsUploadClientErrorCode> = new Set([
+  'source_changed',
+  'upload_part_mismatch',
+  'upload_part_outcome_unknown',
+  'upload_completion_outcome_unknown',
+])
+
+const TERMINAL_RECONCILIATION_ERRORS: ReadonlySet<GfsUploadClientErrorCode> = new Set([
+  'source_changed',
+  'upload_part_mismatch',
+  'upload_completion_outcome_unknown',
+  'upload_status_changed',
+  'upload_state_not_reconcilable',
+])
+
 const LEGACY_FALLBACK_CAPABILITY_STATUSES = new Set([408, 404, 501, 502, 503, 504])
 
 export function allowsLegacyCapabilityFallback(error: unknown): boolean {
@@ -178,11 +216,13 @@ export function allowsLegacyCapabilityFallback(error: unknown): boolean {
       (error as Error & { code?: unknown }).code ||
       ''
   )
-  return (
-    ['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(
-      code
-    ) || /socket hang up|fetch failed|network error/i.test(error.message)
-  )
+  return [
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'EPIPE',
+    'UND_ERR_SOCKET',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ].includes(code)
 }
 
 function plainObject(value: unknown): value is Record<string, unknown> {
@@ -367,14 +407,8 @@ export function parseRetryAfter(
 }
 
 function assertRetryable(error: unknown): boolean {
-  if (
-    error instanceof Error &&
-    (error.name === 'AbortError' ||
-      error.message.startsWith('source_changed:') ||
-      error.message.startsWith('upload_part_mismatch:') ||
-      error.message.startsWith('upload_part_outcome_unknown:') ||
-      error.message.startsWith('upload_completion_outcome_unknown:'))
-  )
+  if (error instanceof Error && error.name === 'AbortError') return false
+  if (error instanceof GfsUploadClientError && NON_RETRYABLE_CLIENT_ERRORS.has(error.code))
     return false
   const status =
     typeof error === 'object' && error !== null ? (error as { status?: unknown }).status : undefined
@@ -425,14 +459,7 @@ function ambiguousLifecycleError(error: unknown): boolean {
 }
 
 function terminalReconciliationError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false
-  return [
-    'upload status changed during reconciliation',
-    'upload_part_mismatch:',
-    'source_changed:',
-    'upload_completion_outcome_unknown:',
-    'cannot reconcile ',
-  ].some(prefix => error.message.startsWith(prefix))
+  return error instanceof GfsUploadClientError && TERMINAL_RECONCILIATION_ERRORS.has(error.code)
 }
 
 interface LifecycleRecovery<T> {
@@ -521,19 +548,27 @@ function indexCommittedParts(
       part.partNumber < 0 ||
       part.partNumber >= session.partCount
     )
-      throw new Error(
+      throw new GfsUploadClientError(
+        'upload_part_mismatch',
         `upload_part_mismatch: part number ${part.partNumber} is outside the upload geometry`
       )
     const expectedOffset = part.partNumber * session.partBytes
     const expectedLength = Math.min(session.partBytes, session.expectedBytes - expectedOffset)
     if (part.offsetBytes !== expectedOffset || part.lengthBytes !== expectedLength)
-      throw new Error(
+      throw new GfsUploadClientError(
+        'upload_part_mismatch',
         `upload_part_mismatch: part ${part.partNumber} does not match the upload geometry`
       )
     if (committed.has(part.partNumber))
-      throw new Error(`upload_part_mismatch: part ${part.partNumber} was returned more than once`)
+      throw new GfsUploadClientError(
+        'upload_part_mismatch',
+        `upload_part_mismatch: part ${part.partNumber} was returned more than once`
+      )
     if (!/^[0-9a-f]{64}$/i.test(part.sha256))
-      throw new Error(`upload_part_mismatch: part ${part.partNumber} has an invalid SHA-256 digest`)
+      throw new GfsUploadClientError(
+        'upload_part_mismatch',
+        `upload_part_mismatch: part ${part.partNumber} has an invalid SHA-256 digest`
+      )
     committed.set(part.partNumber, part)
   }
   return committed
@@ -593,7 +628,10 @@ async function loadUploadStatus(
       (expected.partBytes !== undefined && current.session.partBytes !== expected.partBytes) ||
       (expected.partCount !== undefined && current.session.partCount !== expected.partCount)
     )
-      throw new Error('upload status changed during reconciliation')
+      throw new GfsUploadClientError(
+        'upload_status_changed',
+        'upload status changed during reconciliation'
+      )
     parts.push(...current.parts)
     if (!current.nextCursor)
       return { status: { session, parts, nextCursor: null }, head: head.response }
@@ -615,7 +653,8 @@ function partRetryAttempts(error: unknown): number {
 }
 
 function partOutcomeUnknown(partNumber: number, cause?: unknown): Error {
-  return new Error(
+  return new GfsUploadClientError(
+    'upload_part_outcome_unknown',
     `upload_part_outcome_unknown: could not prove whether part ${partNumber} committed; resume the persisted session`,
     { cause }
   )
@@ -658,18 +697,23 @@ async function reconcileAmbiguousPart(
     const committed = indexCommittedParts(status.session, status.parts).get(part.partNumber)
     if (committed) {
       if (committed.offsetBytes !== part.offsetBytes || committed.lengthBytes !== part.lengthBytes)
-        throw new Error(
+        throw new GfsUploadClientError(
+          'upload_part_mismatch',
           `upload_part_mismatch: part ${part.partNumber} does not match the upload geometry`
         )
       if (committed.sha256.toLowerCase() !== checksum.hex)
-        throw new Error(
+        throw new GfsUploadClientError(
+          'source_changed',
           `source_changed: committed part ${part.partNumber} differs from the selected file`
         )
       return 'committed'
     }
 
     if (['aborted', 'canceling', 'failed', 'expired'].includes(status.session.state))
-      throw new Error(`cannot reconcile upload part in ${status.session.state}`)
+      throw new GfsUploadClientError(
+        'upload_state_not_reconcilable',
+        `cannot reconcile upload part in ${status.session.state}`
+      )
     const activePartCount = status.session.activePartCount
     if (!Number.isSafeInteger(activePartCount) || activePartCount < 0)
       throw partOutcomeUnknown(
@@ -1069,7 +1113,10 @@ export class GfsUploadJob {
               if (observed.state === 'aborted') return { value: undefined }
               if (observed.state === 'finalizing') throw error
               if (['initiated', 'uploading', 'paused'].includes(observed.state)) return undefined
-              throw new Error(`cannot reconcile cancel upload in ${observed.state}`)
+              throw new GfsUploadClientError(
+                'upload_state_not_reconcilable',
+                `cannot reconcile cancel upload in ${observed.state}`
+              )
             },
           }
         )
@@ -1149,7 +1196,10 @@ export class GfsUploadJob {
     ) {
       return undefined
     }
-    throw new Error(`cannot reconcile ${action} upload in ${observed.state}`)
+    throw new GfsUploadClientError(
+      'upload_state_not_reconcilable',
+      `cannot reconcile ${action} upload in ${observed.state}`
+    )
   }
 
   private async reconcileCompletion(
@@ -1160,11 +1210,15 @@ export class GfsUploadJob {
       if (observed.state === 'completed') return { value: observed }
       if (['initiated', 'uploading', 'paused'].includes(observed.state)) return undefined
       if (observed.state !== 'finalizing')
-        throw new Error(`cannot reconcile upload completion in ${observed.state}`)
+        throw new GfsUploadClientError(
+          'upload_state_not_reconcilable',
+          `cannot reconcile upload completion in ${observed.state}`
+        )
       if (attempt + 1 < GFS_UPLOAD_V2_RECONCILE_ATTEMPTS)
         await delay(GFS_UPLOAD_RETRY_BASE_DELAY_MS * 2 ** attempt, this.abortController.signal)
     }
-    throw new Error(
+    throw new GfsUploadClientError(
+      'upload_completion_outcome_unknown',
       'upload_completion_outcome_unknown: finalization is still in progress; resume the persisted session'
     )
   }

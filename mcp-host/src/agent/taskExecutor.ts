@@ -633,6 +633,16 @@ export class TaskExecutor {
     return this.conversation?.pending_approval
   }
 
+  /**
+   * The task that owns the open turn of this executor's conversation, which
+   * every task on the session key shares. The conversation's pending approval
+   * belongs to that task, since only the task that started the turn can
+   * suspend it.
+   */
+  get turnOwnerTaskId(): string | undefined {
+    return this.conversation?.activeTaskId
+  }
+
   private approvedToolCorrelation: { toolCallId: string; approvalRequestId: string } | undefined
 
   /**
@@ -2058,9 +2068,10 @@ export class TaskExecutor {
         }
         // Release the conversation turn lock AND scrub the cancelled user_input from
         // LLM history so it does not leak into the next turn (BUG-9).
-        // cancelTurn sets a synthetic assistant response on the current turn so that
-        // buildMessageHistory emits a clean user↔assistant alternation.
-        this.deps.conversationManager.cancelTurn(this.conversation!)
+        // cancelTurn sets a synthetic assistant response on this task's open turn so that
+        // buildMessageHistory emits a clean user↔assistant alternation. It skips the
+        // cancel when this task has no open turn (already cancelled, or never started).
+        this.deps.conversationManager.cancelTurn(this.conversation!, this.taskId)
         // NOTE: We do NOT write task.status or task.completedAt here — TaskLifecycle is the
         // single writer (Invariant I1). The cancel subscriber in AgentStateMachine already
         // transitioned the task to cancelled before the loop checkpoint fired executor.abort().

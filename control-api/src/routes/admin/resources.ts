@@ -71,6 +71,11 @@ import {
   sendSlackAppCheckRefusal,
   validateCommunicationChannelCredentials,
 } from './communicationChannelCredentials.js'
+import {
+  sendChannelNameTaken,
+  sendChannelNotFound,
+  sendCredentialRequired,
+} from './communicationChannelRefusals.js'
 import { registerCommunicationChannelRefusedMessagesRoute } from './communicationChannelRefusedMessages.js'
 import {
   ccCredentialsSecretName,
@@ -487,9 +492,11 @@ function sendSlackEmailPermissionRefusal(
       })
       return true
     case 'noToken':
-      res.status(400).json({
-        error: 'credentials["slack-bot-token"] is required for this CommunicationChannel provider',
-      })
+      sendCredentialRequired(
+        res,
+        'slack-bot-token',
+        'credentials["slack-bot-token"] is required for this CommunicationChannel provider'
+      )
       return true
     case 'tokenRejected':
       res.status(400).json({
@@ -555,8 +562,16 @@ function providersEnabled(spec: Record<string, unknown> | null): Set<string> {
   return enabled
 }
 
+/** `missingKey` is set only when the cause is a credential that is not there. */
+type ProviderTransitionIssue = { error: string; missingKey?: string }
+
+function sendProviderTransitionIssue(res: Response, issue: ProviderTransitionIssue): void {
+  if (issue.missingKey) sendCredentialRequired(res, issue.missingKey, issue.error)
+  else res.status(400).json({ error: issue.error })
+}
+
 /**
- * Validate providers that go absent -> present. Returns an error message, or null.
+ * Validate providers that go absent -> present. Returns what is wrong, or null.
  *
  * Deliberately scoped to the transition: a channel already missing keys in a
  * cluster stays editable, and enabling a NEW provider without its credentials is
@@ -569,13 +584,13 @@ function providersEnabled(spec: Record<string, unknown> | null): Set<string> {
  * read failure is safe; assuming the keys are there is how a channel ends up
  * advertising a provider it cannot serve.
  */
-async function providerTransitionError(
+async function providerTransitionIssue(
   gateway: K8sGateway,
   nextSpec: Record<string, unknown>,
   previousSpec: Record<string, unknown> | null,
   credentials: Record<string, string> | undefined,
   namespace: string
-): Promise<string | null> {
+): Promise<ProviderTransitionIssue | null> {
   const previouslyEnabled = providersEnabled(previousSpec)
   const added = [...providersEnabled(nextSpec)].filter(p => !previouslyEnabled.has(p))
   if (added.length === 0) return null
@@ -586,7 +601,9 @@ async function providerTransitionError(
     try {
       existingKeys = await secretKeyNames(gateway, secretName, namespace)
     } catch {
-      return `Cannot read the credentials Secret "${secretName}" to validate the new provider. Fix access to that Secret, or supply the credentials with this request.`
+      return {
+        error: `Cannot read the credentials Secret "${secretName}" to validate the new provider. Fix access to that Secret, or supply the credentials with this request.`,
+      }
     }
   }
 
@@ -602,7 +619,10 @@ async function providerTransitionError(
       const rawValue = credentials?.[key]
       const isMissing = rawValue === undefined || (typeof rawValue === 'string' && !rawValue.trim())
       if (isMissing && !existingKeys.includes(key)) {
-        return `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`
+        return {
+          error: `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`,
+          missingKey: key,
+        }
       }
     }
   }
@@ -886,9 +906,16 @@ export function createAdminResourcesRouter(
       return
     }
 
-    // Null means the channel does not exist: there is no access to resolve, and
-    // the write below answers 404.
-    const snapshot = await loadCommunicationChannelSpecSnapshot(gateway, name, ns)
+    // A channel that does not exist is answered here. The loader gives null only
+    // for a 404 that is not a `K8sNotFoundError`; then there is no access to
+    // resolve, and the write below answers.
+    let snapshot: CommunicationChannelSpecSnapshot | null
+    try {
+      snapshot = await loadCommunicationChannelSpecSnapshot(gateway, name, ns)
+    } catch (err) {
+      if (sendChannelNotFound(req, res, err)) return
+      throw err
+    }
     const access = snapshot
       ? acceptedAccess(
           res,
@@ -931,15 +958,15 @@ export function createAdminResourcesRouter(
       // nextSpec, not body.spec: the ref the write will actually carry is the
       // preserved one, and that is the Secret whose keys decide whether a newly
       // enabled provider can work.
-      const transitionError = await providerTransitionError(
+      const transitionIssue = await providerTransitionIssue(
         gateway,
         nextSpec,
         snapshot.spec,
         undefined,
         ns
       )
-      if (transitionError) {
-        res.status(400).json({ error: transitionError })
+      if (transitionIssue) {
+        sendProviderTransitionIssue(res, transitionIssue)
         return
       }
       // This check calls Slack only for a PUT whose result has Slack on with a
@@ -1008,6 +1035,7 @@ export function createAdminResourcesRouter(
         res.status(409).json({ error: 'conflict', reason: 'resource_changed' })
         return
       }
+      if (sendChannelNotFound(req, res, err)) return
       throw err
     }
   }
@@ -1132,15 +1160,15 @@ export function createAdminResourcesRouter(
         // Every declared provider is new on create, so the whole spec is the
         // transition. A credentialsSecretRef satisfies the guard above without
         // proving the Secret behind it holds this provider's keys.
-        const transitionError = await providerTransitionError(
+        const transitionIssue = await providerTransitionIssue(
           gateway,
           body.spec,
           null,
           body.credentials,
           ns
         )
-        if (transitionError) {
-          res.status(400).json({ error: transitionError })
+        if (transitionIssue) {
+          sendProviderTransitionIssue(res, transitionIssue)
           return
         }
         // A create without credentials can turn Slack on over a Secret left
@@ -1173,9 +1201,11 @@ export function createAdminResourcesRouter(
         }
         const missingKey = missingCreateCredentialKey(body.spec, credentialValidation.values)
         if (missingKey) {
-          res.status(400).json({
-            error: `credentials["${missingKey}"] is required for this CommunicationChannel provider`,
-          })
+          sendCredentialRequired(
+            res,
+            missingKey,
+            `credentials["${missingKey}"] is required for this CommunicationChannel provider`
+          )
           return
         }
         const ccName = body.metadata?.name
@@ -1208,12 +1238,18 @@ export function createAdminResourcesRouter(
         if (!prepared) return
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
-        const createdCredential = await gateway.createSecret({
-          name: secretName,
-          namespace: ns,
-          type: 'Opaque',
-          stringData: credentialValidation.values,
-        })
+        let createdCredential: unknown
+        try {
+          createdCredential = await gateway.createSecret({
+            name: secretName,
+            namespace: ns,
+            type: 'Opaque',
+            stringData: credentialValidation.values,
+          })
+        } catch (err) {
+          if (sendChannelNameTaken(req, res, err)) return
+          throw err
+        }
         createdCredentialPreconditions = credentialPreconditionsFromObject(createdCredential)
         // Inject credentialsSecretRef into the CC spec; strip the non-CRD
         // `credentials` envelope and `accessChange` so they do not leak into
@@ -1268,6 +1304,7 @@ export function createAdminResourcesRouter(
             sendPrunedProviderSettingError(res, err.field)
             return
           }
+          if (sendChannelNameTaken(req, res, err)) return
           throw err
         }
         return
@@ -1297,8 +1334,12 @@ export function createAdminResourcesRouter(
           })
           res.status(201).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
         } catch (err) {
-          if (!(err instanceof CommunicationChannelFieldDroppedError)) throw err
-          sendPrunedProviderSettingError(res, err.field)
+          if (err instanceof CommunicationChannelFieldDroppedError) {
+            sendPrunedProviderSettingError(res, err.field)
+            return
+          }
+          if (sendChannelNameTaken(req, res, err)) return
+          throw err
         }
         return
       }

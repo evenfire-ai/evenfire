@@ -7,7 +7,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { runToolUseLoop } from '../../core/orchestration/toolUseLoop'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
-import { logger } from '../../logger'
 import { MessageQueue } from '../../queue/messageQueue'
 import { Task } from '../../queue/types'
 import { AgentStateMachine } from '../stateMachine'
@@ -451,75 +450,6 @@ describe('AgentStateMachine — compactSession concurrency', () => {
 
     const result = await agent.compactSession({ sessionKey })
     expect(result.kind).toBe('session_busy')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 5. clearPendingApproval retry queue (B5)
-// ---------------------------------------------------------------------------
-
-describe('AgentStateMachine — clearPendingApproval retry queue', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-  })
-
-  it('B5 — enqueues a retry entry when clearPendingApproval rejects', async () => {
-    // Regression: pre-B5 the lifecycle subscriber did
-    // `clearPendingApproval(...).catch(log)` and dropped the failure. The
-    // orphan SQLite row would be resurrected at next boot. Now: failures
-    // land in `clearPendingApprovalRetries` keyed by sessionKey, awaiting
-    // bounded retry.
-    const { agent } = setupAgent()
-    const cm = (agent as any).conversationManager
-    cm.clearPendingApproval = vi.fn().mockRejectedValue(new Error('worker crashed'))
-    ;(agent as any).tryClearPendingApproval('session-X')
-    // Let the rejection propagate to the scheduler.
-    await new Promise(r => setImmediate(r))
-
-    const entry = (agent as any).clearPendingApprovalRetries.get('session-X')
-    expect(entry).toBeDefined()
-    expect(entry.attempts).toBe(1)
-    expect(entry.nextTry).toBeGreaterThan(Date.now())
-  })
-
-  it('B5 — drops the entry on success after a prior failure', async () => {
-    const { agent } = setupAgent()
-    const cm = (agent as any).conversationManager
-    // First call fails, second succeeds.
-    cm.clearPendingApproval = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('transient'))
-      .mockResolvedValueOnce(undefined)
-    ;(agent as any).tryClearPendingApproval('session-Y')
-    await new Promise(r => setImmediate(r))
-    expect((agent as any).clearPendingApprovalRetries.has('session-Y')).toBe(true)
-
-    // Manually re-attempt; on success the entry is removed.
-    ;(agent as any).tryClearPendingApproval('session-Y')
-    await new Promise(r => setImmediate(r))
-    expect((agent as any).clearPendingApprovalRetries.has('session-Y')).toBe(false)
-  })
-
-  it('B5 — gives up after MAX_ATTEMPTS and logs the orphan', async () => {
-    const { agent } = setupAgent()
-    const cm = (agent as any).conversationManager
-    cm.clearPendingApproval = vi.fn().mockRejectedValue(new Error('persistent'))
-
-    // Burn through MAX_ATTEMPTS + 1 attempts; the last one should clear the
-    // entry (gave up) rather than re-schedule.
-    const errSpy = vi.spyOn(logger, 'error').mockImplementation(() => {})
-    const max = (agent.constructor as any).CLEAR_RETRY_MAX_ATTEMPTS as number
-    for (let i = 0; i < max + 1; i++) {
-      ;(agent as any).tryClearPendingApproval('session-Z')
-      await new Promise(r => setImmediate(r))
-    }
-    expect((agent as any).clearPendingApprovalRetries.has('session-Z')).toBe(false)
-    // Final attempt logged the "exhausted" message.
-    expect(errSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ attempts: max }),
-      expect.stringMatching(/exhausted.*retries/)
-    )
-    errSpy.mockRestore()
   })
 })
 

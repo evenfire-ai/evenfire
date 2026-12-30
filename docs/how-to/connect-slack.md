@@ -136,10 +136,11 @@ External Channels → `/external-channels` → **Create** builds the
 `CommunicationChannel` resource.
 
 > **Use a dedicated channel for Slack.** Adding Slack to a channel whose Secret
-> holds only another provider's credentials is now refused with a `400` naming
-> the missing key, so you cannot create the half-configured state that used to
-> answer every Slack request with `409 slack_signing_secret_missing`. Editing a
-> channel that already has Slack is unaffected.
+> holds only another provider's credentials is now refused with
+> `400 channel_credential_required`; `params.key` is the missing key. So you
+> cannot create the half-configured state that used to answer every Slack request
+> with `409 slack_signing_secret_missing`. Editing a channel that already has
+> Slack is unaffected.
 
 Do not go to Slack first. The manifest is here, and it needs nothing from Slack:
 
@@ -408,8 +409,8 @@ one Slack app per channel runs first.
   token again and repeat the save, or choose "Only selected members and teams".
 - `400 slack_bot_token_rejected`: Slack rejected the token; `providerError` is
   the reason, as above.
-- `400` that names `credentials["slack-bot-token"]`: the credentials Secret does
-  not exist or holds no bot token.
+- `400 channel_credential_required`, with `slack-bot-token` in `params.key`: the
+  credentials Secret does not exist or holds no bot token.
 - `503 slack_email_permission_check_unavailable`: Slack gave no usable answer
   (logged as `slack_email_permission_check_slack_unavailable`), or control-api
   could not read the channel's credentials Secret (logged as

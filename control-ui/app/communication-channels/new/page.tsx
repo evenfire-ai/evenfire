@@ -221,7 +221,7 @@ export default function CreateCommunicationChannelPage() {
         const response = await apiGet(
           `/api/v1/admin/communication-channels/${encodeURIComponent(copyFrom)}`
         ).catch(async error => {
-          if (error instanceof Error && error.message.includes('404')) {
+          if ((error as { status?: unknown } | null)?.status === 404) {
             return apiGet('/api/v1/admin/communication-channels')
           }
           throw error

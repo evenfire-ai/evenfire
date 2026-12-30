@@ -45,7 +45,7 @@ From the repo root:
 | `make test-unit-all`   | Checks the local service list against the CI matrix and sharded test jobs, then runs `npm test` in each service in `TEST_SERVICES`. |
 | `npm run format`       | Runs Prettier with `--write` over the projects and root files listed in `scripts/prettier/paths.mjs`.                               |
 | `npm run format:check` | Same, with `--check`. Use it to see what the pre-commit hook would change.                                                          |
-| `npm run style-rules`  | Runs the repo's frontend style rules (see [scripts/style-rules](scripts/style-rules/README.md)).                                    |
+| `npm run style-rules`  | Runs the repo's style rules (see [scripts/style-rules](scripts/style-rules/README.md)). CI runs them on PRs, except into `main`.    |
 
 To run `mcp-host` on its own without Kubernetes, see
 [Single-service dev mode](docs/get-started/dev-mode.md). Dev mode is for
@@ -63,7 +63,11 @@ green for every changed service. PRs without tests may be closed.
 - **pre-commit** runs `npm run format:staged`, then `npm run style-rules:staged`.
   - `format:staged` runs Prettier on your staged files that fall inside the
     Prettier targets in `scripts/prettier/paths.mjs`.
-  - `style-rules:staged` checks staged frontend files against the style rules.
+  - `style-rules:staged` checks staged files against the style rules. One of
+    them, `no-text-decision`, covers every service: do not decide by the wording
+    of an error, use its `status` or `code`. `control-ui` allows no case at all;
+    the other services are checked for new ones. When there is no alternative, add a
+    [per-line exception](scripts/style-rules/README.md#exceptions) with a reason.
 - **commit-msg** runs commitlint with `@commitlint/config-conventional`
   (`commitlint.config.cjs`). Commit messages must follow
   [Conventional Commits](https://www.conventionalcommits.org/), for example

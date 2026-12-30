@@ -4,8 +4,9 @@
  * Two cancel paths:
  *  1. Processing branch — executor's handleLoopResult('cancelled') must call
  *     conversationManager.failTurn() so conv.state returns to Idle.
- *  2. Waiting-approval branch — cancel subscriber calls clearPendingApproval()
- *     which must also reset conv.state to Idle (not just clear pending_approval).
+ *  2. Waiting-approval branch — clearPendingApproval() must also reset
+ *     conv.state to Idle (not just clear pending_approval). The cancel
+ *     subscriber no longer calls it; this test drives it directly.
  *
  * Both tests verify the same invariant:
  *   after cancel, conv.state === Idle AND a subsequent startTurn does NOT throw.
@@ -168,9 +169,10 @@ describe('BUG-8: cancel releases conversation lock', () => {
 
   // ── Test 2: waiting_approval branch ────────────────────────────────────────
   //
-  // The cancel subscriber called clearPendingApproval(sessionKey) which only
-  // cleared conv.pending_approval but did NOT reset conv.state from
-  // AwaitingApproval to Idle.
+  // The cancel subscriber used to call clearPendingApproval(sessionKey), which
+  // only cleared conv.pending_approval but did NOT reset conv.state from
+  // AwaitingApproval to Idle. The subscriber no longer calls it; this test
+  // drives the method directly.
   // Fix: strengthen clearPendingApproval to also set conv.state = Idle.
   it('waiting_approval branch: clearPendingApproval resets state to Idle (BUG-8 Part B)', async () => {
     const cm = new ConversationManager()
@@ -198,7 +200,7 @@ describe('BUG-8: cancel releases conversation lock', () => {
     expect(conv.state).toBe(ConversationState.AwaitingApproval)
     expect(conv.pending_approval?.request_id).toBe('r-bug8')
 
-    // Simulate what the cancel subscriber does
+    // Direct call: the cancel subscriber no longer makes it
     await cm.clearPendingApproval(sessionKey)
 
     // Invariant: both pending_approval AND state must be reset (BUG-8: state was stuck)
@@ -229,7 +231,7 @@ describe('BUG-9 integration: buildMessageHistory clean after cancel + next turn'
     const conv = await cm.getOrCreate(sessionKey)
     await cm.startTurn(conv, 'essay please', 'test-task')
     // Simulate the fix: cancelled case calls cancelTurn (not failTurn)
-    cm.cancelTurn(conv)
+    cm.cancelTurn(conv, 'test-task')
     await cm.startTurn(conv, '12 - 32', 'test-task')
 
     const history = cm.buildMessageHistory(conv)

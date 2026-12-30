@@ -391,8 +391,11 @@ function CreateSecretPageContent() {
       showToast(`Secret ${secretName} created.`, { tone: 'success' })
       router.push(secretsListPath)
     } catch (saveError) {
-      const message = saveError instanceof Error ? saveError.message : 'Failed to create secret'
-      setError(/already exists/i.test(message) ? nameTakenMessage(secretName) : message)
+      if ((saveError as { status?: unknown } | null)?.status === 409) {
+        setError(nameTakenMessage(secretName))
+      } else {
+        setError(saveError instanceof Error ? saveError.message : 'Failed to create secret')
+      }
     } finally {
       setSaving(false)
     }

@@ -138,11 +138,23 @@ const foreignSecretRef = (channel: string, refName: string) =>
     code: 'communication_channel_credentials_secret_ref_foreign',
     error: foreignSecretRefText(channel, refName),
   })
-/** F-REQUIRED: `providerTransitionError`, control-api/src/routes/admin/resources.ts. */
-const providerRequiredText = (key: string, provider: string) =>
-  `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`
-const providerRequired = (key: string, provider: string) =>
-  answer(400, 'Bad Request', { error: providerRequiredText(key, provider) })
+/** F-REQUIRED: `providerTransitionIssue`, control-api/src/routes/admin/resources.ts. */
+const credentialRefusals = Object.values(
+  (
+    JSON.parse(
+      readFileSync(
+        resolve(__dirname, '../../../tests/contracts/control-ui-error-codes.json'),
+        'utf8'
+      )
+    ) as { communicationChannel: Record<string, { body: Record<string, unknown> }> }
+  ).communicationChannel
+).map(({ body }) => body)
+function providerRequired(key: string, provider: string): Error {
+  const sentence = `credentials["${key}"] is required to enable the ${provider} provider on this CommunicationChannel`
+  const body = credentialRefusals.find(({ error }) => error === sentence)
+  if (!body) throw new Error(`the contract has no refusal for ${key}`)
+  return answer(400, 'Bad Request', body)
+}
 /**
  * F-CHANGED: the `K8sConflictError` branch of the CommunicationChannel PUT in
  * resources.ts, sent before anything is stored. The page shows its own text for
@@ -2480,7 +2492,7 @@ describe('EditCommunicationChannelPage combined save order', () => {
    * name, in order: one without an error lets that request through, so a test
    * can fail the second read of a submit. `lands` makes a failed write land
    * anyway (a timeout after the server wrote). The spec `PUT` refuses a newly
-   * enabled provider whose keys are not stored, as `providerTransitionError` does.
+   * enabled provider whose keys are not stored, as `providerTransitionIssue` does.
    */
   function fakeControlApi(spec: ChannelSpec = BASE_SPEC, keys: string[] = ALL_KEYS) {
     navigation.params = { name: CHANNEL }
