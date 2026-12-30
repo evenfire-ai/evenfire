@@ -29,7 +29,13 @@ function codeOf(body: string): unknown {
   }
 }
 
-export function respondUserTokenRefused(res: ExpressResponse, code: UserTokenRefusalCode): void {
+/** rpc-proxy's own refusal of a token that is still valid but too close to its end for a stream. */
+export const TOKEN_EXPIRING = 'token_expiring'
+
+export function respondUserTokenRefused(
+  res: ExpressResponse,
+  code: UserTokenRefusalCode | typeof TOKEN_EXPIRING
+): void {
   res.status(401).json({ error: 'Unauthorized', code })
 }
 

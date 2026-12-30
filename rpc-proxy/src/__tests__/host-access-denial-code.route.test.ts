@@ -633,7 +633,7 @@ describe('an mcp-host 401 or 403 never reaches the client with a reserved code',
   // the client asks for another token or takes the session for closed.
   it.each(
     PASSTHROUGH_ROUTES.flatMap(route =>
-      ['invalid_token', 'session_not_live'].map(code => ({ ...route, code }))
+      ['invalid_token', 'session_not_live', 'token_expiring'].map(code => ({ ...route, code }))
     )
   )('$label: an upstream 401 with code=$code loses the code', async route => {
     controlApiAnswer = {
@@ -660,9 +660,14 @@ describe('an mcp-host 401 or 403 never reaches the client with a reserved code',
     hostAnswer = answerWith('host_code')
     expect(JSON.parse((await send(route)).text)).toMatchObject({ code: 'host_code' })
 
-    // Witness: the refusal of control-api keeps the same reserved code.
+    // Witness: the refusal of control-api keeps the same reserved code, except the
+    // one that only rpc-proxy gives, which says nothing when control-api sends it.
     controlApiAnswer = { status: 401, body: { error: 'Unauthorized', code: route.code } }
     const own = await send(route.ownDenial ?? route)
-    expect([own.status, own.body]).toEqual([401, { error: 'Unauthorized', code: route.code }])
+    expect([own.status, own.body]).toEqual(
+      route.code === 'token_expiring'
+        ? [503, { error: 'authority_unavailable' }]
+        : [401, { error: 'Unauthorized', code: route.code }]
+    )
   })
 })

@@ -2523,15 +2523,24 @@ export async function handleProgressStreamRoute(
   // the task yet).
   writeSseEvent(res, 'waiting', { taskId, ts: new Date().toISOString() })
 
+  // Before the wait: a client that leaves during it never emits `close` again.
+  const clientGone = new AbortController()
+  res.once('close', () => clientGone.abort())
+
   // The handler may return a Promise (async wait for reporter) or synchronously
   const registrationOrPromise = handlers.progressStreamHandler(
     taskId,
     event => {
       writeSseEvent(res, event.type, event.data)
     },
-    getRuntimeCallerContext(req)
+    getRuntimeCallerContext(req),
+    clientGone.signal
   )
   const registration = await Promise.resolve(registrationOrPromise)
+  if (clientGone.signal.aborted) {
+    registration?.unsubscribe()
+    return
+  }
 
   if (!registration) {
     writeSseEvent(res, 'error', { message: 'task_not_found_or_expired' })
@@ -2545,7 +2554,7 @@ export async function handleProgressStreamRoute(
     res.write(': keepalive\n\n')
   }, 15_000)
 
-  req.on('close', () => {
+  clientGone.signal.addEventListener('abort', () => {
     clearInterval(keepalive)
     registration.unsubscribe()
   })

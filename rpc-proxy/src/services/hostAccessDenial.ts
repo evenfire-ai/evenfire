@@ -1,5 +1,6 @@
 import type { Response as ExpressResponse } from 'express'
 import {
+  TOKEN_EXPIRING,
   type UserTokenRefusalCode,
   isUserTokenRefusalCode,
   respondUserTokenRefused,
@@ -96,7 +97,7 @@ const RESERVED_HOST_ACCESS_CODES: ReadonlySet<unknown> = new Set<HostAccessDenia
 
 /** Whether `code`, under `status`, is a verdict that only rpc-proxy may give. */
 function isReservedCode(status: number, code: unknown): boolean {
-  if (status === 401) return isUserTokenRefusalCode(code)
+  if (status === 401) return code === TOKEN_EXPIRING || isUserTokenRefusalCode(code)
   return status === 403 && RESERVED_HOST_ACCESS_CODES.has(code)
 }
 
@@ -105,9 +106,9 @@ function isReservedCode(status: number, code: unknown): boolean {
  * trusts the `code` of a 401 or 403 JSON body as rpc-proxy's own verdict, so a
  * relayed one must never carry a reserved code: an mcp-host could otherwise forge
  * a "confirmed revocation" that hides the agent, or the end of the user's
- * session. Such a `code` field is dropped; the status and every other field are
- * kept. Another status, a non-JSON body and a JSON value that is not an object
- * pass unchanged (the code is read only from a parsed JSON object).
+ * session or token. Such a `code` field is dropped; the status and every other
+ * field are kept. Another status, a non-JSON body and a JSON value that is not an
+ * object pass unchanged (the code is read only from a parsed JSON object).
  */
 export function withoutReservedCode(status: number, body: string): string {
   if (status !== 401 && status !== 403) return body

@@ -58,6 +58,19 @@ Notes:
 - `activity` and `activity/stream` never include chain-of-thought/internal reasoning text.
 - Message submission is only via `POST /api/v1/rpc/hosts/:hostRef/messages`.
 
+### Streams
+
+A stream lives no longer than its token, whichever of the two it is.
+
+| Stream                                                                           | Needs left of the token to open       | Ends                                                   |
+| -------------------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------ |
+| `status/stream`                                                                  | `RPC_PROXY_UPSTREAM_TIMEOUT_MS` + 5 s | `RPC_PROXY_UPSTREAM_TIMEOUT_MS` + 2 s before the token |
+| `activity/stream` and `/api/v1/rpc/hosts/:hostRef/tasks/:taskId/progress/stream` | 10 s                                  | with the token                                         |
+
+- With less left, the answer is `401` with `code: token_expiring` and no stream: ask for another token. If tokens live less than that margin plus 5 s, another would not help: the stream opens for what is left, and a warning is logged.
+- At its end the stream sends `auth-expired`, then `closed`. Open it again with a new token. The activity and progress streams do not repeat the steps that happened in between. A client that does not read is disconnected 5 s after its token expires.
+- After a logout or a lost access, an open stream goes on until then: 120 s at most with the default lifetime of a token for one resource, 300 s with an RPC access token.
+
 `POST /api/v1/rpc/:serverName` expects a JSON-RPC 2.0 request body:
 
 ```json
@@ -111,9 +124,9 @@ Required JWT claims for host message path:
 
 ## Troubleshooting
 
-- `401 Unauthorized`: token malformed/expired/wrong issuer-audience/signature. `code` is `invalid_token`, or `session_not_live` when the session of the token has ended; both ask for another token. A `401` of the Host itself, or for a delegation v2 that was refused, has no `code`.
+- `401 Unauthorized`: token malformed/expired/wrong issuer-audience/signature. `code` is `invalid_token`, or `session_not_live` when the session of the token has ended; both ask for another token. So does `token_expiring`, of a stream whose token is about to end (see [Streams](#streams)). A `401` of the Host itself, or for a delegation v2 that was refused, has no `code`.
 - `403 resource_mismatch`: the token is for one resource (`typ: resource_access`) and the route is about another, or admits no such token. `control-api` is not called.
-- `503 authority_unavailable`: `control-api` could not decide. That includes a `401` that is not about the user, such as a refused `RPC_PROXY_CONTROL_API_SERVICE_TOKEN`; the OAuth routes answer it as `502`.
+- `503 authority_unavailable`: `control-api` could not decide. That includes a `401` that is not about the user, such as a refused `RPC_PROXY_CONTROL_API_SERVICE_TOKEN`; the OAuth routes answer it as `502`. On a wake it is also a `403` of the Kubernetes API, which does not let `control-api` write to the Host: it arrives without the denial reason header (`x-host-access-denial-reason`), so it says nothing about the access of the user.
 - `403 Forbidden: missing scope`: token does not include the required route scope.
 - `403 Forbidden: user cannot access this host`: host not in token `hostRefs` and/or denied by `control-api` RPC-access policy.
 - `504 Gateway Timeout`: upstream MCP target unreachable (check network policy and service reachability).

@@ -464,6 +464,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
 | [Remote desktop view removed](#remote-desktop-view-removed)                              | You run rpc-proxy, or you create its secrets with `gen-jwt-keys.sh`. rpc-proxy no longer reads six settings, but the earlier image does not start without two of them. Delete them only after the rollback window.                                                                                                                                                                                                                                                                                          |
+| [Access token for one resource](#access-token-for-one-resource)                          | You run rpc-proxy and control-api. Roll control-api before rpc-proxy, and roll rpc-proxy back first. The release adds `CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS`, waking a Host requires access to it, and the activity and progress streams end when their token expires.                                                                                                                                                                                                                                    |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
 #### Snippet runner Node permissions
@@ -2109,3 +2110,52 @@ Because of the first two, the order matters:
 
 Keep the `desktop-api-token` key of `inter-service-tokens`. An installation may
 connect it to `CONTEXT_MAPPER_DESKTOP_API_TOKEN` of host-context-controller.
+
+### Access token for one resource
+
+control-api can issue a token for one Host or one workflow recipe. It carries
+the user, their session and the resource, and no team, role or scopes: every
+request with it checks that the session is live and that the user still reaches
+the resource. The routes that connect or disconnect an MCP account take a token
+for any Host, and check the session but not the access to that Host. The RPC
+access token of `POST /api/v1/rpc/token` keeps working.
+
+- `POST /api/v1/rpc/resource-token` issues it, for V2 sessions only. A V1 session
+  gets 403 `session_v2_required`. No Desktop App asks for it yet.
+- `CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS` sets its lifetime: 120 by default,
+  from 60 to 300. control-api does not start with another value.
+  `CONTROL_API_RPC_TOKEN_TTL_SECONDS` does not change.
+- `POST /api/v1/rpc/token` no longer looks at the team of the session. It grants a
+  Host, or `sandbox:ui:view`, that the user reaches directly or through any of
+  their teams. The error `direct_host_access_required` no longer exists: a Host the
+  user does not reach answers 403 `host_access_denied`.
+- Waking a Host requires access to it. control-api checks that the user reaches
+  the Host and that the Host is enabled, before it counts the wake against the limit
+  of the Host. Before, a token with `host:wake:write` was enough until it expired.
+- A request that waits for a sleeping Host reaches it only if control-api
+  confirmed the access in the last 5 s. If the access is lost meanwhile, the wait
+  ends with the refusal.
+- The activity and progress streams end when their token expires, with the events
+  `auth-expired` and `closed`. Before, a progress stream lasted as long as its task,
+  and an activity stream up to 10 minutes. A stream does not open with a token that
+  is about to expire: it answers 401 `token_expiring`. If tokens live too short for a
+  new one to pass either, the stream opens instead, ends early, and rpc-proxy logs a
+  warning. The Desktop App reconnects by itself in both cases; a client of your own
+  must open the stream again with a new token.
+- A progress stream now needs control-api each time its token expires, and not only
+  to open. If control-api is down at that moment, the Desktop App runs out of attempts
+  and reads the state of the task from the server instead. The task goes on.
+- The status stream ends `RPC_PROXY_UPSTREAM_TIMEOUT_MS` plus 2 s before its token,
+  as before. Keep each token lifetime at least 10 s above that timeout: with less,
+  the stream can end before it delivers a status.
+
+The order matters:
+
+1. Roll out control-api and wait until every pod runs the new image.
+2. Roll out rpc-proxy, external-rest-api and mcp-host, in any order.
+
+With the new rpc-proxy and the earlier control-api, a request whose token expires
+on the way does not answer 401, and the Desktop App does not ask for another token:
+the Host routes answer 503 `authority_unavailable` and the OAuth routes 502. To go back, roll back rpc-proxy before control-api.
+
+There is no migration and no CRD change.

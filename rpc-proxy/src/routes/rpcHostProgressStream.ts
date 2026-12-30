@@ -11,6 +11,13 @@ import {
 import { runtimeHostEdgeContext } from '../routeActionBindingV2.js'
 import { isHostResolveRefusal, respondHostResolveRefusal } from '../services/hostAccessDenial.js'
 import { resolveHostConnectionForUser } from '../services/mcpProxyService.js'
+import {
+  EVENT_STREAM_MARGIN_MS,
+  TOKEN_EXPIRED_EVENT,
+  atTokenExpiry,
+  endStream,
+  refuseExpiringToken,
+} from './streamTokenExpiry.js'
 
 function sanitizedStreamErrorMessage(): string {
   return 'Progress stream temporarily unavailable'
@@ -58,10 +65,13 @@ export function createRpcHostProgressStreamRouter(): Router {
           rpcAccessToken,
           runtimeHostEdgeContext(req)
         )
+        // The client left during the resolve: `close` was already emitted.
+        if (res.destroyed) return
         if (isHostResolveRefusal(host)) {
           respondHostResolveRefusal(res, host, 'forbidden')
           return
         }
+        if (refuseExpiringToken(res, auth, EVENT_STREAM_MARGIN_MS, 'progress')) return
 
         res.setHeader('content-type', 'text/event-stream')
         res.setHeader('cache-control', 'no-cache, no-transform')
@@ -73,16 +83,18 @@ export function createRpcHostProgressStreamRouter(): Router {
         let closed = false
         let eventId = 0
         let keepAliveId: NodeJS.Timeout | null = null
+        let tokenExpiryId: NodeJS.Timeout | null = null
 
         const cleanup = (reason: string) => {
           if (closed) return
           closed = true
           abortController.abort()
           if (keepAliveId) clearInterval(keepAliveId)
+          if (tokenExpiryId) clearTimeout(tokenExpiryId)
           if (!res.writableEnded) {
             res.write(`event: closed\n`)
             res.write(`data: ${JSON.stringify({ reason })}\n\n`)
-            res.end()
+            endStream(res, auth)
           }
         }
 
@@ -93,6 +105,14 @@ export function createRpcHostProgressStreamRouter(): Router {
           res.write(`event: ${event}\n`)
           res.write(`data: ${JSON.stringify(payload)}\n\n`)
         }
+
+        // Both before the Host is called: a Host that does not answer must not
+        // outlast the client or the token.
+        res.once('close', () => cleanup('client-disconnect'))
+        tokenExpiryId = atTokenExpiry(auth, () => {
+          writeEvent('auth-expired', TOKEN_EXPIRED_EVENT)
+          cleanup('auth-expired')
+        })
 
         const allowedEvents = new Set([
           'open',
@@ -119,7 +139,10 @@ export function createRpcHostProgressStreamRouter(): Router {
             signal: abortController.signal,
           }
         )
-
+        if (closed) {
+          await upstreamResponse.body?.cancel().catch(() => undefined)
+          return
+        }
         if (!upstreamResponse.ok || !upstreamResponse.body) {
           writeEvent('error', { message: sanitizedStreamErrorMessage() })
           cleanup('upstream_unavailable')
@@ -189,11 +212,9 @@ export function createRpcHostProgressStreamRouter(): Router {
             reader.releaseLock()
           }
         })()
-
-        req.on('close', () => {
-          cleanup('client-disconnect')
-        })
       } catch (error) {
+        // The stream has ended, by the client or by its token, and took this call with it.
+        if (res.destroyed || res.writableEnded) return
         if (!res.headersSent) {
           res.status(500).json({ error: 'Internal Server Error' })
           return
