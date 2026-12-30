@@ -119,8 +119,12 @@ owner of the deployment decides and records the actual values.
 
 ## Restore for real
 
-> **Not rehearsed yet.** These steps have not been run against a cluster. Treat them
-> as a plan until a restore drill confirms them.
+> **Rehearsed on a local cluster only**, from zsh: steps 1 to 7 with an empty volume in
+> a place of its own, and step 2 also with a claim that was being deleted, with a claim
+> that was gone, and on storage that gives the old directory again. **Not rehearsed:**
+> the storage of a cloud provider, an external database, bash 3.2 on a cluster, and a
+> backup that is older than the release that is deployed. Treat the steps as a plan
+> there until a restore drill confirms them.
 
 A restore returns the database to the moment of the backup:
 
@@ -360,10 +364,35 @@ volume](#go-back-to-the-old-volume).
    `SAME PLACE` before `STOP` means that the new volume is the old directory, so this
    guide cannot restore on this storage. Nothing is lost: Postgres runs on your old
    database. Do not do step 3. Delete neither the claim nor any of the volumes that the
-   block names, now or later: that can delete the directory they share. Start the
-   platform again with steps 5 to 7; there is nothing to repeat in step 7. After any
-   other `STOP`, repair what the errors name and run the block again. If that does not
-   help, begin step 2 again from its first block.
+   block names, now or later: that can delete the directory they share. The new volume
+   usually has the policy `Delete`. The next block sets `Retain` on it, so that your database
+   stays even if somebody deletes the claim:
+
+   ```bash
+   {
+     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     POLICY=unknown
+     PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
+     [ -n "$PV" ] &&
+       kubectl --context "$KCTX" patch pv "$PV" -p '{"spec": {"persistentVolumeReclaimPolicy": "Retain"}}' &&
+       POLICY=$(kubectl --context "$KCTX" get pv "$PV" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
+     [ "$POLICY" = Retain ] && echo "OK: volume $PV will be kept." ||
+       echo "STOP: volume '$PV', reclaim policy: '$POLICY'"
+   }
+   ```
+
+   After `STOP`, repair what the errors name and run it again. After `OK`, start the
+   platform again with steps 5 to 7; there is nothing to repeat in step 7.
+
+   **On a local cluster only**, you can still restore on such storage, with a volume that
+   you create by hand. Give it a `hostPath` in a new, empty directory that the node keeps
+   across restarts, the storage class, size and access mode of the claim, the policy
+   `Retain`, and a `claimRef` with the namespace and the name of the claim. Then begin
+   step 2 again from its first block: the new claim gets this volume. Do not do this on a
+   cluster with more than one node, because the directory is only on one of them.
+
+   After any other `STOP` of the place check, repair what the errors name and run that
+   block again. If that does not help, begin step 2 again from its first block.
 
 3. Restore the roles first, then the database. The first block refuses a volume that
    has any tables. It labels an empty one with `clerum.io/seen-empty`: the block that
@@ -375,21 +404,19 @@ volume](#go-back-to-the-old-volume).
    ```bash
    {
      : "${KCTX:?}" "${NS:?}"
-     ROLES_RESTORED=no
      ERRORS=
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      TABLES=$(pg 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM pg_stat_user_tables"' </dev/null)
-     if [ -n "$PV" ] && [ "$TABLES" = 0 ] &&
+     if [ -n "$PV" ] && [ "$TABLES" = 0 ] && ROLES_RESTORED=no &&
        kubectl --context "$KCTX" label pv "$PV" clerum.io/seen-empty=yes --overwrite; then
-       ADMIN=$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")
        ERRORS=$({ cat "$BACKUP/roles.sql" && printf '\n\\warn roles-complete\n'; } |
          pg 'psql -Xq -v VERBOSITY=terse -U "$POSTGRES_USER" -d postgres -f - 2>&1 >/dev/null' |
-         sed 's/^psql:[^ ]* //' |
-         grep -Ev '^(NOTICE|WARNING):|^$' | grep -Fxv "ERROR:  role \"$ADMIN\" already exists")
+         sed -E 's/^psql:[^ ]* //; /^(NOTICE|WARNING):|^$/d' |
+         grep -Fxv "ERROR:  role \"$(sed -n 's/^superuser=//p' "$BACKUP/manifest.txt")\" already exists")
        [ "$ERRORS" = roles-complete ] && ROLES_RESTORED="yes $KCTX/$NS/$PV"
      fi
-     [ "$ROLES_RESTORED" = no ] && echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS" ||
-       echo "OK: the roles are restored."
+     [ "${ROLES_RESTORED#* }" = "$KCTX/$NS/$PV" ] && echo "OK: the roles are restored." ||
+       echo "STOP: roles NOT restored. Volume $PV, tables: $TABLES. $ERRORS"
    }
    ```
 
@@ -414,15 +441,17 @@ volume](#go-back-to-the-old-volume).
    {
      : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
-     DB_RESTORED=no
-     if [ -n "$PV" ] && [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
+     if [ "$ROLES_RESTORED" = "compared $KCTX/$NS/$PV" ]; then
+       echo "OK: already restored and compared. Nothing was changed."
+     elif DB_RESTORED=no && [ -n "$PV" ] &&
+       [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
        pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
        pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error && echo restore-complete' \
          <"$BACKUP/database.dump" | grep -Fxq restore-complete; then
        DB_RESTORED=$ROLES_RESTORED
        echo "OK: the database is restored."
      else
-       echo "STOP: the database is NOT restored. Do not go on to step 4. Volume $PV, roles restored: $ROLES_RESTORED"
+       echo "STOP: the database is NOT restored. Do not go on to step 4. Volume $PV, roles restored: ${ROLES_RESTORED:-no}"
      fi
    }
    ```
@@ -448,16 +477,17 @@ volume](#go-back-to-the-old-volume).
      elif [ "$DB_RESTORED" != "yes $KCTX/$NS/$PV" ]; then
        echo "STOP: they match, but the block before did not end with OK."
      else
-       ROLES_RESTORED=no
+       ROLES_RESTORED="compared $KCTX/$NS/$PV"
        echo "OK: the database matches the manifest."
      fi
    }
    ```
 
-   Go on only after `OK`. From then on the block before this one does nothing any more,
-   so it cannot drop the restored database. After `STOP: not read`, repair what the
-   errors name and run this block again. After any other `STOP`, run the block before it.
-   If the database still differs, [go back to the old volume](#go-back-to-the-old-volume).
+   Go on only after `OK`. From then on the two blocks before this one only say `OK` when
+   you paste them again: the first restores no roles, and the second cannot drop the
+   database. After `STOP: not read`, repair what the errors name and run this block
+   again. After any other `STOP`, run the block before it. If the database still
+   differs, [go back to the old volume](#go-back-to-the-old-volume).
 
 4. If the release that is deployed is newer than the backup, meaning it has
    migrations after the manifest's `newest_migration`, apply them now with
@@ -478,6 +508,11 @@ volume](#go-back-to-the-old-volume).
    images, put `CONTROL_API_IMAGE_LABEL_SOURCE=docker` in front of the command, so
    that the check reads them there. The script runs as the database superuser, so it
    does not need the role passwords, and the services stay stopped.
+
+   It worked when the output has `Migration job completed successfully` and `echo $?`,
+   typed right after it, prints `0`. The last line, which begins with
+   `Runtime role Secrets must contain connection-string`, is not an error: step 5 takes
+   care of that.
 
 5. Set the role passwords again from the existing Secrets with
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh),
@@ -513,14 +548,23 @@ volume](#go-back-to-the-old-volume).
    ```
 
 7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
-   replica counts, then the host-context-controller. Check that you can sign in,
-   repeat the removals, password changes and revocations made after the backup,
-   and only then open access and turn automatic deploys on again. When the restore
-   is confirmed, [delete the old volume](#delete-a-kept-volume).
+   replica counts, then the host-context-controller.
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
+     scale --replicas='<count>' deployment/workflow-recipes &&
+     kubectl --context "$KCTX" -n "$NS" scale --replicas='<count>' deployment/trace-maintenance-worker &&
+     kubectl --context "$KCTX" -n "$NS" scale --replicas='<count>' deployment/host-context-controller
+   ```
+
+   Check that you can sign in, repeat the removals, password changes and revocations
+   made after the backup, and only then open access and turn automatic deploys on again.
+   When the restore is confirmed, [delete the old volume](#delete-a-kept-volume).
 
 ### Go back to the old volume
 
-> **Not rehearsed yet.** These steps have not been run against a cluster.
+> **Rehearsed on a local cluster only**, also with a new terminal in the middle. The
+> limits are the same as [for the restore](#restore-for-real).
 
 Use this when the restore cannot be finished. It puts Postgres back on the volume
 from before the restore. The new volume is kept too: what was written after the
