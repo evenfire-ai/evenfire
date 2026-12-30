@@ -2039,13 +2039,17 @@ accepted it.
 
 **Members removed before.** Their old rows stay, and the upgrade changes none of
 them. The rows give no access, because every check refuses an account that is
-retired or that no longer exists, so there is nothing to clean up. Reports that
-read the tables directly can still show them. An open invitation to the address
-of a member who was hard-deleted stays valid until it expires. Revoke it if you
-do not want that person back.
+retired or that no longer exists. These rows need no clean-up. Reports that read
+the tables directly can still show them.
 
-**Rolling out.** Only control-api changes, and there is no migration. While the
-previous control-api runs, a removal behaves as before.
+**Open invitations from before.** Open member invitations to the address of a
+member who was hard-deleted, or to a former address of a member, stay valid
+until they expire. You can cancel them under **Pending invitations** on the
+Members tab. Password reset invitations to an address without an account do
+nothing.
+
+**Rolling out.** control-api and control-ui change, in either order, and there is
+no migration. Until control-api is updated, a removal behaves as before.
 
 ### Google ID token sign-in removed
 
