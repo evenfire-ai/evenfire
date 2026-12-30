@@ -9,6 +9,7 @@ import { createAdminExternalChannelPeopleRouter } from './externalChannelPeople.
 import { createAdminHostArtifactsRouter } from './hostArtifacts.js'
 import { createAdminHostEnvRouter } from './hostEnv.js'
 import { createAdminHostsOverviewRouter } from './hostsOverview.js'
+import { createAdminIdentityMigrationRouter } from './identityMigration.js'
 import { createAdminLlmModelsRouter } from './llmModels.js'
 import { createAdminLlmPricesRouter } from './llmPrices.js'
 import { createAdminLlmProviderCatalogPolicyRouter } from './llmProviderCatalogPolicy.js'
@@ -36,6 +37,7 @@ export function createAdminRouter(gateway: K8sGateway): Router {
   router.use(createAdminSubscriptionCapabilitiesRouter())
   router.use(createAdminHostsOverviewRouter(gateway))
   router.use(createAdminControlAdminsRouter(gateway))
+  router.use(createAdminIdentityMigrationRouter())
   router.use(createAdminHostArtifactsRouter(gateway))
   router.use(createAdminHostEnvRouter(gateway))
   router.use(createAdminOutputsRouter(gateway))
