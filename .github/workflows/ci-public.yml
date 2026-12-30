@@ -74,6 +74,18 @@ jobs:
         if: (github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')
         with:
           node-version-file: .nvmrc
+      # The step above is for the version steps below, and test-validate-release-version-bumps.sh
+      # pins its condition. The census needs this Node on every other event too.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !((github.event_name == 'pull_request' && github.base_ref == 'dev') || (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev')) }}
+        with:
+          node-version-file: .nvmrc
+      # Here because the ruleset requires this job, and it runs on every pull request with no path
+      # filter: a new reader of administrator identity can appear in any service.
+      - name: Test the identity authority census check
+        run: node scripts/tests/run-node-test-files.mjs scripts/tests/identity-authority-census.test.mjs
+      - name: Every reader of administrator identity must be in the census
+        run: node scripts/ci/check-identity-authority-census.mjs
       # In this job because dev's ruleset requires it, and it runs on every pull request and
       # merge group with no path filter. HEAD is a merge result. On a pull request, it merges
       # the branch into dev's tip at the time of the run. In dev's merge queue, it merges the
@@ -115,8 +127,7 @@ jobs:
       - name: Test the package install retry
         run: bash scripts/tests/test-retry-package-install.sh
       # The next three are also here because the ruleset requires this job. Their own tests pin
-      # them. They run on the runner's own Node when the pull request is not into dev. The root
-      # postinstall only sets up git hooks.
+      # them. The root postinstall only sets up git hooks.
       - name: Install the root dependencies
         run: npm ci --ignore-scripts
       - name: Test the style rules
