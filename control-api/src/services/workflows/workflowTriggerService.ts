@@ -34,11 +34,11 @@ import {
   ensureRecipeAuthorized,
   findRecipeNamespace,
   getMaxRunDurationSeconds,
-  getOnDemandAllowedActors,
   getOnDemandRequiresApproval,
   getTtlSecondsAfterFinished,
   getWorkflowRuntimeReadiness,
   hasOnDemandTrigger,
+  isOnDemandActorAllowed,
   isRecipeNamespaceAllowed,
 } from './workflowRecipeAccessService.js'
 import {
@@ -199,8 +199,7 @@ async function validateWorkflowTriggerRecipeForActor(params: {
       message: runtimeReadiness.message,
     })
   }
-  const allowedActors = getOnDemandAllowedActors(found.resource)
-  if (allowedActors && !allowedActors.includes(requestedActor)) {
+  if (!isOnDemandActorAllowed(found.resource, requestedActor)) {
     throw new WorkflowTriggerHttpError(403, {
       error: `Actor "${requestedActor}" is not allowed to trigger this workflow`,
     })

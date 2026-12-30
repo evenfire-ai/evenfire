@@ -171,12 +171,9 @@ describe('readAgentHosts', () => {
         return name === 'host-3' ? real.getResource(plural, name, namespace) : never()
       }
     )
-    const reads = await readAgentHosts(
-      { getResource } as never,
-      HOSTS_NS,
-      names(50),
-      soFar => soFar.get('host-3')?.kind === 'visible'
-    )
+    const reads = await readAgentHosts({ getResource } as never, HOSTS_NS, names(50), {
+      enough: soFar => soFar.get('host-3')?.kind === 'visible',
+    })
     expect([...reads.keys()]).toEqual(['host-3'])
     expect(getResource).toHaveBeenCalledTimes(20)
     expect(signals.every(signal => signal.aborted)).toBe(true)

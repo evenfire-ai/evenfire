@@ -76,3 +76,13 @@ export async function hostAccessOf(
 export function isHostAccessAllowed(access: HostAccess): boolean {
   return access.direct || access.teams.length > 0
 }
+
+/**
+ * The Hosts of `access` in the order to read them: the direct ones first. Enough
+ * stalled Hosts of the teams would otherwise use up the concurrency and the
+ * deadline of the reads before those are asked for.
+ */
+export const hostsToRead = (access: ReadonlyMap<string, HostAccess>): string[] =>
+  [...access]
+    .sort(([, a], [, b]) => Number(b.direct) - Number(a.direct))
+    .map(([hostRef]) => hostRef)

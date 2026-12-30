@@ -28,6 +28,7 @@ import type { DbClient } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import {
   type GrantScope,
+  type ResolvedServerOAuth,
   buildMcpServerGrantKey,
   resolveServerOAuth,
 } from '../../oauth/mcpServerOAuthSpec.js'
@@ -91,7 +92,7 @@ interface ContextCR {
   spec?: { mcpServers?: unknown }
 }
 
-interface McpServerCR {
+export interface McpServerCR {
   metadata?: { name?: string; uid?: string }
   spec?: {
     enabled?: boolean
@@ -216,11 +217,17 @@ export async function readAgentHosts(
   gateway: Pick<K8sGateway, 'getResource'>,
   hostsNamespace: string,
   agentNames: Iterable<string>,
-  enough: (reads: ReadonlyMap<string, AgentHostRead>) => boolean = () => false
+  {
+    enough = () => false,
+    timeoutMs = ACCESS_READ_TIMEOUT_MS,
+  }: {
+    enough?: (reads: ReadonlyMap<string, AgentHostRead>) => boolean
+    timeoutMs?: number
+  } = {}
 ): Promise<Map<string, AgentHostRead>> {
   const reads = new Map<string, AgentHostRead>()
   const stop = new AbortController()
-  const signal = AbortSignal.any([AbortSignal.timeout(ACCESS_READ_TIMEOUT_MS), stop.signal])
+  const signal = AbortSignal.any([AbortSignal.timeout(timeoutMs), stop.signal])
   const read = async (agentName: string): Promise<AgentHostRead> => {
     try {
       signal.throwIfAborted()
@@ -364,6 +371,13 @@ export function filterInvocable(
  */
 const GRANT_PRESENCE_CONCURRENCY = 4
 
+/**
+ * The grant a connector needs, or null when it is not an OAuth one: a server that
+ * carries `spec.oauth` with another auth type asks for no account.
+ */
+export const resolveConnectorOAuth = (server: McpServerCR): ResolvedServerOAuth | null =>
+  server.spec?.auth?.type === 'oauth' ? resolveServerOAuth(server) : null
+
 /** Grant presence by flavor: shared grants per Context, per-user grants per server. */
 interface GrantPresence {
   shared: Map<string, Set<string>>
@@ -403,8 +417,7 @@ async function computeGrantPresenceByContext(
     const s = byName.get(name)
     if (!s) continue
     // Only oauth servers are grant-gated; `none` servers pass on the allowlist.
-    if (s.spec?.auth?.type !== 'oauth') continue
-    const resolved = resolveServerOAuth(s)
+    const resolved = resolveConnectorOAuth(s)
     if (!resolved) continue // fail-closed: no usable oauth id
     const isShared = resolved.grantScope === 'context'
     const memo = isShared ? `${contextName}\u0000${name}` : name
@@ -656,13 +669,16 @@ function deriveNonOauthAuthKind(server: McpServerCR): 'static' | undefined {
  * before the user runs anything. A green connector may still be non-invocable;
  * the panel reports grant state, not runnability.
  */
-function classifyConnector(server: McpServerCR, grantPresent: ReadonlySet<string>): ConnectorEntry {
+export function classifyConnector(
+  server: McpServerCR,
+  grantPresent: ReadonlySet<string>
+): ConnectorEntry {
   const name = String(server.metadata?.name)
   // Gate on `auth.type==='oauth'` to stay aligned with `computeGrantPresenceByContext`,
   // which only ever considers (and thus admits into `grantPresent`) oauth
   // servers. A server carrying `spec.oauth` but a non-oauth auth type is NOT an
   // oauth connector on this rail.
-  const resolved = server.spec?.auth?.type === 'oauth' ? resolveServerOAuth(server) : null
+  const resolved = resolveConnectorOAuth(server)
   if (!resolved) {
     return { name, status: 'no_oauth', authKind: deriveNonOauthAuthKind(server) }
   }

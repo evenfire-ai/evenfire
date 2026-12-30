@@ -4,7 +4,7 @@ import type { K8sGateway } from '../../k8s.js'
 import type { GrantScope } from '../../oauth/mcpServerOAuthSpec.js'
 import { isCanonicalUuid, isLive, isValidK8sName } from './brokerHostBinding.js'
 import { type ContextAccess, contextAccessOf } from './contextAccess.js'
-import { type HostAccess, hostAccessOf } from './hostAccess.js'
+import { type HostAccess, hostAccessOf, hostsToRead } from './hostAccess.js'
 import {
   type AgentHostRead,
   allowlistsOfLiveContexts,
@@ -89,17 +89,12 @@ async function decideReadingHosts(
 
   let hostReads: ReadonlyMap<string, AgentHostRead> = new Map()
   if (decide(hostReads) === 'unknown') {
-    // Direct Hosts first: enough stalled Hosts of the teams would otherwise use up
-    // the concurrency and the deadline before the one that allows is read.
-    const counted = [...known.reached.hosts]
-      .filter(([, access]) => hostCounts(known.grantScope, access))
-      .sort(([, a], [, b]) => Number(b.direct) - Number(a.direct))
-    hostReads = await readAgentHosts(
-      opts.gateway,
-      opts.hostsNamespace,
-      counted.map(([hostRef]) => hostRef),
-      reads => decide(reads) === 'allowed'
+    const counted = hostsToRead(known.reached.hosts).filter(hostRef =>
+      hostCounts(known.grantScope, known.reached.hosts.get(hostRef)!)
     )
+    hostReads = await readAgentHosts(opts.gateway, opts.hostsNamespace, counted, {
+      enough: reads => decide(reads) === 'allowed',
+    })
   }
   const access = decide(hostReads)
   if (access === 'unknown') {

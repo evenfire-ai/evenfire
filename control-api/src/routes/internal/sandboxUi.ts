@@ -10,6 +10,7 @@ import {
   workflowAccessOf,
 } from '../../services/access/workflowAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
+import { projectSandboxApp } from '../../services/workflows/sandboxApps.js'
 import { isSandboxUiTeamId } from '../../utils/auth/sandboxUiGrantSql.js'
 
 /**
@@ -298,21 +299,7 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
           .filter(r =>
             access.has(recipeKey({ namespace: r.metadata!.namespace!, name: r.metadata!.name! }))
           )
-          .map(r => {
-            const meta = r.metadata!
-            const ui = r.spec!.ui!
-            const phase = typeof r.status?.phase === 'string' ? r.status.phase : null
-            const normalizedPhase = phase?.trim().toLowerCase() ?? null
-            return {
-              appRef: `${meta.namespace!}/${meta.name!}`,
-              title: ui.title,
-              icon: ui.icon,
-              defaultPath: ui.defaultPath ?? '/',
-              phase,
-              ready: normalizedPhase === 'active',
-              updatedAt: r.status?.lastReconciledAt ?? meta.creationTimestamp ?? null,
-            }
-          })
+          .map(r => projectSandboxApp(r as Record<string, unknown>))
 
         return res.status(200).json({ apps })
       } catch (err) {

@@ -103,6 +103,9 @@ async function listWorkflowRecipeResources(
   return byNamespace.flat() as Record<string, unknown>[]
 }
 
+/** Selects the recipes that `listRecipesWithoutRuns` lists. */
+export const WITHOUT_RUNS_SELECTOR = `!${WORKFLOW_RUN_ID_LABEL}`
+
 /**
  * The recipes without the child recipes of their runs, which get no grants
  * and which outnumber the others by far: each keeps a full spec for as long as
@@ -110,7 +113,7 @@ async function listWorkflowRecipeResources(
  * that one without being a child, and it can be granted.
  */
 export const listRecipesWithoutRuns = (gateway: K8sGateway): Promise<Record<string, unknown>[]> =>
-  listWorkflowRecipeResources(gateway, { labelSelector: `!${WORKFLOW_RUN_ID_LABEL}` })
+  listWorkflowRecipeResources(gateway, { labelSelector: WITHOUT_RUNS_SELECTOR })
 
 function filterAllowedRecipeKeys(keys: Set<string>): Set<string> {
   return new Set([...keys].filter(key => isRecipeNamespaceAllowed(key.split('/', 1)[0] ?? '')))
@@ -516,9 +519,7 @@ export async function getWorkflowRuntimeReadiness(
   return { ready: true }
 }
 
-export function getOnDemandAllowedActors(
-  resource: Record<string, unknown>
-): TriggerAllowedActor[] | null {
+function getOnDemandAllowedActors(resource: Record<string, unknown>): TriggerAllowedActor[] | null {
   const onDemand = getOnDemandTrigger(resource)
   if (!onDemand) return null
   const allowedActors = onDemand.allowedActors
@@ -529,6 +530,15 @@ export function getOnDemandAllowedActors(
       value === 'user' || value === 'autonomous' || value === 'scheduled'
   )
   return filtered
+}
+
+/** Whether `actor` may use the on-demand trigger of a recipe that declares one. */
+export function isOnDemandActorAllowed(
+  resource: Record<string, unknown>,
+  actor: TriggerAllowedActor
+): boolean {
+  const allowedActors = getOnDemandAllowedActors(resource)
+  return !allowedActors || allowedActors.includes(actor)
 }
 
 export function getOnDemandRequiresApproval(resource: Record<string, unknown>): boolean {

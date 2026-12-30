@@ -20,8 +20,15 @@ export function untilAborted<T>(signal: AbortSignal, read: Promise<T>): Promise<
   })
 }
 
-/** Runs one read under `ACCESS_READ_TIMEOUT_MS`; rejects with a `TimeoutError` past it. */
-export function withReadDeadline<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  const signal = AbortSignal.timeout(ACCESS_READ_TIMEOUT_MS)
+/** Runs one read under a deadline; rejects with a `TimeoutError` past it. */
+export function withReadDeadline<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = ACCESS_READ_TIMEOUT_MS
+): Promise<T> {
+  const signal = AbortSignal.timeout(timeoutMs)
   return untilAborted(signal, read(signal))
 }
+
+/** Whether a read failed because its deadline passed. */
+export const isReadTimeout = (error: unknown): boolean =>
+  error instanceof Error && error.name === 'TimeoutError'
