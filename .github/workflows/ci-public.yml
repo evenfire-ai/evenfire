@@ -1497,11 +1497,13 @@ jobs:
   #
   # The steps run in three jobs, split by measured step time: part 3 holds the
   # Minikube T0/T1/T2 contract alone (about 6 minutes), parts 1 and 2 the other
-  # steps in their original order (about 4 minutes each). Each part repeats the
-  # full-history checkout and setup-node. `shell-syntax-gate` alone carries the
-  # check name `Shell script syntax (bash -n)`. It runs with `if: always()`,
-  # because GitHub counts a skipped required check as passing, and fails unless
-  # every part succeeded. A new part must be added to the gate's `needs`.
+  # steps in their original order (about 4 minutes each). The rehearsal of the
+  # identity migration takes several minutes and is at the end of part 2, the
+  # shorter one of the two. Each part repeats the full-history checkout and
+  # setup-node. `shell-syntax-gate` alone carries the check name `Shell script
+  # syntax (bash -n)`. It runs with `if: always()`, because GitHub counts a
+  # skipped required check as passing, and fails unless every part succeeded. A
+  # new part must be added to the gate's `needs`.
   shell-syntax-part-1:
     name: Shell script syntax (part 1/3)
     runs-on: ubuntu-latest
@@ -1676,9 +1678,6 @@ jobs:
 
       - name: Test the identity migration client
         run: bash scripts/tests/test-identity-migration-client.sh
-
-      - name: Test the identity migration rehearsal
-        run: bash scripts/tests/test-identity-migration-rehearsal.sh
 
       - name: Test the control database backup and restore drill
         run: |
@@ -1862,6 +1861,9 @@ jobs:
 
       - name: Test release image promotion
         run: bash scripts/tests/test-promote-release-images.sh
+
+      - name: Test the identity migration rehearsal
+        run: bash scripts/tests/test-identity-migration-rehearsal.sh
 
   shell-syntax-part-3:
     name: Shell script syntax (part 3/3)
