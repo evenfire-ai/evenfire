@@ -683,6 +683,7 @@ pass 'steps 4 and 5 of the restore guide run the scripts for the target of step 
 # two database roles and the two Deployments.
 PG_FUNCTION="$(guide_block 'pg() {')"
 GFS_NOLOGIN_BLOCK="$(guide_block 'ALTER ROLE gfs_controller NOLOGIN')"
+GFS_PASSWORD_BLOCK="$(guide_block 'LOGIN PASSWORD')"
 GFS_START_BLOCK="$(guide_block 'scale --replicas='\''<count>'\'' deployment/gfsc-writer')"
 GFS_LOGIN_BLOCK="$(guide_block 'provision-gfs-db.sh stage-writer')"
 
@@ -708,9 +709,11 @@ def done(text="", code=0):
     sys.exit(code)
 
 
-def nologin(sql):
+def alter(sql):
     for role in re.findall(r"ALTER ROLE (\w+) NOLOGIN", sql):
         state["roles"][role]["login"] = False
+    for role, value in re.findall(r"ALTER ROLE (\w+) LOGIN PASSWORD '([0-9a-f]{48})'", sql):
+        state["roles"][role].update(login=True, password=value)
 
 
 def password(dsn):
@@ -718,7 +721,7 @@ def password(dsn):
 
 
 if line.startswith("exec -i deployment/control-postgres -- sh -c "):
-    nologin(line)
+    alter(line + sys.stdin.read())
     done()
 if line.startswith("exec -i deploy/control-postgres -- psql"):
     sql = sys.stdin.read()
@@ -731,7 +734,7 @@ if line.startswith("exec -i deploy/control-postgres -- psql"):
         done(code=0 if role["login"] == ("login_required=true" in line) else 3)
     if sql.startswith("SELECT rolcanlogin"):
         done("t" if state["roles"][re.search(r"role_name=(\w+)", line).group(1)]["login"] else "f")
-    nologin(sql)
+    alter(sql)
     done()
 if line.startswith("exec -i deploy/control-api "):
     dsn = sys.stdin.read()
@@ -753,11 +756,17 @@ if match:
         ("gfs-dsn-state", annotations.get("clerum.io/gfs-dsn-state", "")),
         ("gfs-dsn-rotated-at", annotations.get("clerum.io/gfs-dsn-rotated-at", "")),
         ("resourceVersion", secret["metadata"]["resourceVersion"]),
-        ("pending-connection-string", ""),
-        ("connection-string", secret["data"]["connection-string"]),
+        ("pending-connection-string", secret["data"].get("pending-connection-string", "")),
+        ("connection-string", secret["data"].get("connection-string", "")),
     ):
         if text in output:
             done(value)
+match = re.match(r"patch secret (\S+) --type=merge", line)
+if match:
+    secret = state["secrets"][match.group(1)]
+    secret["metadata"]["annotations"].update(json.load(sys.stdin)["metadata"]["annotations"])
+    secret["metadata"]["resourceVersion"] += "1"
+    done()
 match = re.match(r"patch secret (\S+) --type=json", line)
 if match:
     secret = state["secrets"][match.group(1)]
@@ -770,6 +779,8 @@ if match:
             sys.exit("the server rejected our request: test failed")
         if op["op"] in ("add", "replace"):
             target[key] = op["value"]
+        if op["op"] == "remove":
+            del target[key]
     secret["metadata"]["resourceVersion"] += "1"
     done()
 
@@ -836,6 +847,9 @@ paste_gfs() { # <block>
     "$BASH" -c "$PG_FUNCTION
 ${1//\'<count>\'/1}") >>"$TMP/out" 2>&1
 }
+gfs_roles() {
+  ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["roles"].to_json' "$GFS_MODEL"
+}
 gfs_states() {
   ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["secrets"].values.map { |s| s["metadata"]["annotations"]["clerum.io/gfs-dsn-state"] }.join(" ")' "$GFS_MODEL"
 }
@@ -845,6 +859,9 @@ paste_gfs "$GFS_NOLOGIN_BLOCK" || true # judged by what the next blocks can do
 paste_gfs "$GFS_START_BLOCK" || true
 ! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'a rollout that timed out was reported as success'
 [ "$(gfs_states)" = 'rollout-running ready' ] || fail "the first run left the Secrets in: $(gfs_states)"
+before="$(gfs_roles)"
+paste_gfs "$GFS_NOLOGIN_BLOCK" || true # the line below judges it
+[ "$(gfs_roles)" = "$before" ] || fail 'a login is taken away again after the script has started'
 ! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'a second rollout that timed out was reported as success'
 rm "$GFS_MODEL.slow"
 paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the GFS block does not work after a rollout that timed out'
@@ -853,6 +870,80 @@ paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the GFS block does not work a second time'
 [ "$(grep -c 'Restored .* LOGIN from its unchanged committed DSN' "$TMP/out")" = 2 ] ||
   fail 'the GFS roles did not get their login back exactly once'
 pass 'the GFS block of the restore guide works again after a rollout that timed out'
+
+# Step 6 a second time. The Secrets are as an interrupted run left them, and the
+# database behind them is another one.
+gfs_model() { # <Ruby that changes s>
+  ruby -rjson -rbase64 -rsecurerandom -e '
+    s = JSON.parse(File.read(ARGV[0]))
+    eval(ARGV[1])
+    File.write(ARGV[0], JSON.generate(s))
+  ' "$GFS_MODEL" "$1"
+}
+behind_the_secrets() { # <restored|old>: no controller runs, and no role was changed yet
+  gfs_model '
+    s["deployments"].transform_values! { 0 }
+    s["ready"] = []
+    s["roles"].each { |name, role| role.update("login" => true, "password" => nil) }
+  '
+  [ "$1" = restored ] || gfs_model 's["roles"].each { |name, role| role["password"] = s["committed"][name] }'
+}
+secret_state() { # <state, or - for a Secret from before the states>
+  gfs_model '
+    s["secrets"].zip(s["committed"]) do |(secret, value), (role, password)|
+      note = value["metadata"]["annotations"]
+      note["clerum.io/gfs-dsn-state"] = "'"$1"'"
+      note.delete("clerum.io/gfs-dsn-state") if "'"$1"'" == "-"
+      dsn = "postgresql:" + "//#{role}:%s@control-postgres.control-plane.svc.cluster.local:5432/profiles"
+      value["data"] = { "connection-string" => Base64.strict_encode64(dsn % password) }
+      value["data"]["pending-connection-string"] = Base64.strict_encode64(dsn % SecureRandom.hex(24)) if %w[pending applying].include?("'"$1"'")
+    end
+  '
+}
+gfs_model 's["committed"] = s["roles"].transform_values { |role| role["password"] }'
+
+for state in rollout-running pending applying -; do
+  secret_state "$state"
+  behind_the_secrets restored
+  before="$(gfs_roles)"
+  : >"$TMP/out"
+  paste_gfs "$GFS_NOLOGIN_BLOCK" || true # the lines below judge it
+  grep -q '^STOP: the Secrets say: ' "$TMP/out" || fail "Secret $state: the block takes a login that the script cannot give back"
+  [ "$(gfs_roles)" = "$before" ] || fail "Secret $state: the block stopped and changed a role"
+  : >"$TMP/out"
+  paste_gfs "$GFS_PASSWORD_BLOCK" || true # the line below judges it
+  [ "$(cat "$TMP/out")" = OK ] || fail "Secret $state: the block with the passwords shows something else than OK"
+  paste_gfs "$GFS_START_BLOCK" || fail "Secret $state: the controllers cannot be started"
+  paste_gfs "$GFS_LOGIN_BLOCK" || fail "Secret $state: the script does not go on after the block with the passwords"
+  [ "$(gfs_states)" = 'ready ready' ] || fail "Secret $state: the script left the Secrets in: $(gfs_states)"
+done
+pass 'a second restore gives the GFS roles their login back from every state of their Secrets'
+
+# On the old volume the guide leaves both blocks out.
+secret_state rollout-running
+behind_the_secrets old
+: >"$TMP/out"
+paste_gfs "$GFS_START_BLOCK" && paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the script does not go on with the old database'
+[ "$(gfs_states)" = 'ready ready' ] || fail "the old database leaves the Secrets in: $(gfs_states)"
+# A Secret that was rotated since then does not fit the old database.
+gfs_model 's["committed"].transform_values! { SecureRandom.hex(24) }'
+behind_the_secrets restored
+secret_state ready
+: >"$TMP/out"
+paste_gfs "$GFS_START_BLOCK"
+! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'expected a login that is rejected'
+grep -q 'authentication rejected' "$TMP/out" || fail 'the script does not say what the guide waits for'
+paste_gfs "$GFS_PASSWORD_BLOCK" && paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the way out of a rejected login does not work'
+
+# A Secret that cannot be read or used changes nothing.
+gfs_model 's["secrets"]["gfs-controller-reader-db"]["data"] = {}'
+before="$(gfs_roles)"
+: >"$TMP/out"
+paste_gfs "$GFS_PASSWORD_BLOCK" || true # the lines below judge it
+grep -q '^No valid connection string in gfs-controller-reader-db$' "$TMP/out" && grep -q '^STOP' "$TMP/out" ||
+  fail 'a Secret without a password is not named'
+[ "$(gfs_roles)" = "$before" ] || fail 'one role was changed although the other Secret has no password'
+pass 'step 6 on the old volume needs no login block, and a rejected login has a way out'
 
 # ── the verification restores on this machine only ─────────────────────────
 # The real client says where its daemon is; the stub starts nothing.

@@ -367,9 +367,11 @@ volume](#go-back-to-the-old-volume).
    guide cannot restore on this storage. Nothing is lost: Postgres runs on your old
    database. Do not do step 3. Delete neither the claim nor any of the volumes that the
    block names, now or later: that can delete the directory they share. Start the
-   platform again with steps 5 to 7; there is nothing to repeat in step 7. After any
-   other `STOP`, repair what the errors name and run the block again. If that does not
-   help, begin step 2 again from its first block.
+   platform again with steps 5 to 7. In step 6 leave out the blocks before the controllers
+   are scaled up, because the old database still has the passwords of both roles, and in
+   step 7 there is nothing to repeat. After any other `STOP`, repair what the errors name
+   and run the block again. If that does not help, begin step 2 again from its first
+   block.
 
 3. Restore the roles first, then the database. The first block refuses a volume that
    has any tables. It labels an empty one with `clerum.io/seen-empty`: the block that
@@ -499,16 +501,45 @@ volume](#go-back-to-the-old-volume).
    control-api pod, so step 5 comes first. See
    [GFS credential lifecycle](gfs-permission-store.md).
 
-   Mark both roles `NOLOGIN`. **Run this block once, and never after the script below
-   has started:** the script cannot always give a login back that you take away then.
+   Mark both roles `NOLOGIN`. The script gives a login back only while the Secret of the
+   role says `ready`, so the block looks at both first:
 
    ```bash
-   pg 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null
+   {
+     : "${KCTX:?}" "${NS:?}"
+     STATES=$(for secret in gfs-controller-db gfs-controller-reader-db; do
+       printf '%s ' "$(kubectl --context "$KCTX" -n gfs get secret "$secret" -o jsonpath='{.metadata.annotations.clerum\.io/gfs-dsn-state}')"
+     done)
+     [ "$STATES" = "ready ready " ] &&
+       pg 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null &&
+       echo OK || echo "STOP: the Secrets say: $STATES"
+   }
    ```
 
-   After `ALTER ROLE` was printed twice, **scale both controllers back up**. The script
-   needs a pod of each. Do not wait for them to become ready: they cannot until their
-   login is restored.
+   After `OK`, go on with the controllers. After `STOP` with an error, repair what it
+   names and run the block again. After `STOP` without an error, a Secret is not `ready`:
+   an earlier run of the script was interrupted, for example in a restore before this
+   one, and nothing was changed. Give both roles the password that their Secret has
+   instead. The script then goes on from there:
+
+   ```bash
+   {
+     : "${KCTX:?}" "${NS:?}"
+     (
+       . deploy/scripts/lib/gfs-dsn-probe.sh
+       SQL=
+       for role in gfs_controller:gfs-controller-db gfs_controller_reader:gfs-controller-reader-db; do
+         PASSWORD=$(kubectl --context "$KCTX" -n gfs get secret "${role#*:}" -o jsonpath='{.data.connection-string}' | base64 -d | gfs_dsn_password) ||
+           { echo "No valid connection string in ${role#*:}"; exit 1; }
+         SQL="$SQL ALTER ROLE ${role%%:*} LOGIN PASSWORD '$PASSWORD';"
+       done
+       printf '%s' "$SQL" | pg 'psql -Xq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -'
+     ) && echo OK || echo "STOP: see above."
+   }
+   ```
+
+   After `OK`, **scale both controllers back up**. The script needs a pod of each. Do not
+   wait for them to become ready: they cannot until their login is restored.
 
    ```bash
    kubectl --context "${KCTX:?set it as in step 1}" -n gfs scale --replicas='<count>' deployment/gfsc-writer &&
@@ -526,8 +557,9 @@ volume](#go-back-to-the-old-volume).
 
    It is done when it prints `Mode stage-reader completed`. If it stops before that, for
    example because a rollout took too long, repair what it names and run **only this last
-   block** again. It changes no password and goes on with the rollout that was
-   interrupted.
+   block** again. It goes on with the rollout that was interrupted. If it says
+   `authentication rejected`, the roles do not have the passwords of the Secrets: run the
+   block that gives them these passwords, then this one again.
 
 7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
    replica counts, then the host-context-controller. Check that you can sign in,
@@ -663,9 +695,11 @@ restore is only there.
    it is the same, run the command once more. If it shows the same again, the database is
    broken: begin step 2 of the restore again. All volumes are kept.
 
-6. Start the platform with [steps 5 to 7 of the restore](#restore-for-real). In step 7
-   there is nothing to repeat, because the old database still has every change. The
-   volume that is left over is now the new one.
+6. Start the platform with [steps 5 to 7 of the restore](#restore-for-real). In step 6
+   leave out the blocks before the controllers are scaled up: the old database still has
+   the passwords of both roles, and a login that you take away here cannot be given back
+   while a Secret is not `ready`. In step 7 there is nothing to repeat, because the old
+   database still has every change. The volume that is left over is now the new one.
 
 ### Delete a kept volume
 
