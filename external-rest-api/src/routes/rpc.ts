@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { type AuthedRequest, extractAuthToken, requireAuth } from '../middleware/auth.js'
-import { issueRpcAccessToken } from '../services/rpcService.js'
+import { issueResourceToken, issueRpcAccessToken } from '../services/rpcService.js'
+import { boundedClientVersion } from './rpcDelegations.js'
 
 export function createRpcRouter(): Router {
   const router = Router()
@@ -21,6 +22,21 @@ export function createRpcRouter(): Router {
       }
       res.status(200).json(result)
     } catch (error) {
+      next(error)
+    }
+  })
+
+  router.post('/rpc/resource-token', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const result = await issueResourceToken({
+        sessionToken: extractAuthToken(req),
+        requestBody: req.body,
+        clientVersion: boundedClientVersion(req.header('x-evenfire-client-version')),
+      })
+      res.setHeader('Cache-Control', 'no-store')
+      res.status(200).json(result)
+    } catch (error) {
+      // The public error handler relays control-api's status and code.
       next(error)
     }
   })

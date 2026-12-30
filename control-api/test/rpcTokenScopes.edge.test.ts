@@ -6,7 +6,9 @@ import type { AddressInfo } from 'node:net'
 import { createApp as createControlApi } from '../src/app.js'
 import { config } from '../src/config.js'
 import { pool } from '../src/db.js'
+import { HOST_ACCESS_OF_USER_SQL } from '../src/services/access/hostAccess.js'
 import { signExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
+import { hostAccessQueryResult, memberState } from './fixtures/hostAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -61,7 +63,9 @@ const REFUSED = [
   { name: 'only a known scope no role grants', body: { scopes: ['host:cron:ack'] } },
 ]
 
-function rowsFor(sql: string): unknown[] {
+const ACCESS = memberState(USER_ID, { teams: { [TEAM_ID]: [AGENT] } })
+
+function rowsFor(sql: string, values?: unknown[]): unknown[] {
   if (sql.includes('external_user_session_security_epochs')) {
     return [
       {
@@ -73,9 +77,8 @@ function rowsFor(sql: string): unknown[] {
       },
     ]
   }
+  if (sql === HOST_ACCESS_OF_USER_SQL) return hostAccessQueryResult(ACCESS, values).rows
   if (sql.includes('FROM team_members tm')) return [{ team_id: TEAM_ID, role: 'member' }]
-  if (sql.includes('FROM user_agents ua')) return [{ agent_name: AGENT }]
-  if (sql.includes('FROM team_agents')) return [{ agent_name: AGENT }]
   throw new Error(`unexpected SQL: ${sql.slice(0, 160)}`)
 }
 
@@ -90,8 +93,8 @@ async function listen(app: Parameters<typeof createServer>[1]): Promise<string> 
 }
 
 beforeAll(async () => {
-  vi.spyOn(pool, 'query').mockImplementation((async (sql: unknown) => {
-    const rows = rowsFor(String(sql))
+  vi.spyOn(pool, 'query').mockImplementation((async (sql: unknown, values?: unknown[]) => {
+    const rows = rowsFor(String(sql), values)
     return { rows, rowCount: rows.length }
   }) as never)
   const controlApiUrl = await listen(createControlApi(new MockGateway('mcp-server') as never))
@@ -161,7 +164,7 @@ describe.each([
     const body = { hostRefs: ['someone-elses-agent'], scopes: ['desktop:view'] }
     expect(await requestRpcToken(teamId, body)).toEqual({
       status: 403,
-      body: { error: teamId ? 'host_access_denied' : 'direct_host_access_required' },
+      body: { error: 'host_access_denied' },
     })
   })
 })

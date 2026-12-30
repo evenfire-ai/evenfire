@@ -13,6 +13,7 @@ import { createExternalNotificationsRouter } from './notifications.routes.js'
 import { createExternalOauthGrantsRouter } from './oauthGrants.js'
 import { createExternalOidcDesktopSignInRouter } from './oidcDesktopSignIn.js'
 import { createExternalOidcProfileFlowRouter } from './oidcProfileFlow.js'
+import { createExternalResourceTokenRouter } from './resourceToken.js'
 import { createExternalRpcDelegationsRouter } from './rpcDelegations.js'
 import { createExternalSessionCatalogRouter } from './sessionCatalog.routes.js'
 import { createExternalSharedFilesystemsRouter } from './sharedFilesystems.js'
@@ -27,6 +28,7 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   router.use(createExternalAuthRouter(gateway))
   router.use(createExternalAuthMethodsRouter())
   router.use(createExternalRpcDelegationsRouter(gateway))
+  router.use(createExternalResourceTokenRouter())
   // Ahead of the users router, whose `/external/users` session chain would
   // otherwise run a second time for these routes.
   router.use(createExternalSessionCatalogRouter())

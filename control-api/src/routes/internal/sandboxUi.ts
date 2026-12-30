@@ -3,6 +3,7 @@ import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import { requireInternalService } from '../../middleware/internalServiceAuth.js'
+import { isCanonicalUuid } from '../../services/access/brokerHostBinding.js'
 import {
   isWorkflowAccessAllowed,
   recipeKey,
@@ -11,7 +12,6 @@ import {
 } from '../../services/access/workflowAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import { projectSandboxApp } from '../../services/workflows/sandboxApps.js'
-import { isSandboxUiTeamId } from '../../utils/auth/sandboxUiGrantSql.js'
 
 /**
  * Sandbox UI registry — server-side resolution of `(recipeNs, recipeName)` to
@@ -267,7 +267,7 @@ export function createInternalSandboxUiRouter(gateway: K8sGateway): Router {
           return res.status(400).json({ error: 'forUser_required' })
         }
         const forTeam = typeof req.query.forTeam === 'string' ? req.query.forTeam.trim() : ''
-        if (forTeam && !isSandboxUiTeamId(forTeam)) {
+        if (forTeam && !isCanonicalUuid(forTeam)) {
           return res.status(400).json({ error: 'forTeam_invalid' })
         }
 
