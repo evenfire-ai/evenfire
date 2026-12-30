@@ -570,12 +570,25 @@ restore is only there.
    GO_BACK_PV='<name of the old volume>'
    ```
 
-2. This block checks that volume and writes a claim for it into
+2. The new claim has to ask for the size that the first one asked for. The volume can be
+   larger than that, and a claim that asks for more than your overlay makes a later
+   apply of the overlay fail. Step 2 of the restore saved the first claim, so run this in
+   the same directory. It must show a size, for example `5Gi`:
+
+   ```bash
+   GO_BACK_SIZE=$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0])).dig("spec", "resources", "requests", "storage")' \
+     control-postgres-claim.json); echo "Size: '$GO_BACK_SIZE'"
+   ```
+
+   If the file is not there, because the claim was already gone in step 2, take the size
+   from `control-postgres-data` in your overlay: `GO_BACK_SIZE='<size>'`.
+
+   The next block checks the old volume and writes a claim for it into
    `control-postgres-old-claim.json`. It changes nothing in the cluster:
 
    ```bash
    {
-     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${GO_BACK_PV:?set it first}"
+     : "${KCTX:?}" "${NS:?}" "${GO_BACK_PV:?set it first}" "${GO_BACK_SIZE:?set it first}"
      GO_BACK=no
      kubectl --context "$KCTX" get pv "$GO_BACK_PV" -o json | ruby -rjson -e '
        s = JSON.parse(STDIN.read)["spec"]
@@ -585,8 +598,8 @@ restore is only there.
        puts({ apiVersion: "v1", kind: "PersistentVolumeClaim",
          metadata: owner.merge(labels: { app: "control-postgres" }),
          spec: { accessModes: s["accessModes"], volumeMode: s["volumeMode"], volumeName: ARGV[1],
-           storageClassName: s["storageClassName"].to_s, resources: { requests: s["capacity"] } } }.to_json)
-     ' "$NS" "$GO_BACK_PV" >old.new && mv -f old.new control-postgres-old-claim.json &&
+           storageClassName: s["storageClassName"].to_s, resources: { requests: { storage: ARGV[2] } } } }.to_json)
+     ' "$NS" "$GO_BACK_PV" "$GO_BACK_SIZE" >old.new && mv -f old.new control-postgres-old-claim.json &&
        GO_BACK="yes $KCTX/$NS/$GO_BACK_PV"
      [ "$GO_BACK" = no ] && echo "STOP: see above." || echo "OK: $GO_BACK_PV"
    }

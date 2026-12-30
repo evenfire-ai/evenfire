@@ -280,6 +280,276 @@ for claim in bound deleting; do
 done
 pass 'the restore guide keeps the old volume from every start and after every stop'
 
+# ── the whole restore guide on one cluster ─────────────────────────────────
+# A model of what the guide relies on: a volume with the policy Delete goes with
+# its claim, a claim gets a volume that names it by its present id or by none, the
+# provider rounds a new volume up, and an apply cannot make a claim smaller.
+mkdir "$TMP/model-bin"
+cat >"$TMP/model-bin/kubectl" <<'STUB'
+#!/usr/bin/env python3
+import json, os, re, subprocess, sys
+
+model = os.environ["CLUSTER_MODEL"]
+state = json.load(open(model))
+args = sys.argv[1:]
+if args[:2] != ["--context", "fixture-context"]:
+    sys.exit("unexpected kubectl context: " + " ".join(args[:2]))
+args = args[2:]
+namespace = None
+if args[0] == "-n":
+    namespace, args = args[1], args[2:]
+line = " ".join(args)
+state["calls"].append(line)
+volumes = state["volumes"]
+CLAIM = "control-postgres-data"
+
+
+def size(text):
+    return int(text[:-2])
+
+
+def done(text="", code=0, error=""):
+    settle()
+    json.dump(state, open(model, "w"))
+    sys.stdout.write(text)
+    sys.stderr.write(error + "\n" if error else "")
+    sys.exit(code)
+
+
+def bind(claim, volume):
+    claim["spec"]["volumeName"] = volume["metadata"]["name"]
+    claim["status"] = {"phase": "Bound"}
+    volume["spec"]["claimRef"] = {"namespace": "control-plane", "name": CLAIM, "uid": claim["metadata"]["uid"]}
+    volume["status"]["phase"] = "Bound"
+
+
+def settle():
+    claim = state["claim"]
+    if claim and claim["status"]["phase"] == "Pending":
+        wanted = claim["spec"].get("volumeName")
+        for volume in volumes.values():
+            ref = volume["spec"].get("claimRef") or {}
+            mine = ref.get("name") == CLAIM and ref.get("uid") in (None, claim["metadata"]["uid"])
+            if wanted not in (None, volume["metadata"]["name"]) or not mine:
+                continue
+            request = claim["spec"]["resources"]["requests"]["storage"]
+            if size(request) <= size(volume["spec"]["capacity"]["storage"]):
+                bind(claim, volume)
+                break
+        else:
+            if wanted is None and state["replicas"]["control-postgres"]:
+                state["next"] += 1
+                name = "pv-new-%d" % state["next"]
+                rounded = "%dGi" % max(10, size(claim["spec"]["resources"]["requests"]["storage"]))
+                volumes[name] = {
+                    "metadata": {"name": name, "creationTimestamp": "2026-12-30T10:00:0%dZ" % state["next"]},
+                    "spec": {
+                        "capacity": {"storage": rounded},
+                        "accessModes": ["ReadWriteOnce"],
+                        "volumeMode": "Filesystem",
+                        "storageClassName": "fixture-class",
+                        "persistentVolumeReclaimPolicy": "Delete",
+                        "csi": {"volumeHandle": state["place"] or "disk-of-" + name},
+                    },
+                    "status": {"phase": "Available"},
+                }
+                bind(claim, volumes[name])
+    for name in [n for n, v in volumes.items() if v["status"]["phase"] == "Released"]:
+        if volumes[name]["spec"]["persistentVolumeReclaimPolicy"] == "Delete":
+            del volumes[name]
+
+
+def pick(document, template):
+    def value(match):
+        found = document
+        for key in match.group(1).strip(".").split("."):
+            found = (found or {}).get(key)
+        return "" if found is None else str(found)
+
+    return re.sub(r"\{([^}]*)\}", value, template)
+
+
+def output(document):
+    kind = args[args.index("-o") + 1]
+    done(json.dumps(document) if kind == "json" else pick(document, kind.split("=", 1)[1]))
+
+
+settle()
+fails = os.environ.get("MODEL_FAILS")
+if fails and line.startswith(fails):
+    done(code=1, error="Error from server: synthetic failure of " + fails)
+verb, what = args[0], args[1] if len(args) > 1 else ""
+running = lambda name: state["replicas"].get(name, 0) and (name != "control-postgres" or bound())
+bound = lambda: state["claim"] and state["claim"]["status"]["phase"] == "Bound"
+
+if verb == "scale":
+    for target in args[2:]:
+        state["replicas"][target.split("/")[1]] = int(what.split("=")[1])
+    done()
+if verb == "rollout":
+    name = args[2].split("/")[1]
+    done("successfully rolled out\n") if running(name) else done(code=1, error="error: timed out waiting")
+if verb == "wait" and what == "--for=delete":
+    done(code=1, error="error: timed out waiting") if running(args[4].split("=")[1]) else done()
+if verb == "wait":
+    done() if bound() else done(code=1, error="error: timed out waiting for the claim")
+if verb == "get" and what == "pods":
+    name = args[3].split("=")[1]
+    done("pod/%s-0\n" % name if running(name) else "")
+if verb == "get" and what == "deployment":
+    done("".join("%s %d\n" % (name, state["replicas"][name]) for name in args[2:]))
+if verb == "get" and what == "pvc":
+    if state["claim"] is None:
+        done() if "--ignore-not-found" in args else done(code=1, error="Error from server (NotFound)")
+    output(state["claim"])
+if verb == "delete" and CLAIM in line:
+    if state["claim"] is None:
+        done()
+    if running("control-postgres"):
+        done(code=1, error="error: the claim is still in use")
+    volume = volumes.get(state["claim"]["spec"].get("volumeName"))
+    if volume and bound():
+        volume["status"]["phase"] = "Released"
+    state["claim"] = None
+    done()
+if verb == "delete" and what == "pv":
+    del volumes[args[2]]
+    done()
+if verb == "create":
+    if state["claim"]:
+        done(code=1, error="Error from server (AlreadyExists)")
+    claim = json.load(open(args[2]))
+    if claim["kind"] != "PersistentVolumeClaim" or "status" in claim or "uid" in claim["metadata"]:
+        done(code=1, error="this is not a new claim: " + json.dumps(claim))
+    state["next"] += 1
+    claim["metadata"]["uid"] = "uid-%d" % state["next"]
+    claim["status"] = {"phase": "Pending"}
+    state["claim"] = claim
+    done()
+if verb == "get" and what == "pv":
+    names = [arg for arg in args[2:4] if arg in volumes]
+    if "--sort-by=.metadata.creationTimestamp" in args:
+        rows = sorted(volumes.values(), key=lambda v: v["metadata"]["creationTimestamp"])
+        template = "{.metadata.name}   {.metadata.creationTimestamp}   {.status.phase}   "
+        template += "{.spec.claimRef.namespace}   {.spec.claimRef.name}\n"
+        done("NAME   CREATED   STATUS   NS   CLAIM\n" + "".join(pick(v, template) for v in rows))
+    if args[2] == "-o":
+        output({"items": list(volumes.values())})
+    if len(names) != args.index("-o") - 2:
+        done(code=1, error="Error from server (NotFound): " + line)
+    output(volumes[names[0]] if len(names) == 1 else {"items": [volumes[n] for n in names]})
+if verb == "patch" and what == "pv":
+    spec = json.loads(args[args.index("-p") + 1])["spec"]
+    volume = volumes[args[2]]
+    if "claimRef" in spec:
+        for key, value in spec.pop("claimRef").items():
+            volume["spec"]["claimRef"].pop(key, None) if value is None else done(code=64)
+        volume["status"]["phase"] = "Available"
+    volume["spec"].update(spec)
+    done()
+if verb == "label" and what == "pv":
+    key, value = args[3].split("=")
+    volumes[args[2]]["metadata"].setdefault("labels", {})[key] = value
+    done()
+if verb == "apply":
+    # The overlay asks for 5Gi.
+    if state["claim"] and size(state["claim"]["spec"]["resources"]["requests"]["storage"]) > 5:
+        done(code=1, error="The PersistentVolumeClaim is invalid: field can not be less than status.capacity")
+    done()
+sys.exit("unexpected kubectl call: " + line)
+STUB
+chmod 755 "$TMP/model-bin/kubectl"
+
+new_cluster() { # <name>: a running platform on an old volume of 10Gi, asked for as 5Gi
+  export CLUSTER_MODEL="$TMP/model-$1.json"
+  WORK_DIR="$TMP/work-$1"
+  mkdir "$WORK_DIR"
+  : >"$WORK_DIR/shell"
+  python3 - "$CLUSTER_MODEL" <<'PY'
+import json, sys
+
+metadata = {"name": "control-postgres-data", "namespace": "control-plane", "labels": {"app": "control-postgres"}}
+spec = {"accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem", "storageClassName": "fixture-class"}
+claim = {
+    "apiVersion": "v1",
+    "kind": "PersistentVolumeClaim",
+    "metadata": dict(metadata, uid="uid-old"),
+    "spec": dict(spec, resources={"requests": {"storage": "5Gi"}}, volumeName="pv-old"),
+    "status": {"phase": "Bound"},
+}
+old = {
+    "metadata": {"name": "pv-old", "creationTimestamp": "2026-01-01T00:00:00Z"},
+    "spec": dict(
+        spec,
+        capacity={"storage": "10Gi"},
+        persistentVolumeReclaimPolicy="Delete",
+        csi={"volumeHandle": "disk-of-pv-old"},
+        claimRef={"namespace": "control-plane", "name": "control-postgres-data", "uid": "uid-old"},
+    ),
+    "status": {"phase": "Bound"},
+}
+names = "host-context-controller control-api workflow-recipes trace-maintenance-worker gfsc-writer gfsc-reader"
+state = {"volumes": {"pv-old": old}, "claim": claim, "calls": [], "next": 0, "place": None}
+state["replicas"] = dict.fromkeys(names.split() + ["control-postgres"], 1)
+json.dump(state, open(sys.argv[1], "w"))
+PY
+}
+# One terminal: what a block sets is there for the next one.
+paste() { # <block> [<placeholder>=<value>...]
+  local block="$1" pair
+  shift
+  for pair in "$@"; do block="${block//"${pair%%=*}"/${pair#*=}}"; done
+  printf '%s\n' "$block" >"$WORK_DIR/block"
+  (
+    cd "$WORK_DIR"
+    PATH="$TMP/model-bin:$PATH" KCTX=fixture-context NS=control-plane "$BASH" -c '
+      . ./shell
+      . ./block
+      rc=$?
+      { set | grep -E "^(OLD_|CLAIM_FREE|OWN_PLACE|GO_BACK|NEW_GONE|DELETE_PV)"; declare -f pg || true; } >shell
+      exit $rc'
+  ) >"$TMP/out" 2>&1
+}
+model() { # <ruby expression over s>
+  ruby -rjson -e 's = JSON.parse(File.read(ENV["CLUSTER_MODEL"])); puts eval(ARGV[0])' "$1"
+}
+says() { grep -q "$1" "$TMP/out" || fail "$2"; }
+
+PLACE_BLOCK="$(guide_block 'SAME PLACE as')"
+VOLUMES_BLOCK="$(guide_block 'get pv --sort-by')"
+GO_BACK_NAME_BLOCK="$(guide_block "GO_BACK_PV='<name of the old volume>'")"
+GO_BACK_SIZE_BLOCK="$(guide_block 'GO_BACK_SIZE=$(')"
+GO_BACK_CLAIM_BLOCK="$(guide_block 'mv -f old.new control-postgres-old-claim.json')"
+GO_BACK_STOP_BLOCK="$(guide_block 'NEW_GONE=no')"
+GO_BACK_START_BLOCK="$(guide_block '{"spec": {"claimRef": {"uid": null}}}')"
+
+new_volume() { # step 2 on a new cluster
+  new_cluster "$1"
+  paste "$KEEP_BLOCK" && paste "$STOP_BLOCK" && paste "$DELETE_BLOCK" || fail "$1: step 2 failed"
+  [ "$(model 's["claim"]["spec"]["volumeName"]')" = pv-new-2 ] || fail "$1: Postgres is not on a new volume"
+}
+new_volume back
+paste "$VOLUMES_BLOCK" && says 'pv-old .*Released' 'the list does not show the old volume'
+paste "$GO_BACK_NAME_BLOCK" "<name of the old volume>=pv-old"
+paste "$GO_BACK_SIZE_BLOCK" && says "^Size: '5Gi'" 'the size of the first claim is not read'
+paste "$GO_BACK_CLAIM_BLOCK" && says '^OK: pv-old' 'no claim was written for the old volume'
+paste "$GO_BACK_STOP_BLOCK" && says '^OK' 'the new claim was not deleted'
+paste "$GO_BACK_START_BLOCK" && says '^OK: Postgres runs on pv-old' 'Postgres does not run on the old volume'
+[ "$(model 's["volumes"].keys.sort.join(" ")')" = 'pv-new-2 pv-old' ] || fail 'going back lost a volume'
+[ "$(model 's["claim"]["spec"]["resources"]["requests"]["storage"]')" = 5Gi ] ||
+  fail 'the claim of the old volume does not ask for the size of the first claim'
+paste 'kubectl --context "$KCTX" apply -k overlay' || fail 'the overlay cannot be applied after going back'
+
+# Without the saved claim there is no size, and the next block does not guess.
+new_volume no-size
+rm "$WORK_DIR/control-postgres-claim.json"
+paste "$GO_BACK_NAME_BLOCK" "<name of the old volume>=pv-old"
+paste "$GO_BACK_SIZE_BLOCK" || true # the next block says what is missing
+! paste "$GO_BACK_CLAIM_BLOCK" || fail 'a claim without a size was accepted'
+says 'GO_BACK_SIZE: set it first' 'the missing size is not named'
+[ ! -e "$WORK_DIR/control-postgres-old-claim.json" ] || fail 'a claim without a size was written'
+pass 'the way back gives the old volume a claim with the size of the first one'
+
 # ── the restore guide gives the GFS roles their login back ─────────────────
 # Step 6 with the real provision-gfs-db.sh over a model of the two Secrets, the
 # two database roles and the two Deployments.
