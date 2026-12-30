@@ -23,7 +23,6 @@ const rpcDenialReasons = [
   'sandbox_ui_host_ref_exclusive',
   'host_access_denied',
   'direct_host_access_required',
-  'desktop_requires_team',
   'no_permitted_scopes',
 ] as const
 
@@ -48,7 +47,7 @@ describe('routes/rpc /rpc/token', () => {
       const res = await request(buildApp())
         .post('/rpc/token')
         .set('authorization', 'Bearer session-xyz')
-        .send({ scopes: ['desktop:view'], hostRefs: ['pro-agent'] })
+        .send({ scopes: ['host:status:read'], hostRefs: ['pro-agent'] })
 
       expect(res.status).toBe(403)
       expect(res.body).toEqual({ error: reason })
