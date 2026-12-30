@@ -136,8 +136,9 @@ guide_block() { # <text only this block contains>
     blocks = File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m)
     found = blocks.select { |_, body| body.include?(ARGV[1]) }
     abort("#{found.size} blocks of the guide contain #{ARGV[1]}") unless found.size == 1
+    File.write(ARGV[2], "#{blocks.index(found[0])}\n", mode: "a")
     puts found[0][1].gsub(/^#{found[0][0]}/, "")
-  ' "$GUIDE" "$1"
+  ' "$GUIDE" "$1" "$TMP/used-blocks"
 }
 KEEP_BLOCK="$(guide_block '"persistentVolumeReclaimPolicy":"Retain"')"
 STOP_BLOCK="$(guide_block '>claim.new')"
@@ -359,7 +360,10 @@ def settle():
                 bind(claim, volumes[name])
     for name in [n for n, v in volumes.items() if v["status"]["phase"] == "Released"]:
         if volumes[name]["spec"]["persistentVolumeReclaimPolicy"] == "Delete":
-            del volumes[name]
+            if os.environ.get("MODEL_KEEPS_DISK"):
+                volumes[name]["status"]["phase"] = "Failed"
+            else:
+                del volumes[name]
 
 
 def pick(document, template):
@@ -378,12 +382,16 @@ def output(document):
 
 
 settle()
-fails = os.environ.get("MODEL_FAILS")
-if fails and line.startswith(fails):
-    done(code=1, error="Error from server: synthetic failure of " + fails)
 verb, what = args[0], args[1] if len(args) > 1 else ""
-running = lambda name: state["replicas"].get(name, 0) and (name != "control-postgres" or bound())
 bound = lambda: state["claim"] and state["claim"]["status"]["phase"] == "Bound"
+
+
+def running(name):
+    if name == os.environ.get("MODEL_POD_STAYS"):
+        return True
+    return state["replicas"].get(name, 0) and (name != "control-postgres" or bound())
+
+
 
 if verb == "scale":
     for target in args[2:]:
@@ -405,6 +413,12 @@ if verb == "get" and what == "pvc":
     if state["claim"] is None:
         done() if "--ignore-not-found" in args else done(code=1, error="Error from server (NotFound)")
     output(state["claim"])
+if "configmap" in args[:2] and args[2] == "control-api-release-floor":
+    if verb == "create":
+        key, value = args[3].split("=", 2)[1:]
+        state["floor"] = {"data": {key: value}}
+        done()
+    output(state["floor"]) if state.get("floor") else done()
 if verb == "delete" and CLAIM in line:
     if state["claim"] is None:
         done()
@@ -456,6 +470,11 @@ if verb == "label" and what == "pv":
     done()
 if verb == "apply":
     # The overlay asks for 5Gi.
+    if state["claim"] is None:
+        spec = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "5Gi"}}}
+        state["claim"] = {"metadata": {"name": CLAIM, "uid": "uid-overlay"}, "spec": spec, "status": {"phase": "Pending"}}
+        state["replicas"]["control-postgres"] = 1
+        done()
     if state["claim"] and size(state["claim"]["spec"]["resources"]["requests"]["storage"]) > 5:
         done(code=1, error="The PersistentVolumeClaim is invalid: field can not be less than status.capacity")
     done()
@@ -467,7 +486,7 @@ new_cluster() { # <name>: a running platform on an old volume of 10Gi, asked for
   export CLUSTER_MODEL="$TMP/model-$1.json"
   WORK_DIR="$TMP/work-$1"
   mkdir "$WORK_DIR"
-  : >"$WORK_DIR/shell"
+  echo 'KCTX=fixture-context NS=control-plane' >"$WORK_DIR/shell"
   python3 - "$CLUSTER_MODEL" <<'PY'
 import json, sys
 
@@ -505,11 +524,11 @@ paste() { # <block> [<placeholder>=<value>...]
   printf '%s\n' "$block" >"$WORK_DIR/block"
   (
     cd "$WORK_DIR"
-    PATH="$TMP/model-bin:$PATH" KCTX=fixture-context NS=control-plane "$BASH" -c '
+    PATH="$TMP/model-bin:$PATH" "$BASH" -c '
       . ./shell
       . ./block
       rc=$?
-      { set | grep -E "^(OLD_|CLAIM_FREE|OWN_PLACE|GO_BACK|NEW_GONE|DELETE_PV)"; declare -f pg || true; } >shell
+      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV)="; declare -f pg || true; } >shell
       exit $rc'
   ) >"$TMP/out" 2>&1
 }
@@ -517,6 +536,9 @@ model() { # <ruby expression over s>
   ruby -rjson -e 's = JSON.parse(File.read(ENV["CLUSTER_MODEL"])); puts eval(ARGV[0])' "$1"
 }
 says() { grep -q "$1" "$TMP/out" || fail "$2"; }
+set_model() { # <ruby statement over s>
+  ruby -rjson -e 's = JSON.parse(File.read(ENV["CLUSTER_MODEL"])); eval(ARGV[0]); File.write(ENV["CLUSTER_MODEL"], s.to_json)' "$1"
+}
 
 PLACE_BLOCK="$(guide_block 'SAME PLACE as')"
 VOLUMES_BLOCK="$(guide_block 'get pv --sort-by')"
@@ -552,6 +574,109 @@ paste "$GO_BACK_SIZE_BLOCK" || true # the next block says what is missing
 says 'GO_BACK_SIZE: set it first' 'the missing size is not named'
 [ ! -e "$WORK_DIR/control-postgres-old-claim.json" ] || fail 'a claim without a size was written'
 pass 'the way back gives the old volume a claim with the size of the first one'
+
+# The recorded floor is kept next to the backup and created in a new cluster.
+READ_FLOOR_BLOCK="$(guide_block 'get configmap control-api-release-floor')"
+CREATE_FLOOR_BLOCK="$(guide_block 'create configmap control-api-release-floor')"
+new_cluster floor
+paste "$READ_FLOOR_BLOCK" '<kube-context>=fixture-context' || fail 'a cluster without a floor gives an error'
+[ ! -s "$TMP/out" ] || fail 'a floor is shown although none is recorded'
+paste "$CREATE_FLOOR_BLOCK" '<new-context>=fixture-context' '<recorded value>=control-api:identity-foundation' ||
+  fail 'the floor cannot be created'
+paste "$READ_FLOOR_BLOCK" '<kube-context>=fixture-context' || fail 'the floor cannot be read'
+[ "$(cat "$TMP/out")" = control-api:identity-foundation ] || fail 'the floor of the new cluster is another one'
+
+# Step 1 stops the services, and the host-context-controller before the others,
+# which it could start again.
+TARGET_BLOCK="$(guide_block "export KCTX='<kube-context>'")"
+COUNTS_BLOCK="$(guide_block 'get deployment gfsc-writer gfsc-reader')"
+STOP_SERVICES_BLOCK="$(guide_block 'deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker')"
+STOP_GFS_BLOCK="$(guide_block 'deployment/gfsc-writer deployment/gfsc-reader')"
+OVERLAY_BLOCK="$(guide_block "apply -k '<your-overlay>'")"
+new_cluster walk
+: >"$WORK_DIR/shell"
+! paste "$STOP_SERVICES_BLOCK" || fail 'the services were stopped without a target'
+says 'KCTX: set it as in step 1' 'a new terminal is not told to set the target'
+[ "$(model 's["calls"].size')" = 0 ] || fail 'a block without a target reached the cluster'
+paste "$TARGET_BLOCK" '<kube-context>=fixture-context' "<backup directory>=$TMP/good" || fail 'the target cannot be set'
+paste "$COUNTS_BLOCK" && says '^workflow-recipes 1' 'the replica counts are not shown'
+MODEL_POD_STAYS=host-context-controller paste "$STOP_SERVICES_BLOCK" || true # the line below judges it
+says '^STOP' 'a host-context-controller that stays is not reported'
+[ "$(model 's["replicas"]["control-api"]')" = 1 ] || fail 'control-api was stopped while the host-context-controller runs'
+paste "$STOP_SERVICES_BLOCK" && says '^OK: the services are at 0' 'the services are not stopped'
+paste "$STOP_GFS_BLOCK" || fail 'the GFS controllers cannot be stopped'
+[ "$(model 's["replicas"].select { |_, n| n > 0 }.keys')" = control-postgres ] || fail 'step 1 leaves a service running'
+
+# The claim is gone before step 2 could save it.
+set_model 's["claim"] = nil; s["volumes"]["pv-old"]["status"]["phase"] = "Released"
+  s["volumes"]["pv-old"]["spec"]["persistentVolumeReclaimPolicy"] = "Retain"'
+paste "$OVERLAY_BLOCK" '<your-overlay>=overlay' && says 'successfully rolled out' 'Postgres does not run from the overlay'
+[ "$(model 's["volumes"].keys.join(" ")')" = 'pv-old pv-new-1' ] || fail 'the overlay did not give Postgres a new volume'
+[ "$(model 's["replicas"].select { |_, n| n > 0 }.keys')" = control-postgres ] || fail 'the overlay started a service'
+pass 'step 1 of the restore guide stops the services in order, and a claim that is gone is replaced'
+
+# The new volume may be the old directory, and a volume is deleted only when it
+# certainly is another one.
+DELETE_NAME_BLOCK="$(guide_block "DELETE_PV='<name of the volume to delete>'")"
+DELETE_VOLUME_BLOCK="$(guide_block 'never seen empty')"
+DELETE_FAILED_BLOCK="$(guide_block 'delete pv "$DELETE_PV"')"
+new_cluster same-place
+set_model 's["place"] = "disk-of-pv-old"'
+paste "$KEEP_BLOCK" && paste "$STOP_BLOCK" && paste "$DELETE_BLOCK" || fail 'step 2 failed'
+paste "$PLACE_BLOCK" || true # the lines below judge it
+says 'SAME PLACE as pv-old' 'the old directory is not recognized'
+says '^STOP' 'the old directory under a new name is accepted'
+
+delete_refused() { # <what the block says> <case>
+  paste "$DELETE_VOLUME_BLOCK" || true # the lines below judge it
+  says "$1" "$2: the refusal does not say why"
+  says '^STOP: nothing was changed' "$2: the volume was not kept"
+  [ "$(model 's["volumes"].size')" = 2 ] || fail "$2: a volume was deleted"
+}
+paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
+set_model 's["volumes"]["pv-new-2"]["metadata"]["labels"] = { "clerum.io/seen-empty" => "yes" }'
+delete_refused 'Own place: no' 'a volume in the place of the one in use'
+
+new_volume delete
+paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
+set_model 's["volumes"]["pv-new-2"]["metadata"]["labels"] = { "clerum.io/seen-empty" => "yes" }'
+delete_refused 'Own place: $' 'a terminal without the place check'
+paste "$PLACE_BLOCK" && says '^OK: volume pv-new-2 has its own place' 'a volume of its own is not accepted'
+set_model 's["volumes"]["pv-new-2"]["metadata"].delete("labels")'
+delete_refused 'never seen empty: pv-new-2' 'a new volume that was never seen empty'
+set_model 's["volumes"]["pv-new-2"]["metadata"]["labels"] = { "clerum.io/seen-empty" => "yes" }'
+paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-new-2'
+delete_refused 'not a Released volume of this claim' 'the volume in use'
+paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
+MODEL_KEEPS_DISK=yes paste "$DELETE_VOLUME_BLOCK" && says 'Its disk: .*disk-of-pv-old' 'the disk of the volume is not shown'
+paste "$DELETE_FAILED_BLOCK" || fail 'a volume whose disk stayed cannot be deleted'
+[ "$(model 's["volumes"].keys')" = pv-new-2 ] || fail 'the wrong volume was deleted'
+new_volume not-failed
+paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
+paste "$DELETE_FAILED_BLOCK" && says "^STOP: nothing deleted: 'Released'" 'a volume that did not fail was deleted'
+[ "$(model 's["volumes"].size')" = 2 ] || fail 'a volume that did not fail was deleted'
+pass 'the guide deletes only a released volume that is certainly another one'
+
+# Steps 4 and 5 hand the target to the scripts of the checkout.
+MIGRATE_BLOCK="$(guide_block "run-control-api-db-migration.sh --overlay '<your-overlay>'")"
+START_API_BLOCK="$(guide_block 'provision-control-api-runtime-roles.sh &&')"
+new_volume scripts
+mkdir -p "$WORK_DIR/deploy/scripts"
+for script in run-control-api-db-migration provision-control-api-runtime-roles; do
+  printf '#!/bin/sh\necho "%s $CONTEXT $ALLOWED_CONTEXTS $*" >>scripts.log\nexit ${SCRIPT_FAILS:-0}\n' "$script" \
+    >"$WORK_DIR/deploy/scripts/$script.sh"
+  chmod 755 "$WORK_DIR/deploy/scripts/$script.sh"
+done
+set_model 's["replicas"]["control-api"] = 0'
+paste "$MIGRATE_BLOCK" '<your-overlay>=overlay' || fail 'step 4 does not run the migration script'
+! SCRIPT_FAILS=1 paste "$START_API_BLOCK" "'<count>'=1" || fail 'a failure of the roles script is hidden'
+[ "$(model 's["replicas"]["control-api"]')" = 0 ] || fail 'control-api was started without the role passwords'
+paste "$START_API_BLOCK" "'<count>'=1" && says 'successfully rolled out' 'step 5 does not start control-api'
+[ "$(cat "$WORK_DIR/scripts.log")" = 'run-control-api-db-migration fixture-context fixture-context --overlay overlay
+provision-control-api-runtime-roles fixture-context fixture-context 
+provision-control-api-runtime-roles fixture-context fixture-context ' ] ||
+  fail "steps 4 and 5 call the scripts with another target: $(cat "$WORK_DIR/scripts.log")"
+pass 'steps 4 and 5 of the restore guide run the scripts for the target of step 1'
 
 # ── the restore guide gives the GFS roles their login back ─────────────────
 # Step 6 with the real provision-gfs-db.sh over a model of the two Secrets, the

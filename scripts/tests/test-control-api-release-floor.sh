@@ -161,6 +161,7 @@ cat >"$BIN/minikube" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'minikube %s\n' "$*" >>"${FLOOR_STATE:?}/calls.log"
+[ ! -e "$FLOOR_STATE/no-daemon" ] || { echo '# this profile has no daemon to offer'; exit 0; }
 echo 'export DOCKER_HOST="minikube-daemon"'
 STUB
 chmod +x "$BIN"/*
@@ -311,6 +312,19 @@ for db in not_deployed empty absent present partial unreadable; do
 done
 pass "every floor, database and pin combination gives its reason and exit code"
 
+# Every state between "none of it" and "all of it" has a part of the schema: the
+# plans table, the journal table, and the row of the migration that made them.
+for found in 't|f|f' 'f|t|f' 'f|f|t' 't|t|f' 't|f|t' 'f|t|t'; do
+  reset_state; database present
+  printf '%s|t\n' "${found%|*}" >"$STATE/tables"
+  printf '%s\n' "${found##*|}" >"$STATE/row"
+  guard_old
+  expect release_below_floor 3 "an old release on a schema with $found"
+  guard_new
+  expect floor_missing 0 "a capable release on a schema with $found"
+done
+pass "a_part_of_the_schema_is_never_read_as_none"
+
 reset_state; database present
 guard_new
 expect floor_missing 0 "warning"
@@ -366,6 +380,15 @@ guard "$TMP/no-tooling-file" --image control-api=example/control-api:new
 expect release_below_floor 3 "a missing tooling file has no capability"
 guard "$TMP/broken-tooling" --image control-api=example/control-api:new
 expect pin_unreadable 3 "a tooling file that does not parse"
+# A capability counts by its whole name.
+mkdir -p "$TMP/similar-tooling"
+printf '{"capabilities": ["identity-foundation-draft"]}\n' \
+  >"$TMP/similar-tooling/control-api-release-capabilities.json"
+publish registry example/control-api:similar 'no-identity-foundation,identity-foundation-draft'
+guard "$CAPABLE_TOOLING" --image control-api=example/control-api:similar
+expect release_below_floor 3 "an image with a similar capability"
+guard "$TMP/similar-tooling" --image control-api=example/control-api:new
+expect release_below_floor 3 "tooling with a similar capability"
 pass "the pins are capable only when the image and the tooling are"
 
 reset_state; database absent; write_floor control-api:identity-foundation
@@ -460,6 +483,14 @@ guard "$CAPABLE_TOOLING" --label-source docker --image control-api=clerum/contro
 expect eligible 0 "multi-node profile"
 grep -q '^docker\[host\] image inspect' "$STATE/calls.log" || fail "multi-node did not use the host daemon"
 ! grep -q '^minikube' "$STATE/calls.log" || fail "multi-node used docker-env"
+# An answer without a daemon would leave the host's one selected, whose image of
+# the same name says nothing about the profile.
+printf 'node/one\n' >"$STATE/nodes"
+: >"$STATE/calls.log"
+: >"$STATE/no-daemon"
+guard "$CAPABLE_TOOLING" --label-source docker --image control-api=clerum/control-api:test
+expect pin_unreadable 3 "a profile whose daemon is not known"
+! grep -q '^docker' "$STATE/calls.log" || fail "the host daemon was read for a one-node profile"
 pass "minikube_local_image_uses_docker"
 
 # ---- run-control-api-db-migration.sh ----
