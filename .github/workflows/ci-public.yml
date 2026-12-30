@@ -1677,6 +1677,9 @@ jobs:
       - name: Test the identity migration client
         run: bash scripts/tests/test-identity-migration-client.sh
 
+      - name: Test the identity migration rehearsal
+        run: bash scripts/tests/test-identity-migration-rehearsal.sh
+
       - name: Test the control database backup and restore drill
         run: |
           # The test uses the plain image name; without this Docker would pull it
