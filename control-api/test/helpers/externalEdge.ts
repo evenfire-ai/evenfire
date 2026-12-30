@@ -54,6 +54,12 @@ export async function startExternalEdge(controlApiBaseUrl: string, serviceToken:
 
   return {
     send,
+    /** An origin the edge takes from a browser. */
+    browserOrigin: config.corsOrigin === '*' ? base : config.corsOrigin[0]!,
+    /** The control-api the edge calls from now on. */
+    callControlApiAt(url: string): void {
+      config.controlApiBaseUrl = url
+    },
     /** The service credential the edge presents from now on. */
     presentServiceToken(token: string): void {
       config.controlApiServiceToken = token

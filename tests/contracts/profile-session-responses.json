@@ -182,7 +182,8 @@
       {
         "status": 500,
         "body": {
-          "error": "Internal Server Error"
+          "error": "Internal Server Error",
+          "correlationId": "contract-correlation"
         }
       },
       "unreachable"
@@ -313,7 +314,10 @@
       {
         "status": 429,
         "body": {
-          "error": "rate_limited"
+          "error": "Too Many Requests",
+          "code": "rate_limited",
+          "message": "This request limit has been reached. Try again in 32 seconds.",
+          "retryAfterSeconds": 32
         },
         "headers": {
           "retry-after": "32"

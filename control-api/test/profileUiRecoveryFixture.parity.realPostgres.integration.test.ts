@@ -6,6 +6,7 @@ import type { Server } from 'node:http'
 import { Pool } from 'pg'
 import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import { v2IssuancePolicyModule } from './helpers/userSessionV2World.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const realPg = adminUrl ? describe : describe.skip
@@ -25,9 +26,12 @@ type FixtureModule = {
     expiresAt: string
     acceptedAt: string | null
   }>
-  RECOVERY_PASSWORDS: Record<'recovery' | 'logout' | 'replacement' | 'onboarding', string>
+  RECOVERY_PASSWORDS: Record<
+    'recovery' | 'logout' | 'replacement' | 'onboarding' | 'renewal',
+    string
+  >
   RECOVERY_USERS: Record<
-    'onboarding' | 'recovery' | 'logout' | 'usedInvitee',
+    'onboarding' | 'renewal' | 'expiringInvitee' | 'recovery' | 'logout' | 'usedInvitee',
     {
       id: string
       email: string
@@ -38,7 +42,8 @@ type FixtureModule = {
       password: string | null
     }
   >
-  createRecoveryControlApi: (options: { privateKey: unknown }) => Promise<{
+  createRecoveryControlApi: (options: { privateKey: unknown; now?: () => number }) => Promise<{
+    expireToken: (token: string) => string
     handle: (input: {
       method: string
       path: string
@@ -68,6 +73,8 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
   let fixtureModule: FixtureModule
   let privateKeyPem: string
   let sourceCounter = 1
+  /** Milliseconds the fixture's clock is ahead: how time passes for its sessions. */
+  let fixtureAhead = 0
 
   function nextSourceIp() {
     sourceCounter += 1
@@ -168,9 +175,16 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
       storeDesktopAuthorizationToken: vi.fn(),
     }))
 
+    vi.doMock('../src/services/access/userAccessRuntimePolicy.js', importOriginal =>
+      v2IssuancePolicyModule(importOriginal as never)
+    )
+
     db = await import('../src/db.js')
     await db.initDb()
-    fixture = await fixtureModule.createRecoveryControlApi({ privateKey })
+    fixture = await fixtureModule.createRecoveryControlApi({
+      privateKey,
+      now: () => Date.now() + fixtureAhead,
+    })
 
     for (const user of Object.values(fixtureModule.RECOVERY_USERS)) {
       const passwordHash = user.password ? await bcrypt.hash(user.password, 12) : null
@@ -253,6 +267,7 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
       await admin?.end()
       vi.unstubAllEnvs()
       vi.doUnmock('../src/services/invitationFlowRegistrationService.js')
+      vi.doUnmock('../src/services/access/userAccessRuntimePolicy.js')
     }
   })
 
@@ -665,5 +680,204 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
     })) as { body: { status: string } }
     expect(realRow.rows[0].status).toBe('accepted')
     expect(fixtureRow.body.status).toBe('accepted')
+  })
+
+  describe('a V2 session', () => {
+    type Pair = { real: string; fixture: string }
+    type Answers = {
+      real: { status: number; body: unknown }
+      synthetic: { status: number; body: unknown }
+    }
+    const claimsOf = (token: string) =>
+      JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as Record<
+        string,
+        unknown
+      >
+    const tokensOf = ({ real, synthetic }: Answers): Pair => ({
+      real: (real.body as { token: string }).token,
+      fixture: (synthetic.body as { token: string }).token,
+    })
+    let user: FixtureModule['RECOVERY_USERS']['renewal']
+
+    beforeAll(() => {
+      user = fixtureModule.RECOVERY_USERS.renewal
+    })
+
+    /** The same request to both, each with its own token. */
+    async function both(method: 'GET' | 'POST', path: string, tokens: Pair): Promise<Answers> {
+      const body = method === 'POST' ? {} : undefined
+      const real = await requestReal(method, path, { body, sessionToken: tokens.real })
+      const synthetic = await requestFixture(method, path, { body, sessionToken: tokens.fixture })
+      expect(synthetic.status, `${method} ${path}`).toBe(real.status)
+      expect(bodyShape(synthetic.body), `${method} ${path}`).toEqual(bodyShape(real.body))
+      return { real, synthetic }
+    }
+    const renew = (tokens: Pair) => both('POST', '/external/auth/session/renew', tokens)
+    const logout = (tokens: Pair) => both('POST', '/external/auth/session/logout', tokens)
+    const me = (tokens: Pair) => both('GET', `/external/users/${user.id}/me?teamId=`, tokens)
+
+    async function signIn(): Promise<Pair> {
+      await openPasswordPace()
+      const answers = await expectParity('POST', '/external/auth/password-login', {
+        body: {
+          email: user.email,
+          password: fixtureModule.RECOVERY_PASSWORDS.renewal,
+          sessionContract: 'v2',
+        },
+      })
+      // The account has a team, and the session names none.
+      const noTeam = { me: { teamId: null, teamName: null, role: null } }
+      expect(answers.real).toMatchObject({ status: 200, body: noTeam })
+      expect(answers.synthetic.body).toMatchObject(noTeam)
+      return tokensOf(answers)
+    }
+
+    /** The tokens as if they had been issued more than an hour ago, signed by each side. */
+    async function expired(tokens: Pair): Promise<Pair> {
+      const { signUserSessionV2Token, verifyUserSessionV2Token } =
+        await import('../src/utils/auth/userSessionV2Token.js')
+      const claims = verifyUserSessionV2Token(tokens.real)!
+      const issuedAt = Math.floor(Date.now() / 1000) - 3_700
+      return {
+        real: signUserSessionV2Token({ ...claims, auth_time: issuedAt }, issuedAt),
+        fixture: fixture.expireToken(tokens.fixture),
+      }
+    }
+
+    async function pass(seconds: number) {
+      fixtureAhead += seconds * 1000
+      await db.pool.query(
+        `UPDATE external_user_sessions
+            SET current_issued_at = current_issued_at - make_interval(secs => $2),
+                prior_jti_expires_at = prior_jti_expires_at - make_interval(secs => $2)
+          WHERE user_id = $1`,
+        [user.id, seconds]
+      )
+    }
+
+    /** The two tokens name the same thing, or the two name another one. */
+    const same = (before: Pair, after: Pair) => {
+      const kept = (side: keyof Pair) => claimsOf(before[side]).jti === claimsOf(after[side]).jti
+      expect(kept('fixture')).toBe(kept('real'))
+      return kept('real')
+    }
+
+    it('is issued by a sign-in that asks for it, with the claims of the real one', async () => {
+      const tokens = await signIn()
+      const [real, synthetic] = [claimsOf(tokens.real), claimsOf(tokens.fixture)]
+      expect(bodyShape(synthetic)).toEqual(bodyShape(real))
+      for (const claim of ['sub', 'email', 'ver', 'typ', 'sv', 'amr', 'iss', 'aud']) {
+        expect(synthetic[claim], claim).toEqual(real[claim])
+      }
+      expect(Number(synthetic.exp) - Number(synthetic.iat)).toBe(
+        Number(real.exp) - Number(real.iat)
+      )
+      expect((await me(tokens)).real.status).toBe(200)
+    })
+
+    it('expires: only renewing and signing out still take its token', async () => {
+      const tokens = await expired(await signIn())
+      expect((await me(tokens)).real.status).toBe(401)
+      const renewed = await renew(tokens)
+      expect(renewed.real.status).toBe(200)
+      expect(same(tokens, tokensOf(renewed))).toBe(false)
+      expect((await me(tokensOf(renewed))).real.status).toBe(200)
+
+      const other = await expired(await signIn())
+      expect((await logout(other)).real).toMatchObject({ status: 200, body: { revoked: true } })
+      expect((await renew(other)).real.status).toBe(401)
+    })
+
+    it('gives the same successor to whoever renews during the overlap', async () => {
+      const first = await signIn()
+      const rotated = await renew(first)
+      const second = tokensOf(rotated)
+      for (const again of [first, await expired(first), second]) {
+        const repeated = await renew(again)
+        expect(repeated.real.status).toBe(200)
+        expect(same(second, tokensOf(repeated))).toBe(true)
+        for (const answer of [repeated.real, repeated.synthetic]) {
+          const { expiresInSeconds } = answer.body as { expiresInSeconds: number }
+          expect(expiresInSeconds).toBeGreaterThanOrEqual(3_590)
+          expect(expiresInSeconds).toBeLessThanOrEqual(3_600)
+        }
+      }
+      expect((await me(first)).real.status).toBe(200)
+      await pass(30)
+      const later = await renew(second)
+      expect(same(second, tokensOf(later))).toBe(false)
+    })
+
+    it.each(['renew', 'me', 'logout'] as const)(
+      'ends when a superseded token comes back after the overlap: %s',
+      async route => {
+        const first = await signIn()
+        const second = tokensOf(await renew(first))
+        await pass(30)
+        expect((await me(second)).real.status).toBe(200)
+        expect((await { renew, me, logout }[route](first)).real.status).toBe(401)
+        expect((await me(second)).real.status).toBe(401)
+        expect((await renew(second)).real.status).toBe(401)
+      }
+    )
+
+    it('survives a superseded token that has also expired, unless it renews', async () => {
+      const first = await signIn()
+      const second = tokensOf(await renew(first))
+      await pass(30)
+      const old = await expired(first)
+      expect((await me(old)).real.status).toBe(401)
+      expect((await me(second)).real.status).toBe(200)
+      expect((await renew(old)).real.status).toBe(401)
+      expect((await me(second)).real.status).toBe(401)
+    })
+
+    it('is not renewed for a V1 token, an unreadable one or none, and V1 goes on', async () => {
+      await openPasswordPace()
+      const v1 = tokensOf(
+        await expectParity('POST', '/external/auth/password-login', {
+          body: { email: user.email, password: fixtureModule.RECOVERY_PASSWORDS.renewal },
+        })
+      )
+      expect((await renew(v1)).real.status).toBe(401)
+      expect((await me(v1)).real.status).toBe(200)
+      const unreadable = 'fixture-unreadable-token'
+      expect((await renew({ real: unreadable, fixture: unreadable })).real.status).toBe(401)
+      const none = await expectParity('POST', '/external/auth/session/renew', { body: {} })
+      expect(none.real.status).toBe(401)
+    })
+
+    it('is issued by an acceptance that asks for it, and sets the first password', async () => {
+      const invitee = fixtureModule.RECOVERY_USERS.expiringInvitee
+      const invitation = fixtureModule.RECOVERY_INVITATIONS.find(
+        row => row.token === 'synthetic-expiring-session-invitation'
+      )!
+      const accepted = await expectParity('POST', '/external/invitations/accept', {
+        body: { email: invitee.email, token: invitation.token, sessionContract: 'v2' },
+      })
+      expect(accepted.real).toMatchObject({ status: 200, body: { sessionContract: 'v2' } })
+      const tokens = tokensOf(accepted)
+      expect(claimsOf(tokens.fixture).amr).toEqual(claimsOf(tokens.real).amr)
+      const setPassword = async (presented: Pair) => {
+        const body = {
+          userId: invitee.id,
+          email: invitee.email,
+          invitationId: invitation.id,
+          password: fixtureModule.RECOVERY_PASSWORDS.onboarding,
+        }
+        const path = '/external/invitations/password'
+        const real = await requestReal('POST', path, { body, sessionToken: presented.real })
+        const synthetic = await requestFixture('POST', path, {
+          body,
+          sessionToken: presented.fixture,
+        })
+        expect(synthetic.status).toBe(real.status)
+        expect(bodyShape(synthetic.body)).toEqual(bodyShape(real.body))
+        return real.status
+      }
+      const renewed = tokensOf(await renew(await expired(tokens)))
+      expect(await setPassword(renewed)).toBe(200)
+      expect((await renew(renewed)).real.status).toBe(401)
+    })
   })
 })

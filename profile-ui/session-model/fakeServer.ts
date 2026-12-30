@@ -1,7 +1,14 @@
 /**
  * The V2 session as `external-rest-api` in front of `control-api` serves it, one row per session.
- * Every route, with every cookie a browser can present and with control-api failing, was compared
- * with the real pair when this was written. No test repeats that comparison.
+ * `control-api/test/profileSessionFakeServer.realPostgres` compares every route of this file, with
+ * the cookies a browser can present and with control-api failing, with the real pair: status, error
+ * code, cookie, whose data `/me` and a sign-in bring, `expiresInSeconds`, and the sessions, passwords
+ * and invitation left behind, on both sides of each time limit.
+ *
+ * Not compared with anything: clocks that disagree (`edgeAhead`), requests that cross each other, a
+ * database that is down, a control-api that never answers, the other fields of the bodies (of an
+ * acceptance, all but `replay`), and more than four cookies on the routes that ignore them, the
+ * sign-in and the reset.
  */
 export const TOKEN_S = 3_600
 export const SKEW_S = 5
