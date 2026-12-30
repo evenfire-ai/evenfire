@@ -13,6 +13,7 @@ import {
   buildContextUpdatePayload,
   contextMutationError,
   isContextVersionUnavailable,
+  unknownMcpServerNames,
 } from './contextMutation'
 
 export type ConnectorAccessState = {
@@ -54,11 +55,13 @@ function contextNamed(
   return name ? contexts.find(context => contextName(context) === name) : undefined
 }
 
+// The PUT replaces the whole spec, so every field this module does not edit (displayName,
+// gfs, and whatever the CRD gains later) must travel back as read or it is erased.
 function contextSpec(context: ContextResource): ContextSpec {
   const name = contextName(context)
   return {
+    ...context.spec,
     contextId: context.spec?.contextId || name,
-    description: context.spec?.description,
     mcpServers: Array.isArray(context.spec?.mcpServers) ? context.spec.mcpServers : [],
     sharedFileSystems: context.spec?.sharedFileSystems ?? [],
   }
@@ -205,7 +208,10 @@ export async function addConnectorToAgentContexts(
     )
   }
 
-  await Promise.all(
+  // Every write is allowed to settle before a failure is reported: the caller reloads
+  // the contexts on failure, and a reload taken while sibling PUTs are still in flight
+  // would show some of them as not applied.
+  const results = await Promise.allSettled(
     (targets as ContextResource[]).map(context => {
       const spec = contextSpec(context)
       return updateContext(
@@ -217,6 +223,14 @@ export async function addConnectorToAgentContexts(
       )
     })
   )
+  const failures = results.filter(
+    (result): result is PromiseRejectedResult => result.status === 'rejected'
+  )
+  // A vanished connector fails every write the same way and needs a reload, so it is
+  // reported ahead of a per-context conflict.
+  const failure =
+    failures.find(result => unknownMcpServerNames(result.reason) !== null) ?? failures[0]
+  if (failure) throw failure.reason
 }
 
 export async function removeConnectorFromAgentContext(

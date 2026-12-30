@@ -28,11 +28,16 @@ usage() {
   cat <<'EOF'
 Usage:
   deploy/scripts/run-control-api-db-migration.sh --overlay <path> [--job-name <name>] [--timeout <duration>]
+  deploy/scripts/run-control-api-db-migration.sh --check-release-floor --overlay <path>
 
 Options:
   --overlay    Kustomize overlay directory (required)
   --job-name   Kubernetes Job name (default: control-api-db-migrate)
   --timeout    kubectl wait timeout (default: canonical 360s; may only be increased)
+  --check-release-floor
+               Only check the overlay's images against the target's release
+               floor: apply nothing and create no Job. Prints the reason code
+               and exits 0 (may apply) or 3 (refused).
 
 Environment:
   CONTEXT      Required target kubectl context
@@ -41,6 +46,14 @@ Environment:
   GITHUB_RUN_ID / MIGRATION_JOB_SUFFIX
                Optional CI-specific suffix appended to the Job name to avoid
                collisions across concurrent deploy runs.
+  CONTROL_API_IMAGE_LABEL_SOURCE
+               Where the release-floor check reads image labels: registry
+               (default, needs crane) or docker (a minikube profile's local
+               builds).
+  CONTROL_API_FLOOR_DB_WAIT_SECONDS
+               Bound on the release-floor check's wait for control-postgres
+               (default: the --timeout value). With a recorded floor the check
+               does not read the database.
 EOF
 }
 
@@ -392,6 +405,7 @@ delete_terminal_job_by_uid() {
 }
 
 OVERLAY=""
+CHECK_RELEASE_FLOOR_ONLY=false
 load_migration_policy
 
 JOB_NAME="${JOB_NAME:-control-api-db-migrate}"
@@ -414,6 +428,10 @@ while [ $# -gt 0 ]; do
     --timeout)
       TIMEOUT="${2:-}"
       shift 2
+      ;;
+    --check-release-floor)
+      CHECK_RELEASE_FLOOR_ONLY=true
+      shift
       ;;
     -h|--help)
       usage
@@ -572,6 +590,56 @@ extract_control_api_image() {
     end
     abort("control-api container image not found in rendered overlay")
   ' "$RENDERED_MANIFEST_FILE"
+}
+
+# Prints the image of control-plane/workflow-recipes, or the gfs-controller
+# image that host-context-controller is told to start. Prints nothing when the
+# rendered overlay does not name it.
+extract_optional_image() {
+  ruby -ryaml -e '
+    service = ARGV.fetch(1)
+    deployment = service == "gfs-controller" ? "host-context-controller" : service
+    docs = []
+    YAML.load_stream(File.read(ARGV[0])) do |doc|
+      next unless doc.is_a?(Hash)
+      if doc["kind"] == "List" && doc["items"].is_a?(Array)
+        doc["items"].each { |item| docs << item if item.is_a?(Hash) }
+      else
+        docs << doc
+      end
+    end
+    target = docs.find do |doc|
+      meta = doc["metadata"] || {}
+      doc["kind"] == "Deployment" && meta["namespace"] == "control-plane" && meta["name"] == deployment
+    end
+    containers = target&.dig("spec", "template", "spec", "containers") || []
+    container = containers.find { |c| c["name"] == deployment } || {}
+    image = if service == "gfs-controller"
+      (container["env"] || []).find { |env| env["name"] == "CONTEXT_MAPPER_GFSC_IMAGE" }&.fetch("value", nil)
+    else
+      container["image"]
+    end
+    puts image if image
+  ' "$RENDERED_MANIFEST_FILE" "$1"
+}
+
+# Without a recorded floor the guard waits for control-postgres before the
+# rollout wait below does, so it gets the same budget unless the caller chose one.
+run_release_floor_guard() {
+  CONTROL_API_FLOOR_DB_WAIT_SECONDS="${CONTROL_API_FLOOR_DB_WAIT_SECONDS:-$TIMEOUT_SECONDS}" \
+    bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
+    --context "$CONTEXT" --namespace control-plane --tooling-dir "$SCRIPT_DIR" \
+    --label-source "${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" \
+    "${RELEASE_IMAGE_ARGS[@]}" "$@"
+}
+
+# Refuses a release that lacks a capability the target already requires.
+check_release_floor() {
+  local reason
+  if ! reason="$(run_release_floor_guard "$@")"; then
+    die "release floor check refused this release: ${reason:-no reason reported}"
+  fi
+  log "Release floor: $reason"
 }
 
 build_job_manifest() {
@@ -1487,6 +1555,21 @@ verify_db_migration_state() {
 }
 
 CONTROL_API_IMAGE="$(extract_control_api_image)"
+RELEASE_IMAGE_ARGS=(--image "control-api=$CONTROL_API_IMAGE")
+for service in workflow-recipes gfs-controller; do
+  service_image="$(extract_optional_image "$service")"
+  if [ -n "$service_image" ]; then
+    RELEASE_IMAGE_ARGS+=(--image "$service=$service_image")
+  else
+    log "The rendered overlay names no $service image; leaving it out of the release floor check"
+  fi
+done
+if [ "$CHECK_RELEASE_FLOOR_ONLY" = true ]; then
+  floor_status=0
+  run_release_floor_guard || floor_status=$?
+  exit "$floor_status"
+fi
+check_release_floor
 log "Applying migration prerequisites from $OVERLAY"
 ensure_postgres_pvc
 extract_prereqs | kctl apply -f -
@@ -1558,4 +1641,5 @@ fi
 log "Migration job completed successfully"
 kctl logs "job/$JOB_NAME" -n control-plane --all-containers=true || true
 verify_db_migration_state
+check_release_floor --record-floor
 log "Runtime role Secrets must contain connection-string before control-api and trace-maintenance rollout"
