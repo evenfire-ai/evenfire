@@ -59,7 +59,6 @@ function verifyUserSessionV2(token: string): AuthClaims | null {
       teamId: '',
       role: 'member',
       exp: payload.exp,
-      sessionContract: 'v2',
       sid: payload.sid,
       jti: payload.jti,
       sv: Number(payload.sv),

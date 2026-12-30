@@ -304,8 +304,8 @@ probe (`[real-pg-preflight] PASS ... packages=2`) checks `control-api` and
 `gfs-controller` for host `vitest` and `pg`. The certification input check
 also verifies dependencies used by tests that import sibling source.
 Several Control API suites import the workflow run processor from `workflow-recipes`.
-Another serves files with the real `workspace-files-controller`, and another compiles
-and starts the writer of `gfs-controller`.
+Two serve files with the real `workspace-files-controller`, and two compile and
+start the writer of `gfs-controller`.
 The Slack integration in `workflow-approval-request-reader` imports the adapter
 from `channel-reader`, which resolves `@slack/web-api` from its own installation.
 Install dependencies in `workflow-recipes`, `workspace-files-controller` and

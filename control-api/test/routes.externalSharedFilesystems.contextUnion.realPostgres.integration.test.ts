@@ -9,26 +9,20 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Express } from 'express'
-import jwt from 'jsonwebtoken'
-import { createPublicKey, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { type Server, createServer } from 'node:http'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { Pool } from 'pg'
 import request from 'supertest'
-import { createApp as createWorkspaceFilesApp } from '../../workspace-files-controller/src/server.js'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
 import { initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { CONTEXTS_OF_USER_SQL } from '../src/services/access/contextAccess.js'
-import { relationshipInstanceId } from '../src/services/access/operationalAccessProjection.js'
 import { WORKFLOW_ACTION_DELEGATION_HEADER } from '../src/services/workflows/workflowAuthorityBindingService.js'
-import { issueActionDelegation } from './fixtures/actionDelegation.js'
+import { issueActionDelegation, readSharedFile } from './fixtures/actionDelegation.js'
 import { type ContextAccessState, referenceContextsOf } from './fixtures/contextAccessModel.js'
 import { seedControlAdmin } from './fixtures/contextAllowlist.js'
 import {
@@ -42,6 +36,7 @@ import {
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
+import { startWorkspaceFiles } from './helpers/workspaceFilesServer.js'
 
 const testDb = vi.hoisted(() => ({
   pool: undefined as import('pg').Pool | undefined,
@@ -134,13 +129,9 @@ const LISTED = {
 describeRealPostgres('SharedFileSystems of every Context the user reaches (real Postgres)', () => {
   const database = `control_api_context_union_${randomUUID().replace(/-/g, '')}`
   const kube = new TemporaryKubernetesApi()
-  const wfcTemplate = config.wfcServiceUrlTemplate
-  /** What control-api asked of the workspace-files-controller, and with which token. */
-  const wfcRequests: Array<{ url: string; claims: Record<string, unknown> }> = []
   let adminPool: Pool
   let dbPool: Pool
-  let wfc: Server
-  let mount: string
+  let wfc: Awaited<ReturnType<typeof startWorkspaceFiles>>
   let operator: string
   let gateway: K8sGateway
   let app: Express
@@ -168,30 +159,7 @@ describeRealPostgres('SharedFileSystems of every Context the user reaches (real 
       status: { phase: 'Ready' },
     })
 
-    mount = await mkdtemp(join(tmpdir(), 'evenfire-wfc-'))
-    await writeFile(join(mount, 'notes.txt'), NOTES)
-    const workspaceFiles = createWorkspaceFilesApp({
-      port: 0,
-      mountPath: mount,
-      sharedFileSystemName: SFS,
-      sharedFileSystemNamespace: config.sharedFilesystemsNamespace,
-      jwtPublicKey: String(
-        createPublicKey(config.rpcJwtPrivateKey).export({ type: 'spki', format: 'pem' })
-      ),
-      jwtIssuer: config.rpcJwtIssuer,
-      jwtAudience: config.wfcJwtAudience,
-      maxUploadBytes: 1_024,
-      maxListEntries: 100,
-      maxPathDepth: 8,
-    })
-    wfc = createServer((req, res) => {
-      const token = String(req.headers.authorization).replace('Bearer ', '')
-      wfcRequests.push({ url: req.url ?? '', claims: jwt.decode(token) as Record<string, unknown> })
-      workspaceFiles(req as never, res as never)
-    })
-    wfc.listen(0, '127.0.0.1')
-    await once(wfc, 'listening')
-    config.wfcServiceUrlTemplate = `http://127.0.0.1:${(wfc.address() as AddressInfo).port}`
+    wfc = await startWorkspaceFiles(SFS, { 'notes.txt': NOTES })
     gateway = gatewayTo(kube)
     app = createApp(gateway)
   }, 120_000)
@@ -202,10 +170,7 @@ describeRealPostgres('SharedFileSystems of every Context the user reaches (real 
 
   afterAll(async () => {
     try {
-      config.wfcServiceUrlTemplate = wfcTemplate
-      wfc?.closeAllConnections()
-      wfc?.close()
-      if (mount) await rm(mount, { recursive: true, force: true })
+      await wfc?.stop()
       await kube.close()
       if (dbPool) await endPoolAndWaitForClients(dbPool)
       testDb.pool = undefined
@@ -318,12 +283,12 @@ describeRealPostgres('SharedFileSystems of every Context the user reaches (real 
         expect(contexts.filter(contextId => union.has(contextId))).toEqual(REACHED)
 
         for (const contextId of contexts) {
-          wfcRequests.length = 0
+          wfc.requests.length = 0
           const listing = await get(sessionToken, contextId, LISTING)
           const download = await get(sessionToken, contextId, DOWNLOAD)
           if (!union.has(contextId)) {
             expect([listing, download]).toEqual([FORBIDDEN, FORBIDDEN])
-            expect(wfcRequests).toEqual([])
+            expect(wfc.requests).toEqual([])
             continue
           }
           expect(listing).toMatchObject({
@@ -334,11 +299,11 @@ describeRealPostgres('SharedFileSystems of every Context the user reaches (real 
             status: 200,
             text: NOTES,
           })
-          expect(wfcRequests.map(({ url }) => url)).toEqual([
+          expect(wfc.requests.map(({ url }) => url)).toEqual([
             '/v1/files?path=.',
             '/v1/files/download?path=notes.txt',
           ])
-          for (const { claims } of wfcRequests) {
+          for (const { claims } of wfc.requests) {
             expect(claims).toMatchObject({
               sub: user.email,
               sharedFileSystem: SFS,
@@ -354,33 +319,22 @@ describeRealPostgres('SharedFileSystems of every Context the user reaches (real 
       const user = await seedUser()
       const [v1, v2] = [await issueV1Session(user, user.teamA), await issueV2Session(user)]
       const contextId = UNION_CONTEXTS.direct
-      const [contexts, shared] = [config.contextsNamespace, config.sharedFilesystemsNamespace]
       const delegation = await issueActionDelegation({
         app,
         gateway,
         session: v2,
-        action: {
-          operationId: 'shared_filesystem.read',
-          resource: { type: 'shared_filesystem', logicalId: `${shared}/${SFS}` },
-          target: {
-            sharedFileSystemNamespace: shared,
-            sharedFileSystemName: SFS,
-            relationshipInstanceId: relationshipInstanceId([
-              'context',
-              `${contexts}/${contextId}`,
-              'sfs',
-              `${shared}/${SFS}`,
-              '/docs',
-            ]),
-            canonicalRelativePath: 'notes.txt',
-          },
-        },
+        action: readSharedFile({
+          contextId,
+          sharedFileSystemName: SFS,
+          mountPath: '/docs',
+          canonicalRelativePath: 'notes.txt',
+        }),
         issuing: actions.issuing,
       })
       // The counter sees the authorizer: issuing and checking the delegation used it.
       expect(actions.authorizations).toBeGreaterThan(0)
       actions.authorizations = 0
-      wfcRequests.length = 0
+      wfc.requests.length = 0
       for (const sessionToken of [v1, v2]) {
         for (const presented of [delegation, '', [delegation, delegation], 'not a delegation']) {
           expect(await get(sessionToken, contextId, DOWNLOAD, presented)).toEqual({
@@ -394,7 +348,7 @@ describeRealPostgres('SharedFileSystems of every Context the user reaches (real 
         )
         expect(await get(sessionToken, contextId, '', delegation)).toEqual(LISTED)
       }
-      expect(wfcRequests).toEqual([])
+      expect(wfc.requests).toEqual([])
       expect(actions.authorizations).toBe(0)
     })
   })

@@ -4,6 +4,7 @@ import type { ActionOperationId, CanonicalActionTarget } from '@clerum/action-co
 import { config } from '../../src/config.js'
 import type { K8sGateway } from '../../src/k8s.js'
 import type { ExternalAuthedRequest } from '../../src/middleware/externalSessionAuth.js'
+import { relationshipInstanceId } from '../../src/services/access/operationalAccessProjection.js'
 import type { CanonicalResourceIdentity } from '../../src/services/access/resourceIdentity.js'
 import { authenticateExternalUserSession } from '../../src/services/auth/externalSessionAuthentication.js'
 import {
@@ -16,6 +17,68 @@ export interface DelegatedAction {
   resource: { type: CanonicalResourceIdentity['type']; logicalId: string }
   target: CanonicalActionTarget
 }
+
+/** The actions that the workflow routes used to ask a delegation for. */
+export const workflowActions = {
+  read: (recipeNamespace: string, recipeName: string): DelegatedAction => ({
+    operationId: 'workflow.read',
+    resource: { type: 'workflow_recipe', logicalId: `${recipeNamespace}/${recipeName}` },
+    target: { recipeNamespace, recipeName },
+  }),
+  trigger: (recipeNamespace: string, recipeName: string): DelegatedAction => ({
+    ...workflowActions.read(recipeNamespace, recipeName),
+    operationId: 'workflow.trigger',
+  }),
+  listArtifacts: (runId: string): DelegatedAction => ({
+    operationId: 'workflow.artifact.list',
+    resource: { type: 'workflow_run', logicalId: runId },
+    target: { runId },
+  }),
+  readArtifact: (runId: string, artifactName: string): DelegatedAction => ({
+    operationId: 'workflow.artifact.read',
+    resource: { type: 'workflow_artifact', logicalId: `${runId}/${artifactName}` },
+    target: { runId, artifactName },
+  }),
+  decide: (approvalId: string, decision: 'approve' | 'deny'): DelegatedAction => ({
+    operationId: 'workflow.approval.decide',
+    resource: { type: 'workflow_approval', logicalId: approvalId },
+    target: { approvalId, decision },
+  }),
+}
+
+/** To read a file of a SharedFileSystem that a Context mounts. */
+export function readSharedFile(input: {
+  contextId: string
+  sharedFileSystemName: string
+  mountPath: string
+  canonicalRelativePath: string
+}): DelegatedAction {
+  const { sharedFileSystemName, canonicalRelativePath } = input
+  const sharedFileSystemNamespace = config.sharedFilesystemsNamespace
+  const logicalId = `${sharedFileSystemNamespace}/${sharedFileSystemName}`
+  return {
+    operationId: 'shared_filesystem.read',
+    resource: { type: 'shared_filesystem', logicalId },
+    target: {
+      sharedFileSystemNamespace,
+      sharedFileSystemName,
+      relationshipInstanceId: relationshipInstanceId([
+        'context',
+        `${config.contextsNamespace}/${input.contextId}`,
+        'sfs',
+        logicalId,
+        input.mountPath,
+      ]),
+      canonicalRelativePath,
+    },
+  }
+}
+
+export const readGfsFile = (resourceId: string): DelegatedAction => ({
+  operationId: 'gfs.read',
+  resource: { type: 'gfs_resource', logicalId: resourceId },
+  target: { drive: 'main', resourceId },
+})
 
 /**
  * A delegation of a V2 session, from the route that issues them, which the check of delegations

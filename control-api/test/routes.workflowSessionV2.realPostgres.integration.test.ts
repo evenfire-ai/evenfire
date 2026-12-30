@@ -36,7 +36,11 @@ import { WorkflowRunBindingResolver } from '../src/services/tracing/workflowRunB
 import { WORKFLOW_ACTION_DELEGATION_HEADER } from '../src/services/workflows/workflowAuthorityBindingService.js'
 import { allowWorkflowRecipeApprovalTeam } from '../src/services/workflows/workflowGrantManagementService.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
-import { type DelegatedAction, issueActionDelegation } from './fixtures/actionDelegation.js'
+import {
+  type DelegatedAction,
+  issueActionDelegation,
+  workflowActions,
+} from './fixtures/actionDelegation.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
 import {
   type TeamUnionUser,
@@ -684,51 +688,24 @@ describeRealPostgres('Workflows of a V2 session (real Postgres)', () => {
       await setWorkflowGrants(NS, gated, [user.userId], operator)
       const approvalId = String((await trigger(session, gated)).body.approvalRequestId)
 
-      const recipe = { type: 'workflow_recipe', logicalId: `${NS}/${name}` } as const
-      const recipeTarget = { recipeNamespace: NS, recipeName: name }
-      const read: DelegatedAction = {
-        operationId: 'workflow.read',
-        resource: recipe,
-        target: recipeTarget,
-      }
       const base = `/workflows/${NS}/${name}`
+      const read = workflowActions.read(NS, name)
       const routes: Array<[string, 'get' | 'post', DelegatedAction, object?]> = [
         [base, 'get', read],
         [`${base}/health`, 'get', read],
         [`${base}/runs`, 'get', read],
-        [
-          `${base}/runs/${runId}/artifacts`,
-          'get',
-          {
-            operationId: 'workflow.artifact.list',
-            resource: { type: 'workflow_run', logicalId: runId },
-            target: { runId },
-          },
-        ],
+        [`${base}/runs/${runId}/artifacts`, 'get', workflowActions.listArtifacts(runId)],
         [
           `${base}/runs/${runId}/artifacts/out.txt/download`,
           'get',
-          {
-            operationId: 'workflow.artifact.read',
-            resource: { type: 'workflow_artifact', logicalId: `${runId}/out.txt` },
-            target: { runId, artifactName: 'out.txt' },
-          },
+          workflowActions.readArtifact(runId, 'out.txt'),
         ],
-        [
-          `${base}/trigger`,
-          'post',
-          { operationId: 'workflow.trigger', resource: recipe, target: recipeTarget },
-          {},
-        ],
+        [`${base}/trigger`, 'post', workflowActions.trigger(NS, name), {}],
         ...(['approve', 'deny'] as const).map(
           (decision): [string, 'post', DelegatedAction, object] => [
             `/workflow-approvals/${approvalId}/decide`,
             'post',
-            {
-              operationId: 'workflow.approval.decide',
-              resource: { type: 'workflow_approval', logicalId: approvalId },
-              target: { approvalId, decision },
-            },
+            workflowActions.decide(approvalId, decision),
             { decision },
           ]
         ),

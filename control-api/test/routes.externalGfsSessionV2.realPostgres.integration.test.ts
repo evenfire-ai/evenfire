@@ -11,21 +11,20 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Express } from 'express'
 import jwt from 'jsonwebtoken'
-import { createHash, createPublicKey, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
-import { initDb, withTransaction } from '../src/db.js'
+import { initDb } from '../src/db.js'
 import { makeHostSubjectId } from '../src/gfs/hostSubject.js'
-import { DbSeedResourceStore, seedRootDirectories } from '../src/gfs/seedResources.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createExternalGfsRouter } from '../src/routes/external/gfs.js'
 import { addMemberToTeam, softDeleteMember } from '../src/services/directory/membership.js'
 import { gfsDesktopOperatorLinkService } from '../src/services/gfsDesktopOperatorLinkService.js'
 import { WORKFLOW_ACTION_DELEGATION_HEADER } from '../src/services/workflows/workflowAuthorityBindingService.js'
-import { issueActionDelegation } from './fixtures/actionDelegation.js'
+import { issueActionDelegation, readGfsFile } from './fixtures/actionDelegation.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
 import {
   type TeamUnionUser,
@@ -34,7 +33,22 @@ import {
   issueV2Session,
   seedTeamUnionUser,
 } from './fixtures/teamUnionUser.js'
-import { startGfscWriter } from './helpers/gfscWriterProcess.js'
+import {
+  ALL_PERMISSIONS,
+  type Answer,
+  CONTENT,
+  type Folder,
+  GIVEN_SQL,
+  type Gfs,
+  type Method,
+  OPERATIONS,
+  WAYS,
+  type Way,
+  comparable,
+  gfsScenes,
+  seen,
+  startGfs,
+} from './helpers/gfsScenes.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
@@ -110,33 +124,6 @@ function databaseUrl(baseUrl: string, database: string): string {
 
 /** Of a V2 session that presents no delegation, a route that still asks for one. */
 const GATE_CODES = ['action_delegation_required', 'invalid_action_delegation']
-const ALL_PERMISSIONS = ['read', 'write', 'delete', 'manage_acl', 'share']
-const CONTENT = 'content'
-const LIMITS = {
-  externalGfsIngressRlPerMin: 100_000,
-  externalGfsIpRlPerMin: 100_000,
-  externalGfsTokenUserRlPerMin: 100_000,
-  externalGfsResourceReadRlPerMin: 100_000,
-  externalGfsProxyReadRlPerMin: 100_000,
-  externalGfsGrantsReadRlPerMin: 100_000,
-  externalGfsSharesReadRlPerMin: 100_000,
-  externalGfsOperationRlPerMin: 100_000,
-  gfsUploadRequestPerMinute: 100_000,
-  gfsUploadIpRequestPerMinute: 100_000,
-}
-
-const GIVEN_SQL = `
-  SELECT 'grant' AS kind, resource_id, subject_type, subject_id, permissions, inherit,
-         granted_by AS author, created_at
-    FROM gfs_grants
-   UNION ALL
-  SELECT 'share', resource_id, subject_type, subject_id, permissions, include_descendants,
-         created_by, created_at
-    FROM gfs_shares`
-
-/** Who a folder is granted to, and with what. */
-const WAYS = ['direct', 'team A', 'team B', 'team A to read', 'the team they left', 'no'] as const
-type Way = (typeof WAYS)[number]
 const DENIED: readonly Way[] = ['the team they left', 'no']
 
 /** The three sessions of V1 that a V2 session is compared with, and it, last. */
@@ -147,29 +134,15 @@ const SESSIONS: Array<(user: TeamUnionUser) => Promise<string>> = [
   issueV2Session,
 ]
 
-type Method = 'get' | 'head' | 'post' | 'put' | 'patch' | 'delete'
-type Answer = { status: number; body: any; text: string; headers: Record<string, string> }
-interface Folder {
-  id: string
-  /** A file, an upload in progress, a grant and a share of the owner, for the user to try. */
-  file: string
-  upload: string
-  grant: string
-  share: string
-}
-
 describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', () => {
   const database = `control_api_gfs_v2_${randomUUID().replace(/-/g, '')}`
   const kube = new TemporaryKubernetesApi()
-  const configured = { ...config }
   let adminPool: Pool
   let dbPool: Pool
-  let gfsc: Awaited<ReturnType<typeof startGfscWriter>>
+  let fs: Gfs
   let operator: string
   let gateway: K8sGateway
   let app: Express
-  let top: string
-  let owner: string
 
   beforeAll(async () => {
     if (!adminUrl) throw new Error('CONTROL_API_REAL_PG_ADMIN_URL is required')
@@ -180,39 +153,16 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
     testDb.pool = dbPool
     await initDb({ connect: () => dbPool.connect() })
     operator = await seedControlAdmin(db())
-    gfsc = await startGfscWriter({
-      connectionString,
-      publicKey: String(
-        createPublicKey(config.rpcJwtPrivateKey).export({ type: 'spki', format: 'pem' })
-      ),
-      audience: config.gfsTokenAudience,
-    })
-    Object.assign(config, LIMITS, {
-      gfscBaseUrl: gfsc.baseUrl,
-      gfscWriteBaseUrl: gfsc.baseUrl,
-      desktopGfsOperatorLinkingEnabled: true,
-    })
+    fs = await startGfs(connectionString, dbPool)
+    config.desktopGfsOperatorLinkingEnabled = true
     await kube.start()
     gateway = gatewayTo(kube)
     app = createApp(gateway)
-
-    const { byPath } = await withTransaction(client =>
-      seedRootDirectories(new DbSeedResourceStore(client), 'main', ['/top'])
-    )
-    top = byPath['/top']!
-    const ownerId = await seedActiveMember(db(), {})
-    owner = await issueV1Session(await userOf(ownerId), null)
-    await dbPool.query(
-      `INSERT INTO gfs_grants (drive, resource_id, subject_type, subject_id, permissions, inherit)
-       VALUES ('main', $1, 'user', $2, $3, TRUE)`,
-      [top, ownerId, ALL_PERMISSIONS]
-    )
   }, 180_000)
 
   afterAll(async () => {
     try {
-      Object.assign(config, configured)
-      await gfsc?.stop()
+      await fs?.stop()
       await kube.close()
       if (dbPool) {
         // The admission of uploads keeps a client for the life of the process: only the loss of
@@ -234,11 +184,6 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
   }, 60_000)
 
   const db = (): DbClient => ({ query: (text, values) => dbPool.query(text, values) })
-
-  async function userOf(userId: string) {
-    const { rows } = await dbPool.query('SELECT email FROM users WHERE id = $1', [userId])
-    return { userId, email: (rows[0] as { email: string }).email }
-  }
 
   // ── requests ─────────────────────────────────────────────────────────────
 
@@ -265,103 +210,25 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
     return { status: response.status, body: response.body, text, headers: response.headers }
   }
 
-  async function done(answer: Promise<Answer>): Promise<any> {
-    const { status, body, text } = await answer
-    if (status >= 300) throw new Error(`the scene could not be prepared: ${status} ${text}`)
-    return body.data ?? body
-  }
-
-  const createFolder = async (session: string, parent: string, name: string): Promise<string> =>
-    (await done(gfs(session, 'post', `/resources/${parent}/children`, { name, kind: 'directory' })))
-      .resourceId
-  const createFile = async (session: string, parent: string, name: string): Promise<string> =>
-    (await done(gfs(session, 'post', `/resources/${parent}/children`, { name, content: CONTENT })))
-      .resourceId
-  const grant = (resourceId: string, subject: object, permissions: string[]) =>
-    done(
-      gfs(owner, 'put', '/grants', {
-        drive: 'main',
-        resourceId,
-        subject,
-        permissions,
-        inherit: true,
-      })
-    )
-  const upload = (target: object, size: number) => ({
-    drive: 'main',
-    ...target,
-    sizeBytes: size,
-    idempotencyKey: randomUUID(),
-  })
-  const creating = (folder: string, name: string, size: number) =>
-    upload({ operation: 'create', parentRid: folder.replace(/-/g, ''), name }, size)
-  const newUpload = (session: string, body: object) =>
-    gfs(session, 'post', '/uploads?drive=main', body)
-  const putPart = (session: string, id: string, number: number, offset: number, bytes: Buffer) =>
-    gfs(session, 'put', `/uploads/${id}/parts/${number}?drive=main`, bytes, {
-      'content-type': 'application/offset+octet-stream',
-      'upload-part-number': String(number),
-      'upload-offset': String(offset),
-      'upload-chunk-length': String(bytes.length),
-      'upload-checksum': `sha256 ${createHash('sha256').update(bytes).digest('base64')}`,
-    })
-  const uploadStep = (session: string, id: string, action: 'pause' | 'resume' | 'complete') =>
-    gfs(session, 'post', `/uploads/${id}/${action}?drive=main`, {})
-  const statusOf = (session: string, id: string, query = '') =>
-    gfs(session, 'get', `/uploads/${id}/status?drive=main${query}`)
-  const download = (session: string, id: string) => gfs(session, 'get', `/proxy/${id}?drive=main`)
-  const uri = (id: string) => encodeURIComponent(`gfs://main/${id}`)
+  const {
+    contentsOf,
+    createFile,
+    createFolder,
+    creating,
+    done,
+    download,
+    folderFor,
+    grant,
+    newUpload,
+    putPart,
+    statusOf,
+    upload,
+    uploadStep,
+    uri,
+    walk,
+  } = gfsScenes(gfs, () => fs)
 
   // ── state ────────────────────────────────────────────────────────────────
-
-  /** A folder of the owner, granted to the user in one way. */
-  async function folderFor(user: TeamUnionUser, way: Way, lane: string): Promise<Folder> {
-    const id = await createFolder(owner, lane, way)
-    const file = await createFile(owner, id, 'seed.txt')
-    const { uploadId } = await done(newUpload(owner, creating(id, 'owner.txt', CONTENT.length)))
-    const subjects: Record<Way, object> = {
-      direct: { type: 'user', id: user.userId },
-      'team A': { type: 'team', id: user.teamA },
-      'team B': { type: 'team', id: user.teamB },
-      'team A to read': { type: 'team', id: user.teamA },
-      'the team they left': { type: 'team', id: user.teamC },
-      no: { type: 'user', id: await seedActiveMember(db(), {}) },
-    }
-    await grant(id, subjects[way], way === 'team A to read' ? ['read'] : ALL_PERMISSIONS)
-    const third = { type: 'user', id: await seedActiveMember(db(), {}) }
-    await grant(file, third, ['read'])
-    await done(
-      gfs(owner, 'post', '/shares', {
-        drive: 'main',
-        resourceId: file,
-        subject: third,
-        permissions: ['read'],
-      })
-    )
-    const only = async (table: 'gfs_grants' | 'gfs_shares') => {
-      const { rows } = await dbPool.query(
-        `SELECT id::text AS id FROM ${table} WHERE resource_id = $1`,
-        [file]
-      )
-      expect(rows).toHaveLength(1)
-      return String((rows[0] as { id: string }).id)
-    }
-    return {
-      id,
-      file,
-      upload: uploadId,
-      grant: await only('gfs_grants'),
-      share: await only('gfs_shares'),
-    }
-  }
-
-  /** What differs between two runs of the same steps: ids, dates and the folder of each session. */
-  const comparable = (text: string) =>
-    text
-      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<id>')
-      .replace(/[0-9a-f]{32}(?![0-9a-f])/g, '<rid>')
-      .replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '<date>')
-      .replace(/lane-[0-9a-f]{8}/g, '<lane>')
 
   /** Runs `steps` once per session of a user, each in a folder of its own, and compares. */
   async function inEverySession<T>(
@@ -370,7 +237,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
   ): Promise<T> {
     const seen: T[] = []
     for (const issue of SESSIONS) {
-      const lane = await createFolder(owner, top, `lane-${randomUUID().slice(0, 8)}`)
+      const lane = await createFolder(fs.owner, fs.top, `lane-${randomUUID().slice(0, 8)}`)
       seen.push(await steps(await issue(user), lane))
     }
     const [first, ...others] = seen
@@ -378,49 +245,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
     return first!
   }
 
-  /** The state of an upload travels in headers, all there is in the answer to a HEAD. */
-  const seen = ({ status, text, headers }: Answer) => ({
-    status,
-    text: comparable(text),
-    upload: Object.fromEntries(
-      Object.entries(headers)
-        .filter(([name]) => name.startsWith('upload-'))
-        .map(([name, value]) => [name, comparable(value)])
-    ),
-  })
-
   // ── every operation ──────────────────────────────────────────────────────
-
-  /**
-   * What each operation answers in a folder that the user may do everything in, in one they may
-   * read, and in one they do not reach.
-   */
-  const OPERATIONS: Record<string, [all: number, toRead: number, denied: number]> = {
-    'GET /capabilities': [200, 200, 200],
-    'GET /resources': [200, 200, 200],
-    'GET /resolve': [200, 200, 403],
-    'GET /resources/:id/children': [200, 200, 403],
-    'GET /resources/:id/affordances': [200, 200, 200],
-    'GET /proxy/:rid': [200, 200, 403],
-    'POST /resources/:id/children': [201, 403, 403],
-    'PUT /resources/:id/content': [200, 403, 403],
-    'PATCH /resources/:id': [200, 403, 403],
-    'GET /grants': [200, 403, 403],
-    'PUT /grants': [200, 403, 403],
-    'DELETE /grants/:id': [200, 403, 403],
-    'GET /shares': [200, 403, 403],
-    'POST /shares': [200, 403, 403],
-    'DELETE /shares/:id': [200, 403, 403],
-    'POST /uploads': [201, 403, 403],
-    'HEAD /uploads/:id': [204, 404, 404],
-    'GET /uploads/:id/status': [200, 404, 404],
-    'POST /uploads/:id/pause': [200, 404, 404],
-    'POST /uploads/:id/resume': [200, 404, 404],
-    'PUT /uploads/:id/parts/:part': [204, 404, 404],
-    'POST /uploads/:id/complete': [201, 404, 404],
-    'DELETE /uploads/:id': [204, 404, 404],
-    'DELETE /resources/:id': [200, 403, 403],
-  }
 
   it('the operations tried are the ones the router has, besides the token', () => {
     const stack = (createExternalGfsRouter() as unknown as { stack: any[] }).stack
@@ -433,103 +258,6 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
       )
     expect(routes.sort()).toEqual([...Object.keys(OPERATIONS), 'POST /token'].sort())
   })
-
-  /** Every operation once, on a folder and what the owner left in it. */
-  async function walk(session: string, folder: Folder, grantee: string) {
-    const answers: Record<string, ReturnType<typeof seen>> = {}
-    const step = async (operation: string, answer: Promise<Answer>) => {
-      const got = await answer
-      answers[operation] = seen(got)
-      return got
-    }
-    const to = (method: Method, path: string, body?: object) => gfs(session, method, path, body)
-    const { id, file } = folder
-    const subject = { type: 'user', id: grantee }
-
-    await step('GET /capabilities', to('get', '/capabilities'))
-    const list = await to('get', '/resources?drive=main&limit=200')
-    const listed = list.body.data.items.filter((item: any) => item.resourceId === id)
-    answers['GET /resources'] = {
-      status: list.status,
-      text: JSON.stringify(listed.map((item: any) => [item.name, [...item.permissions].sort()])),
-      upload: {},
-    }
-    await step('GET /resolve', to('get', `/resolve?uri=${uri(id)}`))
-    await step('GET /resources/:id/children', to('get', `/resources/${id}/children?drive=main`))
-    await step('GET /resources/:id/affordances', to('get', `/resources/${id}/affordances`))
-    await step('GET /proxy/:rid', download(session, file))
-    const made = await step(
-      'POST /resources/:id/children',
-      to('post', `/resources/${id}/children`, { name: 'new.txt', content: CONTENT })
-    )
-    const mine: string = made.body.data?.resourceId ?? file
-    await step(
-      'PUT /resources/:id/content',
-      to('put', `/resources/${mine}/content`, {
-        content: 'changed',
-        ifMatch: made.body.data?.version,
-      })
-    )
-    await step(
-      'PATCH /resources/:id',
-      to('patch', `/resources/${mine}`, { newName: 'renamed.txt' })
-    )
-    await step('GET /grants', to('get', `/grants?drive=main&resourceId=${file}`))
-    await step(
-      'PUT /grants',
-      to('put', '/grants', { drive: 'main', resourceId: id, subject, permissions: ['read'] })
-    )
-    await step('DELETE /grants/:id', to('delete', `/grants/${folder.grant}`))
-    await step('GET /shares', to('get', `/shares?drive=main&resourceId=${file}`))
-    await step(
-      'POST /shares',
-      to('post', '/shares', { drive: 'main', resourceId: id, subject, permissions: ['read'] })
-    )
-    await step('DELETE /shares/:id', to('delete', `/shares/${folder.share}`))
-
-    const bytes = Buffer.from(CONTENT)
-    const created = await step(
-      'POST /uploads',
-      newUpload(session, creating(id, 'uploaded.txt', bytes.length))
-    )
-    // Without an upload of their own, the user tries the one of the owner.
-    const uploading: string = created.body.data?.uploadId ?? folder.upload
-    await step('HEAD /uploads/:id', to('head', `/uploads/${uploading}?drive=main`))
-    await step('GET /uploads/:id/status', statusOf(session, uploading))
-    await step('POST /uploads/:id/pause', uploadStep(session, uploading, 'pause'))
-    await step('POST /uploads/:id/resume', uploadStep(session, uploading, 'resume'))
-    await step('PUT /uploads/:id/parts/:part', putPart(session, uploading, 0, 0, bytes))
-    const completed = await step(
-      'POST /uploads/:id/complete',
-      uploadStep(session, uploading, 'complete')
-    )
-    const second = await newUpload(session, creating(id, 'cancelled.txt', bytes.length))
-    await step(
-      'DELETE /uploads/:id',
-      to('delete', `/uploads/${second.body.data?.uploadId ?? folder.upload}?drive=main`)
-    )
-    await step('DELETE /resources/:id', to('delete', `/resources/${mine}`))
-
-    const result = completed.body.data?.resultResourceId
-    return {
-      answers,
-      uploaded: result ? (await download(session, result)).text : null,
-      left: comparable(await contentsOf(id)),
-    }
-  }
-
-  /** What is left of a folder: its files, grants and shares. */
-  async function contentsOf(folder: string): Promise<string> {
-    const { rows } = await dbPool.query(
-      `SELECT r.name, r.version, r.deleted_at IS NOT NULL AS deleted, given.*
-         FROM gfs_resources r
-         LEFT JOIN LATERAL (${GIVEN_SQL}) given ON given.resource_id = r.resource_id
-        WHERE r.resource_id = $1 OR r.parent_resource_id = $1
-        ORDER BY r.name, r.version, given.kind, given.created_at`,
-      [folder]
-    )
-    return JSON.stringify(rows)
-  }
 
   /** What `subjectId` was given on a resource. */
   async function givenTo(subjectId: string, resourceId: string) {
@@ -617,7 +345,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
     let sent: Array<Record<string, unknown>> = []
     const send = globalThis.fetch
     const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
-      if (String(input).startsWith(gfsc.baseUrl)) {
+      if (String(input).startsWith(fs.baseUrl)) {
         const token = new Headers(init?.headers).get('authorization')!.replace('Bearer ', '')
         sent.push(jwt.decode(token) as Record<string, unknown>)
       }
@@ -662,7 +390,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
     const user = await seedTeamUnionUser(db(), operator)
     const pages = await inEverySession(user, async (session, lane) => {
       const folder = await folderFor(user, 'team B', lane)
-      for (const name of ['a.txt', 'b.txt', 'c.txt']) await createFile(owner, folder.id, name)
+      for (const name of ['a.txt', 'b.txt', 'c.txt']) await createFile(fs.owner, folder.id, name)
       const namesOf = async (path: string) => {
         const found: string[][] = []
         let cursor: string | null = null
@@ -893,7 +621,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
     it('is refused to any session that presents a delegation, even a valid one', async () => {
       const user = await seedTeamUnionUser(db(), operator)
       const [v1, v2] = [await issueV1Session(user, user.teamA), await issueV2Session(user)]
-      const lane = await createFolder(owner, top, `lane-${randomUUID().slice(0, 8)}`)
+      const lane = await createFolder(fs.owner, fs.top, `lane-${randomUUID().slice(0, 8)}`)
       const { file } = await folderFor(user, 'direct', lane)
       // Delegations look at the grants of the file itself.
       await grant(file, { type: 'user', id: user.userId }, ['read'])
@@ -902,11 +630,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
         app,
         gateway,
         session: v2,
-        action: {
-          operationId: 'gfs.read',
-          resource: { type: 'gfs_resource', logicalId: file },
-          target,
-        },
+        action: readGfsFile(file),
         issuing: actions.issuing,
       })
       // The counter sees the authorizer: issuing and checking the delegation used it.
@@ -927,7 +651,7 @@ describeRealPostgres('GFS of a V2 session (real Postgres and gfs-controller)', (
 
     it('the other operations ignore a delegation', async () => {
       const user = await seedTeamUnionUser(db(), operator)
-      const lane = await createFolder(owner, top, `lane-${randomUUID().slice(0, 8)}`)
+      const lane = await createFolder(fs.owner, fs.top, `lane-${randomUUID().slice(0, 8)}`)
       const { id } = await folderFor(user, 'team A', lane)
       actions.authorizations = 0
       for (const issue of SESSIONS) {
