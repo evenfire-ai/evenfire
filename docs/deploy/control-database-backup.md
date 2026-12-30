@@ -135,6 +135,15 @@ volume**. Verify the backup first. A restored backup does not lower the
 [release floor](production.md#install-order): run a release that the floor still
 allows.
 
+**This is not a way back to the previous release.** Migrations only go forward, and
+nothing undoes them. After an upgrade has migrated the database, going back to the
+previous release means that its older images run on the newer schema. That is
+supported only where the [upgrade notes](releases-and-upgrades.md#upgrade-notes) of the
+newer release describe a rollback, and never below a recorded release floor. Restoring
+the backup from before the upgrade, to run the previous release on it, is not
+supported: step 4 migrates the restored database to the release that is deployed.
+Repair the newer release instead, or restore the backup under it.
+
 Run every block from the root of the checkout of the release that is deployed:
 later steps use its scripts. Step 2 writes `control-postgres-claim.json` into that
 directory. It holds no secret; do not commit it.
