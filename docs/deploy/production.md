@@ -92,11 +92,119 @@ in-cluster Deployment:
   and [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) run
   `psql` through `kubectl exec` into `deployment/control-postgres`. With an
   external database you run the equivalent role SQL yourself.
+- `run-control-api-db-migration.sh` migrates only that Deployment too. See
+  [Migrate an external database](#migrate-an-external-database).
+- The [release floor check](#install-order) reads only that Deployment too. With
+  an external database and no recorded floor it answers `floor_not_crossed`,
+  even for a release that is older than the schema. Do not deploy such a release.
 - The GFS NetworkPolicies HCC generates select the Postgres pod by label
   (`app: control-postgres`, `CONTEXT_MAPPER_GFS_POSTGRES_APP_LABEL`).
 - `control-api-config` in base also carries a default DSN with the
   `postgres:postgres` credentials. The Secret-sourced env var above takes
   precedence, but do not leave the default credentials in place.
+
+### Migrate an external database
+
+[`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
+always connects to the in-cluster `control-postgres`, whatever your overlay says.
+With an external database run it only with `--check-release-floor`, which migrates
+nothing. Without that option it fails, or it migrates a database that no service
+uses and records the release floor for it.
+
+What its Job runs is `node dist/migrate.js`, in the control-api image of the release
+that you deploy. Run that yourself, once in a first install and once in every
+upgrade. It reads from its environment how to connect:
+
+| Variable                                                                             | Value                                                                                                      |
+| ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| `CONTROL_API_PG_CONNECTION_STRING`                                                   | The connection string of the owner of the database. If it is set, the others are not read                  |
+| `CONTROL_API_MIGRATION_PG_HOST`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The same in parts. All four are required then. Connection options, such as TLS, need the connection string |
+| `CONTROL_API_MIGRATION_PG_PORT`                                                      | With the parts, the port. `5432` if it is not set                                                          |
+
+The owner also has to be a superuser of that server: the migrations create the logins
+of the services and take the superuser right from them, which PostgreSQL allows only a
+superuser to do. The right to create roles is not enough: PostgreSQL 16 then refuses
+with `permission denied to alter role`, and the log says `Database migration failed`.
+
+The command needs all other settings of control-api too, so make a Job from your
+overlay:
+
+1. Write the connection string of the owner into a file that is not in a git
+   checkout, and nothing else. Store it in the cluster:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane create secret generic control-api-postgres-owner \
+     --from-file=connection-string='<file>'
+   ```
+
+2. Create the Job, in two blocks that you paste into the same shell. The first one
+   reads the settings of control-api from your overlay. It creates nothing:
+
+   ```bash
+   unset JOB_API
+   JOB_API=$(kubectl kustomize '<your-overlay>' |
+     ruby -ryaml -rjson -e 'YAML.load_stream(STDIN.read) { |doc| puts JSON.generate(doc) if doc }' |
+     jq -se --arg kctx "${KCTX:?}" '[.[] | select(.kind == "Deployment"
+         and .metadata.namespace == "control-plane" and .metadata.name == "control-api")][0]
+       .spec.template.spec as $pod
+       | $pod.containers[] | select(.name == "control-api") | {
+         kctx: $kctx,
+         pod: ($pod | {serviceAccountName, imagePullSecrets, nodeSelector, affinity, tolerations,
+           topologySpreadConstraints, priorityClassName, securityContext}),
+         container: {image, imagePullPolicy, envFrom, resources, securityContext,
+           env: [.env[] | select(.name != "CONTROL_API_PG_CONNECTION_STRING"
+             and .name != "CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE")]}
+       }') && echo 'Read. Now create the Job.'
+   ```
+
+   Go on only if it says `Read. Now create the Job.` The Job has the label of
+   control-api, so the network rules that let control-api reach your database count
+   for it too:
+
+   ```bash
+   printf '%s' "${JOB_API:?paste the block above first}" |
+     jq --arg kctx "${KCTX:?}" 'if .kctx != $kctx then
+         error("KCTX has changed, paste the block above again") else . end | {
+         apiVersion: "batch/v1", kind: "Job",
+         metadata: {name: "control-api-external-db-migrate", namespace: "control-plane"},
+         spec: {backoffLimit: 2, activeDeadlineSeconds: 300, template: {
+           metadata: {labels: {app: "control-api", "clerum.io/component": "control-api-db-migrate"}},
+           spec: (.pod + {restartPolicy: "Never", containers: [.container + {
+             name: "migrate", command: ["node", "dist/migrate.js"],
+             env: (.container.env + [{
+               name: "CONTROL_API_PG_CONNECTION_STRING",
+               valueFrom: {secretKeyRef: {name: "control-api-postgres-owner", key: "connection-string"}}
+             }])
+           }]})
+         }}
+       } | del(.. | nulls)' |
+     kubectl --context "${KCTX:?}" create -f - && unset JOB_API
+   ```
+
+   When it stops, it creates nothing, and kubectl adds `no objects passed to create`.
+
+3. Wait for it, and read its log:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane wait --for=condition=complete \
+     --timeout=360s job/control-api-external-db-migrate
+   kubectl --context "${KCTX:?}" -n control-plane logs job/control-api-external-db-migrate
+   ```
+
+   Go on only if the log says `Database migration complete`. Otherwise solve the
+   error that it names, delete the Job, and paste both blocks again. A second run on a
+   migrated database changes nothing.
+
+4. Delete the Job, the Secret and your file. The last two hold the password of the
+   owner:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane delete \
+     job/control-api-external-db-migrate secret/control-api-postgres-owner
+   ```
+
+5. [Record the release floor by hand](identity-migration.md#record-the-release-floor-for-an-external-database).
+   In an upgrade, apply your overlay only after that.
 
 ### Serve with the restricted logins
 
@@ -150,26 +258,24 @@ Postgres about the login. It changes nothing. It prints role names, `true` or
 for app in control-api workflow-recipes; do
   echo "$app"
   kubectl --context "${KCTX:?set it first}" -n control-plane exec "deployment/$app" -c "$app" -- node -e '
-    process.env.LOG_LEVEL = "silent"
-    const finish = (error, row) => {
-      console.log(JSON.stringify(row || { error: (error && error.code) || "no code" }))
-      process.exit()
-    }
-    process.on("uncaughtException", error => finish(error))
-    const db = require("./dist/db")
-    const settings = db.pool
-      ? db.pool.options
-      : db.createPoolConfig(require("./dist/config").loadConfig().db)
-    const client = new (require("pg").Client)(settings)
-    client.on("error", finish)
-    client.connect()
-      .then(() => client.query(
-        `SELECT session_user, current_user, bool_or(r.rolsuper) AS superuser,
-                bool_or(pg_has_role(r.oid, t.relowner, $1)) AS owner_rights
-           FROM pg_roles r LEFT JOIN pg_class t ON t.oid = to_regclass($2)
-          WHERE r.rolname IN (session_user, current_user)`,
-        ["MEMBER", "public.users"]))
-      .then(result => finish(null, result.rows[0]))'
+  process.env.LOG_LEVEL = "silent"
+  const finish = (error, row) => {
+    console.log(JSON.stringify(row || { error: error?.code || "no code" }))
+    process.exit()
+  }
+  process.on("uncaughtException", error => finish(error))
+  const db = require("./dist/db")
+  const client = new (require("pg").Client)(db.pool
+    ? db.pool.options
+    : db.createPoolConfig(require("./dist/config").loadConfig().db))
+  client.on("error", finish)
+  client.connect().then(() => client.query(
+    `SELECT session_user, current_user, bool_or(r.rolsuper) AS superuser,
+      bool_or(pg_has_role(r.oid, t.relowner, $1)) AS owner_rights
+    FROM pg_roles r LEFT JOIN pg_class t ON t.oid = to_regclass($2)
+    WHERE r.rolname IN (session_user, current_user)`,
+    ["MEMBER", "public.users"]
+  )).then(result => finish(null, result.rows[0]))'
 done
 ```
 
@@ -212,14 +318,14 @@ services use. The two scripts of [install step 5](#install-order) work only on
 the in-cluster `control-postgres`. Used with an external database, they can
 leave the services on an empty one.
 
-1. Ask each Secret whether it points to the in-cluster database. This prints
-   only `1` or `0`:
+1. Ask each Secret whether it points to the in-cluster database. Under the name
+   of each, this prints only `1` or `0`:
 
    ```bash
    {
      : "${KCTX:?set it first}"
      for secret in control-api-postgres-runtime workflow-recipes-postgres-runtime trace-maintenance-postgres-runtime; do
-       echo "$secret"
+       echo "$secret in $KCTX"
        kubectl --context "$KCTX" -n control-plane get secret "$secret" -o jsonpath='{.data.connection-string}' |
          base64 -d | grep -Ec '@control-postgres\.control-plane\.svc\.cluster\.local:5432/profiles$'
      done
@@ -981,9 +1087,18 @@ kubectl --context "${KCTX:?set it first}" cluster-info
      [LLM providers (operator guide)](llm-providers.md).
 
 4. **Check the release floor, then apply your overlay**, with the ghcr
-   component pinned to one release tag. Run the check before every apply,
-   the first install and each upgrade, from the checkout of the release you
-   are about to apply. On an upgrade, run it before you apply the CRDs too:
+   component pinned to one release tag. This is the order of a first install.
+   **For an upgrade, run step 5 between the check and the apply**: check the
+   floor, apply the CRDs, run the migration script, then apply the overlay.
+   control-api does not start on a database that lacks one of its migrations, and
+   its Deployment stops the old pod before it starts the new one. If you apply the
+   overlay first, control-api is down until the migration script has run. With an
+   external database, [your own migration Job](#migrate-an-external-database) takes
+   the place of the script.
+
+   Run the check before every apply, the first install and each upgrade, from the
+   checkout of the release you are about to apply. On an upgrade, run it before you
+   apply the CRDs too:
 
    ```bash
    CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" bash deploy/scripts/run-control-api-db-migration.sh \
@@ -1000,9 +1115,11 @@ kubectl --context "${KCTX:?set it first}" cluster-info
 
    The check needs `kubectl`, `ruby` and
    [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane),
-   with read access to your image registry. `crane` is called only when a floor
-   is recorded, or the database already has the new schema or cannot be read. The
-   check prints one reason code:
+   with read access to your image registry. Have `crane` ready from this release
+   on, also for the first install and the first upgrade: the check itself calls it
+   only when a floor is recorded, or the database already has the new schema or
+   cannot be read, but recording the floor after the migration (step 5) always
+   reads the image labels. The check prints one reason code:
 
    | Code                            | Exit | Meaning                                                                                                       |
    | ------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------- |
@@ -1012,12 +1129,21 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    | `pin_missing`                   | 3    | The floor names a service whose image your overlay does not name.                                             |
    | `pin_unreadable`                | 3    | An image label or the capability file of the checkout could not be read. The error above the code says which. |
    | `target_unreadable`             | 3    | The floor, or the database that decides without one, could not be read. The error above the code says which.  |
+   | `floor_not_recorded`            | 3    | Only from step 5: the migration is applied, but the floor could not be written.                               |
 
    A recorded floor decides without the database. Without one, a database that
    cannot be read does not stop a release that has the new schema, because that
    release may be what repairs it: the code is `eligible`, with a WARNING. Any
    other release is refused with `target_unreadable`: bring the database back
-   first, then check again.
+   first, then check again. An [external database](#database) is not read at all.
+
+   Only the scripts of the release with the migration
+   [`0174_identity_migration_foundation`](releases-and-upgrades.md#identity-migration-schema)
+   and later ones check. The scripts up to v0.14.0 do not, and nothing refuses a
+   `kubectl apply -k`. To find out whether you may still deploy an older release, do
+   not use the scripts of that older release. Run the check from a checkout of the
+   release with this migration, or a later one, with the overlay that names the older
+   images.
 
    **Going back to a release below a recorded floor is not supported.** The
    floor is the ConfigMap `control-api-release-floor` in `control-plane`. Do not
@@ -1035,13 +1161,19 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    ```
 
    If you do not have it, delete the ConfigMap. The check then asks the database, and
-   step 5 records the floor again when the release has the new schema:
+   step 5 records the floor again when the release has the new schema. With an external
+   database, [record it by hand](identity-migration.md#record-the-release-floor-for-an-external-database)
+   instead:
 
    ```bash
    kubectl --context "${KCTX:?set it first}" -n control-plane delete configmap control-api-release-floor
    ```
 
-5. **Database migrations and roles.** Run
+5. **Database migrations and roles.** On a first install this comes after the
+   overlay, in an upgrade before it (see step 4). With an external database, run
+   none of the scripts of this step that work on `control-postgres`:
+   [migrate it yourself](#migrate-an-external-database), and set the
+   [logins](#serve-with-the-restricted-logins) yourself. Otherwise run
    [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
    `--overlay <your-overlay>`, then
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
@@ -1052,7 +1184,21 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    The migration script runs the same release-floor check itself, and records
    the floor after a verified migration. If the database cannot be read at that
    moment, the run fails with `target_unreadable`: bring it back and run the
-   script again.
+   script again. If an image label cannot be read, for example because `crane` is
+   missing or may not read your image registry, the run fails with
+   `pin_unreadable`. The new schema is applied then, but the floor is not
+   recorded: install `crane` or give it read access, and run the script again. If
+   the floor cannot be written, for example because your account
+   may not create a ConfigMap in `control-plane`, the run fails with
+   `floor_not_recorded`: fix that and run the script again. Until a run records
+   the floor, the check has only the in-cluster database to tell it that a
+   release is too old.
+   An upgrade needs the two scripts for database logins,
+   `provision-control-api-runtime-roles.sh` and, with the Global File System,
+   `provision-gfs-db.sh`, only if a login is missing or a release note asks for them.
+   They run after the migration and before the overlay. A login is missing if the
+   Secret of a service, as in [Database](#database), has no connection string. Both
+   scripts keep a login that works, so they can also run in every upgrade.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).
@@ -1111,7 +1257,8 @@ must send both a non-empty `reason` and an `Idempotency-Key`.
 
 [Back up Postgres and verify the backup](control-database-backup.md), run the
 release-floor check of [install step 4](#install-order) from the new checkout,
-apply the CRDs from it, then roll out every image from the same release tag.
+apply the CRDs from it, run the migration script of step 5, then roll out every
+image from the same release tag.
 The check comes before the CRDs, because a refused release must not leave its
 older CRDs under the newer pods that keep running. The full order and the feature-specific
 runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):

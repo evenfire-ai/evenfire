@@ -442,8 +442,32 @@ Read the notes for every release you skip over, not only the target release.
    [`charts/clerum-crds/crds/host.yaml`](../../charts/clerum-crds/crds/host.yaml)
    mark these fields. See also the [CRD reference](../crds/README.md).
 
-4. **Then roll out the images** for the new release, all from the same tag.
-   Before you do, check the feature-specific notes below for an order that
+4. **Run the migration script, then roll out the images** for the new release,
+   all from the same tag:
+
+   ```bash
+   CONTEXT="${KCTX:?set it as in step 2}" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/run-control-api-db-migration.sh --overlay '<your-overlay>' &&
+     kubectl --context "$KCTX" apply -k '<your-overlay>'
+   ```
+
+   Apply the overlay only after the script has succeeded. The new control-api
+   does not start before its migrations have run, and the old one is stopped
+   first: with the overlay first, control-api is down until the script has run.
+   A first install has the [other order](production.md#install-order).
+
+   With an external database, do not run the script, because it migrates only the
+   in-cluster `control-postgres`. [Migrate the database
+   yourself](production.md#migrate-an-external-database), record the release floor,
+   and then apply the overlay.
+
+   An upgrade needs the two scripts for database logins,
+   `provision-control-api-runtime-roles.sh` and, with the Global File System,
+   `provision-gfs-db.sh`, only if a login is missing or a release note asks for them.
+   They run after the migration and before the overlay. See
+   [install step 5](production.md#install-order).
+
+   Before you do this, check the feature-specific notes below for an order that
    replaces this step. The [user access foundation
    upgrade](user-access-foundation-upgrade.md) is one: it runs the migration
    Job, then External REST and Profile UI, and only then control-api.
@@ -457,6 +481,7 @@ Read the notes for every release you skip over, not only the target release.
    it rolls first, runs already in progress continue, and new runs stay
    `Pending` and are retried on each run poll until the migrations are
    applied.
+
 5. **Follow any feature-specific runbook** below.
 
 ### v0.13.0
@@ -534,6 +559,7 @@ sign-in screen offers **Continue with** only then. See
 | [Session catalog rollout](#session-catalog-rollout)                                      | You upgrade to the release with the cross-agent session list (All sessions in the Desktop App). Add the title key to `control-api-secrets`, roll control-api, mcp-host and host-context-controller, restart `nginx-workflow-approval-gateway`, run `rebuild-session-catalog.sh --all`, and only then ship the Desktop App.                                                                                                                                                                                  |
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
+| [Identity migration schema](#identity-migration-schema)                                  | You upgrade to the release with the migration `0174_identity_migration_foundation`. After it, do not deploy a release without `identity-foundation` (only the scripts of this release and later ones refuse it, and with an external database only once you record the floor), and the GFS credential scripts have to come from this release or a later one.                                                                                                                                                |
 | [Restricted database logins](production.md#serve-with-the-restricted-logins)             | control-api or workflow-recipes logs `serving_role_is_owner` after the upgrade, or your overlay sets `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE`. With the flag on, a service that still connects as the Postgres owner does not start.                                                                                                                                                                                                                                                                        |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
@@ -2097,6 +2123,47 @@ versions. What is missing until each one is deployed:
 If you roll control-api back after the migration, the stored messages stay in
 the database, and the expired ones are deleted only when this release runs
 again.
+
+### Identity migration schema
+
+The control-api migration `0174_identity_migration_foundation` adds two columns
+to `users` and two empty tables, `identity_migration_plans` and
+`identity_migration_journal`. No sign-in, permission or page uses them, and
+every existing user stays a member.
+
+- **The scripts of this release and later ones refuse an older release
+  afterwards.** This is the first release whose schema sets the
+  [release floor](production.md#install-order). Once the migration script has
+  recorded it, the check answers `release_below_floor` for a release without the
+  capability `identity-foundation`. The scripts up to v0.14.0 do not check
+  anything, and nothing refuses a `kubectl apply -k`. So never deploy an older
+  release after this migration, and run the check from a checkout of this release
+  or a later one.
+- **With an external database, no older release is refused until you record the
+  floor.** The check reads only the in-cluster `control-postgres`, and answers
+  `floor_not_crossed` as long as no floor is recorded.
+  [Record it by hand](identity-migration.md#record-the-release-floor-for-an-external-database).
+- **Only if you will [attest](identity-migration.md) later, and want to say that you
+  have checked the previous release with the new schema:** you can do that only
+  during the upgrade. After the migration, and before you deploy the new images,
+  sign in to Control UI and open the list of members. Write down the release, the
+  time and the result. Nobody has to: the attestation also takes the reason why it
+  was not checked. The
+  [notes of the release](https://github.com/evenfire-ai/evenfire/releases) name the
+  earlier release that was tested like this, if there was such a test.
+- **If you run `provision-gfs-db.sh` after the migration, take the one from this
+  release or a later one.** The two Global File System roles can read the two new
+  columns, and the script of an earlier release refuses roles that read more columns
+  than it knows. The script of this release works before and after the migration.
+- **The migration needs an exclusive lock on `users`** for a moment. The previous
+  control-api can keep serving. While the migration waits for a long transaction
+  on `users`, new requests that use the table wait too, for at most 10 seconds
+  per attempt. After three attempts it fails and has changed nothing. The
+  migration Job then starts again by itself; if the Job fails too, run the
+  migration script again.
+- **Nothing else has to be done now.** A later release moves administrators into
+  the member accounts. How to prepare for it is in
+  [Identity migration: evidence and attestation](identity-migration.md).
 
 ### Google ID token sign-in removed
 
