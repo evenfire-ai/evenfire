@@ -25,6 +25,18 @@ fail() {
   exit 1
 }
 pass() { printf 'PASS: %s\n' "$*"; }
+# For the stubs. $STATE/signal-at holds a signal and a part of a call. When that call
+# comes, every process of the run gets the signal, as from a terminal, and the call
+# does nothing.
+signal_at() {
+  local signal call
+  [ -e "$FLOOR_STATE/signal-at" ] || return 0
+  read -r signal call <"$FLOOR_STATE/signal-at"
+  [[ "$1" == *"$call"* ]] || return 0
+  rm "$FLOOR_STATE/signal-at"
+  kill "-$signal" 0
+}
+export -f signal_at
 
 cat >"$BIN/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -33,6 +45,7 @@ S="${FLOOR_STATE:?}"
 if [[ "${1:-}" == --context=* ]]; then shift; fi
 args="$*"
 printf 'kubectl %s\n' "$args" >>"$S/calls.log"
+signal_at "kubectl $args"
 case "$args" in
   'get configmap control-api-release-floor '*)
     [ ! -e "$S/floor-error" ] || { echo 'Error from server (Forbidden): configmaps is forbidden' >&2; exit 1; }
@@ -156,7 +169,7 @@ cat >"$BIN/docker" <<'STUB'
 set -euo pipefail
 S="${FLOOR_STATE:?}"
 printf 'docker[%s] %s\n' "${DOCKER_HOST:-host}" "$*" >>"$S/calls.log"
-[ ! -e "$S/ctrl-c" ] || { rm "$S/ctrl-c"; kill -INT 0; } # as a terminal does, to every process of the run
+signal_at "docker $*"
 ref="${!#}"
 file="$S/daemon/$(printf '%s' "$ref" | tr '/:' '__')"
 [ -e "$file" ] || { echo "Error: No such image: $ref" >&2; exit 1; }
@@ -1303,9 +1316,9 @@ image_config identity-foundation >"$STATE/built"
 pre_gate capable
 [ "$RC" = 0 ] && running 1 2 || fail "a good run does not start what an unchecked run stopped"
 
-profile; write_floor control-api:identity-foundation; : >"$STATE/ctrl-c"
+profile; write_floor control-api:identity-foundation; echo INT docker >"$STATE/signal-at"
 pre_gate capable
-[ ! -e "$STATE/ctrl-c" ] || fail "the second check was not interrupted"
+[ ! -e "$STATE/signal-at" ] || fail "the second check was not interrupted"
 unchecked_after_the_build "an interruption during the second check"
 image_config identity-foundation >"$STATE/built"
 pre_gate capable
@@ -1321,6 +1334,37 @@ profile; : >"$STATE/rollout-error"; : >"$STATE/no-services"
 pre_gate old
 [ "$RC" != 0 ] && ! grep -q 'STOPPED' "$TMP/stderr" || fail "a service that does not exist is reported as stopped"
 pass "a_build_that_no_check_has_judged_is_not_started"
+
+# The counts are noted before anything is stopped, so a run that is killed leaves
+# them, and the next good run starts both.
+no_notes() { [ ! -e "$STATE/held-control-api" ] && [ ! -e "$STATE/held-workflow-recipes" ]; }
+profile identity-foundation; write_floor control-api:identity-foundation; echo KILL docker >"$STATE/signal-at"
+pre_gate capable
+[ "$RC" = 137 ] && running 0 0 || fail "expected a run that is killed with both services stopped"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 && no_notes || fail "a good run does not start what a killed run stopped"
+first_scale="$(line_of '^kubectl scale ')"
+for service in control-api workflow-recipes; do
+  noted="$(line_of "^kubectl annotate deployment/$service .*held-replicas=")"
+  [ -n "$noted" ] && [ "$noted" -lt "$first_scale" ] || fail "the count of $service is noted after the first scale-down"
+done
+
+# An interruption before a service is stopped leaves it running and leaves no note,
+# which could start it later against somebody's will.
+for call in annotate\ deployment/{control-api,workflow-recipes} scale\ deployment/{control-api,workflow-recipes}; do
+  profile identity-foundation; echo "INT $call" >"$STATE/signal-at"
+  pre_gate capable
+  [ "$RC" != 0 ] && [ ! -e "$STATE/signal-at" ] || fail "an interruption at '$call' did not end the run"
+  ! grep -q '^build$' "$STATE/calls.log" || fail "an interruption at '$call' came after the build"
+  running 1 2 && no_notes || fail "an interruption at '$call' leaves a stopped service or a note"
+done
+
+# A service at 0 on purpose does not make the run one that follows a stopped one: a
+# failed build still starts the other service again.
+profile identity-foundation; echo 0 >"$STATE/replicas-workflow-recipes"; : >"$STATE/build-fails"
+pre_gate capable
+[ "$RC" != 0 ] && running 1 0 && no_notes || fail "a failed build leaves control-api stopped beside a service at 0"
+pass "the_counts_are_noted_before_a_service_is_stopped"
 
 # ---- make minikube-deploy-service SVC=control-api ----
 

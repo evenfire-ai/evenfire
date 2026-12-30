@@ -142,9 +142,13 @@ CONTROL_API_REPLICAS=1
 
 # Until the release floor check accepts the images of a build, neither writer may
 # start with them, and both stay at 0 however the run ends. The count to go back
-# to is noted on each Deployment, so that a later run whose check passes starts
-# them again and leaves alone a service that somebody had stopped before.
+# to is noted on each Deployment before the first of them is stopped, so that a
+# later run whose check passes starts them again and leaves alone a service that
+# somebody had stopped before.
 HELD_REPLICAS_ANNOTATION=clerum.io/pre-gate-held-replicas
+WRC_NOTED=false
+CONTROL_API_NOTED=false
+NOTES_BY_HAND=""
 PRE_GATE_WRITERS_HELD=false
 # Whether the check has answered in this run. Without an answer the images are
 # not refused, only unknown, and the output says so.
@@ -164,28 +168,28 @@ held_replicas() {
   fi
 }
 
+# note_held_replicas <deployment> <count>: an error does not stop the run, but the
+# last lines of a run that leaves the service stopped then say how to note it.
+note_held_replicas() {
+  local note="${HELD_REPLICAS_ANNOTATION}=$2"
+  if ! ${KC} annotate "deployment/$1" -n control-plane "${note}" --overwrite >/dev/null; then
+    log "WARNING: could not note the replica count $2 on $1"
+    NOTES_BY_HAND+="${NOTES_BY_HAND:+ && }${KC} -n control-plane annotate deployment/$1 ${note} --overwrite"
+  fi
+}
+
 # After a service was started again, its note must not decide a later run.
 clear_held_replicas() {
   ${KC} annotate "deployment/$1" -n control-plane "${HELD_REPLICAS_ANNOTATION}-" >/dev/null ||
     log "WARNING: could not remove the annotation ${HELD_REPLICAS_ANNOTATION} from $1"
 }
 
-# Notes the count of each stopped writer and says what is stopped, why, and what
-# to do. It runs last, from the EXIT trap, so that nothing scrolls it away.
+# Says what is stopped, why, and what to do. It runs last, from the EXIT trap, so
+# that nothing scrolls it away.
 report_held_writers() {
-  local entry deployment note names="" by_hand=""
-  for entry in "${CONTROL_API_FENCED}|control-api|${CONTROL_API_REPLICAS}" \
-    "${WRC_FENCED}|workflow-recipes|${WRC_REPLICAS}"; do
-    [[ "${entry%%|*}" == true ]] || continue
-    entry="${entry#*|}"
-    deployment="${entry%%|*}"
-    note="${HELD_REPLICAS_ANNOTATION}=${entry#*|}"
-    names+="${names:+ and }${deployment}"
-    if ! ${KC} annotate "deployment/${deployment}" -n control-plane \
-      "${note}" --overwrite >/dev/null; then
-      by_hand+="${by_hand:+ && }${KC} -n control-plane annotate deployment/${deployment} ${note} --overwrite"
-    fi
-  done
+  local names=""
+  if [[ "${CONTROL_API_FENCED}" == true ]]; then names=control-api; fi
+  if [[ "${WRC_FENCED}" == true ]]; then names+="${names:+ and }workflow-recipes"; fi
   # A new profile may not have the Deployments yet.
   [[ -n "${names}" ]] || return 0
   log "ERROR: ${names} are STOPPED (0 replicas) and were not started again."
@@ -197,8 +201,8 @@ report_held_writers() {
     log "Why: this run ended before the release floor check had judged the images that this profile has now. They are not refused, but nobody knows whether they may write to this database."
     log "What to do: repair what stopped the run, see above, and run make minikube-pre-gate-sync again: it builds the images, checks them, and starts what it stopped."
   fi
-  if [[ -n "${by_hand}" ]]; then
-    log "Before that run, note the replica counts by hand, or it will not start them: ${by_hand}"
+  if [[ -n "${NOTES_BY_HAND}" ]]; then
+    log "Before that run, note the replica counts by hand, or it will not start them: ${NOTES_BY_HAND}"
   fi
 }
 
@@ -208,7 +212,7 @@ check_release_floor() { # <unbuilt|local> <apply|migration>
     --overlay "${PRE_GATE_RENDER_DIR}" --image-source "$1" --before "$2"
 }
 
-fence_workflow_reconciler() {
+note_workflow_reconciler() {
   local deployment_probe
   if ! deployment_probe="$(${KC} get deployment/workflow-recipes -n control-plane 2>&1)"; then
     if [[ "${deployment_probe}" == *NotFound* || "${deployment_probe}" == *"not found"* ]]; then
@@ -224,8 +228,15 @@ fence_workflow_reconciler() {
   held="$(held_replicas workflow-recipes)" || return 1
   if [[ -n "${held}" ]]; then
     WRC_REPLICAS="${held}"
+    WRC_FENCED=true
     PRE_GATE_WRITERS_HELD=true
   fi
+  WRC_NOTED=true
+  note_held_replicas workflow-recipes "${WRC_REPLICAS}"
+}
+
+fence_workflow_reconciler() {
+  [[ "${WRC_NOTED}" == true ]] || return 0
   log "Fencing workflow reconciler at ${WRC_REPLICAS} replica(s) before schema migration"
   WRC_FENCED=true
   ${KC} scale deployment/workflow-recipes -n control-plane --replicas=0 >/dev/null
@@ -249,10 +260,11 @@ restore_workflow_reconciler() {
     return 1
   fi
   WRC_FENCED=false
+  WRC_NOTED=false
   clear_held_replicas workflow-recipes
 }
 
-fence_control_api() {
+note_control_api() {
   local deployment_probe
   if ! deployment_probe="$(${KC} get deployment/control-api -n control-plane 2>&1)"; then
     if [[ "${deployment_probe}" == *NotFound* || "${deployment_probe}" == *"not found"* ]]; then
@@ -272,8 +284,15 @@ fence_control_api() {
   held="$(held_replicas control-api)" || return 1
   if [[ -n "${held}" ]]; then
     CONTROL_API_REPLICAS="${held}"
+    CONTROL_API_FENCED=true
     PRE_GATE_WRITERS_HELD=true
   fi
+  CONTROL_API_NOTED=true
+  note_held_replicas control-api "${CONTROL_API_REPLICAS}"
+}
+
+fence_control_api() {
+  [[ "${CONTROL_API_NOTED}" == true ]] || return 0
   log "Fencing Control API writers at ${CONTROL_API_REPLICAS} replica(s) before schema migration"
   CONTROL_API_FENCED=true
   ${KC} scale deployment/control-api -n control-plane --replicas=0 >/dev/null
@@ -297,11 +316,15 @@ restore_control_api() {
     return 1
   fi
   CONTROL_API_FENCED=false
+  CONTROL_API_NOTED=false
   clear_held_replicas control-api
 }
 
 restore_pre_gate_writers() {
   local status=0
+  # A run that ended between its notes and the scale-down stopped nothing.
+  if [[ "${CONTROL_API_NOTED}" == true && "${CONTROL_API_FENCED}" != true ]]; then clear_held_replicas control-api; fi
+  if [[ "${WRC_NOTED}" == true && "${WRC_FENCED}" != true ]]; then clear_held_replicas workflow-recipes; fi
   if [[ "${PRE_GATE_WRITERS_HELD}" == "true" ]]; then
     report_held_writers
     return 1
@@ -880,6 +903,8 @@ if [[ "${cluster_changed}" == "true" ]]; then
   fi
 
   if incremental_requires_database_reconcile; then
+    note_workflow_reconciler
+    note_control_api
     fence_workflow_reconciler
     fence_control_api
   fi
