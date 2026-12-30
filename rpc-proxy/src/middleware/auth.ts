@@ -59,10 +59,7 @@ export function extractAuthToken(req: Request): string {
 function isRouteForResource(req: Request, resource: AccessResource): boolean {
   const { hostRef, recipeNs, recipeName, mcpServerName } = req.params
   const path = String(req.route?.path)
-  if (hostRef !== undefined) {
-    // control-api wakes a Host by a scope, and this token has none.
-    return !path.endsWith('/wake') && resource.kind === 'host' && resource.ref === hostRef
-  }
+  if (hostRef !== undefined) return resource.kind === 'host' && resource.ref === hostRef
   if (recipeName !== undefined) {
     // Only a delegation v2 reconnects, so another token would not help either.
     return (
@@ -119,8 +116,8 @@ export function requireRpcAuth(req: AuthedRequest, res: Response, next: NextFunc
       return
     }
     req.resourceAccess = claims
-    // The token carries no permission, so nothing that asks for a scope, such as
-    // waking a Host, may find one here.
+    // The token carries no permission, so nothing that asks for a scope may find
+    // one here.
     req.auth = {
       sub: claims.sub,
       typ: 'user',

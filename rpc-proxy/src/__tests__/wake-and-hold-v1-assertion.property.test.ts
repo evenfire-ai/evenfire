@@ -32,23 +32,23 @@ import type { RpcAccessClaims } from '../types.js'
 // rest, each request's last Host call carries the assertion of that request's
 // most recent resolve, never an older one or the other request's.
 //
-// control-api issues signed assertions whose `exp` is within the re-resolve
-// margin (`upstreamTimeoutMs` plus 2 s), so each retry re-resolves; `jti` makes
-// every issued assertion distinct.
+// The first resolve of each request is made older than the 5 s for which it lets
+// a delivery through, so each retry re-resolves; `jti` makes every assertion that
+// control-api issues distinct.
 
 const USER_ID = '00000000-0000-4000-8000-000000000123'
 const HOST_URL = 'http://chatllm.mcp-host.svc.cluster.local:8080'
 const REQUESTS = ['req-a', 'req-b'] as const
 const EDGE_KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 })
 
-function signNearExpAssertion(): string {
+function signAssertion(): string {
   const iat = Math.floor(Date.now() / 1000)
   return jwt.sign(
     {
       sub: USER_ID,
       jti: randomUUID(),
       iat,
-      exp: iat + Math.floor(config.upstreamTimeoutMs / 1000),
+      exp: iat + 300,
     },
     EDGE_KEYS.privateKey,
     { algorithm: 'RS256' }
@@ -113,6 +113,7 @@ beforeAll(async () => {
 const originalFetch = globalThis.fetch
 
 afterEach(() => {
+  vi.useRealTimers()
   globalThis.fetch = originalFetch
   vi.restoreAllMocks()
 })
@@ -137,7 +138,7 @@ describe('V1 wake-and-hold keeps each request on its own latest assertion', () =
             } else {
               const token = headers.get('x-rpc-access-token')!
               const list = issued.get(token) ?? []
-              const assertion = signNearExpAssertion()
+              const assertion = signAssertion()
               list.push(assertion)
               issued.set(token, list)
               outcome = jsonResponse(200, {
@@ -183,6 +184,7 @@ describe('V1 wake-and-hold keeps each request on its own latest assertion', () =
             requestId,
           })
           if (isHostResolveRefusal(host)) throw new Error('first resolve was refused')
+          host.accessConfirmedAtMs = Date.now() - 5_001
           const attempt = async () => {
             await fetch(`${host.url}/v1/runtime/approvals/approve`, {
               method: 'POST',
@@ -202,7 +204,8 @@ describe('V1 wake-and-hold keeps each request on its own latest assertion', () =
               rpcAccessToken: token,
               coordinator,
               refreshV1Host: {
-                refresh: () => refreshV1HostConnection(host, USER_ID, 'chatllm', token),
+                refresh: timeoutMs =>
+                  refreshV1HostConnection(host, USER_ID, 'chatllm', token, timeoutMs),
                 respondRefused: () => {
                   throw new Error('re-resolve was refused')
                 },
@@ -236,11 +239,12 @@ describe('V1 wake-and-hold keeps each request on its own latest assertion', () =
 })
 
 // Model-based (S8): `fc.commands` queues, per request, what control-api
-// answers the re-resolve and what the Host answers the single retry; the
-// scheduler orders every fetch. Each request's first forward fails (the event
-// that starts the hold), so every request re-resolves once before its retry.
-// The real first resolve, coordinator, re-resolve and refusal writer run;
-// `fetch` and `res` are the only stubs.
+// answers each re-resolve and what the Host answers the single retry; the
+// scheduler orders every fetch, on a fake clock that moves only when no fetch is
+// pending. Each request's first forward fails (the event that starts the hold),
+// so every request re-resolves before its retry, and again after each answer that
+// decides nothing. The real first resolve, coordinator, re-resolve and refusal
+// writer run; `fetch`, `res` and the clock are the only stubs.
 
 type ReResolveAnswer =
   | 'valid'
@@ -265,36 +269,30 @@ const RE_RESOLVE_ANSWERS: readonly ReResolveAnswer[] = [
   'service_credential',
 ]
 
-// Table M with the route's denialAnswer 'forbidden', for each refusal.
-const REFUSAL_ANSWER: Record<
-  Exclude<ReResolveAnswer, 'valid'>,
-  { status: number; body: unknown }
-> = {
+// The route's answer, with the denialAnswer 'forbidden', for each verdict. The
+// other answers decide nothing and are followed by another re-resolve.
+const REFUSAL_ANSWER: Partial<Record<ReResolveAnswer, { status: number; body: unknown }>> = {
   denied: {
     status: 403,
     body: { error: 'Forbidden: user cannot access this host', code: 'host_access_denied' },
   },
   rejected: { status: 401, body: { error: 'Unauthorized', code: 'invalid_token' } },
-  http_503: { status: 503, body: { error: 'authority_unavailable' } },
-  missing_assertion: { status: 503, body: { error: 'authority_unavailable' } },
-  network: { status: 503, body: { error: 'authority_unavailable' } },
-  timeout: { status: 504, body: { error: 'Gateway Timeout' } },
-  service_credential: { status: 503, body: { error: 'authority_unavailable' } },
 }
 
 function emptyQueues(): AnswerQueues {
   return { reResolve: REQUESTS.map(() => []), host: REQUESTS.map(() => []) }
 }
 
-// Each request has one re-resolve and one retry Host call, so each queue takes
-// at most one answer.
+// Each request has one retry Host call. Few re-resolves, so that the hold deadline
+// is never what ends a request.
+const MAX_RE_RESOLVES = 3
 class QueueReResolveAnswer implements fc.Command<AnswerQueues, AnswerQueues> {
   constructor(
     readonly request: number,
     readonly answer: ReResolveAnswer
   ) {}
   check(model: Readonly<AnswerQueues>): boolean {
-    return model.reResolve[this.request]!.length === 0
+    return model.reResolve[this.request]!.length < MAX_RE_RESOLVES
   }
   run(model: AnswerQueues, real: AnswerQueues): void {
     model.reResolve[this.request]!.push(this.answer)
@@ -339,22 +337,37 @@ const ANSWER_COMMANDS = fc.commands(
       .tuple(REQUEST_INDEX, fc.constantFrom<RetryHostAnswer>('down', 'ok'))
       .map(([request, answer]) => new QueueRetryHostAnswer(request, answer)),
   ],
-  { maxCommands: 6 }
+  { maxCommands: 10 }
 )
 
-// The reference walk of one request: the first forward fails, the retry
-// re-resolves (a dry queue answers valid), a refusal ends the request with
-// table M, otherwise the retry's Host answer (a dry queue answers 200) ends it
-// with 200 or, Host still down on a single-retry route, 503 host_waking.
+// The reference walk of one request: the first forward fails and it re-resolves
+// until an answer decides (a dry queue answers valid). A refusal ends the request
+// with the route's answer, otherwise the retry's Host answer (a dry queue answers
+// 200) ends it with 200 or, Host still down on a single-retry route, 503
+// host_waking.
 function expectedOutcome(model: AnswerQueues, request: number) {
-  const reResolve = model.reResolve[request]![0] ?? 'valid'
-  if (reResolve !== 'valid') {
-    return { ...REFUSAL_ANSWER[reResolve], hostCalls: 1, issuedAssertions: 1, refused: true }
+  const queue = model.reResolve[request]!
+  const decided = queue.findIndex(answer => answer === 'valid' || answer in REFUSAL_ANSWER)
+  const undecided = decided < 0 ? queue : queue.slice(0, decided)
+  const resolves = undecided.length + 2
+  const refusal = REFUSAL_ANSWER[queue[decided] ?? 'valid']
+  if (refusal) {
+    return { ...refusal, resolves, undecided, hostCalls: 1, issuedAssertions: 1, refused: true }
   }
   const retry = model.host[request]![0] ?? 'ok'
   return retry === 'ok'
-    ? { status: 200, body: { ok: true }, hostCalls: 2, issuedAssertions: 2, refused: false }
+    ? {
+        status: 200,
+        body: { ok: true },
+        resolves,
+        undecided,
+        hostCalls: 2,
+        issuedAssertions: 2,
+        refused: false,
+      }
     : {
+        resolves,
+        undecided,
         status: 503,
         body: expect.objectContaining({ code: 'host_waking' }),
         hostCalls: 2,
@@ -373,11 +386,12 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     vi.spyOn(console, 'info').mockImplementation(() => undefined)
     vi.spyOn(console, 'debug').mockImplementation(() => undefined)
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     let runs = 0
     // Requests per terminal kind across runs (refused, hostWaking, ok, exclusive):
     // the generated sequences reach a refusal and a Host still down after the
-    // retry, not only 200. serviceCredential counts the refusals that are
-    // control-api's gate refusing rpc-proxy's service credential.
+    // retry, not only 200. serviceCredential counts the requests that
+    // re-resolved past control-api's gate refusing rpc-proxy's service credential.
     const reached = { refused: 0, hostWaking: 0, ok: 0, serviceCredential: 0 }
 
     await fc.assert(
@@ -397,11 +411,11 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
           resolveCalls.set(token, count)
           // The first resolve is always valid (its refusals are S1's).
           const answer = count === 1 ? 'valid' : (real.reResolve[request]!.shift() ?? 'valid')
-          events.push({ kind: 'resolve', token, refused: answer !== 'valid' })
+          events.push({ kind: 'resolve', token, refused: answer in REFUSAL_ANSWER })
           const connection = { userId: USER_ID, hostRef: 'chatllm', url: HOST_URL }
           switch (answer) {
             case 'valid': {
-              const assertion = signNearExpAssertion()
+              const assertion = signAssertion()
               issued.set(token, [...(issued.get(token) ?? []), assertion])
               return jsonResponse(200, { ...connection, edgeAssertion: assertion })
             }
@@ -474,6 +488,7 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
             requestId,
           })
           if (isHostResolveRefusal(host)) throw new Error('first resolve was refused')
+          host.accessConfirmedAtMs = Date.now() - 5_001
           const attempt = async () => {
             await fetch(`${host.url}/v1/runtime/approvals/approve`, {
               method: 'POST',
@@ -493,7 +508,8 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
               rpcAccessToken: token,
               coordinator,
               refreshV1Host: {
-                refresh: () => refreshV1HostConnection(host, USER_ID, 'chatllm', token),
+                refresh: timeoutMs =>
+                  refreshV1HostConnection(host, USER_ID, 'chatllm', token, timeoutMs),
                 respondRefused: refusal => respondHostResolveRefusal(res, refusal, 'forbidden'),
               },
               attemptUpstream: attempt,
@@ -505,7 +521,15 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
           return { token, state }
         }
 
-        const results = await s.waitFor(Promise.all(REQUESTS.map(runRequest)))
+        let settled = false
+        const pending = Promise.all(REQUESTS.map(runRequest)).finally(() => {
+          settled = true
+        })
+        while (!settled) {
+          if (s.count() > 0) await s.waitOne()
+          else await vi.advanceTimersByTimeAsync(100)
+        }
+        const results = await pending
 
         for (const [index, requestId] of REQUESTS.entries()) {
           const { token, state } = results[index]!
@@ -513,12 +537,10 @@ describe('V1 wake-and-hold re-resolve outcomes (model-based)', () => {
           if (expected.refused) reached.refused++
           else if (expected.status === 200) reached.ok++
           else reached.hostWaking++
-          // A subset of `refused`: control-api's gate refusing rpc-proxy's own service credential.
-          if (model.reResolve[index]![0] === 'service_credential') reached.serviceCredential++
+          if (expected.undecided.includes('service_credential')) reached.serviceCredential++
           const calls = hostCalls.get(requestId)!
           const tokenAssertions = issued.get(token)!
-          // Witness: the first forward failed and the retry re-resolved.
-          expect(resolveCalls.get(token)).toBe(2)
+          expect(resolveCalls.get(token)).toBe(expected.resolves)
           expect(state.statusCode).toBe(expected.status)
           expect(state.body).toEqual(expected.body)
           expect(state.jsonCalls).toBe(1)

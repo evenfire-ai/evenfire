@@ -4,7 +4,6 @@ import jwt from 'jsonwebtoken'
 import request from 'supertest'
 import { config } from '../src/config.js'
 import {
-  requireRpcTokenHostMatch,
   requireRpcTokenUserMatch,
   requireValidRpcAccessToken,
   requireValidRpcAccessTokenAny,
@@ -28,7 +27,6 @@ function buildApp() {
       'host:activity:read',
     ]),
     requireRpcTokenUserMatch(),
-    requireRpcTokenHostMatch(),
     (_req, res) => res.status(200).json({ ok: true })
   )
   return app
@@ -126,22 +124,17 @@ describe('middleware/rpcAccessAuth', () => {
       .expect(401)
   })
 
-  it('enforces host match and host scope for mcp-host route', async () => {
+  it('admits any of the scopes of the route and no other', async () => {
     const app = buildApp()
-    const token = signUserRpcToken({
-      scopes: ['host:message:invoke'],
-      hostRefs: ['agent2'],
-      jti: 'rpc-jti-host-ok',
-    })
-
-    await request(app)
-      .get('/rpc/access/users/user-1/mcp-hosts/agent2/check')
-      .set('x-rpc-access-token', token)
-      .expect(200)
-
-    await request(app)
-      .get('/rpc/access/users/user-1/mcp-hosts/not-allowed/check')
-      .set('x-rpc-access-token', token)
-      .expect(403)
+    for (const [scope, status] of [
+      ['host:message:invoke', 200],
+      ['host:status:read', 200],
+      ['mcp:servers:list', 403],
+    ] as const) {
+      await request(app)
+        .get('/rpc/access/users/user-1/mcp-hosts/agent2/check')
+        .set('x-rpc-access-token', signUserRpcToken({ scopes: [scope], jti: `rpc-jti-${scope}` }))
+        .expect(status)
+    }
   })
 })

@@ -11,7 +11,7 @@ export type HostWakeActionResult =
   | Readonly<{ kind: 'not-stateless' }>
   | Readonly<{ kind: 'unknown' }>
 
-type HostLifecycleView = {
+export type HostLifecycleView = {
   spec?: { lifecycle?: { stateless?: boolean } }
   status?: { lifecycle?: { state?: string } }
 }
@@ -27,6 +27,15 @@ export async function executeHostWake(
     if (error instanceof K8sNotFoundError) return { kind: 'unknown' }
     throw error
   }
+  return wakeHost(gateway, hostRef, host)
+}
+
+/** Wakes the Host whose resource the caller has just read. */
+export async function wakeHost(
+  gateway: Pick<K8sGateway, 'patchAnnotationMonotonic'>,
+  hostRef: string,
+  host: HostLifecycleView
+): Promise<HostWakeActionResult> {
   if (host.spec?.lifecycle?.stateless !== true) return { kind: 'not-stateless' }
   const state = host.status?.lifecycle?.state
   if (state === undefined || state === null || state === 'active') {

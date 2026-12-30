@@ -8,7 +8,8 @@ External-facing user-scoped JSON-RPC proxy for MCP servers and MCP hosts.
 - Clients request RPC access tokens via `external-rest-api` (`POST /api/v1/rpc/token`).
 - `control-api` issues/signs the RPC JWTs via internal endpoints.
 - `rpc-proxy` validates issuer, audience, signature, scopes, and expiry.
-- A token for one resource (`POST /api/v1/rpc/resource-token`) opens the routes of its Host or recipe, and with a Host the MCP account routes. It carries no scopes and wakes no Host: `control-api` checks its session and the access on every request.
+- A token for one resource (`POST /api/v1/rpc/resource-token`) opens the routes of its Host or recipe, and with a Host the MCP account routes. It carries no scopes: `control-api` checks its session and the access on every request.
+- A sleeping Host is woken by `POST /api/v1/rpc/hosts/:hostRef/wake`, and by the requests that can wait for it (messages, approvals, sessions, models, task result and cancel, artifacts). Those need `?wake=true` with a token for one resource, or the scope `host:wake:write` with an RPC access token; without it they answer `502` when the Host sleeps. While a request waits, losing the session or the access ends it, and it reaches the Host only if `control-api` confirmed both in the last 5 s.
 - Access is enforced by:
   - user-to-context mapping from `control-api` (`userId -> contextIds`)
   - allowed MCP servers returned by `control-api` for each user
@@ -110,7 +111,7 @@ Required JWT claims for host message path:
 
 ## Troubleshooting
 
-- `401 Unauthorized`: token malformed/expired/wrong issuer-audience/signature. `code` is `invalid_token`, or `session_not_live` when the session of the token has ended; both ask for another token. A `401` of the Host itself has no `code`.
+- `401 Unauthorized`: token malformed/expired/wrong issuer-audience/signature. `code` is `invalid_token`, or `session_not_live` when the session of the token has ended; both ask for another token. A `401` of the Host itself, or for a delegation v2 that was refused, has no `code`.
 - `403 resource_mismatch`: the token is for one resource (`typ: resource_access`) and the route is about another, or admits no such token. `control-api` is not called.
 - `503 authority_unavailable`: `control-api` could not decide. That includes a `401` that is not about the user, such as a refused `RPC_PROXY_CONTROL_API_SERVICE_TOKEN`; the OAuth routes answer it as `502`.
 - `403 Forbidden: missing scope`: token does not include the required route scope.

@@ -9,7 +9,7 @@
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \
  *     test/routes.rpcProxy.resourceToken.realPostgres.integration.test.ts
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import bcrypt from 'bcryptjs'
 import { createPublicKey, randomUUID } from 'node:crypto'
 import { type Server, type ServerResponse, createServer } from 'node:http'
@@ -141,6 +141,9 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
   const hostCalls: Array<{ path: string; headers: Headers; body: string }> = []
   const controlApiCalls: string[] = []
   const controlApiAnswers: number[] = []
+  /** Wakes that control-api wrote on a Host. */
+  const projected: string[] = []
+  let onProjected: (() => void) | undefined
   let hostIsDown = false
   /** Runs right before a call of rpc-proxy to control-api leaves. */
   let beforeControlApi: (() => void) | undefined
@@ -209,6 +212,11 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
 
     const gateway = gatewayTo(kube)
     vi.spyOn(gateway, 'getServiceReadyAddressCount').mockResolvedValue(1)
+    vi.spyOn(gateway, 'patchAnnotationMonotonic').mockImplementation(async (_plural, ref) => {
+      projected.push(ref)
+      onProjected?.()
+      return {}
+    })
     controlApiUrl = await listen(createApp(gateway))
     const publicKey = (key: string) =>
       createPublicKey(key).export({ type: 'spki', format: 'pem' }).toString()
@@ -263,6 +271,7 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
   afterEach(() => {
     hostIsDown = false
     beforeControlApi = undefined
+    onProjected = undefined
     kube.resetAnswers()
     vi.useRealTimers()
   })
@@ -404,8 +413,7 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
         .replace('*', '')
     const isFor = ({ path }: Route, kind: AccessResource['kind']) =>
       kind === 'host'
-        ? (path.startsWith('/rpc/hosts/') && !path.endsWith('/wake')) ||
-          path.startsWith('/mcp-oauth/')
+        ? path.startsWith('/rpc/hosts/') || path.startsWith('/mcp-oauth/')
         : path.includes(':recipeName') && !path.endsWith('/reconnect')
 
     it('opens the routes of its resource and no other, which control-api never hears of', async () => {
@@ -433,10 +441,8 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
         }
       }
       expect(controlApiCalls).toEqual([])
-      // Neither opens with the token of its own resource.
-      for (const action of ['/wake', '/reconnect']) {
-        expect(asked.filter(({ path }) => path.endsWith(action))).toHaveLength(1)
-      }
+      // This one does not open with the token of its own resource.
+      expect(asked.filter(({ path }) => path.endsWith('/reconnect'))).toHaveLength(1)
     })
 
     it('is not a credential for the routes of an open app', async () => {
@@ -505,7 +511,7 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
       }
     })
 
-    it('does not wake a Host that sleeps', async () => {
+    it('does not wake a Host that sleeps unless the request asks', async () => {
       const token = await (await signedIn()).tokenFor(host(HOST))
       hostIsDown = true
       hostCalls.length = 0
@@ -716,7 +722,7 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
       // One with the resource token and one with the RPC access token, where both are admitted.
       return {
         host: [() => useHost(hostToken), () => useHost(rt)],
-        wake: [() => proxy('POST', `/rpc/hosts/${HOST}/wake`, rt)],
+        wake: [hostToken, rt].map(token => () => proxy('POST', `/rpc/hosts/${HOST}/wake`, token)),
         servers: [() => proxy('GET', '/rpc/servers', rt)],
         connectors: [() => proxy('GET', '/rpc/connectors', rt)],
         apps: [() => proxy('GET', '/sandbox-ui/apps', appRt)],
@@ -751,7 +757,7 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
       try {
         expect(await answersOf(all)).toEqual({
           host: both(503),
-          wake: [503],
+          wake: both(503),
           servers: [500],
           connectors: [503],
           apps: [500],
@@ -836,15 +842,141 @@ describeRealPostgres('A resource token in rpc-proxy (real Postgres, the three ap
       expect((await direct('GET', registry(user.userId, APP), appToken)).status).toBe(200)
     })
 
-    it('takes no other token there, nor a resource token to wake a Host', async () => {
-      const { user, tokenFor } = await signedIn()
+    it('takes no other token there', async () => {
+      const { user } = await signedIn()
       const rt = await appRpcToken(user)
       expect(refusal(await direct('GET', registry(user.userId, APP), rt))).toEqual(INVALID_TOKEN)
       expect(refusal(await direct('GET', registry(user.userId, APP), ''))).toEqual(INVALID_TOKEN)
-      const hostToken = await tokenFor(host(HOST))
-      expect(refusal(await direct('POST', `/rpc/hosts/${HOST}/wake`, hostToken))).toEqual(
-        INVALID_TOKEN
-      )
+    })
+
+    describe('to wake a Host', () => {
+      const setHost = (spec: Parameters<typeof hostObject>[1], state?: string) => {
+        const object = hostObject(HOST, spec)
+        kube.put('hosts', config.hostsNamespace, {
+          ...object,
+          spec: { ...object.spec, lifecycle: { stateless: state !== undefined } },
+          status: { lifecycle: { state } },
+        })
+      }
+      const wake = (token: string, ref = HOST) => direct('POST', `/rpc/hosts/${ref}/wake`, token)
+      /** The wakes counted against the limit of the Host, and the ones recorded. */
+      const written = async () => {
+        const { rows } = await dbPool.query(
+          `SELECT (SELECT COALESCE(SUM(count), 0)::int FROM rate_limit_buckets
+                    WHERE bucket_key = $1) AS counted,
+                  (SELECT COALESCE(SUM(generation), 0)::int FROM host_wake_generations
+                    WHERE host_ref = $2) AS recorded`,
+          [`host-wake:${HOST}`, HOST]
+        )
+        return rows[0] as { counted: number; recorded: number }
+      }
+      const both = async ({ user, tokenFor }: Awaited<ReturnType<typeof signedIn>>) => ({
+        resource: await tokenFor(host(HOST)),
+        rpc: await rpcToken(user, { hostRefs: [HOST], scopes: ['host:wake:write'] }),
+      })
+
+      beforeEach(() => setHost({}, 'suspended'))
+      afterEach(() => setHost({}))
+
+      it('records and counts the wake of a user who reaches it', async () => {
+        for (const [name, token] of Object.entries(await both(await signedIn()))) {
+          const before = await written()
+          expect(await wake(token), name).toMatchObject({
+            status: 202,
+            body: { status: 'wake-requested' },
+          })
+          expect(await written(), name).toEqual({
+            counted: before.counted + 1,
+            recorded: before.recorded + 1,
+          })
+        }
+      })
+
+      const LOSSES: Record<string, (user: TeamUnionUser) => unknown> = {
+        'the grant': user => setUserAgents(user.userId, [], operator),
+        'the session': user => revokeAllUserSessions(user.userId, 'user_revoked_all'),
+        'a Host that is enabled': () => setHost({ enabled: false }, 'suspended'),
+        'the Host': () => kube.delete('hosts', config.hostsNamespace, HOST),
+      }
+      it.each(Object.keys(LOSSES))('writes and counts nothing without %s', async loss => {
+        const signed = await signedIn()
+        const tokens = await both(signed)
+        projected.length = 0
+        const before = await written()
+        await LOSSES[loss]!(signed.user)
+        for (const [name, token] of Object.entries(tokens)) {
+          // An RPC access token names no session.
+          if (name === 'rpc' && loss === 'the session') continue
+          const answer = await wake(token)
+          if (loss === 'the session') expect(refusal(answer)).toEqual(SESSION_NOT_LIVE)
+          else expect(answer, name).toMatchObject({ status: 403, body: { error: 'Forbidden' } })
+        }
+        expect(await written()).toEqual(before)
+        expect(projected).toEqual([])
+      })
+
+      it('refuses a token for another Host without a query', async () => {
+        const tokens = await both(await signedIn())
+        testDb.queries.length = 0
+        for (const token of Object.values(tokens)) {
+          expect((await wake(token, TEAM_HOST)).status).toBe(403)
+        }
+        expect(testDb.queries).toEqual([])
+      })
+
+      it('costs two checks and two reads of the Host, without the write of the wake', async () => {
+        const { resource } = await both(await signedIn())
+        testDb.queries.length = 0
+        kube.requests.length = 0
+        const answer = await proxy('POST', `/rpc/hosts/${HOST}/wake`, resource)
+        expect(answer).toMatchObject({ status: 202, body: { status: 'wake-requested' } })
+        const isCheck = (sql: string) => sql.includes('external_user_sessions')
+        expect(testDb.queries.filter(isCheck)).toHaveLength(2)
+        // The rest is the count of the limit and the record of the wake.
+        const rest = testDb.queries.filter(sql => !isCheck(sql))
+        expect(rest).toHaveLength(2)
+        expect(rest[0]).toContain('rate_limit_buckets')
+        expect(rest[1]).toContain('host_wake_generations')
+        expect(kube.requests.map(({ plural, name }) => [plural, name])).toEqual([
+          ['hosts', HOST],
+          ['hosts', HOST],
+        ])
+      })
+
+      it('answers through rpc-proxy what the route answers to the same loss', async () => {
+        const signed = await signedIn()
+        const { resource } = await both(signed)
+        // Lost after the resolve that rpc-proxy does first.
+        beforeControlApi = () => {
+          if (controlApiCalls.length === 2) setHost({ enabled: false }, 'suspended')
+        }
+        controlApiCalls.length = 0
+        const disabled = refusal(await proxy('POST', `/rpc/hosts/${HOST}/wake`, resource))
+        expect(controlApiCalls).toHaveLength(2)
+        beforeControlApi = undefined
+        expect(disabled.status).toBe(403)
+        expect(refusal(await useHost(resource))).toEqual(disabled)
+      })
+
+      it('lets a request with the signal wait for the Host', async () => {
+        const { resource } = await both(await signedIn())
+        hostIsDown = true
+        projected.length = 0
+        // The Host comes up because it was woken.
+        onProjected = () => {
+          hostIsDown = false
+        }
+        // Past the window in which the wakes of the tests before are one.
+        await dbPool.query('UPDATE host_wake_generations SET last_projected_at = NULL')
+        const path = `/rpc/hosts/${HOST}/models`
+        expect((await proxy('GET', path, resource)).status).toBe(502)
+        expect(projected).toEqual([])
+        expect(refusal(await proxy('GET', `${path}?wake=true`, resource))).toEqual({
+          status: 200,
+          body: { ok: true },
+        })
+        expect(projected).toEqual([HOST])
+      })
     })
 
     it('checks the session of the token before it looks at the recipe', async () => {

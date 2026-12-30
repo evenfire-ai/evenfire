@@ -68,7 +68,7 @@ type HostAccessClaims = RpcAccessClaims | ResourceAccessClaims
  */
 export const HOST_ACCESS_DENIAL_REASON_HEADER = 'x-host-access-denial-reason'
 
-function denyHostAccess(
+export function denyHostAccess(
   req: HostAccessAuthedRequest,
   res: Response,
   reason: RpcHostAccessDenialReason | 'claims_missing' | 'session_not_live'

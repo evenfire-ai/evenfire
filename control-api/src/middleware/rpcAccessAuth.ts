@@ -13,7 +13,7 @@ type RpcAuthedRequest = Request & {
 /** Either token of `requireValidHostAccessToken`. */
 export type HostAccessAuthedRequest = RpcAuthedRequest & { resourceAuth?: ResourceAccessClaims }
 
-type RpcTokenMatchFailure = 'claims_missing' | 'subject_mismatch' | 'host_claim_missing'
+type RpcTokenMatchFailure = 'claims_missing' | 'subject_mismatch'
 type RpcTokenMatchFailureHandler = (
   req: RpcAuthedRequest,
   res: Response,
@@ -103,26 +103,6 @@ export function requireRpcTokenUserMatch(
     const userId = String(req.params?.[paramName] || '').trim()
     if (!claims || !userId || claims.sub !== userId) {
       const reason: RpcTokenMatchFailure = claims ? 'subject_mismatch' : 'claims_missing'
-      if (onFailure) {
-        onFailure(req, res, reason)
-        return
-      }
-      res.status(403).json({ error: 'Forbidden' })
-      return
-    }
-    next()
-  }
-}
-
-export function requireRpcTokenHostMatch(
-  paramName = 'hostRef',
-  onFailure?: RpcTokenMatchFailureHandler
-) {
-  return (req: RpcAuthedRequest, res: Response, next: NextFunction): void => {
-    const claims = req.rpcAuth
-    const hostRef = String(req.params?.[paramName] || '').trim()
-    if (!claims || !hostRef || !claims.hostRefs.includes(hostRef)) {
-      const reason: RpcTokenMatchFailure = claims ? 'host_claim_missing' : 'claims_missing'
       if (onFailure) {
         onFailure(req, res, reason)
         return

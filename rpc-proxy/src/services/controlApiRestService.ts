@@ -5,6 +5,7 @@ import { ResolvedServerConnection } from '../types.js'
 import { type UserTokenRefusalCode, userTokenRefusalCode } from './controlApiRefusal.js'
 import {
   type HostAccessDenialCode,
+  type HostAccessRefusal,
   type HostResolveRefusal,
   hostAccessDenialCodeForReason,
   hostAccessDenied,
@@ -61,8 +62,8 @@ function controlApiBaseUrl(): string {
 // into a `timeout` refusal (504), and for the other clients here the app error
 // handler maps it to a 504 via isUpstreamTimeoutError — never a silent 500 or an
 // unbounded wait.
-function upstreamAbortSignal(): AbortSignal {
-  return AbortSignal.timeout(config.upstreamTimeoutMs)
+function upstreamAbortSignal(timeoutMs = config.upstreamTimeoutMs): AbortSignal {
+  return AbortSignal.timeout(timeoutMs)
 }
 
 export type DirectRunBindingRequest = {
@@ -233,6 +234,8 @@ export async function fetchHostConnectionFromControlApi(
   rpcAccessToken: string,
   options: {
     directRunBinding?: DirectRunBindingRequest
+    /** Bounds the whole answer, body included. Defaults to the upstream timeout. */
+    timeoutMs?: number
     fetchImpl?: typeof fetch
   } = {}
 ): Promise<ResolvedHostConnection | HostResolveRefusal> {
@@ -249,7 +252,7 @@ export async function fetchHostConnectionFromControlApi(
         ...(directRunBinding ? { 'content-type': 'application/json' } : {}),
       },
       ...(directRunBinding ? { body: JSON.stringify(directRunBinding) } : {}),
-      signal: upstreamAbortSignal(),
+      signal: upstreamAbortSignal(options.timeoutMs),
     }
   )
 
@@ -317,11 +320,16 @@ export async function fetchHostConnectionFromControlApi(
  * Discriminated view of the control-api wake endpoint contract (Stage 4.1):
  *   200 {status:'active'[, wakeGeneration]}  running or drain-cancelled
  *   202 {status:'wake-requested', ...}       wake recorded, pod not up yet
- *   404 {status:'unknown'}                   Host CR absent
+ *   404 {status:'unknown'}                   Host CR deleted during the wake
  *   409 {status:'not-stateless'}             lifecycle kill-switch off
  *   429 {error, retryAfterSeconds}           per-host wake rate limit
- *   401/403                                  rpc access token rejected; without
- *                                            a code, a 401 that is not the user's
+ *   401 with a code, 403 with a reason       what the Host access route answers:
+ *                                            token, session, access, Host disabled
+ *                                            or absent
+ *   401 without a code, 403 without a reason not about the user: a refused service
+ *                                            credential, or a refusal of the
+ *                                            Kubernetes API that control-api relays
+ * For V1, the 404 is the same refusal as an absent Host on the access route.
  * V2: 404/409 carry either an authority answer
  * (`{status: 'not_found'|'access_path_stale', code}`) or the wake answer
  * (`{status: 'unknown'|'not-stateless'}`); the body decides.
@@ -332,8 +340,11 @@ export type HostWakeApiResponse =
   | { kind: 'not-stateless' }
   | { kind: 'unknown' }
   | { kind: 'rate-limited'; retryAfterSeconds: number }
-  | { kind: 'auth'; status: number; code?: UserTokenRefusalCode }
+  | { kind: 'refused'; refusal: HostAccessRefusal }
+  | { kind: 'service-unauthorized' }
   | { kind: 'authority'; status: 400 | 403 | 404 | 409 | 503; code: string }
+
+const HOST_ACCESS_DENIAL_REASON_HEADER = 'x-host-access-denial-reason'
 
 /**
  * control-api reports the denial reason in the `x-host-access-denial-reason`
@@ -342,7 +353,7 @@ export type HostWakeApiResponse =
  * unreadable reason can never prove the access was removed.
  */
 async function readHostAccessDenialCode(response: Response): Promise<HostAccessDenialCode> {
-  const reason = response.headers.get('x-host-access-denial-reason')
+  const reason = response.headers.get(HOST_ACCESS_DENIAL_REASON_HEADER)
   await drainBody(response)
   return hostAccessDenialCodeForReason(reason)
 }
@@ -446,15 +457,20 @@ export async function requestHostWakeFromControlApi(
 
   if (response.status === 401) {
     const code = await readUserTokenRefusalCode(response)
-    return { kind: 'auth', status: response.status, ...(code ? { code } : {}) }
+    return code
+      ? { kind: 'refused', refusal: { rejected: true, status: 401, code } }
+      : { kind: 'service-unauthorized' }
   }
   if (response.status === 403) {
-    await drainBody(response)
-    return { kind: 'auth', status: response.status }
+    if (!response.headers.has(HOST_ACCESS_DENIAL_REASON_HEADER)) {
+      await drainBody(response)
+      return { kind: 'service-unauthorized' }
+    }
+    return { kind: 'refused', refusal: hostAccessDenied(await readHostAccessDenialCode(response)) }
   }
   if (response.status === 404) {
     await drainBody(response)
-    return { kind: 'unknown' }
+    return { kind: 'refused', refusal: hostAccessDenied('host_access_denied') }
   }
   if (response.status === 409) {
     await drainBody(response)

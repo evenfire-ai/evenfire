@@ -94,7 +94,11 @@ describe('authorizeRpcHostAccess', () => {
             const result = await authorizeRpcHostAccess(hosts, claims, userId, hostRef, db)
             expect(result).toEqual(
               allowed
-                ? { authorized: true, connection: expect.objectContaining({ userId, hostRef }) }
+                ? {
+                    authorized: true,
+                    connection: expect.objectContaining({ userId, hostRef }),
+                    host: expect.anything(),
+                  }
                 : { authorized: false, reason: 'directory_grant_missing' }
             )
           }
@@ -170,6 +174,10 @@ describe('authorizeRpcHostAccess', () => {
               hostRef: c.hostRef,
               url: `http://${c.hostRef}.${config.hostsNamespace}.svc.cluster.local:8080`,
             },
+            // The Host it read, for a caller that needs more of it.
+            host: expect.objectContaining({
+              metadata: expect.objectContaining({ name: c.hostRef }),
+            }),
           }
         : { authorized: false, reason: c.outcome }
     )

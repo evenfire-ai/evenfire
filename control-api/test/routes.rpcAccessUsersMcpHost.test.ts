@@ -123,20 +123,6 @@ vi.mock('../src/middleware/rpcAccessAuth.js', async importOriginal => {
         }
         next()
       },
-    requireRpcTokenHostMatch:
-      (paramName = 'hostRef') =>
-      (
-        req: { params: Record<string, string>; rpcAuth?: Record<string, unknown> },
-        res: { status: (status: number) => { json: (body: unknown) => void } },
-        next: () => void
-      ) => {
-        const hostRefs = req.rpcAuth?.hostRefs
-        if (!Array.isArray(hostRefs) || !hostRefs.includes(req.params[paramName])) {
-          res.status(403).json({ error: 'Forbidden' })
-          return
-        }
-        next()
-      },
   }
 })
 

@@ -46,8 +46,11 @@ export type HostAuthorityUnavailable =
     }
   | { unavailable: true; cause: 'http_status'; status: number }
 
+/** control-api's verdict that the request may not go on, which asking again does not change. */
+export type HostAccessRefusal = HostAccessDenial | HostAccessRejection
+
 /** Every way a V1 Host resolve ends without a connection. */
-export type HostResolveRefusal = HostAccessDenial | HostAccessRejection | HostAuthorityUnavailable
+export type HostResolveRefusal = HostAccessRefusal | HostAuthorityUnavailable
 
 /** How a route answers a denial: 403 with the code, or 404 (task result and cancel). */
 export type HostDenialAnswer = 'forbidden' | 'not_found'
@@ -136,12 +139,12 @@ export function respondHostAccessDenied(
 }
 
 /**
- * The one writer of a Host resolve refusal, at a route's first resolve and at
- * the wake-and-hold re-resolve alike. A denial answers 403 with its code, or
- * 404 for the routes whose `denialAnswer` is `not_found`; a rejection answers
- * its own status; a control-api timeout answers 504 and every other
- * unavailability 503 `authority_unavailable`. No body carries a control-api
- * message. A committed response is left as it is, with one warn line.
+ * The one writer of a Host resolve refusal, at a route's first resolve and, for
+ * a refused wake or a refused check, while the request waits for the Host. A
+ * denial answers 403 with its code, or 404 for the routes whose `denialAnswer` is
+ * `not_found`; a rejection answers its own status; a control-api timeout answers
+ * 504 and every other unavailability 503 `authority_unavailable`. No body carries
+ * a control-api message. A committed response is left as it is, with one warn line.
  */
 export function respondHostResolveRefusal(
   res: ExpressResponse,

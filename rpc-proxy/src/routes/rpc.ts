@@ -191,8 +191,8 @@ function sessionDrainingFence(response: Response, body: string): Error | null {
  * A Host 401 means the edge assertion was refused, usually because it or the
  * RPC token expired: the client gets 401 so it refreshes its token, never a
  * 500 or 502. It carries no `code`: the refusal is the Host's, and must not read
- * as a verdict on the user's token or session. The error is matched by `name`. Returns false, having written
- * nothing, for every other error.
+ * as a verdict on the user's token or session. The error is matched by `name`.
+ * Returns false, having written nothing, for every other error.
  */
 export function respondAuthenticationFailure(res: ExpressResponse, error: unknown): boolean {
   if (
@@ -232,11 +232,10 @@ function mutatingCallSignal(timeoutMs: number | undefined, res: ExpressResponse)
 }
 
 /**
- * The authority refresh a wake-and-hold retry runs before each attempt: V2
- * re-runs the action checkpoint, V1 re-resolves the Host connection for a fresh
- * edge assertion when the held one is near its `exp`. `respondRefused` is the
- * route's answer for a refusal at its first resolve, used when the V1
- * re-resolve is refused.
+ * How a wake-and-hold request may wake the Host, and the check it runs before
+ * each delivery: V2 re-runs the action checkpoint, V1 asks control-api whether
+ * the user still reaches the Host. `respondRefused` is the route's answer for a
+ * refusal at its first resolve, used when a V1 wake or check is refused.
  */
 function wakeAndHoldAuthorityOptions(
   req: AuthedRequest,
@@ -249,8 +248,17 @@ function wakeAndHoldAuthorityOptions(
     const userId = req.auth!.sub
     const rpcAccessToken = extractAuthToken(req)
     return {
+      ...(req.resourceAccess
+        ? {
+            resourceAccess: {
+              sid: req.resourceAccess.sid,
+              wakeRequested: req.query.wake === 'true',
+            },
+          }
+        : {}),
       refreshV1Host: {
-        refresh: () => refreshV1HostConnection(host, userId, hostRef, rpcAccessToken),
+        refresh: (timeoutMs: number) =>
+          refreshV1HostConnection(host, userId, hostRef, rpcAccessToken, timeoutMs),
         respondRefused,
       },
     }
@@ -767,16 +775,11 @@ export function createRpcRouter(): Router {
               retryAfterSeconds: wake.retryAfterSeconds,
             })
             return
-          case 'auth':
-            // Mirrored only when it is about the caller's token.
-            if (wake.status === 401 && !wake.code) {
-              res.status(503).json({ error: 'authority_unavailable' })
-              return
-            }
-            res.status(wake.status).json({
-              error: 'Control API rejected the rpc access token',
-              ...(wake.code ? { code: wake.code } : {}),
-            })
+          case 'refused':
+            respondHostResolveRefusal(res, wake.refusal, 'forbidden')
+            return
+          case 'service-unauthorized':
+            res.status(503).json({ error: 'authority_unavailable' })
             return
           case 'authority':
             res.status(wake.status).json({ error: wake.code })

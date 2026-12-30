@@ -124,8 +124,8 @@ describe('R3-L9 Host-access denial contract across control-api, rpc-proxy and De
     )
     const received = extractOne(
       rpcProxyRestService,
-      /const reason = response\.headers\.get\('([^']+)'\)/,
-      'rpc-proxy denial-reason header read'
+      /const HOST_ACCESS_DENIAL_REASON_HEADER = '([^']+)'/,
+      'rpc-proxy HOST_ACCESS_DENIAL_REASON_HEADER'
     )
 
     expect(received).toBe(sent)

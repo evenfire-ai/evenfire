@@ -256,8 +256,8 @@ data:
         }
 
         # Stateless Agents — wake trigger for a suspended/draining host.
-        # rpc-proxy forwards the caller's rpc access token; control-api
-        # authorizes via requireRpcTokenHostMatch before any mutation.
+        # rpc-proxy forwards the caller's token; control-api checks the live
+        # access of the user and that the Host is enabled before any mutation.
         location ~ ^/api/v1/rpc/hosts/[^/]+/wake$ {
           limit_except POST {
             deny all;

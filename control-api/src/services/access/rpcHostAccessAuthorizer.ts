@@ -3,6 +3,7 @@ import type { DbClient } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import type { RpcAccessClaims } from '../../profileTypes.js'
 import type { ResourceAccessClaims } from '../../utils/auth/resourceAccessToken.js'
+import type { HostLifecycleView } from '../hostWakeAction.js'
 import { K8sNotFoundError } from '../resourceService.js'
 import { isHostAccessAllowed, resolveHostAccess } from './hostAccess.js'
 import { isAccessAllowed } from './membershipGrants.js'
@@ -23,10 +24,10 @@ export type AuthorizedRpcHostAccess = {
 }
 
 export type RpcHostAccessAuthorization =
-  | { authorized: true; connection: AuthorizedRpcHostAccess }
+  | { authorized: true; connection: AuthorizedRpcHostAccess; host: HostResource }
   | { authorized: false; reason: RpcHostAccessDenialReason | 'session_not_live' }
 
-type HostResource = { spec?: { enabled?: boolean } }
+type HostResource = HostLifecycleView & { spec?: { enabled?: boolean } }
 
 // Below rpc-proxy's default upstream timeout (8 s), so a stalled Kubernetes API
 // is answered by control-api as a failure instead of timing out in rpc-proxy.
@@ -102,5 +103,6 @@ export async function authorizeRpcHostAccess(
       hostRef,
       url: `http://${hostRef}.${config.hostsNamespace}.svc.cluster.local:8080`,
     },
+    host,
   }
 }
