@@ -6,6 +6,7 @@ import { reloadPage } from '@lib/reloadPage'
 import type { InvitationPreview } from '@/app/types/api'
 import { InvitationClient } from '../../invitations/[token]/InvitationClient'
 import {
+  type Answer,
   ME_FAILURES,
   OTHER_USER,
   PAGE_USER,
@@ -214,6 +215,44 @@ describe('with the session of the invited person', () => {
   })
 })
 
+describe('accepting', () => {
+  const PENDING = 'Accept your Evenfire invitation.'
+  const answers: Array<[string, Answer, string]> = [
+    [
+      'accepted',
+      { status: 200, body: { ...accepted, accepted: true } },
+      'Set your password to finish joining Evenfire.',
+    ],
+    ['refused', { status: 400, body: { error: 'Invitation is not pending' } }, PENDING],
+  ]
+
+  it.each(answers)(
+    'announces nothing before the server answers: %s',
+    async (_name, answer, then) => {
+      const answered = held()
+      const pending: InvitationPreview = { ...accepted, status: 'pending', acceptedAt: null }
+      network({
+        'GET /me': [edge('meWithoutSession')],
+        'POST /invitations/accept': [answered.step],
+      })
+      openApp(
+        <InvitationClient invitationToken="link" initialInvitation={pending} initialError="" />
+      )
+      await settle()
+      const announced = screen.getByRole('status')
+      expect(announced).toHaveTextContent(PENDING)
+
+      click('Accept invitation')
+      await settle()
+      expect(sentTo('POST', '/invitations/accept')).toHaveLength(1)
+      expect(announced).toHaveTextContent(PENDING)
+
+      await answered.release(answer)
+      expect(announced).toHaveTextContent(then)
+    }
+  )
+})
+
 describe('with the session over', () => {
   it.each<[string, Step]>([
     ['expired', expired],
@@ -225,6 +264,16 @@ describe('with the session over', () => {
     expect(attempts()).toHaveLength(1)
     expect(renewals()).toBe(1)
     expect(logouts()).toBe(1)
+  })
+
+  it('announces the last screen, which has no alert', async () => {
+    await open([ended], { [SEND]: [expired] })
+    const announced = screen.getByRole('status')
+    expect(announced).toHaveTextContent('Set your password to finish joining Evenfire.')
+    await submit()
+    expectLastScreen()
+    expect(screen.getByRole('status')).toBe(announced)
+    expect(announced).toHaveTextContent('Sign in to continue with your account.')
   })
 
   it('shows it too to who came from the email and has none, after an outage', async () => {

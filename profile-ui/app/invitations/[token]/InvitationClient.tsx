@@ -323,7 +323,8 @@ export function InvitationClient({
     if (!invitation) return
     const previousInvitation = invitation
     setError('')
-    applyInvitationUpdate({
+    // The next form shows at once, disabled. The status waits for the answer: it is announced.
+    setInvitation({
       ...invitation,
       status: 'accepted',
       acceptedAt: invitation.acceptedAt || new Date().toISOString(),
@@ -443,7 +444,10 @@ export function InvitationClient({
         <div className="stack-tight">
           <p className="eyebrow">Evenfire Invitation</p>
           <h1 className="page-title page-title--large">{pageTitle}</h1>
-          <p className="body-copy">{pageStatus}</p>
+          {/* Always here: a screen reader only announces the changes of a region it already knows. */}
+          <p className="body-copy" role="status">
+            {pageStatus}
+          </p>
         </div>
 
         {error ? (
