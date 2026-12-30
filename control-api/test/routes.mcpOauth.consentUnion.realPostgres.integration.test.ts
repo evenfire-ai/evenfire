@@ -33,6 +33,7 @@ import {
   seedAllowlistedContext,
   seedControlAdmin,
 } from './fixtures/contextAllowlist.js'
+import { unansweredReads } from './helpers/accessCatalogCluster.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
@@ -103,8 +104,6 @@ const fails = (status: number) => (response: ServerResponse) => {
   response.writeHead(status, { 'content-type': 'application/json' })
   response.end(JSON.stringify({ kind: 'Status', code: status, message: 'injected' }))
 }
-const neverAnswers = () => {}
-
 describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
   const database = `control_api_consent_union_${randomUUID().replace(/-/g, '')}`
   const kube = new TemporaryKubernetesApi()
@@ -457,6 +456,10 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
     // Below two deadlines in a row.
     const ONE_DEADLINE_MS = 9_500
 
+    const { waiting, answer: neverAnswers } = unansweredReads()
+    afterEach(() => waiting.clear())
+
+    /** And the read is abandoned, not left open against the apiserver. */
     async function expectFailsAtTheDeadline(work: () => Promise<{ status: number }>) {
       const { answer, elapsedMs } = await timed(() =>
         Promise.race([
@@ -469,6 +472,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       expect(answer.status).toBe(500)
       expect(elapsedMs).toBeGreaterThan(4_900)
       expect(elapsedMs).toBeLessThan(ONE_DEADLINE_MS)
+      await vi.waitFor(() => expect(waiting.size).toBe(0))
     }
 
     it('does not wait for the Host of a team when the agent of the user allows', async () => {

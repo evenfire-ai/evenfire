@@ -69,6 +69,26 @@ describe('the access catalog', () => {
     expect(mocks.controlApiRequest).not.toHaveBeenCalled()
   })
 
+  it('answers the text 429 of the limiter of Control API as a 429', async () => {
+    const client = await vi.importActual<typeof import('../src/controlApiClient.js')>(
+      '../src/controlApiClient.js'
+    )
+    mocks.controlApiRequest.mockImplementation(client.controlApiRequest)
+    vi.stubGlobal('fetch', async () => {
+      return new Response('Too many requests', { status: 429, headers: { 'retry-after': '7' } })
+    })
+    try {
+      const response = await read(CATALOG)
+      expect({ status: response.status, body: response.body }).toEqual({
+        status: 429,
+        body: { error: 'rate_limited', retryAfterSeconds: 7 },
+      })
+      expect(response.headers['retry-after']).toBe('7')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('refuses a request without a valid session before reading its sections', async () => {
     mocks.verifyToken.mockReturnValue(null)
     expect((await read(`${CATALOG}?sections=`)).status).toBe(401)

@@ -60,3 +60,15 @@ export const failsWith = (status: number) => (response: ServerResponse) => {
   response.end(JSON.stringify({ kind: 'Status', code: status, message: 'injected' }))
 }
 export const neverAnswers = () => {}
+
+/** `neverAnswers`, with the requests whose client is still waiting. */
+export function unansweredReads() {
+  const waiting = new Set<ServerResponse>()
+  return {
+    waiting,
+    answer: (response: ServerResponse) => {
+      waiting.add(response)
+      response.once('close', () => waiting.delete(response))
+    },
+  }
+}

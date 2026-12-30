@@ -12,7 +12,7 @@
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \
  *     test/services.access.accessCatalog.failures.realPostgres.integration.test.ts
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import pino from 'pino'
@@ -23,7 +23,7 @@ import type { K8sGateway } from '../src/k8s.js'
 import { type AccessCatalog, readAccessCatalog } from '../src/services/access/accessCatalog.js'
 import { CATALOG_SECTIONS, type CatalogSection } from '../src/services/access/catalogSections.js'
 import { bakedOAuth } from './fixtures/legacyOAuthGrant.js'
-import { catalogCluster, failsWith, neverAnswers } from './helpers/accessCatalogCluster.js'
+import { catalogCluster, failsWith, unansweredReads } from './helpers/accessCatalogCluster.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
@@ -121,6 +121,7 @@ describeRealPostgres('sections of the access catalog when reads fail (real Postg
     'not found': new TemporaryKubernetesApi(),
     silent: new TemporaryKubernetesApi(),
   }
+  const unanswered = unansweredReads()
   let adminPool: Pool
   let dbPool: Pool
   let gateways: Record<keyof typeof apis, K8sGateway>
@@ -135,7 +136,7 @@ describeRealPostgres('sections of the access catalog when reads fail (real Postg
 
     apis.fails.answerReads = failsWith(500)
     apis['not found'].answerReads = failsWith(404)
-    apis.silent.answerReads = neverAnswers
+    apis.silent.answerReads = unanswered.answer
     for (const api of Object.values(apis)) await api.start()
     gateways = {
       healthy: gatewayTo(apis.healthy),
@@ -251,6 +252,15 @@ describeRealPostgres('sections of the access catalog when reads fail (real Postg
     const found = catalog.sections[section]
     return 'items' in found ? (found.items as unknown[] as Array<Record<string, unknown>>) : null
   }
+
+  it('abandons at the deadline every read that does not answer', async () => {
+    for (const read of ['host', 'contexts', 'mcpservers', 'workflowrecipes'] as const) {
+      const started = catalogOf(users['only that host'], { [read]: 'silent' })
+      await vi.waitFor(() => expect(unanswered.waiting.size, read).toBeGreaterThan(0))
+      await started
+      await vi.waitFor(() => expect(unanswered.waiting.size, read).toBe(0))
+    }
+  }, 30_000)
 
   it.each(Object.keys(GRANTS) as Situation[])(
     'follows the rules for a user with %s, whatever fails',

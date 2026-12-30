@@ -187,6 +187,32 @@ describe('team routes that name the team in the path', () => {
     }
   })
 
+  it('answers the text 429 of the limiter of Control API as a 429 on every route', async () => {
+    mocks.controlApiFetch.mockImplementation(
+      async () =>
+        new Response('Too many requests', { status: 429, headers: { 'retry-after': '7' } })
+    )
+    for (const call of requestsFor(TEAM)) {
+      expect(await send(call), call.path).toEqual({
+        status: 429,
+        body: { error: 'rate_limited', retryAfterSeconds: 7 },
+      })
+    }
+  })
+
+  it('refuses to change or remove the membership of the caller, without calling Control API', async () => {
+    const errors = []
+    for (const call of requestsFor(TEAM, USER).filter(({ path }) => path.includes(USER))) {
+      const { status, body } = await send(call)
+      errors.push([call.method, status, (body as { error: string }).error])
+    }
+    expect(errors).toEqual([
+      ['PATCH', 400, 'Use dedicated self-role flow; self role change disabled here'],
+      ['DELETE', 400, 'Cannot delete yourself from this endpoint'],
+    ])
+    expect(mocks.controlApiFetch).not.toHaveBeenCalled()
+  })
+
   // The page of a proxy in between is no answer of Control API, whatever its status.
   it.each([200, 403, 404, 503])('answers 502 for a %i that is not JSON', async status => {
     mocks.controlApiFetch.mockImplementation(async () => new Response('<html>', { status }))
