@@ -519,5 +519,28 @@
     "file": "playwright.svg",
     "source": "User-provided playwright-logo.svg, 2026-11-26",
     "license": null
+  },
+  {
+    "service": "ClickUp",
+    "file": "clickup.svg",
+    "url": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/clickup.svg",
+    "source": "native",
+    "license": null
+  },
+  {
+    "service": "Vercel",
+    "file": "vercel-on-dark.svg",
+    "url": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/vercel-light.svg",
+    "source": "native",
+    "license": null,
+    "modifications": "viewBox added so the mark scales. Geometry retained."
+  },
+  {
+    "service": "Vercel",
+    "file": "vercel.svg",
+    "url": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/vercel.svg",
+    "source": "native",
+    "license": null,
+    "modifications": "viewBox added so the mark scales. Geometry retained."
   }
 ]
