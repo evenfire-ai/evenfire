@@ -3,6 +3,7 @@ import type { Request, Response } from 'express'
 import bcrypt from 'bcryptjs'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
+import { config } from '../src/config.js'
 import { initDb, pool } from '../src/db.js'
 import { handleGrantDelete } from '../src/routes/gfs/grants.js'
 import { handleShareDelete } from '../src/routes/gfs/shares.js'
@@ -149,6 +150,28 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       purpose: 'protected',
       policy: SESSION_POLICY,
     }).then(result => result.status)
+  }
+
+  /** Every event names this person and the sign-in of their kind. */
+  function expectEventsBy(
+    after: MemberAccessSnapshot,
+    actorId: string,
+    kind: 'member' | 'control admin'
+  ): void {
+    expect(config.adminJwtAudience).not.toBe(config.jwtAudience)
+    const [issuer, audience] =
+      kind === 'member'
+        ? [config.jwtIssuer, config.jwtAudience]
+        : [config.adminJwtIssuer, config.adminJwtAudience]
+    expect(after.events.length).toBeGreaterThan(0)
+    for (const event of after.events) {
+      expect(event).toMatchObject({
+        operator_sub: actorId,
+        decision_actor_sub: actorId,
+        identity_issuer: issuer,
+        resource_aud: audience,
+      })
+    }
   }
 
   /** The member's rows after the removal, compared with the rows before it. */
@@ -604,7 +627,7 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       const after = await fixture.snapshot(member)
       expectAccessEnded(member, outcome, before, after)
       expect(after.events).toHaveLength(8)
-      expect(new Set(after.events.map(event => event.operator_sub))).toEqual(new Set([manager.id]))
+      expectEventsBy(after, manager.id, 'member')
       // A team admin acts as their own Desktop session, not as the operator.
       expect(after.gfsAudit).toHaveLength(2)
       for (const row of after.gfsAudit) {
@@ -861,7 +884,9 @@ describeRealPostgres('member removal ends the access of the member on real Postg
     if ('error' in completed) throw new Error(completed.error)
     const after = await fixture.snapshot(member)
     expectAccessEnded(member, 'retired', before, after)
-    expect(new Set(after.events.map(event => event.operator_sub)).size).toBe(1)
+    // The new administrator removes the inviter's member account.
+    expect(completed.id).not.toBe(inviter.id)
+    expectEventsBy(after, completed.id, 'control admin')
     const accepted = await acceptInvitationById([], clientEmail, desktopInvitationId)
     if ('error' in accepted) throw new Error(String(accepted.error))
     const copied = await testPool.query<{ team_id: string; role: string; status: string }>(

@@ -593,6 +593,12 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
         owned: `grant_kind = 'user' AND user_id = $1`,
         add: (member: FixtureUser) => fixture.connectPersonally(member.id, 'race-second-connector'),
       },
+      {
+        rows: 'approval requests',
+        table: 'workflow_approval_requests',
+        owned: `target_user_id = $1::uuid AND status IN ('pending', 'approved')`,
+        add: (member: FixtureUser) => fixture.requestApproval(member.id, 'pending'),
+      },
     ])('locks the $rows of the member in the order of their ids', async ({ table, owned, add }) => {
       const member = await fixture.seedMember('row-order', outcome, await seedTeams())
       await add(member)
@@ -603,7 +609,7 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
         )
       ).rows.map(row => row.id)
       // The table now holds the row with the lowest id last.
-      await testPool.query(`UPDATE ${table} SET updated_at = NOW() WHERE id::text = $1`, [ids[0]])
+      await testPool.query(`UPDATE ${table} SET id = id WHERE id::text = $1`, [ids[0]])
 
       const removed = await whileWaiting(
         client => lockRow(client, table, 'id::text = $1', [ids[0]]),
