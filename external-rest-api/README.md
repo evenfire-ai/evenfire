@@ -99,8 +99,10 @@ The new access discovery endpoints are forwarding-only endpoints that preserve c
   (`.` and `..` included) can be hidden.
 - `GET /api/v1/me/access/catalog` forwards to `control-api` `GET /api/v1/external/access/catalog`.
   `external-rest-api` refuses an invalid `sections` itself, with `400 invalid_sections`, and answers
-  with `Cache-Control: no-store`. Each section has its own `status`; only `ok` means that what is not
-  listed does not exist.
+  with `Cache-Control: no-store`. Each section has its own `status`; only `ok` means that nothing is
+  missing from its list. `connectors` lists the servers of the contexts that the user's agents use, so
+  it can be `ok` and empty for a user who holds a context without an agent and may still connect an
+  account of its servers.
 - `/api/v1/teams/:teamId/...` forwards to `control-api` `/api/v1/external/teams/:teamId/...`, and its
   directory search to `/api/v1/external/directory/search?teamId=`. `control-api`'s 4xx and 503 keep
   their status; any other failure of it is a `502`.
