@@ -163,8 +163,9 @@ export interface VisibleAgentHost {
  * and a 404. Any other read failure propagates, because it says nothing about
  * whether the Host still exists.
  *
- * Shared by the per-agent catalogs and the consent gate so that every Host a
- * catalog shows is a Host the gate counts.
+ * Shared by the per-agent catalogs and the consent gate so that both see the same
+ * Hosts. Which of them count is for the gate to say: for a shared account, only
+ * those assigned to the user directly.
  */
 async function readVisibleAgentHost(
   gateway: Pick<K8sGateway, 'getResource'>,
