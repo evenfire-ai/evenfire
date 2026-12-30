@@ -6,7 +6,7 @@ import { issueRpcDelegationV2 } from '../services/rpcDelegationService.js'
 const ACCESS_PATH_PATTERN = /^ap1_[A-Za-z0-9_-]{43}$/
 const AUTHORIZATION_REVISION_PATTERN = /^ar1_[A-Za-z0-9_-]{43}$/
 
-function boundedClientVersion(value: unknown): string | undefined {
+export function boundedClientVersion(value: unknown): string | undefined {
   const normalized = typeof value === 'string' ? value.trim() : ''
   return normalized && normalized.length <= 128 ? normalized : undefined
 }

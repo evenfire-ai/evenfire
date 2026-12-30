@@ -209,7 +209,7 @@ export function loadConfiguredUserAccessIntent(env: NodeJS.ProcessEnv): Configur
       'issue_and_accept'
     ),
     sessionV2Acceptance: parseBoolean(env, 'CONTROL_API_USER_ACCESS_SESSION_V2_ACCEPTANCE', true),
-    sessionV2Issuance: parseBoolean(env, 'CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE', false),
+    sessionV2Issuance: parseBoolean(env, 'CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE', true),
     actionContextV2: parseBoolean(env, 'CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2', false),
     rpcDelegationV2: parseBoolean(env, 'CONTROL_API_USER_ACCESS_RPC_DELEGATION_V2', false),
     legacySwitchEndpoint: parseBoolean(env, 'CONTROL_API_USER_ACCESS_LEGACY_SWITCH_ENDPOINT', true),
@@ -229,7 +229,7 @@ export const reconstructionReadiness: DeploymentReadiness = Object.freeze({
   legacySwitchAuthorization: 'ready',
   legacyDrainAccepted: false,
   sessionV2Acceptance: 'ready',
-  sessionV2Issuance: 'unavailable',
+  sessionV2Issuance: 'ready',
   accessBudget: 'ready',
   // The resolver exists for foundation validation, but its public rollout is
   // owned by the later runtime unit and remains unavailable in PR 1.

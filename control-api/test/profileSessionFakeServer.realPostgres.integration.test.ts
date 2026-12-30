@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import bcrypt from 'bcryptjs'
+import { Pool } from 'pg'
 import { FakeServer, type Outage, type Token } from '../../profile-ui/session-model/fakeServer.js'
 import type { EdgeReply } from './helpers/externalEdge.js'
 import {
@@ -9,7 +10,8 @@ import {
   createProfileSessionPair,
   serve,
 } from './helpers/profileSessionPair.js'
-import { type SessionUser, v2Issuance } from './helpers/userSessionV2World.js'
+import { type SessionUser, userSessionV2Database } from './helpers/userSessionV2World.js'
+import { v2Issuance } from './helpers/v2IssuanceSwitch.js'
 import './realPostgres.requirement.ts'
 
 // The model of Profile UI's session runs on a fake of the edge and control-api. Here the fake gets
@@ -20,8 +22,8 @@ import './realPostgres.requirement.ts'
 // Time passes by moving the sessions into the past and signing the same claims again.
 
 vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => {
-  const { v2IssuancePolicyModule } = await import('./helpers/userSessionV2World.js')
-  return v2IssuancePolicyModule(importOriginal as never)
+  const { switchableRuntimePolicy } = await import('./helpers/v2IssuanceSwitch.js')
+  return switchableRuntimePolicy(importOriginal)
 })
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -239,15 +241,33 @@ type Side = {
 
 describeRealPostgres('the fake server of the session model', () => {
   let pair: ProfileSessionPair
+  let adminPool: Pool | undefined
+  const database = userSessionV2Database()
   let hashes: Record<Person, string>
+  /** What the cases without a working control-api open. */
+  const closing: Array<() => Promise<void>> = []
 
   beforeAll(async () => {
-    pair = await createProfileSessionPair(adminUrl!)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pair = await createProfileSessionPair(adminUrl!, database)
     const [ana, luis, ines] = await Promise.all(PEOPLE.map(who => bcrypt.hash(passwordOf(who), 12)))
     hashes = { ana: ana!, luis: luis!, ines: ines! }
   }, 120_000)
   afterAll(async () => {
-    await pair?.close()
+    try {
+      try {
+        for (const close of closing) await close()
+      } finally {
+        try {
+          await pair?.close()
+        } finally {
+          await adminPool?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
+        }
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   const codeOf = (status: number, body: any): string => {
@@ -569,7 +589,6 @@ describeRealPostgres('the fake server of the session model', () => {
   describe('while control-api fails', () => {
     type Said = { status: number; headers: Record<string, string>; text: string }
     const outages = {} as Record<Outage, string>
-    const closing: Array<() => Promise<void>> = []
 
     beforeAll(async () => {
       const { w, config } = pair
@@ -641,9 +660,6 @@ describeRealPostgres('the fake server of the session model', () => {
         outages[kind] = `${double.url}/api/v1`
       }
     }, 60_000)
-    afterAll(async () => {
-      for (const close of closing) await close()
-    })
 
     // Without control-api the state of the invitation or of the link changes nothing.
     const cases = CASES.filter(c => (c.invitation ?? 'accepted') === 'accepted' && !c.usedReset)

@@ -130,18 +130,6 @@ function candidateForRequest(req: AuthedRequest): {
 
   if (req.params.hostRef !== undefined) {
     const host = canonicalHostRef(req.params.hostRef)
-    if (method === 'POST' && path === '/desktop/:hostRef/session') {
-      return { operationId: 'remote_desktop.open', target: { hostRef: host.authorityHostRef } }
-    }
-    if (
-      (method === 'POST' && path === '/desktop/:hostRef/reconnect') ||
-      path === '/desktop/:hostRef/view/*'
-    ) {
-      return {
-        operationId: 'remote_desktop.reconnect',
-        target: { hostRef: host.authorityHostRef },
-      }
-    }
     const hostRead = targetForHostRead(req)
     if (hostRead) return hostRead
 
@@ -313,12 +301,7 @@ export function bindRouteActionV2(
   return Object.freeze({ operationId: candidate.operationId, target, targetHash })
 }
 
-const UNAVAILABLE_V2_DERIVED_VIEW_OPERATIONS = new Set([
-  'sandbox.open',
-  'sandbox.reconnect',
-  'remote_desktop.open',
-  'remote_desktop.reconnect',
-])
+const UNAVAILABLE_V2_DERIVED_VIEW_OPERATIONS = new Set(['sandbox.open', 'sandbox.reconnect'])
 
 /**
  * Keeps v2 derived-view work unavailable until a consumer-frequency policy is
@@ -541,8 +524,6 @@ export function runtimeHostEdgeContext(
     }
   } = {}
 ): {
-  accessScope?: 'team' | 'user'
-  teamId?: string | null
   requestId?: string
   directRunBinding?: {
     runId: string
@@ -556,8 +537,5 @@ export function runtimeHostEdgeContext(
   // because its destination is missing or malformed; the resolver fails closed.
   if (authorized) return { ...extra, authorizedActionV2: authorized }
   if (req.userDelegationV2) throw new RouteActionBindingError('invalid_binding')
-  return {
-    ...extra,
-    teamId: req.auth?.teamId ?? null,
-  }
+  return { ...extra }
 }

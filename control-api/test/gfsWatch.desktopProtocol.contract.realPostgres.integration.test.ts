@@ -325,11 +325,6 @@ describeRealPostgres('GFS watch wire contract: real producer, desktop parser', (
       'watch_reauthorize'
     )
 
-    const v2Policy = await policyWith({ acceptV1: true, acceptV2: true, issueV2: true })
-    url = await mount({
-      authenticate: (token, options) =>
-        authn.authenticateExternalUserSession(token, { ...options, policy: v2Policy }),
-    })
     const v2 = await issuance.issueExternalUserSession(
       {
         contract: 'v2',
@@ -339,7 +334,7 @@ describeRealPostgres('GFS watch wire contract: real producer, desktop parser', (
         role: 'member',
         authenticationMethods: ['pwd'],
       },
-      { policy: v2Policy }
+      { policy: await accessPolicy.resolveEffectiveUserAccessPolicy() }
     )
     // A V2 session opens and commands like a V1 one: no code of its own reaches the desktop.
     const v2Stream = await open(url, { token: v2.token } as TestUser, [])

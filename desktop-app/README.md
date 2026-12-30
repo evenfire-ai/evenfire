@@ -5,7 +5,7 @@ Electron desktop client with a React renderer. The app authenticates through `ex
 ## Security Model
 
 - User session token is obtained from `external-rest-api`.
-- RPC access token is issued by `external-rest-api` via `control-api` and is scoped (`mcp:servers:list`, `mcp:server:invoke`, `host:health:read`, `host:status:read`, `host:activity:read`, `host:message:invoke`, `host:task:read`, `host:session:read`, `host:approval:write`, `desktop:view`, `sandbox:ui:view`) and short-lived.
+- RPC access token is issued by `external-rest-api` via `control-api` and is scoped (`mcp:servers:list`, `mcp:server:invoke`, `host:health:read`, `host:status:read`, `host:activity:read`, `host:message:invoke`, `host:task:read`, `host:session:read`, `host:approval:write`, `sandbox:ui:view`) and short-lived.
 - Desktop app calls only:
   - `external-rest-api` for user/session and token issuance.
   - `rpc-proxy` for agent discovery and invocation.

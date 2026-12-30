@@ -37,7 +37,7 @@ const BINDING = { runId: 'run-1', sessionId: 'session-1', origin: 'direct_chat' 
 
 describe('fetchHostConnectionFromControlApi 403 body', () => {
   it('reads the whole 403 body of a host lookup before returning the denial code', async () => {
-    const { response, state } = streamedDenial('team_membership_missing')
+    const { response, state } = streamedDenial('directory_grant_missing')
 
     const resolved = await fetchHostConnectionFromControlApi('user-1', 'host-1', 'token', {
       fetchImpl: async () => response,

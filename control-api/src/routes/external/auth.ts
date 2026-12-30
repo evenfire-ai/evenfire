@@ -18,6 +18,7 @@ import {
 } from '../../middleware/passwordLoginAdmission.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { type AuthClaims, RpcScope, TEAM_ROLES } from '../../profileTypes.js'
+import { hostAccessOf } from '../../services/access/hostAccess.js'
 import { getLiveTeamMembership } from '../../services/access/liveTeamAuthorization.js'
 import { resolveEffectiveUserAccessPolicy } from '../../services/access/userAccessRuntimePolicy.js'
 import { authenticateExternalUserSession } from '../../services/auth/externalSessionAuthentication.js'
@@ -37,14 +38,9 @@ import {
   revokeLegacyUserSession,
   revokeUserSession,
 } from '../../services/auth/userSessionService.js'
-import {
-  getTeamAgents,
-  getUserAgents,
-  requestProfilePasswordReset,
-} from '../../services/directory/index.js'
+import { requestProfilePasswordReset } from '../../services/directory/index.js'
 import {
   SANDBOX_UI_RPC_HOST_REF,
-  classifyRpcTokenDenial,
   issueRpcAccessToken,
   normalizeRequestedHostRefs,
   normalizeRequestedScopes,
@@ -551,16 +547,9 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
           return res.status(403).json({ error: 'sandbox_ui_host_ref_exclusive' })
         }
         if (agentHostRefs.length > 0) {
-          const userAgents = await getUserAgents(claims.userId)
-          const grantedHostRefs = new Set(userAgents.agentNames)
-          if (liveTeam) {
-            const teamAgents = await getTeamAgents(liveTeam.teamId)
-            for (const agentName of teamAgents.agentNames) grantedHostRefs.add(agentName)
-          }
-          if (agentHostRefs.some(hostRef => !grantedHostRefs.has(hostRef))) {
-            return res.status(403).json({
-              error: liveTeam ? 'host_access_denied' : 'direct_host_access_required',
-            })
+          const access = await hostAccessOf(pool, claims.userId)
+          if (agentHostRefs.some(hostRef => !access.has(hostRef))) {
+            return res.status(403).json({ error: 'host_access_denied' })
           }
         }
 
@@ -570,12 +559,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
         // paying the sandbox UI recipe lookup cost or receiving unused grants.
         if (
           requestsSandboxUiScope &&
-          (await userHasUiBearingRecipeAccess(
-            claims.userId,
-            gateway,
-            pool,
-            liveTeam?.teamId ?? null
-          ))
+          (await userHasUiBearingRecipeAccess(claims.userId, gateway, pool))
         ) {
           extraScopes.push('sandbox:ui:view')
         }
@@ -586,12 +570,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
         }
         const result = issueRpcAccessToken(auth, req.body?.scopes, hostRefs, extraScopes)
         if (!result) {
-          // Distinguish "you need a team for this" from a generic scope failure so
-          // the desktop app can act on it (e.g. prompt to join/switch a team)
-          // instead of surfacing an opaque "no access" state.
-          return res
-            .status(403)
-            .json({ error: classifyRpcTokenDenial(auth, req.body?.scopes, extraScopes) })
+          return res.status(403).json({ error: 'no_permitted_scopes' })
         }
         return res.status(200).json(result)
       } catch (error) {

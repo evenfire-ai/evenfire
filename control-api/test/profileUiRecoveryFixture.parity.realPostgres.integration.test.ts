@@ -6,7 +6,6 @@ import type { Server } from 'node:http'
 import { Pool } from 'pg'
 import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
-import { v2IssuancePolicyModule } from './helpers/userSessionV2World.js'
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const realPg = adminUrl ? describe : describe.skip
@@ -175,10 +174,6 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
       storeDesktopAuthorizationToken: vi.fn(),
     }))
 
-    vi.doMock('../src/services/access/userAccessRuntimePolicy.js', importOriginal =>
-      v2IssuancePolicyModule(importOriginal as never)
-    )
-
     db = await import('../src/db.js')
     await db.initDb()
     fixture = await fixtureModule.createRecoveryControlApi({
@@ -267,7 +262,6 @@ realPg('Profile UI recovery lane fixture parity on PostgreSQL 16', () => {
       await admin?.end()
       vi.unstubAllEnvs()
       vi.doUnmock('../src/services/invitationFlowRegistrationService.js')
-      vi.doUnmock('../src/services/access/userAccessRuntimePolicy.js')
     }
   })
 

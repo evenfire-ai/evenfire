@@ -15,8 +15,18 @@ import {
   trustedEdgeActionContextHeader,
 } from '../routeActionBindingV2.js'
 import { startActiveViewLease } from '../services/activeViewLease.js'
+import {
+  isRecipeAccessDenial,
+  respondRecipeAccessDenied,
+  respondUserTokenRefused,
+  userTokenRefusalCode,
+} from '../services/controlApiRefusal.js'
 import { normalizeViewPath } from '../services/sandboxUiPath.js'
-import { listSandboxUiApps, lookupSandboxUiRegistry } from '../services/sandboxUiRegistry.js'
+import {
+  type RegistryUser,
+  listSandboxUiApps,
+  lookupSandboxUiRegistry,
+} from '../services/sandboxUiRegistry.js'
 import {
   type SandboxUiSessionClaims,
   buildSandboxUiSetCookie,
@@ -25,7 +35,6 @@ import {
 } from '../services/sandboxUiSession.js'
 import { tokenDeclaresV2 } from '../userDelegationV2.js'
 import { recipeGoneHtml, recipeUpdatingHtml } from '../views/sandboxUiStatus.js'
-import { parseCookies } from './desktopProxy.js'
 
 /**
  * POST /api/v1/sandbox-ui/:recipeNs/:recipeName/session
@@ -36,16 +45,20 @@ import { parseCookies } from './desktopProxy.js'
  *   1. `requireRpcAuth` — RPC JWT (RS256, iss=control-api, aud=rpc-proxy).
  *   2. `requireScope('sandbox:ui:view')` — issued by control-api when the
  *      user has at least one UI-bearing recipe in their allowlist.
- *   3. Per-recipe ACL — the registry client passes `forUser=<sub>` and only
- *      includes `forTeam=<teamId>` for team-scoped RPC tokens. Teamless tokens
- *      are re-checked against direct user grants. A non-allowlisted user gets
- *      403 even if their token carries the scope (the scope is a coarse "this
- *      user has at least one UI" gate; the per-recipe ACL is authoritative).
+ *   3. Per-recipe ACL — the registry client passes `forUser=<sub>` and
+ *      control-api checks that the user reaches the recipe, directly or through
+ *      any of their teams. A user who does not gets 403 even if their token
+ *      carries the scope (the scope is a coarse "this user has at least one UI"
+ *      gate; the per-recipe ACL is authoritative).
+ *
+ * A token for the recipe itself needs no scope: it is relayed to control-api,
+ * which checks its session together with the ACL.
  *
  * Status mapping:
  *   204  — cookie minted, Set-Cookie sent
- *   401  — RPC JWT invalid/expired (handled by middleware)
- *   403  — caller lacks `sandbox:ui:view` (middleware) OR not in recipe ACL
+ *   401  — token invalid/expired, or its session is no longer live
+ *   403  — caller lacks `sandbox:ui:view`, or its token is for another resource
+ *          (middleware), OR not in recipe ACL
  *   404  — recipe missing or has no `ui:` block
  *   409  — recipe found but not yet `active`
  *   500  — registry lookup failed
@@ -91,9 +104,29 @@ function respondUpdating(
   res.json({ error: 'recipe_updating', reason })
 }
 
-function teamIdForSandboxUiRegistry(req: AuthedRequest): string | undefined {
-  const auth = req.auth
-  return auth?.accessScope === 'team' && auth.teamId ? auth.teamId : undefined
+const resourceTokenOf = (req: AuthedRequest): string | undefined =>
+  req.resourceAccess ? extractAuthToken(req) : undefined
+
+function registryUserOf(req: AuthedRequest): RegistryUser {
+  const resourceToken = resourceTokenOf(req)
+  return { userId: req.auth!.sub, ...(resourceToken ? { resourceToken } : {}) }
+}
+
+/**
+ * Answers a control-api 401 or 403 of an `oauth/*` call. What is about the user
+ * keeps its status and code. Anything else is a failure between the services,
+ * and the user must not read it as their own: 502. Returns false for any other
+ * status.
+ */
+async function respondOAuthRefusal(upstream: globalThis.Response, res: Response): Promise<boolean> {
+  if (upstream.status !== 401 && upstream.status !== 403) return false
+  // An unreadable body carries no code, so it ends in the 502.
+  const body = await upstream.text().catch(() => '')
+  const code = upstream.status === 401 ? userTokenRefusalCode(body) : null
+  if (code) respondUserTokenRefused(res, code)
+  else if (upstream.status === 403 && isRecipeAccessDenial(body)) respondRecipeAccessDenied(res)
+  else res.status(502).json({ error: 'control_api_auth_failed' })
+  return true
 }
 
 function isV2ViewRequest(req: AuthedRequest): boolean {
@@ -148,16 +181,31 @@ function requireSandboxOAuthAuthority(req: AuthedRequest, res: Response, next: N
 
 function controlApiOAuthHeaders(req: AuthedRequest): Record<string, string> {
   const actionContext = trustedEdgeActionContextHeader(req)
+  const resourceToken = resourceTokenOf(req)
   return {
     authorization: `Bearer ${config.controlApiServiceToken}`,
     'x-service-token': config.controlApiServiceName,
     'content-type': 'application/json',
     ...(actionContext ? { 'x-clerum-edge-action-context': actionContext } : {}),
+    ...(resourceToken ? { 'x-rpc-access-token': resourceToken } : {}),
   }
 }
 
-function sandboxOAuthUser(req: AuthedRequest, res: Response): string | null {
-  if (isV2ViewRequest(req)) return req.auth!.sub
+export function parseCookies(header: string): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const pair of header.split(';')) {
+    const [name, ...rest] = pair.trim().split('=')
+    if (name) result[name.trim()] = rest.join('=').trim()
+  }
+  return result
+}
+
+/** Who calls and, from a cookie minted with a resource token, in which session. */
+function sandboxOAuthCaller(
+  req: AuthedRequest,
+  res: Response
+): { userId: string; session?: { sid: string; sv: number } } | null {
+  if (isV2ViewRequest(req)) return { userId: req.auth!.sub }
   const cookies = parseCookies(req.headers.cookie ?? '')
   const cookieValue = cookies[config.sandboxUiCookieName]
   if (!cookieValue) {
@@ -169,7 +217,7 @@ function sandboxOAuthUser(req: AuthedRequest, res: Response): string | null {
     res.status(401).json({ error: 'sandbox_ui_session_invalid' })
     return null
   }
-  return claims.sub
+  return { userId: claims.sub, ...(claims.session ? { session: claims.session } : {}) }
 }
 
 // Response security headers. CSP is the hard floor; no per-recipe relax.
@@ -345,6 +393,7 @@ export function createSandboxUiSessionRouter(): Router {
         return
       case 'error':
       case 'forbidden':
+      case 'token_refused':
         res.status(503).json({ error: 'authority_unavailable' })
         return
       case 'ok':
@@ -363,8 +412,7 @@ export function createSandboxUiSessionRouter(): Router {
     requireScope('sandbox:ui:view'),
     async (req: AuthedRequest, res: Response) => {
       const userId = req.auth!.sub
-      const teamId = teamIdForSandboxUiRegistry(req)
-      const result = await listSandboxUiApps(userId, teamId)
+      const result = await listSandboxUiApps(userId)
       if (result.kind === 'error') {
         res.status(result.status === 502 ? 502 : 500).json({ error: 'apps_lookup_failed' })
         return
@@ -389,9 +437,8 @@ export function createSandboxUiSessionRouter(): Router {
         return
       }
       const userId = req.auth!.sub
-      const teamId = teamIdForSandboxUiRegistry(req)
 
-      const result = await lookupSandboxUiRegistry(recipeNs, recipeName, userId, teamId)
+      const result = await lookupSandboxUiRegistry(recipeNs, recipeName, registryUserOf(req))
       switch (result.kind) {
         case 'not_found':
           emitSessionMint({ outcome: 'not_found', userId, recipeNs, recipeName })
@@ -399,7 +446,17 @@ export function createSandboxUiSessionRouter(): Router {
           return
         case 'forbidden':
           emitSessionMint({ outcome: 'forbidden', userId, recipeNs, recipeName })
-          res.status(403).json({ error: 'recipe_acl_denied' })
+          respondRecipeAccessDenied(res)
+          return
+        case 'token_refused':
+          emitSessionMint({
+            outcome: 'unauthorized',
+            userId,
+            recipeNs,
+            recipeName,
+            reason: result.code,
+          })
+          respondUserTokenRefused(res, result.code)
           return
         case 'not_ready':
           emitSessionMint({
@@ -435,7 +492,7 @@ export function createSandboxUiSessionRouter(): Router {
       // would add a per-mint K8s round-trip and the view/* path surfaces
       // transient empty-Endpoints as a styled "updating" 503 anyway. So
       // `ok` from the registry is sufficient.
-      const cookie = createSandboxUiSession(userId, recipeNs, recipeName)
+      const cookie = createSandboxUiSession(userId, recipeNs, recipeName, req.resourceAccess)
       const setCookie = buildSandboxUiSetCookie(cookie, recipeNs, recipeName)
       res.setHeader('Set-Cookie', [setCookie])
       res.status(204).end()
@@ -467,9 +524,7 @@ export function createSandboxUiSessionRouter(): Router {
   //   4. Return `{ authorizeUrl }`; the desktop app `shell.openExternal`s
   //      it so the user completes OAuth in the OS browser.
   //
-  // 401/403 from control-api means rpc-proxy↔control-api auth is
-  // misconfigured — coerce to 502 so the user does not interpret it as
-  // their own credential failure.
+  // A 401/403 from control-api is answered by `respondOAuthRefusal`.
   router.post(
     '/sandbox-ui/:recipeNs/:recipeName/oauth/authorize-url',
     requireRpcAuth,
@@ -478,7 +533,6 @@ export function createSandboxUiSessionRouter(): Router {
     async (req: AuthedRequest, res: Response) => {
       const { recipeNs, recipeName } = req.params
       const userId = req.auth!.sub
-      const teamId = teamIdForSandboxUiRegistry(req)
       const oauthClientId =
         typeof req.body?.oauthClientId === 'string' ? String(req.body.oauthClientId).trim() : ''
       if (!oauthClientId) {
@@ -488,19 +542,21 @@ export function createSandboxUiSessionRouter(): Router {
       const background = req.body?.background === true
 
       // For v2, Control API already performed the live selected-path check.
-      // This lookup is only current recipe readiness; the legacy path keeps
-      // its historical user/team ACL check.
+      // This lookup is only current recipe readiness; any other token has the
+      // access of its user checked here.
       const acl = isV2ViewRequest(req)
         ? await lookupSandboxUiRegistry(recipeNs, recipeName)
-        : await lookupSandboxUiRegistry(recipeNs, recipeName, userId, teamId)
+        : await lookupSandboxUiRegistry(recipeNs, recipeName, registryUserOf(req))
       switch (acl.kind) {
         case 'not_found':
           res.status(404).json({ error: 'recipe_not_found' })
           return
         case 'forbidden':
-          res
-            .status(isV2ViewRequest(req) ? 503 : 403)
-            .json({ error: isV2ViewRequest(req) ? 'authority_unavailable' : 'recipe_acl_denied' })
+          if (isV2ViewRequest(req)) res.status(503).json({ error: 'authority_unavailable' })
+          else respondRecipeAccessDenied(res)
+          return
+        case 'token_refused':
+          respondUserTokenRefused(res, acl.code)
           return
         case 'not_ready':
           res.status(409).json({ error: 'recipe_not_ready', reason: acl.reason })
@@ -548,11 +604,7 @@ export function createSandboxUiSessionRouter(): Router {
         return
       }
 
-      // Service-token misconfig: do not surface as 401/403 to the user.
-      if (upstream.status === 401 || upstream.status === 403) {
-        res.status(502).json({ error: 'control_api_auth_failed' })
-        return
-      }
+      if (await respondOAuthRefusal(upstream, res)) return
 
       const upstreamText = await upstream.text().catch(() => '')
 
@@ -599,9 +651,10 @@ export function createSandboxUiSessionRouter(): Router {
   // body so a malicious page that somehow stole the cookie can still only
   // act as the bound user.
   //
-  // 401/403 from control-api means rpc-proxy↔control-api auth is misconfig
-  // — coerce to 502 (don't surface as 401 to the embed which would imply
-  // the user's session is bad).
+  // The cookie outlives the session and the access of its user, so control-api
+  // checks the access on every call, here and on the disconnect below, and the
+  // session when the cookie names one: an RPC access token does not. A 401/403
+  // is answered by `respondOAuthRefusal`.
   router.post(
     '/sandbox-ui/:recipeNs/:recipeName/oauth/token',
     requireSandboxOAuthIdentity,
@@ -609,8 +662,8 @@ export function createSandboxUiSessionRouter(): Router {
     requireSandboxOAuthAuthority,
     async (req: AuthedRequest, res: Response) => {
       const { recipeNs, recipeName } = req.params
-      const userId = sandboxOAuthUser(req, res)
-      if (!userId) return
+      const caller = sandboxOAuthCaller(req, res)
+      if (!caller) return
 
       const oauthClientId =
         typeof req.body?.oauthClientId === 'string' ? String(req.body.oauthClientId).trim() : ''
@@ -629,7 +682,7 @@ export function createSandboxUiSessionRouter(): Router {
             recipeNs,
             recipeName,
             oauthClientId,
-            userId,
+            ...caller,
           }),
           signal: AbortSignal.timeout(config.upstreamTimeoutMs),
         })
@@ -638,10 +691,7 @@ export function createSandboxUiSessionRouter(): Router {
         return
       }
 
-      if (upstream.status === 401 || upstream.status === 403) {
-        res.status(502).json({ error: 'control_api_auth_failed' })
-        return
-      }
+      if (await respondOAuthRefusal(upstream, res)) return
 
       const upstreamText = await upstream.text().catch(() => '')
 
@@ -697,8 +747,8 @@ export function createSandboxUiSessionRouter(): Router {
     requireSandboxOAuthAuthority,
     async (req: AuthedRequest, res: Response) => {
       const { recipeNs, recipeName } = req.params
-      const userId = sandboxOAuthUser(req, res)
-      if (!userId) return
+      const caller = sandboxOAuthCaller(req, res)
+      if (!caller) return
 
       const oauthClientId =
         typeof req.body?.oauthClientId === 'string' ? String(req.body.oauthClientId).trim() : ''
@@ -717,7 +767,7 @@ export function createSandboxUiSessionRouter(): Router {
             recipeNs,
             recipeName,
             oauthClientId,
-            userId,
+            ...caller,
           }),
           signal: AbortSignal.timeout(config.upstreamTimeoutMs),
         })
@@ -726,10 +776,7 @@ export function createSandboxUiSessionRouter(): Router {
         return
       }
 
-      if (upstream.status === 401 || upstream.status === 403) {
-        res.status(502).json({ error: 'control_api_auth_failed' })
-        return
-      }
+      if (await respondOAuthRefusal(upstream, res)) return
 
       if (upstream.status === 204) {
         res.status(204).end()
@@ -814,8 +861,8 @@ export function createSandboxUiSessionRouter(): Router {
         respondUpdating(req, res, recipeNs, recipeName, lookup.reason)
         return
       }
-      if (lookup.kind === 'forbidden') {
-        // Should not happen here (we passed no forUser), but guard for the
+      if (lookup.kind === 'forbidden' || lookup.kind === 'token_refused') {
+        // Should not happen here (we passed no user), but guard for the
         // type checker and a future refactor.
         res.status(403).json({ error: 'recipe_acl_denied' })
         return

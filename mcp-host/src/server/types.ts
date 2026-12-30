@@ -724,10 +724,12 @@ export type CronResultsHandler = (caller?: RuntimeCallerContext) => Array<{
   approval?: { taskId: string; requestId: string; userId: string }
 }>
 export type CronResultAckHandler = (taskId: string, caller?: RuntimeCallerContext) => boolean
+/** `clientGone` aborts when the client leaves, which can happen before the task starts. */
 export type ProgressStreamHandler = (
   taskId: string,
   onEvent: (event: import('../progress/types.js').ProgressEvent) => void,
-  caller?: RuntimeCallerContext
+  caller: RuntimeCallerContext | undefined,
+  clientGone: AbortSignal
 ) => { unsubscribe: () => void } | null | Promise<{ unsubscribe: () => void } | null>
 
 /**

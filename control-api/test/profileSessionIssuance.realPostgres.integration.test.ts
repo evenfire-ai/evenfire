@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import bcrypt from 'bcryptjs'
 import { randomBytes } from 'node:crypto'
+import { Pool } from 'pg'
 import type { PinnedFetchOptions } from '../src/http/pinnedFetch.js'
 import { s256Challenge } from '../src/services/auth/oidcDesktopSignInCode.js'
 import {
@@ -9,7 +10,8 @@ import {
   oidcMemberSignInFakeTransport,
 } from './helpers/oidcMemberSignInFakeProvider.js'
 import { type ProfileSessionPair, createProfileSessionPair } from './helpers/profileSessionPair.js'
-import { type SessionUser, v2Issuance } from './helpers/userSessionV2World.js'
+import { type SessionUser, userSessionV2Database } from './helpers/userSessionV2World.js'
+import { v2Issuance } from './helpers/v2IssuanceSwitch.js'
 import './realPostgres.requirement.ts'
 
 // Which session each way into Profile UI leaves in the browser. Profile UI's own client and its
@@ -30,8 +32,8 @@ vi.mock('../src/http/pinnedFetch.js', async importOriginal => {
 })
 
 vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => {
-  const { v2IssuancePolicyModule } = await import('./helpers/userSessionV2World.js')
-  return v2IssuancePolicyModule(importOriginal as never)
+  const { switchableRuntimePolicy } = await import('./helpers/v2IssuanceSwitch.js')
+  return switchableRuntimePolicy(importOriginal)
 })
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -43,6 +45,8 @@ const REWRITE = '/external-rest-api/'
 
 describeRealPostgres('the session Profile UI asks for', () => {
   let pair: ProfileSessionPair
+  let adminPool: Pool | undefined
+  const database = userSessionV2Database()
   let api: typeof import('../../profile-ui/lib/api')
   let start: typeof import('../../profile-ui/app/api/oidc/start/route')
   let desktopStart: typeof import('../../profile-ui/app/api/oidc/desktop-start/route')
@@ -58,8 +62,10 @@ describeRealPostgres('the session Profile UI asks for', () => {
   }
 
   beforeAll(async () => {
-    pair = await createProfileSessionPair(adminUrl!)
-    vi.stubEnv('EXTERNAL_REST_API_INTERNAL_URL', pair.edge.origin)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pair = await createProfileSessionPair(adminUrl!, database)
+    vi.stubEnv('EXTERNAL_REST_API_INTERNAL_URL', pair.edge.url)
     api = await import('../../profile-ui/lib/api')
     start = await import('../../profile-ui/app/api/oidc/start/route')
     desktopStart = await import('../../profile-ui/app/api/oidc/desktop-start/route')
@@ -73,7 +79,7 @@ describeRealPostgres('the session Profile UI asks for', () => {
       const headers = new Headers(init.headers)
       headers.set('origin', pair.edge.browserOrigin)
       if (session !== null) headers.set('cookie', `profile_session=${session}`)
-      const answer = await real(`${pair.edge.origin}/${url.slice(REWRITE.length)}`, {
+      const answer = await real(`${pair.edge.url}/${url.slice(REWRITE.length)}`, {
         ...init,
         headers,
       })
@@ -82,8 +88,16 @@ describeRealPostgres('the session Profile UI asks for', () => {
     })
   }, 120_000)
   afterAll(async () => {
-    vi.unstubAllGlobals()
-    await pair?.close()
+    try {
+      vi.unstubAllGlobals()
+      try {
+        await pair?.close()
+      } finally {
+        await adminPool?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(async () => {

@@ -37,6 +37,7 @@ import { MockGateway } from './mockGateway.js'
  */
 
 const dbHolder = vi.hoisted(() => ({
+  userId: '10000000-0000-4000-8000-000000000009',
   db: undefined as undefined | { query: (text: string, values?: unknown[]) => Promise<unknown> },
   context: 'ctx-a',
 }))
@@ -49,7 +50,7 @@ vi.mock('../src/db.js', async importActual => {
       query: (text: string, values?: unknown[]) => {
         // Membership is the only non-OAuth read on these paths.
         const member = membershipResult(text, values, {
-          contexts: { 'user-9': [dbHolder.context] },
+          contexts: { [dbHolder.userId]: [dbHolder.context] },
         })
         if (member) return Promise.resolve(member)
         if (!dbHolder.db) throw new Error('test db not initialised')
@@ -177,7 +178,7 @@ async function stateFor(name: string): Promise<string> {
   return signOAuthState(config.oauthStateHmacSecret, {
     subjectKind: 'mcp',
     mcpServerName: name,
-    userId: 'user-9',
+    userId: dbHolder.userId,
     oauthClientId: String((await oauthOf(name)).id),
     grantKind: 'user',
     background: false,
@@ -195,7 +196,7 @@ function mint(name: string) {
     .post('/api/v1/internal/mcp-oauth/authorize-url')
     .set('Authorization', 'Bearer dev-rpc-proxy-token')
     .set('x-service-token', 'rpc-proxy')
-    .send({ mcpServerName: name, userId: 'user-9' })
+    .send({ mcpServerName: name, userId: dbHolder.userId })
 }
 
 function redirectUriOfMint(res: { body: { authorizeUrl?: string } }): string | null {

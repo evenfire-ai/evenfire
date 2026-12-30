@@ -5,9 +5,12 @@ import { requireInternalToken } from '../src/middleware/internalServiceAuth.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { createExternalRouter } from '../src/routes/external/index.js'
 import { createRpcAccessRouter } from '../src/routes/rpc-access/index.js'
+import { HOST_ACCESS_OF_USER_SQL, HOST_ACCESS_SQL } from '../src/services/access/hostAccess.js'
 import { signExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import { signRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import { hostAccessQueryResult, memberState } from './fixtures/hostAccessModel.js'
 import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
 
 const svc = vi.hoisted(() => ({
   acceptInvitation: vi.fn(),
@@ -126,8 +129,13 @@ describe('routes/profile', () => {
     role: 'member',
     authGeneration: 1,
   })
+  const rpcUserId = '00000000-0000-4000-8000-000000000001'
+  const sessionUserId = '00000000-0000-4000-8000-000000000002'
+  const teamA = 'a1111111-1111-4111-8111-111111111111'
+  // The Hosts that the user of the session reaches, for the RPC token issuance.
+  let sessionUserHosts = memberState(sessionUserId, {})
   const rpcAccessToken = signRpcAccessToken({
-    sub: 'u1',
+    sub: rpcUserId,
     typ: 'user',
     teamId: 't1',
     role: 'member',
@@ -168,7 +176,12 @@ describe('routes/profile', () => {
       windowStartMs: Date.now(),
       count: 1,
     })
-    dbMock.query.mockImplementation(async (sql: string) => {
+    sessionUserHosts = memberState(sessionUserId, {})
+    dbMock.query.mockImplementation(async (sql: string, values?: unknown[]) => {
+      if (sql === HOST_ACCESS_OF_USER_SQL) return hostAccessQueryResult(sessionUserHosts, values)
+      if (sql === HOST_ACCESS_SQL) {
+        return hostAccessQueryResult(memberState(rpcUserId, { direct: ['agent-a'] }), values)
+      }
       if (sql.includes('lifecycle_state')) {
         return { rows: [{ lifecycle_state: 'active', lifecycle_version: 1 }], rowCount: 1 }
       }
@@ -188,6 +201,8 @@ describe('routes/profile', () => {
       { metadata: { name: 'agent-b', namespace: 'mcp-host' }, spec: { enabled: true } },
     ]
     return {
+      getResourceExact: createFakeOperationalGateway({ objects: { hosts } }).gateway
+        .getResourceExact,
       listResource: vi.fn(async (plural: string) => {
         if (plural === 'contexts') {
           return [
@@ -213,14 +228,15 @@ describe('routes/profile', () => {
 
   it('returns unauthorized without internal token and supports positive context access flow', async () => {
     const gateway = {
+      getResourceExact: vi.fn(
+        createFakeOperationalGateway({ objects: { hosts: [hostObject('agent-a')] } }).gateway
+          .getResourceExact
+      ),
       listResource: vi.fn(async (plural: string) => {
         if (plural === 'contexts') {
           return [
             { metadata: { name: 'ctx-a' }, spec: { contextId: 'ctx-a', mcpServers: ['mcp-a'] } },
           ]
-        }
-        if (plural === 'hosts') {
-          return [{ metadata: { name: 'agent-a' }, spec: { enabled: true } }]
         }
         return [
           {
@@ -231,43 +247,37 @@ describe('routes/profile', () => {
       }),
     }
 
-    svc.getUserContexts.mockResolvedValue({ userId: 'u1', contextIds: ['ctx-a'] })
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-a'] })
-    svc.getTeamContexts.mockResolvedValue({ teamId: 't1', contextIds: ['ctx-a'] })
-    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-a'] })
+    svc.getUserContexts.mockResolvedValue({ userId: rpcUserId, contextIds: ['ctx-a'] })
+    svc.getUserAgents.mockResolvedValue({ userId: rpcUserId, agentNames: ['agent-a'] })
 
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, gateway)
 
-    await request(app).get('/rpc/access/users/u1/contexts').expect(401)
+    await request(app).get(`/rpc/access/users/${rpcUserId}/contexts`).expect(401)
 
     await withInternalServiceAuth(request(app).get('/external/users/u1/teams')).expect(401)
 
-    await withInternalServiceAuth(request(app).get('/rpc/access/users/u1/agents')).expect(401)
+    await withInternalServiceAuth(request(app).get(`/rpc/access/users/${rpcUserId}/agents`)).expect(
+      401
+    )
 
     await withInternalServiceAuthAndRpcToken(
-      request(app).get('/rpc/access/users/u1/agents')
-    ).expect(200)
-    await withInternalServiceAuthAndRpcToken(
-      request(app).get('/rpc/access/teams/t1/contexts')
-    ).expect(200)
-    await withInternalServiceAuthAndRpcToken(
-      request(app).get('/rpc/access/teams/t1/agents')
+      request(app).get(`/rpc/access/users/${rpcUserId}/agents`)
     ).expect(200)
 
     const mcpRes = await withInternalServiceAuthAndRpcToken(
-      request(app).get('/rpc/access/users/u1/mcp-servers')
+      request(app).get(`/rpc/access/users/${rpcUserId}/mcp-servers`)
     ).expect(200)
     expect(mcpRes.body.servers).toEqual([{ name: 'mcp-a', url: 'http://mcp-a' }])
 
     await withInternalServiceAuthAndRpcToken(
-      request(app).get('/rpc/access/users/u1/mcp-hosts/agent-a')
+      request(app).get(`/rpc/access/users/${rpcUserId}/mcp-hosts/agent-a`)
     )
       .expect(200)
       .expect(({ body }) => {
         expect(body).toEqual({
-          userId: 'u1',
+          userId: rpcUserId,
           hostRef: 'agent-a',
           url: 'http://agent-a.mcp-host.svc.cluster.local:8080',
           edgeAssertion: expect.any(String),
@@ -275,12 +285,38 @@ describe('routes/profile', () => {
       })
 
     await withInternalServiceAuthAndRpcToken(
-      request(app).get('/rpc/access/users/u1/mcp-hosts/not-allowed')
+      request(app).get(`/rpc/access/users/${rpcUserId}/mcp-hosts/not-allowed`)
     ).expect(403)
 
     expect(gateway.listResource).toHaveBeenCalledWith('contexts', 'mcp-server')
     expect(gateway.listResource).toHaveBeenCalledWith('mcpservers', 'mcp-server')
-    expect(gateway.listResource).toHaveBeenCalledWith('hosts', 'mcp-host')
+    expect(gateway.listResource).not.toHaveBeenCalledWith('hosts', 'mcp-host')
+    expect(gateway.getResourceExact).toHaveBeenCalledExactlyOnceWith(
+      'hosts',
+      'agent-a',
+      'mcp-host',
+      expect.anything()
+    )
+  })
+
+  it('serves no team directory routes to an RPC token of that team', async () => {
+    svc.getUserAgents.mockResolvedValue({ userId: rpcUserId, agentNames: ['agent-a'] })
+    svc.getTeamContexts.mockResolvedValue({ teamId: 't1', contextIds: ['ctx-a'] })
+    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-a'] })
+
+    const app = express()
+    app.use(express.json())
+    mountInternalRoutes(app, accessCatalogGateway())
+
+    for (const resource of ['contexts', 'agents']) {
+      await withInternalServiceAuthAndRpcToken(
+        request(app).get(`/rpc/access/teams/t1/${resource}`)
+      ).expect(404)
+    }
+    // The same token is served on the user routes.
+    await withInternalServiceAuthAndRpcToken(
+      request(app).get(`/rpc/access/users/${rpcUserId}/agents`)
+    ).expect(200)
   })
 
   it('accepts a host:model:write-only token on the mcp-hosts access endpoint (per-session model selector, R2)', async () => {
@@ -292,7 +328,7 @@ describe('routes/profile', () => {
     // the model write was silently dropped. Uses the REAL middleware + a REAL
     // signed token so the scope gate is genuinely exercised (not mocked).
     const modelWriteToken = signRpcAccessToken({
-      sub: 'u1',
+      sub: rpcUserId,
       typ: 'user',
       teamId: 't1',
       role: 'member',
@@ -301,21 +337,19 @@ describe('routes/profile', () => {
       jti: 'rpc-jti-model-write',
     })
 
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-a'] })
-
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, accessCatalogGateway())
 
     await withInternalServiceAuth(
       request(app)
-        .get('/rpc/access/users/u1/mcp-hosts/agent-a')
+        .get(`/rpc/access/users/${rpcUserId}/mcp-hosts/agent-a`)
         .set('x-rpc-access-token', modelWriteToken)
     )
       .expect(200)
       .expect(({ body }) => {
         expect(body).toEqual({
-          userId: 'u1',
+          userId: rpcUserId,
           hostRef: 'agent-a',
           url: 'http://agent-a.mcp-host.svc.cluster.local:8080',
           edgeAssertion: expect.any(String),
@@ -331,7 +365,7 @@ describe('routes/profile', () => {
     // the rename would be silently dropped. Uses the REAL middleware + a REAL
     // signed token so the scope gate is genuinely exercised (not mocked).
     const sessionWriteToken = signRpcAccessToken({
-      sub: 'u1',
+      sub: rpcUserId,
       typ: 'user',
       teamId: 't1',
       role: 'member',
@@ -340,21 +374,19 @@ describe('routes/profile', () => {
       jti: 'rpc-jti-session-write',
     })
 
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-a'] })
-
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, accessCatalogGateway())
 
     await withInternalServiceAuth(
       request(app)
-        .get('/rpc/access/users/u1/mcp-hosts/agent-a')
+        .get(`/rpc/access/users/${rpcUserId}/mcp-hosts/agent-a`)
         .set('x-rpc-access-token', sessionWriteToken)
     )
       .expect(200)
       .expect(({ body }) => {
         expect(body).toEqual({
-          userId: 'u1',
+          userId: rpcUserId,
           hostRef: 'agent-a',
           url: 'http://agent-a.mcp-host.svc.cluster.local:8080',
           edgeAssertion: expect.any(String),
@@ -368,7 +400,7 @@ describe('routes/profile', () => {
     // must still be forbidden. Guards against the fix accidentally widening the
     // gate to any valid user token.
     const catalogOnlyToken = signRpcAccessToken({
-      sub: 'u1',
+      sub: rpcUserId,
       typ: 'user',
       teamId: 't1',
       role: 'member',
@@ -377,15 +409,13 @@ describe('routes/profile', () => {
       jti: 'rpc-jti-catalog-only',
     })
 
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-a'] })
-
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, accessCatalogGateway())
 
     await withInternalServiceAuth(
       request(app)
-        .get('/rpc/access/users/u1/mcp-hosts/agent-a')
+        .get(`/rpc/access/users/${rpcUserId}/mcp-hosts/agent-a`)
         .set('x-rpc-access-token', catalogOnlyToken)
     ).expect(403)
   })
@@ -420,7 +450,6 @@ describe('routes/profile', () => {
         expect(body.claims.teamId).toBeNull()
       })
 
-    svc.getUserAgents.mockResolvedValue({ userId: 'u-teamless', agentNames: [] })
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({
         sessionToken: teamlessSessionToken,
@@ -889,7 +918,7 @@ describe('routes/profile', () => {
     })
 
     const sessionToken = signExternalSessionToken({
-      userId: 'user-from-claims',
+      userId: sessionUserId,
       email: 'user@example.com',
       teamId: 'team-from-claims',
       role: 'member',
@@ -899,11 +928,7 @@ describe('routes/profile', () => {
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, { listResource: vi.fn() })
-    svc.getUserAgents.mockResolvedValue({ userId: 'user-from-claims', agentNames: [] })
-    svc.getTeamAgents.mockResolvedValue({
-      teamId: 'team-from-claims',
-      agentNames: ['host-a'],
-    })
+    sessionUserHosts = memberState(sessionUserId, { teams: { [teamA]: ['host-a'] } })
 
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({
@@ -918,7 +943,7 @@ describe('routes/profile', () => {
 
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledWith(
       {
-        userId: 'user-from-claims',
+        userId: sessionUserId,
         teamId: 'team-from-claims',
         role: 'member',
       },
@@ -930,7 +955,7 @@ describe('routes/profile', () => {
 
   it('signs the live team role for rpc tokens, not the session token role', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-live-role',
+      userId: sessionUserId,
       email: 'live-role@example.com',
       teamId: 't1',
       role: 'admin',
@@ -940,8 +965,7 @@ describe('routes/profile', () => {
       teamId: 't1',
       role: 'member',
     })
-    svc.getUserAgents.mockResolvedValue({ userId: 'user-live-role', agentNames: [] })
-    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['team-host'] })
+    sessionUserHosts = memberState(sessionUserId, { teams: { [teamA]: ['team-host'] } })
     rpcMock.issueRpcAccessToken.mockReturnValue({
       token: 'synthetic-rpc-token',
       accessScope: 'team',
@@ -961,30 +985,28 @@ describe('routes/profile', () => {
 
     // Witness: the role decision came from the live membership lookup.
     expect(liveTeamAuthorizationMock.getLiveTeamMembership).toHaveBeenCalledWith(
-      'user-live-role',
+      sessionUserId,
       't1',
       expect.anything()
     )
-    expect(svc.getTeamAgents).toHaveBeenCalledWith('t1')
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledWith(
-      { userId: 'user-live-role', teamId: 't1', role: 'member' },
+      { userId: sessionUserId, teamId: 't1', role: 'member' },
       ['mcp:servers:list'],
       ['team-host'],
       []
     )
   })
 
-  it('keeps only direct host grants for rpc tokens once the live team membership is gone', async () => {
+  it('refuses the host of a team for rpc tokens once the team membership is gone, and keeps the direct ones', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-removed',
+      userId: sessionUserId,
       email: 'removed@example.com',
       teamId: 't1',
       role: 'admin',
       authGeneration: 1,
     })
     liveTeamAuthorizationMock.getLiveTeamMembership.mockResolvedValue(null)
-    svc.getUserAgents.mockResolvedValue({ userId: 'user-removed', agentNames: ['direct-host'] })
-    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['team-host'] })
+    sessionUserHosts = memberState(sessionUserId, { direct: ['direct-host'] })
     rpcMock.issueRpcAccessToken.mockReturnValue({
       token: 'synthetic-rpc-token',
       accessScope: 'user',
@@ -1001,27 +1023,25 @@ describe('routes/profile', () => {
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({ sessionToken, scopes: ['mcp:servers:list'], hostRefs: ['team-host'] })
       .expect(403)
-      .expect({ error: 'direct_host_access_required' })
+      .expect({ error: 'host_access_denied' })
 
-    expect(svc.getTeamAgents).not.toHaveBeenCalled()
     expect(rpcMock.issueRpcAccessToken).not.toHaveBeenCalled()
     // Witness: the request reached the live lookup and the grant decision.
     expect(liveTeamAuthorizationMock.getLiveTeamMembership).toHaveBeenCalledTimes(1)
     expect(liveTeamAuthorizationMock.getLiveTeamMembership).toHaveBeenCalledWith(
-      'user-removed',
+      sessionUserId,
       't1',
       expect.anything()
     )
-    expect(svc.getUserAgents).toHaveBeenCalledTimes(1)
+    expect(dbMock.query).toHaveBeenCalledWith(HOST_ACCESS_OF_USER_SQL, [sessionUserId])
 
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({ sessionToken, scopes: ['mcp:servers:list'], hostRefs: ['direct-host'] })
       .expect(200)
 
-    expect(svc.getTeamAgents).not.toHaveBeenCalled()
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledTimes(1)
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledWith(
-      { userId: 'user-removed', teamId: null, role: 'member' },
+      { userId: sessionUserId, teamId: null, role: 'member' },
       ['mcp:servers:list'],
       ['direct-host'],
       []
@@ -1030,16 +1050,13 @@ describe('routes/profile', () => {
 
   it('issues the existing RPC token as user-scoped for a directly granted teamless agent', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
       authGeneration: 1,
     })
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-teamless',
-      agentNames: ['pro-agent'],
-    })
+    sessionUserHosts = memberState(sessionUserId, { direct: ['pro-agent'] })
     rpcMock.issueRpcAccessToken.mockReturnValue({
       token: 'user-rpc-token',
       accessScope: 'user',
@@ -1065,30 +1082,23 @@ describe('routes/profile', () => {
         expect(body.teamId).toBeNull()
       })
 
-    expect(svc.getTeamAgents).not.toHaveBeenCalled()
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledWith(
-      { userId: 'user-teamless', teamId: null, role: 'member' },
+      { userId: sessionUserId, teamId: null, role: 'member' },
       ['host:message:invoke'],
       ['pro-agent'],
       []
     )
   })
 
-  it('returns desktop_requires_team when a teamless session is denied a desktop:view token', async () => {
+  it('returns no_permitted_scopes when issuance refuses the requested scopes', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
       authGeneration: 1,
     })
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-teamless',
-      agentNames: ['pro-agent'],
-    })
-    // desktop:view is team-only; issuance strips it for a user-scoped (teamless)
-    // caller and returns null. The route must explain *why* rather than emit a
-    // blanket 403, so the desktop app can prompt the user to join/switch a team.
+    sessionUserHosts = memberState(sessionUserId, { direct: ['pro-agent'] })
     rpcMock.issueRpcAccessToken.mockReturnValue(null)
 
     const app = express()
@@ -1098,16 +1108,16 @@ describe('routes/profile', () => {
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({
         sessionToken,
-        scopes: ['desktop:view'],
+        scopes: ['host:cron:ack'],
         hostRefs: ['pro-agent'],
       })
       .expect(403)
-      .expect({ error: 'desktop_requires_team' })
+      .expect({ error: 'no_permitted_scopes' })
   })
 
   it('issues user-scoped sandbox UI tokens for teamless members with direct UI grants', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
@@ -1123,6 +1133,7 @@ describe('routes/profile', () => {
       expiresInSeconds: 300,
     })
 
+    dbMock.query.mockClear()
     const gateway = { listResource: vi.fn() }
     const app = express()
     app.use(express.json())
@@ -1141,16 +1152,14 @@ describe('routes/profile', () => {
         expect(body.scopes).toEqual(['sandbox:ui:view'])
       })
 
-    expect(svc.getUserAgents).not.toHaveBeenCalled()
-    expect(svc.getTeamAgents).not.toHaveBeenCalled()
+    expect(dbMock.query).not.toHaveBeenCalledWith(HOST_ACCESS_OF_USER_SQL, expect.anything())
     expect(sandboxUiScopeMock.userHasUiBearingRecipeAccess).toHaveBeenCalledWith(
-      'user-teamless',
+      sessionUserId,
       gateway,
-      expect.anything(),
-      null
+      expect.anything()
     )
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledWith(
-      { userId: 'user-teamless', teamId: null, role: 'member' },
+      { userId: sessionUserId, teamId: null, role: 'member' },
       ['sandbox:ui:view'],
       ['sandbox-ui'],
       ['sandbox:ui:view']
@@ -1159,7 +1168,7 @@ describe('routes/profile', () => {
 
   it('rejects sandbox UI sentinel hostRefs unless the sandbox UI scope is requested', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
@@ -1185,7 +1194,7 @@ describe('routes/profile', () => {
 
   it('rejects sandbox UI scope requests unless the sandbox UI sentinel hostRef is present', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
@@ -1211,7 +1220,7 @@ describe('routes/profile', () => {
 
   it('rejects tokens that mix sandbox UI and agent hostRefs', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
@@ -1235,18 +1244,15 @@ describe('routes/profile', () => {
     expect(rpcMock.issueRpcAccessToken).not.toHaveBeenCalled()
   })
 
-  it('rejects mixed, missing, and wildcard direct host grants for teamless sessions', async () => {
+  it('refuses a list with a host the user does not reach, or with the wildcard', async () => {
     const sessionToken = signExternalSessionToken({
-      userId: 'user-teamless',
+      userId: sessionUserId,
       email: 'teamless@example.com',
       teamId: null,
       role: 'member',
       authGeneration: 1,
     })
-    svc.getUserAgents.mockResolvedValue({
-      userId: 'user-teamless',
-      agentNames: ['pro-agent'],
-    })
+    sessionUserHosts = memberState(sessionUserId, { direct: ['pro-agent'] })
 
     const app = express()
     app.use(express.json())
@@ -1259,7 +1265,7 @@ describe('routes/profile', () => {
         hostRefs: ['pro-agent', 'not-granted'],
       })
       .expect(403)
-      .expect({ error: 'direct_host_access_required' })
+      .expect({ error: 'host_access_denied' })
 
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({
@@ -1359,8 +1365,14 @@ describe('routes/profile', () => {
 
   it('issues RPC tokens without a PR-only issuance limiter (dev parity)', async () => {
     rateLimitMock.checkAndIncrement.mockResolvedValue(denyingRateLimit())
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-a'] })
-    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-a'] })
+    sessionUserHosts = memberState(sessionUserId, { direct: ['agent-a'] })
+    const sessionToken = signExternalSessionToken({
+      userId: sessionUserId,
+      email: 'parity@example.com',
+      teamId: 't1',
+      role: 'member',
+      authGeneration: 1,
+    })
     rpcMock.issueRpcAccessToken.mockReturnValue({
       token: 'synthetic-parity-rpc-token',
       accessScope: 'user',
@@ -1374,7 +1386,7 @@ describe('routes/profile', () => {
     mountInternalRoutes(app, { listResource: vi.fn() })
 
     const response = await withInternalServiceAuth(request(app).post('/external/rpc/token')).send({
-      sessionToken: userSessionToken,
+      sessionToken,
       scopes: ['host:message:invoke'],
       hostRefs: ['agent-a'],
     })
@@ -1393,8 +1405,6 @@ describe('routes/profile', () => {
       hostRefs: ['agent-a'],
       expiresInSeconds: 300,
     })
-    svc.getUserAgents.mockResolvedValue({ userId: 'u1', agentNames: ['agent-a'] })
-    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-a'] })
     const app = express()
     app.use(express.json())
     mountInternalRoutes(app, { listResource: vi.fn() })
@@ -1410,14 +1420,13 @@ describe('routes/profile', () => {
 
   it('uses the body session when legacy RPC header and body credentials conflict', async () => {
     const bodySessionToken = signExternalSessionToken({
-      userId: 'body-user',
+      userId: sessionUserId,
       email: 'body@example.com',
       teamId: null,
       role: 'member',
       authGeneration: 1,
     })
-    svc.getUserAgents.mockResolvedValue({ userId: 'body-user', agentNames: ['agent-a'] })
-    svc.getTeamAgents.mockResolvedValue({ teamId: 't1', agentNames: ['agent-a'] })
+    sessionUserHosts = memberState(sessionUserId, { direct: ['agent-a'] })
     rpcMock.issueRpcAccessToken.mockReturnValue({
       token: 'synthetic-body-user-token',
       accessScope: 'user',
@@ -1440,7 +1449,7 @@ describe('routes/profile', () => {
 
     expect(response.status).toBe(200)
     expect(rpcMock.issueRpcAccessToken).toHaveBeenCalledWith(
-      { userId: 'body-user', teamId: null, role: 'member' },
+      { userId: sessionUserId, teamId: null, role: 'member' },
       ['host:message:invoke'],
       ['agent-a'],
       []

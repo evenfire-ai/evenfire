@@ -13,6 +13,7 @@ import { createExternalNotificationsRouter } from './notifications.routes.js'
 import { createExternalOauthGrantsRouter } from './oauthGrants.js'
 import { createExternalOidcDesktopSignInRouter } from './oidcDesktopSignIn.js'
 import { createExternalOidcProfileFlowRouter } from './oidcProfileFlow.js'
+import { createExternalResourceTokenRouter } from './resourceToken.js'
 import { createExternalRpcDelegationsRouter } from './rpcDelegations.js'
 import { createExternalSessionCatalogRouter } from './sessionCatalog.routes.js'
 import { createExternalSharedFilesystemsRouter } from './sharedFilesystems.js'
@@ -23,10 +24,11 @@ import { createExternalWorkflowsRouter } from './workflows/index.js'
 
 export function createExternalRouter(gateway: K8sGateway): Router {
   const router = Router()
-  router.use(createExternalAccessRouter())
+  router.use(createExternalAccessRouter(gateway))
   router.use(createExternalAuthRouter(gateway))
   router.use(createExternalAuthMethodsRouter())
   router.use(createExternalRpcDelegationsRouter(gateway))
+  router.use(createExternalResourceTokenRouter())
   // Ahead of the users router, whose `/external/users` session chain would
   // otherwise run a second time for these routes.
   router.use(createExternalSessionCatalogRouter())
@@ -39,9 +41,9 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   // Ahead of the GFS router, which answers every path outside its operation
   // matrix with 404 after running its session and authority chain.
   router.use(createExternalGfsWatchRouter())
-  router.use(createExternalGfsRouter(gateway))
+  router.use(createExternalGfsRouter())
   router.use(createExternalNotificationsRouter())
-  router.use(createExternalUserApprovalDecisionsRouter(gateway))
+  router.use(createExternalUserApprovalDecisionsRouter())
   router.use(createExternalWorkflowApprovalMediumsRouter(gateway))
   router.use(createExternalWorkflowsRouter(gateway))
   router.use(createExternalOauthGrantsRouter())

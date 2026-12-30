@@ -25,8 +25,11 @@ under **LLM Prices**. Usage is recorded whether or not budgets are enabled.
 | `recipe_name`     | Recipe           | The workflow recipe (plugin) behind the call                                                         |
 | `cron_job_id`     | Cron job         | The agent's scheduled job. Set for cron calls only                                                   |
 
-For channel calls that carry no team, the team is resolved from the agent's
-Context: the team bound to that Context earliest wins.
+Desktop App and channel calls carry no team, and neither do workflow runs a
+user starts without an approval from a team. For a call without a team, the
+team is resolved from the agent's Context: the team bound to that Context
+earliest wins. If no team is bound to the Context, or the agent has none, the
+call has no team, and a budget scoped to a team does not cover it.
 
 ## Where to see it
 

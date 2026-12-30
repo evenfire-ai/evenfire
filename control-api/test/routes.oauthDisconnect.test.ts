@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const mockPoolQuery = vi.fn()
@@ -13,6 +14,7 @@ vi.mock('../src/db.js', () => ({
 }))
 vi.mock('../src/services/rateLimiterService.js', () => rateLimiter)
 
+const USER_ID = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
 const RPC_PROXY_TOKEN = 'dev-rpc-proxy-token'
 const URL = '/api/v1/internal/sandbox-ui/oauth/grant'
 
@@ -51,7 +53,14 @@ function authed() {
 describe('DELETE /api/v1/internal/sandbox-ui/oauth/grant (spec §9.9 disconnect)', () => {
   beforeEach(() => {
     mockPoolQuery.mockReset()
-    mockPoolQuery.mockResolvedValue({ rows: [], rowCount: 0 })
+    const state = workflowMemberState(USER_ID, {
+      direct: [{ namespace: config.sandboxNamespace, name: 'crm' }],
+    })
+    mockPoolQuery.mockImplementation(async (sql: string, values: unknown) =>
+      sql.startsWith('DELETE FROM oauth_grants')
+        ? { rows: [], rowCount: 0 }
+        : workflowAccessQueryResult(state, values)
+    )
     rateLimiter.checkAndIncrement.mockReset()
     rateLimiter.checkAndIncrement.mockResolvedValue({
       allowed: true,
@@ -113,18 +122,19 @@ describe('DELETE /api/v1/internal/sandbox-ui/oauth/grant (spec §9.9 disconnect)
         recipeNs: config.sandboxNamespace,
         recipeName: 'crm',
         oauthClientId: 'salesforce-prod',
-        userId: 'user-uuid-1',
+        userId: USER_ID,
       })
       .expect(204)
 
-    expect(mockPoolQuery).toHaveBeenCalledTimes(1)
-    const [sql, params] = mockPoolQuery.mock.calls[0] as [string, unknown[]]
+    // The access of the user, then the grant.
+    expect(mockPoolQuery).toHaveBeenCalledTimes(2)
+    const [sql, params] = mockPoolQuery.mock.calls[1] as [string, unknown[]]
     expect(sql).toContain('DELETE FROM oauth_grants')
     // owner_kind leads the param list (recipe domain).
     expect(params[0]).toBe('recipe')
     expect(params[1]).toBe(config.sandboxNamespace)
     expect(params[2]).toBe('crm')
-    expect(params[3]).toBe('user-uuid-1')
+    expect(params[3]).toBe(USER_ID)
     expect(params[4]).toBe('salesforce-prod')
   })
 
@@ -132,13 +142,12 @@ describe('DELETE /api/v1/internal/sandbox-ui/oauth/grant (spec §9.9 disconnect)
     // pg returns rowCount=0 when nothing matched. The route does not surface
     // that — it returns 204 unconditionally so a malicious caller cannot
     // probe whether a (recipe, client) pair was ever connected.
-    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
     await authed()
       .send({
         recipeNs: config.sandboxNamespace,
         recipeName: 'crm',
         oauthClientId: 'never-connected',
-        userId: 'user-uuid-1',
+        userId: USER_ID,
       })
       .expect(204)
   })

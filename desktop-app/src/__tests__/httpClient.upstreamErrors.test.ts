@@ -210,11 +210,6 @@ describe('bounded upstream error excerpts at every remaining call site', () => {
       `Get context breakdown failed (500): ${BOUNDED}`,
     ],
     [
-      'RpcProxyClient.postDesktopSession',
-      () => new RpcProxyClient().postDesktopSession('t', 'host'),
-      `Desktop session exchange failed: 500 ${BOUNDED}`,
-    ],
-    [
       'AuthClient.openWorkflowNotificationStream',
       () => new AuthClient().openWorkflowNotificationStream('t', () => undefined, signal()),
       `Notification stream failed (500): ${BOUNDED}`,

@@ -1,12 +1,16 @@
 import express, { Router } from 'express'
-import type { Request, Response } from 'express'
+import type { Response } from 'express'
+import { HOST_EDGE_RPC_PROXY_ROUTE_SCOPES } from '@clerum/action-context-contracts'
 import { config } from '../../config.js'
+import type { DbClient } from '../../db.js'
 import { pool } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import {
+  type HostAccessAuthedRequest,
+  refuseUserToken,
   requireRpcTokenUserMatch,
+  requireValidHostAccessToken,
   requireValidRpcAccessToken,
-  requireValidRpcAccessTokenAny,
 } from '../../middleware/rpcAccessAuth.js'
 import type { RpcAccessClaims } from '../../profileTypes.js'
 import {
@@ -16,7 +20,6 @@ import {
 import {
   type AuthorizedRpcHostAccess,
   type RpcHostAccessDenialReason,
-  type RpcHostAccessDirectory,
   authorizeRpcHostAccess,
 } from '../../services/access/rpcHostAccessAuthorizer.js'
 import { getUserAgents, getUserContexts } from '../../services/directory/index.js'
@@ -29,10 +32,11 @@ import {
   HostEdgeAssertionBindingError,
   issueHostEdgeAssertion,
 } from '../../utils/auth/hostEdgeAssertion.js'
+import type { ResourceAccessClaims } from '../../utils/auth/resourceAccessToken.js'
 
 type RpcAccessUsersRouterOptions = {
   bindingService: Pick<DirectRunAttributionBindingService, 'bind'>
-  directory?: RpcHostAccessDirectory
+  db?: Pick<DbClient, 'query'>
   bindingBudgetMs?: number
 }
 
@@ -48,10 +52,13 @@ const HOST_ACCESS_SCOPES = [
   'host:task:read',
   'host:session:read',
   'host:session:write',
-  'desktop:view',
 ] as const
 
-type RpcAuthedRequest = Request & { rpcAuth?: RpcAccessClaims }
+// A resource token carries no scope, and the Host refuses an assertion that does
+// not hold the one of the route: access to the Host is access to all of them.
+const EVERY_HOST_ROUTE_SCOPE = [...new Set(Object.values(HOST_EDGE_RPC_PROXY_ROUTE_SCOPES))]
+
+type HostAccessClaims = RpcAccessClaims | ResourceAccessClaims
 
 /**
  * Response header that tells rpc-proxy why control-api denied Host access. The
@@ -61,28 +68,36 @@ type RpcAuthedRequest = Request & { rpcAuth?: RpcAccessClaims }
  */
 export const HOST_ACCESS_DENIAL_REASON_HEADER = 'x-host-access-denial-reason'
 
-function denyHostAccess(
-  req: RpcAuthedRequest,
+export function denyHostAccess(
+  req: HostAccessAuthedRequest,
   res: Response,
-  reason: RpcHostAccessDenialReason | 'claims_missing'
+  reason: RpcHostAccessDenialReason | 'claims_missing' | 'session_not_live'
 ): void {
   req.log?.warn(
     { event: 'rpc_host_access_denied', reason },
     'rpc host access denied by control-plane authority'
   )
+  if (reason === 'session_not_live') {
+    refuseUserToken(res, reason)
+    return
+  }
   res.setHeader(HOST_ACCESS_DENIAL_REASON_HEADER, reason)
   res.status(403).json({ error: 'Forbidden' })
 }
 
 /**
- * Signs the Host edge assertion for an authorized V1 Host access. Every claim comes from the
- * verified RPC token or from the authorized connection; the lifetime ends no later than the
- * token. Returns null, after answering 401 as for an expired token, when the token ends in the
- * second of issue.
+ * Signs the Host edge assertion for an authorized V1 Host access. Every claim but the team comes
+ * from the verified token or from the authorized connection; the lifetime ends no later than
+ * the token. Returns null, after answering 401 as for an expired token, when the token ends in
+ * the second of issue.
+ *
+ * The team is always null, even for a team token: the Host attributes usage to this claim, and
+ * the session's team only says which team the user signed in with, not on whose behalf they act.
+ * rpc-proxy must send no team header either, because the Host refuses a pair that differs.
  */
 function issueV1HostEdgeAssertion(
   res: Response,
-  claims: RpcAccessClaims,
+  claims: HostAccessClaims,
   connection: AuthorizedRpcHostAccess
 ): string | null {
   try {
@@ -91,11 +106,14 @@ function issueV1HostEdgeAssertion(
       sub: claims.sub,
       host: `${config.hostsNamespace}/${connection.hostRef}`,
       expBound: claims.exp,
-      fields: { teamId: claims.teamId, scopes: claims.scopes },
+      fields: {
+        teamId: null,
+        scopes: 'res' in claims ? EVERY_HOST_ROUTE_SCOPE : claims.scopes,
+      },
     })
   } catch (error) {
     if (!(error instanceof HostEdgeAssertionBindingError)) throw error
-    res.status(401).json({ error: 'Unauthorized' })
+    refuseUserToken(res, 'invalid_token')
     return null
   }
 }
@@ -128,7 +146,7 @@ export function createRpcAccessUsersRouter(
   options: RpcAccessUsersRouterOptions
 ): Router {
   const router = Router()
-  const { bindingService, directory } = options
+  const { bindingService, db = pool } = options
   const bindingBudgetMs = options.bindingBudgetMs ?? DEFAULT_DIRECT_RUN_BINDING_BUDGET_MS
 
   router.get(
@@ -219,28 +237,23 @@ export function createRpcAccessUsersRouter(
 
   // One control-plane authority serves both read-only Host resolution and the
   // message-path resolve+bind operation. Access requires the signed subject and
-  // host claim, a live user/team directory grant, and an enabled Host CR.
+  // host claim, a live grant (direct or through any of the user's teams), and an
+  // enabled Host CR.
   const hostAccessPath = '/rpc/access/users/:userId/mcp-hosts/:hostRef'
 
   router.get(
     hostAccessPath,
-    requireValidRpcAccessTokenAny([...HOST_ACCESS_SCOPES]),
-    async (req: RpcAuthedRequest, res, next) => {
+    requireValidHostAccessToken([...HOST_ACCESS_SCOPES]),
+    async (req: HostAccessAuthedRequest, res, next) => {
       try {
         const userId = String(req.params.userId || '').trim()
         const hostRef = String(req.params.hostRef || '').trim()
-        const claims = req.rpcAuth
+        const claims = req.resourceAuth ?? req.rpcAuth
         if (!claims) {
           denyHostAccess(req, res, 'claims_missing')
           return
         }
-        const authorization = await authorizeRpcHostAccess(
-          gateway,
-          claims,
-          userId,
-          hostRef,
-          directory
-        )
+        const authorization = await authorizeRpcHostAccess(gateway, claims, userId, hostRef, db)
         if (!authorization.authorized) {
           denyHostAccess(req, res, authorization.reason)
           return
@@ -256,13 +269,13 @@ export function createRpcAccessUsersRouter(
 
   router.post(
     hostAccessPath,
-    requireValidRpcAccessToken('host:message:invoke'),
+    requireValidHostAccessToken(['host:message:invoke']),
     express.json({ limit: '2kb', strict: true }),
-    async (req: RpcAuthedRequest, res, next) => {
+    async (req: HostAccessAuthedRequest, res, next) => {
       try {
         const userId = String(req.params.userId || '').trim()
         const hostRef = String(req.params.hostRef || '').trim()
-        const claims = req.rpcAuth
+        const claims = req.resourceAuth ?? req.rpcAuth
         const binding = parseDirectRunBindingRequest(req.body)
         if (!claims) {
           denyHostAccess(req, res, 'claims_missing')
@@ -273,13 +286,7 @@ export function createRpcAccessUsersRouter(
           return
         }
 
-        const authorization = await authorizeRpcHostAccess(
-          gateway,
-          claims,
-          userId,
-          hostRef,
-          directory
-        )
+        const authorization = await authorizeRpcHostAccess(gateway, claims, userId, hostRef, db)
         if (!authorization.authorized) {
           denyHostAccess(req, res, authorization.reason)
           return
@@ -296,7 +303,7 @@ export function createRpcAccessUsersRouter(
             identityIssuer: config.rpcJwtIssuer,
             actorHumanSub: claims.sub,
             userId: claims.sub,
-            teamId: claims.teamId,
+            teamId: null,
           },
           bindingBudgetMs
         )

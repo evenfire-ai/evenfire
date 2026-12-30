@@ -5,6 +5,7 @@ import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { mcpHostJwtRefreshTotal } from '../src/observability/metrics.js'
+import { WORKFLOW_ACCESS_SQL } from '../src/services/access/workflowAccess.js'
 import * as notificationDeliveryQueueService from '../src/services/notificationDeliveryQueueService.js'
 import * as rateLimiterService from '../src/services/rateLimiterService.js'
 import * as userApprovalRequestService from '../src/services/userApprovalRequestService.js'
@@ -17,6 +18,7 @@ import * as workflowApprovalProviderDecisionService from '../src/services/workfl
 import * as workflowApprovalTelegramChannelGateService from '../src/services/workflowApprovalTelegramChannelGateService.js'
 import * as workflowTriggerApprovalService from '../src/services/workflows/workflowTriggerApprovalService.js'
 import * as mcpHostJwt from '../src/utils/auth/mcpHostJwtToken.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 vi.mock('../src/services/userApprovalRequestService.js')
@@ -114,6 +116,7 @@ vi.mock('../src/db.js', () => ({
         consumedRefreshJtis.add(jti)
         return { rows: [{ jti }], rowCount: 1 }
       }
+      if (text === WORKFLOW_ACCESS_SQL) return workflowAccessQueryResult(REQUESTER_ACCESS, params)
       // No Telegram account belongs to an excluded member.
       if (/JOIN external_channel_exclusions/.test(text)) {
         return { rows: [{ excluded: false }], rowCount: 1 }
@@ -128,6 +131,10 @@ vi.mock('../src/db.js', () => ({
 const NS = 'default'
 const RECIPE = 'test-recipe'
 const SANDBOX_NS = 'sandbox-recipes'
+const REQUESTER = '00000000-0000-4000-8000-000000000001'
+const REQUESTER_ACCESS = workflowMemberState(REQUESTER, {
+  direct: [{ namespace: SANDBOX_NS, name: RECIPE }],
+})
 const SHARED_HOST_NS = 'mcp-host'
 const SHARED_HOST = 'chatllm'
 const SANDBOX_CALLER_RECIPE = 'caller-recipe'
@@ -1020,7 +1027,7 @@ describe('User Approval Request Routes', () => {
 
     it('creates user run intent for provider chat workflow triggers', async () => {
       const accessToken = issueSharedHostToken()
-      const requesterUserId = '00000000-0000-4000-8000-000000000001'
+      const requesterUserId = REQUESTER
       await gateway.updateResource(
         'workflowrecipes',
         RECIPE,

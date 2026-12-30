@@ -14,6 +14,7 @@ import type {
   McpHostControlClaims,
   McpHostControlScope,
 } from '../src/utils/auth/mcpHostJwtToken.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const mockPoolQuery = vi.fn()
@@ -270,33 +271,43 @@ describe('mcp-host-control claims downstream workflow services', () => {
     expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 
-  it('keeps direct user-session team grant checks explicitly scoped to claims.teamId', async () => {
+  it('gives a user session the recipes of all its teams, whatever team the session names', async () => {
     const gateway = await makeGateway()
-    const caller: WorkflowRouteCaller = {
-      kind: 'user-session',
-      claims: {
-        userId: 'user-123',
-        email: 'user@example.com',
-        teamId: null as unknown as string,
-        role: 'member',
-        exp: Math.floor(Date.now() / 1000) + 600,
+    const userId = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
+    const sessionTeam = 'a1111111-1111-4111-8111-111111111111'
+    const otherTeam = 'b2222222-2222-4222-8222-222222222222'
+    const state = workflowMemberState(userId, {
+      teams: {
+        [sessionTeam]: [],
+        [otherTeam]: [{ namespace: 'sandbox-recipes', name: 'test-recipe' }],
       },
-    }
-
-    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    await expect(getAuthorizedRecipeResources(caller, gateway as never)).resolves.toEqual([])
-
-    expect(String(mockPoolQuery.mock.calls[0]?.[0])).toContain('WHERE $2::uuid IS NOT NULL')
-    expect(mockPoolQuery.mock.calls[0]?.[1]).toEqual(['user-123', null])
-
-    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    await expect(ensureRecipeAuthorized(caller, 'sandbox-recipes', 'test-recipe')).resolves.toBe(
-      false
+    })
+    mockPoolQuery.mockImplementation(async (_sql: string, values: unknown) =>
+      workflowAccessQueryResult(state, values)
     )
 
-    expect(String(mockPoolQuery.mock.calls[1]?.[0])).toContain('FROM user_workflow_triggers')
-    expect(String(mockPoolQuery.mock.calls[1]?.[0])).not.toContain('team_workflow_triggers')
-    expect(mockPoolQuery.mock.calls[1]?.[1]).toEqual(['user-123', 'sandbox-recipes', 'test-recipe'])
+    for (const teamId of [sessionTeam, null]) {
+      const caller: WorkflowRouteCaller = {
+        kind: 'user-session',
+        claims: {
+          userId,
+          email: 'user@example.com',
+          teamId: teamId as string,
+          role: 'member',
+          exp: Math.floor(Date.now() / 1000) + 600,
+        },
+      }
+      const recipes = await getAuthorizedRecipeResources(caller, gateway as never)
+      expect(recipes.map(recipe => (recipe.metadata as { name: string }).name)).toEqual([
+        'test-recipe',
+      ])
+      await expect(ensureRecipeAuthorized(caller, 'sandbox-recipes', 'test-recipe')).resolves.toBe(
+        true
+      )
+      await expect(ensureRecipeAuthorized(caller, 'sandbox-recipes', 'other-recipe')).resolves.toBe(
+        false
+      )
+    }
   })
 
   it('workflow trigger service preserves approval-bound mcp-host semantics with scoped claims', async () => {

@@ -5,8 +5,7 @@ import request from 'supertest'
 /**
  * X5 (T-W2): the V1 `/external/gfs` plane no longer mounts a request-scoped
  * action execution budget. A V1 request is answered by its handler and the
- * request never carries `accessExecutionBudget`; V2 checks allocate and close
- * their own budget inside `requireWorkflowActionAuthority`.
+ * request never carries `accessExecutionBudget`.
  */
 
 const mocks = vi.hoisted(() => ({
@@ -15,7 +14,6 @@ const mocks = vi.hoisted(() => ({
   signCurrentExternalGfsUserToken: vi.fn(),
   query: vi.fn(),
   withTransaction: vi.fn(),
-  requireWorkflowActionAuthority: vi.fn(),
 }))
 
 vi.mock('../src/services/auth/externalSessionAuthentication.js', () => ({
@@ -75,18 +73,6 @@ vi.mock('../src/gfs/externalAuthority.js', async importOriginal => {
 vi.mock('../src/middleware/controlUIAuth.js', () => ({
   requireAuthForControlUI: (_req: unknown, _res: unknown, next: () => void) => next(),
 }))
-vi.mock('../src/services/workflows/workflowAuthorityBindingService.js', async importOriginal => {
-  const actual =
-    await importOriginal<
-      typeof import('../src/services/workflows/workflowAuthorityBindingService.js')
-    >()
-  return {
-    ...actual,
-    requireWorkflowActionAuthority: (...args: unknown[]) =>
-      mocks.requireWorkflowActionAuthority(...args),
-  }
-})
-
 const userId = '11111111-aaaa-4aaa-8aaa-111111111111'
 const session = {
   userId,
@@ -126,7 +112,6 @@ beforeEach(() => {
     .mockImplementation(async (_authentication: unknown, input: Record<string, unknown>) =>
       mocks.signGfsToken({ ...input, principalType: 'user' })
     )
-  mocks.requireWorkflowActionAuthority.mockReset().mockResolvedValue(null)
 })
 
 describe('external GFS V1 plane: no request-scoped action budget (T-W2)', () => {
@@ -141,7 +126,7 @@ describe('external GFS V1 plane: no request-scoped action budget (T-W2)', () => 
       res.on('finish', () => finished.push(req as { accessExecutionBudget?: unknown }))
       next()
     })
-    app.use(createExternalGfsRouter(undefined))
+    app.use(createExternalGfsRouter())
 
     const res = await request(app)
       .post('/external/gfs/token')

@@ -329,6 +329,10 @@ bash scripts/e2e/e2e-workflow-runtime-gate.sh
 # Run a single scenario
 bash scripts/e2e/workflow-backend-compat/http-mongodb-stack.sh
 bash scripts/e2e/e2e-agentic-stdio-baseline.sh
+
+# Access catalog of a user in two teams, and administration of a team by its id
+bash scripts/e2e/e2e-access-catalog.sh
+bash scripts/e2e/e2e-team-administration.sh
 ```
 
 ## Note

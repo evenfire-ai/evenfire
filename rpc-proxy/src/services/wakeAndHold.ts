@@ -3,7 +3,7 @@ import type { AuthorizedActionV2 } from '../actionAuthorityV2.js'
 import { config } from '../config.js'
 import type { ResolvedServerConnection, RpcAccessClaims } from '../types.js'
 import { type HostWakeApiResponse, requestHostWakeFromControlApi } from './controlApiRestService.js'
-import type { HostResolveRefusal } from './hostAccessDenial.js'
+import type { HostAccessRefusal, HostResolveRefusal } from './hostAccessDenial.js'
 import { forwardHostHealth } from './mcpHostRestService.js'
 
 /** Strip control characters and newlines from user-derived hostRef before log interpolation. */
@@ -48,14 +48,13 @@ export function describeErrorForLog(error: unknown): string {
  * the control-api wake endpoint and — for a 202 — parks the request while the
  * pod comes up, instead of surfacing the generic 502.
  *
- * Coordination is keyed by PRINCIPAL + Host (§11.1), not by Host alone. Only a
- * same-principal wake-capable authorization (unexpired, carrying
- * `host:wake:write` AND the target hostRef) may occupy or replace the wake
- * slot. A non-wake token can ride an existing wake but can never trigger one
- * nor displace the wake authorization, and different principals never share a
- * group — so a non-wake or foreign token can no longer displace the only
- * wake-capable authorization and drive an unauthorized 403 that collapses
- * every waiter on the Host.
+ * Coordination is keyed by PRINCIPAL + Host (§11.1), not by Host alone. The
+ * principal of a token for one resource is the user AND the session: control-api
+ * refuses the wakes of a revoked session, and that must not end the wait of
+ * another session of the same user. Only a same-principal request that may wake
+ * the Host (see isWakeCapable) may occupy or replace the wake slot. Any other
+ * can ride an existing wake but can never trigger one nor displace the wake
+ * authorization, and different principals never share a group.
  *
  * Fleet note: rpc-proxy runs with replicas:2, so the in-memory dedup map here
  * is per-instance best effort. The fleet-level authority for wake dedup and
@@ -84,6 +83,14 @@ const ADMISSION_RETRY_DELAYS_MS = [250, 500, 1_000]
  * so a deliberately short upstream timeout still gets a retry.
  */
 const MIN_ADMISSION_RETRY_TIMEOUT_MS = 1_000
+/**
+ * Longest wait for control-api to confirm the access before a delivery. With the
+ * age a confirmation may have, it bounds how long after losing the access a held
+ * request can still be delivered, so it does not follow the upstream timeout.
+ */
+const ACCESS_CHECK_TIMEOUT_MS = 8_000
+/** Pause after a check that control-api could not complete. */
+const ACCESS_CHECK_RETRY_MS = 2_000
 
 export type WakeHoldOutcome =
   /** Host is (or just became) reachable — re-issue the upstream request now. */
@@ -95,6 +102,8 @@ export type WakeHoldOutcome =
   /** Still waking (or hold aborted) — structured retryable to the caller. */
   | { kind: 'waking'; retryAfterMs: number; reason: string; lastKnownState: string }
   | { kind: 'authority'; status: number; code: string }
+  /** control-api refused the wake: the caller answers as at its first resolve. */
+  | { kind: 'refused'; refusal: HostAccessRefusal }
 
 type Waiter = {
   id: number
@@ -162,20 +171,30 @@ export type WakeHoldParams = {
   /** Optional request deadline, shared with upstream admission retries. */
   deadlineMs?: number
   authorizedActionV2?: AuthorizedActionV2
+  /** Set when the caller came with a token for this Host alone. */
+  resourceAccess?: ResourceWakeAccess
+}
+
+export type ResourceWakeAccess = {
+  sid: string
+  /** The token carries no permission: the request itself says whether to wake the Host. */
+  wakeRequested: boolean
 }
 
 /**
- * Stable in-memory coordination key from existing claims + hostRef (§11.1):
- * `{ typ, sub, accessScope, teamId ?? '', hostRef }`. Excludes jti/exp/role/
+ * Stable in-memory coordination key (§11.1): `[sub, sid, hostRef]`, with an
+ * empty `sid` for an RPC access token, which names no session. Excludes the
+ * team, which decides nothing about the access to a Host, and jti/exp/role/
  * scopes (they rotate per token and would fragment one principal), and never
  * contains bearer material.
  */
 export function wakeCoordinationKey(
-  claims: RpcAccessClaims,
+  claims: Pick<RpcAccessClaims, 'sub'>,
   hostRef: string,
-  authorizedActionV2?: AuthorizedActionV2
+  authorizedActionV2?: AuthorizedActionV2,
+  sid = ''
 ): string {
-  // Delimiter-safe encoding (adversarial review F4): sub/teamId are
+  // Delimiter-safe encoding (adversarial review F4): the ids are
   // server-assigned UUIDs today, but principal isolation must not silently
   // depend on ID format — JSON framing makes boundary-shifting collisions
   // impossible regardless of future identifier shapes.
@@ -187,20 +206,19 @@ export function wakeCoordinationKey(
         authorizedActionV2.claims.accessPathId,
         hostRef,
       ])
-    : JSON.stringify([claims.typ, claims.sub, claims.accessScope, claims.teamId ?? '', hostRef])
+    : JSON.stringify([claims.sub, sid, hostRef])
 }
 
 /**
- * "Wake-capable" (§11.2) = unexpired claims that contain `host:wake:write` AND
- * the target hostRef in `hostRefs`. Expiry uses the same safety margin as the
+ * "Wake-capable" (§11.2) = unexpired, and either a token for this Host whose
+ * request asks for the wake, or claims that contain `host:wake:write` AND the
+ * target hostRef in `hostRefs`. Expiry uses the same safety margin as the
  * hold budget so a token that cannot survive the wake call is not treated as
  * usable for it.
  */
 function isWakeCapable(
-  claims: RpcAccessClaims,
-  hostRef: string,
-  now: number,
-  authorizedActionV2?: AuthorizedActionV2
+  { claims, hostRef, authorizedActionV2, resourceAccess }: WakeHoldParams,
+  now: number
 ): boolean {
   const tokenExpMs = claims.exp * 1000
   if (tokenExpMs - TOKEN_EXP_SAFETY_MARGIN_MS <= now) return false
@@ -208,6 +226,7 @@ function isWakeCapable(
     const destination = authorizedActionV2.checkpoint.destination
     return destination?.kind === 'host' && destination.ref.endsWith(`/${hostRef}`)
   }
+  if (resourceAccess) return resourceAccess.wakeRequested
   if (!claims.scopes.includes(WAKE_SCOPE)) return false
   if (!claims.hostRefs.includes(hostRef)) return false
   return true
@@ -272,8 +291,13 @@ export class WakeAndHoldCoordinator {
       }
     }
 
-    const key = wakeCoordinationKey(params.claims, params.hostRef, params.authorizedActionV2)
-    const wakeCapable = isWakeCapable(params.claims, params.hostRef, now, params.authorizedActionV2)
+    const key = wakeCoordinationKey(
+      params.claims,
+      params.hostRef,
+      params.authorizedActionV2,
+      params.resourceAccess?.sid
+    )
+    const wakeCapable = isWakeCapable(params, now)
 
     let entry = this.entries.get(key)
     if (!entry) {
@@ -345,6 +369,11 @@ export class WakeAndHoldCoordinator {
         lastKnownState: entry.lastKnownState,
       })
     }
+  }
+
+  /** Whether drain() ran: a request between checks is no waiter, so it has to look. */
+  isDraining(): boolean {
+    return this.draining
   }
 
   private now(): number {
@@ -474,20 +503,26 @@ export class WakeAndHoldCoordinator {
         // concurrent callers (prewarm bursts, other holds). Either way the
         // next retrigger tick retries, so keep holding for readiness.
         return
-      case 'auth':
-        // The wake plane rejected the wake-capable authorization. Distinguish
-        // initial from retrigger deliberately (§11.2): an INITIAL rejection is
-        // terminal for this principal group, but a mid-hold RETRIGGER rejection
-        // (token rotated/revoked after the wake was already recorded) must NOT
-        // collapse the still-valid waiters — keep holding, bounded by the
-        // per-waiter deadlines and the entry TTL. Because coordination is
-        // principal-scoped, this only ever affects this principal's group.
+      case 'refused': {
+        const { refusal } = response
+        const reason = 'code' in refusal ? refusal.code : String(refusal.status)
         console.warn(
-          `[RPC_PROXY] wake call rejected host=${entry.hostRef} status=${response.status} initial=${options.initial}`
+          `[RPC_PROXY] wake call refused host=${entry.hostRef} reason=${reason} initial=${options.initial}`
         )
-        if (options.initial) {
-          this.settle(entry, { kind: 'legacy', reason: `wake-auth-${response.status}` })
-        }
+        // The session, the access or the Host is gone for the whole group, now
+        // or in a retrigger. A token that expired is not: once the wake is
+        // recorded, a waiter of the same session may hold a newer one, and each
+        // is checked with its own before it is delivered.
+        if (!options.initial && reason === 'invalid_token') return
+        this.settle(entry, { kind: 'refused', refusal })
+        return
+      }
+      case 'service-unauthorized':
+        // Not about the user, so it is a failure of the wake plane.
+        console.warn(
+          `[RPC_PROXY] wake call unauthorized host=${entry.hostRef} initial=${options.initial}`
+        )
+        if (options.initial) this.settle(entry, { kind: 'legacy', reason: 'wake-unauthorized' })
         return
       case 'authority':
         this.settle(entry, {
@@ -758,17 +793,18 @@ export type RespondWithWakeAndHoldOptions = {
   rpcAccessToken: string
   authorizedActionV2?: AuthorizedActionV2
   reauthorizeV2?: () => Promise<void>
+  /** Set when the caller came with a token for this Host alone. */
+  resourceAccess?: ResourceWakeAccess
   /**
-   * V1 requests: runs before each retry attempt and re-resolves the Host
-   * connection when the held edge assertion is near its `exp`, so the retry
-   * carries a fresh edge assertion; otherwise it makes no control-api call and
-   * the retry reuses the held assertion. A returned refusal (denial, rejection
-   * or unavailable authority) ends the retry through `respondRefused`, the
-   * route's answer for that refusal at its first resolve. Called where
-   * `reauthorizeV2` is called, for requests without `authorizedActionV2`.
+   * V1 requests: `refresh` runs before each delivery and returns null only when
+   * control-api has just confirmed the access, with the assertion to deliver
+   * already in place. A verdict against the user, there or in a wake, ends the
+   * request through `respondRefused`, the route's answer for that refusal at its
+   * first resolve. An unavailable authority is no verdict: nothing is delivered
+   * and it is asked again until the deadline.
    */
   refreshV1Host?: {
-    refresh: () => Promise<HostResolveRefusal | null>
+    refresh: (timeoutMs: number) => Promise<HostResolveRefusal | null>
     respondRefused: (refusal: HostResolveRefusal) => void
   }
   /**
@@ -808,6 +844,7 @@ export type RespondWithWakeAndHoldOptions = {
  * - legacy   → today's 502 path (409 not-stateless, wake plane failure, or a
  *              non-wake-capable caller with no wake authorization to ride).
  * - not-found→ 404.
+ * - refused  → the route's own answer for that refusal at its first resolve.
  * - waking   → structured 503 {code:'host_waking'} + Retry-After.
  */
 export async function respondWithWakeAndHold(
@@ -829,6 +866,7 @@ export async function respondWithWakeAndHold(
     rpcAccessToken: options.rpcAccessToken,
     deadlineMs,
     ...(options.authorizedActionV2 ? { authorizedActionV2: options.authorizedActionV2 } : {}),
+    ...(options.resourceAccess ? { resourceAccess: options.resourceAccess } : {}),
   })
 
   if (options.res.headersSent) {
@@ -858,19 +896,34 @@ export async function respondWithWakeAndHold(
           return
         }
         try {
-          const remainingMs = deadlineMs - Date.now()
-          if (remainingMs < minAttemptTimeoutMs) break
-          attempts++
+          const checkBudgetMs = deadlineMs - Date.now()
+          if (checkBudgetMs < minAttemptTimeoutMs) break
           retryStage = 'authority re-check'
           if (options.reauthorizeV2) {
+            attempts++
             await options.reauthorizeV2()
-          } else if (options.refreshV1Host) {
-            const refusal = await options.refreshV1Host.refresh()
+          } else {
+            const refusal = await options.refreshV1Host?.refresh(
+              Math.min(ACCESS_CHECK_TIMEOUT_MS, checkBudgetMs)
+            )
+            if (refusal && 'unavailable' in refusal) {
+              // Nobody is left to ask for, or the process is about to exit.
+              const isOver = () => options.res.closed || coordinator.isDraining()
+              if (isOver()) break
+              await sleep(Math.min(ACCESS_CHECK_RETRY_MS, Math.max(0, deadlineMs - Date.now())))
+              if (isOver()) break
+              continue
+            }
             if (refusal) {
-              options.refreshV1Host.respondRefused(refusal)
+              options.refreshV1Host?.respondRefused(refusal)
               return
             }
+            // Counts deliveries: a check that failed did not use one up.
+            attempts++
           }
+          // The check may have used up the budget: nothing is delivered late.
+          const remainingMs = deadlineMs - Date.now()
+          if (remainingMs < minAttemptTimeoutMs) break
           retryStage = 'upstream'
           await options.attemptUpstream(Math.min(config.upstreamTimeoutMs, remainingMs), deadlineMs)
           return
@@ -913,8 +966,8 @@ export async function respondWithWakeAndHold(
           }
           // The host answered with a non-availability failure — exactly
           // today's behavior for an up-but-erroring host — or the authority
-          // re-check before the forward threw (for example a held V1 assertion
-          // without a readable `exp`, or a re-resolved Host URL that changed).
+          // re-check before the forward threw (for example a re-resolved Host URL
+          // that changed).
           console.warn(
             `[RPC_PROXY] wake-hold ${retryStage} retry failed host=${safeHostRef} error=${describeErrorForLog(
               error
@@ -961,6 +1014,10 @@ export async function respondWithWakeAndHold(
       return
     case 'authority':
       options.res.status(outcome.status).json({ error: outcome.code })
+      return
+    case 'refused':
+      if (!options.refreshV1Host) throw new Error('No answer for a refused V1 wake')
+      options.refreshV1Host.respondRefused(outcome.refusal)
       return
   }
 }

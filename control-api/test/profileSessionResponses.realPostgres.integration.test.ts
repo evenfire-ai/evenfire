@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import bcrypt from 'bcryptjs'
+import { Pool } from 'pg'
 import contractDocument from '../../tests/contracts/profile-session-responses.json'
 import {
   type ProfileSessionPair,
@@ -7,7 +8,8 @@ import {
   cookieLeftBy,
   createProfileSessionPair,
 } from './helpers/profileSessionPair.js'
-import { type SessionUser, v2Issuance } from './helpers/userSessionV2World.js'
+import { type SessionUser, userSessionV2Database } from './helpers/userSessionV2World.js'
+import { v2Issuance } from './helpers/v2IssuanceSwitch.js'
 import './realPostgres.requirement.ts'
 
 // Profile UI's tests answer their requests with this contract. The edge's own test feeds the
@@ -15,8 +17,8 @@ import './realPostgres.requirement.ts'
 // in the situation the entry is about, and the edge in front of it has to answer what it says.
 
 vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => {
-  const { v2IssuancePolicyModule } = await import('./helpers/userSessionV2World.js')
-  return v2IssuancePolicyModule(importOriginal as never)
+  const { switchableRuntimePolicy } = await import('./helpers/v2IssuanceSwitch.js')
+  return switchableRuntimePolicy(importOriginal)
 })
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -67,6 +69,8 @@ function endingLike<T>(answer: T, got: Said | 'unreachable' | undefined): T {
 
 describeRealPostgres('the answers Profile UI is tested with', () => {
   let pair: ProfileSessionPair
+  let adminPool: Pool | undefined
+  const database = userSessionV2Database()
   let hash: string
   /** What the edge got from control-api, in order. */
   let got: Array<Said | 'unreachable'>
@@ -74,7 +78,9 @@ describeRealPostgres('the answers Profile UI is tested with', () => {
   let failure: { route: string; of: 'database' | 'control-api' | 'registration' } | null
 
   beforeAll(async () => {
-    pair = await createProfileSessionPair(adminUrl!)
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE "${database}"`)
+    pair = await createProfileSessionPair(adminUrl!, database)
     hash = await bcrypt.hash(CURRENT_PASSWORD, 12)
     const real = globalThis.fetch
     vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
@@ -103,8 +109,16 @@ describeRealPostgres('the answers Profile UI is tested with', () => {
     })
   }, 120_000)
   afterAll(async () => {
-    vi.unstubAllGlobals()
-    await pair?.close()
+    try {
+      vi.unstubAllGlobals()
+      try {
+        await pair?.close()
+      } finally {
+        await adminPool?.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
+      }
+    } finally {
+      await adminPool?.end()
+    }
   })
 
   beforeEach(async () => {

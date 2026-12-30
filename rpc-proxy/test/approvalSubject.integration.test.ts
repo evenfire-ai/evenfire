@@ -72,7 +72,7 @@ const scopes = [
   { label: 'team', accessScope: 'team', teamId: 'diagnostic-team' },
   { label: 'user', accessScope: 'user', teamId: null },
 ]
-// Matches issueRpcServiceAccessToken's default subject and team binding.
+// A token of a workload, which no user route admits.
 const serviceClaims = {
   sub: 'diagnostic-workload/diagnostic-host',
   typ: 'service',
@@ -168,7 +168,7 @@ describe.each([
           .set('authorization', `Bearer ${fixture.sign({ ...claims, jti })}`)
           .send({ toolCallId: 'diagnostic-approval' })
         expect(response.status).toBe(401)
-        expect(response.body).toEqual({ error: 'Unauthorized' })
+        expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
         expect(edges.resolveHostConnectionForUser.mock.calls.length).toBe(0)
         expect(upstream.mock.calls.length).toBe(0)
         expect(edges.requestHostWakeFromControlApi.mock.calls.length).toBe(0)
@@ -197,7 +197,7 @@ describe.each(['approve', 'deny'])('%s service authentication contract', action 
         .set('authorization', `Bearer ${fixture.sign({ ...serviceClaims, sub })}`)
         .send({ toolCallId: 'diagnostic-approval' })
       expect(response.status).toBe(401)
-      expect(response.body).toEqual({ error: 'Unauthorized' })
+      expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
       expect(edges.resolveHostConnectionForUser.mock.calls.length).toBe(0)
       expect(upstream.mock.calls.length).toBe(0)
       expect(edges.requestHostWakeFromControlApi.mock.calls.length).toBe(0)
@@ -212,7 +212,7 @@ describe.each(['approve', 'deny'])('%s approval subject authentication', action 
       .set('authorization', `Bearer ${fixture.sign({ typ: 'unknown' })}`)
       .send({ toolCallId: 'diagnostic-approval' })
     expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     expect(edges.resolveHostConnectionForUser.mock.calls.length).toBe(0)
     expect(upstream.mock.calls.length).toBe(0)
     expect(edges.requestHostWakeFromControlApi.mock.calls.length).toBe(0)
@@ -223,7 +223,7 @@ describe.each(['approve', 'deny'])('%s approval subject authentication', action 
       .set('authorization', `Bearer ${fixture.sign({ sub })}`)
       .send({ toolCallId: 'diagnostic-approval', userId: 'body-user' })
     expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     expect(edges.resolveHostConnectionForUser.mock.calls.length).toBe(0)
     expect(upstream.mock.calls.length).toBe(0)
     expect(edges.requestHostWakeFromControlApi.mock.calls.length).toBe(0)

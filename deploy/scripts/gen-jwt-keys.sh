@@ -9,7 +9,7 @@ set -euo pipefail
 # Creates:
 #   1. 4 RSA-4096 key pairs (wrc, session, rpc, admin)
 #   2. control-api-secrets (session/rpc/admin private keys + admin password hash)
-#   3. rpc-proxy-secrets (RPC public key + desktop tokens)
+#   3. rpc-proxy-secrets (RPC public key + sandbox-ui cookie secret)
 #   4. external-rest-api-secrets (session public key)
 #   5. control-postgres (DB credentials)
 #   6. inter-service-tokens (placeholder tokens + desktop-api-token)
@@ -38,11 +38,10 @@ for KEY_NAME in wrc session rpc admin; do
   openssl rsa -in "$TMPDIR/${KEY_NAME}-private.pem" -pubout -out "$TMPDIR/${KEY_NAME}-public.pem" 2>/dev/null
 done
 
-echo "=== Generating desktop service token + cookie secret ==="
+echo "=== Generating desktop service token + sandbox-ui cookie secret ==="
 DESKTOP_API_TOKEN=$(openssl rand -hex 32)
-DESKTOP_COOKIE_SECRET=$(openssl rand -hex 32)
 SANDBOX_UI_COOKIE_SECRET=$(openssl rand -hex 32)
-echo "  desktop-api-token, desktop + sandbox-ui cookie secrets generated."
+echo "  desktop-api-token and sandbox-ui cookie secret generated."
 
 echo "=== Generating control-ui public token CSRF secret ==="
 CONTROL_UI_PUBLIC_TOKEN_CSRF_SECRET=$(openssl rand -hex 32)
@@ -110,8 +109,6 @@ echo "  [3/11] rpc-proxy-secrets (rpc-proxy)"
 kctl create secret generic rpc-proxy-secrets \
   --namespace=rpc-proxy \
   --from-literal="RPC_PROXY_JWT_PUBLIC_KEY=$RPC_PUBLIC_KEY" \
-  --from-literal="RPC_PROXY_DESKTOP_API_TOKEN=$DESKTOP_API_TOKEN" \
-  --from-literal="RPC_PROXY_DESKTOP_COOKIE_SECRET=$DESKTOP_COOKIE_SECRET" \
   --from-literal="RPC_PROXY_SANDBOX_UI_COOKIE_SECRET=$SANDBOX_UI_COOKIE_SECRET" \
   --dry-run=client -o yaml | kctl apply -f -
 

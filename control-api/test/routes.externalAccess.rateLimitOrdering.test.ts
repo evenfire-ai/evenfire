@@ -63,7 +63,7 @@ function effectivePolicy(overrides: Record<string, unknown> = {}) {
 function app() {
   const value = express()
   value.use(express.json())
-  value.use(createExternalAccessRouter())
+  value.use(createExternalAccessRouter({} as never))
   return value
 }
 

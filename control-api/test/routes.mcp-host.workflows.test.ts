@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { createMcpHostWorkflowRoutes } from '../src/routes/mcp-host/workflows/index.js'
+import { WORKFLOWS_OF_USER_SQL } from '../src/services/access/workflowAccess.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const mockPoolQuery = vi.fn()
@@ -1409,37 +1411,48 @@ describe('routes/mcp-host/workflows', () => {
     expect(internalToken.status).toBe(401)
   })
 
+  /** The database of the effective targets of `userId`. The labels come in the order of `teams`. */
+  function databaseHolds(
+    userId: string,
+    grants: {
+      direct?: string[]
+      teams: Array<{ id: string; name: string; triggers: string[]; approves?: string[] }>
+    }
+  ): void {
+    const recipes = (names: string[]) => names.map(name => ({ namespace: 'sandbox-recipes', name }))
+    const state = workflowMemberState(userId, {
+      direct: recipes(grants.direct ?? []),
+      teams: Object.fromEntries(grants.teams.map(team => [team.id, recipes(team.triggers)])),
+    })
+    state.allowedTeams = grants.teams.flatMap(({ id: teamId, approves = [] }) =>
+      recipes(approves).map(recipe => ({ teamId, recipe }))
+    )
+    mockPoolQuery.mockImplementation(async (sql: string, params: unknown[]) => {
+      if (sql === WORKFLOWS_OF_USER_SQL) return workflowAccessQueryResult(state, params)
+      if (!sql.includes('FROM teams t')) throw new Error(`unexpected query: ${sql}`)
+      const asked = params[0] as string[]
+      const rows = grants.teams
+        .filter(team => asked.includes(team.id))
+        .map(({ id, name }) => ({ id, name }))
+      return { rows, rowCount: rows.length }
+    })
+  }
+
   it('lists effective workflows for direct user and team grants without treating membership as a grant', async () => {
     const userId = '00000000-0000-4000-8000-000000000001'
     const treasuryTeamId = '00000000-0000-4000-8000-0000000000aa'
     const operationsTeamId = '00000000-0000-4000-8000-0000000000bb'
-    mockPoolQuery.mockImplementation((sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM teams t')) {
-        return Promise.resolve({
-          rows: [
-            { id: treasuryTeamId, name: 'Treasury' },
-            { id: operationsTeamId, name: 'Operations' },
-          ],
-          rowCount: 2,
-        })
-      }
-      if (sql.includes('FROM user_workflow_triggers')) {
-        expect(params).toEqual([userId])
-        return Promise.resolve({
-          rows: [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'personal-review' }],
-          rowCount: 1,
-        })
-      }
-      if (sql.includes('FROM workflow_recipe_allowed_teams wat')) {
-        return Promise.resolve({
-          rows:
-            params?.[0] === treasuryTeamId
-              ? [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'treasury-review' }]
-              : [],
-          rowCount: params?.[0] === treasuryTeamId ? 1 : 0,
-        })
-      }
-      return Promise.resolve({ rows: [], rowCount: 0 })
+    databaseHolds(userId, {
+      direct: ['personal-review'],
+      teams: [
+        {
+          id: treasuryTeamId,
+          name: 'Treasury',
+          triggers: ['treasury-review'],
+          approves: ['treasury-review'],
+        },
+        { id: operationsTeamId, name: 'Operations', triggers: [] },
+      ],
     })
 
     const res = await request(makeApp(['personal-review', 'treasury-review', 'ops-review']))
@@ -1462,9 +1475,6 @@ describe('routes/mcp-host/workflows', () => {
         targets: [{ kind: 'team', label: 'Treasury' }],
       },
     ])
-    const sql = mockPoolQuery.mock.calls.map(call => String(call[0])).join('\n')
-    expect(sql).toContain('JOIN team_members tm')
-    expect(sql).toContain('JOIN team_workflow_triggers twt')
   })
 
   it('requires active membership plus paired team allowlist and trigger grant for team targets', async () => {
@@ -1472,32 +1482,22 @@ describe('routes/mcp-host/workflows', () => {
     const allowlistOnlyTeamId = '00000000-0000-4000-8000-0000000000aa'
     const triggerOnlyTeamId = '00000000-0000-4000-8000-0000000000bb'
     const fullGrantTeamId = '00000000-0000-4000-8000-0000000000cc'
-    mockPoolQuery.mockImplementation((sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM teams t')) {
-        expect(sql).toContain("tm.status = 'active'")
-        return Promise.resolve({
-          rows: [
-            { id: allowlistOnlyTeamId, name: 'Allowlist Only' },
-            { id: triggerOnlyTeamId, name: 'Trigger Only' },
-            { id: fullGrantTeamId, name: 'Fully Granted' },
-          ],
-          rowCount: 3,
-        })
-      }
-      if (sql.includes('FROM user_workflow_triggers')) {
-        return Promise.resolve({ rows: [], rowCount: 0 })
-      }
-      if (sql.includes('FROM workflow_recipe_allowed_teams wat')) {
-        expect(sql).toContain('JOIN team_workflow_triggers twt')
-        return Promise.resolve({
-          rows:
-            params?.[0] === fullGrantTeamId
-              ? [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'full-team-review' }]
-              : [],
-          rowCount: params?.[0] === fullGrantTeamId ? 1 : 0,
-        })
-      }
-      return Promise.resolve({ rows: [], rowCount: 0 })
+    databaseHolds(userId, {
+      teams: [
+        {
+          id: allowlistOnlyTeamId,
+          name: 'Allowlist Only',
+          triggers: [],
+          approves: ['allowlist-only-review'],
+        },
+        { id: triggerOnlyTeamId, name: 'Trigger Only', triggers: ['trigger-only-review'] },
+        {
+          id: fullGrantTeamId,
+          name: 'Fully Granted',
+          triggers: ['full-team-review'],
+          approves: ['full-team-review'],
+        },
+      ],
     })
 
     const res = await request(
@@ -1521,26 +1521,15 @@ describe('routes/mcp-host/workflows', () => {
   it('resolves a unique team target for workflow trigger without requiring the user to supply a team label', async () => {
     const userId = '00000000-0000-4000-8000-000000000001'
     const treasuryTeamId = '00000000-0000-4000-8000-0000000000aa'
-    mockPoolQuery.mockImplementation((sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM teams t')) {
-        return Promise.resolve({
-          rows: [{ id: treasuryTeamId, name: 'Treasury' }],
-          rowCount: 1,
-        })
-      }
-      if (sql.includes('FROM user_workflow_triggers')) {
-        return Promise.resolve({ rows: [], rowCount: 0 })
-      }
-      if (sql.includes('FROM workflow_recipe_allowed_teams wat')) {
-        return Promise.resolve({
-          rows:
-            params?.[0] === treasuryTeamId
-              ? [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'treasury-review' }]
-              : [],
-          rowCount: params?.[0] === treasuryTeamId ? 1 : 0,
-        })
-      }
-      return Promise.resolve({ rows: [], rowCount: 0 })
+    databaseHolds(userId, {
+      teams: [
+        {
+          id: treasuryTeamId,
+          name: 'Treasury',
+          triggers: ['treasury-review'],
+          approves: ['treasury-review'],
+        },
+      ],
     })
 
     const res = await request(makeApp(['treasury-review']))
@@ -1563,29 +1552,16 @@ describe('routes/mcp-host/workflows', () => {
   it('asks for human-label clarification when a workflow is valid for personal and team targets', async () => {
     const userId = '00000000-0000-4000-8000-000000000001'
     const treasuryTeamId = '00000000-0000-4000-8000-0000000000aa'
-    mockPoolQuery.mockImplementation((sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM teams t')) {
-        return Promise.resolve({
-          rows: [{ id: treasuryTeamId, name: 'Treasury' }],
-          rowCount: 1,
-        })
-      }
-      if (sql.includes('FROM user_workflow_triggers')) {
-        return Promise.resolve({
-          rows: [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'risk-review' }],
-          rowCount: 1,
-        })
-      }
-      if (sql.includes('FROM workflow_recipe_allowed_teams wat')) {
-        return Promise.resolve({
-          rows:
-            params?.[0] === treasuryTeamId
-              ? [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'risk-review' }]
-              : [],
-          rowCount: params?.[0] === treasuryTeamId ? 1 : 0,
-        })
-      }
-      return Promise.resolve({ rows: [], rowCount: 0 })
+    databaseHolds(userId, {
+      direct: ['risk-review'],
+      teams: [
+        {
+          id: treasuryTeamId,
+          name: 'Treasury',
+          triggers: ['risk-review'],
+          approves: ['risk-review'],
+        },
+      ],
     })
 
     const ambiguous = await request(makeApp(['risk-review']))
@@ -1630,26 +1606,13 @@ describe('routes/mcp-host/workflows', () => {
     const userId = '00000000-0000-4000-8000-000000000001'
     const treasuryA = '00000000-0000-4000-8000-0000000000aa'
     const treasuryB = '00000000-0000-4000-8000-0000000000bb'
-    mockPoolQuery.mockImplementation((sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM teams t')) {
-        return Promise.resolve({
-          rows: [
-            { id: treasuryA, name: 'Treasury' },
-            { id: treasuryB, name: 'Treasury' },
-          ],
-          rowCount: 2,
-        })
-      }
-      if (sql.includes('FROM user_workflow_triggers')) {
-        return Promise.resolve({ rows: [], rowCount: 0 })
-      }
-      if (sql.includes('FROM workflow_recipe_allowed_teams wat')) {
-        return Promise.resolve({
-          rows: [{ recipe_namespace: 'sandbox-recipes', recipe_name: 'risk-review' }],
-          rowCount: 1,
-        })
-      }
-      return Promise.resolve({ rows: [], rowCount: 0 })
+    databaseHolds(userId, {
+      teams: [treasuryA, treasuryB].map(id => ({
+        id,
+        name: 'Treasury',
+        triggers: ['risk-review'],
+        approves: ['risk-review'],
+      })),
     })
 
     const res = await request(makeApp(['risk-review']))

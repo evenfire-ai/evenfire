@@ -48,14 +48,8 @@ type Config = {
   wakeMaxHoldMs: number
   wakePollMs: number
   wakeRetriggerMs: number
-  hccBaseUrl: string
   hostNamespace: string
   mcpServerNamespace: string
-  desktopCookieName: string
-  desktopCookieMaxAgeMs: number
-  desktopCookieSecret: string
-  desktopPort: number
-  desktopApiToken: string
   sandboxUiNamespace: string
   sandboxUiRegistryCacheTtlMs: number
   sandboxUiCookieName: string
@@ -310,28 +304,11 @@ export const config: Config = {
     'RPC_PROXY_WAKE_RETRIGGER_MS',
     process.env.RPC_PROXY_WAKE_RETRIGGER_MS || '15000'
   ),
-  hccBaseUrl: requiredOrDevDefault(
-    'RPC_PROXY_HCC_BASE_URL',
-    // Must mirror the real topology: rpc-proxy reaches HCC only through the
-    // nginx api-gateway in control-plane. The egress NetworkPolicy in
-    // deploy/base/rpc-proxy/networkpolicies.yaml only allows that peer, and no
-    // host-context-controller Service exists in mcp-server. Kept in sync with
-    // the deployed configmap by config.hccBaseUrl.test.ts.
-    'http://host-context-controller-api-gateway.control-plane.svc.cluster.local:8081'
-  ),
   hostNamespace: requiredOrDevDefault('RPC_PROXY_HOST_NAMESPACE', 'mcp-host'),
   // Read only on the V2 MCP path. Defaulted (not required) so an image of this
   // release can boot under an older base manifest that lacks the variable; it
   // must equal control-api's CONTROL_API_MCP_SERVERS_NAMESPACE (same default).
   mcpServerNamespace: process.env.RPC_PROXY_MCP_SERVER_NAMESPACE || 'mcp-server',
-  desktopCookieName: process.env.RPC_PROXY_DESKTOP_COOKIE_NAME || 'clerum_desktop_session',
-  desktopCookieMaxAgeMs: Number(process.env.RPC_PROXY_DESKTOP_COOKIE_MAX_AGE_MS || 3_600_000),
-  desktopCookieSecret: requiredOrDevDefault(
-    'RPC_PROXY_DESKTOP_COOKIE_SECRET',
-    'dev-desktop-cookie-secret-32chars!'
-  ),
-  desktopPort: Number(process.env.RPC_PROXY_DESKTOP_PORT || 3000),
-  desktopApiToken: process.env.RPC_PROXY_DESKTOP_API_TOKEN || '',
   sandboxUiNamespace: process.env.RPC_PROXY_SANDBOX_UI_NAMESPACE || 'sandbox-ui',
   // 5s cache for the registry lookup. Keep the value short — a recipe
   // transitioning from `deploying` to `active` should be picked up on the

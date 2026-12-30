@@ -675,8 +675,17 @@ CEL rules: **O1** requires either `spec.ui` OR a `workloads[].oauthClientRefs` c
 
 | Path | Method | Body | Returns |
 |---|---|---|---|
-| `/api/v1/sandbox-ui/<ns>/<name>/oauth/token` | POST | `{ "oauthClientId": "..." }` | `{ "accessToken": "...", "expiresAt": "..." }` (200) or `{ "error": "no_grant" }` (404) or `{ "error": "integration_not_configured", "integration", "hint" }` (503, see §7.2.1) or `{ "error": "refresh_failed" }` (502) |
-| `/api/v1/sandbox-ui/<ns>/<name>/oauth/grant` | DELETE | `{ "oauthClientId": "..." }` | 204 (idempotent) |
+| `/api/v1/sandbox-ui/<ns>/<name>/oauth/token` | POST | `{ "oauthClientId": "..." }` | `{ "accessToken": "...", "expiresAt": "..." }` (200) or `{ "error": "no_grant" }` (404) or `{ "error": "integration_not_configured", "integration", "hint" }` (503, see §7.2.1) or `{ "error": "refresh_failed" }` (502), or a refusal of the user (see below) |
+| `/api/v1/sandbox-ui/<ns>/<name>/oauth/grant` | DELETE | `{ "oauthClientId": "..." }` | 204 (idempotent), or a refusal of the user (see below) |
+
+Both check the user's access again on every call, because the cookie outlives it. They check the session too when the app was opened with a token for the recipe; a cookie issued with an RPC access token names no session:
+
+| Status | Body | Meaning |
+|---|---|---|
+| 401 | `{ "error": "Unauthorized", "code": "session_not_live" }` | The user's session has ended. The embed cannot recover it |
+| 403 | `{ "error": "recipe_acl_denied", "code": "recipe_acl_denied" }` | The user no longer has access to the recipe |
+
+A missing or expired cookie is a different `401`: `sandbox_ui_session_required` or `sandbox_ui_session_invalid`, in `error` and without `code`.
 
 All cookie-authed (`credentials: 'include'`). The `userId` is derived from the cookie's `sub` claim. Refresh tokens are stored AES-256-GCM-encrypted; the embed never sees them. Access tokens are refreshed automatically when within 60 s of expiry.
 

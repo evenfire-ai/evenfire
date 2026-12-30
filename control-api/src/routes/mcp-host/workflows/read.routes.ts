@@ -290,7 +290,6 @@ export function createMcpHostWorkflowReadRoutes(gateway: K8sGateway): Router {
       }
 
       const params = {
-        caller,
         gateway,
         userId,
         recipeNamespace,

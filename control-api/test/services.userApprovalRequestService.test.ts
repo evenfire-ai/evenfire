@@ -152,56 +152,18 @@ describe('userApprovalRequestService', () => {
   })
 
   describe('resolveWorkflowTriggerGrant', () => {
-    it('authorizes a direct user grant', async () => {
+    it('authorizes approval-target-user mode through the direct user grant', async () => {
       mockedQuery.mockResolvedValueOnce({ rows: [{}], rowCount: 1 } as any)
 
       const result = await resolveWorkflowTriggerGrant({
         userId: 'user-1',
         recipeNamespace: 'ns',
         recipeName: 'recipe',
-        mode: 'direct-user-session',
-        currentTeamId: 'team-a',
+        mode: 'approval-target-user',
       })
 
       expect(result).toEqual({ granted: true, source: 'user', userId: 'user-1' })
       expect(String(mockedQuery.mock.calls[0]?.[0])).toContain('FROM user_workflow_triggers')
-    })
-
-    it('authorizes a direct-session team grant only for the current active team', async () => {
-      mockedQuery
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
-        .mockResolvedValueOnce({ rows: [{}], rowCount: 1 } as any)
-
-      const result = await resolveWorkflowTriggerGrant({
-        userId: 'user-1',
-        recipeNamespace: 'ns',
-        recipeName: 'recipe',
-        mode: 'direct-user-session',
-        currentTeamId: 'team-b',
-      })
-
-      expect(result).toEqual({ granted: true, source: 'team', teamId: 'team-b' })
-      const teamSql = String(mockedQuery.mock.calls[1]?.[0])
-      expect(teamSql).toContain('JOIN team_workflow_triggers')
-      expect(teamSql).toContain("tm.status = 'active'")
-      expect(mockedQuery.mock.calls[1]?.[1]).toEqual(['user-1', 'team-b', 'ns', 'recipe'])
-    })
-
-    it('does not scan other teams when the current session team lacks the grant', async () => {
-      mockedQuery
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 } as any)
-
-      const result = await resolveWorkflowTriggerGrant({
-        userId: 'user-1',
-        recipeNamespace: 'ns',
-        recipeName: 'recipe',
-        mode: 'direct-user-session',
-        currentTeamId: 'team-a',
-      })
-
-      expect(result).toEqual({ granted: false })
-      expect(mockedQuery).toHaveBeenCalledTimes(2)
     })
 
     it('requires direct user grant for approval-target-user mode', async () => {
@@ -212,7 +174,6 @@ describe('userApprovalRequestService', () => {
         recipeNamespace: 'ns',
         recipeName: 'recipe',
         mode: 'approval-target-user',
-        currentTeamId: 'team-b',
       })
 
       expect(result).toEqual({ granted: false })

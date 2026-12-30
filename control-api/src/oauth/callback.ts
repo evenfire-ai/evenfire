@@ -170,7 +170,7 @@ export interface SecretReader {
    * key → plaintext value. Caller handles 404s by mapping to a thrown
    * `SecretNotFoundError`.
    */
-  read(name: string, namespace: string): Promise<Record<string, string>>
+  read(name: string, namespace: string, signal?: AbortSignal): Promise<Record<string, string>>
 }
 
 export interface RecipeReader {
@@ -286,6 +286,8 @@ export interface CallbackDeps {
   db: DbClient
   recipeReader: RecipeReader
   secretReader: SecretReader
+  /** Reads the client credentials of an mcp subject. Defaults to `secretReader`. */
+  mcpSecretReader?: SecretReader
   /**
    * Resolver for OAuth McpServer subjects (U5). Required to process an
    * mcp-subject state; when absent, an mcp state fails closed
@@ -309,8 +311,8 @@ export interface CallbackDeps {
   ) => Promise<boolean>
   /**
    * Whether some Context the user reaches (directly, or through an agent
-   * assigned to them) still enables the server through its `spec.mcpServers`
-   * allowlist. Required ONLY for the per-user mcp path
+   * assigned to them or to one of their teams) still enables the server through
+   * its `spec.mcpServers` allowlist. Required ONLY for the per-user mcp path
    * (`grantScope='user'`), re-checked before the code exchange so a user who
    * lost that access after the authorize URL was minted cannot finish creating
    * a grant. The route wires the same rule the authorize-URL mint applies. When
@@ -414,8 +416,9 @@ export type CallbackResult =
    *   - `grantScope='context'`: the signed Context no longer exists, no longer
    *     allowlists the server, or the user no longer reaches it (a shared grant
    *     lends a Context-wide credential);
-   *   - `grantScope='user'`: no Context the user reaches (directly or through an
-   *     assigned agent) still lists the server in its `spec.mcpServers` allowlist.
+   *   - `grantScope='user'`: no Context the user reaches (directly, or through an
+   *     agent of theirs or of one of their teams) still lists the server in its
+   *     `spec.mcpServers` allowlist.
    * Also returned when the reader for that flavor is not wired. Fail closed →
    * 403, no code exchange, no persist.
    */
@@ -578,9 +581,9 @@ export async function handleOAuthCallback(
  * recovered fresh from the CR (authoritative), NOT from the state or any body.
  *
  * Access is re-checked BEFORE the code exchange, by flavor:
- *   - `grantScope='user'`    → some Context the signed user reaches (directly or
- *     through an assigned agent) must still allowlist the server
- *     (`userServerAccessReader`).
+ *   - `grantScope='user'`    → some Context the signed user reaches (directly, or
+ *     through an agent of theirs or of one of their teams) must still allowlist
+ *     the server (`userServerAccessReader`).
  *   - `grantScope='context'` → the Context signed into the state must still be
  *     live, allowlist the server and be reached by the signed user
  *     (`contextAccessReader`). A state without a Context is refused first
@@ -704,7 +707,7 @@ async function handleMcpOAuthCallback(
     subject.namespace,
     { name: claims.mcpServerName, crUid: subject.crUid },
     { code: input.code, state: input.state, redirectUri },
-    deps
+    { ...deps, secretReader: deps.mcpSecretReader ?? deps.secretReader }
   )
   if (exchanged.kind !== 'ok') return exchanged
   const { provider, parsed } = exchanged

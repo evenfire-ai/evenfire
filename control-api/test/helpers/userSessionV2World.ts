@@ -57,26 +57,6 @@ function connectionReset(): Error {
   return Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
 }
 
-/** Turned off, the policy is the one the configuration compiles with V2 issuance disabled. */
-export const v2Issuance = { on: true }
-
-/** The real policy compiler with V2 issuance on, for `vi.mock` of the runtime policy. */
-export async function v2IssuancePolicyModule(
-  importOriginal: () => Promise<
-    typeof import('../../src/services/access/userAccessRuntimePolicy.js')
-  >
-) {
-  const real = await importOriginal()
-  const p = await import('../../src/services/access/userAccessPolicy.js')
-  const compile = (sessionV2Issuance: boolean) =>
-    p.compileUserAccessPolicy(
-      { ...p.configuredUserAccessIntent, sessionV2Issuance },
-      { ...p.reconstructionReadiness, sessionV2Issuance: 'ready' }
-    )
-  const [on, off] = [compile(true), compile(false)]
-  return { ...real, resolveEffectiveUserAccessPolicy: async () => (v2Issuance.on ? on : off) }
-}
-
 export type Row = {
   sid: string
   session_version: number
@@ -101,7 +81,22 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
   const connectionString = url.toString()
   const previousEnv = process.env.CONTROL_API_PG_CONNECTION_STRING
   process.env.CONTROL_API_PG_CONNECTION_STRING = connectionString
+  const closing: Array<() => Promise<void>> = []
+  async function close(): Promise<void> {
+    while (closing.length > 0) await closing.pop()!().catch(() => {})
+    if (previousEnv === undefined) delete process.env.CONTROL_API_PG_CONNECTION_STRING
+    else process.env.CONTROL_API_PG_CONNECTION_STRING = previousEnv
+  }
+  try {
+    return { ...(await openWorld(connectionString, closing)), close }
+  } catch (error) {
+    await close()
+    throw error
+  }
+}
 
+/** What it opens it leaves in `closing`, also when it fails halfway. */
+async function openWorld(connectionString: string, closing: Array<() => Promise<void>>) {
   const dbModule = await import('../../src/db.js')
   const corePool = dbModule.pool as unknown as Pool
   const limiterPool = dbModule.rateLimitPool as unknown as Pool
@@ -111,14 +106,20 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
   ) {
     throw new Error('src/db.ts was evaluated before this world set its database')
   }
-  corePool.on('error', () => {})
-  limiterPool.on('error', () => {})
+  for (const pool of [limiterPool, corePool]) {
+    pool.on('error', () => {})
+    closing.push(() => endPoolAndWaitForClients(pool))
+  }
   const migrationPool = new Pool({ connectionString })
+  closing.push(async () => {
+    if (!migrationPool.ended) await endPoolAndWaitForClients(migrationPool)
+  })
   await dbModule.initDb({ connect: () => migrationPool.connect() })
   await endPoolAndWaitForClients(migrationPool)
   /** The test's own connections: observation, fixtures and the held rows. */
   const side = new Pool({ connectionString, max: 6 })
   side.on('error', () => {})
+  closing.push(() => endPoolAndWaitForClients(side))
 
   const { config } = await import('../../src/config.js')
   // The model presents far more requests per minute than one client may.
@@ -225,6 +226,10 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
+  closing.push(async () => {
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/v1`
   const serviceToken = config.internalServiceTokens['external-rest-api']
 
@@ -356,13 +361,14 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
       [userId, seconds]
     )
 
-  /** Holds the user's session rows from another connection until released. */
-  async function holdRows(userId: string) {
+  /** Holds the user's session rows, or only the ended ones, from another connection. */
+  async function holdRows(userId: string, onlyEnded = false) {
     const client = await side.connect()
     await client.query('BEGIN')
     const held = await client.query(
-      `SELECT sid::text FROM external_user_sessions WHERE user_id = $1 FOR UPDATE`,
-      [userId]
+      `SELECT sid::text FROM external_user_sessions
+        WHERE user_id = $1 AND (revoked_at IS NOT NULL OR NOT $2) FOR UPDATE`,
+      [userId, onlyEnded]
     )
     return {
       client,
@@ -408,16 +414,6 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
     )
   }
 
-  async function close(): Promise<void> {
-    server.closeAllConnections()
-    await new Promise<void>(resolve => server.close(() => resolve()))
-    await endPoolAndWaitForClients(side).catch(() => {})
-    await endPoolAndWaitForClients(corePool).catch(() => {})
-    await endPoolAndWaitForClients(limiterPool).catch(() => {})
-    if (previousEnv === undefined) delete process.env.CONTROL_API_PG_CONNECTION_STRING
-    else process.env.CONTROL_API_PG_CONNECTION_STRING = previousEnv
-  }
-
   return {
     connectionString,
     base,
@@ -439,7 +435,6 @@ export async function createUserSessionV2World(adminUrl: string, database: strin
     rows,
     claimsOf,
     sign,
-    close,
   }
 }
 

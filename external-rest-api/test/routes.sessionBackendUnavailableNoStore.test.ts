@@ -29,7 +29,7 @@ type UpstreamResponse = {
 }
 
 function createControlApiProducer() {
-  let sessionTokenResponse: UpstreamResponse | undefined
+  let authorityResponse: UpstreamResponse | undefined
   const server = createServer((req, res) => {
     req.resume()
     const url = req.url ?? ''
@@ -46,17 +46,16 @@ function createControlApiProducer() {
       respond({ status: 200, body: { team_id: 'team-b', role: 'admin', team_name: 'Team B' } })
       return
     }
-    if (req.method === 'POST' && url === '/external/teams') {
-      respond({ status: 201, body: { id: 'team-new', name: 'Team New' } })
-      return
-    }
-    if (req.method === 'POST' && url === '/external/auth/session-token') {
-      if (!sessionTokenResponse) {
+    if (
+      req.method === 'POST' &&
+      (url === '/external/auth/session-token' || url === '/external/teams')
+    ) {
+      if (!authorityResponse) {
         respond({ status: 500, body: { error: 'missing_test_upstream_response' } })
         return
       }
-      const response = sessionTokenResponse
-      sessionTokenResponse = undefined
+      const response = authorityResponse
+      authorityResponse = undefined
       respond(response)
       return
     }
@@ -65,8 +64,8 @@ function createControlApiProducer() {
 
   return {
     server,
-    respondWithSessionToken(response: UpstreamResponse) {
-      sessionTokenResponse = response
+    respondWith(response: UpstreamResponse) {
+      authorityResponse = response
     },
   }
 }
@@ -95,7 +94,7 @@ describe('External REST session backend 503 cache semantics', () => {
     config.controlApiBaseUrl = `http://127.0.0.1:${address.port}`
   })
 
-  beforeEach(() => producer.respondWithSessionToken(sessionBackendUnavailableResponse))
+  beforeEach(() => producer.respondWith(sessionBackendUnavailableResponse))
 
   afterAll(async () => {
     config.controlApiBaseUrl = originalControlApiBaseUrl
@@ -129,7 +128,7 @@ describe('External REST session backend 503 cache semantics', () => {
   })
 
   it('does not invent no-store when the upstream 503 omits it', async () => {
-    producer.respondWithSessionToken({
+    producer.respondWith({
       status: 503,
       body: { error: 'authority_unavailable', retryAfterSeconds: 2 },
       headers: { 'retry-after': '2' },

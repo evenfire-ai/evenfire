@@ -2,13 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { type RequestListener, type Server, createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { Pool } from 'pg'
 import { type EdgeReply, startExternalEdge } from './externalEdge.js'
-import {
-  type SessionUser,
-  createUserSessionV2World,
-  userSessionV2Database,
-} from './userSessionV2World.js'
+import { type SessionUser, createUserSessionV2World } from './userSessionV2World.js'
 
 // The edge in front of control-api as a browser on Profile UI uses them: the session travels in the
 // cookie, and an invitation link is validated by a registration service, the only part that is not
@@ -47,11 +42,14 @@ async function cleanUp(cleanups: Cleanups): Promise<void> {
   if (errors.length > 0) throw new AggregateError(errors, 'the pair was not fully cleaned up')
 }
 
-/** Leaves nothing behind when it fails: a forgotten database breaks the suites that drop roles. */
-export async function createProfileSessionPair(adminUrl: string) {
+/**
+ * The suite owns the database, as with the world. What the pair opened is closed when it fails to
+ * start.
+ */
+export async function createProfileSessionPair(adminUrl: string, database: string) {
   const cleanups: Cleanups = []
   try {
-    return await buildPair(adminUrl, cleanups)
+    return await buildPair(adminUrl, database, cleanups)
   } catch (error) {
     await cleanUp(cleanups).catch(left => {
       throw new AggregateError([error, left], 'the pair failed to start and was not cleaned up')
@@ -60,22 +58,7 @@ export async function createProfileSessionPair(adminUrl: string) {
   }
 }
 
-async function createWorld(adminUrl: string, database: string) {
-  try {
-    return await createUserSessionV2World(adminUrl, database)
-  } catch (error) {
-    const { pool, rateLimitPool } = await import('../../src/db.js')
-    await Promise.allSettled([pool.end(), rateLimitPool.end()])
-    throw error
-  }
-}
-
-async function buildPair(adminUrl: string, cleanups: Cleanups) {
-  const database = userSessionV2Database()
-  const adminPool = new Pool({ connectionString: adminUrl })
-  cleanups.push(() => adminPool.end())
-  await adminPool.query(`CREATE DATABASE "${database}"`)
-  cleanups.push(() => adminPool.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`))
+async function buildPair(adminUrl: string, database: string, cleanups: Cleanups) {
   const links = new Map<string, { email: string; invitationUuid: string }>()
   const registration = { up: true }
   const hub = await serve(async (req, res) => {
@@ -88,7 +71,7 @@ async function buildPair(adminUrl: string, cleanups: Cleanups) {
       .end(JSON.stringify(link ? { valid: true, ...link } : { error: 'invalid_token' }))
   })
   cleanups.push(hub.close)
-  const w = await createWorld(adminUrl, database)
+  const w = await createUserSessionV2World(adminUrl, database)
   cleanups.push(w.close)
   const { config } = await import('../../src/config.js')
   Object.assign(config, {

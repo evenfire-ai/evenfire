@@ -5,6 +5,8 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testLoginResult, testSessionMe } from '../../testSupport/authTestFixtures.js'
+import type { AppService } from '../appService.js'
+import { FakeParentWindow } from './__fixtures__/sandboxUiElectronFakes.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -14,7 +16,11 @@ vi.mock('../profileOriginDiscovery.js', () => ({
   retainProfileOriginsForRestUrls: vi.fn(),
 }))
 
-afterEach(cleanupNativeCommitTestHarness)
+afterEach(async () => {
+  vi.doUnmock('../sandboxUiDriver.js')
+  vi.unstubAllGlobals()
+  await cleanupNativeCommitTestHarness()
+})
 
 type DesktopEnvironmentDiscovery = {
   externalRestApiBaseUrl: string
@@ -83,14 +89,13 @@ describe('AppService runtime config discovery ownership', () => {
         passwordLogin: ReturnType<typeof vi.fn>
         health: ReturnType<typeof vi.fn>
       }
-      rpcClient: { health: ReturnType<typeof vi.fn> }
       getEffectiveRpcProxyBaseUrl: () => string
       getDependenciesHealth: () => Promise<unknown>
       getChatDeletionFenceAuthority: () => {
         authorityScope: { environmentKey: string }
         sessionGeneration: number
       }
-      openDesktop: (hostRef: string) => Promise<void>
+      openSandboxUi: AppService['openSandboxUi']
       gfsScopeIdentity: { environmentKey: string } | null
     }
     app.authClient = {
@@ -106,11 +111,12 @@ describe('AppService runtime config discovery ownership', () => {
       token: 'fixture-rpc-token',
       accessScope: 'team',
       teamId: 'team-a',
-      scopes: ['desktop:view'],
-      hostRefs: ['chatllm'],
+      scopes: ['sandbox:ui:view'],
+      hostRefs: ['sandbox-ui'],
       expiresInSeconds: 60,
     })
-    app.rpcClient = { health: vi.fn().mockResolvedValue({ status: 'ok' }) }
+    const { RpcProxyClient } = await import('../rpcProxyClient.js')
+    vi.spyOn(RpcProxyClient.prototype, 'health').mockResolvedValue({ status: 'ok' })
 
     await service.passwordLogin('user-a@example.test', 'synthetic-password')
     const generation = service.getSessionGeneration()
@@ -136,14 +142,43 @@ describe('AppService runtime config discovery ownership', () => {
     expect(service.getCachedUserId()).toBe('user-a')
     expect(app.gfsScopeIdentity?.environmentKey).toBe(restOnlyEnvKey)
 
-    const openDesktopWindow = vi.fn().mockResolvedValue(undefined)
-    vi.doMock('../desktopWindow.js', () => ({ openDesktopWindow }))
-    await app.openDesktop('chatllm')
-    expect(openDesktopWindow).toHaveBeenCalledWith(
-      expect.objectContaining({
-        hostRef: 'chatllm',
-        rpcProxyUrl: 'https://rpc-discovered.example.test',
-      })
+    // Opening an app reaches rpc-proxy twice: main mints the session, then the
+    // view loads the app from the base URL it is handed.
+    const mintFetch = vi.fn(
+      async () =>
+        new Response(null, {
+          status: 204,
+          headers: {
+            'set-cookie':
+              'clerum_sandbox_ui_session=fixture; Path=/api/v1/sandbox-ui/sandbox-recipes/notes/; HttpOnly',
+          },
+        })
+    )
+    vi.stubGlobal('fetch', mintFetch)
+    let activeView: { launchId: string; webContentsId: number; appRef: string } | null = null
+    const mountSandboxUiView = vi.fn(async ({ launchId }: { launchId: string }) => {
+      activeView = { launchId, webContentsId: 1, appRef: 'sandbox-recipes/notes' }
+    })
+    vi.doMock('../sandboxUiDriver.js', () => ({
+      mountSandboxUiView,
+      unmountSandboxUiView: vi.fn(async () => {
+        activeView = null
+      }),
+      getActiveSandboxUi: () => activeView,
+    }))
+    await app.openSandboxUi({
+      launchId: 'launch-a',
+      recipeNs: 'sandbox-recipes',
+      recipeName: 'notes',
+      bounds: { x: 0, y: 0, width: 400, height: 300 },
+      parentWindow: new FakeParentWindow() as never,
+    })
+    expect(mintFetch).toHaveBeenCalledExactlyOnceWith(
+      'https://rpc-discovered.example.test/api/v1/sandbox-ui/sandbox-recipes/notes/session',
+      expect.objectContaining({ method: 'POST' })
+    )
+    expect(mountSandboxUiView).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ rpcProxyUrl: 'https://rpc-discovered.example.test' })
     )
 
     await service.logout()
