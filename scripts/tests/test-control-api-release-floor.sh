@@ -54,6 +54,11 @@ case "$args" in
     # count that a refused run noted, are files, so that they outlive one run.
     service=control-api
     [[ "$args" != *workflow-recipes* ]] || service=workflow-recipes
+    if [ -e "$S/no-services" ]; then
+      [[ "$args" != *--ignore-not-found* ]] || exit 0
+      echo 'Error from server (NotFound): deployments.apps not found' >&2
+      exit 1
+    fi
     case "$args" in
       *'{.spec.replicas}|'*)
         printf '%s|' "$(cat "$S/replicas-$service")"
@@ -151,6 +156,7 @@ cat >"$BIN/docker" <<'STUB'
 set -euo pipefail
 S="${FLOOR_STATE:?}"
 printf 'docker[%s] %s\n' "${DOCKER_HOST:-host}" "$*" >>"$S/calls.log"
+[ ! -e "$S/ctrl-c" ] || { rm "$S/ctrl-c"; kill -INT 0; } # as a terminal does, to every process of the run
 ref="${!#}"
 file="$S/daemon/$(printf '%s' "$ref" | tr '/:' '__')"
 [ -e "$file" ] || { echo "Error: No such image: $ref" >&2; exit 1; }
@@ -1121,6 +1127,7 @@ incremental_build_images() {
   record build
   [ ! -e "$FLOOR_STATE/build-fails" ] || return 1
   cp "$FLOOR_STATE/built" "$FLOOR_STATE/daemon/clerum_control-api_test"
+  [ ! -e "$FLOOR_STATE/build-breaks-overlay" ] || rm "$FLOOR_STATE/render.yaml"
 }
 # The GFS step runs its probe inside control-api.
 provision_gfs_serving() {
@@ -1133,7 +1140,9 @@ DRIVER
   sed -n '/^log "Evaluating sync requirements/,$p' "$ROOT/scripts/minikube/pre-gate-sync.sh"
 } >"$PRE_GATE_RUN"
 
-# pre_gate <old|capable>: a run of a checkout with that tooling; sets RC.
+# pre_gate <old|capable>: a run of a checkout with that tooling; sets RC. It has
+# a process group of its own, so that an interruption ends the run and not the test.
+OWN_GROUP='trap("INT", "DEFAULT"); Process.setpgid(0, 0); exec(*ARGV)'
 pre_gate() {
   RC=0
   : >"$STATE/calls.log"
@@ -1142,7 +1151,7 @@ pre_gate() {
   [ "$1" = old ] || tooling="$CAPABLE_TOOLING"
   cp "$tooling/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
   FLOOR_STATE="$STATE" PATH="$BIN:$PATH" TMPDIR="$TMP" PRE_GATE="$PRE_GATE" OVERLAY="$TMP/overlay" \
-    "$BASH" "$PRE_GATE_RUN" >"$TMP/stderr" 2>&1 || RC=$?
+    ruby -e "$OWN_GROUP" "$BASH" "$PRE_GATE_RUN" >"$TMP/stderr" 2>&1 </dev/null || RC=$?
   cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
 }
 # running <control-api> <workflow-recipes>: the replica counts now.
@@ -1267,6 +1276,51 @@ refused_after_the_build "a build for a database that cannot be read"
 grep -q 'ERROR.*the control database could not be read' "$TMP/stderr" \
   || fail "the second check does not say that the database could not be read"
 pass "pre_gate_sync_starts_nothing_while_the_database_is_unreadable"
+
+# A run can also end between its build and the answer of the check. Nobody has
+# judged the images then, so nothing may start with them either, and the output
+# must not call it a refusal.
+unchecked_after_the_build() { # <name>
+  [ "$RC" != 0 ] || fail "$1 ended as a success"
+  grep -q '^build$' "$STATE/calls.log" || fail "$1 stopped before its build"
+  running 0 0 || fail "$1 started images that no check has accepted"
+  ! grep -Eq '^(job-created|marker-stamped|gfs-provisioning)' "$STATE/calls.log" || fail "$1 went on"
+  tail -4 "$TMP/stderr" >"$TMP/last-lines"
+  grep -q 'control-api and workflow-recipes are STOPPED' "$TMP/last-lines" || fail "$1 does not say last what is stopped"
+  grep -q 'ended before the release floor check had judged the images' "$TMP/last-lines" || fail "$1 does not say why"
+  ! grep -q 'did not accept' "$TMP/stderr" || fail "$1 calls it a refusal"
+  grep -q 'make minikube-pre-gate-sync' "$TMP/last-lines" || fail "$1 does not say what to do"
+}
+profile; : >"$STATE/rollout-error"
+pre_gate old
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "an unready control-postgres stops pre-gate-sync before the build"
+unchecked_after_the_build "a build before control-postgres is ready"
+# The database comes back, and this older checkout is not started on it.
+rm "$STATE/rollout-error"
+pre_gate old
+[ "$RC" != 0 ] && running 0 0 || fail "an older checkout was started once the database was back"
+image_config identity-foundation >"$STATE/built"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 || fail "a good run does not start what an unchecked run stopped"
+
+profile; write_floor control-api:identity-foundation; : >"$STATE/ctrl-c"
+pre_gate capable
+[ ! -e "$STATE/ctrl-c" ] || fail "the second check was not interrupted"
+unchecked_after_the_build "an interruption during the second check"
+image_config identity-foundation >"$STATE/built"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 || fail "a good run does not start what an interrupted run stopped"
+
+# A check that fails before it has an answer has not refused anything.
+profile identity-foundation; : >"$STATE/build-breaks-overlay"
+pre_gate capable
+unchecked_after_the_build "an overlay that cannot be rendered for the second check"
+
+# On a new profile there is no service that could be stopped.
+profile; : >"$STATE/rollout-error"; : >"$STATE/no-services"
+pre_gate old
+[ "$RC" != 0 ] && ! grep -q 'STOPPED' "$TMP/stderr" || fail "a service that does not exist is reported as stopped"
+pass "a_build_that_no_check_has_judged_is_not_started"
 
 # ---- make minikube-deploy-service SVC=control-api ----
 

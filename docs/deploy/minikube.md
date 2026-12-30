@@ -785,13 +785,15 @@ branch with a newer database schema, an older branch is refused with
 a service deploy that builds the images itself checks them once more, before the
 wipe, the overlay or the restart.
 
-`make minikube-pre-gate-sync` checks a second time, when its images are built. If
-that check refuses them, `control-api` and `workflow-recipes` stay at 0 replicas: the
-refused images have replaced the ones they ran. The last lines of the output say so.
-The next run that passes builds the images again and starts both. A database reset
-does not begin while `control-api` is at 0, and it brings `workflow-recipes` back to
-the count it finds. If you are going to wipe the database anyway, start both right
-before the reset. Do not do that otherwise:
+`make minikube-pre-gate-sync` checks a second time, when its images are built. Until
+that check accepts them, `control-api` and `workflow-recipes` stay at 0 replicas,
+because the new images have replaced the ones they ran. That is so when the check
+refuses them, and also when the run ends before the check has an answer, for example
+because `control-postgres` does not start or because you interrupt it. The last lines
+of the output say which of the two it was. The next run that passes builds the images
+again and starts both. A database reset does not begin while `control-api` is at 0, and
+it brings `workflow-recipes` back to the count it finds. If you are going to wipe the
+database anyway, start both right before the reset. Do not do that otherwise:
 
 ```bash
 kubectl --context clerum-test -n control-plane scale --replicas=1 \

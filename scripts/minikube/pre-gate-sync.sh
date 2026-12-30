@@ -140,12 +140,15 @@ WRC_REPLICAS=1
 CONTROL_API_FENCED=false
 CONTROL_API_REPLICAS=1
 
-# When the release floor check does not accept the images of a build, neither
-# writer may start with them, and both stay at 0. The count to go back to is
-# noted on each Deployment, so that a later run whose check passes starts them
-# again and leaves alone a service that somebody had stopped before.
+# Until the release floor check accepts the images of a build, neither writer may
+# start with them, and both stay at 0 however the run ends. The count to go back
+# to is noted on each Deployment, so that a later run whose check passes starts
+# them again and leaves alone a service that somebody had stopped before.
 HELD_REPLICAS_ANNOTATION=clerum.io/pre-gate-held-replicas
 PRE_GATE_WRITERS_HELD=false
+# Whether the check has answered in this run. Without an answer the images are
+# not refused, only unknown, and the output says so.
+PRE_GATE_IMAGES_REFUSED=false
 
 # held_replicas <deployment>: the noted count, or nothing. A note on a Deployment
 # that is not at 0 is out of date: something else has started it since.
@@ -153,7 +156,7 @@ held_replicas() {
   local state
   if ! state="$(${KC} get "deployment/$1" -n control-plane --ignore-not-found \
     -o jsonpath='{.spec.replicas}|{.metadata.annotations.clerum\.io/pre-gate-held-replicas}')"; then
-    log "ERROR: unable to read whether a refused run stopped $1" >&2
+    log "ERROR: unable to read whether an earlier run stopped $1" >&2
     return 1
   fi
   if [[ "${state}" =~ ^0\|[0-9]+$ ]]; then
@@ -183,10 +186,17 @@ report_held_writers() {
       by_hand+="${by_hand:+ && }${KC} -n control-plane annotate deployment/${deployment} ${note} --overwrite"
     fi
   done
+  # A new profile may not have the Deployments yet.
+  [[ -n "${names}" ]] || return 0
   log "ERROR: ${names} are STOPPED (0 replicas) and were not started again."
-  log "Why: the release floor check did not accept the images that this profile has now. The [release-floor] lines above give the reason. An older release must not write to this database."
-  log "What to do: repair what those lines name, or check out a branch that is at least as new as the database. Then run make minikube-pre-gate-sync again: it builds the images, checks them, and starts what it stopped."
-  log "To stay on this older branch, see 'Going back to an older branch' in docs/deploy/minikube.md. That deletes the data."
+  if [[ "${PRE_GATE_IMAGES_REFUSED}" == "true" ]]; then
+    log "Why: the release floor check did not accept the images that this profile has now. The [release-floor] lines above give the reason. An older release must not write to this database."
+    log "What to do: repair what those lines name, or check out a branch that is at least as new as the database. Then run make minikube-pre-gate-sync again: it builds the images, checks them, and starts what it stopped."
+    log "To stay on this older branch, see 'Going back to an older branch' in docs/deploy/minikube.md. That deletes the data."
+  else
+    log "Why: this run ended before the release floor check had judged the images that this profile has now. They are not refused, but nobody knows whether they may write to this database."
+    log "What to do: repair what stopped the run, see above, and run make minikube-pre-gate-sync again: it builds the images, checks them, and starts what it stopped."
+  fi
   if [[ -n "${by_hand}" ]]; then
     log "Before that run, note the replica counts by hand, or it will not start them: ${by_hand}"
   fi
@@ -753,13 +763,13 @@ fi
 cluster_changed=false
 infra_changed=false
 
-# After a run that was refused, the marker still describes the sync before it,
-# but the profile has the refused images and both writers are at 0. On the commit
-# of the marker nothing would be planned, and they would stay there.
+# After a run whose images were not accepted, the marker still describes the sync
+# before it, but the profile has those images and both writers are at 0. On the
+# commit of the marker nothing would be planned, and they would stay there.
 for writer in control-api workflow-recipes; do
   writer_held="$(held_replicas "${writer}")" || exit 1
   if [[ -n "${writer_held}" ]]; then
-    log "The release floor check of an earlier run stopped ${writer}; forcing a cluster sync, which builds and checks the images again"
+    log "An earlier run stopped ${writer} and did not start it again; forcing a cluster sync, which builds and checks the images again"
     FORCE_CLUSTER_SYNC=true
   fi
 done
@@ -877,12 +887,17 @@ if [[ "${cluster_changed}" == "true" ]]; then
   incremental_build_images
 
   if incremental_requires_database_reconcile; then
-    rollout_if_present control-plane control-postgres
     # From here on the profile has the images of this build under the tags that
-    # both writers use, so neither may start before the check accepts them. The
-    # images are in the profile's daemon, also on a ghcr profile.
-    if ! check_release_floor local migration; then
-      PRE_GATE_WRITERS_HELD=true
+    # both writers use, so neither may start before the check accepts them,
+    # whatever ends the run. The images are in the profile's daemon, also on a
+    # ghcr profile.
+    PRE_GATE_WRITERS_HELD=true
+    rollout_if_present control-plane control-postgres
+    floor_status=0
+    check_release_floor local migration || floor_status=$?
+    if [[ "${floor_status}" -ne 0 ]]; then
+      # 3 is the answer of the check. Anything else means that it did not finish.
+      if [[ "${floor_status}" -eq 3 ]]; then PRE_GATE_IMAGES_REFUSED=true; fi
       exit 1
     fi
     PRE_GATE_WRITERS_HELD=false
