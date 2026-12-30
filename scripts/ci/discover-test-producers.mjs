@@ -27,6 +27,7 @@ const producerOrder = [
   'rpc-proxy',
   'workflow-recipes',
   'gfs-controller',
+  'workspace-files-controller',
 ]
 const commentLine = /^[\t\v\f\r ]*(?:\/\/|\/\*|\*)/
 // Test helpers that renderer tests import load sibling sources through a URL so

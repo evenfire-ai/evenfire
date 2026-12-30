@@ -41,7 +41,7 @@ export function createExternalRouter(gateway: K8sGateway): Router {
   // Ahead of the GFS router, which answers every path outside its operation
   // matrix with 404 after running its session and authority chain.
   router.use(createExternalGfsWatchRouter())
-  router.use(createExternalGfsRouter(gateway))
+  router.use(createExternalGfsRouter())
   router.use(createExternalNotificationsRouter())
   router.use(createExternalUserApprovalDecisionsRouter())
   router.use(createExternalWorkflowApprovalMediumsRouter(gateway))

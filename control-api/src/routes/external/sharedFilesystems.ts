@@ -10,7 +10,6 @@ import {
   requireValidExternalSessionToken,
 } from '../../middleware/externalSessionAuth.js'
 import { contextsOf } from '../../services/access/contextAccess.js'
-import { relationshipInstanceId } from '../../services/access/operationalAccessProjection.js'
 import {
   type ExternalSessionBackendUnavailableError,
   externalSessionDatabaseFailure,
@@ -21,12 +20,9 @@ import {
   partitionAccessValues,
 } from '../../services/directory/accessReconciliation.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
-import {
-  WorkflowAuthorityError,
-  requireWorkflowActionAuthority,
-} from '../../services/workflows/workflowAuthorityBindingService.js'
 import { WFC_BROWSING_READ_SCOPE, signWfcBrowsingToken } from '../../utils/auth/wfcBrowsingToken.js'
 import { wfcServiceUrl } from '../../utils/wfcServiceUrl.js'
+import { refuseActionDelegation } from './refuseActionDelegation.js'
 
 /**
  * Read-only end-user access to SharedFileSystems referenced by a Context.
@@ -380,56 +376,13 @@ export function createExternalSharedFilesystemsRouter(gateway: K8sGateway): Rout
       const subPath = rawSubPath === '/' ? '' : rawSubPath
       const target = `${upstream}${subPath}`
 
-      let actionAuthority
-      if (req.externalSessionAuthentication?.authorityContext.contract === 'v2') {
-        const canonicalRelativePath =
-          new URL(rawSubPath, 'http://wfc.local').searchParams.get('path') || '.'
-        try {
-          actionAuthority = await requireWorkflowActionAuthority({
-            req,
-            caller: {
-              kind: 'user-session',
-              claims,
-              session: req.externalSessionAuthentication?.authorityContext,
-            },
-            operationId: 'shared_filesystem.read',
-            resourceType: 'shared_filesystem',
-            resourceLogicalId: `${sfsNs}/${sfsName}`,
-            target: {
-              sharedFileSystemNamespace: sfsNs,
-              sharedFileSystemName: sfsName,
-              relationshipInstanceId: relationshipInstanceId([
-                'context',
-                `${ctxNs}/${contextId}`,
-                'sfs',
-                `${sfsNs}/${sfsName}`,
-                sfsReference.mountPath,
-              ]),
-              canonicalRelativePath,
-            },
-            gateway,
-          })
-        } catch (error) {
-          if (!(error instanceof WorkflowAuthorityError)) throw error
-          res.status(error.status).json({ error: error.code })
-          return
-        }
-      }
+      if (refuseActionDelegation(req, res)) return
 
       const { token: browsingToken } = signWfcBrowsingToken({
-        subject: actionAuthority ? claims.userId : claims.email || claims.userId,
+        subject: claims.email || claims.userId,
         sharedFileSystem: sfsName,
         sharedFileSystemNamespace: sfsNs,
         scopes: [WFC_BROWSING_READ_SCOPE],
-        ...(actionAuthority
-          ? {
-              actionAuthority: {
-                binding: actionAuthority.binding,
-                sourceIssuedAt: actionAuthority.sourceIssuedAt,
-                sourceExpiresAt: actionAuthority.sourceExpiresAt,
-              },
-            }
-          : {}),
       })
       const headers: Record<string, string> = {
         authorization: `Bearer ${browsingToken}`,

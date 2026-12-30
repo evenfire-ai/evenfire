@@ -14,7 +14,6 @@ import * as k8s from '@kubernetes/client-node'
 import { createHash, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
-import type { ActionOperationId, CanonicalActionTarget } from '@clerum/action-context-contracts'
 import { createDbRunProcessor } from '../../workflow-recipes/src/reconciler/dbRunProcessor.js'
 import { createDbRunChildRecipe } from '../../workflow-recipes/src/workflow/dbRunChildRecipeCreator.js'
 import { createApp } from '../src/app.js'
@@ -22,14 +21,11 @@ import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
 import { initDb, withTransaction } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
-import type { ExternalAuthedRequest } from '../src/middleware/externalSessionAuth.js'
-import type { CanonicalResourceIdentity } from '../src/services/access/resourceIdentity.js'
 import {
   type WorkflowAccess,
   defaultApprover,
   isWorkflowAccessAllowed,
 } from '../src/services/access/workflowAccess.js'
-import { authenticateExternalUserSession } from '../src/services/auth/externalSessionAuthentication.js'
 import { addMemberToTeam } from '../src/services/directory/membership.js'
 import {
   setTeamWorkflowGrants,
@@ -37,12 +33,10 @@ import {
 } from '../src/services/directory/workflowGrants.js'
 import { AgentRunEventService } from '../src/services/tracing/agentRunEvents.js'
 import { WorkflowRunBindingResolver } from '../src/services/tracing/workflowRunBindingResolver.js'
-import {
-  WORKFLOW_ACTION_DELEGATION_HEADER,
-  requireWorkflowActionAuthority,
-} from '../src/services/workflows/workflowAuthorityBindingService.js'
+import { WORKFLOW_ACTION_DELEGATION_HEADER } from '../src/services/workflows/workflowAuthorityBindingService.js'
 import { allowWorkflowRecipeApprovalTeam } from '../src/services/workflows/workflowGrantManagementService.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
+import { type DelegatedAction, issueActionDelegation } from './fixtures/actionDelegation.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
 import {
   type TeamUnionUser,
@@ -63,7 +57,7 @@ import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
 
 const testDb = vi.hoisted(() => ({ pool: undefined as import('pg').Pool | undefined }))
-const actions = vi.hoisted(() => ({ issuing: false, authorizations: 0 }))
+const actions = vi.hoisted(() => ({ issuing: { on: false }, authorizations: 0 }))
 
 vi.mock('../src/db.js', async () => {
   const actual = await vi.importActual<typeof import('../src/db.js')>('../src/db.js')
@@ -95,7 +89,7 @@ vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOrigina
       ...args: Parameters<typeof actual.resolveEffectiveUserAccessPolicy>
     ) => ({
       ...(await actual.resolveEffectiveUserAccessPolicy(...args)),
-      ...(actions.issuing ? { actionContextV2: true, rpcDelegationV2: true } : {}),
+      ...(actions.issuing.on ? { actionContextV2: true, rpcDelegationV2: true } : {}),
     }),
   }
 })
@@ -673,45 +667,8 @@ describeRealPostgres('Workflows of a V2 session (real Postgres)', () => {
   // ── a delegation ─────────────────────────────────────────────────────────
 
   describe('with an action delegation', () => {
-    type Action = {
-      operationId: ActionOperationId
-      resource: { type: CanonicalResourceIdentity['type']; logicalId: string }
-      target: CanonicalActionTarget
-    }
-
-    /** A delegation from its route, that the check of the routes that take one accepts. */
-    async function delegationFor(session: string, action: Action): Promise<string> {
-      actions.issuing = true
-      const issued = await external('post', '/rpc/delegations', session, {
-        body: { version: 2, ...action },
-      }).finally(() => {
-        actions.issuing = false
-      })
-      expect(issued.status, JSON.stringify(issued.body)).toBe(200)
-      const token = String(issued.body.delegationToken)
-
-      const authentication = await authenticateExternalUserSession(session, {
-        purpose: 'protected',
-      })
-      if (authentication.status !== 'authenticated') throw new Error('the session was refused')
-      const authority = await requireWorkflowActionAuthority({
-        req: {
-          rawHeaders: [WORKFLOW_ACTION_DELEGATION_HEADER, token],
-        } as unknown as ExternalAuthedRequest,
-        caller: {
-          kind: 'user-session',
-          claims: authentication.claims,
-          session: authentication.authorityContext,
-        },
-        operationId: action.operationId,
-        resourceType: action.resource.type,
-        resourceLogicalId: action.resource.logicalId,
-        target: action.target,
-        gateway,
-      })
-      expect(authority?.binding.operationId).toBe(action.operationId)
-      return token
-    }
+    const delegationFor = (session: string, action: DelegatedAction) =>
+      issueActionDelegation({ app, gateway, session, action, issuing: actions.issuing })
 
     const REFUSED = { status: 400, body: { error: 'invalid_action_delegation' } }
 
@@ -729,9 +686,13 @@ describeRealPostgres('Workflows of a V2 session (real Postgres)', () => {
 
       const recipe = { type: 'workflow_recipe', logicalId: `${NS}/${name}` } as const
       const recipeTarget = { recipeNamespace: NS, recipeName: name }
-      const read: Action = { operationId: 'workflow.read', resource: recipe, target: recipeTarget }
+      const read: DelegatedAction = {
+        operationId: 'workflow.read',
+        resource: recipe,
+        target: recipeTarget,
+      }
       const base = `/workflows/${NS}/${name}`
-      const routes: Array<[string, 'get' | 'post', Action, object?]> = [
+      const routes: Array<[string, 'get' | 'post', DelegatedAction, object?]> = [
         [base, 'get', read],
         [`${base}/health`, 'get', read],
         [`${base}/runs`, 'get', read],
@@ -759,16 +720,18 @@ describeRealPostgres('Workflows of a V2 session (real Postgres)', () => {
           { operationId: 'workflow.trigger', resource: recipe, target: recipeTarget },
           {},
         ],
-        ...(['approve', 'deny'] as const).map((decision): [string, 'post', Action, object] => [
-          `/workflow-approvals/${approvalId}/decide`,
-          'post',
-          {
-            operationId: 'workflow.approval.decide',
-            resource: { type: 'workflow_approval', logicalId: approvalId },
-            target: { approvalId, decision },
-          },
-          { decision },
-        ]),
+        ...(['approve', 'deny'] as const).map(
+          (decision): [string, 'post', DelegatedAction, object] => [
+            `/workflow-approvals/${approvalId}/decide`,
+            'post',
+            {
+              operationId: 'workflow.approval.decide',
+              resource: { type: 'workflow_approval', logicalId: approvalId },
+              target: { approvalId, decision },
+            },
+            { decision },
+          ]
+        ),
       ]
       for (const [path, method, action, body] of routes) {
         const delegation = await delegationFor(session, action)
