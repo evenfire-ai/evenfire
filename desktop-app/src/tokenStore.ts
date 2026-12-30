@@ -11,6 +11,14 @@ const SERVICE = 'Evenfire'
  */
 const LEGACY_ACCOUNT = 'session-token'
 
+/**
+ * Written over a keychain entry that could not be deleted. It cannot be empty,
+ * because keytar refuses an empty password. An app version that does not know it
+ * sends it as a bearer token, which names no session and so can revoke none: that
+ * version clears the slot on a 401 and keeps it on any other failure.
+ */
+const CLEARED_ENTRY = '__evenfire_session_cleared__'
+
 type OperationRelease = () => void
 type OperationAdmission = OperationRelease | Promise<OperationRelease> | null
 
@@ -108,6 +116,32 @@ function isKeytarModule(value: unknown): value is KeytarModule {
   )
 }
 
+/** Every keychain read goes through here, so that a cleared entry is absent for all of them. */
+async function readKeychainToken(keytar: KeytarModule, account: string): Promise<string | null> {
+  const stored = await keytar.getPassword(SERVICE, account)
+  return stored && stored !== CLEARED_ENTRY ? stored : null
+}
+
+/**
+ * Best effort, never rejects: a keychain that refuses the delete, its retry and
+ * the overwrite leaves nothing else to try, and the caller still has files to clean.
+ */
+async function discardKeychainToken(keytar: KeytarModule, account: string): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await keytar.deletePassword(SERVICE, account)
+      return
+    } catch {
+      // Retried once, then overwritten below.
+    }
+  }
+  try {
+    await keytar.setPassword(SERVICE, account, CLEARED_ENTRY)
+  } catch {
+    // The entry stays as it was.
+  }
+}
+
 export type TokenStoreOptions = {
   /**
    * Development-isolation contract. The constructor only validates the declared
@@ -142,29 +176,6 @@ async function resolvedStorageBase(): Promise<string> {
   const base = app?.isReady() ? app.getPath('userData') : path.join(os.homedir(), '.evenfire')
   await fs.mkdir(base, { recursive: true })
   return base
-}
-
-async function encryptedFilePath(envKey: string): Promise<string> {
-  const key = String(envKey || '').trim()
-  const name = key ? `session-token-${key}.enc` : 'session-token.enc'
-  return path.join(await resolvedStorageBase(), name)
-}
-
-/** Per-env plain-text fallback (only when neither keytar nor safeStorage exist). */
-async function plainFilePath(envKey: string): Promise<string> {
-  const key = String(envKey || '').trim()
-  const name = key ? `session-token-${key}.json` : 'session-token.json'
-  return path.join(await resolvedStorageBase(), name)
-}
-
-/** Legacy pre-per-env safeStorage file (global slot). */
-async function legacyEncryptedFilePath(): Promise<string> {
-  return path.join(await resolvedStorageBase(), 'session-token.enc')
-}
-
-/** Legacy plain-text fallback file (global slot). */
-async function legacyFilePath(): Promise<string> {
-  return path.join(await resolvedStorageBase(), 'session-token.json')
 }
 
 function isUnsupportedDirectorySyncError(error: unknown): boolean {
@@ -208,6 +219,48 @@ async function removeTokenFileDurably(filePath: string): Promise<void> {
   await syncDirectory(path.dirname(filePath))
 }
 
+/**
+ * Best effort, never rejects. A file that cannot be removed is emptied in place,
+ * not replaced: a rename needs the same directory permission as the removal.
+ */
+async function discardTokenFile(filePath: string): Promise<void> {
+  try {
+    await removeTokenFileDurably(filePath)
+  } catch {
+    // Also reached when there is no file, which leaves nothing to empty. If this
+    // fails too, nothing else can invalidate the file.
+    await emptyTokenFile(filePath).catch(() => undefined)
+  }
+}
+
+async function emptyTokenFile(filePath: string): Promise<void> {
+  // Without O_NOFOLLOW, which Windows lacks, a link planted here would empty its target.
+  const flags = fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0)
+  const handle = await fs.open(filePath, flags)
+  try {
+    await handle.truncate(0)
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+function canUseEncryption(): boolean {
+  return Boolean(app?.isReady()) && safeStorage.isEncryptionAvailable()
+}
+
+/** The env key of a per-environment slot, or null for the legacy global one. */
+type SlotKey = string | null
+
+/**
+ * `unknown` means that a store of the slot could not be read, so it may hold a
+ * token. It is never `empty`: whatever replaces an empty slot would destroy it.
+ */
+type SlotRead =
+  | { state: 'found'; token: string; discardSource: () => Promise<void> }
+  | { state: 'empty' }
+  | { state: 'unknown' }
+
 export class TokenStore {
   private readonly isolatedUserDataPath: string | undefined
 
@@ -232,16 +285,20 @@ export class TokenStore {
     return actual
   }
 
-  private async encryptedFilePath(envKey: string): Promise<string> {
-    const key = String(envKey || '').trim()
-    const name = key ? `session-token-${key}.enc` : 'session-token.enc'
-    return path.join(await this.verifiedStorageBase(), name)
+  private async tokenFiles(slot: SlotKey): Promise<{ encrypted: string; plain: string }> {
+    const name = slot === null ? 'session-token' : `session-token-${slot}`
+    const base = await this.verifiedStorageBase()
+    return { encrypted: path.join(base, `${name}.enc`), plain: path.join(base, `${name}.json`) }
   }
 
-  private async plainFilePath(envKey: string): Promise<string> {
-    const key = String(envKey || '').trim()
-    const name = key ? `session-token-${key}.json` : 'session-token.json'
-    return path.join(await this.verifiedStorageBase(), name)
+  private async discardTokenFiles(slot: SlotKey): Promise<void> {
+    let files: { encrypted: string; plain: string }
+    try {
+      files = await this.tokenFiles(slot)
+    } catch {
+      return // The storage directory is unreachable, so no read can use the files either.
+    }
+    await Promise.all([discardTokenFile(files.encrypted), discardTokenFile(files.plain)])
   }
 
   /**
@@ -253,6 +310,9 @@ export class TokenStore {
    * as REST-only `resolveEnvKey(rest)` → REST+RPC `resolveEnvKey(rest, rpc)`.
    * When one is found, it is copied to the new slot and deleted from the old
    * slot so it cannot be read into another runtime boundary later.
+   *
+   * A null does not mean that nothing is stored: the slot may be unreadable on
+   * this start only, so a caller must not clear it because of a null.
    */
   async getSessionToken(
     envKey: string,
@@ -274,170 +334,81 @@ export class TokenStore {
   ): Promise<string | null> {
     assertEnvKey(envKey)
     if (this.isolatedUserDataPath !== undefined) await this.verifiedStorageBase()
-    const account = accountFor(envKey)
     const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
-    if (keytar) {
+    const current = await this.readSlot(envKey, keytar)
+    if (current.state === 'found') return current.token
+    // Migrating over an unreadable slot would replace a newer token with an older one.
+    if (current.state === 'unknown') return null
+
+    const legacyEnvKeys = (options.legacyEnvKeys ?? [])
+      .map(key => String(key || '').trim())
+      .filter(key => key && key !== envKey)
+    const olderSlots: SlotKey[] = [...new Set(legacyEnvKeys)]
+    if (this.isolatedUserDataPath === undefined) olderSlots.push(null)
+    for (const slot of olderSlots) {
+      if (slot !== null) assertEnvKey(slot)
+      const older = await this.readSlot(slot, keytar)
+      // The slots go from newest to oldest, so an unreadable one hides those after it.
+      if (older.state === 'unknown') return null
+      if (older.state === 'empty') continue
       try {
-        const stored = await keytar.getPassword(SERVICE, account)
-        if (stored) return stored
+        await this.setSessionTokenInternal(older.token, envKey)
+      } catch {
+        return null // The source is intact, so a later read migrates it.
+      }
+      // Deleted once copied, so it can never be read into a second environment.
+      await older.discardSource()
+      return older.token
+    }
+    return null
+  }
+
+  /** Reads keytar, then the safeStorage file, then the plain-text file of one slot. */
+  private async readSlot(slot: SlotKey, keytar: KeytarModule | null): Promise<SlotRead> {
+    let unreadable = false
+    if (keytar) {
+      const account = accountFor(slot ?? '')
+      try {
+        const token = await readKeychainToken(keytar, account)
+        if (token) {
+          const discardSource = () => discardKeychainToken(keytar, account)
+          return { state: 'found', token, discardSource }
+        }
       } catch {
         // Packaged builds can fail keychain access depending on host policies.
-        // Fall back to the local encrypted store so auth flow can continue.
+        // The files of the same slot can still hold its token.
+        unreadable = true
       }
     }
 
-    if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
+    // An emptied file holds no token, so only a file with content is decoded.
+    const readers = [
+      {
+        kind: 'encrypted' as const,
+        decode: (content: Buffer): unknown => {
+          if (!canUseEncryption()) throw new Error('Token encryption is unavailable')
+          return safeStorage.decryptString(content)
+        },
+      },
+      {
+        kind: 'plain' as const,
+        decode: (content: Buffer): unknown =>
+          (JSON.parse(content.toString('utf8')) as { token?: unknown }).token,
+      },
+    ]
+    for (const { kind, decode } of readers) {
       try {
-        const file = await this.encryptedFilePath(envKey)
-        const encrypted = await fs.readFile(file)
-        return safeStorage.decryptString(encrypted)
-      } catch {
-        // File may not exist yet.
-      }
-    }
-
-    // Pure-fallback platforms (no keytar AND no safeStorage) persist to the
-    // per-env plain-text file — read it back symmetrically before falling
-    // through to the one-time legacy-global migration.
-    try {
-      const file = await this.plainFilePath(envKey)
-      const raw = await fs.readFile(file, 'utf8')
-      const data = JSON.parse(raw) as { token?: unknown }
-      if (typeof data.token === 'string' && data.token) return data.token
-    } catch {
-      // No per-env plain-text token — fall through to legacy migration.
-    }
-
-    const migratedScopedToken = await this.migrateLegacyEnvToken(
-      envKey,
-      options.legacyEnvKeys ?? [],
-      keytar
-    )
-    if (migratedScopedToken) return migratedScopedToken
-
-    if (this.isolatedUserDataPath === undefined) {
-      return this.migrateLegacyGlobalToken(envKey, keytar)
-    }
-    return null
-  }
-
-  /**
-   * One-time migration from older environment-scoped account/file names into
-   * the current env key. Used when the env-key derivation changes but the REST
-   * origin still matches the token issuer.
-   */
-  private async migrateLegacyEnvToken(
-    envKey: string,
-    legacyEnvKeys: readonly string[],
-    keytar: KeytarModule | null
-  ): Promise<string | null> {
-    const candidates = Array.from(
-      new Set(
-        legacyEnvKeys.map(key => String(key || '').trim()).filter(key => key && key !== envKey)
-      )
-    )
-    for (const legacyEnvKey of candidates) {
-      assertEnvKey(legacyEnvKey)
-      const legacyAccount = accountFor(legacyEnvKey)
-      if (keytar) {
-        try {
-          const token = await keytar.getPassword(SERVICE, legacyAccount)
-          if (token) {
-            await this.setSessionTokenInternal(token, envKey)
-            await keytar.deletePassword(SERVICE, legacyAccount).catch(() => {})
-            return token
-          }
-        } catch {
-          // keychain unavailable — try file fallbacks below.
+        const file = (await this.tokenFiles(slot))[kind]
+        const content = await fs.readFile(file)
+        const token = content.length > 0 ? decode(content) : null
+        if (typeof token === 'string' && token) {
+          return { state: 'found', token, discardSource: () => discardTokenFile(file) }
         }
-      }
-
-      if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
-        try {
-          const file = await this.encryptedFilePath(legacyEnvKey)
-          const encrypted = await fs.readFile(file)
-          const token = safeStorage.decryptString(encrypted)
-          if (token) {
-            await this.setSessionTokenInternal(token, envKey)
-            await removeTokenFileDurably(file).catch(() => {})
-            return token
-          }
-        } catch {
-          // no legacy encrypted file — fall through to plain-text.
-        }
-      }
-
-      try {
-        const file = await this.plainFilePath(legacyEnvKey)
-        const raw = await fs.readFile(file, 'utf8')
-        const data = JSON.parse(raw) as { token?: unknown }
-        const token = typeof data.token === 'string' && data.token ? data.token : null
-        if (token) {
-          await this.setSessionTokenInternal(token, envKey)
-          await removeTokenFileDurably(file).catch(() => {})
-          return token
-        }
-      } catch {
-        // no legacy plain-text file — try next candidate.
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') unreadable = true
       }
     }
-    return null
-  }
-
-  /**
-   * One-time migration of the legacy global slot (keytar `session-token`, then
-   * the plain-text/enc files) into this environment's slot. Returns the token
-   * if any legacy store held one, else null. The legacy source is deleted once
-   * copied so it can never be read into a second environment.
-   */
-  private async migrateLegacyGlobalToken(
-    envKey: string,
-    keytar: KeytarModule | null
-  ): Promise<string | null> {
-    // Legacy keytar global account.
-    if (keytar) {
-      try {
-        const legacy = await keytar.getPassword(SERVICE, LEGACY_ACCOUNT)
-        if (legacy) {
-          await this.setSessionTokenInternal(legacy, envKey)
-          await keytar.deletePassword(SERVICE, LEGACY_ACCOUNT).catch(() => {})
-          return legacy
-        }
-      } catch {
-        // keychain unavailable — try the file fallbacks below.
-      }
-    }
-
-    // Legacy safeStorage-encrypted global file.
-    if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
-      try {
-        const file = await legacyEncryptedFilePath()
-        const encrypted = await fs.readFile(file)
-        const token = safeStorage.decryptString(encrypted)
-        if (token) {
-          await this.setSessionTokenInternal(token, envKey)
-          await removeTokenFileDurably(file).catch(() => {})
-          return token
-        }
-      } catch {
-        // no legacy encrypted file — fall through to plain-text.
-      }
-    }
-
-    // Legacy plain-text global file.
-    try {
-      const file = await legacyFilePath()
-      const raw = await fs.readFile(file, 'utf8')
-      const data = JSON.parse(raw) as { token?: unknown }
-      const token = typeof data.token === 'string' && data.token ? data.token : null
-      if (token) {
-        await this.setSessionTokenInternal(token, envKey)
-        await removeTokenFileDurably(file).catch(() => {})
-      }
-      return token
-    } catch {
-      return null
-    }
+    return { state: unreadable ? 'unknown' : 'empty' }
   }
 
   async setSessionToken(token: string, envKey: string): Promise<void> {
@@ -457,22 +428,34 @@ export class TokenStore {
     const account = accountFor(envKey)
     const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
     if (keytar) {
+      let saved = false
       try {
         await keytar.setPassword(SERVICE, account, token)
-        return
+        saved = true
       } catch {
         // Fall through to file storage when keychain writes fail.
       }
+      if (saved) {
+        // A later start that cannot read the keychain would fall back to these
+        // files, and presenting a superseded token can revoke the session.
+        await this.discardTokenFiles(envKey)
+        return
+      }
+      // Reads prefer the keychain, so an older entry would hide the file written below.
+      await discardKeychainToken(keytar, account)
     }
 
-    if (app?.isReady() && safeStorage.isEncryptionAvailable()) {
-      const file = await this.encryptedFilePath(envKey)
-      await writeTokenFileAtomic(file, safeStorage.encryptString(token))
+    // Encryption can be available on one start and not on the next, so each file
+    // write also discards the other kind.
+    const files = await this.tokenFiles(envKey)
+    if (canUseEncryption()) {
+      await writeTokenFileAtomic(files.encrypted, safeStorage.encryptString(token))
+      await discardTokenFile(files.plain)
       return
     }
 
-    const file = await this.plainFilePath(envKey)
-    await writeTokenFileAtomic(file, JSON.stringify({ token }))
+    await writeTokenFileAtomic(files.plain, JSON.stringify({ token }))
+    await discardTokenFile(files.encrypted)
   }
 
   async clearSessionToken(
@@ -506,49 +489,21 @@ export class TokenStore {
     const scopedEnvKeys = [envKey, ...legacyEnvKeys]
     const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
     if (keytar) {
-      const deleteKeychainPassword = async (account: string) => {
-        try {
-          await keytar.deletePassword(SERVICE, account)
-        } catch {
-          // Keychain cleanup is best-effort; continue through the scoped files.
-        }
-      }
       for (const scopedEnvKey of scopedEnvKeys) {
-        await deleteKeychainPassword(accountFor(scopedEnvKey))
+        await discardKeychainToken(keytar, accountFor(scopedEnvKey))
       }
       if (options.clearLegacyGlobalSlot !== false) {
         // Best-effort cleanup of the legacy global slot so it can't be migrated
         // into another environment later.
-        await deleteKeychainPassword(LEGACY_ACCOUNT)
+        await discardKeychainToken(keytar, LEGACY_ACCOUNT)
       }
     }
     // Always clean up file-based storage regardless of keychain result,
     // since prior versions may have written both stores.
-    const scopedFileRemovals = [
-      ...scopedEnvKeys.flatMap(scopedEnvKey => [
-        this.encryptedFilePath(scopedEnvKey)
-          .then(file => fs.unlink(file))
-          .catch(() => {}),
-        this.plainFilePath(scopedEnvKey)
-          .then(file => fs.unlink(file))
-          .catch(() => {}),
-      ]),
-    ]
-    if (this.isolatedUserDataPath !== undefined) {
-      await Promise.all(scopedFileRemovals)
-      return
+    const slots: SlotKey[] = [...scopedEnvKeys]
+    if (this.isolatedUserDataPath === undefined && options.clearLegacyGlobalSlot !== false) {
+      slots.push(null)
     }
-    const legacyGlobalFileRemovals =
-      options.clearLegacyGlobalSlot === false
-        ? []
-        : [
-            legacyEncryptedFilePath()
-              .then(file => fs.unlink(file))
-              .catch(() => {}),
-            legacyFilePath()
-              .then(file => fs.unlink(file))
-              .catch(() => {}),
-          ]
-    await Promise.all([...scopedFileRemovals, ...legacyGlobalFileRemovals])
+    await Promise.all(slots.map(slot => this.discardTokenFiles(slot)))
   }
 }

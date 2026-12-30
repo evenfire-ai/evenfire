@@ -210,7 +210,10 @@ describe('TokenStore file migrations during macOS Quit', () => {
           'session-token::current-bbbbbbbbbbbb',
           token
         )
-        expect(keytar.deletePassword).not.toHaveBeenCalled()
+        // The refused keychain write discards the entry it could not replace, and no other.
+        expect(keytar.deletePassword.mock.calls).toEqual([
+          ['Evenfire', 'session-token::current-bbbbbbbbbbbb'],
+        ])
         if (encrypted) {
           expect(safeStorage.decryptString).toHaveBeenCalled()
           expect(safeStorage.encryptString).toHaveBeenCalledWith(token)

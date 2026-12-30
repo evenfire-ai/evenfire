@@ -98,8 +98,7 @@ export async function pushedBrowserSignInSnapshots(): Promise<BrowserSignInSnaps
  * `installTokenWrite` on the next `keytar.setPassword` of a token that is not a team switch's.
  * The store's other reads never take `restoreTokenRead`: a read of another environment's
  * account, and the fallbacks a read that finds no token goes on to, the legacy env keys' accounts
- * and the global `session-token` slot (`tokenStore.ts` `migrateLegacyEnvToken`,
- * `migrateLegacyGlobalToken`).
+ * and the global `session-token` slot (`TokenStore.getSessionTokenInternal`).
  *
  * The two chat-store holds match by user id, not by call site. `restoreChatBind` takes the next
  * bind of the restore driver's user, and `installChatBind` the next bind of the redeem answer's
