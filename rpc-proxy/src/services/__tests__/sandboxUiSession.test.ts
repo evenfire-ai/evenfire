@@ -78,7 +78,7 @@ describe('sandboxUiSession', () => {
 
   it('rejects a token whose scope is not sandbox:ui:view', () => {
     const wrongScope = jwt.sign(
-      { sub: 'u1', recipeNs: 'sandbox-recipes', recipeName: 'r1', scope: 'desktop:view' },
+      { sub: 'u1', recipeNs: 'sandbox-recipes', recipeName: 'r1', scope: 'host:status:read' },
       config.sandboxUiCookieSecret,
       {
         algorithm: 'HS256',

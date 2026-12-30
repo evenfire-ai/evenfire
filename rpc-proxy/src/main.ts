@@ -1,8 +1,6 @@
 import http from 'http'
-import type { Socket } from 'net'
 import { createApp } from './app.js'
 import { config } from './config.js'
-import { handleDesktopUpgrade } from './routes/desktopProxy.js'
 import { startPr2ReadinessReporter } from './services/pr2ReadinessReporter.js'
 import { hostWakeCoordinator } from './services/wakeAndHold.js'
 
@@ -14,13 +12,6 @@ import { hostWakeCoordinator } from './services/wakeAndHold.js'
 const SHUTDOWN_DEADLINE_MS = 10_000
 
 async function bootstrap(): Promise<void> {
-  if (process.env.NODE_ENV === 'production' && !config.desktopApiToken) {
-    console.warn(
-      '[RPC_PROXY] WARNING: RPC_PROXY_DESKTOP_API_TOKEN is empty in production mode — ' +
-        'rpc-proxy→HCC desktop API calls have no service-token auth. Set this to match CONTEXT_MAPPER_DESKTOP_API_TOKEN.'
-    )
-  }
-
   const app = createApp()
   let stopReadinessReporter: () => void = () => undefined
   const server = http.createServer(app)
@@ -30,13 +21,13 @@ async function bootstrap(): Promise<void> {
     process.exit(1)
   })
 
-  // Handle WebSocket upgrade for desktop VNC proxy
-  server.on('upgrade', (req, socket, head) => {
-    const handled = handleDesktopUpgrade(req as any, socket as Socket, head)
-    if (!handled) {
-      socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
-      socket.destroy()
-    }
+  // No route supports a protocol switch. Without this listener Node hands an
+  // Upgrade request to Express, and a sandbox app route would forward it to the
+  // app's pod. `destroy`, not `end`: Node leaves an upgraded socket without an
+  // `error` listener, so a client reset on a half-closed one ends the process.
+  server.on('upgrade', (_req, socket) => {
+    socket.write('HTTP/1.1 404 Not Found\r\n\r\n')
+    socket.destroy()
   })
 
   // First graceful-stop path for rpc-proxy (Issue #791 §12.2): on SIGTERM/

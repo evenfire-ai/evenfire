@@ -25,7 +25,6 @@ import {
 } from '../services/sandboxUiSession.js'
 import { tokenDeclaresV2 } from '../userDelegationV2.js'
 import { recipeGoneHtml, recipeUpdatingHtml } from '../views/sandboxUiStatus.js'
-import { parseCookies } from './desktopProxy.js'
 
 /**
  * POST /api/v1/sandbox-ui/:recipeNs/:recipeName/session
@@ -154,6 +153,15 @@ function controlApiOAuthHeaders(req: AuthedRequest): Record<string, string> {
     'content-type': 'application/json',
     ...(actionContext ? { 'x-clerum-edge-action-context': actionContext } : {}),
   }
+}
+
+export function parseCookies(header: string): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const pair of header.split(';')) {
+    const [name, ...rest] = pair.trim().split('=')
+    if (name) result[name.trim()] = rest.join('=').trim()
+  }
+  return result
 }
 
 function sandboxOAuthUser(req: AuthedRequest, res: Response): string | null {

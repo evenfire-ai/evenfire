@@ -11,7 +11,6 @@ export type RpcScope =
   | 'host:session:read'
   | 'host:session:write'
   | 'host:model:write'
-  | 'desktop:view'
   | 'sandbox:ui:view'
 export type RpcTokenType = 'service' | 'user'
 export type RpcAccessScope = 'service' | 'team' | 'user'

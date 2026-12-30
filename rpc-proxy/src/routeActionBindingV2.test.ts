@@ -391,33 +391,6 @@ describe('route action v2 binding', () => {
         sandboxOpen
       )
     ).toThrow(RouteActionBindingError)
-
-    const desktopReconnect = delegation({
-      operationId: 'remote_desktop.reconnect',
-      resourceType: 'host',
-      resourceId: 'mcp-host/chatllm',
-      target: { hostRef: 'mcp-host/chatllm' },
-    })
-    expect(
-      bindRouteActionV2(
-        request({
-          path: '/desktop/:hostRef/reconnect',
-          method: 'POST',
-          params: { hostRef: 'chatllm' },
-        }),
-        desktopReconnect
-      ).target
-    ).toEqual({ hostRef: 'mcp-host/chatllm' })
-    expect(() =>
-      bindRouteActionV2(
-        request({
-          path: '/desktop/:hostRef/session',
-          method: 'POST',
-          params: { hostRef: 'chatllm' },
-        }),
-        desktopReconnect
-      )
-    ).toThrow(RouteActionBindingError)
   })
 
   it('binds Sandbox OAuth routes to the exact recipe client selector', () => {
