@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import { WORKFLOWS_OF_USER_SQL } from '../src/services/access/workflowAccess.js'
 import { listEffectiveWorkflowTargets } from '../src/services/workflows/effectiveWorkflowTargetsService.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 describe('effective workflow targets service', () => {
@@ -23,15 +25,22 @@ describe('effective workflow targets service', () => {
       status: { phase: 'Ready' },
     })
 
+    const userId = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
+    const state = workflowMemberState(userId, {
+      direct: [{ namespace: 'sandbox-recipes', name: 'due-diligence' }],
+    })
     const db = {
-      query: vi.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
+      query: vi.fn(async (text: string, values?: unknown[]) =>
+        text === WORKFLOWS_OF_USER_SQL
+          ? workflowAccessQueryResult(state, values)
+          : { rows: [], rowCount: 0 }
+      ),
     }
 
     const result = await listEffectiveWorkflowTargets({
-      caller: { kind: 'admin-ui', userId: 'admin-user' },
       db,
       gateway: gateway as never,
-      userId: 'chat-user',
+      userId,
     })
 
     expect(result.items).toEqual([

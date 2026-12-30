@@ -1,12 +1,16 @@
 import { type DbClient, pool } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
-import type { WorkflowRouteCaller } from './types.js'
 import {
-  type WorkflowApprovalTarget,
-  getAuthorizedRecipeResources,
+  type ApprovalTarget,
+  approvalCandidates,
+  recipeKey,
+  workflowAccessOf,
+} from '../access/workflowAccess.js'
+import {
   getResourceName,
   getResourceNamespace,
   isRecipeNamespaceAllowed,
+  listRecipesWithoutRuns,
   mapRuntimeWorkflow,
 } from './workflowRecipeAccessService.js'
 
@@ -43,8 +47,11 @@ export type EffectiveWorkflowTriggerResolution =
       duplicateLabels?: true
     }
 
+/**
+ * Whoever asks may name any `userId`: this does not authorize the caller, who
+ * must have been checked before. The only one allowed is the shared mcp-host.
+ */
 export type ResolveEffectiveWorkflowTargetsParams = {
-  caller: WorkflowRouteCaller
   gateway: K8sGateway
   userId: string
   recipeNamespace?: string
@@ -74,14 +81,6 @@ function internalTarget(target: EffectiveWorkflowTarget) {
     : { ...publicTarget(target), teamId: target.teamId }
 }
 
-function toApprovalTarget(target: EffectiveWorkflowTarget): WorkflowApprovalTarget {
-  return target.kind === 'user' ? { targetUserId: target.userId } : { targetTeamId: target.teamId }
-}
-
-function targetKey(target: EffectiveWorkflowTarget): string {
-  return target.kind === 'user' ? `user:${target.userId}` : `team:${target.teamId}`
-}
-
 function hasDuplicateLabels(targets: EffectiveWorkflowTarget[]): boolean {
   const seen = new Set<string>()
   for (const target of targets) {
@@ -92,72 +91,71 @@ function hasDuplicateLabels(targets: EffectiveWorkflowTarget[]): boolean {
   return false
 }
 
-async function listCandidateTargets(
-  userId: string,
-  db: DbClient
-): Promise<EffectiveWorkflowTarget[]> {
-  const teams = await db.query(
-    `SELECT t.id, t.name
-       FROM teams t
-       JOIN team_members tm
-         ON tm.team_id = t.id
-      WHERE tm.user_id = $1
-        AND tm.status = 'active'
-      ORDER BY LOWER(t.name), t.name, t.id`,
-    [userId]
-  )
+const teamIdsOf = (candidates: ApprovalTarget[]): Set<string> =>
+  new Set(candidates.flatMap(c => ('teamId' in c ? [c.teamId] : [])))
 
-  const targets: EffectiveWorkflowTarget[] = [
-    { kind: 'user', label: PERSONAL_TARGET_LABEL, userId },
-  ]
-  for (const row of teams.rows as Array<{ id?: unknown; name?: unknown }>) {
-    const teamId = typeof row.id === 'string' ? row.id.trim() : ''
-    const label = typeof row.name === 'string' ? row.name.trim() : ''
-    if (teamId && label) targets.push({ kind: 'team', label, teamId })
-  }
-  return targets
+type TeamTarget = Extract<EffectiveWorkflowTarget, { kind: 'team' }>
+
+/**
+ * The teams of `teamIds` that can be shown, in the order they are shown. The
+ * order is resolved here because it depends on the collation of the database.
+ */
+async function labelTeams(teamIds: string[], db: DbClient): Promise<TeamTarget[]> {
+  const teams = await db.query(
+    `SELECT t.id::text AS id, t.name
+       FROM teams t
+      WHERE t.id = ANY($1::uuid[])
+      ORDER BY LOWER(t.name), t.name, t.id`,
+    [teamIds]
+  )
+  return (teams.rows as Array<{ id: string; name: string }>).flatMap(({ id, name }) => {
+    const label = name.trim()
+    return label ? [{ kind: 'team' as const, label, teamId: id }] : []
+  })
 }
 
 async function collectEffectiveWorkflowTargets(
   params: ResolveEffectiveWorkflowTargetsParams
 ): Promise<RecipeTargetBucket[]> {
-  const db = params.db ?? pool
-  const buckets = new Map<string, RecipeTargetBucket>()
-  const candidates = await listCandidateTargets(params.userId, db)
+  const { userId, gateway, db = pool } = params
+  const candidatesByRecipe = new Map(
+    [...(await workflowAccessOf(db, userId))].map(([key, access]) => [
+      key,
+      approvalCandidates(userId, access),
+    ])
+  )
+  if (candidatesByRecipe.size === 0) return []
 
-  for (const target of candidates) {
-    const resources = await getAuthorizedRecipeResources(
-      params.caller,
-      params.gateway,
-      toApprovalTarget(target)
-    )
-    const seenForTarget = new Set<string>()
-    for (const resource of resources) {
-      const namespace = getResourceNamespace(resource)
-      const name = getResourceName(resource)
-      if (!namespace || !name || !isRecipeNamespaceAllowed(namespace)) continue
-      if (params.recipeNamespace && namespace !== params.recipeNamespace) continue
-      if (params.recipeName && name !== params.recipeName) continue
+  const [teams, resources] = await Promise.all([
+    labelTeams([...teamIdsOf([...candidatesByRecipe.values()].flat())], db),
+    listRecipesWithoutRuns(gateway),
+  ])
 
-      const key = `${namespace}/${name}`
-      if (seenForTarget.has(key)) continue
-      seenForTarget.add(key)
+  const buckets: RecipeTargetBucket[] = []
+  for (const resource of resources) {
+    const namespace = getResourceNamespace(resource)
+    const name = getResourceName(resource)
+    if (params.recipeNamespace && namespace !== params.recipeNamespace) continue
+    if (params.recipeName && name !== params.recipeName) continue
 
-      const workflow = mapRuntimeWorkflow(resource)
-      const bucket = buckets.get(key) ?? {
-        namespace,
-        name,
-        inputContract: workflow.inputContract,
-        targets: [],
-      }
-      if (!bucket.targets.some(existing => targetKey(existing) === targetKey(target))) {
-        bucket.targets.push(target)
-      }
-      buckets.set(key, bucket)
-    }
+    const candidates = candidatesByRecipe.get(recipeKey({ namespace, name })) ?? []
+    const candidateTeams = teamIdsOf(candidates)
+    const targets: EffectiveWorkflowTarget[] = [
+      ...(candidates.some(c => 'userId' in c)
+        ? [{ kind: 'user', label: PERSONAL_TARGET_LABEL, userId } as const]
+        : []),
+      ...teams.filter(team => candidateTeams.has(team.teamId)),
+    ]
+    if (targets.length === 0) continue
+    buckets.push({
+      namespace,
+      name,
+      inputContract: mapRuntimeWorkflow(resource).inputContract,
+      targets,
+    })
   }
 
-  return [...buckets.values()].sort((a, b) =>
+  return buckets.sort((a, b) =>
     a.namespace === b.namespace
       ? a.name.localeCompare(b.name)
       : a.namespace.localeCompare(b.namespace)

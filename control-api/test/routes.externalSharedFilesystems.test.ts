@@ -1,17 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import { randomUUID } from 'node:crypto'
 import { DatabaseError } from 'pg'
 import request from 'supertest'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { createExternalSharedFilesystemsRouter } from '../src/routes/external/sharedFilesystems.js'
-import { externalSessionDatabaseFailure } from '../src/services/auth/sessionDatabaseFailure.js'
+import { CONTEXTS_OF_USER_SQL } from '../src/services/access/contextAccess.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
+import { contextMemberState, referenceContextsOf } from './fixtures/contextAccessModel.js'
 
 const mockVerifyExternalSessionToken = vi.fn()
-const mockGetUserContexts = vi.fn()
-const mockGetTeamContexts = vi.fn()
-const mockGetLiveTeamMembership = vi.fn()
 const mockSignWfcBrowsingCredential = vi.hoisted(() => vi.fn())
 const rateLimitMock = vi.hoisted(() => ({ checkAndIncrement: vi.fn() }))
 const mockPoolQuery = vi.hoisted(() => vi.fn())
@@ -31,15 +30,6 @@ vi.mock('../src/services/auth/userSessionService.js', async importOriginal => {
   }
 })
 
-vi.mock('../src/services/directory/index.js', () => ({
-  getUserContexts: (...args: unknown[]) => mockGetUserContexts(...args),
-  getTeamContexts: (...args: unknown[]) => mockGetTeamContexts(...args),
-}))
-
-vi.mock('../src/services/access/liveTeamAuthorization.js', () => ({
-  getLiveTeamMembership: (...args: unknown[]) => mockGetLiveTeamMembership(...args),
-}))
-
 vi.mock('../src/utils/auth/wfcBrowsingToken.js', () => ({
   WFC_BROWSING_READ_SCOPE: 'files:read',
   signWfcBrowsingToken: (...args: unknown[]) => mockSignWfcBrowsingCredential(...args),
@@ -55,9 +45,9 @@ vi.mock('../src/config.js', () => ({
 }))
 
 const SESSION = {
-  userId: 'user-1',
+  userId: '1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a',
   email: 'user@example.com',
-  teamId: 'team-1',
+  teamId: '7e6d5c4b-3a29-4f18-8e7d-6c5b4a392817',
   role: 'member' as const,
   authGeneration: 1,
   exp: Math.floor(Date.now() / 1000) + 3600,
@@ -92,11 +82,6 @@ function buildApp(gateway: GatewayStub) {
 
 const warn = vi.spyOn(rootLogger, 'warn').mockImplementation(() => undefined)
 
-// team_members.user_id and team_id are UUID columns: the real live-membership
-// read only queries the pool for UUID ids.
-const UUID_USER_ID = '1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a'
-const UUID_TEAM_ID = '7e6d5c4b-3a29-4f18-8e7d-6c5b4a392817'
-
 /** A server-side error as pg raises it: a DatabaseError carrying a SQLSTATE. */
 function databaseError(sqlstate: string): DatabaseError {
   const error = new DatabaseError(`synthetic database failure ${sqlstate}`, 0, 'error')
@@ -104,33 +89,23 @@ function databaseError(sqlstate: string): DatabaseError {
   return error
 }
 
-/**
- * Runs the real live-membership read against the mocked pool, so the route's
- * own database-failure classifier decides, and makes only the team_members
- * query fail with `failure`.
- */
-async function failLiveMembershipRead(failure: Error): Promise<void> {
-  const actual = await vi.importActual<
-    typeof import('../src/services/access/liveTeamAuthorization.js')
-  >('../src/services/access/liveTeamAuthorization.js')
-  mockGetLiveTeamMembership.mockImplementation(actual.getLiveTeamMembership)
-  mockVerifyExternalSessionToken.mockReturnValue({
-    ...SESSION,
-    userId: UUID_USER_ID,
-    teamId: UUID_TEAM_ID,
-  })
-  mockPoolQuery.mockImplementation(async (text: string) => {
-    if (text.includes('team_members')) throw failure
-    return { rows: [{ lifecycle_state: 'active', lifecycle_version: 1 }] }
+/** What the Contexts query answers: the Contexts granted to the session's user, or a failure. */
+function databaseWith(grants: Parameters<typeof contextMemberState>[1] | Error): void {
+  mockPoolQuery.mockImplementation(async (text: string, values?: unknown[]) => {
+    if (text !== CONTEXTS_OF_USER_SQL) {
+      return { rows: [{ lifecycle_state: 'active', lifecycle_version: 1 }] }
+    }
+    if (grants instanceof Error) throw grants
+    const reached = referenceContextsOf(
+      contextMemberState(SESSION.userId, grants),
+      String(values?.[0])
+    )
+    return { rows: [...reached].map(context_id => ({ context_id })) }
   })
 }
 
-function expectLiveMembershipReadOnce(): void {
-  const membershipReads = mockPoolQuery.mock.calls.filter(([text]) =>
-    String(text).includes('team_members')
-  )
-  expect(membershipReads).toEqual([[expect.any(String), [UUID_USER_ID, UUID_TEAM_ID]]])
-}
+const contextsQueries = () =>
+  mockPoolQuery.mock.calls.filter(([text]) => text === CONTEXTS_OF_USER_SQL)
 
 /** Both outage headers and one warn log naming the event with the outage cause. */
 function expectMarkedUnavailable(
@@ -150,13 +125,9 @@ function expectMarkedUnavailable(
 beforeEach(() => {
   warn.mockClear()
   mockVerifyExternalSessionToken.mockReset()
-  mockGetUserContexts.mockReset()
-  mockGetTeamContexts.mockReset()
-  mockGetLiveTeamMembership.mockReset()
-  mockGetLiveTeamMembership.mockResolvedValue({ teamId: 'team-1', role: 'member' })
   mockSignWfcBrowsingCredential.mockReset()
   mockPoolQuery.mockReset()
-  mockPoolQuery.mockResolvedValue({ rows: [{ lifecycle_state: 'active', lifecycle_version: 1 }] })
+  databaseWith({})
   mockSignWfcBrowsingCredential.mockReturnValue({ token: 'browsing-token', expiresInSeconds: 60 })
   rateLimitMock.checkAndIncrement.mockReset()
   rateLimitMock.checkAndIncrement.mockResolvedValue({
@@ -181,20 +152,17 @@ const validAuth = () => {
 describe('GET /external/contexts/:contextId/shared-filesystems', () => {
   it('preserves context authorization without an added user quota', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: [] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
     await request(buildApp({ getResource: vi.fn() }))
       .get('/external/contexts/ctx-a/shared-filesystems')
       .set('x-user-session-token', 'synthetic-session')
       .expect(403)
-    expect(mockGetUserContexts).toHaveBeenCalled()
+    expect(contextsQueries()).toEqual([[CONTEXTS_OF_USER_SQL, [SESSION.userId]]])
     expect(rateLimitMock.checkAndIncrement).not.toHaveBeenCalled()
   })
 
   it('returns merged spec+status for an accessible context', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
 
     const getResource = vi.fn().mockResolvedValue({
       spec: {
@@ -242,49 +210,43 @@ describe('GET /external/contexts/:contextId/shared-filesystems', () => {
     expect(getResource).toHaveBeenCalledWith('contexts', 'ctx-a', 'mcp-server')
   })
 
-  it('falls back to team_contexts when user has no direct access', async () => {
+  it('admits a Context of a team that is not the one of the session', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: [] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: ['ctx-team'] })
+    databaseWith({ teams: { [SESSION.teamId]: [], [randomUUID()]: ['ctx-team'] } })
     const getResource = vi.fn().mockResolvedValue({ spec: { sharedFileSystems: [] } })
-    const app = buildApp({ getResource })
+    const listResource = vi.fn(async () => [{ metadata: { name: 'ctx-team' } }])
 
-    const res = await request(app)
+    const res = await request(buildApp({ getResource, listResource }))
       .get('/external/contexts/ctx-team/shared-filesystems')
       .set('x-user-session-token', 'dummy')
     expect(res.status).toBe(200)
     expect(res.body.items).toEqual([])
-    expect(mockGetLiveTeamMembership).toHaveBeenCalledWith('user-1', 'team-1', {
-      onDatabaseFailure: externalSessionDatabaseFailure,
-    })
+    expect(contextsQueries()).toHaveLength(1)
+    expect(listResource).toHaveBeenCalledOnce()
   })
 
-  it('does not trust a stale v1 team claim after membership revocation', async () => {
+  it('refuses a Context that is granted but no longer exists', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: [] })
-    mockGetLiveTeamMembership.mockResolvedValue(null)
+    databaseWith({ direct: ['ctx-deleted'] })
     const getResource = vi.fn()
-    const app = buildApp({ getResource })
 
-    await request(app)
-      .get('/external/contexts/ctx-team/shared-filesystems')
-      .set('x-user-session-token', 'stale-team-token')
-      .expect(403)
-
-    expect(mockGetTeamContexts).not.toHaveBeenCalled()
+    const res = await request(buildApp({ getResource }))
+      .get('/external/contexts/ctx-deleted/shared-filesystems')
+      .set('x-user-session-token', 'dummy')
+    expect(res.status).toBe(403)
+    expect(res.body).toEqual({ error: 'Forbidden' })
     expect(getResource).not.toHaveBeenCalled()
   })
 
-  it('returns unavailable when a live membership read hits a database outage', async () => {
+  it('returns unavailable when the Contexts read hits a database outage', async () => {
+    validAuth()
     const outage = databaseError('08006')
-    await failLiveMembershipRead(outage)
-    mockGetUserContexts.mockResolvedValue({ userId: UUID_USER_ID, contextIds: [] })
+    databaseWith(outage)
     const getResource = vi.fn()
-    const app = buildApp({ getResource })
 
-    const res = await request(app)
+    const res = await request(buildApp({ getResource }))
       .get('/external/contexts/ctx-team/shared-filesystems')
-      .set('x-user-session-token', 'stale-team-token')
+      .set('x-user-session-token', 'dummy')
 
     expect(res.status).toBe(503)
     expect(res.body).toEqual({ error: 'authority_unavailable' })
@@ -293,33 +255,31 @@ describe('GET /external/contexts/:contextId/shared-filesystems', () => {
     })
     // The logged cause is the classified outage, which carries the pg error.
     expect(warn.mock.calls[0]?.[0]).toMatchObject({ err: { cause: outage } })
-    expectLiveMembershipReadOnce()
+    expect(contextsQueries()).toHaveLength(1)
     expect(getResource).not.toHaveBeenCalled()
   })
 
-  it('keeps a programmer error from the live membership read on the sanitized 500 path', async () => {
+  it('keeps a programmer error from the Contexts read on the sanitized 500 path', async () => {
     vi.stubEnv('NODE_ENV', 'production')
-    await failLiveMembershipRead(new TypeError('synthetic membership read defect'))
-    mockGetUserContexts.mockResolvedValue({ userId: UUID_USER_ID, contextIds: [] })
+    validAuth()
+    databaseWith(new TypeError('synthetic contexts read defect'))
     const getResource = vi.fn()
-    const app = buildApp({ getResource })
 
-    const res = await request(app)
+    const res = await request(buildApp({ getResource }))
       .get('/external/contexts/ctx-team/shared-filesystems')
-      .set('x-user-session-token', 'stale-team-token')
+      .set('x-user-session-token', 'dummy')
 
     expect(res.status).toBe(500)
     expect(res.body).toMatchObject({ error: 'Internal Server Error' })
-    expect(JSON.stringify(res.body)).not.toContain('synthetic membership read defect')
+    expect(JSON.stringify(res.body)).not.toContain('synthetic contexts read defect')
     expect(res.headers['retry-after']).toBeUndefined()
-    expectLiveMembershipReadOnce()
+    expect(contextsQueries()).toHaveLength(1)
     expect(getResource).not.toHaveBeenCalled()
   })
 
   it('returns 403 when caller has no access to the context', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-other'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-other'] })
     const getResource = vi.fn()
     const app = buildApp({ getResource })
 
@@ -332,8 +292,7 @@ describe('GET /external/contexts/:contextId/shared-filesystems', () => {
 
   it('fails closed when active context reconciliation is unavailable', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi.fn()
     const app = buildApp({
       getResource,
@@ -361,8 +320,7 @@ describe('GET /external/contexts/:contextId/shared-filesystems', () => {
 
   it('returns 404 when the context does not exist', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi.fn().mockRejectedValue(new K8sNotFoundError('Context not found'))
     const app = buildApp({ getResource })
     const res = await request(app)
@@ -378,8 +336,7 @@ describe('GET /external/contexts/:contextId/shared-filesystems', () => {
   // still see the raw condition message in the CRD status via admin RBAC.
   it('never echoes raw condition text; derives a curated message from the phase (CWE-209)', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi.fn(async (plural: string, name: string) => {
       if (plural === 'contexts') {
         return {
@@ -461,8 +418,7 @@ describe('GET /external/contexts/:contextId/shared-filesystems', () => {
 describe('Method gating', () => {
   it('rejects POST/PUT/PATCH/DELETE with 405 even for an accessible context', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi.fn()
     const app = buildApp({ getResource })
 
@@ -478,7 +434,7 @@ describe('Method gating', () => {
 
   it('rejects POST/DELETE on the proxy path too', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
+    databaseWith({ direct: ['ctx-a'] })
     const app = buildApp({ getResource: vi.fn() })
 
     for (const method of ['post', 'delete'] as const) {
@@ -493,8 +449,7 @@ describe('Method gating', () => {
 describe('Proxy guard', () => {
   it('rejects proxy paths with encoded traversal before forwarding', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi
       .fn()
       .mockResolvedValueOnce({
@@ -515,8 +470,7 @@ describe('Proxy guard', () => {
 
   it('returns 503 when the SFS is attached but not Ready (#592)', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi
       .fn()
       .mockResolvedValueOnce({
@@ -534,8 +488,7 @@ describe('Proxy guard', () => {
 
   it('returns 404 when the requested SFS is not attached to the context', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi.fn().mockResolvedValue({
       spec: { sharedFileSystems: [{ name: 'attached', mountPath: '/x' }] },
     })
@@ -551,8 +504,7 @@ describe('Proxy guard', () => {
 describe('External SharedFileSystem proxy least privilege', () => {
   it('mints read-only wfc browsing credentials for end-user GET proxy calls', async () => {
     validAuth()
-    mockGetUserContexts.mockResolvedValue({ userId: 'user-1', contextIds: ['ctx-a'] })
-    mockGetTeamContexts.mockResolvedValue({ teamId: 'team-1', contextIds: [] })
+    databaseWith({ direct: ['ctx-a'] })
     const getResource = vi
       .fn()
       .mockResolvedValueOnce({

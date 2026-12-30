@@ -17,7 +17,6 @@ export type RpcScope =
   | 'host:model:write'
   | 'host:cron:read'
   | 'host:cron:ack'
-  | 'desktop:view'
   | 'sandbox:ui:view'
 export const RPC_SCOPES: RpcScope[] = [
   'mcp:servers:list',
@@ -35,7 +34,6 @@ export const RPC_SCOPES: RpcScope[] = [
   'host:model:write',
   'host:cron:read',
   'host:cron:ack',
-  'desktop:view',
   'sandbox:ui:view',
 ]
 export type RpcTokenType = 'service' | 'user'

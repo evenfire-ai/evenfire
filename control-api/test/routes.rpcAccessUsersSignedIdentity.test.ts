@@ -4,22 +4,20 @@ import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
 import { createRpcAccessUsersRouter } from '../src/routes/rpc-access/users.js'
 import { signRpcAccessToken, verifyRpcAccessToken } from '../src/utils/auth/rpcAuthToken.js'
+import { memberState } from './fixtures/hostAccessModel.js'
+import { createFakeOperationalGateway, hostObject } from './helpers/fakeOperationalGateway.js'
+import { hostAccessDb } from './helpers/hostAccessDb.js'
 
-const directory = vi.hoisted(() => ({
-  getUserAgents: vi.fn(),
-  getUserContexts: vi.fn(),
-  getCurrentTeam: vi.fn(),
-  getTeamAgents: vi.fn(),
-}))
 const db = vi.hoisted(() => ({ query: vi.fn(), connect: vi.fn() }))
 
-vi.mock('../src/services/directory/index.js', () => directory)
 vi.mock('../src/db.js', () => ({ pool: db }))
 
 type SigningClaims = Parameters<typeof signRpcAccessToken>[0]
 const HOST_REF = 'host-a'
+const USER_ID = '00000000-0000-4000-8000-000000000001'
+const TEAM_ID = '00000000-0000-4000-8000-000000000002'
 const BASE_CLAIMS: SigningClaims = {
-  sub: 'user-1',
+  sub: USER_ID,
   typ: 'user',
   accessScope: 'user',
   teamId: null,
@@ -34,8 +32,8 @@ const DIRECT_BINDING_BODY = {
 }
 const CLAIM_VARIANTS = [
   { name: 'user', claims: { accessScope: 'user', teamId: null } },
-  { name: 'team', claims: { accessScope: 'team', teamId: 'team-1' } },
-  { name: 'legacy team', claims: { accessScope: undefined, teamId: 'team-1' } },
+  { name: 'team', claims: { accessScope: 'team', teamId: TEAM_ID } },
+  { name: 'legacy team', claims: { accessScope: undefined, teamId: TEAM_ID } },
   {
     name: 'service',
     claims: { typ: 'service', accessScope: 'service', teamId: 'system', service: 'workflow' },
@@ -44,37 +42,24 @@ const CLAIM_VARIANTS = [
 const BLANK_IDENTITIES = [
   { name: 'empty sub', claims: { sub: '' }, userId: '  ' },
   { name: 'whitespace sub', claims: { sub: ' \t\r\n\u00a0' }, userId: ' \t\r\n\u00a0' },
-  { name: 'empty jti', claims: { jti: '' }, userId: 'user-1' },
-  { name: 'whitespace jti', claims: { jti: ' \t\r\n\u00a0' }, userId: 'user-1' },
+  { name: 'empty jti', claims: { jti: '' }, userId: USER_ID },
+  { name: 'whitespace jti', claims: { jti: ' \t\r\n\u00a0' }, userId: USER_ID },
 ]
 
 beforeEach(() => {
   vi.clearAllMocks()
-  // Deliberately grant the host at the external directory boundary, including
-  // for an empty user id: invalid identity rejection must come from real auth.
-  directory.getUserAgents.mockImplementation(async (userId: string) => ({
-    userId,
-    agentNames: [HOST_REF],
-  }))
-  directory.getCurrentTeam.mockImplementation(async (_userId: string, teamId: string) => ({
-    id: teamId,
-    name: 'Team',
-    role: 'member',
-  }))
-  directory.getTeamAgents.mockImplementation(async (teamId: string) => ({
-    teamId,
-    agentNames: [HOST_REF],
-  }))
+  // The database grants the Host both ways, so a denial can only come from the
+  // signed identity.
+  db.query.mockImplementation(
+    hostAccessDb(memberState(USER_ID, { direct: [HOST_REF], teams: { [TEAM_ID]: [HOST_REF] } }))
+      .query
+  )
 })
 
 function buildApp() {
-  const gateway = {
-    listResource: vi.fn(async () => [{ metadata: { name: HOST_REF }, spec: { enabled: true } }]),
-    getResource: vi.fn(),
-    createResource: vi.fn(),
-    updateResource: vi.fn(),
-    deleteResource: vi.fn(),
-  }
+  const { gateway, calls: gatewayCalls } = createFakeOperationalGateway({
+    objects: { hosts: [hostObject(HOST_REF)] },
+  })
   const bindingService = {
     bind: vi.fn(async (input: { runId: string }) => ({
       runId: input.runId.toLowerCase(),
@@ -84,17 +69,12 @@ function buildApp() {
   }
   const app = express()
   app.use(createRpcAccessUsersRouter(gateway as unknown as K8sGateway, { bindingService }))
-  return { app, gateway, bindingService }
+  return { app, gatewayCalls, bindingService }
 }
 
-function expectNoSideEffects({ gateway, bindingService }: ReturnType<typeof buildApp>) {
-  for (const call of [
-    ...Object.values(directory),
-    ...Object.values(db),
-    ...Object.values(gateway),
-  ]) {
-    expect(call).not.toHaveBeenCalled()
-  }
+function expectNoSideEffects({ gatewayCalls, bindingService }: ReturnType<typeof buildApp>) {
+  for (const call of Object.values(db)) expect(call).not.toHaveBeenCalled()
+  expect(gatewayCalls).toEqual([])
   expect(bindingService.bind).not.toHaveBeenCalled()
 }
 
@@ -143,7 +123,7 @@ describe('RPC signed identity validation', () => {
     const fixture = buildApp()
     const response = await hostRequest(fixture.app, method, userId, claims)
     expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     expect(response.headers['x-host-access-denial-reason']).toBeUndefined()
     expectNoSideEffects(fixture)
   })
@@ -152,7 +132,9 @@ describe('RPC signed identity validation', () => {
     '%s denies a nonblank padded signed subject without normalizing it to the URL user',
     async method => {
       const fixture = buildApp()
-      const response = await hostRequest(fixture.app, method, ' user-1 ', { sub: ' user-1 ' })
+      const response = await hostRequest(fixture.app, method, ` ${USER_ID} `, {
+        sub: ` ${USER_ID} `,
+      })
       expect(response.status).toBe(403)
       expect(response.body).toEqual({ error: 'Forbidden' })
       expect(response.headers['x-host-access-denial-reason']).toBe('subject_mismatch')
@@ -162,35 +144,32 @@ describe('RPC signed identity validation', () => {
 
   it.each(CLAIM_VARIANTS.filter(variant => variant.name !== 'service'))(
     'authorizes $name tokens after trimming the route user parameter',
-    async ({ name, claims }) => {
-      if (name !== 'user') {
-        directory.getUserAgents.mockResolvedValue({ userId: 'user-1', agentNames: [] })
-      }
+    async ({ claims }) => {
       const fixture = buildApp()
-      const read = await hostRequest(fixture.app, 'GET', ' user-1 ', claims)
+      const read = await hostRequest(fixture.app, 'GET', ` ${USER_ID} `, claims)
       expect(read.status).toBe(200)
-      expect(read.body).toMatchObject({ userId: 'user-1', hostRef: HOST_REF })
-      const bind = await hostRequest(fixture.app, 'POST', ' user-1 ', claims)
+      expect(read.body).toMatchObject({ userId: USER_ID, hostRef: HOST_REF })
+      const bind = await hostRequest(fixture.app, 'POST', ` ${USER_ID} `, claims)
       expect(bind.status).toBe(200)
       expect(bind.body).toMatchObject({
-        userId: 'user-1',
+        userId: USER_ID,
         hostRef: HOST_REF,
         bindingStatus: 'recorded',
       })
-      expect(directory.getUserAgents).toHaveBeenNthCalledWith(1, 'user-1')
-      expect(directory.getUserAgents).toHaveBeenNthCalledWith(2, 'user-1')
-      expect(fixture.gateway.listResource).toHaveBeenCalledTimes(2)
+      expect(db.query.mock.calls.map(([, values]) => values)).toEqual([
+        [USER_ID, HOST_REF],
+        [USER_ID, HOST_REF],
+      ])
+      expect(fixture.gatewayCalls).toHaveLength(2)
       expect(fixture.bindingService.bind).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
           ...DIRECT_BINDING_BODY,
           hostRef: HOST_REF,
-          actorHumanSub: 'user-1',
-          userId: 'user-1',
-          teamId: claims.teamId,
+          actorHumanSub: USER_ID,
+          userId: USER_ID,
+          teamId: null,
         })
       )
-      expect(directory.getCurrentTeam).toHaveBeenCalledTimes(name === 'user' ? 0 : 2)
-      expect(directory.getTeamAgents).toHaveBeenCalledTimes(name === 'user' ? 0 : 2)
     }
   )
 
@@ -199,7 +178,7 @@ describe('RPC signed identity validation', () => {
     const response = await hostRequest(
       fixture.app,
       method,
-      'user-1',
+      USER_ID,
       CLAIM_VARIANTS.find(variant => variant.name === 'service')!.claims
     )
     expect(response.status).toBe(401)
@@ -213,7 +192,7 @@ describe('RPC signed identity validation', () => {
     '$method still rejects a valid identity with insufficient scopes',
     async ({ method, scopes }) => {
       const fixture = buildApp()
-      const response = await hostRequest(fixture.app, method, 'user-1', { scopes: [...scopes] })
+      const response = await hostRequest(fixture.app, method, USER_ID, { scopes: [...scopes] })
       expect(response.status).toBe(403)
       expect(response.body).toEqual({ error: 'Forbidden' })
       expect(response.headers['x-host-access-denial-reason']).toBeUndefined()

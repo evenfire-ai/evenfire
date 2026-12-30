@@ -53,6 +53,8 @@ import { initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { signOAuthState } from '../src/oauth/state.js'
 import { createAdminRouter } from '../src/routes/admin/index.js'
+import { CONTEXT_ACCESS_OF_USER_SQL } from '../src/services/access/contextAccess.js'
+import { HOST_ACCESS_OF_USER_SQL } from '../src/services/access/hostAccess.js'
 import { setUserAgents } from '../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
 import { runSharedGrantSweep } from '../src/services/oauthSharedGrantSweepCron.js'
@@ -309,10 +311,22 @@ function classify(text: string): StatementClass {
   }
   if (/UPDATE oauth_grants/.test(sql)) return 'otherGrantWrite'
   if (/SELECT now\(\)::text AS tick_start/.test(sql)) return 'clock'
+  if (text === CONTEXT_ACCESS_OF_USER_SQL) return 'readUserContexts'
+  if (text === HOST_ACCESS_OF_USER_SQL) return 'readUserAgents'
   if (/FROM user_contexts/.test(sql)) return 'readUserContexts'
   if (/FROM user_agents/.test(sql) && !/team_agents/.test(sql)) return 'readUserAgents'
   if (/FROM oauth_grants/.test(sql)) return 'readGrants'
   return 'other'
+}
+
+/**
+ * What a membership read says is granted to the user directly: rows of the
+ * access queries, or of the reads of direct grants alone, which name it `column`.
+ */
+function directGrants(rows: unknown[], column: 'context_id' | 'agent_name'): string[] {
+  return (rows as Array<Record<string, unknown>>)
+    .filter(row => row.direct !== false)
+    .map(row => String(row.resource ?? row[column]))
 }
 
 function sqlLabel(text: string): string {
@@ -631,12 +645,10 @@ describeRealPostgres(
       const rows = result?.rows ?? []
       switch (cls) {
         case 'readUserContexts':
-          req?.userContextsReads.push(
-            rows.map(r => String((r as { context_id: string }).context_id))
-          )
+          req?.userContextsReads.push(directGrants(rows, 'context_id'))
           return
         case 'readUserAgents':
-          req?.userAgentsReads.push(rows.map(r => String((r as { agent_name: string }).agent_name)))
+          req?.userAgentsReads.push(directGrants(rows, 'agent_name'))
           return
         case 'readGrants':
           observeGrantRead(req, rows as Array<Record<string, unknown>>)

@@ -16,9 +16,7 @@ const PRODUCTION_ENV: Record<string, string> = {
   RPC_PROXY_JWT_AUDIENCE: 'rpc-proxy',
   RPC_PROXY_CONTROL_API_BASE_URL: 'http://control-api.example.test/api/v1',
   RPC_PROXY_CONTROL_API_SERVICE_TOKEN: 'test-service-token-value',
-  RPC_PROXY_HCC_BASE_URL: 'http://hcc.example.test:8081',
   RPC_PROXY_HOST_NAMESPACE: 'mcp-host',
-  RPC_PROXY_DESKTOP_COOKIE_SECRET: 'test-desktop-cookie-secret-32-chars',
   RPC_PROXY_SANDBOX_UI_COOKIE_SECRET: 'test-sandbox-ui-cookie-secret-32-chars',
   RPC_PROXY_OAUTH_CALLBACK_BASE_URL: 'https://oauth.example.test',
 }

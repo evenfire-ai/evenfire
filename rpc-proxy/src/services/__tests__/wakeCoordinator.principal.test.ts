@@ -99,17 +99,17 @@ describe('wakeCoordinationKey', () => {
     expect(wakeCoordinationKey(a, 'chatllm')).toBe(wakeCoordinationKey(b, 'chatllm'))
   })
 
-  it('separates user, team, and service principals and never contains bearer material', () => {
-    const user = makeClaims({ typ: 'user', accessScope: 'user', teamId: null, sub: 'u1' })
-    const team = makeClaims({ typ: 'user', accessScope: 'team', teamId: 't1', sub: 'u1' })
-    const service = makeClaims({ typ: 'service', accessScope: 'service', teamId: 't1', sub: 'svc' })
+  it('is the user, the session and the Host, whatever the team', () => {
     const keys = [
-      wakeCoordinationKey(user, 'chatllm'),
-      wakeCoordinationKey(team, 'chatllm'),
-      wakeCoordinationKey(service, 'chatllm'),
+      wakeCoordinationKey({ sub: 'u1' }, 'chatllm'),
+      wakeCoordinationKey({ sub: 'u2' }, 'chatllm'),
+      wakeCoordinationKey({ sub: 'u1' }, 'other'),
+      wakeCoordinationKey({ sub: 'u1' }, 'chatllm', undefined, 's1'),
+      wakeCoordinationKey({ sub: 'u1' }, 'chatllm', undefined, 's2'),
     ]
-    expect(new Set(keys).size).toBe(3)
-    for (const key of keys) expect(key).not.toContain('bearer')
+    expect(new Set(keys).size).toBe(5)
+    const inTeam = makeClaims({ accessScope: 'team', teamId: 't1', sub: 'u1' })
+    expect(wakeCoordinationKey(inTeam, 'chatllm')).toBe(keys[0])
   })
 })
 
@@ -158,14 +158,14 @@ describe('§13.3 wake coordination matrix', () => {
     await Promise.all([pA, pA2])
   })
 
-  it('row 3: user A / team 1 vs user A / team 2 → separate groups', async () => {
+  it('row 3: user A / team 1 vs user A / team 2 → one group', async () => {
     const { coordinator, requestWake } = makeCoordinator()
     const t1 = makeClaims({ accessScope: 'team', teamId: 'team-1' })
     const t2 = makeClaims({ accessScope: 'team', teamId: 'team-2' })
     const p1 = hold(coordinator, t1, 'tok-t1')
     const p2 = hold(coordinator, t2, 'tok-t2')
-    expect(coordinator.trackedCoordinationCount()).toBe(2)
-    expect(requestWake).toHaveBeenCalledTimes(2)
+    expect(coordinator.trackedCoordinationCount()).toBe(1)
+    expect(requestWake).toHaveBeenCalledTimes(1)
     coordinator.drain()
     await Promise.all([p1, p2])
   })
@@ -192,9 +192,9 @@ describe('§13.3 wake coordination matrix', () => {
   })
 
   it('key is delimiter-safe: boundary-shifting identifiers cannot collide two principals', () => {
-    const p1 = makeClaims({ sub: 'a|team', accessScope: 'team', teamId: 'x' })
-    const p2 = makeClaims({ sub: 'a', accessScope: 'team', teamId: 'team|x' })
-    expect(wakeCoordinationKey(p1, 'chatllm')).not.toBe(wakeCoordinationKey(p2, 'chatllm'))
+    expect(wakeCoordinationKey({ sub: 'a|s' }, 'chatllm', undefined, 'x')).not.toBe(
+      wakeCoordinationKey({ sub: 'a' }, 'chatllm', undefined, 's|x')
+    )
   })
 
   it('drain() is a terminal fence: a hold arriving after drain settles immediately and parks nothing', async () => {
@@ -298,30 +298,72 @@ describe('§13.4 operation outcomes (unit level)', () => {
   })
 })
 
-describe('a mid-hold wake auth rejection distinguishes initial from retrigger', () => {
-  it('an initial wake 403 settles the group legacy', async () => {
-    const { coordinator, requestWake } = makeCoordinator()
-    requestWake.mockResolvedValue({ kind: 'auth', status: 403 })
-    const outcome = await hold(coordinator, makeClaims(), 'tok')
-    expect(outcome).toEqual({ kind: 'legacy', reason: 'wake-auth-403' })
-    expect(coordinator.trackedCoordinationCount()).toBe(0)
+describe('a refused wake against what else happens in the group', () => {
+  const EXPIRED = { rejected: true, status: 401, code: 'invalid_token' } as const
+  const ENDED = { rejected: true, status: 401, code: 'session_not_live' } as const
+  const forSession = (token: string, expMs: number) => ({
+    hostRef: 'chatllm',
+    host: conn(),
+    claims: makeClaims({ scopes: [], expMs: Date.now() + expMs }),
+    rpcAccessToken: token,
+    resourceAccess: { sid: 'session-1', wakeRequested: true },
   })
+  type WakeAnswer = Awaited<ReturnType<WakeCoordinatorDeps['requestWake']>>
 
-  it('a retrigger wake 403 does NOT collapse still-valid waiters (initial guard)', async () => {
+  // The retrigger leaves with the token of the first waiter, and a second waiter
+  // of the session brings a newer one before the answer.
+  async function answerOldRetrigger(refusal: typeof EXPIRED | typeof ENDED) {
     const { coordinator, requestWake, probeReady } = makeCoordinator()
+    let answerRetrigger!: (answer: WakeAnswer) => void
     requestWake
       .mockResolvedValueOnce({ kind: 'wake-requested', wakeGeneration: 1 })
-      .mockResolvedValue({ kind: 'auth', status: 403 }) // retrigger rejected
-    probeReady.mockResolvedValue(false)
+      .mockReturnValueOnce(new Promise<WakeAnswer>(done => (answerRetrigger = done)))
+    const first = coordinator.hold(forSession('tok-old', 60_000))
+    await vi.advanceTimersByTimeAsync(RETRIGGER_MS)
+    const second = coordinator.hold(forSession('tok-new', 120_000))
+    expect(requestWake.mock.calls.map(call => call[1])).toEqual(['tok-old', 'tok-old'])
+    answerRetrigger({ kind: 'refused', refusal })
+    await vi.advanceTimersByTimeAsync(0)
+    return { coordinator, requestWake, probeReady, both: Promise.all([first, second]) }
+  }
 
-    const pending = hold(coordinator, makeClaims(), 'tok')
-    await vi.advanceTimersByTimeAsync(RETRIGGER_MS) // fire one retrigger (auth 403)
-    // The group is still held (bounded by deadlines), not collapsed to legacy.
-    expect(coordinator.trackedCoordinationCount()).toBe(1)
+  it('a token that expired does not end a wait that a newer one holds', async () => {
+    const { requestWake, probeReady, both } = await answerOldRetrigger(EXPIRED)
+    await vi.advanceTimersByTimeAsync(RETRIGGER_MS)
+    expect(requestWake.mock.calls.at(-1)![1]).toBe('tok-new')
+    probeReady.mockResolvedValue(true)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect((await both).map(({ kind }) => kind)).toEqual(['proceed', 'proceed'])
+  })
 
-    await vi.advanceTimersByTimeAsync(MAX_HOLD_MS)
-    const outcome = await pending
-    expect(outcome).toMatchObject({ kind: 'waking' })
+  it('a session that ended ends it, with whichever token it was asked', async () => {
+    const { coordinator, both } = await answerOldRetrigger(ENDED)
+    expect(coordinator.trackedCoordinationCount()).toBe(0)
+    expect(await both).toEqual(Array(2).fill({ kind: 'refused', refusal: ENDED }))
+  })
+
+  it.each(['probe', 'refusal'] as const)('the %s wins when it is the first', async winner => {
+    const { coordinator, requestWake, probeReady } = makeCoordinator({ pollMs: RETRIGGER_MS })
+    const settle: Record<string, () => void> = {}
+    requestWake.mockResolvedValueOnce({ kind: 'wake-requested', wakeGeneration: 1 })
+    requestWake.mockReturnValueOnce(
+      new Promise<WakeAnswer>(done => {
+        settle.refusal = () => done({ kind: 'refused', refusal: ENDED })
+      })
+    )
+    probeReady.mockReturnValueOnce(
+      new Promise<boolean>(done => {
+        settle.probe = () => done(true)
+      })
+    )
+    const pending = coordinator.hold(forSession('tok', 120_000))
+    await vi.advanceTimersByTimeAsync(RETRIGGER_MS)
+    settle[winner]!()
+    await vi.advanceTimersByTimeAsync(0)
+    settle[winner === 'probe' ? 'refusal' : 'probe']!()
+    await vi.advanceTimersByTimeAsync(0)
+    expect((await pending).kind).toBe(winner === 'probe' ? 'proceed' : 'refused')
+    expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('late wake-hold artifact'))
     expect(coordinator.trackedCoordinationCount()).toBe(0)
   })
 })

@@ -19,6 +19,7 @@ import {
   isHeldEdgeAssertionNearExpiry,
   resolveHostConnectionForUser,
 } from '../services/mcpProxyService.js'
+import { endStream, refuseExpiringToken } from './streamTokenExpiry.js'
 
 /**
  * The stream ends with `auth-expired`, so the desktop client clears its cached
@@ -34,6 +35,12 @@ import {
  *   forever.
  */
 const AUTH_FAILURE_THRESHOLD = 3
+
+/**
+ * What must be left of a token beyond the upstream timeout for the stream to
+ * open: 3 s more than the 2 s with which it ends, so it always delivers a status.
+ */
+const OPEN_MARGIN_MS = 5_000
 
 const activeStreamCountsByUser = new Map<string, number>()
 const activeStreamCountsByUserHost = new Map<string, number>()
@@ -96,10 +103,14 @@ export function createRpcHostStatusStreamRouter(): Router {
           rpcAccessToken,
           runtimeHostEdgeContext(req)
         )
+        // The client left during the resolve: `close` was already emitted.
+        if (res.destroyed) return
         if (isHostResolveRefusal(host)) {
           respondHostResolveRefusal(res, host, 'forbidden')
           return
         }
+        const marginMs = config.upstreamTimeoutMs + OPEN_MARGIN_MS
+        if (refuseExpiringToken(res, auth, marginMs, 'status')) return
 
         const perUserCount = activeStreamCountsByUser.get(auth.sub) || 0
         const perUserHostCount =
@@ -146,7 +157,7 @@ export function createRpcHostStatusStreamRouter(): Router {
           if (!res.writableEnded) {
             res.write(`event: closed\n`)
             res.write(`data: ${JSON.stringify({ reason })}\n\n`)
-            res.end()
+            endStream(res, auth)
           }
         }
 

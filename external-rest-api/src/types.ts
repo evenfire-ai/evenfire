@@ -11,7 +11,6 @@ export type RpcScope =
   | 'host:task:read'
   | 'host:approval:write'
   | 'host:session:read'
-  | 'desktop:view'
   | 'sandbox:ui:view'
 export type RpcAccessScope = 'team' | 'user'
 
@@ -21,7 +20,6 @@ export type AuthClaims = {
   teamId: string
   role: TeamRole
   exp: number
-  sessionContract?: 'v2'
   sid?: string
   jti?: string
   sv?: number

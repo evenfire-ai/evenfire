@@ -51,7 +51,9 @@ describe('routes/rpc', () => {
 
   it('rejects list servers without token', async () => {
     const app = makeApp()
-    await request(app).get('/rpc/servers').expect(401)
+    await request(app)
+      .get('/rpc/servers')
+      .expect(401, { error: 'Unauthorized', code: 'invalid_token' })
   })
 
   it('rejects invoke without mcp:server:invoke scope', async () => {
@@ -237,9 +239,7 @@ describe('routes/rpc', () => {
       'user-1',
       'agent2',
       'token',
-      {
-        teamId: 'team-1',
-      }
+      {}
     )
   })
 
@@ -274,7 +274,6 @@ describe('routes/rpc', () => {
       'agent2',
       'rpc-token',
       {
-        teamId: 'team-1',
         directRunBinding: {
           runId: expect.any(String),
           sessionId: 'session-1',
@@ -299,7 +298,11 @@ describe('routes/rpc', () => {
   })
 
   it.each([
-    [401, { rejected: true, status: 401 }, { error: 'Unauthorized' }],
+    [
+      401,
+      { rejected: true, status: 401, code: 'session_not_live' },
+      { error: 'Unauthorized', code: 'session_not_live' },
+    ],
     [
       403,
       { denied: true, code: 'host_access_revoked' },
@@ -588,9 +591,7 @@ describe('routes/rpc', () => {
       'user-1',
       'agent2',
       'token',
-      {
-        teamId: 'team-1',
-      }
+      {}
     )
   })
 

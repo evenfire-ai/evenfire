@@ -4,8 +4,6 @@ import jwt from 'jsonwebtoken'
 import request from 'supertest'
 import { config } from '../src/config.js'
 import {
-  requireRpcTokenHostMatch,
-  requireRpcTokenTeamMatch,
   requireRpcTokenUserMatch,
   requireValidRpcAccessToken,
   requireValidRpcAccessTokenAny,
@@ -21,12 +19,6 @@ function buildApp() {
     (_req, res) => res.status(200).json({ ok: true })
   )
   app.get(
-    '/rpc/access/teams/:teamId/check',
-    requireValidRpcAccessToken(),
-    requireRpcTokenTeamMatch(),
-    (_req, res) => res.status(200).json({ ok: true })
-  )
-  app.get(
     '/rpc/access/users/:userId/mcp-hosts/:hostRef/check',
     requireValidRpcAccessTokenAny([
       'host:message:invoke',
@@ -35,7 +27,6 @@ function buildApp() {
       'host:activity:read',
     ]),
     requireRpcTokenUserMatch(),
-    requireRpcTokenHostMatch(),
     (_req, res) => res.status(200).json({ ok: true })
   )
   return app
@@ -92,17 +83,7 @@ describe('middleware/rpcAccessAuth', () => {
       .expect(403)
   })
 
-  it('returns 403 for team mismatch', async () => {
-    const app = buildApp()
-    const token = signUserRpcToken({ teamId: 'team-1', jti: 'rpc-jti-team-mismatch' })
-
-    await request(app)
-      .get('/rpc/access/teams/team-2/check')
-      .set('x-rpc-access-token', token)
-      .expect(403)
-  })
-
-  it('allows user routes but rejects team routes for a user-scoped token', async () => {
+  it('allows user routes for a user-scoped token', async () => {
     const app = buildApp()
     const token = signUserRpcToken({
       accessScope: 'user',
@@ -114,11 +95,6 @@ describe('middleware/rpcAccessAuth', () => {
       .get('/rpc/access/users/user-1/check')
       .set('x-rpc-access-token', token)
       .expect(200)
-
-    await request(app)
-      .get('/rpc/access/teams/team-1/check')
-      .set('x-rpc-access-token', token)
-      .expect(403)
   })
 
   it('returns 401 for expired token', async () => {
@@ -148,22 +124,17 @@ describe('middleware/rpcAccessAuth', () => {
       .expect(401)
   })
 
-  it('enforces host match and host scope for mcp-host route', async () => {
+  it('admits any of the scopes of the route and no other', async () => {
     const app = buildApp()
-    const token = signUserRpcToken({
-      scopes: ['host:message:invoke'],
-      hostRefs: ['agent2'],
-      jti: 'rpc-jti-host-ok',
-    })
-
-    await request(app)
-      .get('/rpc/access/users/user-1/mcp-hosts/agent2/check')
-      .set('x-rpc-access-token', token)
-      .expect(200)
-
-    await request(app)
-      .get('/rpc/access/users/user-1/mcp-hosts/not-allowed/check')
-      .set('x-rpc-access-token', token)
-      .expect(403)
+    for (const [scope, status] of [
+      ['host:message:invoke', 200],
+      ['host:status:read', 200],
+      ['mcp:servers:list', 403],
+    ] as const) {
+      await request(app)
+        .get('/rpc/access/users/user-1/mcp-hosts/agent2/check')
+        .set('x-rpc-access-token', signUserRpcToken({ scopes: [scope], jti: `rpc-jti-${scope}` }))
+        .expect(status)
+    }
   })
 })

@@ -843,17 +843,6 @@ const clerum = Object.freeze({
       return () => ipcRenderer.off('system:resume', listener)
     },
   },
-  desktop: {
-    openWindow: (args: { hostRef: string }) => ipcRenderer.invoke('desktop:openWindow', args),
-    closeWindow: (args: { hostRef: string }) => ipcRenderer.invoke('desktop:closeWindow', args),
-    getStatus: (args: { hostRef: string }) => ipcRenderer.invoke('desktop:getStatus', args),
-    onWindowClosed: (callback: (args: { hostRef: string }) => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, args: { hostRef: string }) =>
-        callback(args)
-      ipcRenderer.on('desktop:windowClosed', listener)
-      return () => ipcRenderer.off('desktop:windowClosed', listener)
-    },
-  },
   chat: {
     list: (agentRef: string) => ipcRenderer.invoke('chat:list', { agentRef }),
     create: (agentRef: string, chatId: string, options?: import('./types.js').ChatCreateOptions) =>

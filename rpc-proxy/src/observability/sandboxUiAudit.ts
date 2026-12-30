@@ -34,6 +34,7 @@ export type RegistryOutcome =
   | 'not_found'
   | 'not_ready'
   | 'forbidden'
+  | 'token_refused'
   | 'misconfigured'
   | 'error'
 

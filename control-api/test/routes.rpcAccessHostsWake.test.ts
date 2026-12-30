@@ -6,6 +6,8 @@ import type { K8sGateway } from '../src/k8s.js'
 import type { RpcAccessClaims } from '../src/profileTypes.js'
 import { createRpcAccessHostsRouter } from '../src/routes/rpc-access/hosts.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
+import { memberState } from './fixtures/hostAccessModel.js'
+import { hostAccessDb } from './helpers/hostAccessDb.js'
 
 /**
  * HTTP-level tests for POST /rpc/hosts/:hostRef/wake (Stage 4.1).
@@ -16,6 +18,12 @@ import { K8sNotFoundError } from '../src/services/resourceService.js'
  * ZERO side effects — no rate-limit consumption, no generation bump, no K8s
  * annotation patch.
  */
+
+const dbMock = vi.hoisted(() => ({ query: vi.fn() }))
+vi.mock('../src/db.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/db.js')>()),
+  pool: dbMock,
+}))
 
 const authMock = vi.hoisted(() => ({
   verifyRpcAccessToken: vi.fn(),
@@ -33,10 +41,11 @@ const rateLimiterMock = vi.hoisted(() => ({
 vi.mock('../src/services/rateLimiterService.js', () => rateLimiterMock)
 
 const HOST_REF = 'chatllm'
+const USER_ID = '11111111-1111-4111-8111-111111111111'
 
 function makeClaims(overrides: Partial<RpcAccessClaims> = {}): RpcAccessClaims {
   return {
-    sub: 'user-1',
+    sub: USER_ID,
     typ: 'user',
     accessScope: 'user',
     teamId: null,
@@ -59,7 +68,7 @@ function statelessHost(state?: string): Record<string, unknown> {
 
 describe('POST /rpc/hosts/:hostRef/wake', () => {
   const gateway = {
-    getResource: vi.fn(),
+    getResourceExact: vi.fn(),
     patchAnnotationMonotonic: vi.fn(),
   }
 
@@ -75,10 +84,16 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     authMock.verifyRpcAccessToken.mockReset()
     wakeSvcMock.bumpWakeGeneration.mockReset()
     rateLimiterMock.checkAndIncrement.mockReset()
-    gateway.getResource.mockReset()
+    gateway.getResourceExact.mockReset()
     gateway.patchAnnotationMonotonic.mockReset()
 
+    dbMock.query.mockReset()
+    dbMock.query.mockImplementation(
+      hostAccessDb(memberState(USER_ID, { direct: [HOST_REF] })).query
+    )
+
     authMock.verifyRpcAccessToken.mockReturnValue(makeClaims())
+    gateway.getResourceExact.mockResolvedValue(statelessHost('active'))
     rateLimiterMock.checkAndIncrement.mockResolvedValue({
       allowed: true,
       backendAvailable: true,
@@ -97,7 +112,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
       const res = await wake()
 
       expect(res.status).toBe(403)
-      expect(gateway.getResource).not.toHaveBeenCalled()
+      expect(gateway.getResourceExact).not.toHaveBeenCalled()
       expect(gateway.patchAnnotationMonotonic).not.toHaveBeenCalled()
       expect(wakeSvcMock.bumpWakeGeneration).not.toHaveBeenCalled()
       // Authz runs BEFORE the rate limiter: forbidden callers must not even
@@ -140,13 +155,12 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
 
       expect(res.status).toBe(429)
       expect(res.headers['retry-after']).toBeDefined()
-      expect(gateway.getResource).not.toHaveBeenCalled()
       expect(gateway.patchAnnotationMonotonic).not.toHaveBeenCalled()
       expect(wakeSvcMock.bumpWakeGeneration).not.toHaveBeenCalled()
     })
 
     it('keys the bucket by hostRef with the configured per-minute limit', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('active'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('active'))
 
       await wake()
 
@@ -158,19 +172,21 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
   })
 
   describe('response contract', () => {
-    it('returns 404 {status:unknown} when the Host CR is absent, without bumping', async () => {
-      gateway.getResource.mockRejectedValue(new K8sNotFoundError('hosts/chatllm not found'))
+    it('refuses an absent Host as the Host access route does, without bumping', async () => {
+      gateway.getResourceExact.mockRejectedValue(new K8sNotFoundError('hosts/chatllm not found'))
 
       const res = await wake()
 
-      expect(res.status).toBe(404)
-      expect(res.body).toEqual({ status: 'unknown' })
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'Forbidden' })
+      expect(res.headers['x-host-access-denial-reason']).toBe('host_missing')
+      expect(rateLimiterMock.checkAndIncrement).not.toHaveBeenCalled()
       expect(wakeSvcMock.bumpWakeGeneration).not.toHaveBeenCalled()
       expect(gateway.patchAnnotationMonotonic).not.toHaveBeenCalled()
     })
 
     it('returns 409 {status:not-stateless} when spec.lifecycle.stateless !== true, without bumping', async () => {
-      gateway.getResource.mockResolvedValue({
+      gateway.getResourceExact.mockResolvedValue({
         metadata: { name: HOST_REF },
         spec: { lifecycle: { stateless: false } },
         status: { lifecycle: { state: 'suspended' } },
@@ -185,7 +201,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     })
 
     it('returns 200 {status:active} for a running host without bumping or patching', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('active'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('active'))
 
       const res = await wake()
 
@@ -196,7 +212,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     })
 
     it('returns 200 {status:active} when status.lifecycle is absent, without bumping', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost())
+      gateway.getResourceExact.mockResolvedValue(statelessHost())
 
       const res = await wake()
 
@@ -206,7 +222,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     })
 
     it('returns 200 {status:active, wakeGeneration} for a draining host AND still bumps + projects', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('draining'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('draining'))
       wakeSvcMock.bumpWakeGeneration.mockResolvedValue({ generation: 7, shouldProject: true })
 
       const res = await wake()
@@ -227,7 +243,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     })
 
     it('returns 202 {status:wake-requested, wakeGeneration} for a suspended host', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('suspended'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('suspended'))
       wakeSvcMock.bumpWakeGeneration.mockResolvedValue({ generation: 3, shouldProject: true })
 
       const res = await wake()
@@ -244,7 +260,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     })
 
     it('fails loud (500) when the annotation patch fails — no silent success', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('suspended'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('suspended'))
       wakeSvcMock.bumpWakeGeneration.mockResolvedValue({ generation: 9, shouldProject: true })
       gateway.patchAnnotationMonotonic.mockRejectedValue(new Error('k8s api unavailable'))
 
@@ -254,7 +270,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
     })
 
     it('returns 404 {status:unknown} when the Host is deleted between the read and the projection patch', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('suspended'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('suspended'))
       wakeSvcMock.bumpWakeGeneration.mockResolvedValue({ generation: 4, shouldProject: true })
       gateway.patchAnnotationMonotonic.mockRejectedValue(
         new K8sNotFoundError('hosts/chatllm not found in namespace mcp-host')
@@ -262,7 +278,6 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
 
       const res = await wake()
 
-      // Same contract row as the read path: absent Host CR -> 404 unknown.
       expect(res.status).toBe(404)
       expect(res.body).toEqual({ status: 'unknown' })
     })
@@ -270,7 +285,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
 
   describe('server-side coalescence', () => {
     it('N rapid wakes produce exactly 1 annotation patch while every caller gets a valid response', async () => {
-      gateway.getResource.mockResolvedValue(statelessHost('suspended'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('suspended'))
       wakeSvcMock.bumpWakeGeneration
         .mockResolvedValueOnce({ generation: 1, shouldProject: true })
         .mockResolvedValueOnce({ generation: 2, shouldProject: false })
@@ -299,7 +314,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
       // calls — this is the assumption the derivation comment in
       // src/config.ts (guarded by config.hostWakeRateLimit.test.ts) counts
       // with.
-      gateway.getResource.mockResolvedValue(statelessHost('suspended'))
+      gateway.getResourceExact.mockResolvedValue(statelessHost('suspended'))
       wakeSvcMock.bumpWakeGeneration
         .mockResolvedValueOnce({ generation: 1, shouldProject: true })
         .mockResolvedValueOnce({ generation: 2, shouldProject: false })
@@ -331,7 +346,7 @@ describe('POST /rpc/hosts/:hostRef/wake', () => {
       // stale or clobbered by the admin facade full-replace). The handler
       // must NOT read it to compute the next value — the projected value is
       // exactly the Postgres generation.
-      gateway.getResource.mockResolvedValue({
+      gateway.getResourceExact.mockResolvedValue({
         metadata: {
           name: HOST_REF,
           annotations: { 'clerum.io/wake-requested': '999' },

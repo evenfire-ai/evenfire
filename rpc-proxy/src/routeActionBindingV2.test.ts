@@ -95,7 +95,7 @@ describe('route action v2 binding', () => {
       'x-clerum-edge-action-context': 'forged',
       'x-clerum-edge-access-path-id': `ap1_${'a'.repeat(43)}`,
     }
-    expect(runtimeHostEdgeContext(legacy)).toEqual({ teamId: legacy.auth.teamId })
+    expect(runtimeHostEdgeContext(legacy)).toEqual({})
 
     const selectedByCapability = request({
       path: '/rpc/hosts/:hostRef/messages',
@@ -389,33 +389,6 @@ describe('route action v2 binding', () => {
           params: { recipeNs: 'sandbox-recipes', recipeName: 'r1' },
         }),
         sandboxOpen
-      )
-    ).toThrow(RouteActionBindingError)
-
-    const desktopReconnect = delegation({
-      operationId: 'remote_desktop.reconnect',
-      resourceType: 'host',
-      resourceId: 'mcp-host/chatllm',
-      target: { hostRef: 'mcp-host/chatllm' },
-    })
-    expect(
-      bindRouteActionV2(
-        request({
-          path: '/desktop/:hostRef/reconnect',
-          method: 'POST',
-          params: { hostRef: 'chatllm' },
-        }),
-        desktopReconnect
-      ).target
-    ).toEqual({ hostRef: 'mcp-host/chatllm' })
-    expect(() =>
-      bindRouteActionV2(
-        request({
-          path: '/desktop/:hostRef/session',
-          method: 'POST',
-          params: { hostRef: 'chatllm' },
-        }),
-        desktopReconnect
       )
     ).toThrow(RouteActionBindingError)
   })

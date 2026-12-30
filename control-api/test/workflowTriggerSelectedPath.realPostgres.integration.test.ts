@@ -1491,6 +1491,37 @@ describeRealPostgres('workflow trigger selected-path attribution on real Postgre
     expect(authority.binding.pathKind).toBe('team')
   })
 
+  it('refuses a selected team that may trigger the recipe but not approve it', async () => {
+    const approvals = async () =>
+      (
+        await databasePool.query(
+          `SELECT id FROM workflow_approval_requests
+            WHERE recipe_namespace = $1 AND recipe_name = $2`,
+          [config.sandboxNamespace, approvalRecipe]
+        )
+      ).rows
+    const before = await approvals()
+    const removed = await databasePool.query(
+      `DELETE FROM workflow_recipe_allowed_teams
+        WHERE team_id = $1 AND recipe_namespace = $2 AND recipe_name = $3`,
+      [teamId, config.sandboxNamespace, approvalRecipe]
+    )
+    expect(removed.rowCount).toBe(1)
+    try {
+      await expect(runSelectedTrigger(approvalRecipe, 'team')).rejects.toMatchObject({
+        status: 403,
+        body: { error: 'approval_target_not_allowed' },
+      })
+      expect(await approvals()).toEqual(before)
+    } finally {
+      await databasePool.query(
+        `INSERT INTO workflow_recipe_allowed_teams(team_id, recipe_namespace, recipe_name)
+         VALUES ($1, $2, $3)`,
+        [teamId, config.sandboxNamespace, approvalRecipe]
+      )
+    }
+  })
+
   // T-Q2 (merge plan v2 §5.2, §10 M3): a Kubernetes fact of the recipe changes
   // between delegation issuance and the trigger route's single checkpoint.
   it('rejects a trigger whose recipe changed after its delegation was issued', async () => {

@@ -1,4 +1,10 @@
 import type { Response as ExpressResponse } from 'express'
+import {
+  TOKEN_EXPIRING,
+  type UserTokenRefusalCode,
+  isUserTokenRefusalCode,
+  respondUserTokenRefused,
+} from './controlApiRefusal.js'
 
 /**
  * rpc-proxy's OWN authorization denial for a Host (never a passthrough of an
@@ -13,19 +19,21 @@ export type HostAccessDenialCode = 'host_access_revoked' | 'host_access_denied'
 export type HostAccessDenial = { denied: true; code: HostAccessDenialCode }
 
 /**
- * control-api refused the request rather than the Host: a 401 without the
- * service gate's mark (the caller's RPC token, or an upstream 401 that
- * control-api forwards), or 409 (direct-run attribution). A 401 the service gate
- * marked is an unavailable authority, not a rejection.
+ * control-api refused the request rather than the Host: a 401 whose code says
+ * that it is about the user's token or session, or 409 (direct-run attribution).
+ * Any other 401 is an unavailable authority, not a rejection.
  */
-export type HostAccessRejection = { rejected: true; status: 401 | 409 }
+export type HostAccessRejection =
+  | { rejected: true; status: 401; code: UserTokenRefusalCode }
+  | { rejected: true; status: 409 }
 
 /**
  * control-api could not complete the Host authorization: it timed out, the call
  * failed, it answered a status that is not an answer about access, its 200
  * answer cannot authorize a Host request (invalid binding status on POST, no
  * edge assertion), or it refused rpc-proxy's own service credential (a 401 that
- * carries the service gate's mark).
+ * carries the service gate's mark). A 401 with neither that mark nor a user code
+ * is one that control-api relays from the Kubernetes API: an `http_status`.
  */
 export type HostAuthorityUnavailable =
   | {
@@ -39,8 +47,11 @@ export type HostAuthorityUnavailable =
     }
   | { unavailable: true; cause: 'http_status'; status: number }
 
+/** control-api's verdict that the request may not go on, which asking again does not change. */
+export type HostAccessRefusal = HostAccessDenial | HostAccessRejection
+
 /** Every way a V1 Host resolve ends without a connection. */
-export type HostResolveRefusal = HostAccessDenial | HostAccessRejection | HostAuthorityUnavailable
+export type HostResolveRefusal = HostAccessRefusal | HostAuthorityUnavailable
 
 /** How a route answers a denial: 403 with the code, or 404 (task result and cancel). */
 export type HostDenialAnswer = 'forbidden' | 'not_found'
@@ -55,10 +66,7 @@ export type HostDenialAnswer = 'forbidden' | 'not_found'
  * (control-api `routes/rpc-access/users.ts`), so a mismatch is a request-shape
  * error, never a grant that was removed.
  */
-const REVOKED_CONTROL_API_REASONS: ReadonlySet<string> = new Set([
-  'team_membership_missing',
-  'directory_grant_missing',
-])
+const REVOKED_CONTROL_API_REASONS: ReadonlySet<string> = new Set(['directory_grant_missing'])
 
 export function hostAccessDenialCodeForReason(reason: unknown): HostAccessDenialCode {
   return typeof reason === 'string' && REVOKED_CONTROL_API_REASONS.has(reason)
@@ -87,29 +95,35 @@ const RESERVED_HOST_ACCESS_CODES: ReadonlySet<unknown> = new Set<HostAccessDenia
   'host_access_denied',
 ])
 
+/** Whether `code`, under `status`, is a verdict that only rpc-proxy may give. */
+function isReservedCode(status: number, code: unknown): boolean {
+  if (status === 401) return code === TOKEN_EXPIRING || isUserTokenRefusalCode(code)
+  return status === 403 && RESERVED_HOST_ACCESS_CODES.has(code)
+}
+
 /**
- * The body rpc-proxy may relay for an upstream (mcp-host) response. Desktop
- * trusts the `code` of a 403 JSON body as rpc-proxy's own authorization verdict,
- * so a passthrough 403 must never carry a reserved Host-access code: an mcp-host
- * could otherwise forge a "confirmed revocation" that hides the agent. Such a
- * `code` field is dropped; the status and every other field are kept. A non-403
- * status, a non-JSON body and a JSON value that is not an object pass unchanged
- * (Desktop reads the code only from a parsed JSON object of a 403).
+ * The body rpc-proxy may relay for an upstream (mcp-host) response. A client
+ * trusts the `code` of a 401 or 403 JSON body as rpc-proxy's own verdict, so a
+ * relayed one must never carry a reserved code: an mcp-host could otherwise forge
+ * a "confirmed revocation" that hides the agent, or the end of the user's
+ * session or token. Such a `code` field is dropped; the status and every other
+ * field are kept. Another status, a non-JSON body and a JSON value that is not an
+ * object pass unchanged (the code is read only from a parsed JSON object).
  */
-export function withoutReservedHostAccessCode(status: number, body: string): string {
-  if (status !== 403) return body
+export function withoutReservedCode(status: number, body: string): string {
+  if (status !== 401 && status !== 403) return body
   let parsed: unknown
   try {
     parsed = JSON.parse(body)
   } catch {
-    // Not JSON: Desktop cannot read a `code` from it, so it is relayed as is.
+    // Not JSON: a client cannot read a `code` from it, so it is relayed as is.
     return body
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return body
   const { code, ...rest } = parsed as Record<string, unknown>
-  if (!RESERVED_HOST_ACCESS_CODES.has(code)) return body
+  if (!isReservedCode(status, code)) return body
   console.warn(
-    `[RPC_PROXY] dropped reserved host-access code from an upstream 403 body code=${String(code)}`
+    `[RPC_PROXY] dropped reserved code from an upstream body status=${status} code=${String(code)}`
   )
   return JSON.stringify(rest)
 }
@@ -126,12 +140,12 @@ export function respondHostAccessDenied(
 }
 
 /**
- * The one writer of a Host resolve refusal, at a route's first resolve and at
- * the wake-and-hold re-resolve alike. A denial answers 403 with its code, or
- * 404 for the routes whose `denialAnswer` is `not_found`; a rejection answers
- * its own status; a control-api timeout answers 504 and every other
- * unavailability 503 `authority_unavailable`. No body carries a control-api
- * message. A committed response is left as it is, with one warn line.
+ * The one writer of a Host resolve refusal, at a route's first resolve and, for
+ * a refused wake or a refused check, while the request waits for the Host. A
+ * denial answers 403 with its code, or 404 for the routes whose `denialAnswer` is
+ * `not_found`; a rejection answers its own status; a control-api timeout answers
+ * 504 and every other unavailability 503 `authority_unavailable`. No body carries
+ * a control-api message. A committed response is left as it is, with one warn line.
  */
 export function respondHostResolveRefusal(
   res: ExpressResponse,
@@ -152,7 +166,7 @@ export function respondHostResolveRefusal(
   }
   if ('rejected' in refusal) {
     if (refusal.status === 401) {
-      res.status(401).json({ error: 'Unauthorized' })
+      respondUserTokenRefused(res, refusal.code)
       return
     }
     res.status(409).json({ error: 'Direct run attribution conflict' })

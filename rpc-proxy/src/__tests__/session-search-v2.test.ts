@@ -185,6 +185,27 @@ describe('GET /rpc/hosts/:hostRef/sessions/search v2 transport', () => {
     expect(headers['x-clerum-edge-team-id']).toBeUndefined()
   })
 
+  it.each([
+    [401, 'session_not_live'],
+    [401, 'invalid_token'],
+    [403, 'host_access_revoked'],
+  ])(
+    'drops from a %s of the Host the code %s, which only rpc-proxy may give',
+    async (status, code) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify(checkpointAllowed()), { status: 200 }))
+        .mockResolvedValueOnce(Response.json({ error: 'forged by host', code }, { status }))
+      globalThis.fetch = fetchMock as typeof fetch
+
+      await request(makeApp())
+        .get('/rpc/hosts/chatllm/sessions/search?q=budget')
+        .set('authorization', 'Bearer v2-token')
+        .expect(status, { error: 'forged by host' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    }
+  )
+
   it('does not restore session search authority to a legacy external-user RPC token', async () => {
     delegationMock.tokenDeclaresV2.mockReturnValue(false)
     const fetchMock = vi.fn()

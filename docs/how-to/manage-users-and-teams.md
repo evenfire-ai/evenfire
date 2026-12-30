@@ -60,7 +60,15 @@ the channels that are open to everyone: see
 
 An operator is not the only one who gives these roles. Any signed-in member can
 create a team through the API (`POST /api/v1/team` of external-rest-api) and is
-the `admin` of that team.
+the `admin` of that team. The answer is the team only: the member keeps the
+session they had.
+
+Members can also administer their teams through that API, under
+`/api/v1/teams/:teamId`: read and rename the team, invite, change a role, remove
+a member, and search its directory. The path names the team, and the role they
+hold in it at that moment decides, whatever team their session is of. The
+endpoints are listed in the
+[external-rest-api README](../../external-rest-api/README.md#key-endpoints).
 
 Control admins are not limited by team roles. Every change you make in the
 Control UI goes through the control-admin API, whatever team role the target

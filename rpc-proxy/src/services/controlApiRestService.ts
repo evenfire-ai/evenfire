@@ -2,8 +2,10 @@ import { createMessageRetryHostWakeRequest } from '@clerum/action-context-contra
 import { type AuthorizedActionV2, actionAuthorityCheckpointRequest } from '../actionAuthorityV2.js'
 import { config } from '../config.js'
 import { ResolvedServerConnection } from '../types.js'
+import { type UserTokenRefusalCode, userTokenRefusalCode } from './controlApiRefusal.js'
 import {
   type HostAccessDenialCode,
+  type HostAccessRefusal,
   type HostResolveRefusal,
   hostAccessDenialCodeForReason,
   hostAccessDenied,
@@ -32,8 +34,9 @@ export type ResolvedHostConnection = ResolvedServerConnection & { edgeAssertion:
 
 /**
  * control-api (`middleware/internalServiceAuth.ts`) sets this header with this
- * value on every refusal of its internal service gate, beside the same
- * `401 {"error":"Unauthorized"}` a refused RPC access token gets. The services
+ * value on every refusal of its internal service gate, a 401 whose body has no
+ * `code`. It only names the cause for the log: what makes a 401 be about the user
+ * is the code of the body. The services
  * share no module; `host-access-denial.cross-service.test.ts` compares both
  * copies.
  */
@@ -59,8 +62,8 @@ function controlApiBaseUrl(): string {
 // into a `timeout` refusal (504), and for the other clients here the app error
 // handler maps it to a 504 via isUpstreamTimeoutError — never a silent 500 or an
 // unbounded wait.
-function upstreamAbortSignal(): AbortSignal {
-  return AbortSignal.timeout(config.upstreamTimeoutMs)
+function upstreamAbortSignal(timeoutMs = config.upstreamTimeoutMs): AbortSignal {
+  return AbortSignal.timeout(timeoutMs)
 }
 
 export type DirectRunBindingRequest = {
@@ -75,7 +78,11 @@ export type DirectRunBindingRequest = {
 // never trigger a token refresh and the panel would stay broken. Carrying the
 // status lets the route map 401/403 to a real status the client can act on.
 export class ControlApiConnectorsRejectedError extends Error {
-  constructor(readonly status: 401 | 403) {
+  constructor(
+    readonly status: 401 | 403,
+    /** Only for a 401 about the user's token. */
+    readonly code: UserTokenRefusalCode | null = null
+  ) {
     super(`Control API rejected connectors read (${status})`)
     this.name = 'ControlApiConnectorsRejectedError'
   }
@@ -203,9 +210,10 @@ export async function fetchUserConnectorsFromControlApi(
     }
   )
 
-  if (response.status === 401 || response.status === 403) {
-    throw new ControlApiConnectorsRejectedError(response.status)
+  if (response.status === 401) {
+    throw new ControlApiConnectorsRejectedError(401, await readUserTokenRefusalCode(response))
   }
+  if (response.status === 403) throw new ControlApiConnectorsRejectedError(403)
   if (!response.ok) {
     throw new Error(`Control API MCP connectors lookup failed (${response.status})`)
   }
@@ -226,6 +234,8 @@ export async function fetchHostConnectionFromControlApi(
   rpcAccessToken: string,
   options: {
     directRunBinding?: DirectRunBindingRequest
+    /** Bounds the whole answer, body included. Defaults to the upstream timeout. */
+    timeoutMs?: number
     fetchImpl?: typeof fetch
   } = {}
 ): Promise<ResolvedHostConnection | HostResolveRefusal> {
@@ -242,7 +252,7 @@ export async function fetchHostConnectionFromControlApi(
         ...(directRunBinding ? { 'content-type': 'application/json' } : {}),
       },
       ...(directRunBinding ? { body: JSON.stringify(directRunBinding) } : {}),
-      signal: upstreamAbortSignal(),
+      signal: upstreamAbortSignal(options.timeoutMs),
     }
   )
 
@@ -255,15 +265,13 @@ export async function fetchHostConnectionFromControlApi(
     return hostAccessDenied('host_access_denied')
   }
   if (status === 401) {
-    // control-api marks a refusal of rpc-proxy's own service credential; every
-    // other 401 refuses the caller (its RPC token) or is an upstream 401 that
-    // control-api forwards. Only the exact value counts as the mark.
-    const refusal = response.headers.get(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER)
-    await drainBody(response)
-    if (refusal === INTERNAL_SERVICE_CREDENTIAL_REJECTED) {
-      return { unavailable: true, cause: 'service_credential_rejected' }
-    }
-    return { rejected: true, status }
+    const code = await readUserTokenRefusalCode(response)
+    if (code) return { rejected: true, status, code }
+    // The mark only names the cause in the log: only its exact value counts.
+    return response.headers.get(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER) ===
+      INTERNAL_SERVICE_CREDENTIAL_REJECTED
+      ? { unavailable: true, cause: 'service_credential_rejected' }
+      : { unavailable: true, cause: 'http_status', status }
   }
   if (status === 409) {
     await drainBody(response)
@@ -312,10 +320,16 @@ export async function fetchHostConnectionFromControlApi(
  * Discriminated view of the control-api wake endpoint contract (Stage 4.1):
  *   200 {status:'active'[, wakeGeneration]}  running or drain-cancelled
  *   202 {status:'wake-requested', ...}       wake recorded, pod not up yet
- *   404 {status:'unknown'}                   Host CR absent
+ *   404 {status:'unknown'}                   Host CR deleted during the wake
  *   409 {status:'not-stateless'}             lifecycle kill-switch off
  *   429 {error, retryAfterSeconds}           per-host wake rate limit
- *   401/403                                  rpc access token rejected
+ *   401 with a code, 403 with a reason       what the Host access route answers:
+ *                                            token, session, access, Host disabled
+ *                                            or absent
+ *   401 without a code, 403 without a reason not about the user: a refused service
+ *                                            credential, or a refusal of the
+ *                                            Kubernetes API that control-api relays
+ * For V1, the 404 is the same refusal as an absent Host on the access route.
  * V2: 404/409 carry either an authority answer
  * (`{status: 'not_found'|'access_path_stale', code}`) or the wake answer
  * (`{status: 'unknown'|'not-stateless'}`); the body decides.
@@ -326,8 +340,11 @@ export type HostWakeApiResponse =
   | { kind: 'not-stateless' }
   | { kind: 'unknown' }
   | { kind: 'rate-limited'; retryAfterSeconds: number }
-  | { kind: 'auth'; status: number }
+  | { kind: 'refused'; refusal: HostAccessRefusal }
+  | { kind: 'service-unauthorized' }
   | { kind: 'authority'; status: 400 | 403 | 404 | 409 | 503; code: string }
+
+const HOST_ACCESS_DENIAL_REASON_HEADER = 'x-host-access-denial-reason'
 
 /**
  * control-api reports the denial reason in the `x-host-access-denial-reason`
@@ -336,9 +353,18 @@ export type HostWakeApiResponse =
  * unreadable reason can never prove the access was removed.
  */
 async function readHostAccessDenialCode(response: Response): Promise<HostAccessDenialCode> {
-  const reason = response.headers.get('x-host-access-denial-reason')
+  const reason = response.headers.get(HOST_ACCESS_DENIAL_REASON_HEADER)
   await drainBody(response)
   return hostAccessDenialCodeForReason(reason)
+}
+
+async function readUserTokenRefusalCode(response: Response): Promise<UserTokenRefusalCode | null> {
+  try {
+    return userTokenRefusalCode(await response.text())
+  } catch {
+    // Without its body, nothing says that this 401 is about the user.
+    return null
+  }
 }
 
 async function drainBody(response: Response): Promise<void> {
@@ -429,13 +455,22 @@ export async function requestHostWakeFromControlApi(
     }
   }
 
-  if (response.status === 401 || response.status === 403) {
-    await drainBody(response)
-    return { kind: 'auth', status: response.status }
+  if (response.status === 401) {
+    const code = await readUserTokenRefusalCode(response)
+    return code
+      ? { kind: 'refused', refusal: { rejected: true, status: 401, code } }
+      : { kind: 'service-unauthorized' }
+  }
+  if (response.status === 403) {
+    if (!response.headers.has(HOST_ACCESS_DENIAL_REASON_HEADER)) {
+      await drainBody(response)
+      return { kind: 'service-unauthorized' }
+    }
+    return { kind: 'refused', refusal: hostAccessDenied(await readHostAccessDenialCode(response)) }
   }
   if (response.status === 404) {
     await drainBody(response)
-    return { kind: 'unknown' }
+    return { kind: 'refused', refusal: hostAccessDenied('host_access_denied') }
   }
   if (response.status === 409) {
     await drainBody(response)

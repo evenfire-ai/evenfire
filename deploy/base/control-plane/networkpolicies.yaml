@@ -570,12 +570,6 @@ spec:
       podSelector:
         matchLabels:
           app: mcp-proxy
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: rpc-proxy
-      podSelector:
-        matchLabels:
-          app: rpc-proxy
     ports:
     - port: 8081
       protocol: TCP

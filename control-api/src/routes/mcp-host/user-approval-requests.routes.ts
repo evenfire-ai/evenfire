@@ -8,6 +8,7 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
+import { isApprovalCandidate, resolveWorkflowAccess } from '../../services/access/workflowAccess.js'
 import type { CommunicationChannelAccessRefusal } from '../../services/communicationChannelAccess.js'
 import {
   createCommunicationChannelOwnerCache,
@@ -823,19 +824,42 @@ export function createUserApprovalRequestsRoutes(
             }
           }
 
+          // Asked last, right before the request is created, so every refusal
+          // above keeps its own answer.
+          const requesterUserId = parseWorkflowTriggerIntent(payload)?.requesterUserId
+          const refuseTargetOfRequester = async (): Promise<boolean> => {
+            if (!requesterUserId) return false
+            const access = await resolveWorkflowAccess(pool, requesterUserId, {
+              namespace: approvalRecipe.recipeNamespace,
+              name: approvalRecipe.recipeName,
+            })
+            const target = targetUserId ? { userId: targetUserId } : { teamId: targetTeamId! }
+            if (isApprovalCandidate(requesterUserId, access, target)) return false
+            req.log?.info(
+              {
+                event: 'auth_denied',
+                reason: 'target_not_candidate_of_requester',
+                route: 'user_approval_requests_request',
+              },
+              'auth denied'
+            )
+            res.status(403).json({ error: 'Target not authorized to trigger this recipe' })
+            return true
+          }
+
           if (workflowTriggerApprovalForCaller && parsedRunIntent.body) {
             const callerKey = getMcpHostCallerKey(auth)
-            const triggerIntent = parseWorkflowTriggerIntent(payload)
             const runIntent = await validateMcpHostWorkflowTriggerApprovalRunIntent({
               gateway,
               recipeNamespace: approvalRecipe.recipeNamespace,
               recipeName: approvalRecipe.recipeName,
               callerKey,
               body: parsedRunIntent.body,
-              requesterUserId: triggerIntent?.requesterUserId,
+              requesterUserId,
               targetUserId,
               targetTeamId,
             })
+            if (await refuseTargetOfRequester()) return
             const result = await createWorkflowTriggerApprovalRequest({
               recipeNamespace: approvalRecipe.recipeNamespace,
               recipeName: approvalRecipe.recipeName,
@@ -885,6 +909,8 @@ export function createUserApprovalRequestsRoutes(
               expiresAt: result.expiresAt,
             })
           }
+
+          if (await refuseTargetOfRequester()) return
 
           let result: Awaited<ReturnType<typeof createApprovalRequest>>
           try {

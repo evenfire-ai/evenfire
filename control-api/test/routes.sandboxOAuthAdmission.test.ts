@@ -3,6 +3,7 @@ import request from 'supertest'
 import { canonicalResourceIdentity, hashActionTarget } from '@clerum/action-context-contracts'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const effects = vi.hoisted(() => ({
@@ -10,6 +11,13 @@ const effects = vi.hoisted(() => ({
   getAccessTokenReactive: vi.fn(),
 }))
 
+const LEGACY_USER = '10000000-0000-4000-8000-000000000001'
+const V2_USER = '20000000-0000-4000-8000-000000000002'
+const databaseQuery = vi.hoisted(() => vi.fn())
+vi.mock('../src/db.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/db.js')>()),
+  pool: { query: databaseQuery },
+}))
 vi.mock('../src/oauth/store.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/oauth/store.js')>()),
   deleteOAuthGrant: effects.deleteOAuthGrant,
@@ -124,6 +132,14 @@ function internal(requestBuilder: request.Test): request.Test {
 
 describe('Sandbox OAuth binding validation', () => {
   beforeEach(() => {
+    databaseQuery.mockImplementation(async (_sql: string, values: unknown[]) =>
+      workflowAccessQueryResult(
+        workflowMemberState(String(values[0]), {
+          direct: [{ namespace: config.sandboxNamespace, name: 'crm' }],
+        }),
+        values
+      )
+    )
     effects.deleteOAuthGrant.mockReset()
     effects.deleteOAuthGrant.mockResolvedValue(undefined)
     effects.getAccessTokenReactive.mockReset()
@@ -178,20 +194,20 @@ describe('Sandbox OAuth binding validation', () => {
 
   it('preserves valid legacy and exact-target v2 token vending', async () => {
     const { instance } = app()
-    await internal(request(instance).post(TOKEN_URL)).send(body('legacy-user')).expect(200)
+    await internal(request(instance).post(TOKEN_URL)).send(body(LEGACY_USER)).expect(200)
     await internal(request(instance).post(TOKEN_URL))
       .set(
         'x-clerum-edge-action-context',
-        v2ContextHeader({ operationId: 'sandbox.oauth.vend', userId: 'v2-user' })
+        v2ContextHeader({ operationId: 'sandbox.oauth.vend', userId: V2_USER })
       )
-      .send(body('v2-user'))
+      .send(body(V2_USER))
       .expect(200)
     await internal(request(instance).delete(GRANT_URL))
       .set(
         'x-clerum-edge-action-context',
-        v2ContextHeader({ operationId: 'sandbox.oauth.disconnect', userId: 'v2-user' })
+        v2ContextHeader({ operationId: 'sandbox.oauth.disconnect', userId: V2_USER })
       )
-      .send(body('v2-user'))
+      .send(body(V2_USER))
       .expect(204)
 
     expect(effects.getAccessTokenReactive).toHaveBeenCalledTimes(2)
@@ -203,14 +219,14 @@ describe('Sandbox OAuth binding validation', () => {
     seedAuthorizeUrlSecret(gateway)
 
     await internal(request(instance).post(AUTHORIZE_URL))
-      .send(authorizeUrlBody('legacy-user'))
+      .send(authorizeUrlBody(LEGACY_USER))
       .expect(200)
     await internal(request(instance).post(AUTHORIZE_URL))
       .set(
         'x-clerum-edge-action-context',
-        v2ContextHeader({ operationId: 'sandbox.oauth.vend', userId: 'v2-user' })
+        v2ContextHeader({ operationId: 'sandbox.oauth.vend', userId: V2_USER })
       )
-      .send(authorizeUrlBody('v2-user'))
+      .send(authorizeUrlBody(V2_USER))
       .expect(200)
   })
 })

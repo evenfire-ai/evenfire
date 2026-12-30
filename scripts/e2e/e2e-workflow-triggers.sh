@@ -10,7 +10,7 @@
 # Cases (10):
 #   1. CRD install with spec.triggers[]   : kubectl apply accepted
 #   2. POST /trigger end-to-end           : curl -> gateway -> control-api -> workflow_runs row
-#      Phase 0 subcases                   : typed intent, team trigger grants, wrong-team denial
+#      Phase 0 subcases                   : typed intent, grants of any team of the user, wrong target team denial
 #   3. Gateway routing                    : NGINX proxy passes /trigger correctly
 #   4. Scheduled trigger registers row    : recipe with cron -> SELECT from workflow_schedules
 #   5. DB schedule worker fires run       : next_fire_at <= now() -> new workflow_runs row
@@ -764,31 +764,38 @@ pass "Case 2e.7: team recipe mcpHost tokens issued"
 
 IDEMPO_KEY_2E_DIRECT="e2e-trigger-case2e-direct-$(uuid)"
 http_request POST "${EXT_URL}/api/v1/workflows/${RECIPE_NS}/${RECIPE_TEAM_NAME}/trigger" \
-  '{"inputs":{"contract":"direct-user-session-team-grant"}}' \
+  '{"inputs":{"contract":"user-session-team-grant"}}' \
   "$(authz_header "$USER_A_TEAM_GRANT_SESSION")" "Idempotency-Key: $IDEMPO_KEY_2E_DIRECT"
 if [[ "$HTTP_STATUS" == "201" ]]; then
   RUN_ID_2E_DIRECT=$(json_field "$HTTP_BODY" "o.id")
   [[ -n "$RUN_ID_2E_DIRECT" ]] || fail "Case 2e.8: direct team-grant trigger response missing id: $HTTP_BODY"
-  DIRECT_TEAM_RUN_COUNT=$(pg_psql "SELECT COUNT(*) FROM workflow_runs WHERE run_id='${RUN_ID_2E_DIRECT}' AND recipe_namespace='${RECIPE_NS}' AND recipe_name='${RECIPE_TEAM_NAME}' AND actor_type='user' AND team_id='${TEAM_GRANT_ID}';" 2>/dev/null | tr -d ' \n' || echo "0")
+  DIRECT_TEAM_RUN_COUNT=$(pg_psql "SELECT COUNT(*) FROM workflow_runs WHERE run_id='${RUN_ID_2E_DIRECT}' AND recipe_namespace='${RECIPE_NS}' AND recipe_name='${RECIPE_TEAM_NAME}' AND actor_type='user' AND team_id IS NULL AND usage_team_id IS NULL;" 2>/dev/null | tr -d ' \n' || echo "0")
   if [[ "$DIRECT_TEAM_RUN_COUNT" == "1" ]]; then
-    pass "Case 2e.8: direct-user-session Team B grant created a user run with Team B context"
+    pass "Case 2e.8: a session of Team B with its grant created a user run that carries no team"
   else
-    fail "Case 2e.8: expected direct team run ${RUN_ID_2E_DIRECT} to carry Team B context"
+    fail "Case 2e.8: expected direct team-grant run ${RUN_ID_2E_DIRECT} to carry no team"
   fi
 else
-  fail "Case 2e.8: direct-user-session Team B trigger expected HTTP 201, got $HTTP_STATUS: $HTTP_BODY"
+  fail "Case 2e.8: trigger from a session of Team B expected HTTP 201, got $HTTP_STATUS: $HTTP_BODY"
 fi
 
-IDEMPO_KEY_2E_WRONG_SESSION="e2e-trigger-case2e-wrong-session-$(uuid)"
+IDEMPO_KEY_2E_OTHER_SESSION="e2e-trigger-case2e-other-session-$(uuid)"
 http_request POST "${EXT_URL}/api/v1/workflows/${RECIPE_NS}/${RECIPE_TEAM_NAME}/trigger" \
-  '{"inputs":{"contract":"wrong-team-session-denied"}}' \
-  "$(authz_header "$USER_A_TOKEN")" "Idempotency-Key: $IDEMPO_KEY_2E_WRONG_SESSION"
-if [[ "$HTTP_STATUS" == "403" ]]; then
-  pass "Case 2e.9: direct-user-session Team A cannot use Team B trigger grant"
+  '{"inputs":{"contract":"other-team-session-allowed"}}' \
+  "$(authz_header "$USER_A_TOKEN")" "Idempotency-Key: $IDEMPO_KEY_2E_OTHER_SESSION"
+if [[ "$HTTP_STATUS" == "201" ]]; then
+  pass "Case 2e.9: a session of Team A uses the trigger grant of Team B, which the user also belongs to"
 else
-  fail "Case 2e.9: expected HTTP 403 for wrong session team, got $HTTP_STATUS: $HTTP_BODY"
+  fail "Case 2e.9: expected HTTP 201 from a session of another team of the user, got $HTTP_STATUS: $HTTP_BODY"
 fi
-assert_no_run_for_idempotency_key "$RECIPE_TEAM_NAME" "$IDEMPO_KEY_2E_WRONG_SESSION" "Case 2e.10"
+RUN_ID_2E_OTHER_SESSION=$(json_field "$HTTP_BODY" "o.id")
+[[ -n "$RUN_ID_2E_OTHER_SESSION" ]] || fail "Case 2e.10: trigger response missing id: $HTTP_BODY"
+OTHER_SESSION_RUN_COUNT=$(pg_psql "SELECT COUNT(*) FROM workflow_runs WHERE run_id='${RUN_ID_2E_OTHER_SESSION}' AND recipe_namespace='${RECIPE_NS}' AND recipe_name='${RECIPE_TEAM_NAME}' AND idempotency_key='${IDEMPO_KEY_2E_OTHER_SESSION}' AND actor_type='user' AND team_id IS NULL AND usage_team_id IS NULL;" 2>/dev/null | tr -d ' \n' || echo "0")
+if [[ "$OTHER_SESSION_RUN_COUNT" == "1" ]]; then
+  pass "Case 2e.10: that run carries no team"
+else
+  fail "Case 2e.10: expected run ${RUN_ID_2E_OTHER_SESSION} to exist without a team"
+fi
 
 IDEMPO_KEY_2E_TEAM="e2e-trigger-case2e-team-$(uuid)"
 APPROVAL_ID_2E_TEAM=$(create_approved_team_runtime_approval "$RECIPE_TEAM_NAME" "$TEAM_GRANT_ID" "$USER_A_TEAM_GRANT_SESSION" "$IDEMPO_KEY_2E_TEAM" "$TEAM_ACCESS_SESSION")

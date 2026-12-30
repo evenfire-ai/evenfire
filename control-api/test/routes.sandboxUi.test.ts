@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
+import {
+  type WorkflowAccessState,
+  workflowAccessQueryResult,
+  workflowMemberState,
+} from './fixtures/workflowAccessModel.js'
 import { MockGateway } from './mockGateway.js'
 
 const mockPoolQuery = vi.fn()
@@ -12,6 +17,15 @@ vi.mock('../src/db.js', () => ({
 }))
 
 const RPC_PROXY_TOKEN = 'dev-rpc-proxy-token'
+const USER_ID = '5b0f0c52-6a0e-4a7e-8a54-0d2f3c9b1e01'
+const TEAM_ID = '11111111-2222-4333-8444-555555555555'
+const OTHER_TEAM_ID = '11111111-2222-4333-8444-666666666666'
+const recipeRef = (name: string) => ({ namespace: config.sandboxNamespace, name })
+const databaseHolds = (state: WorkflowAccessState) =>
+  mockPoolQuery.mockImplementation(async (_sql: string, values: unknown) =>
+    workflowAccessQueryResult(state, values)
+  )
+
 const URL = (ns: string, name: string, forUser?: string, forTeam?: string) => {
   const params = new URLSearchParams()
   if (forUser) params.set('forUser', forUser)
@@ -247,7 +261,7 @@ describe('GET /api/v1/internal/sandbox-ui/registry/:ns/:name', () => {
       status: { phase: 'active' },
     })
     const app = createApp(gateway as never)
-    await authed(app, config.sandboxNamespace, 'r1', 'u1').expect(422)
+    await authed(app, config.sandboxNamespace, 'r1', USER_ID).expect(422)
     expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 
@@ -324,7 +338,7 @@ describe('GET /api/v1/internal/sandbox-ui/registry/:ns/:name', () => {
     })
     seedReadyEndpoints(gateway, 'web', 0)
     const app = createApp(gateway as never)
-    await authed(app, config.sandboxNamespace, 'r1', 'u1').expect(409)
+    await authed(app, config.sandboxNamespace, 'r1', USER_ID).expect(409)
     expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 
@@ -344,34 +358,31 @@ describe('GET /api/v1/internal/sandbox-ui/registry/:ns/:name', () => {
     return g
   }
 
-  it('returns 200 when forUser is in user_workflow_triggers', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }], rowCount: 1 })
+  it.each([
+    ['directly', { direct: [recipeRef('r1')] }],
+    ['through a team', { teams: { [TEAM_ID]: [recipeRef('r1')] } }],
+  ])('returns 200 when forUser reaches the recipe %s', async (_label, grants) => {
+    databaseHolds(workflowMemberState(USER_ID, grants))
     const app = createApp((await activeUiRecipe()) as never)
-    await authed(app, config.sandboxNamespace, 'r1', 'u1').expect(200)
-    // Confirm the ACL query ran with the right binding
+    await authed(app, config.sandboxNamespace, 'r1', USER_ID).expect(200)
     expect(mockPoolQuery).toHaveBeenCalledTimes(1)
-    const [, params] = mockPoolQuery.mock.calls[0] as [string, unknown[]]
-    expect(params).toEqual(['u1', config.sandboxNamespace, 'r1'])
   })
 
-  it('returns 200 when forUser has an active current-team workflow trigger grant', async () => {
-    mockPoolQuery
-      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
-      .mockResolvedValueOnce({ rows: [{ '?column?': 1 }], rowCount: 1 })
+  it.each([OTHER_TEAM_ID, 'team-1'])('ignores forTeam (%s)', async forTeam => {
+    databaseHolds(
+      workflowMemberState(USER_ID, {
+        teams: { [OTHER_TEAM_ID]: [recipeRef('r2')], [TEAM_ID]: [recipeRef('r1')] },
+      })
+    )
     const app = createApp((await activeUiRecipe()) as never)
-    await authed(app, config.sandboxNamespace, 'r1', 'u1', 'team-1').expect(200)
-
-    expect(mockPoolQuery).toHaveBeenCalledTimes(2)
-    const [teamSql, teamParams] = mockPoolQuery.mock.calls[1] as [string, unknown[]]
-    expect(String(teamSql)).toContain('JOIN team_workflow_triggers')
-    expect(teamParams).toEqual(['u1', 'team-1', config.sandboxNamespace, 'r1'])
+    await authed(app, config.sandboxNamespace, 'r1', USER_ID, forTeam).expect(200)
   })
 
-  it('returns 403 when forUser is NOT in user_workflow_triggers', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+  it.each([USER_ID, 'u-stranger'])('returns 403 when forUser has no access (%s)', async forUser => {
+    databaseHolds(workflowMemberState(USER_ID, { direct: [recipeRef('r2')] }))
     const app = createApp((await activeUiRecipe()) as never)
-    const res = await authed(app, config.sandboxNamespace, 'r1', 'u-stranger').expect(403)
-    expect(res.body).toEqual({ error: 'recipe_acl_denied' })
+    const res = await authed(app, config.sandboxNamespace, 'r1', forUser).expect(403)
+    expect(res.body).toEqual({ error: 'recipe_acl_denied', code: 'recipe_acl_denied' })
   })
 
   it('does NOT touch the DB when forUser is omitted', async () => {
@@ -383,7 +394,7 @@ describe('GET /api/v1/internal/sandbox-ui/registry/:ns/:name', () => {
   it('keeps 404/409 ahead of the ACL check (presence of recipe is the privileged signal)', async () => {
     // No recipe seeded — 404 should fire before the ACL query runs.
     const app = createApp(new MockGateway() as never)
-    await authed(app, config.sandboxNamespace, 'missing', 'u1').expect(404)
+    await authed(app, config.sandboxNamespace, 'missing', USER_ID).expect(404)
     expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 })
@@ -391,8 +402,6 @@ describe('GET /api/v1/internal/sandbox-ui/registry/:ns/:name', () => {
 // ─── /apps discovery endpoint ──────────────────────────────────────
 
 describe('GET /api/v1/internal/sandbox-ui/apps', () => {
-  const VALID_TEAM_ID = '11111111-2222-4333-8444-555555555555'
-
   const URL_APPS = (forUser?: string, forTeam?: string) => {
     const params = new URLSearchParams()
     if (forUser) params.set('forUser', forUser)
@@ -445,13 +454,13 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
 
   it('rejects unauthenticated requests with 401', async () => {
     const app = createApp(new MockGateway() as never)
-    await request(app).get(URL_APPS('u1')).expect(401)
+    await request(app).get(URL_APPS(USER_ID)).expect(401)
   })
 
   it('rejects callers other than rpc-proxy with 401', async () => {
     const app = createApp(new MockGateway() as never)
     await request(app)
-      .get(URL_APPS('u1'))
+      .get(URL_APPS(USER_ID))
       .set('Authorization', 'Bearer dev-external-rest-api-token')
       .set('x-service-token', 'external-rest-api')
       .expect(401)
@@ -463,97 +472,43 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
     expect(res.body.error).toBe('forUser_required')
   })
 
-  it('returns 400 when forTeam is not a UUID', async () => {
-    const app = createApp(new MockGateway() as never)
-    const res = await authedApps(app, 'u1', 'not-a-uuid').expect(400)
-    expect(res.body.error).toBe('forTeam_invalid')
-    expect(mockPoolQuery).not.toHaveBeenCalled()
-  })
-
   it('returns an empty list when no UI-bearing recipes exist', async () => {
     const app = createApp(new MockGateway() as never)
-    const res = await authedApps(app, 'u1').expect(200)
+    const res = await authedApps(app, USER_ID).expect(200)
     expect(res.body).toEqual({ apps: [] })
     // DB should NOT have been queried — short-circuit on empty UI-bearing set
     expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 
-  it('intersects the UI-bearing set with the user allowlist (DB join)', async () => {
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [{ recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-1' }],
-      rowCount: 1,
-    })
-    const g = new MockGateway()
-    await seedSet(g)
-    const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
-    expect(res.body.apps).toHaveLength(1)
-    expect(res.body.apps[0].appRef).toBe(`${config.sandboxNamespace}/r-ui-1`)
-
-    // DB query received the (ns, name) pairs of UI-bearing recipes only —
-    // r-no-ui should NOT appear in the param list.
-    const [sql, params] = mockPoolQuery.mock.calls[0] as [string, unknown[]]
-    expect(String(sql)).toContain('team_workflow_triggers')
-    expect(params[0]).toBe('u1')
-    expect(params[1]).toBeNull()
-    expect(params[3]).toEqual(['r-ui-1', 'r-ui-2'])
-  })
-
-  it('intersects the UI-bearing set with active current-team trigger grants', async () => {
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [{ recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-2' }],
-      rowCount: 1,
-    })
-    const g = new MockGateway()
-    await seedSet(g)
-    const app = createApp(g as never)
-    const res = await authedApps(app, 'u1', VALID_TEAM_ID).expect(200)
-    expect(res.body.apps).toHaveLength(1)
-    expect(res.body.apps[0].appRef).toBe(`${config.sandboxNamespace}/r-ui-2`)
-
-    const [sql, params] = mockPoolQuery.mock.calls[0] as [string, unknown[]]
-    expect(String(sql)).toContain('team_workflow_triggers')
-    expect(String(sql)).toContain('$2::uuid IS NOT NULL')
-    expect(String(sql)).toContain('tm.team_id = $2::uuid')
-    expect(String(sql)).not.toMatch(/\$2\s+IS\s+NOT\s+NULL/)
-    expect(String(sql)).not.toMatch(/tm\.team_id\s*=\s*\$2(?!::uuid)/)
-    expect(String(sql)).toContain("tm.status = 'active'")
-    expect(params).toEqual([
-      'u1',
-      VALID_TEAM_ID,
-      [config.sandboxNamespace, config.sandboxNamespace],
-      ['r-ui-1', 'r-ui-2'],
-    ])
-  })
-
-  it('types the nullable team parameter when listing apps without a current team', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
-    const g = new MockGateway()
-    await seedSet(g)
-    const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
-    expect(res.body).toEqual({ apps: [] })
-
-    const [sql, params] = mockPoolQuery.mock.calls[0] as [string, unknown[]]
-    expect(String(sql)).toContain('$2::uuid IS NOT NULL')
-    expect(String(sql)).toContain('tm.team_id = $2::uuid')
-    expect(String(sql)).not.toMatch(/\$2\s+IS\s+NOT\s+NULL/)
-    expect(String(sql)).not.toMatch(/tm\.team_id\s*=\s*\$2(?!::uuid)/)
-    expect(params[1]).toBeNull()
-  })
+  it.each([undefined, OTHER_TEAM_ID])(
+    'lists the UI-bearing recipes the user reaches directly or through a team, forTeam %s',
+    async forTeam => {
+      databaseHolds(
+        workflowMemberState(USER_ID, {
+          direct: [recipeRef('r-ui-1'), recipeRef('r-no-ui'), recipeRef('r-deleted')],
+          teams: { [TEAM_ID]: [recipeRef('r-ui-2')], [OTHER_TEAM_ID]: [] },
+        })
+      )
+      const g = new MockGateway()
+      await seedSet(g)
+      const app = createApp(g as never)
+      const res = await authedApps(app, USER_ID, forTeam).expect(200)
+      expect((res.body.apps as Array<{ appRef: string }>).map(a => a.appRef).sort()).toEqual([
+        `${config.sandboxNamespace}/r-ui-1`,
+        `${config.sandboxNamespace}/r-ui-2`,
+      ])
+      expect(mockPoolQuery).toHaveBeenCalledTimes(1)
+    }
+  )
 
   it('reports per-app readiness from recipe.status.phase', async () => {
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [
-        { recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-1' },
-        { recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-2' },
-      ],
-      rowCount: 2,
-    })
+    databaseHolds(
+      workflowMemberState(USER_ID, { direct: [recipeRef('r-ui-1'), recipeRef('r-ui-2')] })
+    )
     const g = new MockGateway()
     await seedSet(g)
     const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
+    const res = await authedApps(app, USER_ID).expect(200)
     const byRef = Object.fromEntries(
       (res.body.apps as Array<{ appRef: string; ready: boolean }>).map(a => [a.appRef, a.ready])
     )
@@ -562,10 +517,7 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
   })
 
   it('treats phase casing differences as ready when phase is active', async () => {
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [{ recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-1' }],
-      rowCount: 1,
-    })
+    databaseHolds(workflowMemberState(USER_ID, { direct: [recipeRef('r-ui-1')] }))
     const g = new MockGateway()
     await seedRecipe(g, {
       name: 'r-ui-1',
@@ -576,21 +528,18 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
       status: { phase: 'Active' as never },
     })
     const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
+    const res = await authedApps(app, USER_ID).expect(200)
     expect(res.body.apps).toHaveLength(1)
     expect(res.body.apps[0].phase).toBe('Active')
     expect(res.body.apps[0].ready).toBe(true)
   })
 
   it('passes through title / icon / defaultPath from spec.ui', async () => {
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [{ recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-1' }],
-      rowCount: 1,
-    })
+    databaseHolds(workflowMemberState(USER_ID, { direct: [recipeRef('r-ui-1')] }))
     const g = new MockGateway()
     await seedSet(g)
     const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
+    const res = await authedApps(app, USER_ID).expect(200)
     expect(res.body.apps[0]).toMatchObject({
       title: 'App One',
       icon: 'data:image/png;base64,AAA',
@@ -599,15 +548,11 @@ describe('GET /api/v1/internal/sandbox-ui/apps', () => {
   })
 
   it('omits a recipe when the user is NOT in its allowlist', async () => {
-    // DB returns only r-ui-1; r-ui-2 is filtered out
-    mockPoolQuery.mockResolvedValueOnce({
-      rows: [{ recipe_namespace: config.sandboxNamespace, recipe_name: 'r-ui-1' }],
-      rowCount: 1,
-    })
+    databaseHolds(workflowMemberState(USER_ID, { direct: [recipeRef('r-ui-1')] }))
     const g = new MockGateway()
     await seedSet(g)
     const app = createApp(g as never)
-    const res = await authedApps(app, 'u1').expect(200)
+    const res = await authedApps(app, USER_ID).expect(200)
     const refs = (res.body.apps as Array<{ appRef: string }>).map(a => a.appRef)
     expect(refs).toEqual([`${config.sandboxNamespace}/r-ui-1`])
   })

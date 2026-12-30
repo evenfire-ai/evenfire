@@ -1,5 +1,13 @@
+import { pool } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import { getMcpHostCallerKey } from '../../utils/auth/mcpHostJwtToken.js'
+import {
+  type ApprovalTarget,
+  type WorkflowAccess,
+  defaultApprover,
+  isWorkflowAccessAllowed,
+  resolveWorkflowAccess,
+} from '../access/workflowAccess.js'
 import {
   ApprovalConsumeError,
   type WorkflowTriggerGrantResult,
@@ -26,18 +34,17 @@ import {
   ensureRecipeAuthorized,
   findRecipeNamespace,
   getMaxRunDurationSeconds,
-  getOnDemandAllowedActors,
   getOnDemandRequiresApproval,
   getTtlSecondsAfterFinished,
   getWorkflowRuntimeReadiness,
   hasOnDemandTrigger,
+  isOnDemandActorAllowed,
   isRecipeNamespaceAllowed,
 } from './workflowRecipeAccessService.js'
 import {
   type WorkflowTriggerApprovalRunIntent,
   createWorkflowTriggerApprovalRequest,
 } from './workflowTriggerApprovalService.js'
-import { resolveWorkflowTriggerGrant } from './workflowTriggerGrantResolver.js'
 
 const CONTROL_PLANE_ADMIN_USAGE_TEAM_ID = 'control-plane-admin-ui'
 
@@ -83,27 +90,30 @@ function approvalConsumeResponse(err: ApprovalConsumeError): Record<string, unkn
   }
 }
 
-function selectedWorkflowTeamId(
-  caller: WorkflowRouteCaller,
-  userSessionGrant: WorkflowTriggerGrantResult | null
-): string | null {
-  if (
-    caller.kind === 'user-session' &&
-    userSessionGrant?.granted &&
-    userSessionGrant.source === 'team'
-  ) {
-    return userSessionGrant.teamId
-  }
-  return null
+/** Who approves a trigger that carries an authority: the subject of its selected path. */
+async function approvalTargetFromSelectedGrant(
+  grant: WorkflowTriggerGrantResult | null,
+  recipeNamespace: string,
+  recipeName: string
+): Promise<ApprovalTarget | undefined> {
+  if (!grant?.granted) return undefined
+  const target = grant.source === 'user' ? { userId: grant.userId } : { teamId: grant.teamId }
+  const allowed = await allowlistCheck(
+    recipeNamespace,
+    recipeName,
+    'userId' in target ? target.userId : undefined,
+    'teamId' in target ? target.teamId : undefined
+  )
+  return allowed ? target : undefined
 }
 
-function selectedWorkflowGrantFromV2Authority(
+function selectedWorkflowGrantFromAuthority(
   caller: Extract<WorkflowRouteCaller, { kind: 'user-session' }>,
-  authority: WorkflowAuthorityBinding | null | undefined,
+  authority: WorkflowAuthorityBinding,
   recipeNamespace: string,
   recipeName: string
 ): WorkflowTriggerGrantResult {
-  if (caller.session.contract !== 'v2' || !authority) return { granted: false }
+  if (caller.session.contract !== 'v2') return { granted: false }
 
   const binding = authority.binding
   const target = binding.target as Record<string, unknown>
@@ -127,15 +137,6 @@ function selectedWorkflowGrantFromV2Authority(
     return { granted: true, source: 'team', teamId: binding.effectiveTeamId! }
   }
   return { granted: false }
-}
-
-function getWorkflowUsageTeamIdForCaller(
-  caller: WorkflowRouteCaller,
-  userSessionGrant: WorkflowTriggerGrantResult | null
-): string | null {
-  if (caller.kind === 'user-session') return selectedWorkflowTeamId(caller, userSessionGrant)
-  if (caller.kind === 'admin-ui') return CONTROL_PLANE_ADMIN_USAGE_TEAM_ID
-  return null
 }
 
 function getExternalWorkflowTriggerCallerKey(
@@ -198,8 +199,7 @@ async function validateWorkflowTriggerRecipeForActor(params: {
       message: runtimeReadiness.message,
     })
   }
-  const allowedActors = getOnDemandAllowedActors(found.resource)
-  if (allowedActors && !allowedActors.includes(requestedActor)) {
+  if (!isOnDemandActorAllowed(found.resource, requestedActor)) {
     throw new WorkflowTriggerHttpError(403, {
       error: `Actor "${requestedActor}" is not allowed to trigger this workflow`,
     })
@@ -306,22 +306,17 @@ export async function triggerWorkflow(params: {
     }
   }
 
-  let userSessionGrant: WorkflowTriggerGrantResult | null = null
+  let access: WorkflowAccess | null = null
+  let selectedGrant: WorkflowTriggerGrantResult | null = null
   let recipeAuthorized = false
   if (caller.kind === 'admin-ui') {
     recipeAuthorized = true
+  } else if (caller.kind === 'user-session' && params.authority) {
+    selectedGrant = selectedWorkflowGrantFromAuthority(caller, params.authority, ns, name)
+    recipeAuthorized = selectedGrant.granted
   } else if (caller.kind === 'user-session') {
-    userSessionGrant =
-      caller.session.contract === 'v2'
-        ? selectedWorkflowGrantFromV2Authority(caller, params.authority, ns, name)
-        : await resolveWorkflowTriggerGrant({
-            userId: caller.claims.userId,
-            recipeNamespace: ns,
-            recipeName: name,
-            mode: 'direct-user-session',
-            currentTeamId: caller.claims.teamId,
-          })
-    recipeAuthorized = userSessionGrant.granted
+    access = await resolveWorkflowAccess(pool, caller.claims.userId, { namespace: ns, name })
+    recipeAuthorized = isWorkflowAccessAllowed(access)
   } else {
     recipeAuthorized = await ensureRecipeAuthorized(caller, ns, name)
   }
@@ -334,8 +329,13 @@ export async function triggerWorkflow(params: {
   }
 
   const principalId = getWorkflowPrincipalId(caller)
-  const teamId = selectedWorkflowTeamId(caller, userSessionGrant)
-  const usageTeamId = getWorkflowUsageTeamIdForCaller(caller, userSessionGrant)
+  // The team of a run without an approval. Without an authority it belongs to
+  // none, whatever the session: several teams may grant the recipe and nobody
+  // chose one. With one, the run keeps the team of the selected path: resuming
+  // it requires the same team on the run.
+  const teamId =
+    selectedGrant?.granted && selectedGrant.source === 'team' ? selectedGrant.teamId : null
+  const usageTeamId = caller.kind === 'admin-ui' ? CONTROL_PLANE_ADMIN_USAGE_TEAM_ID : teamId
   const dbActorType: WorkflowRunActorType =
     caller.kind === 'mcp-host-control'
       ? 'autonomous'
@@ -357,22 +357,18 @@ export async function triggerWorkflow(params: {
   // callers are already authenticated control-plane operators and continue to
   // create admin-attributed runs without impersonating or consuming user approvals.
   if (caller.kind === 'user-session' && triggerRecipe.requiresApproval) {
-    if (!userSessionGrant?.granted) {
-      throw new WorkflowTriggerHttpError(403, { error: 'Not authorized to trigger this recipe' })
-    }
-
-    const targetUserId = userSessionGrant.source === 'user' ? userSessionGrant.userId : undefined
-    const targetTeamId = userSessionGrant.source === 'team' ? userSessionGrant.teamId : undefined
-    const targetAllowed = await allowlistCheck(ns, name, targetUserId, targetTeamId)
-    if (!targetAllowed) {
+    const target = access
+      ? defaultApprover(caller.claims.userId, access)
+      : await approvalTargetFromSelectedGrant(selectedGrant, ns, name)
+    if (!target) {
       throw new WorkflowTriggerHttpError(403, {
         error: 'approval_target_not_allowed',
         message:
-          userSessionGrant.source === 'team'
-            ? 'The current team has trigger access but is not configured as an approval target for this workflow.'
-            : 'The current user is not configured as an approval target for this workflow.',
+          'Neither you nor a team that gives you trigger access is configured as an approval target for this workflow.',
       })
     }
+    const targetUserId = 'userId' in target ? target.userId : undefined
+    const targetTeamId = 'teamId' in target ? target.teamId : undefined
 
     const callerKey = getExternalWorkflowTriggerCallerKey(caller)
     const approval = await createWorkflowTriggerApprovalRequest({
@@ -400,8 +396,8 @@ export async function triggerWorkflow(params: {
       runIntent: {
         actorType: dbActorType,
         actorId: principalId,
-        teamId,
-        usageTeamId,
+        teamId: targetTeamId ?? null,
+        usageTeamId: targetTeamId ?? null,
         triggerSource,
         inputs: body.inputs ?? {},
         intermediateParameters: body.intermediateParameters ?? null,

@@ -48,6 +48,23 @@ function workflowRunTeamSignal(runId: string): string {
   `)
 }
 
+function triggerGrantSignals(recipeName: string): string[] {
+  return profilesSql(`
+    SELECT 'user:' || user_id::text
+      FROM user_workflow_triggers
+     WHERE recipe_namespace = ${sqlLiteral(WORKFLOW_RECIPE_NS)}
+       AND recipe_name = ${sqlLiteral(recipeName)}
+    UNION ALL
+    SELECT 'team:' || team_id::text
+      FROM team_workflow_triggers
+     WHERE recipe_namespace = ${sqlLiteral(WORKFLOW_RECIPE_NS)}
+       AND recipe_name = ${sqlLiteral(recipeName)};
+  `)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+}
+
 async function waitForLatestWorkflowRun(recipeName: string): Promise<{
   runId: string
   actorType: string
@@ -257,11 +274,14 @@ test('Desktop team context can trigger only through the current team grant', asy
         const newRun = await waitForLatestWorkflowRun(recipeName)
         expect(newRun.actorType).toBe('user')
         expect(newRun.actorId).toBe(userId)
-        expect(newRun.teamId).toBe(teamId)
+        expect(newRun.teamId).toBe('<none>')
         runId = newRun.runId
       })
 
-      expect(workflowRunTeamSignal(runId)).toBe(`user:${teamId}`)
+      expect(workflowRunTeamSignal(runId)).toBe('user:<none>')
+      // A run through a direct grant carries no team either, so the run alone
+      // does not show that the team grant is what admitted the user.
+      expect(triggerGrantSignals(recipeName)).toEqual([`team:${teamId}`])
 
       expect(workflowRunCountForRecipe(recipeName)).toBe(1)
     } finally {

@@ -55,13 +55,6 @@ export { NotificationsContext, useNotificationsContext } from './NotificationsCo
 export type { NotificationsContextValue } from './NotificationsContext'
 
 export {
-  DesktopStateContext,
-  DesktopStateProvider,
-  useDesktopStateContext,
-} from './DesktopStateContext'
-export type { DesktopStateContextValue, DesktopStateProviderProps } from './DesktopStateContext'
-
-export {
   WorkspaceActionsContext,
   WorkspaceActionsProvider,
   useWorkspaceActionsContext,

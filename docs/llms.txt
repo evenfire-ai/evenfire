@@ -108,7 +108,6 @@
 - E2E guide: testing/e2e-guide.md
 - Minikube T0/T1/T2 runbook: testing/minikube-t2-runbook.md
 - Custom coordinator E2E gates: testing/custom-coordinator-e2e-gates.md
-- Desktop observation smoke test: testing/desktop-observation-smoke-test.md
 - Control UI headful journeys: testing/control-ui-headful-journeys.md
 - Desktop headful journeys: testing/desktop-headful-journeys.md
 - Codex subscription validation: testing/codex-subscription-validation.md

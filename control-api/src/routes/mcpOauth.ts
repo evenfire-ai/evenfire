@@ -31,12 +31,12 @@ import {
   type ResolvedHostBinding,
   checkBrokerCallerLineage,
   hasContextIdMismatch,
-  hostAccessForUser,
   isCanonicalUuid,
   isLive,
   isValidK8sName,
   resolveBrokerHostBinding,
 } from '../services/access/brokerHostBinding.js'
+import { isHostAccessAllowed, resolveHostAccess } from '../services/access/hostAccess.js'
 import { isK8sResourceNotFound } from '../services/access/mcpInvocable.js'
 import { K8sNotFoundError } from '../services/resourceService.js'
 import {
@@ -375,7 +375,8 @@ export async function resolveBatchGrantExistence(
     if (memo) return memo
     let access: Access
     try {
-      access = { kind: await hostAccessForUser(deps.db, userId, binding.hostName) }
+      const hostAccess = await resolveHostAccess(deps.db, userId, binding.hostName)
+      access = { kind: isHostAccessAllowed(hostAccess) ? 'allowed' : 'denied' }
     } catch (err) {
       access = { kind: 'error', err }
     }
@@ -667,9 +668,9 @@ export function createMcpOauthRouter(gateway: K8sGateway): Router {
           }
           // A user who cannot enter this Host looks exactly like one who never
           // connected the server.
-          let access: 'allowed' | 'denied'
+          let entersHost: boolean
           try {
-            access = await hostAccessForUser(pool, userId, hostName)
+            entersHost = isHostAccessAllowed(await resolveHostAccess(pool, userId, hostName))
           } catch (err) {
             return deny('unavailable', 503, STATE_UNAVAILABLE, {
               ...where,
@@ -677,7 +678,7 @@ export function createMcpOauthRouter(gateway: K8sGateway): Router {
               err,
             })
           }
-          if (access === 'denied') {
+          if (!entersHost) {
             // Channel senders (Slack, email, Telegram ids) are not users.id and
             // reach here on every mint by design; only an entitled-looking id
             // that cannot enter the Host is worth a warning.

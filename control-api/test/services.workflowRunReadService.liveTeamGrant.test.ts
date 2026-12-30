@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { WORKFLOW_ACCESS_SQL } from '../src/services/access/workflowAccess.js'
 import type { WorkflowRunRow } from '../src/services/workflowRunService.js'
 import type { WorkflowRouteCaller } from '../src/services/workflows/types.js'
 import { canCallerReadWorkflowRunWithApprovalTarget } from '../src/services/workflows/workflowRunReadService.js'
+import { workflowAccessQueryResult, workflowMemberState } from './fixtures/workflowAccessModel.js'
 
 const mockPoolQuery = vi.fn()
 
@@ -14,7 +16,21 @@ vi.mock('../src/db.js', () => ({
 const NAMESPACE = 'sandbox-recipes'
 const RECIPE = 'team-scheduled-recipe'
 const TEAM_ID = '7b0d3c56-2f4e-4a51-9b8e-1c2d3e4f5a60'
+const OTHER_TEAM_ID = '7b0d3c56-2f4e-4a51-9b8e-1c2d3e4f5a61'
 const READER_ID = '0f6a9e1b-8c7d-4e2f-a1b3-c4d5e6f7a809'
+
+/** What the access query answers for a member of both teams, `granted` being the one with the grant. */
+const accessThrough = (granted: string) =>
+  workflowAccessQueryResult(
+    workflowMemberState(READER_ID, {
+      teams: {
+        [TEAM_ID]: [],
+        [OTHER_TEAM_ID]: [],
+        [granted]: [{ namespace: NAMESPACE, name: RECIPE }],
+      },
+    }),
+    [READER_ID, NAMESPACE, RECIPE]
+  )
 
 function userCaller(): WorkflowRouteCaller {
   return {
@@ -61,12 +77,8 @@ function scheduledTeamRun(): WorkflowRunRow {
   }
 }
 
-function expectLiveGrantQueryIssuedOnce(): void {
-  expect(mockPoolQuery).toHaveBeenCalledTimes(1)
-  const [sql, params] = mockPoolQuery.mock.calls[0] as [string, unknown[]]
-  expect(sql).toContain('team_workflow_triggers')
-  expect(sql).toContain("tm.status = 'active'")
-  expect(params).toEqual([READER_ID, TEAM_ID, NAMESPACE, RECIPE])
+function expectAccessReadOnce(): void {
+  expect(mockPoolQuery.mock.calls).toEqual([[WORKFLOW_ACCESS_SQL, [READER_ID, NAMESPACE, RECIPE]]])
 }
 
 describe('canCallerReadWorkflowRunWithApprovalTarget live team grant', () => {
@@ -74,23 +86,34 @@ describe('canCallerReadWorkflowRunWithApprovalTarget live team grant', () => {
     mockPoolQuery.mockReset()
   })
 
-  it('hides a team-scheduled run when the reader has no live team grant', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+  it('hides a team-scheduled run when only another team of the reader has the grant', async () => {
+    mockPoolQuery.mockResolvedValueOnce(accessThrough(OTHER_TEAM_ID))
 
     await expect(
       canCallerReadWorkflowRunWithApprovalTarget(userCaller(), scheduledTeamRun())
     ).resolves.toBe(false)
 
-    expectLiveGrantQueryIssuedOnce()
+    expectAccessReadOnce()
   })
 
-  it('shows a team-scheduled run when the reader has a live team grant', async () => {
-    mockPoolQuery.mockResolvedValueOnce({ rows: [{ '?column?': 1 }], rowCount: 1 })
+  it('shows a team-scheduled run when its team has the grant', async () => {
+    mockPoolQuery.mockResolvedValueOnce(accessThrough(TEAM_ID))
 
     await expect(
       canCallerReadWorkflowRunWithApprovalTarget(userCaller(), scheduledTeamRun())
     ).resolves.toBe(true)
 
-    expectLiveGrantQueryIssuedOnce()
+    expectAccessReadOnce()
+  })
+
+  it('shows the reader their own run without looking at the grants', async () => {
+    await expect(
+      canCallerReadWorkflowRunWithApprovalTarget(userCaller(), {
+        ...scheduledTeamRun(),
+        actor_type: 'user',
+        actor_id: READER_ID,
+      })
+    ).resolves.toBe(true)
+    expect(mockPoolQuery).not.toHaveBeenCalled()
   })
 })

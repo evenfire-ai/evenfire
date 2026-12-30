@@ -12,7 +12,6 @@ import {
 
 const ALLOWED_RPC_SCOPES = new Set<RpcScope>(RPC_SCOPES)
 const ALLOWED_TEAM_ROLES = new Set<TeamRole>(TEAM_ROLES)
-const TEAM_ONLY_RPC_SCOPES = new Set<RpcScope>(['desktop:view'])
 
 /**
  * Reserved synthetic host reference for sandbox UI RPC tokens.
@@ -45,7 +44,6 @@ function defaultScopesForRole(role: TeamRole): RpcScope[] {
       // blast radius of a swap is the caller's own chat session; the operator's
       // cost control is the model allowlist, not this scope.
       'host:model:write',
-      'desktop:view',
     ]
   }
   return ['mcp:servers:list']
@@ -69,11 +67,6 @@ function resolveRpcTokenTtlSeconds(ttlSeconds?: number): number {
     return config.rpcTokenTtlSeconds
   }
   return Math.floor(ttlSeconds)
-}
-
-function filterScopesForAccessScope(scopes: RpcScope[], accessScope: 'team' | 'user'): RpcScope[] {
-  if (accessScope === 'team') return scopes
-  return scopes.filter(scope => !TEAM_ONLY_RPC_SCOPES.has(scope))
 }
 
 export function signRpcAccessToken(
@@ -198,8 +191,8 @@ export function issueRpcAccessToken(
   droppedScopes?: RpcScope[]
 } | null {
   // Role-based defaults plus dynamically-resolved grants (e.g. `sandbox:ui:view`
-  // when the user appears in `user_workflow_triggers` for a UI-bearing
-  // recipe — checked once at issuance, not encoded by role).
+  // when the user reaches a UI-bearing recipe, directly or through any of their
+  // teams — checked once at issuance, not encoded by role).
   const permitted = new Set<RpcScope>([...defaultScopesForRole(auth.role), ...extraGrantedScopes])
   const requested = normalizeRequestedScopes(requestedScopesInput)
   const hostRefs = normalizeRequestedHostRefs(requestedHostRefsInput)
@@ -208,15 +201,12 @@ export function issueRpcAccessToken(
   if (!userId) return null
   const teamId = auth.teamId?.trim() || null
   const accessScope = teamId ? 'team' : 'user'
-  const permittedRequestedScopes =
-    requested.length > 0 ? requested.filter(scope => permitted.has(scope)) : [...permitted]
-  const scopes = filterScopesForAccessScope(permittedRequestedScopes, accessScope)
-
-  // Compute requested scopes that were not granted by role or access-scope boundary.
-  const droppedScopes =
-    requested.length > 0
-      ? requested.filter(scope => !permitted.has(scope) || !scopes.includes(scope))
-      : []
+  // Decided on the raw input, not on `requested`: normalization drops unknown
+  // scopes, so a list naming only retired or misspelled ones would look empty
+  // and be granted every default instead of being refused.
+  const namesScopes = Array.isArray(requestedScopesInput) && requestedScopesInput.length > 0
+  const scopes = namesScopes ? requested.filter(scope => permitted.has(scope)) : [...permitted]
+  const droppedScopes = requested.filter(scope => !permitted.has(scope))
 
   if (scopes.length === 0 || hostRefs.length === 0) {
     return null
@@ -255,83 +245,4 @@ export function issueRpcAccessToken(
   }
 
   return result
-}
-
-export type RpcTokenDenialReason = 'desktop_requires_team' | 'no_permitted_scopes'
-
-/**
- * Explains why {@link issueRpcAccessToken} returned null for a scope request so
- * callers can surface a specific, actionable error instead of a blanket 403.
- *
- * Meaningful only on a real denial (issuance returned null) where hostRefs were
- * already non-empty — i.e. the denial was scope-related. Mirrors the scope
- * filtering in issueRpcAccessToken (role defaults + dynamic grants, then
- * access-scope narrowing); keep the two in sync.
- */
-export function classifyRpcTokenDenial(
-  auth: { userId: string; teamId: string | null; role: TeamRole },
-  requestedScopesInput: unknown,
-  extraGrantedScopes: readonly RpcScope[] = []
-): RpcTokenDenialReason {
-  const permitted = new Set<RpcScope>([...defaultScopesForRole(auth.role), ...extraGrantedScopes])
-  const requested = normalizeRequestedScopes(requestedScopesInput)
-  const permittedRequested =
-    requested.length > 0 ? requested.filter(scope => permitted.has(scope)) : [...permitted]
-  const accessScope: 'team' | 'user' = auth.teamId?.trim() ? 'team' : 'user'
-  // A teamless (user-scoped) caller whose only otherwise-permitted scopes are
-  // team-only (e.g. desktop:view) is denied solely for lack of a team — say so
-  // instead of a generic failure, so the desktop app can prompt accordingly.
-  if (
-    accessScope === 'user' &&
-    permittedRequested.length > 0 &&
-    filterScopesForAccessScope(permittedRequested, 'user').length === 0
-  ) {
-    return 'desktop_requires_team'
-  }
-  return 'no_permitted_scopes'
-}
-
-export function issueRpcServiceAccessToken(input: {
-  service: string
-  scopes: RpcScope[]
-  hostRefs: string[]
-  subject?: string
-  teamId?: string
-  ttlSeconds?: number
-}): {
-  token: string
-  scopes: RpcScope[]
-  hostRefs: string[]
-  expiresInSeconds: number
-} | null {
-  const service = input.service.trim()
-  if (!service) return null
-
-  const scopes = normalizeRequestedScopes(input.scopes)
-  if (scopes.length !== input.scopes.length) return null
-
-  const hostRefs = normalizeRequestedHostRefs(input.hostRefs)
-  if (hostRefs.length !== input.hostRefs.length || hostRefs.length === 0) return null
-
-  const ttlSeconds = resolveRpcTokenTtlSeconds(input.ttlSeconds)
-  const token = signRpcAccessToken(
-    {
-      sub: input.subject?.trim() || `${service}/${hostRefs[0]}`,
-      typ: 'service',
-      accessScope: 'service',
-      teamId: input.teamId?.trim() || 'system',
-      service,
-      hostRefs,
-      jti: randomUUID(),
-      scopes,
-    },
-    { ttlSeconds }
-  )
-
-  return {
-    token,
-    scopes,
-    hostRefs,
-    expiresInSeconds: ttlSeconds,
-  }
 }

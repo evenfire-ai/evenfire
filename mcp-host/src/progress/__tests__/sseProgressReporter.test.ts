@@ -509,6 +509,15 @@ describe('progressReporterRegistry', () => {
     progressReporterRegistry.delete('wait-task-2')
   })
 
+  it('waitFor does not wait with a signal that already aborted, nor return a reporter', async () => {
+    const gone = AbortSignal.abort()
+    expect(await progressReporterRegistry.waitFor('wait-task-3', 60_000, gone)).toBeUndefined()
+    const reporter = new SseProgressReporter('wait-task-3', undefined, NoopSafety)
+    progressReporterRegistry.set('wait-task-3', reporter)
+    expect(await progressReporterRegistry.waitFor('wait-task-3', 60_000, gone)).toBeUndefined()
+    progressReporterRegistry.delete('wait-task-3')
+  })
+
   it('waitFor returns undefined on timeout', async () => {
     const result = await progressReporterRegistry.waitFor('nonexistent-task', 100)
     expect(result).toBeUndefined()

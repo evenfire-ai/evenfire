@@ -183,9 +183,13 @@ describe('V2 host wake answers from control-api', () => {
   })
 
   it.each([
-    { status: 404, expected: { kind: 'unknown' } },
+    // The Host is gone, which the Host access route answers as a denial.
+    {
+      status: 404,
+      expected: { kind: 'refused', refusal: { denied: true, code: 'host_access_denied' } },
+    },
     { status: 409, expected: { kind: 'not-stateless' } },
-  ])('c9: the V1 wake reads $status as before', async ({ status, expected }) => {
+  ])('c9: the V1 wake reads $status by its status alone', async ({ status, expected }) => {
     const fetchMock = wakeAnswers(status, JSON.stringify({ status: 'anything' }))
 
     await expect(requestHostWakeFromControlApi(HOST, 'jwt')).resolves.toEqual(expected)
