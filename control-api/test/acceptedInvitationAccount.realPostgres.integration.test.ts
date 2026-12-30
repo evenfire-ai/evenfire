@@ -5,13 +5,23 @@ import { Pool } from 'pg'
 import { initDb, pool } from '../src/db.js'
 import { passwordLoginData } from '../src/services/directory/login.js'
 import { setInvitationPasswordForUser } from '../src/services/directory/memberPassword.js'
-import { acceptInvitationById } from '../src/services/directory/membership.js'
+import {
+  acceptInvitationById,
+  createPasswordSetupInvitationForUser,
+  listManagedMembersForUser,
+} from '../src/services/directory/membership.js'
+import { listUsers } from '../src/services/directory/users.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
 // An accepted invitation belongs to the account that accepted it. A row that
 // names no account belongs to the one that existed when it was accepted.
+
+const sendInvitation = vi.hoisted(() => vi.fn())
+vi.mock('../src/services/invitationFlowRegistrationService.js', () => ({
+  registerAndSendInvitation: sendInvitation,
+}))
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -65,6 +75,7 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
   })
 
   beforeEach(async () => {
+    sendInvitation.mockReset().mockResolvedValue(undefined)
     email = `accepted-${randomUUID()}@fixture.test`
     teamId = await insert(`INSERT INTO teams (name) VALUES ('accepted') RETURNING id`)
   })
@@ -105,6 +116,33 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
     return passwordLoginData({ email, password: PASSWORD })
   }
 
+  /** Where password setup is offered for a member: the admin list and a team admin's two lists. */
+  const passwordSetupOffers = async (userId: string) => {
+    const manager = await account(`manager-${email}`, EARLIER)
+    const managed = await insert(`INSERT INTO teams (name) VALUES ('managed') RETURNING id`)
+    await testPool.query(
+      `INSERT INTO team_members (team_id, user_id, role)
+       VALUES ($1, $2, 'admin'), ($1, $3, 'member')`,
+      [managed, manager, userId]
+    )
+    const lists = [
+      await listUsers(),
+      await listManagedMembersForUser(manager),
+      await listManagedMembersForUser(manager, userId),
+    ]
+    return lists.map(
+      list => list.find(user => user.id === userId)?.passwordPendingFromAcceptedInvitation
+    )
+  }
+  const openInvitations = async () =>
+    (
+      await testPool.query(
+        `SELECT team_id, email, role, purpose, status FROM invitations
+          WHERE status IN ('draft', 'pending') AND email = $1`,
+        [email]
+      )
+    ).rows
+
   describe.each([
     ['that the invitation names', EARLIER, ACCEPTED_AT, true],
     ['that the invitation names, created after it', LATER, ACCEPTED_AT, true],
@@ -139,6 +177,22 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       expect(await teamMembers()).toEqual([{ user_id: userId, role: 'admin', status: 'active' }])
       expect(await acceptedBy(invitationId)).toMatchObject({ accepted_user_id: userId })
     })
+
+    it('is offered the password setup with the teams of the invitation', async () => {
+      const userId = await account(email, createdAt, null)
+      await invitation(named ? userId : null, acceptedAt)
+
+      expect(await passwordSetupOffers(userId)).toEqual([true, true, true])
+      expect(await createPasswordSetupInvitationForUser(userId)).toMatchObject({
+        sent: true,
+        email,
+        teamId,
+      })
+      expect(await openInvitations()).toEqual([
+        { team_id: teamId, email, role: 'admin', purpose: 'member_invitation', status: 'pending' },
+      ])
+      expect(sendInvitation).toHaveBeenCalledTimes(1)
+    })
   })
 
   describe('an account created after the acceptance', () => {
@@ -161,6 +215,33 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       expect(await teamMembers()).toEqual([])
       expect(await acceptedBy(invitationId)).toEqual({ status: 'accepted', accepted_user_id: null })
     })
+  })
+
+  it.each([
+    ['created after the acceptance', LATER, () => invitation(null)],
+    [
+      'of an invitation that another account accepted',
+      EARLIER,
+      async () => invitation(await account(`other-${email}`, EARLIER)),
+    ],
+    [
+      'of an invitation that was revoked',
+      EARLIER,
+      async (userId: string) => {
+        const id = await invitation(userId)
+        await testPool.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [id])
+      },
+    ],
+  ])('offers no password setup to an account %s', async (_label, createdAt, invite) => {
+    const userId = await account(email, createdAt, null)
+    await invite(userId)
+
+    expect(await passwordSetupOffers(userId)).toEqual([false, false, false])
+    expect(await createPasswordSetupInvitationForUser(userId)).toEqual({
+      error: 'no_accepted_invitation',
+    })
+    expect(await openInvitations()).toEqual([])
+    expect(sendInvitation).not.toHaveBeenCalled()
   })
 
   it('does not give the membership of an invitation that another account accepted', async () => {

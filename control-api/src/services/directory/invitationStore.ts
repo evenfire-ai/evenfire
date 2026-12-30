@@ -207,6 +207,22 @@ export function acceptedByAccountSql(invitation: string, account: string): strin
 }
 
 /**
+ * SQL condition: `invitation` is an accepted one that `account` accepted, named
+ * by the invitation or found by its address. It tells that an account without a
+ * password can still be sent a password setup.
+ */
+export function acceptedInvitationOfAccountSql(invitation: string, account: string): string {
+  return `(
+    ${invitation}.status = 'accepted'
+    AND (
+      ${invitation}.accepted_user_id = ${account}.id
+      OR lower(${invitation}.email) = lower(${account}.email)
+    )
+    AND ${acceptedByAccountSql(invitation, account)}
+  )`
+}
+
+/**
  * Records `userId` on an accepted invitation that names no account. False, and
  * nothing is written, when that account did not accept it.
  */

@@ -16,6 +16,7 @@ import {
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
+import { acceptedInvitationOfAccountSql } from './invitationStore.js'
 import {
   endAcceptedInvitationsInTransaction,
   endInvitationsToFormerAddressInTransaction,
@@ -229,11 +230,7 @@ const ADMIN_USER_SELECT = `SELECT u.id,
             EXISTS (
               SELECT 1
                 FROM invitations i
-               WHERE i.status = 'accepted'
-                 AND (
-                   i.accepted_user_id = u.id
-                   OR LOWER(i.email) = LOWER(u.email)
-                 )
+               WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
                  AND u.password_hash IS NULL
                  -- Password setup resend refuses an OIDC-linked account, so it is never offered.
                  AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)

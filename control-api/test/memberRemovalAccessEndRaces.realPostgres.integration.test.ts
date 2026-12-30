@@ -12,6 +12,7 @@ import { setAgentUsers, setUserAgents } from '../src/services/directory/agentAcc
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
 import {
   acceptInvitationById,
+  createPasswordSetupInvitationForUser,
   deleteManagedUserForUser,
 } from '../src/services/directory/membership.js'
 import { adminDeleteTeam } from '../src/services/directory/teams.js'
@@ -46,6 +47,10 @@ import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 // stops the first writer at a known statement; the second writer starts when
 // PostgreSQL reports the first one as waiting, and the hold ends when it reports
 // the second one as waiting too.
+
+vi.mock('../src/services/invitationFlowRegistrationService.js', () => ({
+  registerAndSendInvitation: vi.fn(async () => undefined),
+}))
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -394,6 +399,35 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
       [invitations]
     )
     expect(rows.map(row => row.status)).toEqual(['revoked', 'revoked', 'pending'])
+  })
+
+  /** An account without a password that accepted an invitation to a team. */
+  async function seedWithoutPassword(label: string, outcome: RemovalOutcome) {
+    const user = await fixture.seedUser(label, outcome)
+    const teamId = await fixture.seedTeam(`${label}-team`)
+    await fixture.invite(user.email, {
+      purpose: 'member_invitation',
+      status: 'accepted',
+      acceptedUserId: user.id,
+      teamId,
+    })
+    return { user, teamId }
+  }
+
+  it('does not send the password setup when the account gets a password first', async () => {
+    const { user } = await seedWithoutPassword('setup-password', 'deleted')
+
+    const resent = await whileWaiting(
+      client =>
+        client.query(`UPDATE users SET password_hash = 'race-fixture-hash' WHERE id = $1`, [
+          user.id,
+        ]),
+      () => createPasswordSetupInvitationForUser(user.id),
+      async () => undefined
+    )
+
+    expect(valueOf(resent)).toEqual({ error: 'password_already_set' })
+    expect((await fixture.snapshot(user)).invitations).toMatchObject([{ status: 'accepted' }])
   })
 
   describe.each(['retired', 'deleted'] as const)('when the row ends %s', outcome => {
@@ -785,6 +819,31 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
         member.email,
       ])
       expect(accounts.rowCount).toBe(outcome === 'retired' ? 1 : 0)
+    })
+
+    it('sends no password setup after a removal that is first', async () => {
+      // An OIDC link refuses the resend itself, so the retired row is made without one.
+      const { user } = await seedWithoutPassword('setup-late', 'deleted')
+      const remove = () =>
+        retireDesktopUser(
+          { kind: 'control_admin', controlAdminId: administrator.id },
+          user.id,
+          'member removed',
+          `race-${randomUUID()}`,
+          null,
+          { retainWithoutLinkHistory: outcome === 'retired' }
+        )
+      await fixture.grantGfs('gfs_grants', user.id, ['read'])
+
+      const [removed, resent] = await inOrder(holdGfsGrant(user), remove, () =>
+        createPasswordSetupInvitationForUser(user.id)
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      expect(valueOf(resent)).toEqual({ error: 'not_found' })
+      expect((await fixture.snapshot(user)).invitations).toMatchObject([
+        { status: outcome === 'retired' ? 'accepted' : 'revoked' },
+      ])
     })
 
     it('waits for the deletion of a team the member has rows of', async () => {

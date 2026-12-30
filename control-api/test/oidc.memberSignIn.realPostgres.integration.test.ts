@@ -1874,7 +1874,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       return passwordLoginData({ email, password: MEMBER_PASSWORD })
     }
 
-    /** Password login heals no account that is younger than the acceptance; make this one older. */
+    /** An account younger than the acceptance did not accept the invitation; make this one older. */
     async function makeOlderThanAcceptance(userId: string, invitationId: string): Promise<void> {
       const updated = await testPool.query(
         `UPDATE users SET created_at = accepted.accepted_at - INTERVAL '1 hour'
@@ -2014,7 +2014,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       }
     )
 
-    it('control: an account without an OIDC link is still offered password setup, and resend copies the invitation', async () => {
+    it('control: without an OIDC link, an account older than the acceptance is offered password setup, not a re-created one, and resend copies the invitation', async () => {
       const orphan = await orphanedAdminInvitation('recreated-unlinked-resend')
       const user = await createAdminUser({
         gateway: fakeChannelGateway({ channels: [] }),
@@ -2024,15 +2024,23 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
       const managerId = await managedByTeamAdmin(user.id, 'recreated-unlinked-resend')
 
-      expect(await listUsers(orphan.email)).toMatchObject([
-        { id: user.id, passwordPendingFromAcceptedInvitation: true },
-      ])
-      for (const list of MANAGED_MEMBER_LISTS) {
-        expect(await managedMembers(list, managerId, user.id)).toMatchObject([
-          { id: user.id, passwordPendingFromAcceptedInvitation: true },
-        ])
+      const expectOffered = async (offered: boolean) => {
+        const member = { id: user.id, passwordPendingFromAcceptedInvitation: offered }
+        expect(await listUsers(orphan.email)).toMatchObject([member])
+        for (const list of MANAGED_MEMBER_LISTS) {
+          expect(await managedMembers(list, managerId, user.id)).toMatchObject([member])
+        }
       }
 
+      await expectOffered(false)
+      expect(await createPasswordSetupInvitationForUser(user.id)).toEqual({
+        error: 'no_accepted_invitation',
+      })
+      expect(await otherInvitations(orphan.email, orphan.invitationId)).toEqual([])
+      expect(invitationEmail).not.toHaveBeenCalled()
+
+      await makeOlderThanAcceptance(user.id, orphan.invitationId)
+      await expectOffered(true)
       expect(await createPasswordSetupInvitationForUser(user.id)).toMatchObject({
         sent: true,
         email: orphan.email,

@@ -9,6 +9,7 @@ import {
   type InvitationTeamRow,
   type InvitationUserRow,
   type InvitationWithTeams,
+  acceptedInvitationOfAccountSql,
   activateDraftInvitation,
   claimAcceptedInvitation,
   cleanupStaleDraftInvitations,
@@ -609,63 +610,75 @@ export async function getPendingMemberInvitationForEmail(email: string) {
   return invitationResponse(invitation, null, teams)
 }
 
+/**
+ * Sends a password setup to an account that accepted an invitation and has no
+ * password yet: a new invitation to the account's current address, with the
+ * teams of the accepted one.
+ *
+ * The account is read with a share lock in the transaction that inserts the
+ * invitation. A removal, a new address or a new password of the account is
+ * therefore either seen here or finds the invitation.
+ */
 export async function createPasswordSetupInvitationForUser(userId: string) {
   const normalizedUserId = userId.trim()
   if (!normalizedUserId) {
     return { error: 'not_found' as const }
   }
 
-  const userResult = await pool.query(
-    `SELECT id, email, password_hash
-       FROM users
-      WHERE id = $1
-      LIMIT 1`,
-    [normalizedUserId]
-  )
-  const user =
-    (userResult.rows[0] as
+  const prepared = await withTransaction(async db => {
+    const userResult = await db.query(
+      `SELECT id, email, password_hash
+         FROM users
+        WHERE id = $1
+          AND lifecycle_state = 'active'
+          FOR SHARE`,
+      [normalizedUserId]
+    )
+    const user = userResult.rows[0] as
       | { id: string; email: string; password_hash: string | null }
-      | undefined) || null
-  if (!user) {
-    return { error: 'not_found' as const }
-  }
-  if (user.password_hash) {
-    return { error: 'password_already_set' as const }
-  }
-  // An OIDC-linked account gets no invitation from accepted ones that match it
-  // by email only (see hasOidcLink).
-  if (await hasOidcLink(pool, user.id)) {
-    return { error: 'oidc_linked' as const }
-  }
+      | undefined
+    if (!user) {
+      return { error: 'not_found' as const }
+    }
+    if (user.password_hash) {
+      return { error: 'password_already_set' as const }
+    }
+    // An OIDC-linked account gets no invitation from accepted ones that match it
+    // by email only (see hasOidcLink).
+    if (await hasOidcLink(db, user.id)) {
+      return { error: 'oidc_linked' as const }
+    }
 
-  const invitationResult = await pool.query(
-    `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
-            i.accepted_user_id,
-            t.name AS team_name
-       FROM invitations i
-  LEFT JOIN teams t ON t.id = i.team_id
-      WHERE i.status = 'accepted'
-        AND (
-          i.accepted_user_id = $1
-          OR LOWER(i.email) = LOWER($2)
-        )
-      ORDER BY i.accepted_at DESC NULLS LAST, i.created_at DESC
-      LIMIT 1`,
-    [normalizedUserId, user.email]
-  )
-  const acceptedInvitation = (invitationResult.rows[0] as InvitationRow | undefined) || null
-  if (!acceptedInvitation) {
-    return { error: 'no_accepted_invitation' as const }
-  }
+    const invitationResult = await db.query(
+      `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
+              i.accepted_user_id,
+              t.name AS team_name
+         FROM invitations i
+         JOIN users u ON u.id = $1
+    LEFT JOIN teams t ON t.id = i.team_id
+        WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
+        ORDER BY i.accepted_at DESC NULLS LAST, i.created_at DESC
+        LIMIT 1`,
+      [user.id]
+    )
+    const acceptedInvitation = invitationResult.rows[0] as InvitationRow | undefined
+    if (!acceptedInvitation) {
+      return { error: 'no_accepted_invitation' as const }
+    }
 
-  const teams = await loadInvitationTeams(pool, acceptedInvitation.id, acceptedInvitation)
-  const fallbackName = user.email.split('@')[0] || user.email
-  const created = await createInvitationForTeams({
-    inviteeName: acceptedInvitation.invitee_name || fallbackName,
-    email: user.email,
-    teamAssignments: teams.map(team => ({ teamId: team.team_id, role: team.role })),
-    fallbackRole: acceptedInvitation.role,
+    const teams = await loadInvitationTeams(db, acceptedInvitation.id, acceptedInvitation)
+    return insertInvitationForTeams(db, {
+      inviteeName: acceptedInvitation.invitee_name || user.email.split('@')[0] || user.email,
+      email: user.email,
+      teamAssignments: teams.map(team => ({ teamId: team.team_id, role: team.role })),
+      fallbackRole: acceptedInvitation.role,
+      purpose: 'member_invitation',
+      status: 'draft',
+    })
   })
+  if ('error' in prepared) return prepared
+
+  const created = await deliverAndActivateInvitation(prepared, 'member_invitation')
   return {
     sent: true as const,
     id: created.id,
@@ -1101,11 +1114,7 @@ export async function listManagedMembersForUser(userId: string, targetUserId?: s
                 EXISTS (
                   SELECT 1
                     FROM invitations i
-                   WHERE i.status = 'accepted'
-                     AND (
-                       i.accepted_user_id = u.id
-                       OR LOWER(i.email) = LOWER(u.email)
-                     )
+                   WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
                      AND u.password_hash IS NULL
                      -- Password setup resend refuses an OIDC-linked account.
                      AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
@@ -1159,11 +1168,7 @@ export async function listManagedMembersForUser(userId: string, targetUserId?: s
                 EXISTS (
                   SELECT 1
                     FROM invitations i
-                   WHERE i.status = 'accepted'
-                     AND (
-                       i.accepted_user_id = u.id
-                       OR LOWER(i.email) = LOWER(u.email)
-                     )
+                   WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
                      AND u.password_hash IS NULL
                      -- Password setup resend refuses an OIDC-linked account.
                      AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
