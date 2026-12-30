@@ -19,3 +19,6 @@ export const READINESS_EVIDENCE_WRITE_LOCK_CLASS = 0x50523202
 
 /** Serializes the writers of one External channel identity key. */
 export const EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS = 0x50523203
+
+/** Serializes the runs that set the runtime role logins. */
+export const RUNTIME_ROLE_LOGIN_LOCK_CLASS = 0x50523204
