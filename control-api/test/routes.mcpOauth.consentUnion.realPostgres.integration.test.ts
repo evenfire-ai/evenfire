@@ -7,9 +7,8 @@
  * fails, or never answers, does to that.
  *
  * Grants and memberships are written by the production writers and Context
- * allowlists by the production allowlist writer. The provider's token endpoint
- * and the Secret read are stubbed: the temporary Kubernetes API serves no core
- * objects.
+ * allowlists by the production allowlist writer. The provider's token endpoint is
+ * stubbed.
  *
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \
  *     test/routes.mcpOauth.consentUnion.realPostgres.integration.test.ts
@@ -84,6 +83,7 @@ function databaseUrl(baseUrl: string, database: string): string {
 const PERSONAL = 'personal-drive'
 const SHARED = 'shared-drive'
 const CLIENT = 'google-drive'
+const SECRET = 'google-creds'
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 
 /** `ctx` enables both servers and `ctx-other` none. */
@@ -113,6 +113,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
   let dbPool: Pool
   let operator: string
   let app: Express
+  let personalServer: object
   let fetchSpy: ReturnType<typeof vi.spyOn>
 
   const db = (): DbClient => ({ query: (text, values) => dbPool.query(text, values) })
@@ -147,7 +148,7 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       [PERSONAL, 'user'],
       [SHARED, 'context'],
     ]) {
-      kube.put('mcpservers', config.mcpServersNamespace, {
+      const server = {
         metadata: { name, namespace: config.mcpServersNamespace, uid: randomUUID() },
         spec: {
           transport: { type: 'streamableHttp', url: `https://${name}.example.com/mcp` },
@@ -155,23 +156,24 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
           oauth: {
             id: CLIENT,
             provider: 'google',
-            clientIdRef: { name: 'google-creds', key: 'client-id' },
-            clientSecretRef: { name: 'google-creds', key: 'client-secret' },
+            clientIdRef: { name: SECRET, key: 'client-id' },
+            clientSecretRef: { name: SECRET, key: 'client-secret' },
             scopes: ['https://www.googleapis.com/auth/drive.readonly'],
             grantScope,
           },
         },
-      })
+      }
+      kube.put('mcpservers', config.mcpServersNamespace, server)
+      if (name === PERSONAL) personalServer = server
     }
-    const gateway = gatewayTo(kube)
-    vi.spyOn(gateway, 'getSecret').mockResolvedValue({
-      metadata: { name: 'google-creds' },
+    kube.put('secrets', config.mcpServersNamespace, {
+      metadata: { name: SECRET, namespace: config.mcpServersNamespace },
       data: {
         'client-id': Buffer.from('GOOGLE_CLIENT_ID').toString('base64'),
         'client-secret': Buffer.from('GOOGLE_CLIENT_SECRET').toString('base64'),
       },
-    } as never)
-    app = createApp(gateway)
+    })
+    app = createApp(gatewayTo(kube))
   }, 120_000)
 
   afterAll(async () => {
@@ -320,13 +322,14 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
     await expectNothingConnected()
   })
 
+  const disconnect = async (userId: string, account: Account) =>
+    answerOf(
+      await internal(request(app).delete('/api/v1/internal/mcp-oauth/grant')).send(
+        bodyFor(userId, account)
+      )
+    )
+
   it('disconnects as before: anyone their own account, only direct access a shared one', async () => {
-    const disconnect = async (userId: string, account: Account) =>
-      (
-        await internal(request(app).delete('/api/v1/internal/mcp-oauth/grant')).send(
-          bodyFor(userId, account)
-        )
-      ).status
     const { userId } = await seedUser({ team: { agents: ['agent'] } })
     const direct = await seedUser({ agents: ['agent'] })
     await (
@@ -336,10 +339,10 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       await pendingCallback(direct.userId, 'shared')
     )()
 
-    expect(await disconnect(userId, 'shared')).toBe(403)
+    expect(await disconnect(userId, 'shared')).toMatchObject({ status: 403 })
     expect(await storedGrants()).toHaveLength(2)
-    expect(await disconnect(userId, 'personal')).toBe(204)
-    expect(await disconnect(direct.userId, 'shared')).toBe(204)
+    expect(await disconnect(userId, 'personal')).toMatchObject({ status: 204 })
+    expect(await disconnect(direct.userId, 'shared')).toMatchObject({ status: 204 })
     expect(await storedGrants()).toEqual([])
   })
 
@@ -383,6 +386,68 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       const before = kube.requests.length
       expect(await mint(userId, 'shared')).toEqual(DENIED)
       expect(kube.requests.slice(before).filter(read => read.plural === 'hosts')).toEqual([])
+    })
+  })
+
+  describe('with the server or its Secret that cannot be read', () => {
+    /** A user with a personal account connected, and what they can ask for. */
+    async function connectedUser() {
+      const { userId } = await seedUser({ agents: ['agent'] })
+      await (
+        await pendingCallback(userId, 'personal')
+      )()
+      const callback = await pendingCallback(userId, 'personal')
+      fetchSpy.mockClear()
+      return {
+        url: () => mint(userId, 'personal'),
+        callback,
+        disconnect: () => disconnect(userId, 'personal'),
+      }
+    }
+
+    it.each([403, 500])('answered with %i, fails with 500 and changes nothing', async status => {
+      const { url, callback, disconnect } = await connectedUser()
+      kube.answerReadOf('mcpservers', PERSONAL, fails(status))
+      for (const ask of [url, callback, disconnect]) {
+        expect(await ask()).toEqual({ status: 500, error: 'Internal Server Error' })
+      }
+      kube.resetAnswers()
+      kube.answerReadOf('secrets', SECRET, fails(status))
+      for (const ask of [url, callback]) {
+        expect(await ask()).toEqual({ status: 500, error: 'Internal Server Error' })
+      }
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(await storedGrants()).toHaveLength(1)
+
+      kube.resetAnswers()
+      expect(await callback()).toEqual(OK)
+    })
+
+    it('that does not exist, says so', async () => {
+      const { url, callback, disconnect } = await connectedUser()
+      kube.answerReadOf('mcpservers', PERSONAL, fails(404))
+      for (const ask of [url, callback, disconnect]) {
+        expect(await ask()).toEqual({ status: 404, error: 'server_not_found' })
+      }
+      kube.resetAnswers()
+      kube.answerReadOf('secrets', SECRET, fails(404))
+      for (const ask of [url, callback]) {
+        expect(await ask()).toEqual({ status: 503, error: 'integration_not_configured' })
+      }
+      expect(await storedGrants()).toHaveLength(1)
+    })
+
+    it('fails with 500 when only the second read of the server for the URL is refused', async () => {
+      const { url } = await connectedUser()
+      const reads = () => kube.requests.filter(read => read.plural === 'mcpservers').length
+      const before = reads()
+      kube.answerReadOf('mcpservers', PERSONAL, response => {
+        if (reads() > before + 1) return fails(403)(response)
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(personalServer))
+      })
+      expect(await url()).toEqual({ status: 500, error: 'Internal Server Error' })
+      expect(reads()).toBe(before + 2)
     })
   })
 
@@ -432,6 +497,26 @@ describeRealPostgres('who may connect an OAuth account (real Postgres)', () => {
       },
       30_000
     )
+
+    it('fails with 500 once the server is past its deadline, for the URL, the callback and the disconnect', async () => {
+      const { userId } = await seedUser({ agents: ['agent'] })
+      const callback = await pendingCallback(userId, 'personal')
+      kube.answerReadOf('mcpservers', PERSONAL, neverAnswers)
+      await Promise.all(
+        [() => mint(userId, 'personal'), callback, () => disconnect(userId, 'personal')].map(
+          expectFailsAtTheDeadline
+        )
+      )
+      await expectNothingConnected()
+    }, 30_000)
+
+    it('fails with 500 once the Secret is past its deadline, for the URL and the callback', async () => {
+      const { userId } = await seedUser({ agents: ['agent'] })
+      const callback = await pendingCallback(userId, 'personal')
+      kube.answerReadOf('secrets', SECRET, neverAnswers)
+      await Promise.all([() => mint(userId, 'personal'), callback].map(expectFailsAtTheDeadline))
+      await expectNothingConnected()
+    }, 30_000)
 
     it('fails with 500 once the Context of a shared account is past its deadline', async () => {
       const { userId } = await seedUser({ agents: ['agent'] })

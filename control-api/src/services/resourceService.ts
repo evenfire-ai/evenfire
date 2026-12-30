@@ -272,7 +272,7 @@ export function mergeAnnotationsForReplace(
 }
 
 /** Preserve the kubeconfig client's server, auth and TLS middleware per call. */
-function cancellationOptions(signal?: AbortSignal): k8s.ConfigurationOptions | undefined {
+export function cancellationOptions(signal?: AbortSignal): k8s.ConfigurationOptions | undefined {
   signal?.throwIfAborted()
   if (!signal) return undefined
   const cancellation = k8s.createConfiguration({

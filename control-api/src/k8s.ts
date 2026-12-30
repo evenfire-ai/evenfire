@@ -439,8 +439,8 @@ export class K8sGateway {
    * client so callers can branch on statusCode. Used by admin POST handlers
    * to validate envSecret references before creating broken CRDs.
    */
-  async getSecret(name: string, namespace?: string): Promise<unknown> {
-    return this.secrets.getSecret(name, namespace)
+  async getSecret(name: string, namespace?: string, signal?: AbortSignal): Promise<unknown> {
+    return this.secrets.getSecret(name, namespace, signal)
   }
 
   // SecretService's public write methods are names-only. Registry and rollback

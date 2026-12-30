@@ -170,7 +170,7 @@ export interface SecretReader {
    * key → plaintext value. Caller handles 404s by mapping to a thrown
    * `SecretNotFoundError`.
    */
-  read(name: string, namespace: string): Promise<Record<string, string>>
+  read(name: string, namespace: string, signal?: AbortSignal): Promise<Record<string, string>>
 }
 
 export interface RecipeReader {
@@ -286,6 +286,8 @@ export interface CallbackDeps {
   db: DbClient
   recipeReader: RecipeReader
   secretReader: SecretReader
+  /** Reads the client credentials of an mcp subject. Defaults to `secretReader`. */
+  mcpSecretReader?: SecretReader
   /**
    * Resolver for OAuth McpServer subjects (U5). Required to process an
    * mcp-subject state; when absent, an mcp state fails closed
@@ -705,7 +707,7 @@ async function handleMcpOAuthCallback(
     subject.namespace,
     { name: claims.mcpServerName, crUid: subject.crUid },
     { code: input.code, state: input.state, redirectUri },
-    deps
+    { ...deps, secretReader: deps.mcpSecretReader ?? deps.secretReader }
   )
   if (exchanged.kind !== 'ok') return exchanged
   const { provider, parsed } = exchanged

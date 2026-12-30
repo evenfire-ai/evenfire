@@ -63,7 +63,7 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 /**
  * A namespaced clerum.io/v1alpha1 Kubernetes API on 127.0.0.1 for real
  * K8sGateway reads: GET by name, LIST (`labelSelector`, `limit` and `continue`), and
- * POST create. Every GET is recorded in `requests`, including its `watch`,
+ * POST create. Of the core API it serves the GET of one Secret, stored with `put` as `secrets`. Every GET is recorded in `requests`, including its `watch`,
  * `resourceVersion`, `limit`, `continue` and `labelSelector` query values.
  */
 export class TemporaryKubernetesApi {
@@ -166,7 +166,7 @@ current-context: temporary
     const rawUrl = request.url ?? '/'
     const requestUrl = new URL(rawUrl, this.origin ?? 'http://127.0.0.1')
     const match = requestUrl.pathname.match(
-      /^\/apis\/clerum\.io\/v1alpha1\/namespaces\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/
+      /^\/(?:apis\/clerum\.io\/v1alpha1|api\/v1(?=\/namespaces\/[^/]+\/secrets\/))\/namespaces\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/
     )
     if (!match) {
       json(response, 404, { kind: 'Status', code: 404, reason: 'NotFound' })

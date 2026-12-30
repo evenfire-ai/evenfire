@@ -64,9 +64,12 @@ export function consentAccess(input: {
   return unread ? 'unknown' : 'denied'
 }
 
-// Without the status of the cause: the error handler forwards an apiserver 4xx
-// as it is, and a 403 of its RBAC would read as a denial of the user's access.
-const unreadable = (what: string, cause: unknown): Error =>
+/**
+ * The failure of a Kubernetes read, without the status of its cause: the error
+ * handler forwards an apiserver 4xx as it is, and a 403 of its RBAC would read as
+ * a denial of the user's access.
+ */
+export const unreadable = (what: string, cause: unknown): Error =>
   new Error(`${what} could not be read: ${safeErrorLogMessage(cause)}`, { cause })
 
 async function reachedBy(db: Pick<DbClient, 'query'>, userId: string): Promise<ReachedResources> {
