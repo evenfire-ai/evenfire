@@ -2145,6 +2145,8 @@ access token of `POST /api/v1/rpc/token` keeps working.
   new one to pass either, the stream opens instead, ends early, and rpc-proxy logs a
   warning. The Desktop App reconnects by itself in both cases; a client of your own
   must open the stream again with a new token.
+  The new stream does not repeat the steps that happened in between. A progress
+  stream does send how the task ended, if it ended in the last 5 minutes.
 - A progress stream now needs control-api each time its token expires, and not only
   to open. If control-api is down at that moment, the Desktop App runs out of attempts
   and reads the state of the task from the server instead. The task goes on.
