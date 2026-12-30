@@ -50,7 +50,9 @@ async function createPlaceholderRecipe(name: string): Promise<void> {
   const result = await api<{ metadata?: { name?: string } }>('POST', '/api/v1/admin/recipes', {
     metadata: { name, namespace: RECIPE_NS },
     spec: {
-      agent: { provider: 'codex-subscription', model: 'gpt-5.1' },
+      // The API refuses a Codex plugin without a grant, and the template under test
+      // replaces this manifest anyway.
+      agent: { provider: 'openai', model: 'gpt-5.4-mini' },
       triggers: { onDemand: { requiresApproval: false, allowedActors: ['user'] } },
       steps: [{ id: 'noop', instruction: 'Return ok.', timeoutSeconds: 60 }],
       workloads: [],
@@ -105,8 +107,7 @@ test.describe('Codex subscription workflow recipe authoring', () => {
       await recipeLink.click()
       await expect(page).toHaveURL(new RegExp(`/plugins/${RECIPE_NS}/${recipeName}`))
 
-      await page.getByRole('button', { name: 'More plugin actions' }).click()
-      await page.getByRole('menuitem', { name: 'Edit' }).click()
+      await page.getByRole('button', { name: 'Edit plugin', exact: true }).click()
       await expect(page).toHaveURL(new RegExp(`edit=1`))
 
       await page.getByLabel('Load plugin template').selectOption(CODEX_TEMPLATE)

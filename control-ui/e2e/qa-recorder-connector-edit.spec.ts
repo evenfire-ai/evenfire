@@ -92,11 +92,11 @@ async function createDiscoveryConnector(page: Page, connectorName: string): Prom
 }
 
 async function openConnectorEditor(page: Page, connectorName: string): Promise<void> {
-  await page.getByRole('button', { name: `Expand connector ${connectorName}` }).click()
   await page
     .getByRole('button', { name: `Actions for connector ${connectorName}`, exact: true })
     .click()
-  await page.getByRole('menuitem', { name: 'Edit', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'View details', exact: true }).click()
+  await page.getByRole('button', { name: 'Edit connector', exact: true }).click()
 }
 
 test.describe('optional QA recorder: Control UI connector edit', () => {
@@ -133,9 +133,8 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
         page.getByRole('heading', { name: `Edit Connector: ${connectorName}`, exact: true })
       ).toBeVisible({ timeout: 20_000 })
 
-      // Access is a read-only final tab. It mirrors the agents, teams, and
-      // users that can already reach this connector without offering a
-      // mutation.
+      // Access is a read-only final tab. No agent carries this connector yet,
+      // so it shows its empty state.
       await page.getByRole('tab', { name: 'Access', exact: true }).click()
       await expect(page).toHaveURL(
         new RegExp(`/connectors/${encodeURIComponent(connectorName)}/edit/access$`)
@@ -143,7 +142,9 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
       await expect(page.getByRole('heading', { name: 'Agent access', exact: true })).toBeVisible({
         timeout: 20_000,
       })
-      await expect(page.locator('.cu-entity-access')).toBeVisible()
+      await expect(
+        page.getByText('No agents have access to this connector yet.', { exact: true })
+      ).toBeVisible()
 
       // Legacy deep link: the removed Context tab's /edit/context URL must
       // permanently redirect to the Access tab (next.config.js rewrite) so
@@ -185,12 +186,16 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
       await test.step('reopen the connector and read its persisted egress through the UI', async () => {
         await expect(page).toHaveURL(/\/connectors$/, { timeout: 20_000 })
         await expect(
-          page.getByRole('button', { name: `Expand connector ${connectorName}` })
+          page.getByRole('button', {
+            name: `Actions for connector ${connectorName}`,
+            exact: true,
+          })
         ).toBeVisible({ timeout: 20_000 })
         await openConnectorEditor(page, connectorName)
         await expect(
           page.getByRole('heading', { name: `Edit Connector: ${connectorName}`, exact: true })
         ).toBeVisible({ timeout: 20_000 })
+        await page.getByRole('tab', { name: 'External Egress', exact: true }).click()
         await expect(page.getByLabel('Egress mode')).toHaveValue('exact-cidr')
         await expect(page.getByLabel('Allowed CIDRs/IPs')).toHaveValue('8.8.8.8/32')
         await expect(page.getByLabel('Allowed ports')).toHaveValue('443')
@@ -309,7 +314,9 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
 
       // The section names the Secret and the key -> env var mapping — names
       // only, never the stored value.
-      await expect(page.getByText(secretName, { exact: true })).toBeVisible({ timeout: 20_000 })
+      await expect(
+        page.getByLabel('Current Secret').getByText(secretName, { exact: true })
+      ).toBeVisible({ timeout: 20_000 })
       const mappingTable = page.locator('table', { hasText: secretKey })
       await expect(mappingTable).toBeVisible({ timeout: 20_000 })
       await expect(mappingTable.getByText(secretKey, { exact: true })).toBeVisible()
@@ -318,24 +325,23 @@ test.describe('optional QA recorder: Control UI connector edit', () => {
 
       // Real user action: type into the masked, empty input — never
       // pre-filled with the stored value.
-      const credentialInput = page.locator(`#mcp-cred-${secretKey}`)
+      await page.getByRole('button', { name: `Rotate ${secretKey}`, exact: true }).click()
+      const rotateDialog = page.getByRole('dialog', { name: `Rotate ${secretKey}` })
+      const credentialInput = rotateDialog.locator(`#mcp-cred-${secretKey}`)
       await expect(credentialInput).toBeVisible({ timeout: 20_000 })
       await expect(credentialInput).toHaveAttribute('type', 'password')
       await expect(credentialInput).toHaveValue('')
       await credentialInput.fill('rotated-value-456')
 
-      await page.getByRole('button', { name: 'Rotate credentials', exact: true }).click()
-
-      // Explicit confirmation gate before anything is sent to the server.
-      const confirmDialog = page.getByRole('alertdialog', { name: 'Rotate credentials' })
-      await expect(confirmDialog).toBeVisible({ timeout: 20_000 })
+      // The dialog itself warns about the restart before anything is sent.
+      await expect(rotateDialog).toContainText('This rotates the credential value(s) you entered')
       const rotateResponse = page.waitForResponse(
         response =>
           response.request().method() === 'PUT' &&
           response.url().includes(encodeURIComponent(secretName)),
         { timeout: 30_000 }
       )
-      await confirmDialog.getByRole('button', { name: 'Rotate & restart', exact: true }).click()
+      await rotateDialog.getByRole('button', { name: 'Rotate', exact: true }).click()
       const rotated = await rotateResponse
       expect(rotated.status()).toBe(200)
       cleanupIdentity = requireSecretIdentity(await rotated.json(), 'rotate cleanup identity')

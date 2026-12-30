@@ -102,7 +102,8 @@ test.describe('optional QA recorder: Control UI SharedFileSystem', () => {
         page.getByRole('button', { name: `Open or download ${uploadName}`, exact: true })
       ).toBeVisible({ timeout: 20_000 })
 
-      await page.getByRole('button', { name: `Delete ${uploadName}`, exact: true }).click()
+      await page.getByRole('button', { name: `Actions for ${uploadName}`, exact: true }).click()
+      await page.getByRole('menuitem', { name: 'Delete', exact: true }).click()
       await expect(
         page.getByRole('alertdialog').getByText(`Delete "${uploadName}"?`, { exact: true })
       ).toBeVisible()
@@ -111,7 +112,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem', () => {
         .getByRole('button', { name: 'Delete', exact: true })
         .click()
       await expect(
-        page.getByRole('button', { name: `Delete ${uploadName}`, exact: true })
+        page.getByRole('button', { name: `Actions for ${uploadName}`, exact: true })
       ).toBeHidden({ timeout: 20_000 })
 
       await screenshotAndLog(page, testInfo, 'control-ui-shared-fs-upload')

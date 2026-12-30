@@ -41,7 +41,7 @@ function agenticManifestWithoutOptIn(recipeName: string, contextName: string): s
       metadata: { name: recipeName },
       spec: {
         contextRef: contextName,
-        triggers: { onDemand: true },
+        triggers: { onDemand: { allowedActors: ['user'] } },
         workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
         steps: [
           {
@@ -134,6 +134,7 @@ test.describe('optional QA recorder: Control UI recipe connector-scope copy', ()
           spec: {
             contextRef: contextName,
             security: { allowContextRef: true },
+            triggers: { onDemand: { allowedActors: ['user'] } },
             workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
             steps: [
               {

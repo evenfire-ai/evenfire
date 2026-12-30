@@ -92,7 +92,7 @@ test.describe('Control UI — Connector create, then Add to agents', () => {
       spec: {
         host: agentName,
         contextRef: contextName,
-        secretRef: '',
+        secretRef: 'chatllm-api-keys',
         channels: [],
       },
     })

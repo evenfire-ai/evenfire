@@ -114,7 +114,7 @@ async function readWorkloadCounts(page: Page): Promise<WorkloadCounts> {
   const tabText = (await page.getByRole('tab', { name: /Workloads/ }).innerText()).trim()
   const panelText = (
     await page
-      .locator('.cu-table-panel__heading')
+      .locator('.cu-table-panel__head')
       .filter({ hasText: /Workloads\s*\(\d+\)/ })
       .first()
       .innerText()
@@ -251,7 +251,7 @@ test.describe('Workflow detail layout and live run monitor', () => {
     await page.getByRole('tab', { name: /Workloads/ }).click()
     await expect(
       page
-        .locator('.cu-table-panel__heading')
+        .locator('.cu-table-panel__head')
         .filter({ hasText: /Workloads\s*\(\d+\)/ })
         .first()
     ).toBeVisible({ timeout: 20_000 })
@@ -278,7 +278,6 @@ test.describe('Workflow detail layout and live run monitor', () => {
 
     const menu = page.getByRole('menu')
     await expect(menu).toBeVisible()
-    await expect(menu.getByRole('menuitem', { name: 'Edit' })).toBeVisible()
     await expect(menu.getByRole('menuitem', { name: 'Uninstall' })).toBeVisible()
 
     const rect = await menu.evaluate(node => {
@@ -301,8 +300,7 @@ test.describe('Workflow detail layout and live run monitor', () => {
 
   test('keeps edit mode scrollable for existing workflow recipes', async ({ page }) => {
     await page.setViewportSize({ width: 904, height: 420 })
-    await page.getByRole('button', { name: 'More plugin actions' }).click()
-    await page.getByRole('menuitem', { name: 'Edit' }).click()
+    await page.getByRole('button', { name: 'Edit plugin', exact: true }).click()
 
     await expect(page).toHaveURL(/[?&]edit=1/)
     await expect(page.getByRole('heading', { name: 'Edit Plugin' })).toBeVisible({

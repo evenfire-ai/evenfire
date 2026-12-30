@@ -382,7 +382,7 @@ async function navigateToRegistry(page: Page) {
     .getByRole('link', { name: 'Marketplace', exact: true })
     .or(page.getByRole('button', { name: 'Marketplace', exact: true }))
   await regLink.click()
-  await expect(page.getByLabel('Search Marketplace entries')).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByPlaceholder('Search connectors...')).toBeVisible({ timeout: 15_000 })
 }
 
 async function navigateToPlugins(page: Page) {
@@ -519,11 +519,12 @@ function externalEgressReady(server: Record<string, unknown>): boolean {
 
 async function openRegistryInstallPackage(page: Page, entryName: string): Promise<void> {
   await navigateToRegistry(page)
-  await page.getByLabel('Search Marketplace entries').fill(entryName)
+  await page.getByPlaceholder('Search connectors...').fill(entryName)
   const entryRow = page.locator('tr', { hasText: entryName })
   await expect(entryRow).toBeVisible({ timeout: 15_000 })
-  await entryRow.getByRole('button', { name: /^Install$/ }).click()
-  await page.waitForURL(/\/registry\/install\?/, { timeout: 10_000 })
+  await entryRow.getByRole('button', { name: /^Actions for / }).click()
+  await page.getByRole('menuitem', { name: 'Install', exact: true }).click()
+  await page.waitForURL(/\/marketplace\/install\?/, { timeout: 10_000 })
   await expect(page).toHaveURL(new RegExp(`entry=${encodeURIComponent(entryName)}`))
   await expect(page.getByText('Install Connector from Marketplace')).toBeVisible({
     timeout: 10_000,
@@ -551,11 +552,12 @@ async function submitRegistryInstallForm(
   await installForm.locator('#ri-name').clear()
   await installForm.locator('#ri-name').fill(serverName)
   await installForm.getByRole('button', { name: 'Continue' }).click()
-  const credentialInputs = installForm.locator('fieldset input')
-  for (const credentialInput of await credentialInputs.all()) {
+  // `installForm` is matched by the name field, which only the first step renders.
+  await expect(page.getByRole('heading', { name: 'Credentials', exact: true })).toBeVisible()
+  for (const credentialInput of await page.locator('fieldset input').all()) {
     await credentialInput.fill('e2e-test-value')
   }
-  await installForm.getByRole('button', { name: 'Continue' }).click()
+  await page.getByRole('button', { name: 'Continue' }).click()
   await expect(
     page.getByLabel('Install summary').getByText(serverName, { exact: true })
   ).toBeVisible({
@@ -1448,7 +1450,7 @@ test.describe('H. Control-UI Smoke Tests', () => {
       await navigateToRegistry(page)
       await expect(page.locator('text=/Marketplace \\(\\d+\\)/')).toBeVisible({ timeout: 15_000 })
 
-      await page.getByLabel('Search Marketplace entries').fill(recipeEntryName)
+      await page.getByPlaceholder('Search connectors...').fill(recipeEntryName)
       await page.locator('select').filter({ hasText: 'All Types' }).selectOption('recipe')
 
       const entryRow = page.locator('tr', { hasText: recipeEntryName })
@@ -1535,7 +1537,7 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
     await login(page)
     await openRegistryInstallPackage(page, exactEntryName)
     const installForm = await continueToRegistryInstallForm(page)
-    await expect(installForm.getByText('External Egress')).toBeVisible()
+    await expect(installForm.getByText('External Egress').first()).toBeVisible()
     await expect(installForm.getByLabel('Egress mode')).toHaveValue('exact-host')
 
     await submitRegistryInstallForm(page, installForm, exactServerName, exactEntryName)
@@ -1599,7 +1601,7 @@ test.describe('I. Registry Egress Contracts via Control UI', () => {
 
     const egressSection = page.locator('section', { hasText: 'External Egress' })
     await expect(egressSection.getByText('Egress summary:')).toBeVisible()
-    const publicWebMode = egressSection.getByRole('combobox')
+    const publicWebMode = egressSection.getByLabel('Egress mode')
     await expect(publicWebMode).toHaveCount(1)
     await publicWebMode.selectOption('public-web')
     await expect(egressSection.getByRole('alert')).toContainText('Public web egress allows')
@@ -1773,7 +1775,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       // Egress lives in the Advanced options disclosure on the Connector step.
       await page.getByText('Advanced options').click()
       const egressSection = page.locator('section', { hasText: 'External Egress' })
-      const exactHostMode = egressSection.getByRole('combobox')
+      const exactHostMode = egressSection.getByLabel('Egress mode')
       await expect(exactHostMode).toHaveCount(1)
       await exactHostMode.selectOption('exact-host')
       await egressSection
@@ -1830,7 +1832,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       // Egress lives in the Advanced options disclosure on the Connector step.
       await page.getByText('Advanced options').click()
       const egressSection = page.locator('section', { hasText: 'External Egress' })
-      const publicWebMode = egressSection.getByRole('combobox')
+      const publicWebMode = egressSection.getByLabel('Egress mode')
       await expect(publicWebMode).toHaveCount(1)
       await publicWebMode.selectOption('public-web')
       await expect(egressSection.getByRole('alert')).toContainText('Public web egress allows')
@@ -2103,7 +2105,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     await cleanupRecipesByCatalogId(token, registryRecipeName)
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(registryRecipeName)
+    await page.getByPlaceholder('Search connectors...').fill(registryRecipeName)
     const entryRow = page.locator('tr', { hasText: registryRecipeName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
 
@@ -2159,10 +2161,11 @@ test.describe('J. Operator Egress Editor Journeys', () => {
   }) => {
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(deferredMcpEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(deferredMcpEntryName)
     const entryRow = page.locator('tr', { hasText: deferredMcpEntryName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
-    await entryRow.getByRole('button', { name: /^Install$/ }).click()
+    await entryRow.getByRole('button', { name: /^Actions for / }).click()
+    await page.getByRole('menuitem', { name: 'Install', exact: true }).click()
     await expect(page.getByText('Install Connector from Marketplace')).toBeVisible({
       timeout: 10_000,
     })
@@ -2251,6 +2254,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
       expectedSecretName
     )
 
+    await page.getByRole('button', { name: 'Go to Connectors' }).click()
     await page.getByRole('link', { name: 'Secrets' }).click()
     await expect(page).toHaveURL(/\/secrets\/llm$/)
     await page.getByRole('tab', { name: /^Connector$/ }).click()
@@ -2266,22 +2270,9 @@ test.describe('J. Operator Egress Editor Journeys', () => {
     await expect(page.getByRole('heading', { name: 'Create connector secret' })).toBeVisible()
     await expect(page.locator('#mcp-secret-name')).toHaveValue(expectedSecretName)
     await page.getByRole('button', { name: 'Continue' }).click()
-    const connectorKeyInputs = page.getByPlaceholder('API_KEY')
-    const connectorValueInputs = page.getByPlaceholder('secret value')
-    await expect(connectorKeyInputs).toHaveCount(1)
-    await expect(connectorValueInputs).toHaveCount(1)
-    await connectorKeyInputs.fill('API_KEY')
-    await connectorValueInputs.fill('e2e-api-key')
-    await page.getByRole('button', { name: 'Add key' }).click()
-    await expect(connectorKeyInputs).toHaveCount(2)
-    await expect(connectorValueInputs).toHaveCount(2)
-    const [, connectorClientKey] = await connectorKeyInputs.all()
-    const [, connectorClientValue] = await connectorValueInputs.all()
-    if (!connectorClientKey || !connectorClientValue) {
-      throw new Error('connector credential row was not added')
-    }
-    await connectorClientKey.fill('CLIENT_SECRET')
-    await connectorClientValue.fill('e2e-client-secret')
+    // The Marketplace entry declares both keys, so the form only asks for values.
+    await page.getByLabel('API Key', { exact: true }).fill('e2e-api-key')
+    await page.getByLabel('Client Secret', { exact: true }).fill('e2e-client-secret')
 
     const createSecretResponse = page.waitForResponse(
       response => {
@@ -2311,7 +2302,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
   }) => {
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(deferredEnvSecretEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(deferredEnvSecretEntryName)
     const entryRow = page.locator('tr', { hasText: deferredEnvSecretEntryName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
     const installResponse = page.waitForResponse(
@@ -2470,7 +2461,7 @@ test.describe('J. Operator Egress Editor Journeys', () => {
   }) => {
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(deferredSandboxUiEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(deferredSandboxUiEntryName)
     const entryRow = page.locator('tr', { hasText: deferredSandboxUiEntryName })
     await expect(entryRow).toBeVisible({ timeout: 15_000 })
 
@@ -2676,12 +2667,10 @@ test.describe('J. Operator Egress Editor Journeys', () => {
 
     await login(page)
     await navigateToRegistry(page)
-    await page.getByLabel('Search Marketplace entries').fill(overLimitEntryName)
+    await page.getByPlaceholder('Search connectors...').fill(overLimitEntryName)
     const entryRow = page.locator('tr', { hasText: overLimitEntryName })
     await expect(entryRow).toHaveCount(0)
-    await expect(
-      page.getByText(/No entries match your filters|No Marketplace entries found/)
-    ).toBeVisible()
+    await expect(page.getByText('No connectors match your filters.')).toBeVisible()
   })
 
   test.afterAll(async () => {

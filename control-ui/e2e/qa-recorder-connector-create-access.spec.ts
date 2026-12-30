@@ -141,7 +141,7 @@ test.describe('optional QA recorder: Control UI connector create then Add to age
         spec: {
           host: agentName,
           contextRef: contextName,
-          secretRef: '',
+          secretRef: 'chatllm-api-keys',
           channels: [],
         },
       })

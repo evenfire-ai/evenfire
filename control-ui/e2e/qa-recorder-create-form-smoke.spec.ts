@@ -61,9 +61,9 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
       'Create agent',
       'Provision a new agent with connectors, credentials, and access.'
     )
-    await expect(page.getByPlaceholder('agent-name')).toBeVisible({ timeout: 20_000 })
+    await expect(page.locator('#wizard-agent-name')).toBeVisible({ timeout: 20_000 })
 
-    await page.getByPlaceholder('agent-name').fill('qa-smoke-agent')
+    await page.locator('#wizard-agent-name').fill('qa-smoke-agent')
     const next = page
       .locator('.cu-create-actions')
       .getByRole('button', { name: 'Next', exact: true })

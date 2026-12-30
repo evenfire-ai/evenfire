@@ -83,7 +83,7 @@ test.describe('optional QA recorder: Control UI context redirects', () => {
         spec: {
           host: hostName,
           contextRef: contextName,
-          secretRef: '',
+          secretRef: 'chatllm-api-keys',
           channels: [],
         },
       })

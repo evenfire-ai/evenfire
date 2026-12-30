@@ -33,6 +33,7 @@ function agenticManifestWithoutOptIn(): string {
       metadata: { name: AGENTIC_RECIPE_NAME },
       spec: {
         contextRef: CONTEXT_NAME,
+        triggers: { onDemand: { allowedActors: ['user'] } },
         workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
         steps: [
           {
@@ -87,7 +88,11 @@ test.describe('Control UI — Recipe editor — connector scope copy', () => {
     await controlApi.ensureContextDeleted(CONTEXT_NAME)
     await controlApi.createContext({
       metadata: { name: CONTEXT_NAME },
-      spec: { contextId: CONTEXT_NAME, description: 'recipe-scope-copy e2e fixture' },
+      spec: {
+        contextId: CONTEXT_NAME,
+        description: 'recipe-scope-copy e2e fixture',
+        mcpServers: [],
+      },
     })
   })
 
@@ -113,6 +118,7 @@ test.describe('Control UI — Recipe editor — connector scope copy', () => {
         spec: {
           contextRef: CONTEXT_NAME,
           security: { allowContextRef: true },
+          triggers: { onDemand: { allowedActors: ['user'] } },
           workloads: [{ id: 'web', type: 'deployment', image: 'nginx:1.30.7-alpine' }],
           steps: [
             {
