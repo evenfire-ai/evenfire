@@ -352,7 +352,9 @@ volume](#go-back-to-the-old-volume).
    ```
 
    Go on with step 3 only after `OK`. Postgres then runs on an empty database, with
-   the superuser from its Secret.
+   the superuser from its Secret. The block cannot see that two volumes are the same
+   directory of a network file share: if your storage gives every claim one fixed
+   directory, treat it as `SAME PLACE`.
 
    `SAME PLACE` before `STOP` means that the new volume is the old directory, so this
    guide cannot restore on this storage. Nothing is lost: Postgres runs on your old
