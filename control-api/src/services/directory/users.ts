@@ -3,6 +3,7 @@ import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
+import { revokeAllUserSessions } from '../auth/userSessionService.js'
 import { lockExternalChannelIdentityKeys } from '../externalChannelIdentityKeyLock.js'
 import { disableExternalChannelIdentityKey } from '../externalChannelIdentityService.js'
 import {
@@ -15,6 +16,11 @@ import {
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
+import {
+  endMemberGrantsInTransaction,
+  endMemberRequestsInTransaction,
+  lockMemberAccessWriters,
+} from './memberAccessEnd.js'
 import {
   type NewUserChannelGrantsGateway,
   grantOpenChannelAgentsToNewUser,
@@ -286,8 +292,7 @@ export async function createAdminUser(input: {
 /**
  * The Control UI user list. By default it lists active users only: that is
  * for the Users page roster (the host detail bundle uses the default too),
- * because a retired user keeps its team_members rows, so listing it would
- * show a removed member with their teams. `includeRetired` is for `GET /admin/users` without
+ * which shows the people who have access. `includeRetired` is for `GET /admin/users` without
  * `active=true`, whose callers resolve stored user ids to names, and for the invitation guard: a
  * retired row still holds its address, and an invitation to it could never be
  * accepted. Each item carries its `lifecycleState`, so the guard can tell a
@@ -504,7 +509,8 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
 }
 
 /**
- * Retire a Desktop user under one caller-owned transaction.
+ * Retire a Desktop user under one caller-owned transaction, and end all of the
+ * member's access with it (memberAccessEnd.ts, which also names the lock order).
  *
  * A user with operator-link or OIDC-link history is retained as a lifecycle
  * tombstone, and so is every user removed while OIDC member sign-in is on.
@@ -621,6 +627,7 @@ export async function retireDesktopUser(
       )
     }
 
+    await lockMemberAccessWriters(db, targetUserId)
     const userResult = await db.query(
       `SELECT id::text AS id, lifecycle_state, lifecycle_version
          FROM users
@@ -664,8 +671,11 @@ export async function retireDesktopUser(
     // RESTRICT): the member is retained as a retired row, never purged.
     const hasLinkHistory = hasOperatorLinkHistory || historyRow?.has_oidc_link === true
 
+    await disableWorkflowApprovalMedium(db, targetUserId)
+    await endMemberRequestsInTransaction(db, targetUserId)
+
     if (!hasLinkHistory && options.retainWithoutLinkHistory !== true && !memberSignInConfigured()) {
-      await disableWorkflowApprovalMedium(db, targetUserId)
+      await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
       const deleted = await db.query(
         `DELETE FROM users
           WHERE id = $1::uuid
@@ -730,7 +740,7 @@ export async function retireDesktopUser(
       )
     }
 
-    await disableWorkflowApprovalMedium(db, targetUserId)
+    await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
 
     const transitioned = await db.query(
       `UPDATE users
@@ -768,6 +778,9 @@ export async function retireDesktopUser(
     const nextLifecycleVersion = requireLifecycleVersion(
       (transitioned.rows[0] as { lifecycle_version?: unknown } | undefined)?.lifecycle_version
     )
+    // With the version of the update above: the revocation checks it and does
+    // not advance the lifecycle a second time.
+    await revokeAllUserSessions(targetUserId, 'member_removed', db, undefined, nextLifecycleVersion)
     const completed = await db.query(
       `UPDATE desktop_user_retirement_operations
           SET status = 'completed',

@@ -7,6 +7,7 @@ import {
   insertInvitationForTeams,
   invitationForTeamsResponse,
 } from './directory/invitationStore.js'
+import { lockMemberAccessWriters } from './directory/memberAccessEnd.js'
 import { retireDesktopUserInTransaction } from './directory/users.js'
 import { gfsDesktopOperatorLinkService } from './gfsDesktopOperatorLinkService.js'
 import { currentAdministrativeRequestContext } from './tracing/adminOperationContext.js'
@@ -1169,6 +1170,55 @@ const TEAM_ROLE_RANK = (column: string) =>
   `(CASE ${column} WHEN 'admin' THEN 3 WHEN 'inviter' THEN 2 ELSE 1 END)`
 
 /**
+ * The active desktop user of an inviting control admin.
+ *
+ * The most recent operator link names this admin's desktop user, revoked or
+ * not. An admin email change never updates users.email, and a revoked link
+ * must not fall through to that email. Email is only the mapping for an
+ * invited admin, who has no link history, and it must not select a user
+ * linked to a different admin.
+ */
+async function findInviterDesktopUser(
+  db: DbClient,
+  inviter: { id: string; email: string | null },
+  options: { lock: boolean }
+): Promise<{ id: string; email: string | null } | undefined> {
+  const lockClause = options.lock ? 'FOR UPDATE OF u' : ''
+  const linkHistory = await db.query(
+    `SELECT u.id::text AS id, u.email, u.lifecycle_state
+       FROM gfs_desktop_operator_links link
+       JOIN users u ON u.id = link.user_id
+      WHERE link.control_admin_id = $1::uuid
+      ORDER BY link.generation DESC, link.created_at DESC
+      LIMIT 1
+      ${lockClause}`,
+    [inviter.id]
+  )
+  const linked = linkHistory.rows[0] as
+    | { id: string; email: string | null; lifecycle_state: string }
+    | undefined
+  if (linked) return linked.lifecycle_state === 'active' ? linked : undefined
+  if (!inviter.email) return undefined
+  const emailMatch = await db.query(
+    `SELECT u.id::text AS id, u.email
+       FROM users u
+      WHERE lower(u.email) = lower($1)
+        AND u.lifecycle_state = 'active'
+        AND NOT EXISTS (
+          SELECT 1
+            FROM gfs_desktop_operator_links l
+           WHERE l.user_id = u.id
+             AND l.control_admin_id <> $2::uuid
+        )
+      ORDER BY u.id
+      LIMIT 1
+      ${lockClause}`,
+    [inviter.email, inviter.id]
+  )
+  return emailMatch.rows[0] as { id: string; email: string | null } | undefined
+}
+
+/**
  * Hand the inviter's access to the invitee and retire the inviter, inside the
  * transaction that created the invitee's control admin.
  *
@@ -1205,46 +1255,11 @@ async function replaceInviterInTransaction(
     return null
   }
 
-  // The most recent operator link names this admin's desktop user, revoked or
-  // not. An admin email change never updates users.email, and a revoked link
-  // must not fall through to that email. Email is only the mapping for an
-  // invited admin, who has no link history, and it must not select a user
-  // linked to a different admin.
-  const linkHistory = await db.query(
-    `SELECT u.id::text AS id, u.email, u.lifecycle_state
-       FROM gfs_desktop_operator_links link
-       JOIN users u ON u.id = link.user_id
-      WHERE link.control_admin_id = $1::uuid
-      ORDER BY link.generation DESC, link.created_at DESC
-      LIMIT 1
-      FOR UPDATE OF u`,
-    [inviter.id]
-  )
-  const linked = linkHistory.rows[0] as
-    | { id: string; email: string | null; lifecycle_state: string }
-    | undefined
-  let inviterDesktop: { id: string; email: string | null } | undefined
-  if (linked?.lifecycle_state === 'active') {
-    inviterDesktop = linked
-  } else if (!linked && inviter.email) {
-    const emailMatch = await db.query(
-      `SELECT u.id::text AS id, u.email
-         FROM users u
-        WHERE lower(u.email) = lower($1)
-          AND u.lifecycle_state = 'active'
-          AND NOT EXISTS (
-            SELECT 1
-              FROM gfs_desktop_operator_links l
-             WHERE l.user_id = u.id
-               AND l.control_admin_id <> $2::uuid
-          )
-        ORDER BY u.id
-        LIMIT 1
-        FOR UPDATE OF u`,
-      [inviter.email, inviter.id]
-    )
-    inviterDesktop = emailMatch.rows[0] as { id: string; email: string | null } | undefined
-  }
+  // Found once without a lock, for the locks that the retirement below needs
+  // before the desktop user's row, and then again with it.
+  const unlocked = await findInviterDesktopUser(db, inviter, { lock: false })
+  if (unlocked) await lockMemberAccessWriters(db, unlocked.id)
+  const inviterDesktop = await findInviterDesktopUser(db, inviter, { lock: true })
   const inviterDesktopUserId = inviterDesktop?.id ?? null
   const inviterDesktopEmail = inviterDesktop?.email ?? null
   // completeControlAdminInvitation always inserts the normalized invitation email.

@@ -568,8 +568,10 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
 
       expect((await finish(saving)).status).toBe(200)
       expect((await finish(retiring)).outcome).toBe('retired')
-      // The row stays, and the reads of a person and of an agent leave it out.
-      expect(await database.holders('user_agents', AGENT)).toContain(person)
+      // The save gave the person the agent, and the removal ended that grant.
+      expect(await database.grantEvents(`agent:${AGENT}`, operatorSub)).toContain(person)
+      expect(await database.holders('user_agents', AGENT)).not.toContain(person)
+      expect(await database.holders('user_contexts', CONTEXT)).not.toContain(person)
       expect((await getUserAgents(person!)).agentNames).toEqual([])
       expect((await listUsersByAgent(AGENT)).map(user => user.id)).not.toContain(person)
     })

@@ -1612,6 +1612,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const claims = { sub: subject, email, email_verified: true }
     const first = signedIn(await signIn(defaultFake, await defaultFake.signIn(claims)))
     expect(first).toMatchObject({ userId, created: { account: false, link: true } })
+    // The first sign-in's session is open, so the 0 below proves revocation.
+    expect(await sessionCount(userId)).toBe(1)
 
     const retirement = await retireDesktopUser(
       { kind: 'control_admin', controlAdminId: actorId },
@@ -1630,8 +1632,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     })
     expect(await watchedTables()).toEqual(before)
     expect(await linkCount(subject)).toBe(1)
-    // Only the first sign-in's session row: the refusal issued none.
-    expect(await sessionCount(userId)).toBe(1)
+    // Removal revoked the first sign-in's session, and the refusal issued none.
+    expect(await sessionCount(userId)).toBe(0)
   })
 
   describe('removing a member who never signed in with OIDC', () => {

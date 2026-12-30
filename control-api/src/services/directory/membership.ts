@@ -23,6 +23,7 @@ import {
   normalizeInvitationTeamAssignments,
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
+import { lockMemberAccessWriters } from './memberAccessEnd.js'
 import type { OpenChannelAgents, OpenChannelAgentsInput } from './newUserChannelGrants.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
@@ -1396,8 +1397,9 @@ export async function updateManagedMemberRoleForUser(
   const targetId = targetUserId.trim().toLowerCase()
   const normalizedTeamId = teamId.trim().toLowerCase()
   return withTransaction(async db => {
-    // A retired user keeps team_members.status = 'active'; as in dev's
-    // findMemberRole, only users whose lifecycle is active hold a role here.
+    // A user retired by an earlier release can still have a row with
+    // team_members.status = 'active'; as in findMemberRole, only users whose
+    // lifecycle is active hold a role here.
     // Global lock order for team_members rows: (team_id, user_id), shared
     // with deleteManagedMemberForUser and the deleteManagedUserForUser
     // authorization; one team, so ORDER BY user_id follows it.
@@ -1561,6 +1563,8 @@ export async function deleteManagedUserForUser(
       const principalIds = [...new Set([normalizedManagerUserId, normalizedTargetUserId])]
         .filter(id => USER_LOCK_UUID_PATTERN.test(id))
         .map(id => id.toLowerCase())
+      const targetId = normalizedTargetUserId.toLowerCase()
+      if (principalIds.includes(targetId)) await lockMemberAccessWriters(db, targetId)
       await db.query(
         `SELECT id
            FROM users
@@ -1589,7 +1593,6 @@ export async function deleteManagedUserForUser(
             // has already refused a target whose lifecycle is not active.
             // The ids are compared with the database's lower-case UUID text.
             const managerId = normalizedManagerUserId.toLowerCase()
-            const targetId = normalizedTargetUserId.toLowerCase()
             const locked = await retirementDb.query(
               `SELECT tm.team_id::text AS team_id, tm.user_id::text AS user_id, tm.role
                  FROM team_members tm

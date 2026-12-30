@@ -1,0 +1,713 @@
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { Pool, type PoolClient } from 'pg'
+import { initDb, pool, withTransaction } from '../src/db.js'
+import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
+import {
+  completeControlAdminInvitation,
+  createControlAdminInvitation,
+} from '../src/services/adminAuthService.js'
+import { redeemDesktopSignInCode } from '../src/services/auth/oidcDesktopSignInRedeem.js'
+import { setAgentUsers, setUserAgents } from '../src/services/directory/agentAccess.js'
+import { setUserContexts } from '../src/services/directory/contextAccess.js'
+import {
+  acceptInvitationById,
+  deleteManagedUserForUser,
+} from '../src/services/directory/membership.js'
+import { adminDeleteTeam } from '../src/services/directory/teams.js'
+import { retireDesktopUser } from '../src/services/directory/users.js'
+import {
+  listWorkflowGrants,
+  setWorkflowGrants,
+  workflowUserGrantsLockKey,
+} from '../src/services/directory/workflowGrants.js'
+import { recordDecision } from '../src/services/userApprovalRequestService.js'
+import {
+  DESKTOP_CONFIGURATION_GENERATION,
+  DESKTOP_REGISTRATION_ID,
+  type FixtureUser,
+  HOST_NAME,
+  type MemberAccessFixture,
+  type MemberWithAccess,
+  RECIPE_NAMESPACE,
+  type RemovalOutcome,
+  createMemberAccessFixture,
+} from './helpers/memberAccessFixture.js'
+import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
+import './realPostgres.requirement.js'
+import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
+
+// A removal against the other writers of the same person's rows, on real
+// PostgreSQL and with the real writers.
+//
+// No test sleeps to get an interleaving. A separate transaction holds a row that
+// stops the first writer at a known statement; the second writer starts when
+// PostgreSQL reports the first one as waiting, and the hold ends when it reports
+// the second one as waiting too.
+
+const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
+const describeRealPostgres = adminUrl ? describe : describe.skip
+const WAIT_TIMEOUT_MS = 10_000
+
+const SESSION_POLICY: EffectiveUserAccessPolicy = Object.freeze({
+  policyVersion: '1',
+  policyRevision: 'member-removal-race-fixture',
+  acceptV1: true,
+  issueV1: true,
+  acceptV2: true,
+  issueV2: true,
+  renewV2: true,
+  switchCompatibility: false,
+  actionContextV2: false,
+  rpcDelegationV2: false,
+  minimumClientVersion: null,
+  enforceMinimumClient: false,
+})
+
+function databaseUrl(baseUrl: string, database: string): string {
+  const url = new URL(baseUrl)
+  url.pathname = `/${database}`
+  return url.toString()
+}
+
+function quoteIdent(value: string): string {
+  return `"${value.replace(/"/g, '""')}"`
+}
+
+type Settled<T> = PromiseSettledResult<T>
+
+function valueOf<T>(settled: Settled<T>): T {
+  if (settled.status === 'rejected') throw settled.reason
+  return settled.value
+}
+
+describeRealPostgres('member removal against other writers on real PostgreSQL', () => {
+  const database = `member_removal_races_${randomBytes(6).toString('hex')}`
+  let adminPool: Pool
+  let testPool: Pool
+  let fixture: MemberAccessFixture
+  let administrator: FixtureUser
+  let connectSpy: ReturnType<typeof vi.spyOn>
+  let querySpy: ReturnType<typeof vi.spyOn>
+
+  beforeAll(async () => {
+    adminPool = new Pool({ connectionString: adminUrl })
+    await adminPool.query(`CREATE DATABASE ${quoteIdent(database)}`)
+    testPool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
+    await initDb({ connect: () => testPool.connect() })
+    connectSpy = vi
+      .spyOn(pool, 'connect')
+      .mockImplementation((() => testPool.connect()) as typeof pool.connect)
+    querySpy = vi
+      .spyOn(pool, 'query')
+      .mockImplementation(((text: string, values?: unknown[]) =>
+        testPool.query(text, values)) as unknown as typeof pool.query)
+    fixture = createMemberAccessFixture(() => testPool)
+    await fixture.seedShared()
+    administrator = await fixture.seedControlAdmin('race-administrator')
+  }, 60_000)
+
+  afterAll(async () => {
+    try {
+      querySpy?.mockRestore()
+      connectSpy?.mockRestore()
+      await endPoolAndWaitForClients(testPool)
+      if (!adminPool) return
+      await waitForDatabaseConnectionsToClose(adminPool, database)
+      await adminPool.query(`DROP DATABASE IF EXISTS ${quoteIdent(database)}`)
+    } finally {
+      await adminPool?.end()
+    }
+  })
+
+  /** The backends of this database that wait for a lock, in the order they appeared. */
+  async function waitForWaiters(count: number, label: string): Promise<void> {
+    const deadline = Date.now() + WAIT_TIMEOUT_MS
+    for (;;) {
+      const { rows } = await testPool.query<{ waiting: number }>(
+        `SELECT count(DISTINCT l.pid)::int AS waiting
+           FROM pg_locks l
+           JOIN pg_stat_activity a ON a.pid = l.pid
+          WHERE NOT l.granted AND a.datname = current_database()`
+      )
+      if (rows[0].waiting >= count) return
+      if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+
+  /** Holds a row, starts `writer` until it waits for it, runs `during` and ends the hold. */
+  async function whileWaiting<T>(
+    hold: (client: PoolClient) => Promise<unknown>,
+    writer: () => Promise<T>,
+    during: () => Promise<unknown>
+  ): Promise<Settled<T>> {
+    const holder = await testPool.connect()
+    let settled: Promise<[Settled<T>]> | undefined
+    try {
+      await holder.query('BEGIN')
+      await hold(holder)
+      settled = Promise.allSettled([writer()])
+      await waitForWaiters(1, 'the first writer to wait')
+      await during()
+      await holder.query('COMMIT')
+      return (await settled)[0]
+    } finally {
+      await holder.query('ROLLBACK')
+      await settled
+      holder.release()
+    }
+  }
+
+  /** The same, with a second writer that waits as well before the hold ends. */
+  async function inOrder<A, B>(
+    hold: (client: PoolClient) => Promise<unknown>,
+    first: () => Promise<A>,
+    second: () => Promise<B>
+  ): Promise<[Settled<A>, Settled<B>]> {
+    let settled: Promise<[Settled<B>]> | undefined
+    try {
+      const firstSettled = await whileWaiting(hold, first, () => {
+        settled = Promise.allSettled([second()])
+        return waitForWaiters(2, 'the second writer to wait')
+      })
+      return [firstSettled, (await settled!)[0]]
+    } finally {
+      await settled
+    }
+  }
+
+  const lockRow = (client: PoolClient, table: string, where: string, values: unknown[]) =>
+    client.query(`SELECT 1 FROM ${table} WHERE ${where} FOR UPDATE`, values).then(result => {
+      if (result.rowCount !== 1) throw new Error(`expected one row of ${table} to hold`)
+    })
+
+  /** Stops a removal after it locked the person and ended the memberships. */
+  const holdGfsGrant = (member: FixtureUser) => (client: PoolClient) =>
+    lockRow(client, 'gfs_grants', `subject_type = 'user' AND subject_id = $1`, [member.id])
+
+  async function seedTeams() {
+    return {
+      admin: await fixture.seedTeam('race-admin-team'),
+      member: await fixture.seedTeam('race-member-team'),
+      left: await fixture.seedTeam('race-left-team'),
+    }
+  }
+
+  function removeByAdministrator(userId: string, key = `race-${randomUUID()}`) {
+    return retireDesktopUser(
+      { kind: 'control_admin', controlAdminId: administrator.id },
+      userId,
+      'member removed',
+      key,
+      null
+    )
+  }
+
+  /** A removal whose reads return rows as the table holds them, not in the order of an index. */
+  function removeInRowOrder(userId: string) {
+    return withTransaction(async db => {
+      for (const scan of ['indexscan', 'indexonlyscan', 'bitmapscan']) {
+        await db.query(`SET LOCAL enable_${scan} = off`)
+      }
+      return retireDesktopUser(
+        { kind: 'control_admin', controlAdminId: administrator.id },
+        userId,
+        'member removed',
+        `race-${randomUUID()}`,
+        null,
+        { db }
+      )
+    })
+  }
+
+  /** A member and a team admin who controls each of the member's teams. */
+  async function seedManagedMember(label: string, outcome: RemovalOutcome) {
+    const teams = await seedTeams()
+    const manager = await fixture.seedUser(`${label}-admin`, outcome)
+    await fixture.addMembership(teams.admin, manager.id, 'admin')
+    await fixture.addMembership(teams.member, manager.id, 'admin')
+    return { manager, member: await fixture.seedMember(label, outcome, teams) }
+  }
+
+  async function removeByTeamAdmin(manager: FixtureUser, member: FixtureUser) {
+    const result = await deleteManagedUserForUser(manager.id, member.id, {
+      reason: 'member removed',
+      idempotencyKey: `race-${member.id}`,
+      requestId: null,
+    })
+    if ('error' in result) throw new Error(result.error)
+    return result.outcome
+  }
+
+  async function lifecycle(userId: string): Promise<string | undefined> {
+    const { rows } = await testPool.query<{ lifecycle_state: string }>(
+      `SELECT lifecycle_state FROM users WHERE id = $1::uuid`,
+      [userId]
+    )
+    return rows[0]?.lifecycle_state
+  }
+
+  async function expectRemoved(member: FixtureUser, outcome: RemovalOutcome): Promise<void> {
+    expect(await lifecycle(member.id)).toBe(outcome === 'retired' ? 'retired' : undefined)
+    const rows = await fixture.snapshot(member)
+    expect(rows.memberships.filter(row => row.status === 'active')).toEqual([])
+    expect(rows.hosts).toEqual([])
+    expect(rows.contexts).toEqual([])
+    expect(rows.workflowGrants).toEqual([])
+    expect(rows.gfsGrants).toEqual([])
+    expect(rows.desktopCodes).toEqual([])
+    expect(rows.sessions.filter(row => row.revoked_at === null)).toEqual([])
+  }
+
+  describe('a save of workflow grants that already waits for a row of its recipe', () => {
+    type Removal = { member: FixtureUser; remove: () => Promise<unknown> }
+    const removals: Record<string, (outcome: RemovalOutcome) => Promise<Removal>> = {
+      'an administrator': async outcome => {
+        const member = await fixture.seedMember('save-admin', outcome, await seedTeams())
+        return { member, remove: () => removeByAdministrator(member.id) }
+      },
+      'a team admin': async outcome => {
+        const { manager, member } = await seedManagedMember('save-managed', outcome)
+        return { member, remove: () => removeByTeamAdmin(manager, member) }
+      },
+      'a hand-over by email': async () => {
+        const inviter = await fixture.seedControlAdmin('save-inviter')
+        const member = await fixture.seedMember('save-handover', 'deleted', await seedTeams())
+        await testPool.query(`UPDATE users SET email = $2 WHERE id = $1::uuid`, [
+          member.id,
+          inviter.email,
+        ])
+        return handOver({ ...member, email: inviter.email }, inviter.id)
+      },
+      'a hand-over by operator link': async () => {
+        const inviter = await fixture.seedControlAdmin('save-linked-inviter')
+        const member = await fixture.seedMember('save-linked', 'deleted', await seedTeams())
+        await testPool.query(
+          `INSERT INTO gfs_desktop_operator_links
+             (id, lineage_id, generation, user_id, control_admin_id, state, source, created_by,
+              row_version)
+           VALUES (gen_random_uuid(), gen_random_uuid(), 1, $1::uuid, $2::uuid,
+                   'active', 'initial_setup', $2::uuid, 1)`,
+          [member.id, inviter.id]
+        )
+        return handOver(member, inviter.id)
+      },
+    }
+
+    async function handOver(member: FixtureUser, inviterId: string): Promise<Removal> {
+      const clientEmail = `race-client-${randomUUID()}@fixture.test`
+      const invitation = await createControlAdminInvitation(clientEmail, inviterId, {
+        replaceInviter: true,
+      })
+      if ('error' in invitation) throw new Error(invitation.error)
+      await fixture.invite(clientEmail, { purpose: 'admin_desktop_access' })
+      return {
+        member,
+        remove: async () => {
+          const completed = await completeControlAdminInvitation({
+            email: clientEmail,
+            invitationId: invitation.id,
+            username: `race-client-${randomUUID().slice(0, 8)}`,
+            passwordHash: 'member-access-fixture-hash',
+          })
+          if ('error' in completed) throw new Error(completed.error)
+        },
+      }
+    }
+
+    it.each([
+      ['an administrator', 'retired'],
+      ['an administrator', 'deleted'],
+      ['a team admin', 'retired'],
+      ['a team admin', 'deleted'],
+      ['a hand-over by email', 'retired'],
+      ['a hand-over by operator link', 'retired'],
+    ] as const)('lets the save finish before a removal by %s (%s)', async (caller, outcome) => {
+      const { member, remove } = await removals[caller](outcome)
+      const recipeName = `race-recipe-${randomUUID()}`
+      const other = await fixture.seedUser('save-other', 'retired')
+      await fixture.grantWorkflow(member.id, recipeName)
+      await fixture.grantWorkflow(other.id, recipeName)
+
+      const [saved, removed] = await inOrder(
+        client =>
+          lockRow(client, 'user_workflow_triggers', 'recipe_name = $1 AND user_id = $2::uuid', [
+            recipeName,
+            other.id,
+          ]),
+        () =>
+          setWorkflowGrants(RECIPE_NAMESPACE, recipeName, [member.id, other.id], administrator.id),
+        remove
+      )
+
+      expect(valueOf(saved)).toMatchObject({ added: [], removed: [] })
+      valueOf(removed)
+      await expectRemoved(member, outcome)
+      expect((await listWorkflowGrants(RECIPE_NAMESPACE, recipeName)).map(user => user.id)).toEqual(
+        [other.id]
+      )
+    })
+  })
+
+  describe.each(['retired', 'deleted'] as const)('when the row ends %s', outcome => {
+    it('finishes before a save of workflow grants that starts during the removal', async () => {
+      const member = await fixture.seedMember('save-late', outcome, await seedTeams())
+      const recipeName = `race-recipe-${randomUUID()}`
+      const other = await fixture.seedUser('save-late-other', 'retired')
+      await fixture.grantWorkflow(member.id, recipeName)
+      await fixture.grantWorkflow(other.id, recipeName)
+
+      const [removed, saved] = await inOrder(
+        holdGfsGrant(member),
+        () => removeByAdministrator(member.id),
+        () =>
+          setWorkflowGrants(RECIPE_NAMESPACE, recipeName, [member.id, other.id], administrator.id)
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      expect(await lifecycle(member.id)).toBe(outcome === 'retired' ? 'retired' : undefined)
+      if (outcome === 'deleted') {
+        // The list still names a person who is gone: the foreign key refuses it.
+        expect(saved).toMatchObject({ status: 'rejected', reason: { code: '23503' } })
+      } else {
+        valueOf(saved)
+      }
+      expect((await listWorkflowGrants(RECIPE_NAMESPACE, recipeName)).map(user => user.id)).toEqual(
+        [other.id]
+      )
+    })
+
+    it.each([
+      [
+        'the users of a Host',
+        (member: FixtureUser, other: FixtureUser) => ({
+          hold: (client: PoolClient) =>
+            lockRow(client, 'user_agents', 'agent_name = $1 AND user_id = $2::uuid', [
+              HOST_NAME,
+              other.id,
+            ]),
+          save: () => setAgentUsers(HOST_NAME, [member.id, other.id], administrator.id),
+        }),
+      ],
+      [
+        'the Hosts of the member',
+        (member: FixtureUser) => ({
+          hold: (client: PoolClient) =>
+            lockRow(client, 'user_agents', 'agent_name = $1 AND user_id = $2::uuid', [
+              'race-second',
+              member.id,
+            ]),
+          save: () => setUserAgents(member.id, [HOST_NAME, 'race-second'], administrator.id),
+        }),
+      ],
+      [
+        'the Contexts of the member',
+        (member: FixtureUser) => ({
+          hold: (client: PoolClient) =>
+            lockRow(client, 'user_contexts', 'context_id = $1 AND user_id = $2::uuid', [
+              'race-second',
+              member.id,
+            ]),
+          save: () => setUserContexts(member.id, ['member-access-context'], administrator.id),
+        }),
+      ],
+    ])('lets a save of %s finish first', async (_writer, prepare) => {
+      await testPool.query(`DELETE FROM user_agents WHERE agent_name = $1`, [HOST_NAME])
+      const teams = await seedTeams()
+      const seeded = [
+        await fixture.seedMember('linked-a', outcome, teams),
+        await fixture.seedMember('linked-b', outcome, teams),
+      ]
+      // The save locks the rows in the order of the user id: the member's first.
+      const [member, other] = seeded.sort((a, b) => a.id.localeCompare(b.id))
+      await fixture.grantHost(member.id, 'race-second')
+      await testPool.query(
+        `INSERT INTO user_contexts (user_id, context_id) VALUES ($1::uuid, 'race-second')`,
+        [member.id]
+      )
+      const { hold, save } = prepare(member, other)
+
+      const [saved, removed] = await inOrder(hold, save, () => removeByAdministrator(member.id))
+
+      valueOf(saved)
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+      expect((await fixture.snapshot(other)).hosts).toHaveLength(1)
+    })
+
+    it('ends what the member is given while the removal waits for them', async () => {
+      const member = await fixture.seedMember('given-late', outcome, await seedTeams())
+      const recipeName = `race-recipe-${randomUUID()}`
+
+      const removed = await whileWaiting(
+        // Like the foreign key check of a grant, this stops the removal only.
+        client => client.query(`SELECT 1 FROM users WHERE id = $1 FOR KEY SHARE`, [member.id]),
+        () => removeByAdministrator(member.id),
+        async () => {
+          await setWorkflowGrants(RECIPE_NAMESPACE, recipeName, [member.id], administrator.id)
+          await fixture.grantHost(member.id, 'race-late-host')
+          await fixture.mintDesktopCode(member.id, null)
+          expect(await fixture.snapshot(member)).toMatchObject({
+            workflowGrants: expect.arrayContaining([
+              expect.objectContaining({ recipe_name: recipeName }),
+            ]),
+            hosts: expect.arrayContaining([
+              expect.objectContaining({ agent_name: 'race-late-host' }),
+            ]),
+          })
+        }
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+    })
+
+    it('waits for a conditional save of the Hosts of the team admin who removes', async () => {
+      const { manager, member } = await seedManagedMember('hosts-of-admin', outcome)
+      await fixture.grantHost(manager.id, 'race-kept')
+
+      const [saved, removed] = await inOrder(
+        client =>
+          lockRow(client, 'user_agents', 'agent_name = $1 AND user_id = $2::uuid', [
+            'race-kept',
+            manager.id,
+          ]),
+        // With the expected list, the save locks the whole table against writers.
+        () =>
+          setUserAgents(manager.id, ['race-kept', 'race-added'], administrator.id, ['race-kept']),
+        () => removeByTeamAdmin(manager, member)
+      )
+
+      expect(valueOf(saved)).toMatchObject({ agentNames: ['race-kept', 'race-added'] })
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+    })
+
+    it('finishes before a decision on a request to the member', async () => {
+      const member = await fixture.seedMember('decision', outcome, await seedTeams())
+      await testPool.query(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, communication_channel_ref, verified_at)
+         VALUES ($1::uuid, 'telegram', $2, 'race-channel', NOW())`,
+        [member.id, `tg-${member.id}`]
+      )
+
+      const [removed, decided] = await inOrder(
+        client =>
+          lockRow(client, 'workflow_approval_medium_accounts', 'user_id = $1::uuid', [member.id]),
+        () => removeByAdministrator(member.id),
+        // The row locks of an approval decision, in its order: the request, then
+        // the person whose authority it validates.
+        () =>
+          withTransaction(async db => {
+            await db.query(
+              `SELECT id FROM workflow_approval_requests WHERE id = $1::uuid FOR UPDATE`,
+              [member.approvals.pending]
+            )
+            await db.query(`SELECT id FROM users WHERE id = $1::uuid FOR SHARE`, [member.id])
+          })
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      valueOf(decided)
+      await expectRemoved(member, outcome)
+      expect(await recordDecision(member.approvals.pending, 'deny', { userId: member.id })).toEqual(
+        { ok: false, error: 'not_pending' }
+      )
+    })
+
+    const redeem = (member: MemberWithAccess) =>
+      redeemDesktopSignInCode({
+        ...member.desktopCode,
+        provider: {
+          memberAuthenticationActivated: true,
+          registrationId: DESKTOP_REGISTRATION_ID,
+          configurationGeneration: DESKTOP_CONFIGURATION_GENERATION,
+        } as Parameters<typeof redeemDesktopSignInCode>[0]['provider'],
+        contract: 'v2',
+        sessionPolicy: SESSION_POLICY,
+      })
+
+    it('ends a sign-in code before a redeem that starts during the removal', async () => {
+      const member = await fixture.seedMember('redeem-late', outcome, await seedTeams())
+
+      const [removed, redeemed] = await inOrder(
+        holdGfsGrant(member),
+        () => removeByAdministrator(member.id),
+        () => redeem(member)
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      expect(valueOf(redeemed)).toEqual({ status: 'invalid_code', verifierMismatch: false })
+      await expectRemoved(member, outcome)
+    })
+
+    it('ends the session of a redeem that was first', async () => {
+      const member = await fixture.seedMember('redeem-first', outcome, await seedTeams())
+
+      const [redeemed, removed] = await inOrder(
+        client => lockRow(client, 'users', 'id = $1::uuid', [member.id]),
+        () => redeem(member),
+        () => removeByAdministrator(member.id)
+      )
+
+      expect(valueOf(redeemed)).toMatchObject({ status: 'signed_in' })
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+      expect((await fixture.snapshot(member)).sessions).toHaveLength(outcome === 'retired' ? 2 : 0)
+    })
+
+    it('ends the membership of an invitation that is accepted first', async () => {
+      const teams = await seedTeams()
+      const member = await fixture.seedMember('accept-first', outcome, teams)
+
+      const [accepted, removed] = await inOrder(
+        client => lockRow(client, 'invitations', 'id = $1::uuid', [member.invitations.pending]),
+        () => acceptInvitationById([], member.email, member.invitations.pending),
+        () => removeByAdministrator(member.id)
+      )
+
+      expect(valueOf(accepted)).toMatchObject({ data: { userId: member.id } })
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+      // Proof that the acceptance gave the membership which the removal ended.
+      expect((await fixture.snapshot(member)).events.map(event => event.target_ref)).toContain(
+        `team_membership:${teams.left}:role:member`
+      )
+    })
+
+    it('refuses an invitation whose acceptance starts during the removal', async () => {
+      const member = await fixture.seedMember('accept-late', outcome, await seedTeams())
+
+      const [removed, accepted] = await inOrder(
+        holdGfsGrant(member),
+        () => removeByAdministrator(member.id),
+        () => acceptInvitationById([], member.email, member.invitations.pending)
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      expect(valueOf(accepted)).toHaveProperty('error')
+      await expectRemoved(member, outcome)
+      const accounts = await testPool.query(`SELECT id FROM users WHERE lower(email) = lower($1)`, [
+        member.email,
+      ])
+      expect(accounts.rowCount).toBe(outcome === 'retired' ? 1 : 0)
+    })
+
+    it('waits for the deletion of a team the member has rows of', async () => {
+      const teams = await seedTeams()
+      const member = await fixture.seedMember('team-gone', outcome, teams)
+      // Several invitations to the team, and a later row that stops the deletion
+      // after it deleted the member's own.
+      for (let index = 0; index < 5; index += 1) {
+        await fixture.invite(member.email, { purpose: 'member_invitation', teamId: teams.left })
+      }
+      const last = await fixture.seedUser('team-gone-last', outcome)
+      await fixture.addMembership(teams.left, last.id, 'member', 'deleted')
+
+      const [deleted, removed] = await inOrder(
+        client =>
+          lockRow(client, 'team_members', 'team_id = $1::uuid AND user_id = $2::uuid', [
+            teams.left,
+            last.id,
+          ]),
+        () => adminDeleteTeam(teams.left),
+        () => removeByAdministrator(member.id)
+      )
+
+      expect(valueOf(deleted)).toEqual({ ok: true, id: teams.left })
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      await expectRemoved(member, outcome)
+    })
+
+    it('lets a team be deleted after the removal of its last member', async () => {
+      const teams = await seedTeams()
+      const member = await fixture.seedMember('team-late', outcome, teams)
+
+      const [removed, deleted] = await inOrder(
+        holdGfsGrant(member),
+        () => removeByAdministrator(member.id),
+        () => adminDeleteTeam(teams.member)
+      )
+
+      expect(valueOf(removed)).toMatchObject({ outcome })
+      expect(valueOf(deleted)).toEqual({ ok: true, id: teams.member })
+      await expectRemoved(member, outcome)
+    })
+
+    it('ends the access once when two administrators remove the member at once', async () => {
+      const member = await fixture.seedMember('twice', outcome, await seedTeams())
+
+      const [first, second] = await inOrder(
+        holdGfsGrant(member),
+        () => removeByAdministrator(member.id),
+        () => removeByAdministrator(member.id)
+      )
+
+      expect(valueOf(first)).toMatchObject({ outcome, replayed: false })
+      expect(second).toMatchObject({
+        status: 'rejected',
+        reason: { code: outcome === 'retired' ? 'retirement_conflict' : 'not_found' },
+      })
+      await expectRemoved(member, outcome)
+      const rows = await fixture.snapshot(member)
+      expect(rows.events).toHaveLength(8)
+      expect(rows.gfsAudit).toHaveLength(2)
+      expect(rows.removals).toHaveLength(1)
+    })
+
+    it('answers the second of two equal requests as a replay', async () => {
+      const member = await fixture.seedMember('twice-same', outcome, await seedTeams())
+      const key = `race-same-${member.id}`
+
+      const [first, second] = await inOrder(
+        holdGfsGrant(member),
+        () => removeByAdministrator(member.id, key),
+        () => removeByAdministrator(member.id, key)
+      )
+
+      expect(valueOf(first)).toMatchObject({ outcome, replayed: false })
+      expect(valueOf(second)).toEqual({ ...valueOf(first), replayed: true })
+      expect((await fixture.snapshot(member)).events).toHaveLength(8)
+    })
+
+    it('lets two members who share recipes be removed at once', async () => {
+      const teams = await seedTeams()
+      const first = await fixture.seedMember('pair-a', outcome, teams)
+      const second = await fixture.seedMember('pair-b', outcome, teams)
+      for (const table of ['user_agents', 'user_workflow_triggers']) {
+        await testPool.query(`DELETE FROM ${table} WHERE user_id = ANY($1::uuid[])`, [
+          [first.id, second.id],
+        ])
+      }
+      // The two members hold the same recipes in opposite row orders. A lock on
+      // the recipe in the middle stops the first removal between the other two.
+      const names = Array.from({ length: 3 }, () => `race-pair-${randomUUID()}`)
+      const { rows } = await testPool.query<{ name: string }>(
+        `SELECT name FROM unnest($1::text[], $2::text[]) AS recipe(name, key)
+          ORDER BY hashtext(key)`,
+        [names, names.map(name => workflowUserGrantsLockKey(RECIPE_NAMESPACE, name))]
+      )
+      const [low, middle, high] = rows.map(row => row.name)
+      for (const name of [low, middle, high]) await fixture.grantWorkflow(first.id, name)
+      for (const name of [high, low]) await fixture.grantWorkflow(second.id, name)
+
+      const settled = await inOrder(
+        client =>
+          client.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
+            workflowUserGrantsLockKey(RECIPE_NAMESPACE, middle),
+          ]),
+        () => removeInRowOrder(first.id),
+        () => removeInRowOrder(second.id)
+      )
+
+      expect(settled.map(valueOf)).toEqual([
+        expect.objectContaining({ id: first.id, outcome }),
+        expect.objectContaining({ id: second.id, outcome }),
+      ])
+      await expectRemoved(first, outcome)
+      await expectRemoved(second, outcome)
+    })
+  })
+})
