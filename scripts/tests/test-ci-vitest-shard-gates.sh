@@ -3,12 +3,14 @@
 # required check as passing, so the required name `Build / test / typecheck (<svc>)` sits on a
 # gate job that must always run, need only its own shard job, check every shard result before it
 # reads the reports, and never soften a failure. The same holds for the gates of the split jobs
-# `Real Postgres integration (Postgres 16)` and `Shell script syntax (bash -n)`. This runs in the
-# required repo-hygiene job: a red pin blocks the merge.
+# `Real Postgres integration (Postgres 16)` and `Shell script syntax (bash -n)`. It also pins the
+# mcp-host shards' font cache and font install steps, and runs those steps' text against stub
+# apt and dpkg commands. This runs in the required repo-hygiene job: a red pin blocks the merge.
 #
 # Usage: test-ci-vitest-shard-gates.sh [workflow.yml]
 # With a path it checks only that file. Without one it checks .github/workflows/ci-public.yml,
-# then applies mutations to copies of it and requires the check to fail on each one.
+# then applies mutations to copies of it and requires the check, or the font step cases, to fail
+# on each one.
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -205,14 +207,54 @@ group("Chromium package sources") do |errors|
   end
 end
 
-# The mcp-host shards download fonts-noto-cjk (61 MB) from the apt mirror. A mirror connection
-# that trickles must fail the font step inside its own budget instead of using up the shard's
-# job timeout: every download attempt runs under a deadline, only the deadline is retried, the
-# step timeout outlasts all attempts so the step can report the failure itself, and it leaves
-# the rest of the job at least half the budget.
+# The mcp-host shards install the image fonts; fonts-noto-cjk alone is 61 MB. A cache hit
+# installs the cached packages without the apt mirror, and dpkg must then report every package
+# installed. A cached install that fails warns and falls back to the download, so the step
+# never skips the fonts. A miss downloads from the mirror. A mirror connection that trickles
+# must fail the font step inside its own budget instead of using up the shard's job timeout:
+# every download attempt runs under a deadline, only the deadline is retried, the step timeout
+# outlasts all attempts so the step can report the failure itself, and it leaves the rest of
+# the job at least half the budget. The cache steps around it are pinned too: the key names the
+# runner's Ubuntu release, its architecture and the package list; the restore and the save use
+# the same pinned action, path and key; a stalled restore gives up after a minute; and a merge
+# queue run, whose ref is used once, saves nothing.
 FONT_STEP = "Install the mcp-host image fonts".freeze
+FONT_KEY_STEP = "Name the mcp-host font cache".freeze
+FONT_RESTORE_STEP = "Restore the mcp-host font packages".freeze
+FONT_SAVE_STEP = "Save the mcp-host font packages".freeze
+FONT_CACHE_SHA = "caa296126883cff596d87d8935842f9db880ef25".freeze
+FONT_CACHE_WITH = {
+  "path" => "${{ runner.temp }}/mcp-host-fonts",
+  "key" => "${{ steps.font-cache-key.outputs.key }}"
+}.freeze
+FONT_ENV = {
+  "FONT_CACHE_HIT" => "${{ steps.font-cache.outputs.cache-hit }}",
+  "FONT_DEBS" => "${{ runner.temp }}/mcp-host-fonts"
+}.freeze
+FONT_RESTORE_ENV = { "SEGMENT_DOWNLOAD_TIMEOUT_MINS" => "1" }.freeze
+FONT_SAVE_IF = "steps.fonts.outputs.save == 'true' && github.event_name != 'merge_group'".freeze
+FONT_KEY_RUN = <<~'RUN'.freeze
+  set -euo pipefail
+  test -n "$ImageOS"
+  packages="fonts-dejavu-core fonts-noto-core fonts-noto-cjk"
+  echo "key=mcp-host-fonts-v1-$ImageOS-$RUNNER_ARCH-${packages// /+}" >>"$GITHUB_OUTPUT"
+RUN
 FONT_RUN = <<~'RUN'.freeze
   set -euo pipefail
+  # Succeeds when dpkg reports every font package installed.
+  fonts_installed() {
+    local pkg
+    for pkg in fonts-dejavu-core fonts-noto-core fonts-noto-cjk; do
+      [ "$(dpkg-query -W -f='${Status}' "$pkg")" = "install ok installed" ] || { echo "$pkg is not installed."; return 1; }
+    done
+  }
+  if [ "$FONT_CACHE_HIT" = true ]; then
+    if sudo dpkg -i "$FONT_DEBS"/*.deb && fonts_installed; then
+      echo "Installed the fonts from the Actions cache, without the apt mirror."
+      exit 0
+    fi
+    echo "::warning::The cached font packages did not install. Downloading them from the apt mirror instead."
+  fi
   ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
   if [ ! -s "$ubuntu_sources" ]; then
     echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
@@ -220,6 +262,8 @@ FONT_RUN = <<~'RUN'.freeze
   fi
   apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
   sudo apt-get update "${apt_sources[@]}" --error-on=any --no-list-cleanup
+  # Empty apt's archive directory, so that it holds only what this step downloads.
+  sudo apt-get clean
   for attempt in 1 2 3; do
     status=0
     sudo timeout -k 10 150 apt-get install "${apt_sources[@]}" -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
@@ -236,6 +280,18 @@ FONT_RUN = <<~'RUN'.freeze
     echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
   done
   sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+  # A miss keeps what it downloaded for the save step. A failed cached
+  # install keeps nothing: its key already has an entry. Nothing is kept
+  # when the runner image already has every package.
+  if [ "$FONT_CACHE_HIT" != true ]; then
+    shopt -s nullglob
+    downloaded=(/var/cache/apt/archives/*.deb)
+    if [ "${#downloaded[@]}" -gt 0 ]; then
+      mkdir -p "$FONT_DEBS"
+      cp "${downloaded[@]}" "$FONT_DEBS"/
+      echo "save=true" >>"$GITHUB_OUTPUT"
+    fi
+  fi
 RUN
 FONT_KILL, FONT_DEADLINE = FONT_RUN[/timeout -k (\d+) (\d+) apt-get/, 0].scan(/\d+/).map(&:to_i)
 FONT_ATTEMPTS = FONT_RUN[/for attempt in ([\d ]+);/, 1].split.length
@@ -243,14 +299,28 @@ FONT_ATTEMPTS = FONT_RUN[/for attempt in ([\d ]+);/, 1].split.length
 group("mcp-host font install") do |errors|
   shards = jobs["mcp-host-shards"] || {}
   steps = steps_of(shards)
-  fonts = named(steps, FONT_STEP)
-  if fonts.length != 1
-    errors << "want one step '#{FONT_STEP}' in mcp-host-shards, found #{fonts.length}"
-    next
+  found = [FONT_KEY_STEP, FONT_RESTORE_STEP, FONT_STEP, FONT_SAVE_STEP].map do |name|
+    matches = named(steps, name)
+    errors << "want one step '#{name}' in mcp-host-shards, found #{matches.length}" unless matches.length == 1
+    matches.first
   end
-  step = fonts.first
+  next if found.include?(nil)
+  key, restore, step, save = found
+  errors << "the font cache key step id is #{key["id"].inspect}, want \"font-cache-key\"" unless key["id"] == "font-cache-key"
+  errors << "the font cache key step run is #{key["run"].inspect}, want #{FONT_KEY_RUN.inspect}" unless key["run"] == FONT_KEY_RUN
+  errors << "the font cache restore id is #{restore["id"].inspect}, want \"font-cache\"" unless restore["id"] == "font-cache"
+  errors << "the font cache restore uses #{restore["uses"].inspect}, want actions/cache/restore@#{FONT_CACHE_SHA}" unless restore["uses"] == "actions/cache/restore@#{FONT_CACHE_SHA}"
+  errors << "the font cache restore with is #{restore["with"].inspect}, want #{FONT_CACHE_WITH.inspect}" unless restore["with"] == FONT_CACHE_WITH
+  errors << "the font cache restore env is #{restore["env"].inspect}, want #{FONT_RESTORE_ENV.inspect}" unless restore["env"] == FONT_RESTORE_ENV
+  errors << "the font step id is #{step["id"].inspect}, want \"fonts\"" unless step["id"] == "fonts"
+  errors << "the font step env is #{step["env"].inspect}, want #{FONT_ENV.inspect}" unless step["env"] == FONT_ENV
   errors << "the font step run is #{step["run"].inspect}, want #{FONT_RUN.inspect}" unless step["run"] == FONT_RUN
-  errors << "the font step has an if: #{step["if"].inspect}" if step.key?("if")
+  errors << "the font cache save uses #{save["uses"].inspect}, want actions/cache/save@#{FONT_CACHE_SHA}" unless save["uses"] == "actions/cache/save@#{FONT_CACHE_SHA}"
+  errors << "the font cache save with is #{save["with"].inspect}, want #{FONT_CACHE_WITH.inspect}" unless save["with"] == FONT_CACHE_WITH
+  errors << "the font cache save if is #{save["if"].inspect}, want #{FONT_SAVE_IF.inspect}" unless save["if"] == FONT_SAVE_IF
+  [[key, "the font cache key step"], [restore, "the font cache restore"], [step, "the font step"]].each do |s, label|
+    errors << "#{label} has an if: #{s["if"].inspect}" if s.key?("if")
+  end
   job_timeout = shards["timeout-minutes"]
   step_timeout = step["timeout-minutes"]
   if !step_timeout.is_a?(Integer) || !job_timeout.is_a?(Integer) || !step_timeout.between?(1, job_timeout / 2)
@@ -258,6 +328,8 @@ group("mcp-host font install") do |errors|
   elsif step_timeout * 60 <= FONT_ATTEMPTS * (FONT_DEADLINE + FONT_KILL)
     errors << "the font step timeout-minutes #{step_timeout} ends before #{FONT_ATTEMPTS} attempts of #{FONT_DEADLINE}+#{FONT_KILL} s"
   end
+  at = found.map { |s| steps.index(s) }
+  errors << "the font steps must run in the order #{found.map { |s| s["name"] }}" unless at == at.sort
   test_at = steps.index { |s| s["name"] == "Test" }
   errors << "the font step must come before 'Test'" unless test_at && steps.index(step) < test_at
 end
@@ -627,11 +699,266 @@ RUBY
 
 run_check() { RUBYOPT=--disable=gems ruby -ryaml "$WORK/check.rb" "$@"; }
 
+# ─── The font steps, run against stub commands ──────────────────────────────────────────────────
+# The pins above fix the text of the font cache key step and the font step; this runs that text.
+# It takes both run texts from mcp-host-shards, points the font step's two system paths (the
+# Ubuntu sources file and apt's archive directory) into a scratch root, and runs each under this
+# bash with sudo, timeout, apt-get, dpkg and dpkg-query replaced by stubs that log their calls.
+STUBS="$WORK/stubs"
+FAKE="$WORK/fake"
+export FAKE
+mkdir -p "$STUBS"
+cat >"$STUBS/sudo" <<'EOF'
+#!/usr/bin/env bash
+exec "$@"
+EOF
+cat >"$STUBS/timeout" <<'EOF'
+#!/usr/bin/env bash
+# timeout -k <grace> <deadline> <command>...: logs its bounds and the command it bounds, and
+# fails with 124 (the deadline) while $FAKE/deadlines counts above zero.
+echo "timeout $1 $2 $3 $4 $5" >>"$FAKE/calls"
+shift 3
+left="$(cat "$FAKE/deadlines")"
+if [ "$left" -gt 0 ]; then
+  echo $((left - 1)) >"$FAKE/deadlines"
+  exit 124
+fi
+exec "$@"
+EOF
+cat >"$STUBS/apt-get" <<'EOF'
+#!/usr/bin/env bash
+# update succeeds and clean empties the archive directory. An install fails with $APT_STATUS
+# when it is set. A --download-only install puts the packages the fonts need into the archive
+# directory, and any other install marks the font packages it names installed.
+echo "apt-get $*" >>"$FAKE/calls"
+case "$1" in
+  update) exit 0 ;;
+  clean) rm -f "$FAKE/archives"/*.deb; exit 0 ;;
+esac
+[ -z "${APT_STATUS:-}" ] || exit "$APT_STATUS"
+case " $* " in
+  *" --download-only "*)
+    for pkg in fonts-noto-cjk fonts-noto-core fonts-noto-mono; do echo "$pkg" >"$FAKE/archives/${pkg}_1_all.deb"; done
+    exit 0
+    ;;
+esac
+for arg in "$@"; do
+  case "$arg" in fonts-*) touch "$FAKE/installed/$arg" ;; esac
+done
+EOF
+cat >"$STUBS/dpkg" <<'EOF'
+#!/usr/bin/env bash
+# dpkg -i <file>...: marks each package installed. A missing file, or one whose content is
+# "corrupt", fails the call.
+echo "dpkg $*" >>"$FAKE/calls"
+[ "$1" = -i ] || exit 2
+shift
+status=0
+for deb in "$@"; do
+  if [ ! -f "$deb" ] || [ "$(cat "$deb")" = corrupt ]; then
+    echo "dpkg: error processing archive $deb" >&2
+    status=1
+    continue
+  fi
+  name="$(basename "$deb")"
+  touch "$FAKE/installed/${name%%_*}"
+done
+exit "$status"
+EOF
+cat >"$STUBS/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+# dpkg-query -W -f=<format> <package>: the status of the package named last.
+for pkg in "$@"; do :; done
+if [ -e "$FAKE/installed/$pkg" ]; then
+  printf 'install ok installed'
+else
+  echo "dpkg-query: no packages found matching $pkg" >&2
+  exit 1
+fi
+EOF
+chmod +x "$STUBS"/*
+
+cat >"$WORK/font-steps.rb" <<'RUBY'
+require "yaml"
+workflow, root, key_out, font_out = ARGV
+steps = YAML.load_file(workflow).dig("jobs", "mcp-host-shards", "steps") || []
+run_of = lambda do |name|
+  step = steps.find { |s| s["name"] == name }
+  abort "no step '#{name}' in mcp-host-shards" unless step
+  step["run"].to_s
+end
+File.write(key_out, run_of.call("Name the mcp-host font cache"))
+run = run_of.call("Install the mcp-host image fonts")
+{ "/etc/apt/sources.list.d/ubuntu.sources" => "#{root}/ubuntu.sources", "/var/cache/apt/archives" => "#{root}/archives" }.each do |path, fake|
+  abort "the font step does not name #{path}" unless run.include?(path)
+  run = run.gsub(path, fake)
+end
+File.write(font_out, run)
+RUBY
+
+# A runner image that has fonts-dejavu-core, as ubuntu-24.04 does. With `cached`, the restore
+# step found the three packages the image lacks.
+new_root() {
+  rm -rf "$FAKE"
+  mkdir -p "$FAKE/archives" "$FAKE/installed"
+  echo 'Types: deb' >"$FAKE/ubuntu.sources"
+  echo 0 >"$FAKE/deadlines"
+  : >"$FAKE/calls"
+  : >"$FAKE/output"
+  touch "$FAKE/installed/fonts-dejavu-core"
+  if [ "${1:-}" = cached ]; then
+    mkdir -p "$FAKE/debs"
+    for pkg in fonts-noto-cjk fonts-noto-core fonts-noto-mono; do echo "$pkg" >"$FAKE/debs/${pkg}_1_all.deb"; done
+  fi
+}
+
+# run_font_step <cache-hit> [apt status]: sets step_status, step_out and calls.
+run_font_step() {
+  step_status=0
+  step_out="$(PATH="$STUBS:$PATH" FONT_CACHE_HIT="$1" FONT_DEBS="$FAKE/debs" GITHUB_OUTPUT="$FAKE/output" APT_STATUS="${2:-}" \
+    "$BASH" --noprofile --norc -eo pipefail "$WORK/font-step.sh" 2>&1)" || step_status=$?
+  calls="$(cat "$FAKE/calls")"
+}
+
+# want <problem> <command>...: records the problem when the command fails.
+want() {
+  local problem="$1"
+  shift
+  "$@" || problems="$problems $problem;"
+}
+count_of() { grep -cF -- "$1" <<<"$2" || true; }
+has() { grep -qF -- "$1" <<<"$2"; }
+lacks() { ! grep -qF -- "$1" <<<"$2"; }
+fonts_in_place() { [ -e "$FAKE/installed/fonts-dejavu-core" ] && [ -e "$FAKE/installed/fonts-noto-core" ] && [ -e "$FAKE/installed/fonts-noto-cjk" ]; }
+saves() { grep -qx 'save=true' "$FAKE/output"; }
+# The file names the step left for the save step, in order (a missing directory lists as *).
+kept_for_cache() {
+  local deb names=""
+  for deb in "$FAKE/debs"/*; do names="$names${deb##*/} "; done
+  echo "$names"
+}
+keeps_nothing() { ! saves; }
+mirror_install() { grep -qx 'apt-get install -o Dir::Etc::sourcelist=[^ ]* -o Dir::Etc::sourceparts=- -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk' <<<"$calls"; }
+no_mirror_install() { ! mirror_install; }
+report_font() {
+  if [ -z "$problems" ]; then
+    echo "ok   - font step: $1"
+  else
+    echo "FAIL - font step: $1:$problems"
+    font_failed=1
+  fi
+  problems=""
+}
+
+# font_behaviour <workflow>: runs every case; prints ok/FAIL per case and fails on any FAIL.
+font_behaviour() {
+  local hit cached_debs
+  font_failed=0
+  problems=""
+  if ! RUBYOPT=--disable=gems ruby "$WORK/font-steps.rb" "$1" "$FAKE" "$WORK/key-step.sh" "$WORK/font-step.sh" >"$WORK/font-steps.err" 2>&1; then
+    echo "FAIL - font step: $(cat "$WORK/font-steps.err")"
+    return 1
+  fi
+  cached_debs="dpkg -i $FAKE/debs/fonts-noto-cjk_1_all.deb $FAKE/debs/fonts-noto-core_1_all.deb $FAKE/debs/fonts-noto-mono_1_all.deb"
+
+  new_root
+  out="$(ImageOS=ubuntu24 RUNNER_ARCH=X64 GITHUB_OUTPUT="$FAKE/output" "$BASH" --noprofile --norc -eo pipefail "$WORK/key-step.sh" 2>&1)" || problems="$problems exited non-zero: $out;"
+  want "wrote $(cat "$FAKE/output"), want key=mcp-host-fonts-v1-ubuntu24-X64-fonts-dejavu-core+fonts-noto-core+fonts-noto-cjk" \
+    grep -qx 'key=mcp-host-fonts-v1-ubuntu24-X64-fonts-dejavu-core+fonts-noto-core+fonts-noto-cjk' "$FAKE/output"
+  report_font "the cache key names the Ubuntu release, the architecture and the packages"
+
+  new_root
+  if (unset ImageOS; RUNNER_ARCH=X64 GITHUB_OUTPUT="$FAKE/output" "$BASH" --noprofile --norc -eo pipefail "$WORK/key-step.sh") >/dev/null 2>&1; then
+    problems="$problems exited 0;"
+  fi
+  want "wrote a key: $(cat "$FAKE/output")" lacks 'key=' "$(cat "$FAKE/output")"
+  report_font "the cache key step fails without ImageOS"
+
+  new_root cached
+  run_font_step true
+  want "exited $step_status, want 0" [ "$step_status" = 0 ]
+  want "did not dpkg -i the cached packages" has "$cached_debs" "$calls"
+  want "ran apt-get" lacks "apt-get" "$calls"
+  want "warned" lacks "::warning::" "$step_out"
+  want "asked the save step to run" keeps_nothing
+  want "left a font package uninstalled" fonts_in_place
+  report_font "a cache hit installs the cached packages with dpkg, without the apt mirror"
+
+  new_root cached
+  echo corrupt >"$FAKE/debs/fonts-noto-cjk_1_all.deb"
+  run_font_step true
+  want "exited $step_status, want 0" [ "$step_status" = 0 ]
+  want "warned $(count_of '::warning::' "$step_out") times, want once" [ "$(count_of '::warning::' "$step_out")" = 1 ]
+  want "did not download under the deadline" has "timeout -k 10 150 apt-get install" "$calls"
+  want "did not install from the mirror" mirror_install
+  want "asked the save step to run" keeps_nothing
+  want "left a font package uninstalled" fonts_in_place
+  report_font "a cached package that dpkg cannot install falls back to the mirror with a warning"
+
+  new_root cached
+  rm "$FAKE/installed/fonts-dejavu-core"
+  run_font_step true
+  want "exited $step_status, want 0" [ "$step_status" = 0 ]
+  want "did not name the missing package" has "fonts-dejavu-core is not installed." "$step_out"
+  want "warned $(count_of '::warning::' "$step_out") times, want once" [ "$(count_of '::warning::' "$step_out")" = 1 ]
+  want "did not install from the mirror" mirror_install
+  want "asked the save step to run" keeps_nothing
+  want "left a font package uninstalled" fonts_in_place
+  report_font "a cache that lacks a package falls back to the mirror with a warning"
+
+  for hit in '' false; do
+    new_root
+    echo stray >"$FAKE/archives/stray_1_all.deb"
+    run_font_step "$hit"
+    want "exited $step_status, want 0" [ "$step_status" = 0 ]
+    want "did not download under the deadline" has "timeout -k 10 150 apt-get install" "$calls"
+    want "ran dpkg" lacks "dpkg " "$calls"
+    want "warned" lacks "::warning::" "$step_out"
+    want "did not install from the mirror" mirror_install
+    want "left a font package uninstalled" fonts_in_place
+    want "did not ask the save step to run" saves
+    want "kept '$(kept_for_cache)' for the cache, want only the downloaded packages" \
+      [ "$(kept_for_cache)" = "fonts-noto-cjk_1_all.deb fonts-noto-core_1_all.deb fonts-noto-mono_1_all.deb " ]
+    report_font "a miss (cache-hit '$hit') downloads, installs and keeps only what it downloaded for the cache"
+  done
+
+  new_root
+  echo 2 >"$FAKE/deadlines"
+  run_font_step ''
+  want "exited $step_status, want 0" [ "$step_status" = 0 ]
+  want "ran $(count_of 'timeout -k 10 150' "$calls") download attempts, want 3" [ "$(count_of 'timeout -k 10 150' "$calls")" = 3 ]
+  want "warned $(count_of '::warning::' "$step_out") times, want twice" [ "$(count_of '::warning::' "$step_out")" = 2 ]
+  want "did not ask the save step to run" saves
+  report_font "a download that misses its deadline twice is retried and succeeds"
+
+  new_root
+  echo 3 >"$FAKE/deadlines"
+  run_font_step ''
+  want "exited $step_status, want 1" [ "$step_status" = 1 ]
+  want "reported $(count_of '::error::' "$step_out") errors, want 1" [ "$(count_of '::error::' "$step_out")" = 1 ]
+  want "installed after the failed download" no_mirror_install
+  want "asked the save step to run" keeps_nothing
+  report_font "a download that misses its deadline 3 times fails the step"
+
+  new_root
+  run_font_step '' 100
+  want "exited $step_status, want apt's 100" [ "$step_status" = 100 ]
+  want "ran $(count_of 'timeout -k 10 150' "$calls") download attempts, want 1" [ "$(count_of 'timeout -k 10 150' "$calls")" = 1 ]
+  want "warned" lacks "::warning::" "$step_out"
+  report_font "an apt failure other than the deadline fails the step at once"
+
+  return "$font_failed"
+}
+
 # A caller supplying a single workflow still checks only that file.
 scheduler="$REPO_ROOT/.github/workflows/desktop-scheduler-stall.yml"
 if [ "$#" -gt 0 ]; then scheduler=; fi
 if ! run_check "$WORKFLOW" ${scheduler:+"$scheduler"}; then
   echo "FAIL - $WORKFLOW breaks the sharded test gate rules above" >&2
+  exit 1
+fi
+if ! font_behaviour "$WORKFLOW"; then
+  echo "FAIL - the mcp-host font steps in $WORKFLOW do not behave as above" >&2
   exit 1
 fi
 
@@ -710,13 +1037,73 @@ mutation 'font step includes unrelated apt sources' 'the font step run is' mcp-h
 mutation 'font install drops the selected sources' 'the font step run is' mcp-host-shards 'sudo apt-get install "${apt_sources[@]}"' 'sudo apt-get install'
 
 # mcp-host font install: a slow apt mirror must fail the step inside its own budget.
-mutation 'font step without a timeout' 'the font step timeout-minutes is nil' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n'
-mutation 'font step timeout as long as the job' 'the font step timeout-minutes is 20, want an integer from 1 to half' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 20\n'
-mutation 'font step timeout shorter than its attempts' 'the font step timeout-minutes 7 ends before 3 attempts of 150+10 s' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 7\n'
+mutation 'font step without a timeout' 'the font step timeout-minutes is nil' mcp-host-shards $'        id: fonts\n        timeout-minutes: 10\n' $'        id: fonts\n'
+mutation 'font step timeout as long as the job' 'the font step timeout-minutes is 20, want an integer from 1 to half' mcp-host-shards $'        id: fonts\n        timeout-minutes: 10\n' $'        id: fonts\n        timeout-minutes: 20\n'
+mutation 'font step timeout shorter than its attempts' 'the font step timeout-minutes 7 ends before 3 attempts of 150+10 s' mcp-host-shards $'        id: fonts\n        timeout-minutes: 10\n' $'        id: fonts\n        timeout-minutes: 7\n'
 mutation 'font download without a deadline' 'the font step run is' mcp-host-shards 'sudo timeout -k 10 150 apt-get install' 'sudo apt-get install'
 # shellcheck disable=SC2016 # the workflow text holds a literal $status.
 mutation 'font download retried on any apt failure' 'the font step run is' mcp-host-shards $'            if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then\n              exit "$status"\n            fi\n' ''
 mutation 'font step skipped' 'the font step has an if: false' mcp-host-shards $'      - name: Install the mcp-host image fonts\n' $'      - name: Install the mcp-host image fonts\n        if: false\n'
+
+# mcp-host font cache: the steps around the install.
+mutation 'font cache key step skipped' 'the font cache key step has an if: false' mcp-host-shards $'      - name: Name the mcp-host font cache\n' $'      - name: Name the mcp-host font cache\n        if: false\n'
+mutation 'font cache restore skipped' 'the font cache restore has an if: false' mcp-host-shards $'      - name: Restore the mcp-host font packages\n' $'      - name: Restore the mcp-host font packages\n        if: false\n'
+mutation 'font cache restore by tag' 'the font cache restore uses "actions/cache/restore@v5"' mcp-host-shards 'uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0' 'uses: actions/cache/restore@v5'
+mutation 'font cache restore with a 10-minute stall' 'the font cache restore env is' mcp-host-shards "SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'" "SEGMENT_DOWNLOAD_TIMEOUT_MINS: '10'"
+mutation 'font cache restore by key prefix' 'the font cache restore with is' mcp-host-shards $'          key: ${{ steps.font-cache-key.outputs.key }}\n\n      # On a cache hit' $'          key: ${{ steps.font-cache-key.outputs.key }}\n          restore-keys: mcp-host-fonts-\n\n      # On a cache hit'
+# shellcheck disable=SC2016 # the workflow text holds a literal expression.
+mutation 'font step does not read the cache result' 'the font step env is' mcp-host-shards 'FONT_CACHE_HIT: ${{ steps.font-cache.outputs.cache-hit }}' "FONT_CACHE_HIT: 'false'"
+mutation 'font step renamed away from the save condition' 'the font step id is "font-install"' mcp-host-shards $'        id: fonts\n' $'        id: font-install\n'
+mutation 'font cache saved from the merge queue' 'the font cache save if is' mcp-host-shards "if: steps.fonts.outputs.save == 'true' && github.event_name != 'merge_group'" "if: steps.fonts.outputs.save == 'true'"
+mutation 'font cache saved after a failed install' 'the font cache save if is' mcp-host-shards "if: steps.fonts.outputs.save == 'true' && github.event_name != 'merge_group'" "if: always() && steps.fonts.outputs.save == 'true' && github.event_name != 'merge_group'"
+mutation 'font cache saved to another path' 'the font cache save with is' mcp-host-shards $'        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0\n        with:\n          path: ${{ runner.temp }}/mcp-host-fonts\n' $'        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0\n        with:\n          path: ${{ runner.temp }}/fonts\n'
+mutation 'a font cache restore ahead of its key' 'the font steps must run in the order' mcp-host-shards $'      - name: Name the mcp-host font cache\n        id: font-cache-key\n' $'      - name: Restore the mcp-host font packages\n        id: font-cache-early\n        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0\n\n      - name: Name the mcp-host font cache\n        id: font-cache-key\n'
+
+# mcp-host font steps run against stubs: each mutation edits the step text and must make a case
+# of font_behaviour fail, apart from the text pin above.
+behaviour_mutation() { # <name> <expected FAIL line substring> <old> <new>
+  local name="$1" want="$2" old="$3" new="$4" out
+  if ! out="$(RUBYOPT=--disable=gems ruby "$WORK/mutate.rb" "$WORKFLOW" "$WORK/mutated.yml" mcp-host-shards "$old" "$new" 2>&1)"; then
+    echo "FAIL - behaviour mutation '$name' did not apply: $out" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+    return
+  fi
+  if font_behaviour "$WORK/mutated.yml" >"$WORK/mutated.out" 2>&1; then
+    echo "FAIL - behaviour mutation '$name' passed the font step cases" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+  elif ! grep -F -- "FAIL - font step: " "$WORK/mutated.out" | grep -qF -- "$want"; then
+    echo "FAIL - behaviour mutation '$name' failed another case, want '$want': $(grep -F 'FAIL - ' "$WORK/mutated.out" | head -3)" >&2
+    MUTATIONS_FAILED=$((MUTATIONS_FAILED + 1))
+  else
+    echo "ok   - behaviour mutation '$name' fails with '$want'"
+  fi
+}
+# shellcheck disable=SC2016 # the workflow text holds literal shell expansions.
+behaviour_mutation 'a cache hit that installs nothing' 'a cache hit installs the cached packages with dpkg, without the apt mirror: did not dpkg -i the cached packages' \
+  'if sudo dpkg -i "$FONT_DEBS"/*.deb && fonts_installed; then' 'if true; then'
+# shellcheck disable=SC2016
+behaviour_mutation 'a cached install trusted without the package check' 'a cache that lacks a package falls back to the mirror with a warning: did not name the missing package; warned 0 times, want once' \
+  'if sudo dpkg -i "$FONT_DEBS"/*.deb && fonts_installed; then' 'if sudo dpkg -i "$FONT_DEBS"/*.deb; then'
+behaviour_mutation 'a failed cached install skips the download' 'a cached package that dpkg cannot install falls back to the mirror with a warning: warned 0 times, want once; did not download' \
+  $'            echo "::warning::The cached font packages did not install. Downloading them from the apt mirror instead."\n' $'            exit 0\n'
+behaviour_mutation 'a failed cached install fails the step' 'a cached package that dpkg cannot install falls back to the mirror with a warning: exited 1, want 0' \
+  $'            echo "::warning::The cached font packages did not install. Downloading them from the apt mirror instead."\n' $'            exit 1\n'
+behaviour_mutation 'a failed cached install falls back silently' 'a cached package that dpkg cannot install falls back to the mirror with a warning: warned 0 times, want once;' \
+  $'            echo "::warning::The cached font packages did not install. Downloading them from the apt mirror instead."\n' ''
+# shellcheck disable=SC2016
+behaviour_mutation 'a miss keeps nothing for the cache' "a miss (cache-hit '') downloads, installs and keeps only what it downloaded for the cache: did not ask the save step to run" \
+  $'              echo "save=true" >>"$GITHUB_OUTPUT"\n' ''
+# shellcheck disable=SC2016
+behaviour_mutation 'a failed cached install saves again' 'a cached package that dpkg cannot install falls back to the mirror with a warning: asked the save step to run' \
+  $'          if [ "$FONT_CACHE_HIT" != true ]; then\n            shopt -s nullglob\n' $'          if true; then\n            shopt -s nullglob\n'
+behaviour_mutation 'the cache keeps what apt already had' "a miss (cache-hit '') downloads, installs and keeps only what it downloaded for the cache: kept 'fonts-noto-cjk_1_all.deb fonts-noto-core_1_all.deb fonts-noto-mono_1_all.deb stray_1_all.deb '" \
+  $'          sudo apt-get clean\n' ''
+# shellcheck disable=SC2016
+behaviour_mutation 'a cache hit counted only from cache-hit false' "a miss (cache-hit '') downloads" \
+  'if [ "$FONT_CACHE_HIT" = true ]; then' 'if [ "$FONT_CACHE_HIT" != false ]; then'
+# shellcheck disable=SC2016
+behaviour_mutation 'a cache key without the Ubuntu release' 'the cache key names the Ubuntu release, the architecture and the packages: wrote' \
+  'key=mcp-host-fonts-v1-$ImageOS-$RUNNER_ARCH-' 'key=mcp-host-fonts-v1-$RUNNER_ARCH-'
 
 # Real Postgres integration: the gate and its shard job.
 mutation 'real Postgres gate without if: always()' "if is nil, want '\${{ always() }}'" control-api-migration-gate $'    if: ${{ always() }}\n' ''

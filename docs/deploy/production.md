@@ -73,8 +73,9 @@ of agents and connectors you plan to run, then measure.
 
 Base runs one Postgres Deployment (`control-postgres` in `control-plane`):
 `postgres:16-alpine`, one replica, `strategy: Recreate`, one 5Gi RWO PVC with no
-`storageClassName` set. It has no replication, no failover and no backup job.
-Back it up yourself.
+`storageClassName` set. It has no replication, no failover and no scheduled
+backup job. Back it up yourself, with the
+[backup and restore scripts](control-database-backup.md).
 
 Moving to an external Postgres is **not** one connection string. Several
 services read their own Secret, and the provisioning scripts assume the
@@ -418,7 +419,9 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
     and repair those first, see
     [Per-Host channel-reader RBAC](releases-and-upgrades.md#per-host-channel-reader-rbac).
     Before HCC rolls out, in this order:
-    1. Apply the CRDs, so the CommunicationChannel schema keeps `status`:
+    1. Run the release-floor check of [step 4](#install-order) below. Only if
+       it exits 0, apply the CRDs, so the CommunicationChannel schema keeps
+       `status`:
 
        ```bash
        kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
@@ -685,16 +688,26 @@ command; do not rely on your kubeconfig's current context. The examples use
 `KCTX`, and the same value goes into each script's `CONTEXT`:
 
 ```bash
-KCTX=<your-context>
-kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
+KCTX='<your-context>'
+```
+
+Confirm that this is the cluster you mean:
+
+```bash
+kubectl --context "${KCTX:?set it first}" cluster-info
 ```
 
 1. **CRDs.**
 
    ```bash
-   helm --kube-context "$KCTX" install clerum-crds ./charts/clerum-crds
-   # After chart upgrades, re-apply the CRD YAML (Helm 3 does not upgrade crds/):
-   kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+   helm --kube-context "${KCTX:?set it first}" install clerum-crds ./charts/clerum-crds
+   ```
+
+   Helm 3 does not upgrade `crds/`, so on every upgrade apply the CRD YAML
+   yourself, after the release-floor check of step 4 has exited 0:
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" apply -f ./charts/clerum-crds/crds/
    ```
 
 2. **Namespaces.** The key scripts write into existing namespaces, so create
@@ -753,13 +766,75 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    - Secrets for LLM keys and channel credentials are separate; see
      [LLM providers (operator guide)](llm-providers.md).
 
-4. **Apply your overlay** (`kubectl --context "$KCTX" apply -k <your-overlay>`), with the
-   ghcr component pinned to one release tag.
+4. **Check the release floor, then apply your overlay**, with the ghcr
+   component pinned to one release tag. Run the check before every apply,
+   the first install and each upgrade, from the checkout of the release you
+   are about to apply. On an upgrade, run it before you apply the CRDs too:
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" bash deploy/scripts/run-control-api-db-migration.sh \
+     --check-release-floor --overlay <your-overlay>
+   ```
+
+   It renders your overlay, reads the control-api, workflow-recipes and
+   gfs-controller image references from it, and applies nothing. Apply only if
+   it exits 0:
+
+   ```bash
+   kubectl --context "$KCTX" apply -k <your-overlay>
+   ```
+
+   The check needs `kubectl`, `ruby` and
+   [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane),
+   with read access to your image registry. `crane` is called only when a floor
+   is recorded, or the database already has the new schema or cannot be read. The
+   check prints one reason code:
+
+   | Code                            | Exit | Meaning                                                                                                       |
+   | ------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------- |
+   | `floor_not_crossed`, `eligible` | 0    | Apply.                                                                                                        |
+   | `floor_missing`                 | 0    | Apply. The database has the new schema and no floor is recorded yet; step 5 records it when it completes.     |
+   | `release_below_floor`           | 3    | This release, or the checkout you run it from, is older than the database allows. Use a newer one.            |
+   | `pin_missing`                   | 3    | The floor names a service whose image your overlay does not name.                                             |
+   | `pin_unreadable`                | 3    | An image label or the capability file of the checkout could not be read. The error above the code says which. |
+   | `target_unreadable`             | 3    | The floor, or the database that decides without one, could not be read. The error above the code says which.  |
+
+   A recorded floor decides without the database. Without one, a database that
+   cannot be read does not stop a release that has the new schema, because that
+   release may be what repairs it: the code is `eligible`, with a WARNING. Any
+   other release is refused with `target_unreadable`: bring the database back
+   first, then check again.
+
+   **Going back to a release below a recorded floor is not supported.** The
+   floor is the ConfigMap `control-api-release-floor` in `control-plane`. Do not
+   delete it to get an older release through. A restored backup from before the
+   floor still needs the newer release.
+
+   **A damaged floor** refuses every release with `target_unreadable`, the right one
+   too: its `requiredCapabilities` is empty or malformed. Put the recorded value
+   back, for example the one you [kept next to your
+   backup](control-database-backup.md#what-the-backup-does-not-cover):
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" -n control-plane patch configmap control-api-release-floor \
+     --type merge -p '{"data":{"requiredCapabilities":"<recorded value>"}}'
+   ```
+
+   If you do not have it, delete the ConfigMap. The check then asks the database, and
+   step 5 records the floor again when the release has the new schema:
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" -n control-plane delete configmap control-api-release-floor
+   ```
 
 5. **Database migrations and roles.** Run
    [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
    `--overlay <your-overlay>`, then
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
+   The migration script runs the same release-floor check itself, and records
+   the floor after a verified migration. If the database cannot be read at that
+   moment, the run fails with `target_unreadable`: bring it back and run the
+   script again.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).
@@ -816,8 +891,11 @@ must send both a non-empty `reason` and an `Idempotency-Key`.
 
 ## Upgrades
 
-Back up Postgres, apply the CRDs from the new checkout, then roll out every
-image from the same release tag. The full order and the feature-specific
+[Back up Postgres and verify the backup](control-database-backup.md), run the
+release-floor check of [install step 4](#install-order) from the new checkout,
+apply the CRDs from it, then roll out every image from the same release tag.
+The check comes before the CRDs, because a refused release must not leave its
+older CRDs under the newer pods that keep running. The full order and the feature-specific
 runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
 
 - [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)
@@ -858,7 +936,9 @@ runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
   (Azure OpenAI takes `AZURE_OPENAI_ENDPOINT`), and agent egress excludes
   private address ranges. A model server on your private network is not
   reachable as shipped.
-- **Highly available Postgres or backups.** Base runs one Postgres replica.
+- **Highly available Postgres or scheduled backups.** Base runs one Postgres
+  replica. Backups are [taken on demand](control-database-backup.md); you
+  schedule, encrypt and store them.
 - **The member-registration service.** Use hosted mode or run your own.
 - **Turnkey cloud-vendor guides.**
 

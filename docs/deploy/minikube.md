@@ -765,6 +765,53 @@ CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> make minikube-db-reset
 
 Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.
 
+### Going back to an older branch
+
+**Development profiles only.** The database wipe does not delete the release
+floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
+branch with a newer database schema, an older branch is refused with
+`release_below_floor` (or `pin_missing`): `make minikube-db-reset` and
+`ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
+and `make minikube-deploy-all` refuse before the overlay is applied.
+
+To move such a profile back, check out the older branch and rebuild its images
+first. The images already on the profile come from the newer branch, and the
+migration after the wipe would bring the newer schema back with them. Then delete
+the floor, wipe, and redeploy. On a profile that builds its images
+(`make minikube-setup-local`), these commands build the images, delete the floor,
+wipe the database, apply the manifests of the older branch, and restart the
+services that the reset did not restart. Each one runs only when the one before it
+worked:
+
+```bash
+make minikube-build-images &&
+  kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor \
+    --ignore-not-found &&
+  CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-db-reset &&
+  make minikube-deploy-all &&
+  make minikube-restart-all
+```
+
+On a profile that runs published images (the default), setup does this in one
+run: it pulls the images the older branch pins before it wipes.
+
+```bash
+kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor \
+  --ignore-not-found &&
+  CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
+```
+
+A damaged floor stops the same four commands, before anything is wiped or the
+overlay is applied: `requiredCapabilities` is there but empty or malformed, or
+the ConfigMap cannot be parsed. The two that wipe also stop when the ConfigMap
+cannot be read at all. The message names the cause. If the cluster did not
+answer, bring it back and run the command again. If the floor itself is damaged,
+delete the ConfigMap as above and run the command again: a wipe then goes ahead,
+and an apply is judged by the database instead.
+
+Do not do this on a cluster with data you need: going back below a recorded
+floor is not supported there.
+
 ---
 
 ## WorkflowRecipe / WRC — Configuration
@@ -1117,11 +1164,12 @@ The key in the Secret `rpc-proxy-secrets` was renamed:
 
 The Makefile (`minikube-sync-auth-key`) and `generate-keys.sh` already use the new name.
 If you have an older cluster, force a regeneration (plain `make minikube-gen-keys` skips
-when `control-api-secrets` already exists):
+when `control-api-secrets` already exists). This regenerates and applies the keys and syncs
+the public key, then restarts the pods so that they pick up the new keys:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # regenerates, applies, and syncs the public key
-make minikube-restart-all                 # restart pods so they pick up the new keys
+FORCE_REGEN=true make minikube-gen-keys &&
+  make minikube-restart-all
 ```
 
 ---
@@ -1237,19 +1285,21 @@ CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> \
 ### JWT 401 errors after key regeneration
 
 First try a plain re-sync — this fixes the common case where mcp-host-config drifted away
-from `rpc-proxy-secrets` (for example after a manual `kubectl apply` of the ConfigMap):
+from `rpc-proxy-secrets` (for example after a manual `kubectl apply` of the ConfigMap).
+This copies the public key from there again and restarts all pods to pick it up:
 
 ```bash
-make minikube-sync-auth-key   # Re-copies the public key from rpc-proxy-secrets
-make minikube-restart-all     # Restart all pods to pick up the key
+make minikube-sync-auth-key &&
+  make minikube-restart-all
 ```
 
 If the keys themselves must be replaced, force it — plain `make minikube-gen-keys` is a
-no-op once `control-api-secrets` exists:
+no-op once `control-api-secrets` exists. This regenerates, applies and syncs them, then
+restarts all pods to pick them up:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # Regenerates + applies + auto-syncs
-make minikube-restart-all                 # Restart all pods to pick up new keys
+FORCE_REGEN=true make minikube-gen-keys &&
+  make minikube-restart-all
 ```
 
 ---
@@ -1287,11 +1337,16 @@ make minikube-restart-all                 # Restart all pods to pick up new keys
 New RSA-4096 key pairs are generated only on a cluster that has no
 `control-api-secrets` Secret yet, or when `FORCE_REGEN=true` is set. On any existing
 cluster, plain `make minikube-gen-keys` (and `make minikube-apply-secrets`) deliberately
-**skips** key generation to avoid invalidating every token and session:
+**skips** key generation to avoid invalidating every token and session. This one really
+regenerates, applies and syncs them:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # Actually regenerates, applies, and syncs
-# or:
+FORCE_REGEN=true make minikube-gen-keys
+```
+
+Or, as part of a full setup:
+
+```bash
 make minikube-setup ARGS="--force-keys"
 ```
 

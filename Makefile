@@ -438,6 +438,13 @@ minikube-deploy-all-body:
 	@# patch; write it for THIS profile before image-mode.sh copies deploy/.
 	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
 		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
+	@# Refuse an older release before anything is applied, the GFS writer
+	@# Secret below included. The render dir is the one the overlay apply
+	@# further down resolves again.
+	@render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
+	image_source="$$(bash scripts/minikube/image-mode.sh --image-source)" && \
+	bash scripts/minikube/preflight-release-floor.sh \
+		--context $(MINIKUBE_PROFILE) --overlay "$$render_dir" --image-source "$$image_source"
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
 	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
 	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
@@ -1249,6 +1256,12 @@ minikube-db-reset-body:
 	@# stops here, with its PVC intact, instead of after the reset.
 	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
 		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
+	@# Likewise for a release the profile's recorded release floor refuses. The
+	@# overlay and the local image source are the ones the steps below use.
+	@$(MAKE) --no-print-directory minikube-detect-k8s-api-ip
+	@bash scripts/minikube/preflight-release-floor.sh \
+		--context $(MINIKUBE_PROFILE) --overlay deploy/overlays/minikube --image-source local \
+		--before database-reset
 	@reset_args="--expected-pvc-uid $(CONTROL_DB_RESET_PVC_UID)"; \
 	 if [ "$(CONTROL_DB_RESET_PVC_UID)" = "none" ]; then reset_args="--expect-no-pvc"; fi; \
 	 if [ "$(CONTROL_DB_RESET_RESUME)" = "true" ]; then reset_args="$$reset_args --resume"; fi; \
@@ -1259,6 +1272,7 @@ minikube-db-reset-body:
 	@$(KC) wait --for=condition=Available deploy/control-postgres -n control-plane --timeout=90s
 	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
 		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" CONTEXT=$(MINIKUBE_PROFILE) \
+		CONTROL_API_IMAGE_LABEL_SOURCE=docker \
 		bash deploy/scripts/converge-control-db-after-reset.sh \
 		  --overlay deploy/overlays/minikube --job-name control-api-db-migrate-reset
 	@echo "DB reset complete. First-time admin setup is available again."
