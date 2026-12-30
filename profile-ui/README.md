@@ -73,6 +73,9 @@ To explore others:
 SESSION_MODEL_SEED=7 SESSION_MODEL_RUNS=6000 npx vitest run session-model
 ```
 
+Some orders of events still lose something, such as a session or a click.
+[`session-model/README.md`](session-model/README.md) lists them, with the way out of each.
+
 ## Deploy
 
 profile-ui ships as part of the platform Kustomize bases — its manifest is
