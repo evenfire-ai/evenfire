@@ -359,7 +359,8 @@ volume](#go-back-to-the-old-volume).
    database. Do not do step 3. Delete neither the claim nor any of the volumes that the
    block names, now or later: that can delete the directory they share. Start the
    platform again with steps 5 to 7; there is nothing to repeat in step 7. After any
-   other `STOP`, repair what the errors name and run the block again.
+   other `STOP`, repair what the errors name and run the block again. If that does not
+   help, begin step 2 again from its first block.
 
 3. Restore the roles first, then the database. The first block refuses a volume that
    has any tables. One error is expected from the roles, because the superuser already
@@ -548,7 +549,7 @@ restore is only there.
    errors name and start again from this block.
 
 3. This block keeps the new volume, stops Postgres and deletes the new claim. It
-   deletes no volume, and it leaves a claim that already uses the old volume alone:
+   deletes no volume, and it leaves a claim that already names the old volume alone:
 
    ```bash
    {
@@ -558,8 +559,8 @@ restore is only there.
        CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
          -o jsonpath='{.status.phase} {.spec.volumeName}') || CLAIM=unknown
      PV=${CLAIM#* }
-     if [ "$CLAIM" = "Bound $GO_BACK_PV" ]; then
-       NEW_GONE=back
+     if [ "$PV" = "$GO_BACK_PV" ]; then
+       NEW_GONE=$GO_BACK
      elif [ "$CLAIM" != unknown ] &&
        { [ -z "$PV" ] || kubectl --context "$KCTX" patch pv "$PV" \
          -p '{"spec": {"persistentVolumeReclaimPolicy": "Retain"}}'; } &&
@@ -573,27 +574,29 @@ restore is only there.
    }
    ```
 
-4. The old volume still names the claim that is gone, by its id, so a new claim would
-   stay `Pending`. This block removes that id, creates the saved claim, and starts
-   Postgres only when the claim has the old volume:
+4. The old volume still names the claim that is gone, by its id, so a new claim stays
+   `Pending`. This block creates the saved claim, removes that id, and starts Postgres
+   only when the claim has the old volume. The claim comes first: without it, any later
+   claim of this name would get the old volume.
 
    ```bash
    {
-     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}" "${GO_BACK_PV:?set it first}"
-     [ "$NEW_GONE" = "yes $KCTX/$NS/$GO_BACK_PV" ] && NEW_GONE=no &&
-       kubectl --context "$KCTX" patch pv "$GO_BACK_PV" \
-         -p '{"spec": {"claimRef": {"uid": null, "resourceVersion": null}}}' &&
-       kubectl --context "$KCTX" create -f control-postgres-old-claim.json &&
-       kubectl --context "$KCTX" -n "$NS" wait pvc/control-postgres-data \
-         --for=jsonpath='{.status.phase}'=Bound --timeout=120s
-     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.status.phase} {.spec.volumeName}')
-     if [ "$CLAIM" = "Bound $GO_BACK_PV" ] &&
-       kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
-       kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=300s; then
-       echo "OK: Postgres runs on the old volume $GO_BACK_PV."
-     else
-       echo "STOP: the claim is '$CLAIM'."
+     : "${KCTX:?}" "${NS:?}"
+     CLAIM=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data --ignore-not-found \
+       -o jsonpath='{.status.phase} {.spec.volumeName}')
+     if [ "$NEW_GONE" = "yes $KCTX/$NS/$GO_BACK_PV" ]; then
+       [ -z "$CLAIM" ] && kubectl --context "$KCTX" create -f control-postgres-old-claim.json &&
+         CLAIM="Pending $GO_BACK_PV"
+       [ "$CLAIM" = "Pending $GO_BACK_PV" ] &&
+         kubectl --context "$KCTX" patch pv "$GO_BACK_PV" \
+           -p '{"spec": {"claimRef": {"uid": null}}}' &&
+         kubectl --context "$KCTX" -n "$NS" wait pvc/control-postgres-data \
+           --for=jsonpath='{.status.phase}'=Bound --timeout=2m && CLAIM="Bound $GO_BACK_PV"
      fi
+     [ "$CLAIM" = "Bound $GO_BACK_PV" ] &&
+       kubectl --context "$KCTX" -n "$NS" scale --replicas=1 deployment/control-postgres &&
+       kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-postgres --timeout=5m &&
+       echo "OK: Postgres runs on $GO_BACK_PV." || echo "STOP: the claim is '$CLAIM'."
    }
    ```
 
