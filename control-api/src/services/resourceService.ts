@@ -73,6 +73,11 @@ export type ResourceListPage = Readonly<{
   resourceVersion: string
 }>
 
+export type ResourceListOptions = Readonly<{
+  /** In the syntax of Kubernetes; the apiserver applies it. */
+  labelSelector?: string
+}>
+
 type BoundedKubernetesRequest = Readonly<{
   signal: AbortSignal
   timeoutSeconds: number
@@ -328,7 +333,8 @@ export class ResourceService {
   async listResource(
     plural: ClerumResourceType,
     namespace?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    { labelSelector }: ResourceListOptions = {}
   ): Promise<unknown[]> {
     signal?.throwIfAborted()
     if (namespace === '*') {
@@ -341,6 +347,7 @@ export class ResourceService {
               version: CLERUM_VERSION,
               namespace: nsName,
               plural,
+              ...(labelSelector ? { labelSelector } : {}),
             },
             cancellationOptions(signal)
           )) as unknown as ResourceListResponse
@@ -361,6 +368,7 @@ export class ResourceService {
         version: CLERUM_VERSION,
         namespace: resolvedNamespace,
         plural,
+        ...(labelSelector ? { labelSelector } : {}),
       },
       cancellationOptions(signal)
     )) as unknown as ResourceListResponse

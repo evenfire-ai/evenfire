@@ -8,6 +8,7 @@ import {
   LlmAllowedModelsConfigMapWriter,
 } from './services/llmAllowedModelsConfigMap.js'
 import {
+  type ResourceListOptions,
   type ResourceListPage,
   ResourceService,
   mergeAnnotationsForReplace,
@@ -234,9 +235,10 @@ export class K8sGateway {
   async listResource(
     plural: ClerumResourceType,
     namespace = '*',
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: ResourceListOptions
   ): Promise<unknown[]> {
-    return this.resources.listResource(plural, namespace, signal)
+    return this.resources.listResource(plural, namespace, signal, options)
   }
 
   async listResourcePage(

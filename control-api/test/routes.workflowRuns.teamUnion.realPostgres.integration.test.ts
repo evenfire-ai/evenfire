@@ -31,6 +31,7 @@ import {
 import { recordDecision } from '../src/services/userApprovalRequestService.js'
 import { archiveTerminalRuns } from '../src/services/workflowRunsArchiveService.js'
 import { processMaturedSchedules } from '../src/services/workflowScheduleWorkerService.js'
+import { listEffectiveWorkflowTargets } from '../src/services/workflows/effectiveWorkflowTargetsService.js'
 import { allowWorkflowRecipeApprovalTeam } from '../src/services/workflows/workflowGrantManagementService.js'
 import {
   getLatestRun,
@@ -389,6 +390,44 @@ describeRealPostgres('Runs of every team of the user (real Postgres)', () => {
         ...unreadable(name, id),
       })
     )
+  })
+
+  it('the recipes of a user are read without the children of their runs', async () => {
+    const owner = await team()
+    const reader = await memberOf(owner)
+    const name = await recipeGrantedTo([owner], owner)
+    const { child } = await runOf(await scheduledRun(name, owner))
+    // Labelled by hand as if it had a parent: the reconciler takes it for a recipe of its own.
+    const labelled = await recipeGrantedTo([owner], owner)
+    const resource = (await gateway.getResource('workflowrecipes', labelled, NS)) as {
+      metadata: object
+    }
+    kube.put('workflowrecipes', NS, {
+      ...resource,
+      metadata: { ...resource.metadata, labels: { 'clerum.io/parent-recipe': name } },
+    })
+
+    const namesIn = (recipes: unknown[]) =>
+      (recipes as Array<{ metadata: { name: string } }>).map(recipe => recipe.metadata.name)
+    expect(namesIn(await gateway.listResource('workflowrecipes', NS))).toContain(child)
+
+    const list = vi.spyOn(gateway, 'listResource')
+    try {
+      const session = edge(await issueV1Session(reader, owner))
+      const listed = await request(app).get('/api/v1/external/workflows').set(session)
+      const targets = await listEffectiveWorkflowTargets({ gateway, userId: reader.userId })
+      expect(namesIn(listed.body.items).sort()).toEqual([name, labelled].sort())
+      expect(targets.items.map(item => item.name).sort()).toEqual([name, labelled].sort())
+
+      expect(list).toHaveBeenCalledTimes(2)
+      for (const { value } of list.mock.results) {
+        const answered = namesIn((await value) as unknown[])
+        expect(answered).toEqual(expect.arrayContaining([name, labelled]))
+        expect(answered).not.toContain(child)
+      }
+    } finally {
+      list.mockRestore()
+    }
   })
 
   it('a run is hidden when its team lost the grant, although another team of the user has it', async () => {

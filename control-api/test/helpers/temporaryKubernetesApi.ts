@@ -15,7 +15,34 @@ type RecordedRequest = Readonly<{
   resourceVersion: string | null
   limit: string | null
   continueToken: string | null
+  labelSelector: string | null
 }>
+
+/**
+ * Whether `labels` satisfy a Kubernetes label selector: comma-separated
+ * requirements, all of which must hold. Throws on what the apiserver would
+ * refuse.
+ */
+export function matchesLabelSelector(labels: Record<string, string>, selector: string): boolean {
+  // Not at the commas of a value set.
+  const requirements = selector.split(/,(?![^()]*\))/).map(requirement => requirement.trim())
+  return requirements.every(requirement => {
+    const set = /^(\S+)\s+(in|notin)\s*\(([^()]*)\)$/.exec(requirement)
+    if (set) {
+      const [, key, operator, values] = set as unknown as [string, string, string, string]
+      const listed = key in labels && values.split(',').some(v => v.trim() === labels[key])
+      return operator === 'in' ? listed : !listed
+    }
+    const equality = /^([^\s=!]+)\s*(==?|!=)\s*([^\s=!]*)$/.exec(requirement)
+    if (equality) {
+      const [, key, operator, value] = equality as unknown as [string, string, string, string]
+      return (key in labels && labels[key] === value) === (operator !== '!=')
+    }
+    const existence = /^(!?)\s*([^\s=!()]+)$/.exec(requirement)
+    if (!existence) throw new Error(`temporary_kubernetes_label_selector: ${requirement}`)
+    return existence[2]! in labels === (existence[1] === '')
+  })
+}
 
 function metadata(value: KubernetesObject): Record<string, unknown> {
   const candidate = value.metadata
@@ -35,9 +62,9 @@ function json(response: ServerResponse, status: number, body: unknown): void {
 
 /**
  * A namespaced clerum.io/v1alpha1 Kubernetes API on 127.0.0.1 for real
- * K8sGateway reads: GET by name, paged LIST (`limit` and `continue`), and
+ * K8sGateway reads: GET by name, LIST (`labelSelector`, `limit` and `continue`), and
  * POST create. Every GET is recorded in `requests`, including its `watch`,
- * `resourceVersion`, `limit` and `continue` query values.
+ * `resourceVersion`, `limit`, `continue` and `labelSelector` query values.
  */
 export class TemporaryKubernetesApi {
   private readonly objects = new Map<string, KubernetesObject>()
@@ -178,6 +205,7 @@ current-context: temporary
         resourceVersion: requestUrl.searchParams.get('resourceVersion'),
         limit: requestUrl.searchParams.get('limit'),
         continueToken: requestUrl.searchParams.get('continue'),
+        labelSelector: requestUrl.searchParams.get('labelSelector'),
       })
     )
     if (this.answerReads) {
@@ -193,15 +221,22 @@ current-context: temporary
       json(response, 200, object)
       return
     }
+    const labelSelector = requestUrl.searchParams.get('labelSelector')
     const all = [...this.objects.entries()]
       .filter(([key]) => key.startsWith(`${namespace}/${plural}/`))
       .map(([, object]) => object)
+      .filter(object => {
+        const labels = (metadata(object).labels ?? {}) as Record<string, string>
+        return !labelSelector || matchesLabelSelector(labels, labelSelector)
+      })
       .sort((left, right) =>
         String(metadata(left).name).localeCompare(String(metadata(right).name))
       )
     const start = Number(requestUrl.searchParams.get('continue') ?? 0)
-    const requestedLimit = Number(requestUrl.searchParams.get('limit') ?? 100)
-    const limit = Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : 100
+    // Without a limit the apiserver answers everything in one page.
+    const requestedLimit = Number(requestUrl.searchParams.get('limit') ?? 0)
+    const limit =
+      Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : all.length
     const items = all.slice(start, start + limit)
     const next = start + items.length < all.length ? String(start + items.length) : ''
     const resourceVersion = all.reduce(

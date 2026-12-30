@@ -9,7 +9,7 @@ import {
   resolveWorkflowAccess,
   workflowAccessOf,
 } from '../access/workflowAccess.js'
-import { K8sNotFoundError } from '../resourceService.js'
+import { K8sNotFoundError, type ResourceListOptions } from '../resourceService.js'
 import { RECIPE_NAMESPACES, isRecipeNamespaceAllowed } from './recipeNamespaces.js'
 import type { RuntimeWorkflowDto, TriggerAllowedActor, WorkflowRouteCaller } from './types.js'
 import { listApprovalTargetWorkflowTriggerKeys } from './workflowTriggerGrantResolver.js'
@@ -17,6 +17,8 @@ import { listApprovalTargetWorkflowTriggerKeys } from './workflowTriggerGrantRes
 export { isRecipeNamespaceAllowed }
 
 export const WORKFLOW_RECIPE_PLURAL = 'workflowrecipes' as const
+/** On every child recipe that workflow-recipes creates, one per run. */
+export const WORKFLOW_RUN_ID_LABEL = 'clerum.io/workflow-run-id'
 export const MAX_TTL_SECONDS_AFTER_FINISHED = 30 * 24 * 60 * 60
 const SHARED_MCP_HOST_RECIPE_NAME = 'standalone'
 const WORKFLOW_CONTEXT_NAME_MAX_LENGTH = 63
@@ -86,12 +88,13 @@ export async function findRecipeNamespace(
   return null
 }
 
-export async function listWorkflowRecipeResources(
-  gateway: K8sGateway
+async function listWorkflowRecipeResources(
+  gateway: K8sGateway,
+  options?: ResourceListOptions
 ): Promise<Record<string, unknown>[]> {
   const byNamespace = await Promise.all(
     RECIPE_NAMESPACES.map(ns =>
-      gateway.listResource(WORKFLOW_RECIPE_PLURAL, ns).catch(err => {
+      gateway.listResource(WORKFLOW_RECIPE_PLURAL, ns, undefined, options).catch(err => {
         if (err instanceof K8sNotFoundError) return []
         throw err
       })
@@ -99,6 +102,15 @@ export async function listWorkflowRecipeResources(
   )
   return byNamespace.flat() as Record<string, unknown>[]
 }
+
+/**
+ * The recipes without the child recipes of their runs, which get no grants
+ * and which outnumber the others by far: each keeps a full spec for as long as
+ * its run is retained. Not told apart by the parent label: a recipe may carry
+ * that one without being a child, and it can be granted.
+ */
+export const listRecipesWithoutRuns = (gateway: K8sGateway): Promise<Record<string, unknown>[]> =>
+  listWorkflowRecipeResources(gateway, { labelSelector: `!${WORKFLOW_RUN_ID_LABEL}` })
 
 function filterAllowedRecipeKeys(keys: Set<string>): Set<string> {
   return new Set([...keys].filter(key => isRecipeNamespaceAllowed(key.split('/', 1)[0] ?? '')))
@@ -183,7 +195,7 @@ export async function getAuthorizedRecipeResources(
   const access = await workflowAccessOf(pool, caller.claims.userId)
   if (access.size === 0) return []
   // One LIST instead of a GET per recipe: a user may reach many.
-  return (await listWorkflowRecipeResources(gateway)).filter(resource =>
+  return (await listRecipesWithoutRuns(gateway)).filter(resource =>
     access.has(
       recipeKey({ namespace: getResourceNamespace(resource), name: getResourceName(resource) })
     )

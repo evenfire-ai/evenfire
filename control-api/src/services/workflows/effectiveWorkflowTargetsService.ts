@@ -10,7 +10,7 @@ import {
   getResourceName,
   getResourceNamespace,
   isRecipeNamespaceAllowed,
-  listWorkflowRecipeResources,
+  listRecipesWithoutRuns,
   mapRuntimeWorkflow,
 } from './workflowRecipeAccessService.js'
 
@@ -128,7 +128,7 @@ async function collectEffectiveWorkflowTargets(
 
   const [teams, resources] = await Promise.all([
     labelTeams([...teamIdsOf([...candidatesByRecipe.values()].flat())], db),
-    listWorkflowRecipeResources(gateway),
+    listRecipesWithoutRuns(gateway),
   ])
 
   const buckets: RecipeTargetBucket[] = []
