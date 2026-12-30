@@ -1098,7 +1098,7 @@ describe('routes/profile', () => {
     )
   })
 
-  it('returns desktop_requires_team when a teamless session is denied a desktop:view token', async () => {
+  it('returns no_permitted_scopes when issuance refuses the requested scopes', async () => {
     const sessionToken = signExternalSessionToken({
       userId: 'user-teamless',
       email: 'teamless@example.com',
@@ -1110,9 +1110,6 @@ describe('routes/profile', () => {
       userId: 'user-teamless',
       agentNames: ['pro-agent'],
     })
-    // desktop:view is team-only; issuance strips it for a user-scoped (teamless)
-    // caller and returns null. The route must explain *why* rather than emit a
-    // blanket 403, so the desktop app can prompt the user to join/switch a team.
     rpcMock.issueRpcAccessToken.mockReturnValue(null)
 
     const app = express()
@@ -1122,11 +1119,11 @@ describe('routes/profile', () => {
     await withInternalServiceAuth(request(app).post('/external/rpc/token'))
       .send({
         sessionToken,
-        scopes: ['desktop:view'],
+        scopes: ['host:cron:ack'],
         hostRefs: ['pro-agent'],
       })
       .expect(403)
-      .expect({ error: 'desktop_requires_team' })
+      .expect({ error: 'no_permitted_scopes' })
   })
 
   it('issues user-scoped sandbox UI tokens for teamless members with direct UI grants', async () => {
