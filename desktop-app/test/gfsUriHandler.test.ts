@@ -109,13 +109,43 @@ describe('GfsClient.resolveUri', () => {
 describe('GfsClient.download', () => {
   it('resolves then fetches the bytes through the brokered proxy', async () => {
     const t = transport()
-    const { resource, bytes } = await new GfsClient(t).download(`gfs://main/${RID}`, 'tok')
+    const { resource, bytes } = await new GfsClient(t).download(`gfs://main/${RID}`, request =>
+      request('tok')
+    )
     expect(resource).toEqual(RESOURCE)
     expect(new TextDecoder().decode(bytes)).toBe('hello')
     expect(t.fetchBytes).toHaveBeenCalledWith(
       `https://api.example/api/v1/me/gfs/proxy/${RID}?drive=main`,
       'tok'
     )
+  })
+})
+
+describe('GfsClient.downloadInto', () => {
+  it('streams through a transport whose method reads its own state', async () => {
+    const t = {
+      ...transport(),
+      payload: 'hello',
+      async fetchByteStream(
+        this: { payload: string },
+        _url: string,
+        _token: string,
+        _opts: unknown,
+        onChunk: (chunk: Uint8Array) => Promise<void>
+      ) {
+        await onChunk(new TextEncoder().encode(this.payload))
+        return this.payload.length
+      },
+    }
+    const chunks: Uint8Array[] = []
+    const { bytes } = await new GfsClient(t).downloadInto(
+      `gfs://main/${RID}`,
+      request => request('tok'),
+      { maxBytes: 10 },
+      async chunk => void chunks.push(chunk)
+    )
+    expect(bytes).toBe(5)
+    expect(new TextDecoder().decode(chunks[0])).toBe('hello')
   })
 })
 

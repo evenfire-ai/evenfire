@@ -465,7 +465,7 @@ export class AuthClient {
 
   /**
    * `POST /api/v1/oidc/desktop-sign-in/redeem` at `restBaseUrl`, the attempt's bound REST URL,
-   * never the live `url()`. It is sent once, never with `retryTransientOnce`: the code is single
+   * never the live `url()`. It is sent once and never repeated: the code is single
    * use. The answer is a plain `RedeemHttpAnswer`, never an `ApiError`:
    * - a success is `{ status: 200, body }`, the parsed body, which the caller checks;
    * - an HTTP error is `{ status, bodyText }`, which `mapRedeemAnswer` reads;
@@ -714,7 +714,6 @@ export class AuthClient {
   async listWorkflows(sessionToken: string): Promise<WorkflowRecipeListResult> {
     return requestJson<WorkflowRecipeListResult>('GET', url('/api/v1/workflows'), {
       token: sessionToken,
-      retryTransientOnce: true,
     })
   }
 
@@ -722,7 +721,7 @@ export class AuthClient {
     return requestJson<unknown>(
       'GET',
       url(`/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}`),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 
@@ -730,7 +729,7 @@ export class AuthClient {
     return requestJson<unknown>(
       'GET',
       url(`/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/health`),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 
@@ -748,7 +747,6 @@ export class AuthClient {
         token: sessionToken,
         body,
         headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
-        retryTransientOnce: Boolean(idempotencyKey),
       }
     )
   }
@@ -767,7 +765,7 @@ export class AuthClient {
       url(
         `/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs${qs ? `?${qs}` : ''}`
       ),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 
@@ -782,7 +780,7 @@ export class AuthClient {
       url(
         `/api/v1/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts`
       ),
-      { token: sessionToken, retryTransientOnce: true }
+      { token: sessionToken }
     )
   }
 

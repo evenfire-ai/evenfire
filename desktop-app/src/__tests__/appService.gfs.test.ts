@@ -292,7 +292,7 @@ type UploadScopeTestService = {
   logout: AppService['logout']
   runScopedLegacyGfsUpload: <T>(
     scope: ReturnType<typeof scopedUploadRecord>['scope'],
-    operation: (token: string, signal: AbortSignal) => Promise<T>
+    operation: (send: unknown, signal: AbortSignal) => Promise<T>
   ) => Promise<T>
   startGfsFileUpload: AppService['startGfsFileUpload']
   startGfsFileReplace: AppService['startGfsFileReplace']
@@ -861,8 +861,7 @@ describe('AppService GFS upload security scope', () => {
         releaseAbort = resolve
       })
       let sawAbort = false
-      const pending = service.runScopedLegacyGfsUpload(scope, (token, signal) => {
-        expect(token).toBe(testSessionToken('token-a'))
+      const pending = service.runScopedLegacyGfsUpload(scope, (_send, signal) => {
         return new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => {
             sawAbort = true
@@ -917,7 +916,7 @@ describe('AppService GFS upload security scope', () => {
       let sawAbort = false
       const pending = service.runScopedLegacyGfsUpload(
         scope,
-        (_token, signal) =>
+        (_send, signal) =>
           new Promise((_resolve, reject) => {
             signal.addEventListener('abort', () => {
               sawAbort = true

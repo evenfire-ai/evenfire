@@ -96,7 +96,13 @@ import {
   type GfsWatchClientDeps,
   createGfsWatchClient,
 } from './gfs/watchClient.js'
-import { ApiError, requestJson, withTimeout } from './httpClient.js'
+import {
+  ApiError,
+  type SessionSend,
+  requestJson,
+  retryTransientOnce,
+  withTimeout,
+} from './httpClient.js'
 import { MemberRegistrationServiceClient } from './memberRegistrationServiceClient.js'
 import { tryGetPluginSdkRuntime } from './pluginSdkRuntime.js'
 import { type PinnedPluginSurface, resolvePluginSurface } from './pluginSurfaceRegistry.js'
@@ -714,6 +720,31 @@ function normalizeDesktopUploadBaseUrl(value: string): string {
   return url.toString().replace(/\/+$/, '')
 }
 
+/** What a session belongs to besides its user: two saved profiles with these in common share it. */
+type SessionEnvironment = { envKey: string; restBaseUrl: string }
+
+/** Whose session an operation started in. */
+type SessionOwner = {
+  /** Null while the principal of a session is still unknown. */
+  userId: string | null
+  sessionGeneration: number
+  environment: SessionEnvironment
+}
+
+function activeSessionEnvironment(): SessionEnvironment {
+  return { envKey: getActiveEnvKey(), restBaseUrl: config.externalRestApiBaseUrl }
+}
+
+/** The comparison that decides, on an environment change, whether the session is cleared. */
+function sameSessionEnvironment(left: SessionEnvironment, right: SessionEnvironment): boolean {
+  return (
+    left.envKey === right.envKey &&
+    (left.restBaseUrl === right.restBaseUrl ||
+      normalizeDesktopUploadBaseUrl(left.restBaseUrl) ===
+        normalizeDesktopUploadBaseUrl(right.restBaseUrl))
+  )
+}
+
 function desktopGfsUploadIdentity(me: SessionMe): DesktopGfsUploadIdentity {
   return {
     ownerId: me.id,
@@ -1056,6 +1087,12 @@ class EditorReadStageError extends Error {
   }
 }
 
+type TeamContextOptions = {
+  mutation?: boolean
+  /** Sends the operation once more after a transient network failure. */
+  retryTransientOnce?: boolean
+}
+
 export class AppService {
   private readonly authClient = new AuthClient()
   private readonly memberRegistrationServiceClient = new MemberRegistrationServiceClient()
@@ -1077,7 +1114,9 @@ export class AppService {
   private readonly browserSignInLinksAvailable: boolean
   private readonly browserSignIn: BrowserSignInAttempts
   private readonly rpcTokenManager = new RpcTokenManager(this.authClient)
-  private sessionToken: string | null = null
+  // Read and written only through the `sessionToken` accessor pair.
+  private sessionTokenValue: string | null = null
+  private sessionEnvironment: SessionEnvironment | null = null
   private me: SessionMe | null = null
   private profileUiBaseUrlCache: { key: string; value: string } | null = null
   private accessCatalog: AccessCatalog | null = null
@@ -1098,8 +1137,8 @@ export class AppService {
   private gfsAuthEpoch = 0
   private gfsDispatchBlocked = true
   // A transient runWithTeamContext hop temporarily installs another team's
-  // token in sessionToken. Existing GFS jobs keep their captured token and
-  // scope, but new GFS operations must not capture that temporary token.
+  // token in sessionToken. Existing GFS jobs keep their scope and go on, sending
+  // with whichever token is current, but no new GFS upload starts then.
   // Exempt: the click-navigation read (resolveGfsUriForNavigation) may run
   // with the hop token and is deliberately not gated on this depth. GFS
   // authority is per user, not per team: the server mints a user-scoped token
@@ -1210,6 +1249,19 @@ export class AppService {
           )
         }),
     })
+  }
+
+  private get sessionToken(): string | null {
+    return this.sessionTokenValue
+  }
+
+  /**
+   * Every writer installs a token while its own environment is the active one, so the environment
+   * is recorded here and no writer can leave it out.
+   */
+  private set sessionToken(value: string | null) {
+    this.sessionTokenValue = value
+    this.sessionEnvironment = value === null ? null : activeSessionEnvironment()
   }
 
   /** V1, the session generation. */
@@ -1427,7 +1479,7 @@ export class AppService {
     authorityScope: ChatAuthorityScope
     sessionGeneration: number
   } {
-    this.requireSessionToken()
+    this.assertSession()
     if (!this.me) throw new Error('Not authenticated')
     return {
       authorityScope: {
@@ -1456,7 +1508,7 @@ export class AppService {
     }
     if (options.refreshMe) {
       try {
-        this.me = await this.authClient.getMe(token)
+        this.me = await this.sendInCommit(current => this.authClient.getMe(current))
       } catch (error) {
         unbindChatStore()
         throw error
@@ -1484,7 +1536,9 @@ export class AppService {
         this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
       let switchedToken: string | null = null
       try {
-        const switched = await this.authClient.switchTeam(token, targetTeamId)
+        const switched = await this.sendInCommit(current =>
+          this.authClient.switchTeam(current, targetTeamId)
+        )
         switchedToken = switched.token
         if (this.sessionGeneration !== switchGeneration || this.sessionToken !== token) {
           throw new Error('stale_auth_epoch: authenticated team scope changed during switch')
@@ -1566,7 +1620,7 @@ export class AppService {
   private runWithTeamContext<T>(
     teamId: string | null | undefined,
     operation: (sessionToken: string) => Promise<T>,
-    options: { mutation?: boolean } = {}
+    options: TeamContextOptions = {}
   ): Promise<T> {
     const targetTeamId = String(teamId || '').trim()
     const run = () => this.runWithTeamContextInTeamQueue(targetTeamId, operation, options)
@@ -1576,14 +1630,23 @@ export class AppService {
   private async runWithTeamContextInTeamQueue<T>(
     targetTeamId: string,
     operation: (sessionToken: string) => Promise<T>,
-    options: { mutation?: boolean } = {}
+    options: TeamContextOptions = {}
   ): Promise<T> {
+    const owner = this.sessionOwner()
+    const attempt = (send: () => Promise<T>) =>
+      options.retryTransientOnce ? retryTransientOnce(send) : send()
+
     if (!targetTeamId) {
-      await this.teamContextQueue.catch(() => undefined)
       if (options.mutation) {
-        return this.withNativeAuthEnvironmentCommit(() => operation(this.requireSessionToken()))
+        await this.teamContextQueue.catch(() => undefined)
+        return this.withNativeAuthEnvironmentCommit(() =>
+          attempt(() => this.sendInCommit(operation, owner))
+        )
       }
-      return operation(this.requireSessionToken())
+      return attempt(async () => {
+        await this.teamContextQueue.catch(() => undefined)
+        return this.sendWithSession(operation, owner)
+      })
     }
 
     const previousQueue = this.teamContextQueue
@@ -1601,7 +1664,8 @@ export class AppService {
 
     try {
       const session = await this.withNativeAuthEnvironmentCommit(async () => {
-        const sessionToken = this.requireSessionToken()
+        const sessionToken = this.sessionToken
+        if (!sessionToken) throw new Error('Not authenticated')
         return {
           sessionToken,
           teamId: String(this.me?.teamId || '').trim(),
@@ -1613,12 +1677,16 @@ export class AppService {
       let context = session
       if (!context.teamId) {
         let me: SessionMe
+        let presentedToken = ''
         try {
-          me = await this.authClient.getMe(session.sessionToken)
+          me = await this.sendWithSession(token => {
+            presentedToken = token
+            return this.authClient.getMe(token)
+          }, owner)
         } catch (error) {
           if (AppService.isSessionEndedByMe(error)) {
             await this.withNativeAuthEnvironmentCommit(() =>
-              this.endSessionRejectedByMe(session.sessionToken)
+              this.endSessionRejectedByMe(presentedToken)
             )
           }
           throw error
@@ -1649,13 +1717,18 @@ export class AppService {
         if (options.mutation) {
           return this.withNativeAuthEnvironmentCommit(async () => {
             assertContextIsCurrent()
-            const result = await operation(context.sessionToken)
+            const result = await attempt(() => this.sendInCommit(operation, owner))
             return result
           })
         }
         const { request } = await this.withNativeAuthEnvironmentCommit(async () => {
           assertContextIsCurrent()
-          return { request: operation(context.sessionToken) }
+          // Only the first send happens inside the owner; a retry comes after its release.
+          let send = async () => {
+            send = () => this.sendWithSession(operation, owner)
+            return this.sendInCommit(operation, owner)
+          }
+          return { request: attempt(() => send()) }
         })
         const result = await request
         return this.withNativeAuthEnvironmentCommit(async () => {
@@ -1684,14 +1757,14 @@ export class AppService {
           hopSessionToken = activeToken
 
           try {
-            return await operation(activeToken)
+            return await attempt(() => this.sendInCommit(operation, owner))
           } catch (error) {
             operationFailed = true
             throw error
           } finally {
             if (shouldRestore) {
               try {
-                await this.switchSessionToTeam(originalTeamId, this.requireSessionToken(), {
+                await this.switchSessionToTeam(originalTeamId, activeToken, {
                   advanceSessionGeneration: false,
                 })
                 restoredOriginalTeam = true
@@ -1934,7 +2007,7 @@ export class AppService {
         const controller = new AbortController()
         let work: Promise<T>
         try {
-          work = Promise.resolve(operation(this.requireSessionToken(), controller.signal))
+          work = Promise.resolve(this.sendInCommit(token => operation(token, controller.signal)))
         } catch (error) {
           if (error instanceof EditorPreDispatchExpiry) return null
           work = Promise.reject(error)
@@ -2216,10 +2289,8 @@ export class AppService {
           return null
         const route = `/api/v1/me/gfs/proxy/${encodeURIComponent(resource.resourceId)}?${new URLSearchParams({ drive: resource.drive })}`
         return {
-          request: fetchEditorContent(
-            editorRouteUrl(base, route),
-            this.requireSessionToken(),
-            signal
+          request: this.sendInCommit(token =>
+            fetchEditorContent(editorRouteUrl(base, route), token, signal)
           ),
         }
       })
@@ -2363,16 +2434,19 @@ export class AppService {
    * in place.
    */
   private async confirmCommittedSessionWithMe(): Promise<void> {
-    const token = this.sessionToken
-    if (!token) return
+    if (!this.sessionToken) return
+    let presentedToken = ''
     try {
-      await this.authClient.getMe(token)
+      await this.sendWithSession(token => {
+        presentedToken = token
+        return this.authClient.getMe(token)
+      })
     } catch (error) {
       if (!AppService.isSessionEndedByMe(error)) {
         console.warn('[AppService] Session check returned no verdict:', error)
         return
       }
-      await this.withNativeAuthEnvironmentCommit(() => this.endSessionRejectedByMe(token))
+      await this.withNativeAuthEnvironmentCommit(() => this.endSessionRejectedByMe(presentedToken))
     }
   }
 
@@ -2433,7 +2507,7 @@ export class AppService {
   }
 
   private assertCurrentDesktopGfsUploadScope(scope: DesktopGfsUploadScope): void {
-    // Existing jobs retain their original token and scope while a finite RPC
+    // Existing jobs retain their original scope while a finite RPC
     // borrows another team session. Only new user-facing dispatches are gated.
     const current = this.currentDesktopGfsUploadScope(scope.drive, { allowTransientTeamHop: true })
     if (!sameDesktopGfsUploadScope(scope, current)) {
@@ -2717,29 +2791,23 @@ export class AppService {
     this.assertSessionGeneration(expectedSessionGeneration)
     const releaseWake = this.beginWakeAuthTransition()
     try {
-      const previousToken = this.sessionToken
-      const previousMe = this.me
+      const previousUserId = this.sessionToken ? this.me?.id : undefined
       const previousGeneration = this.sessionGeneration
-      const hadAuthenticatedScope = Boolean(previousToken && previousMe)
+      const hadAuthenticatedScope = Boolean(previousUserId)
+      // The user is compared and not the token, which a renewal replaces in the same session.
+      const previousSessionIsCurrent = () =>
+        this.sessionGeneration === previousGeneration &&
+        this.sessionToken !== null &&
+        this.me?.id === previousUserId
       if (hadAuthenticatedScope) {
         try {
           await this.suspendDesktopGfsUploadsForAuthBoundary()
         } catch (error) {
-          if (
-            this.sessionGeneration === previousGeneration &&
-            this.sessionToken === previousToken &&
-            this.me === previousMe
-          ) {
-            this.activateGfsAuthScope()
-          }
+          if (previousSessionIsCurrent()) this.activateGfsAuthScope()
           throw error
         }
         this.assertSessionGeneration(expectedSessionGeneration)
-        if (
-          this.sessionGeneration !== previousGeneration ||
-          this.sessionToken !== previousToken ||
-          this.me !== previousMe
-        ) {
+        if (!previousSessionIsCurrent()) {
           throw new Error('stale_auth_epoch: authenticated scope changed during login replacement')
         }
       }
@@ -2882,8 +2950,7 @@ export class AppService {
     const oldEnvKey = getActiveEnvKey()
     const oldBaseUrl = normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
     const oldLegacyEnvKeys = getActiveLegacyEnvKeys()
-    const oldSessionToken = this.sessionToken
-    const oldMe = this.me
+    const oldUserId = this.me?.id
     const releaseWake = this.beginWakeAuthTransition()
     try {
       const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
@@ -2908,13 +2975,7 @@ export class AppService {
           await this.tokenStore
             .clearSessionToken(oldEnvKey, { legacyEnvKeys: oldLegacyEnvKeys })
             .catch(() => undefined)
-        } else if (
-          hadAuthenticatedScope &&
-          this.sessionToken === oldSessionToken &&
-          this.me === oldMe &&
-          this.sessionToken &&
-          this.me
-        ) {
+        } else if (hadAuthenticatedScope && this.sessionToken && this.me?.id === oldUserId) {
           this.activateGfsAuthScope()
         }
         throw error
@@ -3787,8 +3848,9 @@ export class AppService {
   async getDesktopReleaseStatus(): Promise<DesktopReleaseStatus> {
     const { app } = await import('electron')
     const currentVersion = resolveDesktopAppVersion(app)
-    const token = this.requireSessionToken()
-    const policy = await this.authClient.getDesktopReleasePolicy(token)
+    const policy = await this.sendWithSession(token =>
+      this.authClient.getDesktopReleasePolicy(token)
+    )
     const updateRequired = compareSemverLike(currentVersion, policy.minimumDesktopVersion) < 0
     return {
       checked: true,
@@ -3854,7 +3916,7 @@ export class AppService {
 
   /** Resolve a gfs:// URI to its current resource via the API (no local mirror). */
   async resolveGfsUri(uri: string) {
-    return this.gfsClient.resolveUri(uri, this.requireSessionToken())
+    return this.sendWithSession(token => this.gfsClient.resolveUri(uri, token))
   }
 
   /** Preserve the legacy resolve result while independently projecting trusted editor evidence. */
@@ -3885,13 +3947,10 @@ export class AppService {
     }
     let originalRoute = false
     try {
-      const resource = await this.gfsClient.resolveUri(
-        uri,
-        this.requireSessionToken(),
-        undefined,
-        value => {
+      const resource = await this.sendWithSession(token =>
+        this.gfsClient.resolveUri(uri, token, undefined, value => {
           originalRoute = value
-        }
+        })
       )
       return { legacy: { kind: 'resolved', resource }, editorEvidence: null }
     } catch (error) {
@@ -3924,15 +3983,14 @@ export class AppService {
    * the user, so comparing tokens would drop legitimate clicks.
    */
   async resolveGfsUriForNavigation(uri: string): Promise<GfsNavigationResolution> {
-    const token = this.sessionToken
     const userId = this.me?.id
     const epoch = this.gfsAuthEpoch
-    if (!token || !userId || this.gfsDispatchBlocked) return { status: 'superseded' }
+    if (!this.sessionToken || !userId || this.gfsDispatchBlocked) return { status: 'superseded' }
     const stillCurrent = () =>
       Boolean(this.sessionToken) && this.me?.id === userId && this.gfsAuthEpoch === epoch
     let resource: ResolvedGfsResource
     try {
-      resource = await this.gfsClient.resolveUri(uri, token)
+      resource = await this.sendWithSession(token => this.gfsClient.resolveUri(uri, token))
     } catch (error) {
       if (!stillCurrent()) return { status: 'superseded' }
       // The renderer shows one generic message for every failure cause. Only
@@ -3957,7 +4015,7 @@ export class AppService {
   async downloadGfsUri(uri: string, maxBytes?: number, signal?: AbortSignal) {
     return this.gfsClient.download(
       uri,
-      this.requireSessionToken(),
+      this.sessionSender(),
       maxBytes !== undefined || signal !== undefined ? { maxBytes, signal } : undefined
     )
   }
@@ -3978,7 +4036,7 @@ export class AppService {
   ) {
     return this.gfsClient.downloadInto(
       uri,
-      this.requireSessionToken(),
+      this.sessionSender(),
       signal ? { maxBytes, signal } : { maxBytes },
       onChunk
     )
@@ -3986,16 +4044,18 @@ export class AppService {
 
   /** List a gfs directory's children (deny-by-default: only what the user is granted). */
   async listGfsChildren(resourceId: string, drive?: string, cursor?: string, signal?: AbortSignal) {
-    return this.gfsClient.listChildren(resourceId, this.requireSessionToken(), {
-      drive,
-      cursor,
-      signal,
-    })
+    return this.sendWithSession(token =>
+      this.gfsClient.listChildren(resourceId, token, {
+        drive,
+        cursor,
+        signal,
+      })
+    )
   }
 
   /** List explicit gfs resources the current user can read through grants or shares. */
   async listAccessibleGfsResources(drive?: string, cursor?: string) {
-    return this.gfsClient.listAccessible(this.requireSessionToken(), { drive, cursor })
+    return this.sendWithSession(token => this.gfsClient.listAccessible(token, { drive, cursor }))
   }
 
   /**
@@ -4005,10 +4065,8 @@ export class AppService {
    * canCreateShare}. Enforcement is always server-side — this only hides controls.
    */
   async gfsAffordances(resourceId: string, drive?: string): Promise<DelegationAffordances> {
-    const { held, isOperator } = await this.gfsClient.affordances(
-      resourceId,
-      this.requireSessionToken(),
-      drive
+    const { held, isOperator } = await this.sendWithSession(token =>
+      this.gfsClient.affordances(resourceId, token, drive)
     )
     return delegationAffordances(new Set(held), isOperator)
   }
@@ -4030,9 +4088,17 @@ export class AppService {
     // One atomic bulk PUT for every selected subject (server caps at 100). Each
     // key is parsed to its structured subject up front, so a single malformed
     // key fails the whole call before any round-trip — never a partial write.
-    await this.gfsClient.grant(
-      { resourceId, drive, subjects: subjectKeys.map(parseSubjectKey), permissions: bits, inherit },
-      this.requireSessionToken()
+    await this.sendWithSession(token =>
+      this.gfsClient.grant(
+        {
+          resourceId,
+          drive,
+          subjects: subjectKeys.map(parseSubjectKey),
+          permissions: bits,
+          inherit,
+        },
+        token
+      )
     )
   }
 
@@ -4042,22 +4108,22 @@ export class AppService {
    * enforced server-side; a caller without manage_acl gets the API's 403.
    */
   async listGfsGrants(resourceId: string, drive?: string) {
-    return this.gfsClient.listGrants({ resourceId, drive }, this.requireSessionToken())
+    return this.sendWithSession(token => this.gfsClient.listGrants({ resourceId, drive }, token))
   }
 
   /** Revoke an ACL row by id (id learned from listGfsGrants). */
   async revokeGfsGrant(grantId: string) {
-    await this.gfsClient.revokeGrant(grantId, this.requireSessionToken())
+    await this.sendWithSession(token => this.gfsClient.revokeGrant(grantId, token))
   }
 
   /** List direct URI shares on a resource for the combined access-management view. */
   async listGfsShares(resourceId: string, drive?: string) {
-    return this.gfsClient.listShares({ resourceId, drive }, this.requireSessionToken())
+    return this.sendWithSession(token => this.gfsClient.listShares({ resourceId, drive }, token))
   }
 
   /** Revoke a direct URI share by its server-issued row id. */
   async revokeGfsShare(shareId: string) {
-    await this.gfsClient.revokeShare(shareId, this.requireSessionToken())
+    await this.sendWithSession(token => this.gfsClient.revokeShare(shareId, token))
   }
 
   /**
@@ -4067,7 +4133,7 @@ export class AppService {
    * (which has no gfsSubject and would go stale across reconciliations).
    */
   async listMyAgents(): Promise<AgentWithMcpServers[]> {
-    const result = await this.authClient.getMyAgents(this.requireSessionToken())
+    const result = await this.sendWithSession(token => this.authClient.getMyAgents(token))
     return Array.isArray(result.agents) ? result.agents : []
   }
 
@@ -4113,7 +4179,9 @@ export class AppService {
     if (!sameChatDeletionIdentity(scope, current)) return { status: 'scope_changed' }
     if (prepared.sent.length === 0) return { status: 'ok', hidden: 0, rejected: prepared.rejected }
 
-    const raw = await this.authClient.hideMySessions(this.requireSessionToken(), prepared.sent)
+    const raw = await this.sendWithSession(token =>
+      this.authClient.hideMySessions(token, prepared.sent)
+    )
     return mapHideBatchResponse(raw, prepared)
   }
 
@@ -4123,29 +4191,32 @@ export class AppService {
    * read + share. includeDescendants so a folder share covers its subtree.
    */
   async createGfsShare(resourceId: string, subjectKeys: string[], drive?: string) {
-    await this.gfsClient.createShare(
-      {
-        resourceId,
-        drive,
-        subjects: subjectKeys.map(parseSubjectKey),
-        permissions: ['read'],
-        includeDescendants: true,
-      },
-      this.requireSessionToken()
+    await this.sendWithSession(token =>
+      this.gfsClient.createShare(
+        {
+          resourceId,
+          drive,
+          subjects: subjectKeys.map(parseSubjectKey),
+          permissions: ['read'],
+          includeDescendants: true,
+        },
+        token
+      )
     )
   }
 
   async createGfsFolder(parentResourceId: string, name: string, drive?: string) {
-    return this.gfsClient.createResource(
-      { parentResourceId, drive, name, kind: 'directory' },
-      this.requireSessionToken()
+    return this.sendWithSession(token =>
+      this.gfsClient.createResource({ parentResourceId, drive, name, kind: 'directory' }, token)
     )
   }
 
   async createGfsFile(parentResourceId: string, name: string, encodedData: string, drive?: string) {
-    return this.gfsClient.createResource(
-      { parentResourceId, drive, name, kind: 'file', encodedData },
-      this.requireSessionToken()
+    return this.sendWithSession(token =>
+      this.gfsClient.createResource(
+        { parentResourceId, drive, name, kind: 'file', encodedData },
+        token
+      )
     )
   }
 
@@ -4317,14 +4388,14 @@ export class AppService {
 
   private async runScopedLegacyGfsUpload<T>(
     scope: DesktopGfsUploadScope,
-    operation: (token: string, signal: AbortSignal) => Promise<T>
+    operation: (send: SessionSend, signal: AbortSignal) => Promise<T>
   ): Promise<T> {
     const controller = new AbortController()
     const pending = { controller, promise: Promise.resolve() as Promise<unknown> }
     this.gfsPendingLegacyUploads.add(pending)
     const promise = (async () => {
       this.assertCurrentDesktopGfsUploadScope(scope)
-      const result = await operation(this.requireSessionToken(), controller.signal)
+      const result = await operation(this.sessionSender(), controller.signal)
       this.assertCurrentDesktopGfsUploadScope(scope)
       return result
     })()
@@ -4339,11 +4410,11 @@ export class AppService {
   private async startDesktopGfsUpload(
     input: Omit<
       DesktopUploadInput,
-      'transport' | 'token' | 'baseUrl' | 'onPersist' | 'onClearPersisted' | 'assertAuthEpoch'
+      'transport' | 'send' | 'baseUrl' | 'onPersist' | 'onClearPersisted' | 'assertAuthEpoch'
     > & { resumeUploadId?: string }
   ): Promise<DesktopUploadSession> {
     const scope = this.currentDesktopGfsUploadScope(input.drive)
-    const token = this.requireSessionToken()
+    const send = this.sessionSender()
     let scopedInput = { ...input, drive: scope.drive }
     if (input.resumeUploadId) {
       const state = await this.readDesktopGfsUploadState()
@@ -4375,7 +4446,7 @@ export class AppService {
     const job = new DesktopGfsUploadJob({
       ...scopedInput,
       baseUrl: scope.baseUrl,
-      token,
+      send,
       transport: gfsUploadTransport,
       assertAuthEpoch: () => this.assertCurrentDesktopGfsUploadScope(scope),
       onPersist: record =>
@@ -4459,13 +4530,15 @@ export class AppService {
         resumeUploadId
       )
         throw error
-      const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
+      const resource = await this.runScopedLegacyGfsUpload(scope, async (send, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
-        return this.gfsClient.createResource(
-          { parentResourceId, drive: canonicalDrive, name, kind: 'file', encodedData },
-          token,
-          signal
+        return send(token =>
+          this.gfsClient.createResource(
+            { parentResourceId, drive: canonicalDrive, name, kind: 'file', encodedData },
+            token,
+            signal
+          )
         )
       })
       return legacyReceipt(resource, 'create')
@@ -4498,13 +4571,15 @@ export class AppService {
         resumeUploadId
       )
         throw error
-      const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
+      const resource = await this.runScopedLegacyGfsUpload(scope, async (send, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
-        return this.gfsClient.replaceFile(
-          { resourceId, drive: canonicalDrive, ifMatch, encodedData },
-          token,
-          signal
+        return send(token =>
+          this.gfsClient.replaceFile(
+            { resourceId, drive: canonicalDrive, ifMatch, encodedData },
+            token,
+            signal
+          )
         )
       })
       return legacyReceipt(resource, 'replace')
@@ -4514,7 +4589,7 @@ export class AppService {
   async getGfsUploadSnapshot(uploadId: string, drive?: string) {
     const entry = this.gfsUploadJobs.get(uploadId)
     // Snapshot is read-only and an existing job already owns its captured
-    // token/scope. It must remain observable during a finite internal team hop;
+    // scope. It must remain observable during a finite internal team hop;
     // only a brand-new user-facing dispatch is fenced by that hop.
     const scope = this.currentDesktopGfsUploadScope(drive, { allowTransientTeamHop: true })
     if (entry && sameDesktopGfsUploadScope(entry.scope, scope)) return entry.job.snapshot()
@@ -4612,10 +4687,14 @@ export class AppService {
       `${scope.baseUrl}/`
     )
     url.searchParams.set('drive', scope.drive)
-    await gfsUploadTransport.requestJson('DELETE', url.toString(), {
-      token: this.requireSessionToken(),
-      timeoutMs: 10 * 60 * 1000,
-    })
+    // The state file was read since the scope was: `url` may no longer be the session's server.
+    this.assertCurrentDesktopGfsUploadScope(scope)
+    await this.sendWithSession(token =>
+      gfsUploadTransport.requestJson('DELETE', url.toString(), {
+        token,
+        timeoutMs: 10 * 60 * 1000,
+      })
+    )
     this.assertCurrentDesktopGfsUploadScope(scope)
     await this.clearDesktopGfsUpload(uploadId)
   }
@@ -4663,13 +4742,15 @@ export class AppService {
     } catch (error) {
       if (!(error instanceof DesktopUploadCapabilityError) || !error.allowLegacyFallback)
         throw error
-      const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
+      const resource = await this.runScopedLegacyGfsUpload(scope, async (send, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
-        return this.gfsClient.createResource(
-          { parentResourceId, drive: canonicalDrive, name, kind: 'file', encodedData },
-          token,
-          signal
+        return send(token =>
+          this.gfsClient.createResource(
+            { parentResourceId, drive: canonicalDrive, name, kind: 'file', encodedData },
+            token,
+            signal
+          )
         )
       })
       return legacyReceipt(resource, 'create')
@@ -4677,9 +4758,8 @@ export class AppService {
   }
 
   async replaceGfsFile(resourceId: string, encodedData: string, drive?: string, ifMatch?: number) {
-    return this.gfsClient.replaceFile(
-      { resourceId, drive, encodedData, ifMatch },
-      this.requireSessionToken()
+    return this.sendWithSession(token =>
+      this.gfsClient.replaceFile({ resourceId, drive, encodedData, ifMatch }, token)
     )
   }
 
@@ -4709,13 +4789,15 @@ export class AppService {
     } catch (error) {
       if (!(error instanceof DesktopUploadCapabilityError) || !error.allowLegacyFallback)
         throw error
-      const resource = await this.runScopedLegacyGfsUpload(scope, async (token, signal) => {
+      const resource = await this.runScopedLegacyGfsUpload(scope, async (send, signal) => {
         const encodedData = await legacyEncodedFile(filePath)
         this.assertCurrentDesktopGfsUploadScope(scope)
-        return this.gfsClient.replaceFile(
-          { resourceId, drive: canonicalDrive, ifMatch, encodedData },
-          token,
-          signal
+        return send(token =>
+          this.gfsClient.replaceFile(
+            { resourceId, drive: canonicalDrive, ifMatch, encodedData },
+            token,
+            signal
+          )
         )
       })
       return legacyReceipt(resource, 'replace')
@@ -4723,9 +4805,8 @@ export class AppService {
   }
 
   async renameGfsResource(resourceId: string, newName: string, drive?: string, ifMatch?: number) {
-    return this.gfsClient.renameResource(
-      { resourceId, drive, newName, ifMatch },
-      this.requireSessionToken()
+    return this.sendWithSession(token =>
+      this.gfsClient.renameResource({ resourceId, drive, newName, ifMatch }, token)
     )
   }
 
@@ -4748,15 +4829,17 @@ export class AppService {
     }
     this.assertSessionGeneration(expectedSessionGeneration)
     try {
-      const receipt = await this.gfsClient.moveResource(
-        {
-          resourceId,
-          drive,
-          destinationId,
-          ifMatch,
-          ...(newName !== undefined ? { newName } : {}),
-        },
-        this.requireSessionToken()
+      const receipt = await this.sendWithSession(token =>
+        this.gfsClient.moveResource(
+          {
+            resourceId,
+            drive,
+            destinationId,
+            ifMatch,
+            ...(newName !== undefined ? { newName } : {}),
+          },
+          token
+        )
       )
       this.assertSessionGeneration(expectedSessionGeneration)
       return receipt
@@ -4767,14 +4850,81 @@ export class AppService {
   }
 
   async deleteGfsResource(resourceId: string, drive?: string, ifMatch?: number) {
-    return this.gfsClient.deleteResource({ resourceId, drive, ifMatch }, this.requireSessionToken())
+    return this.sendWithSession(token =>
+      this.gfsClient.deleteResource({ resourceId, drive, ifMatch }, token)
+    )
   }
 
-  private requireSessionToken(): string {
+  private assertSession(): void {
     if (!this.sessionToken) {
       throw new Error('Not authenticated')
     }
-    return this.sessionToken
+  }
+
+  private sessionOwner(): SessionOwner {
+    if (!this.sessionEnvironment) throw new Error('Not authenticated')
+    return {
+      userId: this.me?.id ?? null,
+      sessionGeneration: this.sessionGeneration,
+      environment: this.sessionEnvironment,
+    }
+  }
+
+  private isSessionOwner(owner: SessionOwner): boolean {
+    const current = this.sessionOwner()
+    if (!sameSessionEnvironment(owner.environment, current.environment)) return false
+    // The generation stands for the principal only while it is unknown: it also moves when the same
+    // user signs in again or changes team, and that user's requests may go on.
+    return owner.userId === null
+      ? owner.sessionGeneration === current.sessionGeneration
+      : owner.userId === current.userId
+  }
+
+  /**
+   * Sends one request with the session token. It is the only way to that token for a request made
+   * outside the commit owner; `sendInCommit` is the one for a request made inside it.
+   *
+   * `request` runs in the same step that reads the token, and it must build its URL and call
+   * `fetch` before its first `await`. The token and the URL then belong to the same instant: a
+   * request can neither present a token that was replaced since, nor take a token to the server of
+   * another environment. An operation that makes several requests calls this once for each, with
+   * the `owner` it started with, so none of them goes out in the session of another user.
+   *
+   * Nothing here waits for the commit owner. The code that suspends uploads holds it until every
+   * upload settles, so a wait for it here must end when the upload is aborted, or both hang.
+   */
+  private async sendWithSession<T>(
+    request: (sessionToken: string) => Promise<T>,
+    owner: SessionOwner = this.sessionOwner()
+  ): Promise<T> {
+    return this.sendInCommit(request, owner)
+  }
+
+  /** `sendWithSession` bound to the session of this instant, for code outside this class. */
+  private sessionSender(): SessionSend {
+    const owner = this.sessionOwner()
+    return request => this.sendWithSession(request, owner)
+  }
+
+  /**
+   * `sendWithSession` for a caller that holds the commit owner. The token cannot change under it,
+   * and nothing may wait here for work that needs the owner: neither would ever finish.
+   */
+  private sendInCommit<T>(
+    request: (sessionToken: string) => T,
+    owner: SessionOwner = this.sessionOwner()
+  ): T {
+    const token = this.sessionToken
+    if (!token || !this.sessionEnvironment) throw new Error('Not authenticated')
+    // On an environment change the active URL moves first and the session is cleared after a wait
+    // for the disk. In between, the session's token has no server to go to.
+    if (!sameSessionEnvironment(this.sessionEnvironment, activeSessionEnvironment())) {
+      throw new Error('stale_auth_epoch: the active environment is not the one of the session')
+    }
+    if (!this.isSessionOwner(owner)) {
+      throw new Error('stale_auth_epoch: the session changed before the request was sent')
+    }
+    return request(token)
   }
 
   async getSessionState(): Promise<SessionState> {
@@ -4827,7 +4977,7 @@ export class AppService {
    * still holds.
    */
   async listPendingWorkflowApprovals(limit = 20): Promise<PendingWorkflowApproval[]> {
-    const token = this.requireSessionToken()
+    this.assertSession()
     const userId = this.me?.id
     if (!userId) {
       throw new Error('stale_auth_epoch: no committed principal for the approvals listing')
@@ -4839,7 +4989,9 @@ export class AppService {
     }
     let result: Awaited<ReturnType<AuthClient['listPendingWorkflowApprovals']>>
     try {
-      result = await this.authClient.listPendingWorkflowApprovals(token, limit)
+      result = await this.sendWithSession(token =>
+        this.authClient.listPendingWorkflowApprovals(token, limit)
+      )
     } catch (error) {
       // An error of the previous user's request is not a failure of this session.
       assertSameUser()
@@ -4852,20 +5004,19 @@ export class AppService {
   async acknowledgeNotificationDelivery(
     notificationId: string
   ): Promise<{ ok: boolean; status: string }> {
-    const token = this.requireSessionToken()
-    return this.authClient.acknowledgeNotificationDelivery(token, notificationId)
+    return this.sendWithSession(token =>
+      this.authClient.acknowledgeNotificationDelivery(token, notificationId)
+    )
   }
 
   async getNotificationPreferences(): Promise<UserNotificationPreferences> {
-    const token = this.requireSessionToken()
-    return this.authClient.getNotificationPreferences(token)
+    return this.sendWithSession(token => this.authClient.getNotificationPreferences(token))
   }
 
   async getExternalChannelsSummary(): Promise<ExternalChannelsSummary> {
-    const token = this.requireSessionToken()
     const [targetsResponse, accountsResponse] = await Promise.all([
-      this.authClient.listExternalChannelTargets(token),
-      this.authClient.listExternalChannelAccounts(token),
+      this.sendWithSession(token => this.authClient.listExternalChannelTargets(token)),
+      this.sendWithSession(token => this.authClient.listExternalChannelAccounts(token)),
     ])
     return {
       targets: Array.isArray(targetsResponse.items) ? targetsResponse.items : [],
@@ -4876,8 +5027,7 @@ export class AppService {
   async updateNotificationPreferences(
     body: UpdateNotificationPreferencesInput
   ): Promise<UserNotificationPreferences> {
-    const token = this.requireSessionToken()
-    return this.authClient.updateNotificationPreferences(token, body)
+    return this.sendWithSession(token => this.authClient.updateNotificationPreferences(token, body))
   }
 
   /**
@@ -4891,7 +5041,7 @@ export class AppService {
     decision: 'approve' | 'deny',
     note?: string
   ): Promise<WorkflowApprovalDecisionResult> {
-    this.requireSessionToken()
+    this.assertSession()
     const userId = this.me?.id
     if (!userId) throw new Error('stale_auth_epoch: no committed principal for the decision')
     return this.withNativeAuthEnvironmentCommit(async () => {
@@ -4899,11 +5049,8 @@ export class AppService {
       if (this.me?.id !== userId) {
         throw new Error('stale_auth_epoch: the session changed before the decision')
       }
-      return this.authClient.decideWorkflowApproval(
-        this.requireSessionToken(),
-        approvalId,
-        decision,
-        note
+      return this.sendInCommit(token =>
+        this.authClient.decideWorkflowApproval(token, approvalId, decision, note)
       )
     })
   }
@@ -4913,7 +5060,7 @@ export class AppService {
     ownerId: number,
     onEvent: (event: WorkflowNotificationStreamEvent) => void
   ): void {
-    const token = this.requireSessionToken()
+    const owner = this.sessionOwner()
 
     let closed = false
     let abortController: AbortController | null = null
@@ -4952,34 +5099,46 @@ export class AppService {
 
     const connect = async () => {
       if (closed) return
+      // A sign-in over a live session does not stop its streams. This one belongs to the user who
+      // opened it, so it ends here. The renderer opens another only when it goes from signed out to
+      // signed in, which it does here because its sign-in form exists only while signed out.
+      if (this.sessionToken && !this.isSessionOwner(owner)) {
+        stop()
+        return
+      }
       let gracefulStreamClosing = false
       abortController = new AbortController()
       const entry = this.notificationStreams.get(streamId)
       if (entry) entry.state = 'connecting'
       try {
-        await this.authClient.openWorkflowNotificationStream(
-          token,
-          event => {
-            if (closed) return
-            if (event.type === 'open') {
-              backoffMs = 1000
-              const current = this.notificationStreams.get(streamId)
-              if (current) current.state = 'open'
-            }
-            if (event.type === 'stream.closing') {
-              gracefulStreamClosing = true
-              const current = this.notificationStreams.get(streamId)
-              if (current) current.state = 'connecting'
-            }
-            const current = this.notificationStreams.get(streamId)
-            if (current && event.type === 'approval.requested') current.approvalRequested += 1
-            if (current && event.type === 'notification.snapshot') current.snapshot += 1
-            const eventType = (event as { type?: string }).type
-            if (current && event.type === 'approval.updated') current.updated += 1
-            if (current && eventType === 'workflow.run.completed') current.completed += 1
-            onEvent(event)
-          },
-          abortController.signal
+        const { signal } = abortController
+        await this.sendWithSession(
+          token =>
+            this.authClient.openWorkflowNotificationStream(
+              token,
+              event => {
+                if (closed) return
+                if (event.type === 'open') {
+                  backoffMs = 1000
+                  const current = this.notificationStreams.get(streamId)
+                  if (current) current.state = 'open'
+                }
+                if (event.type === 'stream.closing') {
+                  gracefulStreamClosing = true
+                  const current = this.notificationStreams.get(streamId)
+                  if (current) current.state = 'connecting'
+                }
+                const current = this.notificationStreams.get(streamId)
+                if (current && event.type === 'approval.requested') current.approvalRequested += 1
+                if (current && event.type === 'notification.snapshot') current.snapshot += 1
+                const eventType = (event as { type?: string }).type
+                if (current && event.type === 'approval.updated') current.updated += 1
+                if (current && eventType === 'workflow.run.completed') current.completed += 1
+                onEvent(event)
+              },
+              signal
+            ),
+          owner
         )
         if (!closed) {
           const current = this.notificationStreams.get(streamId)
@@ -5092,7 +5251,7 @@ export class AppService {
   }
 
   async listWorkflows(): Promise<WorkflowRecipeListResult> {
-    const token = this.requireSessionToken()
+    const send = this.sessionSender()
     // The listing belongs to the signed-in session that started it. If that
     // session ends (or a login replaces it) while teams are being listed, no
     // list is returned and no team map is published.
@@ -5116,13 +5275,15 @@ export class AppService {
     const listWithoutTeams = async () => {
       assertSameSession()
       this.workflowTeamByKey.clear()
-      const result = await this.authClient.listWorkflows(token).catch(rethrowAfterSessionCheck)
+      const result = await retryTransientOnce(() =>
+        send(token => this.authClient.listWorkflows(token))
+      ).catch(rethrowAfterSessionCheck)
       assertSameSession()
       return result
     }
     let listed: { currentTeamId: string; items: TeamSummary[] }
     try {
-      listed = await this.authClient.listTeams(token)
+      listed = await send(token => this.authClient.listTeams(token))
     } catch {
       return listWithoutTeams()
     }
@@ -5141,8 +5302,10 @@ export class AppService {
       const teamId = String(team.id || '').trim()
       if (!teamId) continue
       try {
-        const result = await this.runWithTeamContext(teamId, teamToken =>
-          this.authClient.listWorkflows(teamToken)
+        const result = await this.runWithTeamContext(
+          teamId,
+          teamToken => this.authClient.listWorkflows(teamToken),
+          { retryTransientOnce: true }
         )
         const teamItems = Array.isArray(result.items) ? result.items : []
         for (const item of teamItems) {
@@ -5175,13 +5338,17 @@ export class AppService {
 
   async readWorkflow(ns: string, name: string): Promise<unknown> {
     const teamId = this.workflowTeamByKey.get(this.workflowKey(ns, name)) || null
-    return this.runWithTeamContext(teamId, token => this.authClient.readWorkflow(token, ns, name))
+    return this.runWithTeamContext(teamId, token => this.authClient.readWorkflow(token, ns, name), {
+      retryTransientOnce: true,
+    })
   }
 
   async getWorkflowHealth(ns: string, name: string): Promise<unknown> {
     const teamId = this.workflowTeamByKey.get(this.workflowKey(ns, name)) || null
-    return this.runWithTeamContext(teamId, token =>
-      this.authClient.getWorkflowHealth(token, ns, name)
+    return this.runWithTeamContext(
+      teamId,
+      token => this.authClient.getWorkflowHealth(token, ns, name),
+      { retryTransientOnce: true }
     )
   }
 
@@ -5197,20 +5364,24 @@ export class AppService {
     return this.runWithTeamContext(
       teamId,
       token => this.authClient.triggerWorkflow(token, ns, name, body, idempotencyKey),
-      { mutation: true }
+      // Without a key the server could not tell the second request from a new run.
+      { mutation: true, retryTransientOnce: Boolean(idempotencyKey) }
     )
   }
 
   async listWorkflowRuns(ns: string, name: string, limit?: number): Promise<unknown> {
     const teamId = this.workflowTeamByKey.get(this.workflowKey(ns, name)) || null
-    return this.runWithTeamContext(teamId, token =>
-      this.authClient.listWorkflowRuns(token, ns, name, limit)
+    return this.runWithTeamContext(
+      teamId,
+      token => this.authClient.listWorkflowRuns(token, ns, name, limit),
+      { retryTransientOnce: true }
     )
   }
 
   async getInitialTeamsDirectory(): Promise<TeamDirectoryResult> {
-    const sessionToken = this.requireSessionToken()
-    const result = await this.authClient.getInitialTeamDirectory(sessionToken)
+    const result = await this.sendWithSession(token =>
+      this.authClient.getInitialTeamDirectory(token)
+    )
     this.teamDirectoryCache = result
     return result
   }
@@ -5221,8 +5392,10 @@ export class AppService {
     runId: string
   ): Promise<WorkflowRunArtifactsResult> {
     const teamId = this.workflowTeamByKey.get(this.workflowKey(ns, name)) || null
-    return this.runWithTeamContext(teamId, token =>
-      this.authClient.listWorkflowRunArtifacts(token, ns, name, runId)
+    return this.runWithTeamContext(
+      teamId,
+      token => this.authClient.listWorkflowRunArtifacts(token, ns, name, runId),
+      { retryTransientOnce: true }
     )
   }
 
@@ -5261,10 +5434,9 @@ export class AppService {
           // GFS activation and stream/cache publication complete. Transient
           // runWithTeamContext hops continue to reuse their existing owner and do
           // not suspend uploads or stop streams.
-          const switchedToken = await this.switchSessionToTeam(
-            targetTeamId,
-            this.requireSessionToken()
-          )
+          const { sessionToken } = this
+          if (!sessionToken) throw new Error('Not authenticated')
+          const switchedToken = await this.switchSessionToTeam(targetTeamId, sessionToken)
           const switchedMe = this.me
           if (this.sessionToken !== switchedToken || !switchedMe) {
             throw new Error('stale_auth_epoch: authenticated team scope changed before activation')
@@ -5311,18 +5483,22 @@ export class AppService {
     // The catalog belongs to one committed session and is stamped with that
     // session's team. A transient team hop and a deliberate team switch replace
     // the committed token and principal in steps while they hold the native
-    // commit owner, so the session is read under that owner and the catalog is
-    // published under it. The requests in between run outside the owner:
-    // nothing else waits for a catalog build.
+    // commit owner, so the session is read and the requests are sent under that
+    // owner, and the catalog is published under it. The answers are awaited
+    // outside the owner: nothing else waits for a catalog build.
     for (let build = 1; build <= 2; build += 1) {
       const session = await this.withNativeAuthEnvironmentCommit(async () => {
-        const token = this.requireSessionToken()
-        const me = this.me ?? (await this.authClient.getMe(token))
+        this.assertSession()
+        const me = this.me ?? (await this.sendInCommit(token => this.authClient.getMe(token)))
         this.me = me
         await this.bindCurrentChatStore(me.id)
-        return { token, me, sessionGeneration: this.sessionGeneration }
+        return {
+          me,
+          sessionGeneration: this.sessionGeneration,
+          build: this.buildAccessCatalogInCommit(me),
+        }
       })
-      const catalog = await this.buildAccessCatalogForSession(session.token, session.me)
+      const catalog = await session.build
       const published = await this.withNativeAuthEnvironmentCommit(async () => {
         if (this.me?.id !== session.me.id) {
           throw new Error(
@@ -5351,18 +5527,22 @@ export class AppService {
     )
   }
 
-  /** Reads no session state: the caller passes the session the catalog is for. */
-  private async buildAccessCatalogForSession(token: string, me: SessionMe): Promise<AccessCatalog> {
+  /**
+   * The catalog of the committed session, whose principal is `me`. The caller holds the commit
+   * owner during the call, but not while the result is pending: every request is sent before this
+   * method first waits, and nothing after that reads the session.
+   */
+  private async buildAccessCatalogInCommit(me: SessionMe): Promise<AccessCatalog> {
     const currentTeamId = String(me.teamId || '').trim()
 
     const [userContexts, userAgents, teamContexts, teamAgents] = await Promise.all([
-      this.authClient.getMyContexts(token),
-      this.authClient.getMyAgents(token),
+      this.sendInCommit(token => this.authClient.getMyContexts(token)),
+      this.sendInCommit(token => this.authClient.getMyAgents(token)),
       currentTeamId
-        ? this.authClient.getTeamContexts(token)
+        ? this.sendInCommit(token => this.authClient.getTeamContexts(token))
         : Promise.resolve({ teamId: '', contextIds: [] }),
       currentTeamId
-        ? this.authClient.getTeamAgents(token)
+        ? this.sendInCommit(token => this.authClient.getTeamAgents(token))
         : Promise.resolve({ teamId: '', agentNames: [], agents: [] }),
     ])
 
@@ -5515,10 +5695,10 @@ export class AppService {
   }
 
   async listAccessibleMcpServers(hostRefs?: string[]): Promise<RpcAllowedServersResult> {
-    const token = this.requireSessionToken()
+    this.assertSession()
     const effectiveHostRefs = AppService.dedupe(Array.isArray(hostRefs) ? hostRefs : [])
     if (!effectiveHostRefs.length) {
-      const me = this.me ?? (await this.authClient.getMe(token))
+      const me = this.me ?? (await this.sendWithSession(token => this.authClient.getMe(token)))
       this.me = me
       return { userId: me.id, contextIds: [], servers: [] }
     }
@@ -5948,7 +6128,7 @@ export class AppService {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    this.requireSessionToken()
+    this.assertSession()
 
     let closed = false
     let abortController: AbortController | null = null
@@ -6084,7 +6264,7 @@ export class AppService {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    this.requireSessionToken()
+    this.assertSession()
 
     let closed = false
     let abortController: AbortController | null = null
@@ -6219,7 +6399,7 @@ export class AppService {
       throw new Error('taskId is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    this.requireSessionToken()
+    this.assertSession()
 
     let closed = false
     // Reassigned per reconnect attempt; `stop()` aborts whichever attempt is live.
@@ -6928,20 +7108,27 @@ export class AppService {
 
   // ─── Sandbox UI ───────────────────────────────────────────────────
 
+  /** Issues sandbox-ui RPC tokens in the session of this instant, the re-issue after a 401 included. */
+  private sandboxUiRpcTokenIssuer() {
+    const send = this.sessionSender()
+    return () =>
+      send(token =>
+        this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [
+          SANDBOX_UI_HOST_REF_SENTINEL,
+        ])
+      )
+  }
+
   /** Picker payload for the renderer's sandbox-ui app list. */
   async listSandboxUiApps(): Promise<{ apps: import('./rpcProxyClient.js').SandboxUiApp[] }> {
-    const token = this.requireSessionToken()
-    const rpc = await this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [
-      SANDBOX_UI_HOST_REF_SENTINEL,
-    ])
+    const issueRpc = this.sandboxUiRpcTokenIssuer()
+    const rpc = await issueRpc()
     try {
       return await this.rpcClient.listSandboxUiApps(rpc.token)
     } catch (error) {
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
-        const retried = await this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [
-          SANDBOX_UI_HOST_REF_SENTINEL,
-        ])
+        const retried = await issueRpc()
         return this.rpcClient.listSandboxUiApps(retried.token)
       }
       throw error
@@ -6957,18 +7144,14 @@ export class AppService {
     const ns = String(recipeNs || '').trim()
     const name = String(recipeName || '').trim()
     if (!ns || !name) throw new Error('recipeNs and recipeName are required')
-    const token = this.requireSessionToken()
-    const rpc = await this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [
-      SANDBOX_UI_HOST_REF_SENTINEL,
-    ])
+    const issueRpc = this.sandboxUiRpcTokenIssuer()
+    const rpc = await issueRpc()
     try {
       return await this.rpcClient.mintSandboxUiSession(rpc.token, ns, name)
     } catch (error) {
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
-        const retried = await this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [
-          SANDBOX_UI_HOST_REF_SENTINEL,
-        ])
+        const retried = await issueRpc()
         return this.rpcClient.mintSandboxUiSession(retried.token, ns, name)
       }
       throw error
@@ -6998,9 +7181,7 @@ export class AppService {
     if (!ns || !name) throw new Error('recipeNs and recipeName are required')
     if (!clientId) throw new Error('oauthClientId is required')
     const sessionEpoch = this.sandboxUiSessionEpoch
-    const token = this.requireSessionToken()
-    const issueRpc = () =>
-      this.rpcTokenManager.getOrIssue(token, SANDBOX_UI_VIEW_SCOPES, [SANDBOX_UI_HOST_REF_SENTINEL])
+    const issueRpc = this.sandboxUiRpcTokenIssuer()
     let rpc = await issueRpc()
     let result: { authorizeUrl: string }
     try {
@@ -7113,13 +7294,13 @@ export class AppService {
    * {@link listAccessibleMcpServers}.
    */
   async getConnectors(): Promise<RpcConnectorsResult> {
-    const token = this.requireSessionToken()
+    const send = this.sessionSender()
     const catalog = await this.getAccessCatalog()
     const hostRefs = AppService.dedupe(
       (catalog.agentNames || []).map(name => String(name || '').trim()).filter(Boolean)
     )
     if (!hostRefs.length) {
-      const me = this.me ?? (await this.authClient.getMe(token))
+      const me = this.me ?? (await send(token => this.authClient.getMe(token)))
       this.me = me
       return { userId: me.id, agents: [] }
     }
@@ -7456,7 +7637,7 @@ export class AppService {
 
   async createSandboxUiDeepLink(teamId?: string): Promise<{ url: string }> {
     return this.withNativeAuthEnvironmentCommit(async () => {
-      this.requireSessionToken()
+      this.assertSession()
       if (!this.me) throw new Error('Not authenticated')
       const environmentBinding = this.captureAuthEnvironmentBinding()
       const driver = await import('./sandboxUiDriver.js')
@@ -7476,7 +7657,7 @@ export class AppService {
 
   async createGfsResourceDeepLink(uri: string): Promise<{ url: string }> {
     return this.withNativeAuthEnvironmentCommit(async () => {
-      this.requireSessionToken()
+      this.assertSession()
       if (!this.me) throw new Error('Not authenticated')
       const environmentBinding = this.captureAuthEnvironmentBinding()
       const { buildGfsResourceWebLink, normalizeGfsResourceUri } =
@@ -7545,10 +7726,11 @@ export class AppService {
   async listContextSharedFilesystems(
     contextId: string
   ): Promise<{ items: ContextSharedFilesystemSummary[] }> {
-    const token = this.requireSessionToken()
     if (!contextId.trim()) throw new Error('contextId is required')
     try {
-      return await this.sharedFilesClient.listAttached(token, contextId.trim())
+      return await this.sendWithSession(token =>
+        this.sharedFilesClient.listAttached(token, contextId.trim())
+      )
     } catch (error) {
       if (AppService.isForbiddenSharedFilesListError(error)) {
         return { items: [] }
@@ -7562,10 +7744,11 @@ export class AppService {
     sfsName: string,
     relPath: string
   ): Promise<SharedFileListResult> {
-    const token = this.requireSessionToken()
     if (!contextId.trim()) throw new Error('contextId is required')
     if (!sfsName.trim()) throw new Error('sfsName is required')
-    return this.sharedFilesClient.listDirectory(token, contextId.trim(), sfsName.trim(), relPath)
+    return this.sendWithSession(token =>
+      this.sharedFilesClient.listDirectory(token, contextId.trim(), sfsName.trim(), relPath)
+    )
   }
 
   async downloadSharedFile(
@@ -7573,10 +7756,11 @@ export class AppService {
     sfsName: string,
     relPath: string
   ): Promise<{ bytes: Buffer; filename: string; contentType: string | null }> {
-    const token = this.requireSessionToken()
     if (!contextId.trim()) throw new Error('contextId is required')
     if (!sfsName.trim()) throw new Error('sfsName is required')
     if (!relPath.trim()) throw new Error('relPath is required')
-    return this.sharedFilesClient.downloadFile(token, contextId.trim(), sfsName.trim(), relPath)
+    return this.sendWithSession(token =>
+      this.sharedFilesClient.downloadFile(token, contextId.trim(), sfsName.trim(), relPath)
+    )
   }
 }

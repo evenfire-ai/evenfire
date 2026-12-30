@@ -1,7 +1,7 @@
 import { onTestFinished, vi } from 'vitest'
 import type { PendingWorkflowApproval } from '../src/types.js'
 import { testLoginResult, testSessionMe, testTeamSwitchResult } from './authTestFixtures.js'
-import { testSessionToken } from './sessionTokens.js'
+import { sessionUuid, testSessionToken } from './sessionTokens.js'
 
 /**
  * external-rest-api behind the global `fetch`, so a test drives the real
@@ -12,13 +12,21 @@ import { testSessionToken } from './sessionTokens.js'
  * valid after a switch, a token is only good at the host that issued it, and
  * `switch-team` and `decide` refuse a user who has no right to them.
  *
+ * `rotate` stands for a renewal. The token it replaces is still accepted for
+ * `ROTATION_OVERLAP_MS`; presenting it later is read as theft, and it ends the
+ * session: from then on its successor is refused too. Renewing again within the
+ * overlap returns the current token. A request is judged when it arrives,
+ * whatever its answer waits for.
+ *
  * What it leaves out:
  * - A decision is not recorded: the approval stays listed and can be decided
  *   again, where the real edge then answers 409.
  * - Approvals do not expire, and `decide` validates only the approval id.
  * - Membership is checked at `switch-team` only: a session whose user left its
  *   team afterwards keeps that team.
- * - `/workflows` is always empty, and a stream sends no snapshot by itself.
+ * - `/workflows` is empty unless the test routes it, and a stream sends no
+ *   snapshot by itself.
+ * - Tokens do not expire.
  *
  * `fetch` is stubbed with `vi.stubGlobal`: the test file owns the matching
  * `vi.unstubAllGlobals()`.
@@ -37,11 +45,24 @@ export type FakePrincipal = {
   approvals: PendingWorkflowApproval[]
 }
 
+/** How long a replaced token is still accepted, as control-api does. */
+export const ROTATION_OVERLAP_MS = 10_000
+
 type TokenSession = {
   principal: FakePrincipal
   team: FakeTeam | null
   /** Origin of the host that issued the token. */
   environment: string
+  token: string
+  /** Shared by every token of the session. Like control-api, it remembers one earlier token only. */
+  family: {
+    sid: string
+    current: string
+    prior: string | null
+    /** By `Date.now()`. */
+    rotatedAt: number
+    endedByReuse: boolean
+  }
 }
 
 export type LoggedRequest<Cause extends string = string> = {
@@ -61,6 +82,8 @@ export type RouteContext = {
   userId: string
   teamId: string | null
   url: URL
+  headers: Headers
+  body: unknown
 }
 
 export type RouteReply = { status: number; body: unknown }
@@ -75,9 +98,12 @@ export type FakeExternalRestOptions<Cause extends string> = {
   gate?: (request: LoggedRequest<Cause>) => Promise<void>
   /** Session-authenticated routes only this test needs, keyed by `METHOD /path`. */
   routes?: Record<string, (context: RouteContext) => RouteReply>
+  /** Routes of other services, which take no session token, keyed the same way. */
+  otherServices?: Record<string, () => RouteReply>
 }
 
-type HoldOutcome = { status: number } | null
+/** `network`: the connection is lost and no answer comes. */
+type HoldOutcome = { status: number } | 'network' | null
 
 type Hold<Cause extends string> = {
   matches: (request: LoggedRequest<Cause>) => boolean
@@ -115,8 +141,50 @@ export function createFakeExternalRest<Cause extends string = string>(
       userId: principal.id,
       email: principal.email,
     })
-    sessions.set(token, { principal, team, environment })
+    sessions.set(token, {
+      principal,
+      team,
+      environment,
+      token,
+      family: {
+        sid: sessionUuid(`sid ${token}`),
+        current: token,
+        prior: null,
+        rotatedAt: -Infinity,
+        endedByReuse: false,
+      },
+    })
     return token
+  }
+
+  /** The session the token opens at `origin` now, if any. */
+  const authenticate = (session: TokenSession | null, origin: string) => {
+    if (!session || session.environment !== origin) return null
+    const { family, token } = session
+    const inOverlap = token === family.prior && Date.now() - family.rotatedAt <= ROTATION_OVERLAP_MS
+    if (token !== family.current && !inOverlap) family.endedByReuse = true
+    return family.endedByReuse ? null : session
+  }
+
+  /** The renewal of `token`, or null for a session that has ended or that this very call ends. */
+  const rotate = (token: string | null) => {
+    const session = token === null ? undefined : sessions.get(token)
+    if (!session) throw new Error('only a token this server issued can be rotated')
+    const { family } = session
+    if (!authenticate(session, session.environment)) return null
+    // In the overlap both tokens renew to the current one, so a repeated renewal is harmless.
+    if (Date.now() - family.rotatedAt <= ROTATION_OVERLAP_MS) return family.current
+    minted += 1
+    const successor = testSessionToken(`session-${minted}`, {
+      userId: session.principal.id,
+      email: session.principal.email,
+      sid: family.sid,
+    })
+    sessions.set(successor, { ...session, token: successor })
+    family.prior = family.current
+    family.current = successor
+    family.rotatedAt = Date.now()
+    return successor
   }
 
   const meOf = ({ principal, team }: Pick<TokenSession, 'principal' | 'team'>) =>
@@ -215,10 +283,16 @@ export function createFakeExternalRest<Cause extends string = string>(
     return { status: 200, body: { items: newestFirst.slice(0, clamped) } }
   }
 
-  const answer = (route: string, url: URL, body: unknown, session: TokenSession): RouteReply => {
+  const answer = (
+    route: string,
+    url: URL,
+    headers: Headers,
+    body: unknown,
+    session: TokenSession
+  ): RouteReply => {
     const { principal, team } = session
     const extra = options.routes?.[route]
-    if (extra) return extra({ userId: principal.id, teamId: team?.id ?? null, url })
+    if (extra) return extra({ userId: principal.id, teamId: team?.id ?? null, url, headers, body })
     const approvalId = DECIDE.exec(route)?.[1]
     if (approvalId) return decide(decodeURIComponent(approvalId), principal)
     switch (route) {
@@ -256,9 +330,11 @@ export function createFakeExternalRest<Cause extends string = string>(
     const url = new URL(String(input))
     const method = init?.method ?? 'GET'
     const route = `${method} ${url.pathname}`
-    const token = (new Headers(init?.headers).get('authorization') ?? '').replace(/^Bearer /, '')
+    const headers = new Headers(init?.headers)
+    const token = (headers.get('authorization') ?? '').replace(/^Bearer /, '')
     const session = sessions.get(token) ?? null
-    const body: unknown = init?.body ? JSON.parse(String(init.body)) : null
+    const authenticated = authenticate(session, url.origin)
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : null
     const request: LoggedRequest<Cause> = {
       method,
       path: url.pathname,
@@ -271,6 +347,7 @@ export function createFakeExternalRest<Cause extends string = string>(
     }
     log.push(request)
     options.onRequest?.(request)
+    if (init?.body && typeof init.body !== 'string') await new Response(init.body).arrayBuffer()
 
     const holdIndex = holds.findIndex(hold => hold.matches(request))
     let outcome: HoldOutcome = null
@@ -281,22 +358,33 @@ export function createFakeExternalRest<Cause extends string = string>(
     }
     await options.gate?.(request)
 
+    if (outcome === 'network') throw new TypeError('fetch failed')
     if (outcome) return json({ status: outcome.status, body: { error: 'held_request_failed' } })
     if (route === LOGIN) return json(login(body, url.origin))
     if (route === ENVIRONMENT) return json(desktopEnvironment(url.origin))
-    if (!session || session.environment !== url.origin) {
-      return json({ status: 401, body: { error: 'Unauthorized' } })
-    }
-    if (route === STREAM) return openStream(session.principal.id, init?.signal)
-    return json(answer(route, url, body, session))
+    const other = options.otherServices?.[route]
+    if (other) return json(other())
+    if (!authenticated) return json({ status: 401, body: { error: 'Unauthorized' } })
+    if (route === STREAM) return openStream(authenticated.principal.id, init?.signal)
+    return json(answer(route, url, headers, body, authenticated))
   })
 
   return {
     log,
     mint,
+    /** Renews `token`: its successor in the same session, or null if the session has ended. */
+    rotate,
+    /** The users whose session ended because a replaced token was presented too late. */
+    endedByReuse: () => [
+      ...new Set(
+        [...sessions.values()]
+          .filter(session => session.family.endedByReuse)
+          .map(session => session.principal.id)
+      ),
+    ],
     /**
      * The next request matching `matches` waits for `release()`. It then gets
-     * its normal answer, or the given HTTP status: a logout makes no request,
+     * its normal answer, or the given HTTP status, or loses the connection: a logout makes no request,
      * so the fake cannot tell by itself that a session was revoked.
      */
     hold(matches: (request: LoggedRequest<Cause>) => boolean) {
@@ -311,8 +399,12 @@ export function createFakeExternalRest<Cause extends string = string>(
       holds.push({ matches, hit, released })
       return {
         reached,
-        release: (failure?: { status: number }) => release(failure ?? null),
+        release: (failure?: { status: number } | 'network') => release(failure ?? null),
       }
+    },
+    /** Closes every notification stream the user has open, as the server does on a restart. */
+    endStreams(userId: string) {
+      for (const stream of [...streams]) if (stream.userId === userId) stream.end()
     },
     /** Sends one event down every notification stream the user has open. */
     notify(userId: string, event: unknown) {

@@ -77,7 +77,7 @@ export type GfsWatchClientDeps = {
   baseUrl: () => string
   /** The GET. Raw on purpose: `withTimeout` would stay armed for the whole body and kill a healthy stream. */
   fetch?: typeof fetch
-  /** The PUT; the real `requestJson`, called without `retryTransientOnce`. */
+  /** The PUT; the real `requestJson`, which sends once. */
   requestJson?: PutTransport
   clock?: GfsWatchClock
   random?: () => number

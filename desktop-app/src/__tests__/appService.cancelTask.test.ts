@@ -8,6 +8,7 @@ import { AppService } from '../appService.js'
 
 vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => null,
+  getActiveEnvKey: () => 'test-env',
   config: {
     rpcProxyBaseUrl: 'http://proxy',
     externalRestApiBaseUrl: 'http://rest',

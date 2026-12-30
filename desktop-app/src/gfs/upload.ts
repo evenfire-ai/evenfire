@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { type Readable, Transform } from 'node:stream'
+import type { SessionSend } from '../httpClient.js'
 
 const GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES = 200 * 1024 * 1024
 export const GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES = 1024 * 1024 * 1024
@@ -225,7 +226,8 @@ export interface DesktopUploadTransport {
 
 export interface DesktopUploadInput {
   baseUrl: string
-  token: string
+  /** Called once per request, so an upload that outlives a session token never presents it late. */
+  send: SessionSend
   filePath: string
   name: string
   drive: string
@@ -254,7 +256,7 @@ export interface DesktopUploadInput {
   onClearPersisted?: (uploadId: string) => void | Promise<void>
   /**
    * Main-process authentication fence. It is evaluated immediately before
-   * every network operation so a queued part can never reuse a token after
+   * every network operation so a queued part can never be sent after
    * logout, team switch, or environment switch advanced the owning epoch.
    */
   assertAuthEpoch?: () => void
@@ -293,6 +295,15 @@ function uploadPath(driveValue: string, path: string, query?: URLSearchParams): 
 
 function assertAuthEpoch(input: DesktopUploadInput): void {
   input.assertAuthEpoch?.()
+}
+
+function sendJson<T>(
+  input: DesktopUploadInput,
+  method: 'GET' | 'POST' | 'HEAD' | 'DELETE',
+  url: string,
+  options: { body?: unknown; timeoutMs?: number; signal?: AbortSignal }
+): Promise<T> {
+  return input.send(token => input.transport.requestJson<T>(method, url, { ...options, token }))
 }
 
 function unwrap<T>(value: unknown): T {
@@ -618,13 +629,14 @@ async function loadUploadStatus(
   await requestWithLifecycleRetries(
     input,
     () =>
-      input.transport.requestJson<Envelope<undefined>>(
+      sendJson<Envelope<undefined>>(
+        input,
         'HEAD',
         joinUrl(
           input.baseUrl,
           uploadPath(expected.drive, `/api/v1/me/gfs/uploads/${encodeURIComponent(uploadId)}`)
         ),
-        { token: input.token, timeoutMs, signal }
+        { timeoutMs, signal }
       ),
     { signal, attempts: retryAttempts }
   )
@@ -640,7 +652,8 @@ async function loadUploadStatus(
       await requestWithLifecycleRetries(
         input,
         () =>
-          input.transport.requestJson<Envelope<DesktopUploadStatus>>(
+          sendJson<Envelope<DesktopUploadStatus>>(
+            input,
             'GET',
             joinUrl(
               input.baseUrl,
@@ -650,7 +663,7 @@ async function loadUploadStatus(
                 query
               )
             ),
-            { token: input.token, timeoutMs, signal }
+            { timeoutMs, signal }
           ),
         { signal, attempts: retryAttempts }
       )
@@ -800,26 +813,28 @@ async function putPart(
     let response: UploadPartResponse
     try {
       assertAuthEpoch(input)
-      response = await input.transport.requestPart(
-        joinUrl(
-          input.baseUrl,
-          uploadPath(
-            input.drive,
-            `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}/parts/${partNumber}`
-          )
-        ),
-        input.token,
-        {
-          'content-type': 'application/offset+octet-stream',
-          'upload-part-number': String(partNumber),
-          'upload-offset': String(start),
-          'upload-chunk-length': String(length),
-          'upload-checksum': `sha256 ${checksum.base64}`,
-          'content-length': String(length),
-        },
-        body,
-        GFS_UPLOAD_V2_PART_TIMEOUT_MS,
-        signal
+      response = await input.send(token =>
+        input.transport.requestPart(
+          joinUrl(
+            input.baseUrl,
+            uploadPath(
+              input.drive,
+              `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}/parts/${partNumber}`
+            )
+          ),
+          token,
+          {
+            'content-type': 'application/offset+octet-stream',
+            'upload-part-number': String(partNumber),
+            'upload-offset': String(start),
+            'upload-chunk-length': String(length),
+            'upload-checksum': `sha256 ${checksum.base64}`,
+            'content-length': String(length),
+          },
+          body,
+          GFS_UPLOAD_V2_PART_TIMEOUT_MS,
+          signal
+        )
       )
     } catch (error) {
       if (signal?.aborted) throw signal.reason ?? error
@@ -1092,7 +1107,8 @@ export class DesktopGfsUploadJob {
       this.input,
       async () =>
         unwrap<DesktopUploadSession>(
-          await this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+          await sendJson<Envelope<DesktopUploadSession>>(
+            this.input,
             'POST',
             joinUrl(
               this.input.baseUrl,
@@ -1102,7 +1118,6 @@ export class DesktopGfsUploadJob {
               )
             ),
             {
-              token: this.input.token,
               body: {},
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.authBoundaryController.signal,
@@ -1135,7 +1150,8 @@ export class DesktopGfsUploadJob {
       this.input,
       async () =>
         unwrap<DesktopUploadSession>(
-          await this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+          await sendJson<Envelope<DesktopUploadSession>>(
+            this.input,
             'POST',
             joinUrl(
               this.input.baseUrl,
@@ -1145,7 +1161,6 @@ export class DesktopGfsUploadJob {
               )
             ),
             {
-              token: this.input.token,
               body: {},
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.authBoundaryController.signal,
@@ -1181,23 +1196,21 @@ export class DesktopGfsUploadJob {
         await requestWithLifecycleRetries(
           this.input,
           () =>
-            this.input.transport
-              .requestJson(
-                'DELETE',
-                joinUrl(
-                  this.input.baseUrl,
-                  uploadPath(
-                    this.input.drive,
-                    `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}`
-                  )
-                ),
-                {
-                  token: this.input.token,
-                  timeoutMs: UPLOAD_TIMEOUT_MS,
-                  signal: this.authBoundaryController.signal,
-                }
-              )
-              .then(() => undefined),
+            sendJson(
+              this.input,
+              'DELETE',
+              joinUrl(
+                this.input.baseUrl,
+                uploadPath(
+                  this.input.drive,
+                  `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}`
+                )
+              ),
+              {
+                timeoutMs: UPLOAD_TIMEOUT_MS,
+                signal: this.authBoundaryController.signal,
+              }
+            ).then(() => undefined),
           {
             signal: this.authBoundaryController.signal,
             reconcileOnError: error =>
@@ -1391,11 +1404,11 @@ export class DesktopGfsUploadJob {
       capabilityData = await requestWithLifecycleRetries(
         this.input,
         () =>
-          this.input.transport.requestJson<UploadCapabilities>(
+          sendJson<UploadCapabilities>(
+            this.input,
             'GET',
             joinUrl(this.input.baseUrl, uploadPath(drive, '/api/v1/me/gfs/capabilities')),
             {
-              token: this.input.token,
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.abortController.signal,
             }
@@ -1468,11 +1481,11 @@ export class DesktopGfsUploadJob {
       await requestWithLifecycleRetries(
         this.input,
         () =>
-          this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+          sendJson<Envelope<DesktopUploadSession>>(
+            this.input,
             'POST',
             joinUrl(this.input.baseUrl, uploadPath(drive, '/api/v1/me/gfs/uploads')),
             {
-              token: this.input.token,
               body: createBody,
               timeoutMs: UPLOAD_TIMEOUT_MS,
               signal: this.abortController.signal,
@@ -1543,7 +1556,8 @@ export class DesktopGfsUploadJob {
           await requestWithLifecycleRetries(
             this.input,
             () =>
-              this.input.transport.requestJson<Envelope<DesktopUploadStatus>>(
+              sendJson<Envelope<DesktopUploadStatus>>(
+                this.input,
                 'GET',
                 joinUrl(
                   this.input.baseUrl,
@@ -1554,7 +1568,6 @@ export class DesktopGfsUploadJob {
                   )
                 ),
                 {
-                  token: this.input.token,
                   timeoutMs: UPLOAD_TIMEOUT_MS,
                   signal: this.authBoundaryController.signal,
                 }
@@ -1577,7 +1590,8 @@ export class DesktopGfsUploadJob {
         this.input,
         async () =>
           unwrap<DesktopUploadSession>(
-            await this.input.transport.requestJson<Envelope<DesktopUploadSession>>(
+            await sendJson<Envelope<DesktopUploadSession>>(
+              this.input,
               'POST',
               joinUrl(
                 this.input.baseUrl,
@@ -1587,7 +1601,6 @@ export class DesktopGfsUploadJob {
                 )
               ),
               {
-                token: this.input.token,
                 body: {},
                 timeoutMs: UPLOAD_TIMEOUT_MS,
                 signal: this.abortController.signal,

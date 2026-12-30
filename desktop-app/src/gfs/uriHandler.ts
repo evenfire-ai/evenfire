@@ -10,6 +10,7 @@
  * by path. Diverging from the server grammar would break deep links.
  */
 import { config } from '../config.js'
+import type { SessionSend } from '../httpClient.js'
 import { editorRouteUrl, isEditorIfMatch } from './editorAuthority.js'
 
 const RID_RE = /^[0-9a-f]{32}$/
@@ -466,6 +467,13 @@ async function deleteGfsResource(
 export class GfsClient {
   constructor(private readonly transport: GfsTransport) {}
 
+  private proxyUrl(resource: ResolvedGfsResource): string {
+    return joinUrl(
+      this.transport.baseUrl,
+      `/api/v1/me/gfs/proxy/${resource.resourceId}?drive=${encodeURIComponent(resource.drive)}`
+    )
+  }
+
   /** Resolve a gfs:// URI to its current resource (validates the URI locally first). */
   async resolveUri(
     uri: string,
@@ -491,30 +499,30 @@ export class GfsClient {
    * `opts.maxBytes` bounds the download (preview path); omitting it reads the
    * full body (save-to-disk). The unbounded call keeps the exact 2-arg
    * `fetchBytes` signature so existing callers are byte-for-byte unchanged.
+   * It takes `send` and not a token because it makes two requests, and the
+   * first can take long enough for its token to be replaced.
    */
   async download(
     uri: string,
-    token: string,
+    send: SessionSend,
     opts?: { maxBytes?: number; signal?: AbortSignal }
   ): Promise<{ resource: ResolvedGfsResource; bytes: ArrayBuffer }> {
     // resolveUri runs first and already surfaces its own verdict, so a 429 on the
     // resolve leg reaches the renderer with the resolve message, not this one.
-    const resource = await this.resolveUri(uri, token, opts?.signal)
-    const proxyUrl = joinUrl(
-      this.transport.baseUrl,
-      `/api/v1/me/gfs/proxy/${resource.resourceId}?drive=${encodeURIComponent(resource.drive)}`
-    )
+    const resource = await send(token => this.resolveUri(uri, token, opts?.signal))
     try {
       // The unbounded call keeps the exact 2-arg `fetchBytes` signature so
       // existing callers stay byte-for-byte unchanged; any bound or
       // cancellable call passes the opts object.
       const bytes =
         opts?.maxBytes !== undefined || opts?.signal !== undefined
-          ? await this.transport.fetchBytes(proxyUrl, token, {
-              maxBytes: opts?.maxBytes,
-              signal: opts?.signal,
-            })
-          : await this.transport.fetchBytes(proxyUrl, token)
+          ? await send(token =>
+              this.transport.fetchBytes(this.proxyUrl(resource), token, {
+                maxBytes: opts?.maxBytes,
+                signal: opts?.signal,
+              })
+            )
+          : await send(token => this.transport.fetchBytes(this.proxyUrl(resource), token))
       return { resource, bytes }
     } catch (error) {
       throw surfaceGfsGrantError(error)
@@ -533,23 +541,24 @@ export class GfsClient {
    */
   async downloadInto(
     uri: string,
-    token: string,
+    send: SessionSend,
     opts: { maxBytes: number; signal?: AbortSignal },
     onChunk: (chunk: Uint8Array) => Promise<void>
   ): Promise<{ resource: ResolvedGfsResource; bytes: number }> {
-    const resource = await this.resolveUri(uri, token, opts.signal)
-    const proxyUrl = joinUrl(
-      this.transport.baseUrl,
-      `/api/v1/me/gfs/proxy/${resource.resourceId}?drive=${encodeURIComponent(resource.drive)}`
-    )
+    const resource = await send(token => this.resolveUri(uri, token, opts.signal))
     try {
-      if (this.transport.fetchByteStream) {
-        const bytes = await this.transport.fetchByteStream(proxyUrl, token, opts, onChunk)
+      const fetchByteStream = this.transport.fetchByteStream?.bind(this.transport)
+      if (fetchByteStream) {
+        const bytes = await send(token =>
+          fetchByteStream(this.proxyUrl(resource), token, opts, onChunk)
+        )
         return { resource, bytes }
       }
       // Fallback for a transport without a streaming fetch: the payload is
       // whole, but the ceiling is still enforced before it is handed over.
-      const buffer = await this.transport.fetchBytes(proxyUrl, token, opts)
+      const buffer = await send(token =>
+        this.transport.fetchBytes(this.proxyUrl(resource), token, opts)
+      )
       await onChunk(new Uint8Array(buffer))
       return { resource, bytes: buffer.byteLength }
     } catch (error) {

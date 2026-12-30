@@ -105,7 +105,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -142,7 +142,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -174,7 +174,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -208,7 +208,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -247,7 +247,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -287,7 +287,7 @@ describe('desktop GFS indexed uploader', () => {
         await expect(
           new DesktopGfsUploadJob({
             baseUrl: 'https://api.example',
-            token: 'token',
+            send: request => request('token'),
             filePath,
             name: 'payload.bin',
             drive: 'main',
@@ -331,7 +331,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -383,7 +383,7 @@ describe('desktop GFS indexed uploader', () => {
       }
       const result = await new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'main',
@@ -449,7 +449,7 @@ describe('desktop GFS indexed uploader', () => {
       }
       const result = await uploadLocalFile({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'main',
@@ -512,7 +512,7 @@ describe('desktop GFS indexed uploader', () => {
         await expect(
           new DesktopGfsUploadJob({
             baseUrl: 'https://api.example',
-            token: 'token',
+            send: request => request('token'),
             filePath,
             name: 'payload.bin',
             drive: 'main',
@@ -582,7 +582,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -648,7 +648,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -714,7 +714,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -808,7 +808,7 @@ describe('desktop GFS indexed uploader', () => {
       }
       const result = await new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'main',
@@ -874,7 +874,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -934,7 +934,7 @@ describe('desktop GFS indexed uploader', () => {
       }
       const result = await new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'main',
@@ -1045,7 +1045,7 @@ describe('desktop GFS indexed uploader', () => {
 
       const result = await new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'main',
@@ -1141,7 +1141,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -1229,7 +1229,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -1339,7 +1339,7 @@ describe('desktop GFS indexed uploader', () => {
         await expect(
           new DesktopGfsUploadJob({
             baseUrl: 'https://api.example',
-            token: 'token',
+            send: request => request('token'),
             filePath,
             name: 'payload.bin',
             drive: 'main',
@@ -1432,7 +1432,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -1509,7 +1509,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -1582,7 +1582,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -1658,7 +1658,7 @@ describe('desktop GFS indexed uploader', () => {
       }
       const result = await new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'main',
@@ -1780,7 +1780,7 @@ describe('desktop GFS indexed uploader', () => {
 
       await new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'archive',
@@ -1791,7 +1791,7 @@ describe('desktop GFS indexed uploader', () => {
 
       const lifecycleJob = new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'archive',
@@ -1805,7 +1805,7 @@ describe('desktop GFS indexed uploader', () => {
 
       const cancelJob = new DesktopGfsUploadJob({
         baseUrl: 'https://api.example',
-        token: 'token',
+        send: request => request('token'),
         filePath,
         name: 'payload.bin',
         drive: 'archive',
@@ -1880,7 +1880,7 @@ describe('desktop GFS indexed uploader', () => {
       await expect(
         new DesktopGfsUploadJob({
           baseUrl: 'https://api.example',
-          token: 'token',
+          send: request => request('token'),
           filePath,
           name: 'payload.bin',
           drive: 'main',
@@ -1942,7 +1942,7 @@ describe('desktop GFS indexed uploader', () => {
     }
     const job = new DesktopGfsUploadJob({
       baseUrl: 'https://api.example',
-      token: 'token',
+      send: request => request('token'),
       filePath: '/not-read-for-this-control-operation',
       name: 'payload.bin',
       drive: 'main',

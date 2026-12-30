@@ -4,6 +4,7 @@ import { config } from '../src/config.js'
 import type { WorkflowNotificationStreamEvent } from '../src/types.js'
 import {
   type FakePrincipal,
+  ROTATION_OVERLAP_MS,
   createFakeExternalRest,
   isApprovalsListing,
 } from '../testSupport/fakeExternalRest.js'
@@ -46,6 +47,46 @@ describe('the fake external-rest-api behind a real AuthClient', () => {
     expect((await client.listPendingWorkflowApprovals(signedInB.token)).items).toEqual([])
     await expect(client.passwordLogin('nobody@example.test', 'x')).rejects.toThrow()
     expect(rest.log.at(-1)).toMatchObject({ userId: null, environment: null })
+  })
+
+  it('a renewed token still works in the overlap, and ends its session when presented later', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => void vi.useRealTimers())
+    const rest = createFakeExternalRest({ principals: [A, B] })
+    const client = new AuthClient()
+    const first = rest.mint(A, TEAM, thisHost())
+    const elsewhere = rest.mint(A, TEAM, thisHost())
+    const second = rest.rotate(first)!
+    expect(rest.rotate(first)).toBe(second)
+    expect(rest.rotate(second)).toBe(second)
+
+    vi.setSystemTime(Date.now() + ROTATION_OVERLAP_MS)
+    expect((await client.getMe(first)).id).toBe(A.id)
+    expect((await client.getMe(second)).id).toBe(A.id)
+    expect(rest.endedByReuse()).toEqual([])
+
+    vi.setSystemTime(Date.now() + 1)
+    await expect(client.getMe(first)).rejects.toMatchObject({ status: 401 })
+    await expect(client.getMe(second)).rejects.toMatchObject({ status: 401 })
+    expect(rest.endedByReuse()).toEqual([A.id])
+    expect(rest.rotate(second)).toBeNull()
+    expect((await client.getMe(elsewhere)).id).toBe(A.id)
+  })
+
+  it('remembers one replaced token, and ends the session when an older one is renewed', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => void vi.useRealTimers())
+    const rest = createFakeExternalRest({ principals: [A, B] })
+    const client = new AuthClient()
+    const first = rest.mint(A, TEAM, thisHost())
+    const second = rest.rotate(first)!
+    vi.setSystemTime(Date.now() + ROTATION_OVERLAP_MS + 1)
+    const third = rest.rotate(second)!
+
+    expect(third).not.toBe(second)
+    expect((await client.getMe(second)).id).toBe(A.id)
+    expect(rest.rotate(first)).toBeNull()
+    await expect(client.getMe(third)).rejects.toMatchObject({ status: 401 })
   })
 
   it('a token is refused at a host that did not issue it, and the log names both', async () => {
