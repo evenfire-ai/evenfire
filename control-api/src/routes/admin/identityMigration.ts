@@ -1,7 +1,13 @@
 import { type NextFunction, type Request, type Response, Router } from 'express'
+import { config } from '../../config.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
+import {
+  type AttestInput,
+  attestManifest,
+  showManifest,
+} from '../../services/identityMigration/manifest.js'
 import {
   type ActorProof,
   IdentityMigrationError,
@@ -11,10 +17,15 @@ import {
   listPlans,
   resolvePlan,
 } from '../../services/identityMigration/planStore.js'
+import {
+  RegistryStatusError,
+  type RegistryStatusErrorCode,
+  readRegistryStatus,
+} from '../../services/identityMigration/registryConnection.js'
 
 const logger = rootLogger.child({ module: 'identity-migration' })
 
-const STATUS: Record<IdentityMigrationErrorCode, number> = {
+const STATUS: Record<IdentityMigrationErrorCode | RegistryStatusErrorCode, number> = {
   idempotency_key_required: 400,
   invalid_idempotency_key: 400,
   invalid_resolution: 400,
@@ -32,8 +43,12 @@ const STATUS: Record<IdentityMigrationErrorCode, number> = {
   registry_connected: 409,
   registry_not_connected: 409,
   registry_evidence_unverified: 409,
+  not_self_hosted: 409,
+  registry_url_not_configured: 409,
+  registry_signing_material_unavailable: 409,
   idempotency_key_reused: 409,
   stored_plan_unreadable: 500,
+  registry_status_unavailable: 502,
   identity_migration_busy: 503,
 }
 
@@ -58,15 +73,16 @@ const handle =
     try {
       res.status(200).json(await answer(actor, req, res))
     } catch (error) {
-      if (!(error instanceof IdentityMigrationError)) {
+      if (!(error instanceof IdentityMigrationError || error instanceof RegistryStatusError)) {
         next(error)
         return
       }
+      const detail = error instanceof IdentityMigrationError ? error.detail : {}
       logger.warn(
         { event: 'identity_migration_refused', action, code: error.code, actor: actor.adminId },
         'identity migration request refused'
       )
-      res.status(STATUS[error.code]).json({ error: error.code, ...error.detail })
+      res.status(STATUS[error.code]).json({ error: error.code, ...detail })
     }
   }
 
@@ -87,12 +103,19 @@ const limitFor = (bucketType: string, maxPerMinute: number) =>
     onBackendUnavailable: 'process-memory',
   })
 
-/** This works through all administrators and members, which takes seconds. */
+/** Every call asks the Registry. */
+const registryStatusLimit = limitFor(
+  'identity_migration_registry_status',
+  config.adminRegistryConnectStatusPerMin
+)
+
+/** Each of these works through all administrators and members, which takes seconds. */
 const fullReadLimit = limitFor('identity_migration_full_read', 30)
 
 /**
  * Prepares the move of administrators into the member accounts: what was found
- * about each one, and what people decided. None of this changes an account.
+ * about each one, what people decided and checked, and whether that is enough.
+ * None of this changes an account.
  *
  * The list of plans has the addresses of the administrator and of the members
  * in question, because whoever decides has to see whose accounts they are.
@@ -127,6 +150,32 @@ export function createAdminIdentityMigrationRouter(): Router {
       // Nothing else is known about the body here. resolvePlan checks every field.
       const input = { ...req.body, legacyAdminId, idempotencyKey: keyOf(req) } as ResolveInput
       return resolvePlan(actor, input)
+    })
+  )
+
+  router.get(
+    '/admin/identity-migration/manifest',
+    fullReadLimit,
+    handle('manifest', async (_actor, _req, res) => {
+      res.setHeader('Cache-Control', 'private, no-store')
+      return showManifest()
+    })
+  )
+
+  router.post(
+    '/admin/identity-migration/attest',
+    handle('attest', (actor, req) =>
+      // Nothing is known about the body here. attestManifest checks every field.
+      attestManifest(actor, { ...req.body, idempotencyKey: keyOf(req) } as AttestInput)
+    )
+  )
+
+  router.get(
+    '/admin/identity-migration/registry-status',
+    registryStatusLimit,
+    handle('registry_status', async (_actor, _req, res) => {
+      res.setHeader('Cache-Control', 'private, no-store')
+      return readRegistryStatus()
     })
   )
 
