@@ -73,9 +73,12 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-Once `dev`'s merge queue is switched on, a pull request into `dev` merges
-through the queue by default. Merging past the queue with the admin bypass is
-kept for a hotfix and for a queue that is broken.
+`dev` merges through GitHub's merge queue (on since 2026-12-30). A pull
+request into `dev` no longer has to be up to date with `dev`: once it has its
+approval and its required checks pass, it is added to the queue, which tests it
+on top of `dev` and the pull requests queued ahead of it and merges it with a
+merge commit. Merging past the queue with the admin bypass is kept for a hotfix
+and for a queue that is broken.
 
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
@@ -299,9 +302,9 @@ Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
   repository secrets, the ones merge announcements use. Without them it prints
   the message as a warning in the run log and posts nothing.
 
-Once `dev`'s merge queue is on, push runs on `dev` belong to
-`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
-this message is the report.
+Push runs on `dev` belong to `github-merge-queue[bot]`, because `dev` merges
+through the merge queue, so GitHub's own failure email reaches nobody and this
+message is the report.
 
 ### What is fixed and what moves
 
@@ -2184,3 +2187,22 @@ product used this sign-in by default.
   rollback needs them too.
 - You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
   profile-ui at any time. It does not read them.
+
+### Remote OAuth connectors in the Marketplace
+
+Administrators can install remote OAuth connectors from the Marketplace. No CRD
+changes, and connectors that are already installed keep working. Three answers
+of control-api change:
+
+- **A sign-in to a connector that is in progress during the upgrade is refused
+  once**, with `400 oauth_state_outdated`. The person starts **Connect** again.
+  A sign-in is valid for 10 minutes, so this ends 10 minutes after the upgrade.
+- **Adding a connector to a Context needs an existing McpServer.** `POST` and
+  `PUT` of a Context through control-api answer `422 unknown_mcp_server` when
+  they add a name that has no McpServer. Names already in the Context are not
+  checked. If a script of yours creates the Context first, create the McpServer
+  first instead. Writes with `kubectl` are not checked.
+- **`POST /api/v1/admin/registry/upgrade` refuses two cases** that it accepted
+  before: a remote OAuth connector (`409 remote_oauth_upgrade_unsupported`;
+  uninstall it and install the new version), and an entry with a different name
+  than the installed one (`409 mcp_server_entry_identity_mismatch`).
