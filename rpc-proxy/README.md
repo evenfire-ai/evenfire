@@ -68,7 +68,7 @@ A stream lives no longer than its token, whichever of the two it is.
 | `activity/stream` and `/api/v1/rpc/hosts/:hostRef/tasks/:taskId/progress/stream` | 10 s                                  | with the token                                         |
 
 - With less left, the answer is `401` with `code: token_expiring` and no stream: ask for another token. If tokens live less than that margin plus 5 s, another would not help: the stream opens for what is left, and a warning is logged.
-- At its end the stream sends `auth-expired`, then `closed`. Open it again with a new token. The activity and progress streams do not repeat the steps that happened in between. A client that does not read is disconnected 5 s after its token expires.
+- At its end the stream sends `auth-expired`, then `closed`. Open it again with a new token. The activity and progress streams do not repeat the steps that happened in between. 5 s after its token expires, a client that `rpc-proxy` has not been able to send everything to is disconnected, also one that reads but slowly.
 - After a logout or a lost access, an open stream goes on until then: 120 s at most with the default lifetime of a token for one resource, 300 s with an RPC access token.
 
 `POST /api/v1/rpc/:serverName` expects a JSON-RPC 2.0 request body:

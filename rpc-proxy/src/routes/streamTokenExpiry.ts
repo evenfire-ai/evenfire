@@ -49,7 +49,8 @@ export function atTokenExpiry(token: TokenLife, end: () => void): NodeJS.Timeout
  * Ends the response of a stream. `end` alone waits without limit for a client
  * that does not read, which would keep the connection, and get all that was
  * written, long after its token. The limit counts from the expiry and not from
- * the end, so a client that is only slow still gets the last event of its task.
+ * the end, so a client that is only slow has until then to get the last event of
+ * its task.
  */
 export function endStream(res: ExpressResponse, token: TokenLife): void {
   res.end()
