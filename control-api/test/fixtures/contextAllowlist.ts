@@ -2,12 +2,14 @@ import type { Mock } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { config } from '../../src/config.js'
 import type { DbClient } from '../../src/db.js'
-import { HOST_ACCESS_SQL } from '../../src/services/access/hostAccess.js'
+import { CONTEXT_ACCESS_OF_USER_SQL } from '../../src/services/access/contextAccess.js'
+import { HOST_ACCESS_OF_USER_SQL, HOST_ACCESS_SQL } from '../../src/services/access/hostAccess.js'
 import { attachServerToContext } from '../../src/services/contextAllowlist.js'
 import { setUserAgents } from '../../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../../src/services/directory/contextAccess.js'
 import type { MockGateway } from '../mockGateway.js'
-import { EMPTY_HOST_ACCESS_STATE, hostAccessQueryResult } from './hostAccessModel.js'
+import { contextAccessQueryResult, contextMemberState } from './contextAccessModel.js'
+import { hostAccessQueryResult, memberState } from './hostAccessModel.js'
 
 /**
  * Seed a Context CR (CRD-required fields only) and write its allowlist through
@@ -51,18 +53,27 @@ export async function seedAgentHost(
   )
 }
 
+/** What one team is granted. */
+export interface TeamGrants {
+  contexts?: string[]
+  agents?: string[]
+}
+
 /**
- * Who belongs to what, keyed by user id. `contexts` answers the
- * `getUserContexts` read (`FROM user_contexts`), `agents` the `getUserAgents`
- * read (`FROM user_agents`) and the direct entry of the Host access query. A
- * user not listed has no rows.
+ * Who belongs to what, keyed by user id: the `contexts` and `agents` granted to
+ * the user directly, and those of each of the `teams` they are active in. The
+ * reads of direct grants alone (`getUserContexts`, `getUserAgents`) never answer
+ * the ones of `teams`. A user not listed has no rows.
  */
 export interface Membership {
   contexts?: Record<string, string[]>
   agents?: Record<string, string[]>
+  teams?: Record<string, TeamGrants[]>
 }
 
 type QueryResult = { rows: unknown[]; rowCount: number }
+
+const teamIdAt = (index: number) => `a1111111-1111-4111-8111-${String(index).padStart(12, '0')}`
 
 /**
  * Unit stand-in for the membership reads: answers by the queried user id
@@ -70,11 +81,11 @@ type QueryResult = { rows: unknown[]; rowCount: number }
  * (usually empty) rows instead of the intended ones. Returns `null` for any
  * other SQL so a suite with its own pool fake can delegate the rest.
  *
- * The `user_contexts` and `getUserAgents` rows are hand-written by necessity
+ * The `getUserContexts` and `getUserAgents` rows are hand-written by necessity
  * (the readers' SQL runs, the table does not); their real-table contract
- * belongs to suites that run against a real Postgres. The Host access query is
- * answered by its reference model, which a real-Postgres suite holds equal to
- * the rows the query returns.
+ * belongs to suites that run against a real Postgres. The access queries are
+ * answered by their reference models, which real-Postgres suites hold equal to
+ * the rows the queries return.
  */
 export function membershipResult(
   sql: unknown,
@@ -83,19 +94,18 @@ export function membershipResult(
 ): QueryResult | null {
   const text = typeof sql === 'string' ? sql : ''
   const userId = Array.isArray(values) ? String(values[0]) : ''
-  // Matched before the reads below: the Host access query also names user_agents.
-  if (text === HOST_ACCESS_SQL) {
-    const agents = Object.entries(membership.agents ?? {})
-    return hostAccessQueryResult(
-      {
-        ...EMPTY_HOST_ACCESS_STATE,
-        users: agents.map(([id]) => ({ id, lifecycle: 'active' as const })),
-        userAgents: agents.flatMap(([id, names]) =>
-          names.map(agentName => ({ userId: id, agentName }))
-        ),
-      },
-      values
-    )
+  const grantsOf = (kind: 'contexts' | 'agents') => ({
+    direct: membership[kind]?.[userId],
+    teams: Object.fromEntries(
+      (membership.teams?.[userId] ?? []).map((team, i) => [teamIdAt(i), team[kind] ?? []])
+    ),
+  })
+  // Matched before the reads below: the access queries also name their tables.
+  if (text === HOST_ACCESS_SQL || text === HOST_ACCESS_OF_USER_SQL) {
+    return hostAccessQueryResult(memberState(userId, grantsOf('agents')), values)
+  }
+  if (text === CONTEXT_ACCESS_OF_USER_SQL) {
+    return contextAccessQueryResult(contextMemberState(userId, grantsOf('contexts')), values)
   }
   if (text.includes('FROM user_contexts')) {
     const ids = membership.contexts?.[userId] ?? []

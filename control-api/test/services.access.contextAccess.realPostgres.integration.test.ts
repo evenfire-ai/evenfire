@@ -1,7 +1,7 @@
 /**
- * The query that lists every Context of a user, against a real Postgres and the
- * reference model. States are written in a transaction that is always rolled
- * back.
+ * The queries that list every Context of a user, alone and with their access,
+ * against a real Postgres and the reference model. States are written in a
+ * transaction that is always rolled back.
  *
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \
  *     test/services.access.contextAccess.realPostgres.integration.test.ts
@@ -12,13 +12,18 @@ import { randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import type { DbClient } from '../src/db.js'
 import { initDb } from '../src/db.js'
-import { CONTEXTS_OF_USER_SQL, contextsOf } from '../src/services/access/contextAccess.js'
+import {
+  CONTEXTS_OF_USER_SQL,
+  contextAccessOf,
+  contextsOf,
+} from '../src/services/access/contextAccess.js'
 import {
   type ContextAccessState,
   contextAccessStateArb,
   contextAccessUsers,
   contextMemberState,
   referenceContextAccess,
+  referenceContextAccessOf,
   referenceContextsOf,
 } from './fixtures/contextAccessModel.js'
 import { seedControlAdmin } from './fixtures/contextAllowlist.js'
@@ -75,6 +80,11 @@ describeRealPostgres('Contexts of a user (real Postgres)', () => {
     const client = await dbPool.connect()
     try {
       await client.query('BEGIN')
+      // The primary keys start with team_id: an index scan would return ties in
+      // the expected order even if the query did not ask for it.
+      await client.query(
+        'SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; SET LOCAL enable_bitmapscan = off'
+      )
       const db: DbClient = { query: (text, values) => client.query(text, values) }
       await writeContextAccessState(db, state, operator)
       await work(db)
@@ -114,6 +124,28 @@ describeRealPostgres('Contexts of a user (real Postgres)', () => {
     expect(omitted).toBeGreaterThan(0)
   }, 120_000)
 
+  it('lists the access of each Context as the reference model gives it', async () => {
+    const seen = { directAndTeams: 0, severalTeams: 0, notK8sName: 0 }
+    await fc.assert(
+      fc.asyncProperty(contextAccessStateArb, async state => {
+        await withState(state, async db => {
+          for (const userId of contextAccessUsers(state).flatMap(id => [id, id.toUpperCase()])) {
+            const access = await contextAccessOf(db, userId)
+            expect(access).toEqual(referenceContextAccessOf(state, userId))
+            expect(new Set(access.keys())).toEqual(await contextsOf(db, userId))
+            for (const [contextId, { direct, teams }] of access) {
+              if (direct && teams.length > 0) seen.directAndTeams += 1
+              if (teams.length > 1) seen.severalTeams += 1
+              if (contextId === 'Ctx_A') seen.notK8sName += 1
+            }
+          }
+        })
+      }),
+      { numRuns: 200 }
+    )
+    expect(Math.min(...Object.values(seen))).toBeGreaterThan(0)
+  }, 120_000)
+
   const entitled = contextMemberState(USER, {
     direct: ['ctx-direct'],
     teams: { [TEAM]: ['ctx-direct', 'ctx-team'] },
@@ -122,11 +154,18 @@ describeRealPostgres('Contexts of a user (real Postgres)', () => {
   it('reaches the Contexts of a user, and none once the user is retired', async () => {
     await withState(entitled, async db => {
       expect(await contextsOf(db, USER)).toEqual(new Set(['ctx-direct', 'ctx-team']))
+      expect(await contextAccessOf(db, USER)).toEqual(
+        new Map([
+          ['ctx-direct', { direct: true, teams: [{ teamId: TEAM }] }],
+          ['ctx-team', { direct: false, teams: [{ teamId: TEAM }] }],
+        ])
+      )
     })
     const retired = { ...entitled, users: [{ id: USER, lifecycle: 'retired' as const }] }
     expect(referenceContextsOf(retired, USER)).toEqual(new Set())
     await withState(retired, async db => {
       expect(await contextsOf(db, USER)).toEqual(new Set())
+      expect(await contextAccessOf(db, USER)).toEqual(new Map())
     })
   })
 
@@ -135,6 +174,7 @@ describeRealPostgres('Contexts of a user (real Postgres)', () => {
       await db.query('INSERT INTO user_agents (user_id, agent_name) VALUES ($1, $2)', [USER, 'x'])
       await db.query('INSERT INTO team_agents (team_id, agent_name) VALUES ($1, $2)', [TEAM, 'y'])
       expect(await contextsOf(db, USER)).toEqual(new Set())
+      expect(await contextAccessOf(db, USER)).toEqual(new Map())
     })
   })
 
@@ -145,6 +185,7 @@ describeRealPostgres('Contexts of a user (real Postgres)', () => {
       await withState(entitled, async db => {
         const query = vi.fn(db.query)
         expect(await contextsOf({ query }, userId)).toEqual(new Set())
+        expect(await contextAccessOf({ query }, userId)).toEqual(new Map())
         expect(query).not.toHaveBeenCalled()
       })
     }
@@ -154,6 +195,10 @@ describeRealPostgres('Contexts of a user (real Postgres)', () => {
     await withState(entitled, async db => {
       await db.query('ALTER TABLE team_contexts RENAME TO team_contexts_away')
       await expect(contextsOf(db, USER)).rejects.toMatchObject({ code: '42P01' })
+    })
+    await withState(entitled, async db => {
+      await db.query('ALTER TABLE team_contexts RENAME TO team_contexts_away')
+      await expect(contextAccessOf(db, USER)).rejects.toMatchObject({ code: '42P01' })
     })
   })
 })

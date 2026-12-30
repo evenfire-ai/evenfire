@@ -75,6 +75,7 @@ export class TemporaryKubernetesApi {
   readonly requests: RecordedRequest[] = []
   /** When set, answers every read instead of the stored objects; it may never answer. */
   answerReads: ((response: ServerResponse) => void) | null = null
+  private readonly answersOf = new Map<string, (response: ServerResponse) => void>()
 
   constructor() {
     this.server = createServer((request, response) => {
@@ -132,6 +133,22 @@ current-context: temporary
 
   delete(plural: string, namespace: string, name: string): void {
     this.objects.delete(`${namespace}/${plural}/${name}`)
+  }
+
+  /**
+   * Answers the GET of one object, or the LIST of `plural` when `name` is null,
+   * instead of the stored objects, until `resetAnswers`. `answer` may never answer.
+   */
+  answerReadOf(
+    plural: string,
+    name: string | null,
+    answer: (response: ServerResponse) => void
+  ): void {
+    this.answersOf.set(`${plural}/${name ?? ''}`, answer)
+  }
+
+  resetAnswers(): void {
+    this.answersOf.clear()
   }
 
   async close(): Promise<void> {
@@ -210,6 +227,11 @@ current-context: temporary
     )
     if (this.answerReads) {
       this.answerReads(response)
+      return
+    }
+    const answer = this.answersOf.get(`${plural}/${name ?? ''}`)
+    if (answer) {
+      answer(response)
       return
     }
     if (name) {

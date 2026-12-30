@@ -1,44 +1,31 @@
 import type { DbClient } from '../../db.js'
 import { isCanonicalUuid, isValidK8sName } from './brokerHostBinding.js'
 import {
-  ACTIVE_USER,
   type GrantTables,
-  directGrants,
+  type GrantedAccess,
+  type GrantedAccessRow,
+  accessByResourceSql,
   reachedByUserSql,
-  teamGrants,
+  toGrantedAccess,
 } from './membershipGrants.js'
 
 /** The ways a user enters a Host: assigned directly, and through each of their teams. */
-export interface HostAccess {
-  direct: boolean
-  /** Without duplicates, oldest membership first, then by team id. */
-  teams: Array<{ teamId: string }>
-}
+export type HostAccess = GrantedAccess
 
+// Context membership (`user_contexts`) deliberately does not count: it never
+// admits a user to a Host, and counting it would open every Host of a Context
+// to all of its members.
 const HOST_GRANTS: GrantTables = {
   user: 'user_agents',
   team: 'team_agents',
   resource: 'agent_name',
 }
 
-// A returned row only means the user is active, not that they have access: never
-// decide by row count, `isHostAccessAllowed` is the decision.
-// Context membership (`user_contexts`) deliberately does not count: it never
-// admits a user to a Host, and counting it would open every Host of a Context
-// to all of its members.
-// The order is by first join: reactivating a deleted membership keeps its
-// `created_at`. It is resolved here because a JS Date drops the microseconds.
-export const HOST_ACCESS_SQL = `
-  SELECT EXISTS (
-           SELECT 1 FROM ${directGrants(HOST_GRANTS)} AND direct.agent_name = $2
-         ) AS direct,
-         ARRAY(
-           SELECT tm.team_id::text
-             FROM ${teamGrants(HOST_GRANTS)}
-              AND via_team.agent_name = $2
-            ORDER BY tm.created_at, tm.team_id
-         ) AS team_ids
-    FROM ${ACTIVE_USER}`
+export const HOST_ACCESS_SQL = accessByResourceSql(
+  HOST_GRANTS,
+  grant => ` AND ${grant}.agent_name = $2`
+)
+export const HOST_ACCESS_OF_USER_SQL = accessByResourceSql(HOST_GRANTS)
 
 /**
  * Every Host the user `$1` enters, one `agent_name` per row without duplicates:
@@ -64,9 +51,26 @@ export async function resolveHostAccess(
 ): Promise<HostAccess> {
   if (!isCanonicalUuid(userId) || !isValidK8sName(hostRef)) return { direct: false, teams: [] }
   const result = await db.query(HOST_ACCESS_SQL, [userId, hostRef])
-  const row = result.rows[0] as { direct: boolean; team_ids: string[] } | undefined
-  if (!row) return { direct: false, teams: [] }
-  return { direct: row.direct, teams: row.team_ids.map(teamId => ({ teamId })) }
+  const row = result.rows[0] as GrantedAccessRow | undefined
+  return row ? toGrantedAccess(row) : { direct: false, teams: [] }
+}
+
+/**
+ * Every Host `userId` enters, by name, each with the access that
+ * `resolveHostAccess` gives for it and under the same conditions. Hosts that no
+ * longer exist in Kubernetes are included.
+ */
+export async function hostAccessOf(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<Map<string, HostAccess>> {
+  if (!isCanonicalUuid(userId)) return new Map()
+  const result = await db.query(HOST_ACCESS_OF_USER_SQL, [userId])
+  return new Map(
+    (result.rows as GrantedAccessRow[])
+      .filter(row => isValidK8sName(row.resource))
+      .map(row => [row.resource, toGrantedAccess(row)])
+  )
 }
 
 export function isHostAccessAllowed(access: HostAccess): boolean {

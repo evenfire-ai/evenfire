@@ -1,7 +1,9 @@
+import type { ContextAccess } from '../../src/services/access/contextAccess.js'
 import {
   type HostAccessState,
   SIBLING_HOST,
   UNKNOWN_USER,
+  accessRows,
   hostAccessStateArb,
   memberState,
   referenceAccess,
@@ -18,9 +20,6 @@ export interface ContextAccessState extends Pick<
   userContexts: Array<{ userId: string; contextId: string }>
   teamContexts: Array<{ teamId: string; contextId: string }>
 }
-
-/** The ways a user reaches a Context, in the order of `HostAccess`. */
-export type ContextAccess = { direct: boolean; teams: Array<{ teamId: string }> }
 
 const asContextState = (state: HostAccessState): ContextAccessState => ({
   users: state.users,
@@ -50,6 +49,22 @@ export function referenceContextsOf(state: ContextAccessState, userId: string): 
     })
   )
 }
+
+/** The access of `userId` to every Context of `state` they reach. */
+export const referenceContextAccessOf = (
+  state: ContextAccessState,
+  userId: string
+): Map<string, ContextAccess> =>
+  new Map(
+    [...referenceContextsOf(state, userId)].map(contextId => [
+      contextId,
+      referenceContextAccess(state, userId, contextId),
+    ])
+  )
+
+/** What the Context access query returns over `state`; `values` is the user id. */
+export const contextAccessQueryResult = (state: ContextAccessState, values: unknown) =>
+  accessRows(referenceContextAccessOf(state, String(Array.isArray(values) ? values[0] : '')))
 
 /** One active user, with the Contexts granted directly and those of each team they are active in. */
 export const contextMemberState = (...args: Parameters<typeof memberState>): ContextAccessState =>

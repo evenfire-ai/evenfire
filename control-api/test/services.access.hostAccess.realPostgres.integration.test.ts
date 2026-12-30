@@ -1,8 +1,8 @@
 /**
  * The Host access query against a real Postgres: the reference model's cases
  * and generated states, and the equivalence of its `allowed` with the query
- * the OAuth broker used before it. And the query that lists every Host of a
- * user, against both the model and the per-Host answer.
+ * the OAuth broker used before it. And the queries that list every Host of a
+ * user, alone and with their access, against both the model and the per-Host answer.
  *
  * States are written in a transaction that is always rolled back.
  *
@@ -17,7 +17,9 @@ import type { DbClient } from '../src/db.js'
 import { initDb } from '../src/db.js'
 import {
   HOSTS_OF_USER_SQL,
+  HOST_ACCESS_OF_USER_SQL,
   HOST_ACCESS_SQL,
+  hostAccessOf,
   isHostAccessAllowed,
   resolveHostAccess,
 } from '../src/services/access/hostAccess.js'
@@ -30,6 +32,7 @@ import {
   hostAccessQuestions,
   hostAccessStateArb,
   referenceHostAccess,
+  referenceHostAccessOf,
   referenceHostsOf,
 } from './fixtures/hostAccessModel.js'
 import { writeHostAccessState } from './helpers/hostAccessRows.js'
@@ -132,6 +135,9 @@ describeRealPostgres('Host access query (real Postgres)', () => {
   it.each(HOST_ACCESS_CASES)('$name', async c => {
     await withState(c.state, async db => {
       expect(await resolveHostAccess(db, c.userId, c.hostRef)).toEqual(c.expected)
+      expect((await hostAccessOf(db, c.userId)).get(c.hostRef)).toEqual(
+        isHostAccessAllowed(c.expected) ? c.expected : undefined
+      )
     })
   })
 
@@ -181,6 +187,37 @@ describeRealPostgres('Host access query (real Postgres)', () => {
     )
     expect(listed).toBeGreaterThan(0)
     expect(omitted).toBeGreaterThan(0)
+  }, 120_000)
+
+  it('lists the access of each Host exactly as the per-Host query answers it', async () => {
+    const seen = { directAndTeams: 0, severalTeams: 0, omitted: 0 }
+    await fc.assert(
+      fc.asyncProperty(hostAccessStateArb, async state => {
+        await withState(state, async db => {
+          const userIds = new Set(hostAccessQuestions(state).map(({ userId }) => userId))
+          for (const userId of [...userIds].flatMap(id => [id, id.toUpperCase()])) {
+            const { rows } = await db.query(HOST_ACCESS_OF_USER_SQL, [userId])
+            const access = await hostAccessOf(db, userId)
+            expect(access).toEqual(referenceHostAccessOf(state, userId))
+            expect(rows).toHaveLength(access.size)
+
+            const listed = await db.query(HOSTS_OF_USER_SQL, [userId])
+            expect([...access.keys()].sort()).toEqual(
+              listed.rows.map(row => (row as { agent_name: string }).agent_name).sort()
+            )
+            for (const hostRef of HOSTS) {
+              const single = await resolveHostAccess(db, userId, hostRef)
+              expect(access.get(hostRef)).toEqual(isHostAccessAllowed(single) ? single : undefined)
+              if (single.direct && single.teams.length > 0) seen.directAndTeams += 1
+              if (single.teams.length > 1) seen.severalTeams += 1
+              if (!isHostAccessAllowed(single)) seen.omitted += 1
+            }
+          }
+        })
+      }),
+      { numRuns: 200 }
+    )
+    expect(Math.min(...Object.values(seen))).toBeGreaterThan(0)
   }, 120_000)
 
   it('allows exactly whom the former broker query allowed', async () => {

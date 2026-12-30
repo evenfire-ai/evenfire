@@ -99,21 +99,41 @@ export function referenceHostsOf(state: HostAccessState, userId: string): Set<st
   )
 }
 
-/** What the Host access query returns over `state`, as the driver delivers it. */
-export function hostAccessQueryResult(
+/** The access of `userId` to every Host of `state` they enter. */
+export const referenceHostAccessOf = (
   state: HostAccessState,
-  values: unknown
-): { rows: Array<{ direct: boolean; team_ids: string[] }>; rowCount: number } {
-  const [userId, hostRef] = (Array.isArray(values) ? values : []).map(String)
-  const active = state.users.some(
-    user => user.id === userId?.toLowerCase() && user.lifecycle === 'active'
+  userId: string
+): Map<string, HostAccess> =>
+  new Map(
+    [...referenceHostsOf(state, userId)].map(hostRef => [
+      hostRef,
+      referenceHostAccess(state, userId, hostRef),
+    ])
   )
-  if (!active) return { rows: [], rowCount: 0 }
-  const access = referenceHostAccess(state, userId, hostRef)
-  return {
-    rows: [{ direct: access.direct, team_ids: access.teams.map(team => team.teamId) }],
-    rowCount: 1,
-  }
+
+type AccessRow = { resource: string; direct: boolean; team_ids: string[] }
+
+/** `access` as the rows of an access query, as the driver delivers them. */
+export function accessRows(access: Map<string, HostAccess>): {
+  rows: AccessRow[]
+  rowCount: number
+} {
+  const rows = [...access].map(([resource, { direct, teams }]) => ({
+    resource,
+    direct,
+    team_ids: teams.map(team => team.teamId),
+  }))
+  return { rows, rowCount: rows.length }
+}
+
+/**
+ * What the Host access queries return over `state`: `values` is the user id, and
+ * the Host for the query of a single one.
+ */
+export function hostAccessQueryResult(state: HostAccessState, values: unknown) {
+  const [userId, hostRef] = (Array.isArray(values) ? values : []).map(String)
+  const access = [...referenceHostAccessOf(state, userId ?? '')]
+  return accessRows(new Map(access.filter(([name]) => hostRef === undefined || name === hostRef)))
 }
 
 export const HOST = 'agent-host'

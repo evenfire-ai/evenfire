@@ -58,7 +58,7 @@ import { isValidK8sName } from '../../services/access/brokerHostBinding.js'
 import {
   userHasContextEnablingMcpServer,
   userReachesContext,
-} from '../../services/access/mcpInvocable.js'
+} from '../../services/access/mcpConsentAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import {
   buildPublicCallbackUrl,
@@ -467,9 +467,8 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
         //   - `user`: the grant is keyed by (user, server) and serves every
         //     Context that enables the server, so the user must reach at least
         //     one Context whose `spec.mcpServers` allowlist names it — directly
-        //     (`user_contexts`) or through an assigned agent's Host — which is
-        //     every Context the flat catalog or the connectors panel resolves
-        //     for them.
+        //     (`user_contexts`) or through the Host of an agent assigned to them
+        //     or to one of their teams.
         // Either way, connect shares the `mcp:server:invoke` scope with invoke,
         // so without this gate any user could start consent for (and enumerate)
         // integrations none of their Contexts expose.
@@ -483,6 +482,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           const requested = requireContextId(contextId)
           if (!requested.ok) return res.status(400).json(requested.body)
           const reaches = await userReachesContext({
+            db: pool,
             gateway,
             contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,
@@ -497,6 +497,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           grantContextId = requested.contextId
         } else {
           const enabled = await userHasContextEnablingMcpServer({
+            db: pool,
             gateway,
             contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,
@@ -668,6 +669,7 @@ export function createInternalOAuthRouter(gateway: K8sGateway): Router {
           const requested = requireContextId(contextId)
           if (!requested.ok) return res.status(400).json(requested.body)
           const reaches = await userReachesContext({
+            db: pool,
             gateway,
             contextsNamespace: config.contextsNamespace,
             hostsNamespace: config.hostsNamespace,

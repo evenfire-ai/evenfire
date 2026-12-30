@@ -26,7 +26,7 @@ import { isValidInstallNonce, isValidRemoteServerNameSegment } from '../../oauth
 import {
   userHasContextEnablingMcpServer,
   userReachesContext,
-} from '../../services/access/mcpInvocable.js'
+} from '../../services/access/mcpConsentAccess.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 
 /**
@@ -111,6 +111,7 @@ export function buildOAuthCallbackDeps(gateway: K8sGateway): CallbackDeps {
     // authorize-URL mint applies.
     contextAccessReader: (userId, contextName, mcpServerName) =>
       userReachesContext({
+        db: pool,
         gateway,
         contextsNamespace: config.contextsNamespace,
         hostsNamespace: config.hostsNamespace,
@@ -120,10 +121,11 @@ export function buildOAuthCallbackDeps(gateway: K8sGateway): CallbackDeps {
         requireAllowlist: true,
       }),
     // Per-user mcp consent requires some Context the user reaches (directly or
-    // through an assigned agent) to still allowlist the server — the same rule
-    // the authorize-URL mint applies.
+    // through an agent of theirs or of one of their teams) to still allowlist the
+    // server — the same rule the authorize-URL mint applies.
     userServerAccessReader: (userId, mcpServerName) =>
       userHasContextEnablingMcpServer({
+        db: pool,
         gateway,
         contextsNamespace: config.contextsNamespace,
         hostsNamespace: config.hostsNamespace,

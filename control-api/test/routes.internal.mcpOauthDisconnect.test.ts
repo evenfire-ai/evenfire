@@ -3,7 +3,7 @@ import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { checkAndIncrement } from '../src/services/rateLimiterService.js'
-import { seedAllowlistedContext } from './fixtures/contextAllowlist.js'
+import { membershipResult, seedAllowlistedContext } from './fixtures/contextAllowlist.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -88,19 +88,15 @@ function seedOauthServer(
 }
 
 /**
- * Route pool.query by SQL: membership lookups (getUserContexts) return the
+ * Route pool.query by SQL: the membership reads of MEMBER return the
  * supplied contexts; the grant DELETE returns `rowCount`. Anything else is an
  * empty result. Records the DELETE call so tests can assert the flavored key.
  */
 function mockDb(opts: { memberContexts: string[]; deleteRowCount?: number }): void {
-  mockPoolQuery.mockImplementation((sql: unknown) => {
+  mockPoolQuery.mockImplementation((sql: unknown, values: unknown) => {
     const text = typeof sql === 'string' ? sql : ''
-    if (text.includes('FROM user_contexts')) {
-      return Promise.resolve({
-        rows: opts.memberContexts.map(context_id => ({ context_id })),
-        rowCount: opts.memberContexts.length,
-      })
-    }
+    const read = membershipResult(sql, values, { contexts: { [MEMBER]: opts.memberContexts } })
+    if (read) return Promise.resolve(read)
     if (text.includes('DELETE FROM oauth_grants')) {
       return Promise.resolve({ rows: [], rowCount: opts.deleteRowCount ?? 1 })
     }

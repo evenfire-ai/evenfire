@@ -38,9 +38,8 @@ import {
   type AgentDirectoryEntry,
   buildAgentDirectoryEntry,
 } from '../directory/accessReconciliation.js'
-import { getUserAgents } from '../directory/agentAccess.js'
-import { getUserContexts } from '../directory/contextAccess.js'
-import { isCanonicalUuid, isLive, isValidK8sName } from './brokerHostBinding.js'
+import { isLive } from './brokerHostBinding.js'
+import { ACCESS_READ_TIMEOUT_MS, untilAborted } from './readDeadline.js'
 
 const log = rootLogger.child({ module: 'mcpInvocable' })
 const connectorsLog = rootLogger.child({ module: 'mcp-connectors' })
@@ -151,40 +150,96 @@ function asArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : []
 }
 
-interface VisibleAgentHost {
+export interface VisibleAgentHost {
   host: HostCR
   directoryEntry: AgentDirectoryEntry
 }
 
 /**
- * The Hosts behind already-authorized agent names that the agent directory
- * would show (same order as `agentNames`): disabled, deleting, foreign-namespace
- * and sentinel Hosts, and Hosts whose directory name differs from the requested
- * one, are dropped. A 404 drops the agent; any other read failure propagates,
- * because it says nothing about whether the Host still exists.
+ * The Host behind an already-authorized agent name, or null when the agent
+ * directory would not show it: disabled, deleting, foreign-namespace and
+ * sentinel Hosts, Hosts whose directory name differs from the requested one,
+ * and a 404. Any other read failure propagates, because it says nothing about
+ * whether the Host still exists.
  *
- * Shared by the per-agent catalogs and the per-user consent gate so that every
- * Host a catalog shows is a Host the gate counts.
+ * Shared by the per-agent catalogs and the consent gate so that every Host a
+ * catalog shows is a Host the gate counts.
  */
+async function readVisibleAgentHost(
+  gateway: Pick<K8sGateway, 'getResource'>,
+  hostsNamespace: string,
+  agentName: string,
+  signal?: AbortSignal
+): Promise<VisibleAgentHost | null> {
+  try {
+    const host = (await gateway.getResource('hosts', agentName, hostsNamespace, signal)) as HostCR
+    const directoryEntry = buildAgentDirectoryEntry(host, hostsNamespace)
+    if (!directoryEntry || directoryEntry.name !== agentName) return null
+    return { host, directoryEntry }
+  } catch (error) {
+    if (isK8sResourceNotFound(error)) return null
+    throw error
+  }
+}
+
+/** The visible Hosts of `agentNames`, in their order. One failed read fails them all. */
 async function loadVisibleAgentHosts(
   gateway: Pick<K8sGateway, 'getResource'>,
   hostsNamespace: string,
   agentNames: readonly string[]
 ): Promise<VisibleAgentHost[]> {
   const resolved = await Promise.all(
-    agentNames.map(async (requestedName): Promise<VisibleAgentHost | null> => {
-      try {
-        const host = (await gateway.getResource('hosts', requestedName, hostsNamespace)) as HostCR
-        const directoryEntry = buildAgentDirectoryEntry(host, hostsNamespace)
-        if (!directoryEntry || directoryEntry.name !== requestedName) return null
-        return { host, directoryEntry }
-      } catch (error) {
-        if (isK8sResourceNotFound(error)) return null
-        throw error
-      }
-    })
+    agentNames.map(agentName => readVisibleAgentHost(gateway, hostsNamespace, agentName))
   )
   return resolved.filter((item): item is VisibleAgentHost => item !== null)
+}
+
+/** What reading one agent's Host gave: a Host to show, none, or no answer. */
+export type AgentHostRead =
+  | ({ kind: 'visible' } & VisibleAgentHost)
+  | { kind: 'absent' }
+  | { kind: 'failed'; error: unknown }
+
+/** The apiserver is shared by every request, and a user may reach any number of Hosts. */
+const HOST_READ_CONCURRENCY = 20
+
+/**
+ * Reads the Hosts of `agentNames` one GET each, never rejecting: every name
+ * gets its own answer. All the reads share one deadline, counted from the
+ * first, and those it leaves unfinished or still queued fail with its
+ * `TimeoutError`.
+ *
+ * With `enough`, returns as soon as it holds for the answers so far, without
+ * waiting for the other reads, which are aborted and left out of the result.
+ */
+export async function readAgentHosts(
+  gateway: Pick<K8sGateway, 'getResource'>,
+  hostsNamespace: string,
+  agentNames: Iterable<string>,
+  enough: (reads: ReadonlyMap<string, AgentHostRead>) => boolean = () => false
+): Promise<Map<string, AgentHostRead>> {
+  const reads = new Map<string, AgentHostRead>()
+  const stop = new AbortController()
+  const signal = AbortSignal.any([AbortSignal.timeout(ACCESS_READ_TIMEOUT_MS), stop.signal])
+  const read = async (agentName: string): Promise<AgentHostRead> => {
+    try {
+      signal.throwIfAborted()
+      const visible = await untilAborted(
+        signal,
+        readVisibleAgentHost(gateway, hostsNamespace, agentName, signal)
+      )
+      return visible ? { kind: 'visible', ...visible } : { kind: 'absent' }
+    } catch (error) {
+      return { kind: 'failed', error }
+    }
+  }
+  await mapWithConcurrencyLimit([...agentNames], HOST_READ_CONCURRENCY, async agentName => {
+    const answer = await read(agentName)
+    if (stop.signal.aborted) return
+    reads.set(agentName, answer)
+    if (enough(reads)) stop.abort()
+  })
+  return reads
 }
 
 /**
@@ -237,132 +292,6 @@ export function allowlistsOfLiveContexts(
     byContext.set(name, contextAllowlist(ctx))
   }
   return byContext
-}
-
-/**
- * Union of the allowlists of the given Contexts (by `metadata.name`). Used by
- * the user-scope consent gate, which only needs "does any Context enable it".
- * An empty `contextNames` resolves without listing Contexts.
- */
-export async function allowedMcpServerNamesForContexts(
-  gateway: Pick<K8sGateway, 'listResource'>,
-  contextsNamespace: string,
-  contextNames: readonly string[]
-): Promise<Set<string>> {
-  const union = new Set<string>()
-  if (contextNames.length === 0) return union
-  const allowedByContext = await loadAllowedNamesByContext(
-    gateway,
-    contextsNamespace,
-    new Set(contextNames)
-  )
-  for (const names of allowedByContext.values()) {
-    for (const name of names) union.add(name)
-  }
-  return union
-}
-
-/**
- * Whether some Context the user reaches still enables `mcpServerName` through
- * its `spec.mcpServers` allowlist. This is the access rule for consenting to
- * (and completing consent for) a per-user OAuth server: the grant is keyed by
- * (user, server) and serves every Context that enables the server, so access
- * follows the allowlists.
- *
- * A Context is reached directly (`getUserContexts`, active users) or through
- * an agent assigned to the user (`getUserAgents` → a Host the agent directory
- * shows → its `spec.contextRef`). Those are the two sources the flat
- * `/mcp-servers` catalog and the per-agent connectors panel resolve from, so
- * anything either offers the user can be connected. Team access
- * (`team_contexts`, `team_agents`) is not counted here, even though the broker
- * and the desktop chat catalog do admit team agents: this path has no trusted
- * team id. So a user who reaches a server only through a team can be offered
- * it and still have this consent check reject it — a known gap.
- *
- * Agents are read only when the direct Contexts do not enable the server, so
- * a Host read failure cannot break consent that direct membership already
- * allows; when it is needed, a failure propagates rather than answering
- * false. Deliberately ignores grant presence: the consent flow exists
- * precisely for servers that have no grant yet.
- */
-export async function userHasContextEnablingMcpServer(opts: {
-  gateway: Pick<K8sGateway, 'listResource' | 'getResource'>
-  contextsNamespace: string
-  hostsNamespace: string
-  userId: string
-  mcpServerName: string
-}): Promise<boolean> {
-  const { contextIds } = await getUserContexts(opts.userId)
-  const direct = await allowedMcpServerNamesForContexts(
-    opts.gateway,
-    opts.contextsNamespace,
-    contextIds
-  )
-  if (direct.has(opts.mcpServerName)) return true
-
-  const { agentNames } = await getUserAgents(opts.userId)
-  const hosts = await loadVisibleAgentHosts(opts.gateway, opts.hostsNamespace, agentNames)
-  const agentContextNames: string[] = []
-  for (const { host } of hosts) {
-    const contextRef = host.spec?.contextRef
-    if (contextRef) agentContextNames.push(contextRef)
-  }
-  if (agentContextNames.length === 0) return false
-  const reached = await allowedMcpServerNamesForContexts(opts.gateway, opts.contextsNamespace, [
-    ...new Set([...contextIds, ...agentContextNames]),
-  ])
-  return reached.has(opts.mcpServerName)
-}
-
-/**
- * Whether `userId` may act on the shared grant of Context `contextName`: the
- * access rule for consenting to, completing consent for and revoking a
- * context-scope OAuth server, whose grant belongs to one named Context.
- *
- * The Context must exist by name in `contextsNamespace` and not be being
- * deleted, and the user must reach it from the same sources the connectors
- * panel shows them: directly (`user_contexts`) or through an assigned agent
- * whose visible Host's `spec.contextRef` is that name. With `requireAllowlist`
- * the Context must also allowlist `mcpServerName` exactly. Revocation does not
- * require it, so a member can still remove a grant the Context no longer
- * enables.
- *
- * A malformed name or a userId that is not a canonical UUID is a plain denial,
- * decided before any read: the membership columns are UUIDs and would turn it
- * into a database error. A not-found Context is a denial; any other read
- * failure propagates, so callers fail closed with a 500.
- */
-export async function userReachesContext(opts: {
-  gateway: Pick<K8sGateway, 'getResource'>
-  contextsNamespace: string
-  hostsNamespace: string
-  userId: string
-  contextName: string
-  mcpServerName: string
-  requireAllowlist: boolean
-}): Promise<boolean> {
-  if (!isValidK8sName(opts.contextName) || !isCanonicalUuid(opts.userId)) return false
-
-  let ctx: ContextCR
-  try {
-    ctx = (await opts.gateway.getResource(
-      'contexts',
-      opts.contextName,
-      opts.contextsNamespace
-    )) as ContextCR
-  } catch (error) {
-    if (isK8sResourceNotFound(error)) return false
-    throw error
-  }
-  if (!ctx || ctx.metadata?.name !== opts.contextName || !isLive(ctx.metadata)) return false
-  if (opts.requireAllowlist && !contextAllowlist(ctx).has(opts.mcpServerName)) return false
-
-  const { contextIds } = await getUserContexts(opts.userId)
-  if (contextIds.includes(opts.contextName)) return true
-
-  const { agentNames } = await getUserAgents(opts.userId)
-  const hosts = await loadVisibleAgentHosts(opts.gateway, opts.hostsNamespace, agentNames)
-  return hosts.some(({ host }) => host.spec?.contextRef === opts.contextName)
 }
 
 /**
