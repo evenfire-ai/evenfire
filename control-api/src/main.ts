@@ -87,7 +87,7 @@ import {
   createShutdownHandler,
   runShutdownSteps,
 } from './shutdown.js'
-import { validateStartupGuards } from './startupGuards.js'
+import { assertServingRoleIsRestricted, validateStartupGuards } from './startupGuards.js'
 
 const CONTROL_API_SHUTDOWN_TIMEOUT_MS = 25_000
 const logger = rootLogger.child({ module: 'control-api-shutdown' })
@@ -163,6 +163,9 @@ async function main(): Promise<void> {
   await assertDbReady()
   ensureStartupActive()
   logger.info({ event: 'control_api_database_ready' }, 'Database schema ready')
+  // Everything below reads or writes with this login.
+  await assertServingRoleIsRestricted(pool, config.requireRestrictedDbRole, logger)
+  ensureStartupActive()
   setSessionCatalogNeedsRebuildSource(() => countHostsNeedingRebuild(pool))
   warnIfSessionCatalogTitlesUnavailable(rootLogger.child({ module: 'session-catalog' }))
   await bootstrapConfiguredPr2Readiness()

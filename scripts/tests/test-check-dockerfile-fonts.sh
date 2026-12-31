@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Contract for scripts/check-dockerfile-fonts.sh: it passes the font package
 # lists the renderers need and names the package a list misses, in the final
-# stage of a Dockerfile and in the CI job's install.
+# stage of a Dockerfile and in the CI job's install, font cache key and
+# cached-install check.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -85,6 +86,39 @@ cat >"$WORK/workflow.yml" <<'EOF'
           sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core
 EOF
 fails_naming "a CI install without the CJK collections" "fonts-noto-cjk" --workflow "$WORK/workflow.yml"
+
+# The CI job's font cache: its key and the check after a cached install name
+# the packages too. A comment that names one package is not a list.
+complete_install='          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk'
+cat >"$WORK/workflow.yml" <<EOF
+      # fonts-noto-cjk is 61 MB.
+      - name: Name the mcp-host font cache
+        run: |
+          packages="fonts-dejavu-core fonts-noto-core fonts-noto-cjk"
+      - name: Install the mcp-host image fonts
+        run: |
+          for pkg in fonts-dejavu-core fonts-noto-core fonts-noto-cjk; do
+$complete_install
+EOF
+passes "a CI job whose cache key, cached-install check and install name every package" --workflow "$WORK/workflow.yml"
+
+cat >"$WORK/workflow.yml" <<EOF
+      - name: Name the mcp-host font cache
+        run: |
+          packages="fonts-dejavu-core fonts-noto-core"
+      - name: Install the mcp-host image fonts
+        run: |
+$complete_install
+EOF
+fails_naming "a CI font cache key without the CJK collections" ":3: the font package list does not name fonts-noto-cjk" --workflow "$WORK/workflow.yml"
+
+cat >"$WORK/workflow.yml" <<EOF
+      - name: Install the mcp-host image fonts
+        run: |
+          for pkg in fonts-dejavu-core fonts-noto-cjk; do
+$complete_install
+EOF
+fails_naming "a CI cached-install check without the Noto faces" ":3: the font package list does not name fonts-noto-core" --workflow "$WORK/workflow.yml"
 
 passes "the repository's own images and CI job"
 

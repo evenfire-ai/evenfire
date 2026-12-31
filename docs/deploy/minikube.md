@@ -177,6 +177,13 @@ up. Everything else stays on the release digest, and the run ends with an
 explicit `SHADOWED:` list of what is local and what is not. The next
 `make minikube-setup` re-pulls and discards the shadow set.
 
+If your tree brings a newer database schema than the published release, that
+setup is refused with `release_below_floor` after the pre-gate, and so is
+`make minikube-deploy-all` when you run it yourself: both check the published
+control-api, which is older than the database now. Keep using
+`make minikube-pre-gate-sync`, which checks the images it built, or see
+[Going back to an older branch](#going-back-to-an-older-branch).
+
 Two changes it cannot cover in that mode, both of which stop the gate instead of
 passing it: a changed path that maps to no image at all, and a cluster whose
 release images name no commit this clone has (so the changed set is unknowable).
@@ -765,6 +772,75 @@ CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> make minikube-db-reset
 
 Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.
 
+### Going back to an older branch
+
+**Development profiles only.** The database wipe does not delete the release
+floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
+branch with a newer database schema, an older branch is refused with
+`release_below_floor` (or `pin_missing`): `make minikube-setup` and
+`make minikube-pre-gate-sync` refuse before they change the cluster,
+`make minikube-db-reset` refuses before anything is wiped,
+`make minikube-deploy-all` refuses before the overlay is applied, and
+`make minikube-deploy-service SVC=control-api` refuses before the build. A setup or
+a service deploy that builds the images itself checks them once more, before the
+wipe, the overlay or the restart.
+
+`make minikube-pre-gate-sync` checks a second time, when its images are built. Until
+that check accepts them, `control-api` and `workflow-recipes` stay at 0 replicas,
+because the new images have replaced the ones they ran. That is so when the check
+refuses them, and also when the run ends before the check has an answer, for example
+because `control-postgres` does not start or because you interrupt it. The last lines
+of the output say which of the two it was. The next run that passes builds the images
+again and starts both. A database reset does not begin while `control-api` is at 0, and
+it brings `workflow-recipes` back to the count it finds. If you are going to wipe the
+database anyway, start both right before the reset. Do not do that otherwise:
+
+```bash
+kubectl --context clerum-test -n control-plane scale --replicas=1 \
+  deployment/control-api deployment/workflow-recipes
+```
+
+To move such a profile back, check out the older branch and rebuild its images
+first. The images already on the profile come from the newer branch, and the
+migration after the wipe would bring the newer schema back with them. Then delete
+the floor, wipe, and redeploy. On a profile that builds its images
+(`make minikube-setup-local`), these commands build the images, delete the floor,
+wipe the database, apply the manifests of the older branch, and restart the
+services that the reset did not restart. Each one runs only when the one before it
+worked:
+
+```bash
+make minikube-build-images &&
+  kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor \
+    --ignore-not-found &&
+  CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-db-reset &&
+  make minikube-deploy-all &&
+  make minikube-restart-all
+```
+
+On a profile that runs published images (the default), setup does this in one
+run: it pulls the images the older branch pins before it wipes.
+
+```bash
+kubectl --context clerum-test -n control-plane delete configmap control-api-release-floor \
+  --ignore-not-found &&
+  CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
+```
+
+A damaged floor stops the same commands at the same point:
+`requiredCapabilities` is there but empty or malformed, or the ConfigMap cannot be
+parsed. Before a wipe, before the restart of `control-api` alone, and at the second
+check of `make minikube-pre-gate-sync`, they also stop when the ConfigMap cannot be read
+at all. That second check then leaves `control-api` and `workflow-recipes` at 0
+replicas, like a refusal. The message names the cause. If the cluster did not answer,
+bring it back and run the command again. If the floor itself is damaged, delete the
+ConfigMap as above and run the command again: a wipe then goes ahead, and an apply or a
+restart is judged by the database instead. Keep a floor that the message calls in order:
+what it records is still needed.
+
+Do not do this on a cluster with data you need: going back below a recorded
+floor is not supported there.
+
 ---
 
 ## WorkflowRecipe / WRC — Configuration
@@ -1117,11 +1193,12 @@ The key in the Secret `rpc-proxy-secrets` was renamed:
 
 The Makefile (`minikube-sync-auth-key`) and `generate-keys.sh` already use the new name.
 If you have an older cluster, force a regeneration (plain `make minikube-gen-keys` skips
-when `control-api-secrets` already exists):
+when `control-api-secrets` already exists). This regenerates and applies the keys and syncs
+the public key, then restarts the pods so that they pick up the new keys:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # regenerates, applies, and syncs the public key
-make minikube-restart-all                 # restart pods so they pick up the new keys
+FORCE_REGEN=true make minikube-gen-keys &&
+  make minikube-restart-all
 ```
 
 ---
@@ -1237,19 +1314,21 @@ CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> \
 ### JWT 401 errors after key regeneration
 
 First try a plain re-sync — this fixes the common case where mcp-host-config drifted away
-from `rpc-proxy-secrets` (for example after a manual `kubectl apply` of the ConfigMap):
+from `rpc-proxy-secrets` (for example after a manual `kubectl apply` of the ConfigMap).
+This copies the public key from there again and restarts all pods to pick it up:
 
 ```bash
-make minikube-sync-auth-key   # Re-copies the public key from rpc-proxy-secrets
-make minikube-restart-all     # Restart all pods to pick up the key
+make minikube-sync-auth-key &&
+  make minikube-restart-all
 ```
 
 If the keys themselves must be replaced, force it — plain `make minikube-gen-keys` is a
-no-op once `control-api-secrets` exists:
+no-op once `control-api-secrets` exists. This regenerates, applies and syncs them, then
+restarts all pods to pick them up:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # Regenerates + applies + auto-syncs
-make minikube-restart-all                 # Restart all pods to pick up new keys
+FORCE_REGEN=true make minikube-gen-keys &&
+  make minikube-restart-all
 ```
 
 ---
@@ -1287,11 +1366,16 @@ make minikube-restart-all                 # Restart all pods to pick up new keys
 New RSA-4096 key pairs are generated only on a cluster that has no
 `control-api-secrets` Secret yet, or when `FORCE_REGEN=true` is set. On any existing
 cluster, plain `make minikube-gen-keys` (and `make minikube-apply-secrets`) deliberately
-**skips** key generation to avoid invalidating every token and session:
+**skips** key generation to avoid invalidating every token and session. This one really
+regenerates, applies and syncs them:
 
 ```bash
-FORCE_REGEN=true make minikube-gen-keys   # Actually regenerates, applies, and syncs
-# or:
+FORCE_REGEN=true make minikube-gen-keys
+```
+
+Or, as part of a full setup:
+
+```bash
 make minikube-setup ARGS="--force-keys"
 ```
 

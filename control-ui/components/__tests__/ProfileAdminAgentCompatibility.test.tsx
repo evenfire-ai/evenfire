@@ -206,6 +206,32 @@ describe('profile-admin agent compatibility access', () => {
     expect(within(dialog).getByLabelText('Contact emails')).not.toHaveAccessibleDescription()
   })
 
+  it('says what the deletion of a member ends, and why it could not happen right now', async () => {
+    const ends =
+      /team memberships, agent and Context access, workflow and file grants, personal connectors and sessions\./
+    const busy = 'Nothing was changed. Someone else is changing this member. Try again in a moment.'
+    vi.mocked(api.deleteAdminUser).mockRejectedValueOnce(
+      api.formatApiError(
+        new Response(null, { status: 503, statusText: 'Service Unavailable' }),
+        JSON.stringify({ error: 'removal_busy', message: busy })
+      )
+    )
+    navigationState.params = { userId: 'user-1', tab: 'contact' }
+    render(<UserDetailsPage />)
+
+    const open = await screen.findByRole('button', { name: 'Delete account…' })
+    expect(screen.getAllByText(ends)).toHaveLength(1)
+    fireEvent.click(open)
+    expect(await screen.findAllByText(ends)).toHaveLength(2)
+
+    const confirm = screen.getByRole('button', { name: 'Delete account' })
+    await waitFor(() => expect(confirm).toBeEnabled())
+    fireEvent.click(confirm)
+
+    expect(await screen.findByText(busy)).toBeInTheDocument()
+    expect(pushMock).not.toHaveBeenCalled()
+  })
+
   it('adds existing team members with the shared searchable chip picker and dialog', async () => {
     vi.mocked(api.getAdminTeamContexts).mockResolvedValue({ teamId: 'team-1', contextIds: [] })
     vi.mocked(api.getAdminTeamAgents).mockResolvedValue({

@@ -7,7 +7,13 @@ Install via the Helm chart:
 
 ```bash
 helm install clerum-crds ./charts/clerum-crds
-# After upgrades, re-apply CRD YAML (Helm 3 does not upgrade crds/ on upgrade):
+```
+
+Helm 3 does not upgrade `crds/`. For an upgrade, follow the
+[general order](../deploy/releases-and-upgrades.md#general-order): the release-floor
+check comes first, then the CRD YAML is applied again:
+
+```bash
 kubectl apply -f ./charts/clerum-crds/crds/
 ```
 

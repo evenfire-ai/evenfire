@@ -73,9 +73,12 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-Once `dev`'s merge queue is switched on, a pull request into `dev` merges
-through the queue by default. Merging past the queue with the admin bypass is
-kept for a hotfix and for a queue that is broken.
+`dev` merges through GitHub's merge queue (on since 2026-12-30). A pull
+request into `dev` no longer has to be up to date with `dev`: once it has its
+approval and its required checks pass, it is added to the queue, which tests it
+on top of `dev` and the pull requests queued ahead of it and merges it with a
+merge commit. Merging past the queue with the admin bypass is kept for a hotfix
+and for a queue that is broken.
 
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
@@ -92,7 +95,12 @@ do not bump it:
 
 ```bash
 (cd <service> && npm version --no-git-tag-version <version on the base>)
-git checkout <base sha> -- external-rest-api/src/releaseManifest.ts   # external-rest-api and rpc-proxy only
+```
+
+For external-rest-api and rpc-proxy, also restore the release manifest:
+
+```bash
+git checkout <base sha> -- external-rest-api/src/releaseManifest.ts
 ```
 
 What counts as a code change is the same for the bump script and for the check: every file under a root, except what a running service does not
@@ -294,9 +302,9 @@ Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
   repository secrets, the ones merge announcements use. Without them it prints
   the message as a warning in the run log and posts nothing.
 
-Once `dev`'s merge queue is on, push runs on `dev` belong to
-`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
-this message is the report.
+Push runs on `dev` belong to `github-merge-queue[bot]`, because `dev` merges
+through the merge queue, so GitHub's own failure email reaches nobody and this
+message is the report.
 
 ### What is fixed and what moves
 
@@ -333,11 +341,16 @@ make minikube-setup
 ```
 
 `MINIKUBE_IMAGE_TAG` overrides the pinned tag for one run. It edits a temporary
-copy of the deploy tree, never the committed file:
+copy of the deploy tree, never the committed file. For the newest dev builds:
 
 ```bash
-MINIKUBE_IMAGE_TAG=latest make minikube-setup   # newest dev builds
-MINIKUBE_IMAGE_TAG=v0.9.0 make minikube-setup   # an older release
+MINIKUBE_IMAGE_TAG=latest make minikube-setup
+```
+
+For an older release:
+
+```bash
+MINIKUBE_IMAGE_TAG=v0.9.0 make minikube-setup
 ```
 
 On a branch where the release-prep commit has landed but the tag has not been
@@ -396,12 +409,30 @@ Read the notes for every release you skip over, not only the target release.
 
 ### General order
 
-1. **Back up the database** (`control-postgres`) before any upgrade.
-2. **Apply the CRDs first.**
+1. **Back up the database** (`control-postgres`) before any upgrade, and
+   [verify that the backup restores](control-database-backup.md).
+2. **Check the release floor**, from the checkout of the release you are about
+   to roll out. It comes before the CRDs, because a refused release must not
+   leave its older CRDs under the newer pods that keep running. Set `KCTX` to
+   the cluster you are upgrading; never rely on the current context:
 
    ```bash
-   KCTX=<your-context>   # the cluster you are upgrading; never rely on the current context
-   kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+   KCTX='<your-context>'
+   ```
+
+   The check applies nothing. Continue only if it exits 0; the
+   [install steps](production.md#install-order) explain each code it prints.
+
+   ```bash
+   CONTEXT="${KCTX:?set it first}" ALLOWED_CONTEXTS="$KCTX" \
+     bash deploy/scripts/run-control-api-db-migration.sh \
+     --check-release-floor --overlay '<your-overlay>'
+   ```
+
+3. **Apply the CRDs**, from the same checkout and before any image.
+
+   ```bash
+   kubectl --context "${KCTX:?set it as in step 2}" apply -f ./charts/clerum-crds/crds/
    ```
 
    `helm upgrade` does not update files in a chart's `crds/` directory, so you
@@ -414,7 +445,7 @@ Read the notes for every release you skip over, not only the target release.
    [`charts/clerum-crds/crds/host.yaml`](../../charts/clerum-crds/crds/host.yaml)
    mark these fields. See also the [CRD reference](../crds/README.md).
 
-3. **Then roll out the images** for the new release, all from the same tag.
+4. **Then roll out the images** for the new release, all from the same tag.
    Before you do, check the feature-specific notes below for an order that
    replaces this step. The [user access foundation
    upgrade](user-access-foundation-upgrade.md) is one: it runs the migration
@@ -429,7 +460,7 @@ Read the notes for every release you skip over, not only the target release.
    it rolls first, runs already in progress continue, and new runs stay
    `Pending` and are retried on each run poll until the migrations are
    applied.
-4. **Follow any feature-specific runbook** below.
+5. **Follow any feature-specific runbook** below.
 
 ### v0.13.0
 
@@ -507,6 +538,7 @@ sign-in screen offers **Continue with** only then. See
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
 | [Slack conversation lists no longer read](#slack-conversation-lists-no-longer-read)      | You have Slack channels created by an earlier release. A channel that stores a `slack` list and neither a workspace nor an app name in `slackSettings` loses Slack. Find those channels and set one of the two before the upgrade.                                                                                                                                                                                                                                                                          |
+| [Restricted database logins](production.md#serve-with-the-restricted-logins)             | control-api or workflow-recipes logs `serving_role_is_owner` after the upgrade, or your overlay sets `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE`. With the flag on, a service that still connects as the Postgres owner does not start.                                                                                                                                                                                                                                                                        |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
@@ -770,9 +802,8 @@ To repair one, see
 
 Before you roll the new HCC image:
 
-1. Apply the CRDs
-   (`kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/`). The
-   CommunicationChannel CRD now declares `status.conditions`.
+1. Apply the CRDs, after the release floor check (steps 2 and 3 of the
+   [general order](#general-order)). The CommunicationChannel CRD now declares `status.conditions`.
 2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
    gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
    `rolebindings`, `update` on `roles` and `rolebindings`, and `get` and `patch` on
@@ -2133,6 +2164,48 @@ again. A channel whose Slack you turned off after the upgrade, and that still
 stores a list, is a Slack channel again: run the first command before the rollback
 to find it. People who confirmed in Slack meanwhile stay linked, without an entry
 in the list.
+
+### Removing a member ends their grants and sessions
+
+From this release, removing a member ends the following in one transaction: team
+memberships, direct agent access, Context membership, workflow grants, file
+grants and shares, personal connector grants, approval requests addressed to
+them, Desktop sign-in codes, sessions, and the draft and pending member and
+password reset invitations to their address. This holds when an administrator or
+a team admin removes the member, and when a new administrator replaces the one
+who invited them. When an account is hard-deleted, the invitations that it
+accepted end with it: a member invitation, and the member access of an
+administrator invitation. An accepted invitation belongs only to the account
+that accepted it. The steps that an administrator does by hand after a removal
+are in
+[Manage users and teams](../how-to/manage-users-and-teams.md#after-you-delete-a-member).
+
+**Members removed before.** Their old rows stay, and the upgrade changes none of
+them. The rows give no access: every check refuses an account that is retired or
+that no longer exists, and an accepted invitation without an account gives
+nothing. These rows need no clean-up. Reports that read the tables directly can
+still show them.
+
+**Old accepted invitations.** An invitation that was accepted before the database
+recorded the account of an acceptance (migration
+`0004_invitation_and_user_password_columns`) names no account either. It no
+longer restores a missing team membership at the sign-in, and **Resend invite**
+is not offered for it. Add the person to the team instead. **Forgot password**
+sets a password.
+
+**Open invitations from before.** Open member invitations to the address of a
+member who was hard-deleted, or to a former address of a member, stay valid
+until they expire. You can cancel them under **Pending invitations** on the
+Members tab. Password reset invitations to an address without an account do
+nothing.
+
+**When a removal cannot start.** A removal waits while somebody else changes the
+same member or while one of their connectors is being renewed. If it cannot go on,
+it answers `503` with the code `removal_busy` and `Retry-After`, and it changes
+nothing. Send the same request again.
+
+**Rolling out.** control-api, control-ui and profile-ui change, in any order, and
+there is no migration. Until control-api is updated, a removal behaves as before.
 
 ### Google ID token sign-in removed
 

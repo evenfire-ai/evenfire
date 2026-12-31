@@ -292,6 +292,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -330,7 +340,12 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -459,6 +474,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -491,7 +516,12 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -753,6 +783,8 @@ items:
                     secretKeyRef:
                       name: control-api-postgres-runtime
                       key: connection-string
+                - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
+                  value: "true"
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef:
@@ -809,7 +841,12 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -870,6 +907,15 @@ STUB
     fail "db migration script did not verify DB state after a successful job"
     echo "$out"
     cat "$log_file"
+  fi
+  # The Job connects as the owner on purpose. DATABASE_URL shows that it still
+  # gets the rest of the serving container's environment.
+  if grep -q '"DATABASE_URL"' "$tmp/job.json" && \
+     ! grep -q 'CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE' "$tmp/job.json"; then
+    pass "db migration Job does not get the serving-role requirement of control-api"
+  else
+    fail "db migration Job got CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE, or no copied environment at all"
+    cat "$tmp/job.json"
   fi
 
   rm -rf "$tmp"
@@ -961,6 +1007,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -994,7 +1050,12 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"
@@ -1109,6 +1170,16 @@ if [[ "${1:-}" == "rollout" ]]; then
   exit 0
 fi
 
+# Release floor: a deployed control-postgres and no recorded floor.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-release-floor" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "control-postgres" ]]; then
+  echo "deployment.apps/control-postgres"
+  exit 0
+fi
+
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" ]]; then
   exit 0
 fi
@@ -1143,7 +1214,12 @@ fi
 if [[ "${1:-}" == "exec" ]]; then
   sql="$(cat || true)"
   printf 'SQL\n%s\n' "$sql" >>"$LOG_FILE"
-  if [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
+  if [[ "$sql" == *"public.identity_migration_plans"* ]]; then
+    # Release floor: schema_migrations exists, the identity schema does not.
+    echo "f|f|t"
+  elif [[ "$sql" == *"_identity_migration_foundation"* ]]; then
+    echo "f"
+  elif [[ "$sql" == *"public.schema_migrations"* && "$sql" == *"has_table_privilege"* ]]; then
     echo "f"
   elif [[ "$sql" == *"COUNT(*)"* ]]; then
     echo "0"

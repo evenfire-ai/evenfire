@@ -9,6 +9,7 @@ import {
   type InvitationTeamRow,
   type InvitationUserRow,
   type InvitationWithTeams,
+  acceptedInvitationOfAccountSql,
   activateDraftInvitation,
   cleanupStaleDraftInvitations,
   ensureInvitationUser,
@@ -23,6 +24,8 @@ import {
   normalizeInvitationTeamAssignments,
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
+import { lockMemberAccessWriters } from './memberAccessEnd.js'
+import { removalError, removalLocks } from './memberRemovalBusy.js'
 import type { OpenChannelAgents, OpenChannelAgentsInput } from './newUserChannelGrants.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
@@ -242,10 +245,9 @@ export async function acceptPendingMembershipInvitation(
  * membership write, so a retried acceptance cannot create a second membership
  * or move the acceptance timestamp. The replay is signalled to the caller
  * because a replayed acceptance must not issue a user session: only the
- * transaction that consumed a pending invitation proves the capability. The
- * base's one-time backfill of a legacy accepted row whose accepted_user_id is
- * still null stays conditional and is also a replay, not a new authentication.
- * A different user never inherits an accepted invitation.
+ * transaction that consumed a pending invitation proves the capability. A
+ * different user never inherits an accepted invitation, and one that names no
+ * account is not replayed for anybody.
  */
 async function applyInvitationAcceptance(
   db: Pick<DbClient, 'query'>,
@@ -253,16 +255,8 @@ async function applyInvitationAcceptance(
   userId: string
 ): Promise<{ error: 'forbidden' } | { error: 'not_pending' } | { replay: true } | null> {
   if (invitation.status === 'accepted') {
-    if (invitation.accepted_user_id && invitation.accepted_user_id !== userId) {
-      return { error: 'forbidden' as const }
-    }
-    if (!invitation.accepted_user_id) {
-      await db.query(
-        `UPDATE invitations SET accepted_user_id = $2
-          WHERE id = $1 AND accepted_user_id IS NULL`,
-        [invitation.id, userId]
-      )
-    }
+    if (!invitation.accepted_user_id) return { error: 'not_pending' as const }
+    if (invitation.accepted_user_id !== userId) return { error: 'forbidden' as const }
     return { replay: true as const }
   }
   // An upsert acceptance is either accepted or not pending.
@@ -607,64 +601,75 @@ export async function getPendingMemberInvitationForEmail(email: string) {
   return invitationResponse(invitation, null, teams)
 }
 
+/**
+ * Sends a password setup to an account that accepted an invitation and has no
+ * password yet: a new invitation to the account's current address, with the
+ * teams of the accepted one.
+ *
+ * The account is read with a share lock in the transaction that inserts the
+ * invitation. A removal, a new address or a new password of the account is
+ * therefore either seen here or finds the invitation.
+ */
 export async function createPasswordSetupInvitationForUser(userId: string) {
   const normalizedUserId = userId.trim()
   if (!normalizedUserId) {
     return { error: 'not_found' as const }
   }
 
-  const userResult = await pool.query(
-    `SELECT id, email, password_hash
-       FROM users
-      WHERE id = $1
-      LIMIT 1`,
-    [normalizedUserId]
-  )
-  const user =
-    (userResult.rows[0] as
+  const prepared = await withTransaction(async db => {
+    const userResult = await db.query(
+      `SELECT id, email, password_hash
+         FROM users
+        WHERE id = $1
+          AND lifecycle_state = 'active'
+          FOR SHARE`,
+      [normalizedUserId]
+    )
+    const user = userResult.rows[0] as
       | { id: string; email: string; password_hash: string | null }
-      | undefined) || null
-  if (!user) {
-    return { error: 'not_found' as const }
-  }
-  if (user.password_hash) {
-    return { error: 'password_already_set' as const }
-  }
-  // An OIDC-linked account may have been created for the address of a
-  // removed member, whose accepted invitations still match it by email.
-  // Copying one would hand it that member's teams and roles (see hasOidcLink).
-  if (await hasOidcLink(pool, user.id)) {
-    return { error: 'oidc_linked' as const }
-  }
+      | undefined
+    if (!user) {
+      return { error: 'not_found' as const }
+    }
+    if (user.password_hash) {
+      return { error: 'password_already_set' as const }
+    }
+    // An OIDC-linked account gets no password setup from the invitations it
+    // accepted (see hasOidcLink).
+    if (await hasOidcLink(db, user.id)) {
+      return { error: 'oidc_linked' as const }
+    }
 
-  const invitationResult = await pool.query(
-    `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
-            i.accepted_user_id,
-            t.name AS team_name
-       FROM invitations i
-  LEFT JOIN teams t ON t.id = i.team_id
-      WHERE i.status = 'accepted'
-        AND (
-          i.accepted_user_id = $1
-          OR LOWER(i.email) = LOWER($2)
-        )
-      ORDER BY i.accepted_at DESC NULLS LAST, i.created_at DESC
-      LIMIT 1`,
-    [normalizedUserId, user.email]
-  )
-  const acceptedInvitation = (invitationResult.rows[0] as InvitationRow | undefined) || null
-  if (!acceptedInvitation) {
-    return { error: 'no_accepted_invitation' as const }
-  }
+    const invitationResult = await db.query(
+      `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
+              i.accepted_user_id,
+              t.name AS team_name
+         FROM invitations i
+         JOIN users u ON u.id = $1
+    LEFT JOIN teams t ON t.id = i.team_id
+        WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
+        ORDER BY i.accepted_at DESC NULLS LAST, i.created_at DESC
+        LIMIT 1`,
+      [user.id]
+    )
+    const acceptedInvitation = invitationResult.rows[0] as InvitationRow | undefined
+    if (!acceptedInvitation) {
+      return { error: 'no_accepted_invitation' as const }
+    }
 
-  const teams = await loadInvitationTeams(pool, acceptedInvitation.id, acceptedInvitation)
-  const fallbackName = acceptedInvitation.email.split('@')[0] || acceptedInvitation.email
-  const created = await createInvitationForTeams({
-    inviteeName: acceptedInvitation.invitee_name || fallbackName,
-    email: acceptedInvitation.email,
-    teamAssignments: teams.map(team => ({ teamId: team.team_id, role: team.role })),
-    fallbackRole: acceptedInvitation.role,
+    const teams = await loadInvitationTeams(db, acceptedInvitation.id, acceptedInvitation)
+    return insertInvitationForTeams(db, {
+      inviteeName: acceptedInvitation.invitee_name || user.email.split('@')[0] || user.email,
+      email: user.email,
+      teamAssignments: teams.map(team => ({ teamId: team.team_id, role: team.role })),
+      fallbackRole: acceptedInvitation.role,
+      purpose: 'member_invitation',
+      status: 'draft',
+    })
   })
+  if ('error' in prepared) return prepared
+
+  const created = await deliverAndActivateInvitation(prepared, 'member_invitation')
   return {
     sent: true as const,
     id: created.id,
@@ -829,6 +834,11 @@ export async function revokePendingInvitation(
   return (result.rows[0] as { id: string; email: string } | undefined) || null
 }
 
+/**
+ * What the page of an invitation link shows: the invitation and its account. An
+ * accepted invitation shows only the account that accepted it, and an open one
+ * the account of its address.
+ */
 export async function getInvitationByToken(token: string) {
   const invitation = await getInvitationRecordByToken(pool, token.trim())
   if (!invitation) return null
@@ -836,25 +846,20 @@ export async function getInvitationByToken(token: string) {
   if (invitation.status === 'pending' && invitation.expires_at.getTime() <= Date.now()) {
     return null
   }
-  const user = invitation.accepted_user_id
-    ? ((
-        await pool.query(
-          `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
-           FROM users
-          WHERE id = $1
-          LIMIT 1`,
-          [invitation.accepted_user_id]
-        )
-      ).rows[0] as InvitationUserRow | undefined) || null
-    : ((
-        await pool.query(
-          `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
-           FROM users
-          WHERE email = $1
-          LIMIT 1`,
-          [invitation.email.toLowerCase()]
-        )
-      ).rows[0] as InvitationUserRow | undefined) || null
+  const account = `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
+                     FROM users`
+  let user: InvitationUserRow | null = null
+  if (invitation.accepted_user_id) {
+    const result = await pool.query(`${account} WHERE id = $1 LIMIT 1`, [
+      invitation.accepted_user_id,
+    ])
+    user = (result.rows[0] as InvitationUserRow | undefined) ?? null
+  } else if (invitation.status !== 'accepted') {
+    const result = await pool.query(`${account} WHERE email = $1 LIMIT 1`, [
+      invitation.email.toLowerCase(),
+    ])
+    user = (result.rows[0] as InvitationUserRow | undefined) ?? null
+  }
   const teams = await loadInvitationTeams(pool, invitation.id, invitation)
   return invitationResponse(invitation, user, teams)
 }
@@ -932,7 +937,8 @@ async function acceptInvitationInTransaction(
   // profiles, the order provisionMemberFromAdmin uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
   // Someone already used an accepted invitation. If that user was deleted since,
-  // the user created here gets no agents: nobody invited the person again.
+  // the user created here gets no agents, and the refusal below undoes it:
+  // nobody invited the person again.
   const ensured = await ensureInvitationUser(
     db,
     candidate.status === 'accepted' ? [] : openChannelAgents,
@@ -1099,11 +1105,7 @@ export async function listManagedMembersForUser(userId: string, targetUserId?: s
                 EXISTS (
                   SELECT 1
                     FROM invitations i
-                   WHERE i.status = 'accepted'
-                     AND (
-                       i.accepted_user_id = u.id
-                       OR LOWER(i.email) = LOWER(u.email)
-                     )
+                   WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
                      AND u.password_hash IS NULL
                      -- Password setup resend refuses an OIDC-linked account.
                      AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
@@ -1157,11 +1159,7 @@ export async function listManagedMembersForUser(userId: string, targetUserId?: s
                 EXISTS (
                   SELECT 1
                     FROM invitations i
-                   WHERE i.status = 'accepted'
-                     AND (
-                       i.accepted_user_id = u.id
-                       OR LOWER(i.email) = LOWER(u.email)
-                     )
+                   WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
                      AND u.password_hash IS NULL
                      -- Password setup resend refuses an OIDC-linked account.
                      AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
@@ -1396,8 +1394,9 @@ export async function updateManagedMemberRoleForUser(
   const targetId = targetUserId.trim().toLowerCase()
   const normalizedTeamId = teamId.trim().toLowerCase()
   return withTransaction(async db => {
-    // A retired user keeps team_members.status = 'active'; as in dev's
-    // findMemberRole, only users whose lifecycle is active hold a role here.
+    // A user retired by an earlier release can still have a row with
+    // team_members.status = 'active'; as in findMemberRole, only users whose
+    // lifecycle is active hold a role here.
     // Global lock order for team_members rows: (team_id, user_id), shared
     // with deleteManagedMemberForUser and the deleteManagedUserForUser
     // authorization; one team, so ORDER BY user_id follows it.
@@ -1561,7 +1560,10 @@ export async function deleteManagedUserForUser(
       const principalIds = [...new Set([normalizedManagerUserId, normalizedTargetUserId])]
         .filter(id => USER_LOCK_UUID_PATTERN.test(id))
         .map(id => id.toLowerCase())
-      await db.query(
+      const targetId = normalizedTargetUserId.toLowerCase()
+      const locks = removalLocks(db)
+      if (principalIds.includes(targetId)) await lockMemberAccessWriters(locks, targetId)
+      await locks.query(
         `SELECT id
            FROM users
           WHERE id = ANY($1::uuid[])
@@ -1589,7 +1591,6 @@ export async function deleteManagedUserForUser(
             // has already refused a target whose lifecycle is not active.
             // The ids are compared with the database's lower-case UUID text.
             const managerId = normalizedManagerUserId.toLowerCase()
-            const targetId = normalizedTargetUserId.toLowerCase()
             const locked = await retirementDb.query(
               `SELECT tm.team_id::text AS team_id, tm.user_id::text AS user_id, tm.role
                  FROM team_members tm
@@ -1633,7 +1634,7 @@ export async function deleteManagedUserForUser(
       if (error.code === 'idempotency_conflict') return { error: 'idempotency_conflict' as const }
       return { error: 'retirement_conflict' as const }
     }
-    throw error
+    throw removalError(error)
   }
 }
 

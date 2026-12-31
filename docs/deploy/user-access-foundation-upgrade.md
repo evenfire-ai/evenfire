@@ -9,7 +9,7 @@ matters.
 ## Rollout order
 
 The order is owned by `keyper-labs/evenfire-infra#143`. For this release it
-replaces step 3 of the [general order](releases-and-upgrades.md#general-order)
+replaces step 4 of the [general order](releases-and-upgrades.md#general-order)
 (all images at once):
 
 1. Run the control-api migration gate (the migration Job) and wait for it to

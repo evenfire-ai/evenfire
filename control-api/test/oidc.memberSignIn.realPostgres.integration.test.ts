@@ -1612,6 +1612,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const claims = { sub: subject, email, email_verified: true }
     const first = signedIn(await signIn(defaultFake, await defaultFake.signIn(claims)))
     expect(first).toMatchObject({ userId, created: { account: false, link: true } })
+    // The first sign-in's session is open, so the 0 below proves revocation.
+    expect(await sessionCount(userId)).toBe(1)
 
     const retirement = await retireDesktopUser(
       { kind: 'control_admin', controlAdminId: actorId },
@@ -1630,8 +1632,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     })
     expect(await watchedTables()).toEqual(before)
     expect(await linkCount(subject)).toBe(1)
-    // Only the first sign-in's session row: the refusal issued none.
-    expect(await sessionCount(userId)).toBe(1)
+    // Removal revoked the first sign-in's session, and the refusal issued none.
+    expect(await sessionCount(userId)).toBe(0)
   })
 
   describe('removing a member who never signed in with OIDC', () => {
@@ -1792,9 +1794,9 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     const MEMBER_PASSWORD = 'recreated-member-password-fixture'
 
     /**
-     * What every removal made while member sign-in was off leaves behind: the
-     * member accepted an admin invitation to a team, then was hard-deleted, so
-     * the membership is gone and the invitation stays accepted with no user.
+     * An accepted admin invitation to a team that names no user, for an address
+     * without an account. The removal revokes the invitation; the fixture sets it
+     * back to accepted, so that the rules for the later account decide.
      */
     async function orphanedAdminInvitation(label: string) {
       const email = `${uniqueLabel(label)}@entra.fixture.test`
@@ -1818,9 +1820,12 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(removal).toMatchObject({ id: formerUserId, outcome: 'deleted' })
       expect(await userCount(email)).toBe(0)
       expect(await invitationState(invitation.id)).toEqual({
-        status: 'accepted',
+        status: 'revoked',
         accepted_user_id: null,
       })
+      await testPool.query(`UPDATE invitations SET status = 'accepted' WHERE id = $1`, [
+        invitation.id,
+      ])
       expect(await teamRows(teamId)).toEqual([])
       return { email, teamId, invitationId: invitation.id }
     }
@@ -1869,9 +1874,21 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       return passwordLoginData({ email, password: MEMBER_PASSWORD })
     }
 
+    /** An accepted invitation that names no account belongs to nobody; make it this account's. */
+    async function makeAcceptedBy(userId: string, invitationId: string): Promise<void> {
+      const updated = await testPool.query(
+        `UPDATE invitations SET accepted_user_id = $1
+          WHERE id = $2 AND status = 'accepted' AND accepted_user_id IS NULL`,
+        [userId, invitationId]
+      )
+      expect(updated.rowCount).toBe(1)
+    }
+
     it('password login does not restore the teams of an account that OIDC sign-in re-created', async () => {
       const orphan = await orphanedAdminInvitation('recreated-password')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-password')
+      // Only the OIDC link refuses the teams then.
+      await makeAcceptedBy(userId, orphan.invitationId)
       await setPasswordThroughReset(orphan.email, userId)
 
       const login = await passwordLogin(orphan.email)
@@ -1884,11 +1901,11 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(await membershipsOf(userId)).toEqual([])
       expect(await invitationState(orphan.invitationId)).toEqual({
         status: 'accepted',
-        accepted_user_id: null,
+        accepted_user_id: userId,
       })
     })
 
-    it('control: an account without an OIDC link is still healed by password login', async () => {
+    it('control: without an OIDC link, password login heals the account that accepted the invitation, not a re-created one', async () => {
       // Password login heals an account with no active team.
       const byPassword = await orphanedAdminInvitation('recreated-unlinked-password')
       const passwordUser = await createAdminUser({
@@ -1899,6 +1916,13 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
       await setPasswordThroughReset(byPassword.email, passwordUser.id)
 
+      expect(await passwordLogin(byPassword.email)).toMatchObject({
+        user: { id: passwordUser.id },
+        membership: { team_id: null, role: 'member' },
+      })
+      expect(await teamRows(byPassword.teamId)).toEqual([])
+
+      await makeAcceptedBy(passwordUser.id, byPassword.invitationId)
       const login = await passwordLogin(byPassword.email)
 
       expect(login).toMatchObject({
@@ -1956,6 +1980,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     it('the admin user list does not offer password setup to an account that OIDC sign-in re-created', async () => {
       const orphan = await orphanedAdminInvitation('recreated-admin-list')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-admin-list')
+      // Only the OIDC link refuses the offer then.
+      await makeAcceptedBy(userId, orphan.invitationId)
 
       expect(await listUsers(orphan.email)).toMatchObject([
         { id: userId, email: orphan.email, passwordPendingFromAcceptedInvitation: false },
@@ -1981,6 +2007,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       async list => {
         const orphan = await orphanedAdminInvitation('recreated-managed-list')
         const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-managed-list')
+        await makeAcceptedBy(userId, orphan.invitationId)
         const managerId = await managedByTeamAdmin(userId, 'recreated-managed-list')
 
         expect(await managedMembers(list, managerId, userId)).toMatchObject([
@@ -1989,7 +2016,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       }
     )
 
-    it('control: an account without an OIDC link is still offered password setup, and resend copies the invitation', async () => {
+    it('control: without an OIDC link, the account that accepted the invitation is offered password setup, not a re-created one, and resend copies the invitation', async () => {
       const orphan = await orphanedAdminInvitation('recreated-unlinked-resend')
       const user = await createAdminUser({
         gateway: fakeChannelGateway({ channels: [] }),
@@ -1999,15 +2026,23 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
       const managerId = await managedByTeamAdmin(user.id, 'recreated-unlinked-resend')
 
-      expect(await listUsers(orphan.email)).toMatchObject([
-        { id: user.id, passwordPendingFromAcceptedInvitation: true },
-      ])
-      for (const list of MANAGED_MEMBER_LISTS) {
-        expect(await managedMembers(list, managerId, user.id)).toMatchObject([
-          { id: user.id, passwordPendingFromAcceptedInvitation: true },
-        ])
+      const expectOffered = async (offered: boolean) => {
+        const member = { id: user.id, passwordPendingFromAcceptedInvitation: offered }
+        expect(await listUsers(orphan.email)).toMatchObject([member])
+        for (const list of MANAGED_MEMBER_LISTS) {
+          expect(await managedMembers(list, managerId, user.id)).toMatchObject([member])
+        }
       }
 
+      await expectOffered(false)
+      expect(await createPasswordSetupInvitationForUser(user.id)).toEqual({
+        error: 'no_accepted_invitation',
+      })
+      expect(await otherInvitations(orphan.email, orphan.invitationId)).toEqual([])
+      expect(invitationEmail).not.toHaveBeenCalled()
+
+      await makeAcceptedBy(user.id, orphan.invitationId)
+      await expectOffered(true)
       expect(await createPasswordSetupInvitationForUser(user.id)).toMatchObject({
         sent: true,
         email: orphan.email,
