@@ -542,7 +542,9 @@ volume](#go-back-to-the-old-volume).
    ```
 
    **Only if you use the Global File System**, prepare the login of its two roles too. Step
-   6 gives it back.
+   6 gives it back. Its namespace is `gfs`, unless the setting
+   `CONTEXT_MAPPER_GFS_NAMESPACE` of host-context-controller names another. Then type
+   `export GFS_NS='<namespace>'` before you go on.
 
    Mark both roles `NOLOGIN`. The script of step 6 gives a login back only while the Secret
    of the role says `ready`, so the block looks at both first:
@@ -551,7 +553,7 @@ volume](#go-back-to-the-old-volume).
    {
      : "${KCTX:?}" "${NS:?}"
      STATES=$(for secret in gfs-controller-db gfs-controller-reader-db; do
-       printf '%s ' "$(kubectl --context "$KCTX" -n gfs get secret "$secret" -o jsonpath='{.metadata.annotations.clerum\.io/gfs-dsn-state}')"
+       printf '%s ' "$(kubectl --context "$KCTX" -n "${GFS_NS:-gfs}" get secret "$secret" -o jsonpath='{.metadata.annotations.clerum\.io/gfs-dsn-state}')"
      done)
      [ "$STATES" = "ready ready " ] &&
        pg 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER ROLE gfs_controller NOLOGIN" -c "ALTER ROLE gfs_controller_reader NOLOGIN"' </dev/null &&
@@ -573,7 +575,7 @@ volume](#go-back-to-the-old-volume).
        . deploy/scripts/lib/gfs-dsn-probe.sh
        SQL='SET log_min_error_statement = panic;'
        for role in gfs_controller:gfs-controller-db gfs_controller_reader:gfs-controller-reader-db; do
-         PASSWORD=$(kubectl --context "$KCTX" -n gfs get secret "${role#*:}" -o jsonpath='{.data.connection-string}' | base64 -d | gfs_dsn_password) ||
+         PASSWORD=$(kubectl --context "$KCTX" -n "${GFS_NS:-gfs}" get secret "${role#*:}" -o jsonpath='{.data.connection-string}' | base64 -d | gfs_dsn_password) ||
            { echo "No valid connection string in ${role#*:}"; exit 1; }
          SQL="$SQL ALTER ROLE ${role%%:*} LOGIN PASSWORD '$PASSWORD';"
        done
@@ -602,8 +604,9 @@ volume](#go-back-to-the-old-volume).
    [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore the login of
    the two roles of the Global File System from the existing Secrets, in another terminal.
    It tests the login from the control-api pod, and it needs a pod of each controller, so
-   `start` has started them before it asks. They become ready only now. See [GFS credential
-   lifecycle](gfs-permission-store.md).
+   `start` has started them before it asks. They become ready only now. If their namespace
+   is not `gfs`, type `export GFS_NS='<namespace>'` in this terminal too, see step 5. See
+   [GFS credential lifecycle](gfs-permission-store.md).
 
    ```bash
    GFS_RESTORE_ACTIVE_NOLOGIN=true GFS_RECOVER_ABANDONED_STATE=true \
