@@ -56,7 +56,9 @@ owner_pod_manifest() {
     floor = (template["volumes"] || []).find { |volume|
       volume.dig("configMap", "name") == "control-api-release-floor" }
     (floor && (service["volumeMounts"] || []).any? { |mount| mount["name"] == floor["name"] }) or
-      abort("the control-api that is deployed does not read the release floor, so it is older than this script")
+      abort("the control-api that is deployed does not read the release floor. Either it is older than this script, or " \
+        "an overlay replaces its Deployment without the volume release-floor and its mount. Then take over both from " \
+        "deploy/base/control-plane/control-api.yaml")
 
     from_secret = ->(name, secret, key) {
       { "name" => name, "valueFrom" => { "secretKeyRef" => { "name" => secret, "key" => key } } }

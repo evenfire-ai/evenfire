@@ -281,15 +281,21 @@ reset_state; answer 1 0 "$NOT_SWITCHED"
 run --command status --external-database
 expect 1 'an external database without its Secret' 'Secret control-api-postgres-owner .* is missing' '(has changed nothing|Nothing was changed)'
 nothing_created 'an external database without its Secret'
-reset_state
-ruby -rjson -e '
-  map = JSON.parse(File.read(ARGV[0]))
-  map.dig("spec", "template", "spec")["volumes"].reject! { |one| one.dig("configMap", "name") == "control-api-release-floor" }
-  File.write(ARGV[0], JSON.generate(map))
-' "$STATE/deployment.json"
-run --command status
-expect 1 'a release that does not read the floor' 'it is older than this script'
-nothing_created 'a release that does not read the floor'
+# An older release has neither of the two. An overlay can have lost one of them.
+for part in volumes volumeMounts; do
+  reset_state
+  PART="$part" ruby -rjson -e '
+    map = JSON.parse(File.read(ARGV[0]))
+    spec = map.dig("spec", "template", "spec")
+    lists = [spec, *spec["containers"]].map { |one| one[ENV["PART"]] }.compact
+    lists.any? { |list| list.reject! { |one| one["name"] == "release-floor" } } or abort("no release-floor in #{ENV["PART"]}")
+    File.write(ARGV[0], JSON.generate(map))
+  ' "$STATE/deployment.json"
+  run --command status
+  expect 1 "a control-api that does not read the floor ($part)" 'Either it is older than this script' \
+    'an overlay replaces its Deployment without the volume release-floor and its mount' 'deploy/base/control-plane/control-api.yaml'
+  nothing_created "a control-api that does not read the floor ($part)"
+done
 for part in get-pod get-deployment floor; do
   reset_state; : >"$STATE/broken-$part"; : >"$STATE/broken-delete"; : >"$STATE/broken-get-pods"
   run --command status

@@ -52,6 +52,9 @@ This can take days, and people work as always. Do it in this order.
    as always, let people work with it, and only then go on here. The upgrade itself
    switches nothing.
 
+   If your overlay replaces the Deployment of control-api, take over the volume
+   `release-floor` and its mount from the base. Without them the script does nothing.
+
    This shows what an image can do. Ask it for each of the three:
 
    ```bash
