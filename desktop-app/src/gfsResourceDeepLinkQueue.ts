@@ -57,11 +57,18 @@ export class GfsResourceDeepLinkQueue {
     if (index >= 0) this.pending.splice(index, 1)
   }
 
-  clear(): number {
-    this.pending.splice(0)
+  /** The id that the next link will have. */
+  nextId(): number {
+    return this.sequence + 1
+  }
+
+  /** Drops the links from before `minimumId`, or all of them. */
+  clear(minimumId = this.nextId()): number {
+    const kept = this.pending.filter(item => item.id >= minimumId)
+    this.pending.splice(0, this.pending.length, ...kept)
     // IDs never reset; the returned floor lets a renderer reject an in-flight
     // pre-clear event while accepting links activated after this boundary.
-    return this.sequence + 1
+    return minimumId
   }
 }
 

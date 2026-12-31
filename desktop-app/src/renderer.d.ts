@@ -96,7 +96,8 @@ declare global {
         ) => () => void
       }
       auth: {
-        getSessionState: () => Promise<SessionState>
+        /** Brings back the session saved in this environment, unless `restore` is false. */
+        getSessionState: (options?: { restore?: boolean }) => Promise<SessionState>
         getSessionGeneration: () => Promise<number>
         getDependenciesHealth: () => Promise<{
           externalRestApi: { ok: boolean; detail?: string }

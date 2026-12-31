@@ -558,7 +558,7 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
     sessionGeneration: number
     sessionToken: string | null
     me: (Principal & { picture: null; role: string }) | null
-    getSessionState(): Promise<unknown>
+    getSessionState(options?: { restore?: boolean }): Promise<unknown>
     getSessionGeneration(): number
     savedSessionRestoreAttemptedEnvKey: string | null
     savedSessionRestoreAttemptedAtMs: number
@@ -736,7 +736,8 @@ export async function startTrace(sinks: TraceSinks, App: ComponentType, options:
         ),
     },
     auth: {
-      getSessionState: () => ipc('auth.getSessionState', [], () => service.getSessionState()),
+      getSessionState: (options?: { restore?: boolean }) =>
+        ipc('auth.getSessionState', [], () => service.getSessionState(options)),
       getSessionGeneration: () =>
         ipc('auth.getSessionGeneration', [], () => service.getSessionGeneration()),
       getRuntimeConfigState: () =>

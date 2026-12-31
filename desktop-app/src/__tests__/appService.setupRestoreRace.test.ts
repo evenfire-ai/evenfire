@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
@@ -19,6 +21,140 @@ type SetupActivation = {
 }
 
 describe('AppService setup and saved-session ownership', () => {
+  it('says who is inside without bringing anybody back, when only that is asked', async () => {
+    const { service } = await createNativeCommitTestHarness()
+    const app = service as unknown as {
+      authClient: { getMe: ReturnType<typeof vi.fn> }
+      tokenStore: { getSessionToken: ReturnType<typeof vi.fn> }
+      getSessionState: (options?: { restore?: boolean }) => Promise<unknown>
+    }
+    const me = {
+      id: sessionUuid('user-a'),
+      email: 'user-a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: null,
+      teamName: null,
+      role: 'member',
+    }
+    const answer = deferred<SessionMe>()
+    app.tokenStore.getSessionToken.mockResolvedValue(testSessionToken('synthetic-saved-session-a'))
+    app.authClient = { getMe: vi.fn(() => answer.promise) }
+    const nobody = {
+      sessionRenewal: 'ok',
+      authenticated: false,
+      me: null,
+      sessionGeneration: 0,
+    }
+
+    await expect(app.getSessionState({ restore: false })).resolves.toEqual(nobody)
+    expect(app.tokenStore.getSessionToken).not.toHaveBeenCalled()
+
+    // Nor does it wait for a restore that somebody else asked for.
+    const restored = app.getSessionState()
+    await vi.waitFor(() => expect(app.authClient.getMe).toHaveBeenCalled())
+    await expect(app.getSessionState({ restore: false })).resolves.toEqual(nobody)
+
+    answer.resolve(me)
+    await expect(restored).resolves.toMatchObject({ authenticated: true })
+    await expect(app.getSessionState({ restore: false })).resolves.toMatchObject({
+      authenticated: true,
+      me,
+    })
+  })
+
+  it('discards the links that wait when nobody is inside and another environment is selected', async () => {
+    const invalidated = vi.fn()
+    const { service, optionB } = await createNativeCommitTestHarness({
+      appService: { onSandboxUiSessionInvalidated: invalidated },
+    })
+    await service.selectRuntimeConfig(optionB!.id)
+    expect(invalidated).toHaveBeenCalledTimes(1)
+  })
+
+  describe('a setup and the links that wait', () => {
+    async function setUp(
+      to: 'restA' | 'restB',
+      before: (config: typeof import('../config.js')) => unknown = () => undefined
+    ) {
+      const invalidated: unknown[] = []
+      const { service, ...harness } = await createNativeCommitTestHarness({
+        appService: {
+          onSandboxUiSessionInvalidated: cause =>
+            invalidated.push({ cause, generation: app.getSessionGeneration() }),
+        },
+      })
+      const app = service as unknown as {
+        memberRegistrationServiceClient: { completeDesktopSetup: unknown }
+        completeDesktopSetup: (email: string, token: string) => Promise<unknown>
+        resolveRuntimeConfigIfNeeded: () => Promise<void>
+        getSessionGeneration: () => number
+      }
+      app.resolveRuntimeConfigIfNeeded = async () => undefined
+      app.memberRegistrationServiceClient = {
+        completeDesktopSetup: async () => ({
+          valid: true,
+          email: 'user-a@example.test',
+          externalRestApiBaseUrl: harness[to],
+          rpcProxyBaseUrl: '',
+          appName: 'Linked',
+        }),
+      }
+      const runtimeConfig = await import('../config.js')
+      await before(runtimeConfig)
+      invalidated.length = 0
+      const outcome = await app
+        .completeDesktopSetup('user-a@example.test', 'synthetic-setup-token')
+        .then(
+          () => 'done',
+          () => 'failed'
+        )
+      expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(harness[to])
+      // With the generation that the window reads next: with an older one it would offer no link again.
+      const discarded = [
+        { cause: { setupToken: 'synthetic-setup-token' }, generation: app.getSessionGeneration() },
+      ]
+      return { outcome, invalidated, discarded }
+    }
+
+    it('discards those from before its link when it moves to another environment', async () => {
+      const { outcome, invalidated, discarded } = await setUp('restB')
+      expect(outcome).toBe('done')
+      expect(invalidated).toEqual(discarded)
+    })
+
+    it('keeps them when it stays in its environment', async () => {
+      expect(await setUp('restA')).toMatchObject({ outcome: 'done', invalidated: [] })
+    })
+
+    it('keeps them when no environment was set up, because they are for this one', async () => {
+      const result = await setUp('restB', config => config.clearDesktopRuntimeConfigSelection())
+      expect(result).toMatchObject({ outcome: 'done', invalidated: [] })
+    })
+
+    it('goes on and discards them when the address of the one before cannot be used', async () => {
+      const { outcome, invalidated, discarded } = await setUp('restB', ({ config }) => {
+        config.externalRestApiBaseUrl = 'gateway.example.test'
+      })
+      expect(outcome).toBe('done')
+      expect(invalidated).toEqual(discarded)
+    })
+
+    it('discards them when it fails with the environment already moved', async () => {
+      const { outcome, invalidated, discarded } = await setUp('restB', async config => {
+        const { storagePath } = config.getDesktopRuntimeConfigState()
+        const directory = (await fs.stat(storagePath)).isDirectory()
+          ? storagePath
+          : path.dirname(storagePath)
+        const index = (await fs.readdir(directory)).find(name => name.includes('index'))!
+        await fs.rm(path.join(directory, index))
+        await fs.mkdir(path.join(directory, index))
+      })
+      expect(outcome).toBe('failed')
+      expect(invalidated).toEqual(discarded)
+    })
+  })
+
   it('does not advance the session generation when saved-session restore fails while signed out', async () => {
     const { service } = await createNativeCommitTestHarness()
     const app = service as unknown as {

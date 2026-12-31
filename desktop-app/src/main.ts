@@ -94,13 +94,21 @@ process.stderr?.on?.('error', () => {})
 
 let mainWindow: BrowserWindow | null = null
 const sandboxUiDeepLinkQueue = new SandboxUiDeepLinkQueue()
+/**
+ * Where the links that came after each desktop-setup link begin, by the token of that link. A setup
+ * may wait for the window to start and for its server, and a link that the user opens meanwhile is
+ * for the environment that is being set up.
+ */
+const linksAfterSetup = new Map<string, { app: number; gfs: number }>()
+const MAX_SETUPS_REMEMBERED = 20
 const appService = new AppService({
   ...(devIsolationPlan
     ? { tokenStore: new TokenStore({ isolatedUserDataPath: devIsolationPlan.userDataDir }) }
     : {}),
-  onSandboxUiSessionInvalidated: () => {
-    const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear()
-    const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear()
+  onSandboxUiSessionInvalidated: cause => {
+    const later = cause && linksAfterSetup.get(cause.setupToken)
+    const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear(later?.app)
+    const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear(later?.gfs)
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('sandboxUi:sessionInvalidated', {
         sessionGeneration: appService.getSessionGeneration(),
@@ -473,6 +481,18 @@ const evenfireDeepLinkRouter = createEvenfireDeepLinkRouter<BrowserWindow>({
   handleDesktopLoginLink,
   isRendererReady: () => mainWindowRendererReady,
   logout: logoutAndClearGfsResourceDeepLinks,
+  onDesktopSetupLink: setupToken => {
+    // The same link is seen again when it leaves the queue of the window that was starting.
+    if (linksAfterSetup.has(setupToken)) return
+    linksAfterSetup.set(setupToken, {
+      app: sandboxUiDeepLinkQueue.startBatch(),
+      gfs: gfsResourceDeepLinkQueue.nextId(),
+    })
+    if (linksAfterSetup.size > MAX_SETUPS_REMEMBERED) {
+      const [oldest] = linksAfterSetup.keys()
+      linksAfterSetup.delete(oldest!)
+    }
+  },
   onPendingUrlDropped: host => {
     console.warn('[Desktop] Dropped a pending deep link (queue full):', host)
   },

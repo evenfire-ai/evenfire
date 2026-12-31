@@ -35,6 +35,19 @@ describe('SandboxUiDeepLinkQueue', () => {
     expect(queue.enqueue({ appRef: 'ns/app' }).id).toBe(2)
   })
 
+  it('drops only the links from before a batch, and keeps in it one that repeats an earlier', () => {
+    const queue = new SandboxUiDeepLinkQueue()
+    const before = queue.enqueue({ appRef: 'ns/app' })
+    const start = queue.startBatch()
+    const again = queue.enqueue({ appRef: 'ns/app' })
+    expect(again.id).toBe(start)
+    expect(queue.enqueue({ appRef: 'ns/app' })).toBe(again)
+    expect(queue.list()).toEqual([before, again])
+
+    expect(queue.clear(start)).toBe(start)
+    expect(queue.list()).toEqual([again])
+  })
+
   it('returns a monotonic floor so links admitted after invalidation survive that reset', () => {
     const queue = new SandboxUiDeepLinkQueue()
     const prior = queue.enqueue({ appRef: 'ns/prior' })

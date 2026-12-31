@@ -23,7 +23,7 @@ const harness = vi.hoisted(() => {
     initialize: vi.fn().mockResolvedValue(undefined),
     logout: vi.fn(async () => 7),
     sessionGeneration: 0,
-    invalidateSandboxUiSession: null as null | (() => void),
+    invalidateSandboxUiSession: null as null | ((cause?: { setupToken: string }) => void),
     sessionCleared: null as null | (() => void),
     sessionRenewalChanged: null as null | ((state: string) => void),
     parseSandboxUiDeepLink: vi.fn(() => null),
@@ -36,6 +36,7 @@ const harness = vi.hoisted(() => {
       options,
       webContents: {
         id: 41,
+        mainFrame: { frameToken: 'document-1' },
         on: vi.fn(),
         getURL: vi.fn(() => 'file:///app/ui-dist/index.html'),
         send: vi.fn(),
@@ -119,7 +120,7 @@ vi.mock('electron', () => ({
 vi.mock('../appService.js', () => ({
   AppService: class {
     constructor(options?: {
-      onSandboxUiSessionInvalidated?: () => void
+      onSandboxUiSessionInvalidated?: (cause?: { setupToken: string }) => void
       onSessionCleared?: () => void
       onSessionRenewalChanged?: (state: string) => void
     }) {
@@ -188,7 +189,7 @@ vi.mock('../clerumDeepLink.js', () => ({
 }))
 
 function ipcEvent(sender: unknown, url = 'file:///app/index.html'): MainEvent {
-  return { senderFrame: { url }, sender }
+  return { senderFrame: { url, frameToken: 'document-1' }, sender }
 }
 
 type WillNavigate = (event: { preventDefault: () => void }, url: string) => void
@@ -739,6 +740,64 @@ describe('main.ts GFS navigation-generation composition', () => {
       warn.mockRestore()
     }
   })
+
+  it.each([
+    ['the window is ready', true],
+    ['the window is still starting', false],
+  ])(
+    'keeps the links that came after the setup link that moved the environment, when %s',
+    async (_when, ready) => {
+      await importMainWithFreshHarness()
+      await vi.waitFor(() => expect(harness.windows).toHaveLength(1))
+      harness.parseSandboxUiDeepLink.mockImplementation(parseSandboxUiDeepLink)
+      const { webContents } = harness.windows[0]!
+      const event = ipcEvent(webContents)
+      const rendererReady = registeredHandler(harness.handleHandlers, 'app:rendererReady')
+      if (ready) await rendererReady(event)
+      const openUrl = harness.appListeners.get('open-url')!
+      const open = (url: string) => openUrl({ preventDefault: vi.fn() }, url)
+      const setup = (authorizationToken: string) =>
+        buildDesktopSetupDeepLink({ email: 'user@example.test', authorizationToken })
+      const app = buildSandboxUiDeepLink({ recipeNs: 'ns', recipeName: 'app', path: '/inbox' })
+      const file = (digit: string) => buildGfsResourceDeepLink(`gfs://main/${digit.repeat(32)}`)
+      const waiting = () => {
+        const list = (channel: string) =>
+          registeredHandler(harness.handleHandlers, channel)(event) as { links: { id: number }[] }
+        return {
+          apps: list('sandboxUi:listPendingDeepLinks').links.map(({ id }) => id),
+          files: list('gfs:listPendingDeepLinks').links.map(({ id }) => id),
+        }
+      }
+
+      open(app)
+      open(file('1'))
+      open(setup('synthetic-token-1'))
+      open(app)
+      open(file('2'))
+      open(setup('synthetic-token-2'))
+      open(file('3'))
+      if (!ready) await rendererReady(event)
+      expect(waiting()).toEqual({ apps: [1, 2], files: [1, 2, 3] })
+
+      harness.invalidateSandboxUiSession?.({ setupToken: 'synthetic-token-1' })
+      expect(waiting()).toEqual({ apps: [2], files: [2, 3] })
+      expect(
+        webContents.send.mock.calls.filter(
+          ([channel]: [string]) => channel === 'sandboxUi:sessionInvalidated'
+        )
+      ).toEqual([
+        [
+          'sandboxUi:sessionInvalidated',
+          { sessionGeneration: 0, appDeepLinkMinimumId: 2, gfsDeepLinkMinimumId: 2 },
+        ],
+      ])
+      harness.invalidateSandboxUiSession?.({ setupToken: 'synthetic-token-2' })
+      expect(waiting()).toEqual({ apps: [], files: [3] })
+      // A setup whose link nobody saw arrive, and any other reason, leave none.
+      harness.invalidateSandboxUiSession?.({ setupToken: 'typed-by-hand' })
+      expect(waiting()).toEqual({ apps: [], files: [] })
+    }
+  )
 
   it('lets the dev renderer reload only its exact current URL', async () => {
     process.env.EVENFIRE_RENDERER_URL = '  http://127.0.0.1:5173  '

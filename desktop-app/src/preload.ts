@@ -171,7 +171,8 @@ const clerum = Object.freeze({
     },
   },
   auth: {
-    getSessionState: () => ipcRenderer.invoke('auth:getSessionState'),
+    getSessionState: (options?: { restore?: boolean }) =>
+      ipcRenderer.invoke('auth:getSessionState', options),
     getSessionGeneration: () => ipcRenderer.invoke('auth:getSessionGeneration'),
     getDependenciesHealth: () => ipcRenderer.invoke('auth:getDependenciesHealth'),
     getRuntimeConfigState: () => ipcRenderer.invoke('auth:getRuntimeConfigState'),

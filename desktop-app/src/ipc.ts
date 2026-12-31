@@ -897,9 +897,9 @@ export function registerIpcHandlers(
     })
   }
 
-  ipcMain.handle('auth:getSessionState', async event => {
+  ipcMain.handle('auth:getSessionState', async (event, payload?: { restore?: unknown }) => {
     assertTrustedSender(event)
-    return service.getSessionState()
+    return service.getSessionState({ restore: payload?.restore !== false })
   })
   ipcMain.handle('auth:getSessionGeneration', async event => {
     assertTrustedSender(event)

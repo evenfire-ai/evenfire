@@ -949,7 +949,7 @@ describe('App deep-link orchestration', () => {
         currentTeamId: String(me.teamId ?? 'team-a'),
       },
     })
-    handle.getSessionState.mockImplementation(() => sessionAuthority.getSessionState())
+    handle.getSessionState.mockImplementation(options => sessionAuthority.getSessionState(options))
     handle.getSessionGeneration.mockImplementation(async () =>
       sessionAuthority.getSessionGeneration()
     )
@@ -2434,7 +2434,7 @@ describe('App deep-link orchestration', () => {
         sessionGeneration: number
         sessionToken: string | null
         me: NonNullable<AppController['me']> | null
-        getSessionState(): ReturnType<typeof main.service.getSessionState>
+        getSessionState: typeof main.service.getSessionState
         getSessionGeneration(): number
       }
       sessionAuthority.sessionGeneration = 1
@@ -2448,7 +2448,9 @@ describe('App deep-link orchestration', () => {
         teamName: 'Team A',
         role: 'member',
       }
-      handle.getSessionState.mockImplementation(() => sessionAuthority.getSessionState())
+      handle.getSessionState.mockImplementation(options =>
+        sessionAuthority.getSessionState(options)
+      )
       handle.getSessionGeneration.mockImplementation(async () =>
         sessionAuthority.getSessionGeneration()
       )
@@ -6490,7 +6492,7 @@ describe('App deep-link orchestration', () => {
     }
   )
 
-  it('cancels post-invalidation links on logout and lets the newest invalidation own the queue', async () => {
+  it('keeps for whoever signs in next the links that came after the last logout', async () => {
     const userA: NonNullable<AppController['me']> = {
       id: 'user-a',
       email: 'a@example.test',
@@ -6583,14 +6585,80 @@ describe('App deep-link orchestration', () => {
       await getController().loadSession()
     })
     expect(getController().isAuthenticated).toBe(false)
-    await waitFor(() => expect(acceptedHeldAppIds).toContain(finalLink.id))
-    expect(
-      acknowledgeHeldAppDeepLink.mock.calls.filter(([id]) => id === finalLink.id)
-    ).toHaveLength(1)
+    await main.settle()
+    expect(acknowledgeHeldAppDeepLink).not.toHaveBeenCalled()
+    expect(appQueue.list()).toEqual([finalLink])
+
+    sessionAuthority.sessionGeneration += 1
+    sessionAuthority.sessionToken = testSessionToken('session-b', { userId: 'user-b' })
+    sessionAuthority.me = { ...userA, id: 'user-b', email: 'b@example.test', name: 'User B' }
+    await act(async () => {
+      await getController().loadSession()
+    })
+    await waitFor(() => expect(confirmDialogHarness.mountedCount).toBe(1))
+    expect(confirmDialogHarness.props?.title).toBe('Open app link?')
+    expect(appQueue.list()).toEqual([finalLink])
+    await act(async () => {
+      confirmDialogHarness.props?.onCancel()
+      await new Promise<void>(resolve => setImmediate(resolve))
+    })
+    await waitFor(() => expect(appQueue.list()).toEqual([]))
+    expect(confirmDialogHarness.mountedCount).toBe(0)
+    expect(acknowledgeDeepLink.mock.calls).toEqual([[finalLink.id]])
     expectNoAppAcknowledgment(staleLink.id)
-    expect(appQueue.list()).toEqual([])
     expect(handle.switchTeam).toHaveBeenCalledTimes(switchCallsBefore)
     expect(openSandboxUi()).toHaveBeenCalledTimes(opensBefore)
+    queryClient.clear()
+  })
+
+  it('does not bring back a saved session that the sign-in screen would not show', async () => {
+    const userA: NonNullable<AppController['me']> = {
+      id: 'user-a',
+      email: 'a@example.test',
+      name: 'User A',
+      picture: null,
+      teamId: null,
+      teamName: null,
+      role: 'member',
+    }
+    const sessionAuthority = main.service as unknown as {
+      sessionToken: string | null
+      me: typeof userA | null
+      restoreSavedSession(): ReturnType<typeof main.service.getSessionState>
+    }
+    sessionAuthority.sessionToken = testSessionToken('session-a')
+    sessionAuthority.me = userA
+    const { getController, queryClient } = await mountSessionBackedApp(userA)
+    const signedOut = async () => ({
+      authenticated: false,
+      me: null,
+      sessionGeneration: main.service.getSessionGeneration(),
+    })
+    sessionAuthority.restoreSavedSession = signedOut
+    await main.service.logout()
+    await act(async () => {
+      await getController().loadSession()
+    })
+    expect(getController().isAuthenticated).toBe(false)
+
+    // The environment that is active from here on has a session saved.
+    sessionAuthority.restoreSavedSession = async () => {
+      sessionAuthority.sessionToken = testSessionToken('session-saved', { userId: 'user-saved' })
+      sessionAuthority.me = { ...userA, id: 'user-saved' }
+      return main.service.getSessionState()
+    }
+    const readsBefore = vi.mocked(window.clerum.auth.getSessionState).mock.calls.length
+    act(() => main.endSession())
+    await act(async () => {
+      await main.settle()
+      await new Promise<void>(resolve => setImmediate(resolve))
+    })
+
+    expect(vi.mocked(window.clerum.auth.getSessionState).mock.calls.length).toBeGreaterThan(
+      readsBefore
+    )
+    expect(getController().isAuthenticated).toBe(false)
+    expect(main.service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     queryClient.clear()
   })
 

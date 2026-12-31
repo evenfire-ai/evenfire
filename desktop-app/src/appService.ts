@@ -740,6 +740,15 @@ function normalizeDesktopUploadBaseUrl(value: string): string {
   return url.toString().replace(/\/+$/, '')
 }
 
+/** Null when the active environment has an address that cannot be used, which equals no other. */
+function activeRestBaseUrl(): string | null {
+  try {
+    return normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
+  } catch {
+    return null
+  }
+}
+
 /** Whose session an operation started in. */
 type SessionOwner = {
   userId: string
@@ -1172,7 +1181,12 @@ export function migrateDesktopGfsUploadState(value: unknown): {
 
 export interface AppServiceOptions {
   tokenStore?: TokenStore
-  onSandboxUiSessionInvalidated?: () => void
+  /**
+   * The links that wait belong to a session or an environment that is gone. With `setupToken` the
+   * environment changed because of the desktop-setup link that carried it, and those that came
+   * after that link stay.
+   */
+  onSandboxUiSessionInvalidated?: (cause?: { setupToken: string }) => void
   onSessionCleared?: () => void
   /** Whether the session can be renewed, each time that changes. `getSessionState` carries it too. */
   onSessionRenewalChanged?: (state: SessionRenewalState) => void
@@ -1230,7 +1244,7 @@ export class AppService {
     fetchByteStream: (url, token, opts, onChunk) => streamBoundedBytes(url, token, opts, onChunk),
   })
   private readonly tokenStore: TokenStore
-  private readonly onSandboxUiSessionInvalidated?: () => void
+  private readonly onSandboxUiSessionInvalidated?: AppServiceOptions['onSandboxUiSessionInvalidated']
   private readonly onSessionCleared?: () => void
   private readonly onSessionRenewalChanged?: (state: SessionRenewalState) => void
   private readonly onBrowserSignInChanged?: (snapshot: BrowserSignInSnapshot) => void
@@ -2584,10 +2598,10 @@ export class AppService {
   }
 
   /** Retires the sandbox-ui work of a session that is being cleared or replaced. */
-  private invalidateSandboxUiSession(): void {
+  private invalidateSandboxUiSession(cause?: { setupToken: string }): void {
     this.sandboxUiSessionEpoch += 1
     try {
-      this.onSandboxUiSessionInvalidated?.()
+      this.onSandboxUiSessionInvalidated?.(cause)
     } catch (error) {
       console.warn('[AppService] Could not tell the window to drop the apps of a session:', error)
     }
@@ -3438,14 +3452,24 @@ export class AppService {
 
       const committedGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
         this.assertSessionGeneration(setupGeneration)
-        await saveDesktopRuntimeConfig({
-          externalRestApiBaseUrl: activation.externalRestApiBaseUrl,
-          rpcProxyBaseUrl: '',
-          appName: activation.appName,
-        })
-        this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
-        this.assertSessionGeneration(setupGeneration)
-        this.sessionGeneration += 1
+        // Links that came before any environment was set up are for this one.
+        const hadEnvironment = isDesktopRuntimeConfigured()
+        const previousBaseUrl = activeRestBaseUrl()
+        try {
+          await saveDesktopRuntimeConfig({
+            externalRestApiBaseUrl: activation.externalRestApiBaseUrl,
+            rpcProxyBaseUrl: '',
+            appName: activation.appName,
+          })
+          this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
+          this.assertSessionGeneration(setupGeneration)
+          this.sessionGeneration += 1
+        } finally {
+          // The links that wait are for the environment that was active when they came. A save that
+          // fails may still have moved it.
+          if (hadEnvironment && activeRestBaseUrl() !== previousBaseUrl)
+            this.invalidateSandboxUiSession({ setupToken: authorizationToken })
+        }
         this.refreshActiveProfileOrigin()
         return this.sessionGeneration
       })
@@ -5223,13 +5247,24 @@ export class AppService {
     this.sessionCore.onWake()
   }
 
-  async getSessionState(): Promise<SessionState> {
+  /**
+   * With nobody inside it brings back the saved session, unless `restore` is false: that is for
+   * whoever only needs to know and would not show the session that came back.
+   */
+  async getSessionState({ restore = true } = {}): Promise<SessionState> {
     // Read at each answer, after the last wait: it may change during a restore.
     const answer = (state: SessionState) => ({
       ...state,
       sessionRenewal: this.sessionCore.renewalState,
     })
     if (!this.sessionToken || !this.me) {
+      if (!restore) {
+        return answer({
+          authenticated: false,
+          me: null,
+          sessionGeneration: this.sessionGeneration,
+        })
+      }
       if (this.restoreSavedSessionInFlight) {
         return answer(await this.restoreSavedSession())
       }
