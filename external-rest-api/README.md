@@ -99,18 +99,26 @@ The new access discovery endpoints are forwarding-only endpoints that preserve c
   (`.` and `..` included) can be hidden.
 - `GET /api/v1/me/access/catalog` forwards to `control-api` `GET /api/v1/external/access/catalog`.
   `external-rest-api` refuses an invalid `sections` itself, with `400 invalid_sections`, and answers
-  with `Cache-Control: no-store`. Each section has its own `status`; only `ok` means that nothing is
-  missing from its list. `connectors` lists the servers of the contexts that the user's agents use, so
+  with `Cache-Control: no-store`. Each section has its own `status`; only `ok` means that
+  everything it depends on could be read. `connectors` lists the servers of the contexts that the user's agents use, so
   it can be `ok` and empty for a user who holds a context without an agent and may still connect an
   account of its servers.
   How a client reads the answer:
   - Section `status`: with `partial` the list is valid but something could not be read; `error` and
     `not_requested` have no list. With any of the three, keep what you last had for whatever
-    is not listed. Delete local data only on `ok`.
+    is not listed. With `ok`, what is not listed cannot be used now, but the user may still have access
+    to it: an agent that an administrator disabled is not listed either, and comes back when it is
+    enabled. Do not delete local data only because an item is missing.
+  - `errors[].code`: `source_unavailable` (a read failed), `timeout` (it took too long) or
+    `grant_status_unavailable` (the connected accounts could not be read; only in `connectors`). If the
+    access of the user itself cannot be read, there is no catalog: the answer is
+    `503 {error: "authority_unavailable"}`.
   - `teams` names only the teams that appear in some `access` of the answer, not every team of the user.
   - Connector `status` `unknown`: its account could not be read. `canConnect: null`: whether the user may
     connect it could not be decided. Both mean "not known", never "no": do not show them as not
-    connected or not allowed.
+    connected or not allowed. `canConnect: true` means that the user is allowed and the server is declared
+    correctly; connecting can still fail, for example with `integration_not_configured` when its client
+    Secret is missing.
   - `invocable`: the server is enabled and can be called. It says nothing about the account.
 - `/api/v1/teams/:teamId/...` forwards to `control-api` `/api/v1/external/teams/:teamId/...`, and its
   directory search to `/api/v1/external/directory/search?teamId=`. `control-api`'s 4xx and 503 keep
