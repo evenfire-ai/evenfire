@@ -231,7 +231,8 @@ pages remind the other administrators to demote or remove that person until it i
 mail that says that they are one. After every promotion Control UI asks whether to send it: in
 the Members tab, on the page of the member, and after an invitation that promoted a member.
 Nothing sends this mail by itself. It is no invitation and sets no password: for somebody who
-has none yet, use **Send password reset** first. If the mail cannot be sent, the person is an
+has none yet, use **Send password reset** first. Somebody who signs in with an identity
+provider needs none, and has no such action. If the mail cannot be sent, the person is an
 administrator all the same. The mail goes through the
 [member registration service](#invitations-need-a-registration-service), and one from before
 this mail has to be updated first.

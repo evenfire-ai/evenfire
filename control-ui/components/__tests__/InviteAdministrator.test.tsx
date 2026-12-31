@@ -351,7 +351,11 @@ describe('the mail to somebody who was promoted', () => {
     api.on(MAIL, { body: { sent: true } })
     await promote()
     expect(screen.getByText(/The promotion has sent no email\. Do you want/)).toBeInTheDocument()
-    expect(screen.getByText(/It is no invitation and sets no password/)).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'It is no invitation and sets no password. If they have none yet, use Send password reset in the list of admins first. Somebody who signs in with an identity provider needs none.'
+      )
+    ).toBeInTheDocument()
     expect(api.writes().map(({ route }) => route)).toEqual([LOOKUP, INVITE])
 
     fireEvent.click(screen.getByRole('button', { name: SEND_MAIL }))

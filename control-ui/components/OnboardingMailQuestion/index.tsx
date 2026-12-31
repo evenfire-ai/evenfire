@@ -39,8 +39,8 @@ export function OnboardingMailQuestion({ person }: OnboardingMailQuestionProps) 
             administrator now?
           </p>
           <p className="cu-muted-note--compact">
-            It is no invitation and sets no password. If they have no password yet, use Send
-            password reset in the list of admins first.
+            It is no invitation and sets no password. If they have none yet, use Send password reset
+            in the list of admins first. Somebody who signs in with an identity provider needs none.
           </p>
         </div>
       )}
