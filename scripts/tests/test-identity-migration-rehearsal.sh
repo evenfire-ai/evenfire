@@ -364,6 +364,7 @@ sql() {
     *wait_event_type*) [ -e "$S/migration-waiting" ] && echo 1 || echo 0 ;;
     *gfs_resources*) echo 0123456789abcdef0123456789abcdef ;;
     *'FROM users WHERE email'*) echo b0000000-0000-4000-8000-000000000002 ;;
+    *to_char*"'1 day'"*) echo 2030-01-01T00:00:00.000Z ;;
     *to_char*) echo 2020-01-01T00:00:00.000Z ;;
     *'ALTER ROLE gfs_controller NOLOGIN'*) ;;
     *)
@@ -431,6 +432,10 @@ request() {
       ;;
     'GET '*/proxy/*) reply 200 "$(cat "$S/content")" ;;
     'GET '*/tracing/events*)
+      case "$url" in
+        *'occurredFrom=2020-01-01T00:00:00.000Z&occurredTo=2030-01-01T00:00:00.000Z'*) ;;
+        *) reply 400 '{"error":"invalid_query","detail":"occurredFrom and occurredTo are required for event exploration"}'; return ;;
+      esac
       reply 200 '{"events":[{"eventFamily":"administrative","eventId":"event-2","occurredAt":"2026-01-02T00:00:00.000Z"},{"eventFamily":"administrative","eventId":"event-1","occurredAt":"2026-01-01T00:00:00.000Z"}]}'
       ;;
     'GET '*/tracing/administrative/event-1)

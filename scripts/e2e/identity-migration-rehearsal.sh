@@ -1381,8 +1381,15 @@ feed_reports_change() {
   wait_for 60 frame_after feed "$FEED_FRAMES" '.type == "scope.invalidated" and any(.scopes[]; . == "gfs")'
 }
 
+# The clock of the database, because the events carry its time.
+event_time() { # <how much later than now>
+  sql "SELECT to_char((now() + interval '$1') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"
+}
+
+# The route wants both ends of the time.
 events_are_listed() {
-  ask control-api admin GET '/api/v1/admin/tracing/events?families=administrative&limit=100' 200 || return 1
+  local window="occurredFrom=$EVENTS_SINCE&occurredTo=$EVENTS_UNTIL"
+  ask control-api admin GET "/api/v1/admin/tracing/events?families=administrative&$window&limit=100" 200 || return 1
   EVENT_IDS="$(answer_text | jq -er --arg since "$EVENTS_SINCE" '
     [.events[] | select(.eventFamily == "administrative" and .occurredAt >= $since) | .eventId | @uri]
     | if length > 0 then join(" ") else empty end')"
@@ -1398,8 +1405,7 @@ event_has_detail() {
 }
 
 step_5() {
-  # The clock of the database, because the events carry its time.
-  EVENTS_SINCE="$(sql "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')")" ||
+  EVENTS_SINCE="$(event_time '0 days')" && EVENTS_UNTIL="$(event_time '1 day')" ||
     refuse 'the database does not answer.'
   check 'control-api and the GFS controllers run the old release' old_readers_run
   check 'the administrator can sign in' sign_in_admin
