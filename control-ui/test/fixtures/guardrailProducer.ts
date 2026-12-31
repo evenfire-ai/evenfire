@@ -131,6 +131,7 @@ function hostHookReferenceProducer(): (hookId: string) => { id: string; digest?:
     'lifecyclePoints',
     'digest',
     'hostsNamespace',
+    'check',
   ]
   if (
     installFunctions.length !== 1 ||
