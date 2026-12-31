@@ -198,8 +198,8 @@ async function fetchUncached(
  *
  * - `forUser` undefined: registry-only resolution (used by /apps walker).
  * - `forUser` set: control-api additionally checks the user has a direct
- *   trigger grant or an active `forTeam` trigger grant; a non-allowlisted
- *   user produces `kind: "forbidden"`.
+ *   trigger grant or one through any team they are active in; a
+ *   non-allowlisted user produces `kind: "forbidden"`. `forTeam` is ignored.
  *
  * The 5s TTL cache is keyed by `(ns, name, forUser, forTeam)` so the
  * user-bound, team-bound, and user-agnostic answers do not poison each other.

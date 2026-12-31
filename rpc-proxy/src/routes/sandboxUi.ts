@@ -35,9 +35,10 @@ import { recipeGoneHtml, recipeUpdatingHtml } from '../views/sandboxUiStatus.js'
  *   1. `requireRpcAuth` — RPC JWT (RS256, iss=control-api, aud=rpc-proxy).
  *   2. `requireScope('sandbox:ui:view')` — issued by control-api when the
  *      user has at least one UI-bearing recipe in their allowlist.
- *   3. Per-recipe ACL — the registry client passes `forUser=<sub>` and only
- *      includes `forTeam=<teamId>` for team-scoped RPC tokens. Teamless tokens
- *      are re-checked against direct user grants. A non-allowlisted user gets
+ *   3. Per-recipe ACL — the registry client passes `forUser=<sub>`, and
+ *      control-api checks the user's direct grant and those of every team they
+ *      are active in. It still gets `forTeam=<teamId>` for team-scoped RPC
+ *      tokens, and ignores it. A non-allowlisted user gets
  *      403 even if their token carries the scope (the scope is a coarse "this
  *      user has at least one UI" gate; the per-recipe ACL is authoritative).
  *
