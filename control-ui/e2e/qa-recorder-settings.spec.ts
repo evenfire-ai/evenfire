@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test'
 import {
   CONTROL_API_URL,
   CONTROL_UI_URL,
+  SETTINGS_SUBTITLE,
   adminCredentials,
   assertAllowedTarget,
   loginThroughUi,
@@ -31,7 +32,7 @@ test.describe('optional QA recorder: Control UI settings journey', () => {
     // Assert the settings page shell. TablePanelHeader renders the title in a
     // <span> (not a heading), so anchor on the unique subtitle + section titles,
     // which render regardless of the account data loading/empty/error state.
-    await expect(page.getByText('Manage your Control UI admin account and theme.')).toBeVisible({
+    await expect(page.getByText(SETTINGS_SUBTITLE)).toBeVisible({
       timeout: 20_000,
     })
     await expect(page.getByText('Account info', { exact: true })).toBeVisible()

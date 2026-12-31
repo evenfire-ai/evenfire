@@ -12,6 +12,7 @@ import { expect, test } from '@playwright/test'
 import {
   CONTROL_API_URL,
   CONTROL_UI_URL,
+  SETTINGS_SUBTITLE,
   adminCredentials,
   assertAllowedTarget,
   loginThroughUi,
@@ -106,7 +107,7 @@ test.describe('optional QA recorder: Control UI navigation', () => {
       .click()
     await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
     await expect(page).toHaveURL(/\/settings\/ui/, { timeout: 20_000 })
-    await expect(page.getByText('Manage your Control UI admin account and theme.')).toBeVisible({
+    await expect(page.getByText(SETTINGS_SUBTITLE)).toBeVisible({
       timeout: 20_000,
     })
     await expectPersistentSidebar()

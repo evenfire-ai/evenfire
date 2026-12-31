@@ -13,7 +13,8 @@ import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
+import { adminSignInNameOn, readAdminCapabilities } from '../../tests/e2e/helpers/adminLogin'
+import { awaitPasswordPace } from '../../tests/e2e/playwright/helpers/password-pace'
 
 // Prefer `localhost` over `127.0.0.1`: when control-api runs with
 // NODE_ENV=production (any real cluster) the admin session cookie is set with
@@ -26,6 +27,9 @@ import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 export const CONTROL_UI_URL = process.env.CONTROL_UI_URL || 'http://localhost:3000'
 export const CONTROL_API_URL = process.env.CONTROL_API_URL || 'http://localhost:8090'
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1'])
+
+/** The line below the title of the settings page. The second one with unified accounts. */
+export const SETTINGS_SUBTITLE = /^Manage your (Control UI admin|Evenfire) account and theme\.$/
 
 export type ApiResult<T = Record<string, unknown>> = {
   data: T
@@ -199,11 +203,23 @@ export function resourceName(item: NamedResource): string {
   return String(item.name || item.metadata?.name || '').trim()
 }
 
+/** Whether an administrator is a member here. Some pages have other texts then. */
+export async function hasUnifiedAccounts(): Promise<boolean> {
+  const { mode } = await readAdminCapabilities({ baseUrl: `${CONTROL_UI_URL}/control-api` })
+  return mode === 'canonical'
+}
+
+/** Call it right before every password. Only unified accounts need the pause. */
+export async function awaitRecorderPasswordPace(): Promise<void> {
+  if (await hasUnifiedAccounts()) await awaitPasswordPace()
+}
+
 /** Sign in through the real Control UI. Dismisses the "Remind me later" notice if present. */
 export async function loginThroughUi(
   page: Page,
   credentials: { username: string; password: string }
 ): Promise<void> {
+  await awaitRecorderPasswordPace()
   await page.goto(CONTROL_UI_URL)
   await expect(page.getByRole('button', { name: /^Sign in$/ })).toBeVisible({
     timeout: 20_000,

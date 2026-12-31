@@ -12,6 +12,7 @@ import {
   CONTROL_UI_URL,
   adminCredentials,
   assertAllowedTarget,
+  hasUnifiedAccounts,
   loginThroughUi,
   screenshotAndLog,
 } from './qa-recorder-helpers'
@@ -185,17 +186,22 @@ test.describe('optional QA recorder: Control UI create-form smoke', () => {
 
   test('Invite admin form mounts and steps to the review step', async ({ page }, testInfo) => {
     await openCreatePage(page, '/users-and-teams/admins/new')
-    await expectShell(page, 'Invite admin', 'Invite a new Control UI admin.')
-    await expect(page.locator('#control-admin-email')).toBeVisible({ timeout: 20_000 })
+    const texts = (await hasUnifiedAccounts())
+      ? {
+          subtitle: 'Invite somebody by email, or make a member an administrator.',
+          review: 'Nobody has an account with this address yet.',
+        }
+      : {
+          subtitle: 'Invite a new Control UI admin.',
+          review: 'The invitee will set their username and password after accepting the email.',
+        }
+    await expectShell(page, 'Invite admin', texts.subtitle)
+    const email = page.getByPlaceholder('admin@example.com')
+    await expect(email).toBeVisible({ timeout: 20_000 })
 
-    await page.locator('#control-admin-email').fill('qa-smoke@example.com')
+    await email.fill('qa-smoke@example.com')
     await clickContinue(page)
-    await expect(
-      page.getByText(
-        'The invitee will set their username and password after accepting the email.',
-        { exact: true }
-      )
-    ).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByText(texts.review, { exact: true })).toBeVisible({ timeout: 20_000 })
 
     await screenshotAndLog(page, testInfo, 'control-ui-create-admin')
   })

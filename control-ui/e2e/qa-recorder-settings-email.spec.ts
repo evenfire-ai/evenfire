@@ -9,6 +9,7 @@ import { expect, test } from '@playwright/test'
 import {
   CONTROL_API_URL,
   CONTROL_UI_URL,
+  SETTINGS_SUBTITLE,
   adminCredentials,
   assertAllowedTarget,
   loginThroughUi,
@@ -33,7 +34,7 @@ test.describe('optional QA recorder: Control UI settings email', () => {
     try {
       await loginThroughUi(page, credentials)
       await page.goto(`${CONTROL_UI_URL}/settings`)
-      await expect(page.getByText('Manage your Control UI admin account and theme.')).toBeVisible({
+      await expect(page.getByText(SETTINGS_SUBTITLE)).toBeVisible({
         timeout: 20_000,
       })
 

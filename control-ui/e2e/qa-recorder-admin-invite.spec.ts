@@ -11,6 +11,7 @@ import {
   adminCredentials,
   api,
   assertAllowedTarget,
+  hasUnifiedAccounts,
   loginThroughUi,
   requireRecorderConfirm,
   screenshotAndLog,
@@ -49,26 +50,33 @@ test.describe('optional QA recorder: Control UI admin invitation', () => {
       await expect(page.getByRole('heading', { name: 'Invite admin', exact: true })).toBeVisible({
         timeout: 20_000,
       })
-      await expect(page.getByText('Invite a new Control UI admin.', { exact: true })).toBeVisible()
+      const isUnified = await hasUnifiedAccounts()
+      const subtitle = isUnified
+        ? 'Invite somebody by email, or make a member an administrator.'
+        : 'Invite a new Control UI admin.'
+      await expect(page.getByText(subtitle, { exact: true })).toBeVisible()
 
       await page.getByPlaceholder('admin@example.com').fill(email)
 
       const continueButton = page.getByRole('button', { name: 'Continue', exact: true })
       await expect(continueButton).toBeEnabled()
       await continueButton.click()
-      await expect(page.getByText('Control UI admin', { exact: true })).toBeVisible({
-        timeout: 20_000,
-      })
+      const review = isUnified ? 'An invitation is sent by email' : 'Control UI admin'
+      await expect(page.getByText(review, { exact: true })).toBeVisible({ timeout: 20_000 })
       const desktopAccess = page.getByRole('checkbox', { name: /Create access to Desktop App/ })
-      await expect(desktopAccess).toBeVisible()
-      await expect(desktopAccess).not.toBeChecked()
+      if (isUnified) {
+        // Every account has access to the Desktop App, so there is no such question.
+        await expect(desktopAccess).toHaveCount(0)
+      } else {
+        await expect(desktopAccess).toBeVisible()
+        await expect(desktopAccess).not.toBeChecked()
+      }
 
       const sendInvite = page.getByRole('button', { name: 'Send invite', exact: true })
       await expect(sendInvite).toBeEnabled()
       await sendInvite.click()
-      await expect(page.getByText('Admin invitation sent.', { exact: true })).toBeVisible({
-        timeout: 20_000,
-      })
+      const sent = isUnified ? `Admin invitation sent to ${email}.` : 'Admin invitation sent.'
+      await expect(page.getByText(sent, { exact: true })).toBeVisible({ timeout: 20_000 })
       await expect(page).toHaveURL(/\/users-and-teams\/admins$/, { timeout: 20_000 })
 
       await screenshotAndLog(page, testInfo, 'control-ui-admin-invite')
