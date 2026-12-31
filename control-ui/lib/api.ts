@@ -286,6 +286,10 @@ export function formatApiError(res: Response, text: string): Error {
     // somebody. Where nothing comes before, the page says more: see ACCOUNTS_BUSY.
     throttleDetail =
       'Someone else is changing the same accounts, so it is not certain that everything was changed. Check what is there now, and try again in a moment.'
+  } else if (errorCode === 'authority_unverifiable') {
+    // Only the code too. It ends reads, and changes that may have written something before.
+    throttleDetail =
+      'Evenfire cannot verify right now who is an administrator. Try again in a moment. If you were changing something, check first what is there now.'
   } else {
     throttleDetail = `${res.status} ${res.statusText} - ${friendlyDetail}`
   }

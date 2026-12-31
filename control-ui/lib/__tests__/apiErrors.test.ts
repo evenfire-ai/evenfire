@@ -48,6 +48,21 @@ describe('formatApiError', () => {
     }
   })
 
+  it('says in a sentence that the administrators cannot be verified', () => {
+    const refusal = (code: string) =>
+      formatApiError(
+        new Response(null, { status: 503, statusText: 'Service Unavailable' }),
+        JSON.stringify({ error: code, correlationId: 'fixture' })
+      ) as Error & { status?: number; code?: string }
+    const error = refusal('authority_unverifiable')
+    // Also for the teams, agents and contexts of a member, which show this message.
+    expect(error.message).toBe(
+      'Evenfire cannot verify right now who is an administrator. Try again in a moment. If you were changing something, check first what is there now.'
+    )
+    expect(error).toMatchObject({ status: 503, code: 'authority_unverifiable' })
+    expect(refusal('another_code').message).toBe('503 Service Unavailable - another_code')
+  })
+
   it('preserves a nested structured error without rendering object Object', () => {
     const text = JSON.stringify({
       error: {
