@@ -256,6 +256,32 @@ describe('routes/members', () => {
     }
   )
 
+  it('forwards a removal that is busy with its text and the time to wait', async () => {
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    const body = {
+      error: 'removal_busy',
+      message: 'Nothing was changed. Try again in a moment.',
+      correlationId: 'retirement-correlation',
+    }
+    memberManagementMock.deleteManagedUser.mockRejectedValueOnce(
+      new ControlApiError('Control API is busy', 503, body, {
+        'retry-after': '5',
+        'cache-control': 'no-store',
+      })
+    )
+
+    const response = await request(createApp())
+      .delete(`/api/v1/members/${TARGET_USER_ID}`)
+      .set('authorization', 'Bearer good-token')
+      .set('Idempotency-Key', 'retire-user-2-v1')
+      .send({ reason: 'team access no longer required' })
+
+    expect(response.status).toBe(503)
+    expect(response.body).toEqual(body)
+    expect(response.headers['retry-after']).toBe('5')
+    expect(response.headers['cache-control']).toBe('no-store')
+  })
+
   it('does not treat a non-string Control API error as a stable retirement code', async () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     memberManagementMock.deleteManagedUser.mockRejectedValueOnce(

@@ -155,11 +155,13 @@ describeRealPostgres('an exclusion from the external channels outlives new grant
 
   async function invite(person: Person, status: 'pending' | 'accepted'): Promise<InvitationRow> {
     const invitation = await pool.query<InvitationRow>(
-      `INSERT INTO invitations (email, role, token, status, purpose, expires_at, accepted_at)
+      `INSERT INTO invitations
+         (email, role, token, status, purpose, expires_at, accepted_at, accepted_user_id)
        VALUES ($1, 'member', $2, $3, 'member_invitation', now() + INTERVAL '1 hour',
-               CASE WHEN $3 = 'accepted' THEN now() END)
+               CASE WHEN $3 = 'accepted' THEN now() END,
+               CASE WHEN $3 = 'accepted' THEN $4::uuid END)
        RETURNING *`,
-      [person.email, `fixture-${randomUUID()}`, status]
+      [person.email, `fixture-${randomUUID()}`, status, person.userId]
     )
     await pool.query(
       `INSERT INTO invitation_teams (invitation_id, team_id, role) VALUES ($1, $2, 'member')`,

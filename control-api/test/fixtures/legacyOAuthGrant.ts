@@ -39,6 +39,7 @@ import {
 } from '../../src/oauth/store.js'
 import { buildGenericOAuthSpec } from '../../src/routes/admin/registryGenericOauth.js'
 import { buildRemoteOAuthSpec } from '../../src/routes/admin/remoteMcp.js'
+import { transactionOfActiveAccount } from '../helpers/personalGrantConsent.js'
 import type { MockGateway } from '../mockGateway.js'
 import { mintMcpState } from './mcpOAuthState.js'
 import { PILOTS, makeDiscoveryTransport } from './remoteOAuthDiscovery.js'
@@ -313,6 +314,7 @@ export async function currentConsent(
     { ...(await consentInput(gateway, name, userId, cr, target)), iss },
     {
       db,
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader: { read: async () => null },
       secretReader: { read: async () => ({}) },
       mcpServerReader: currentSubjectReader(gateway),

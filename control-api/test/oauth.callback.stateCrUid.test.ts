@@ -11,6 +11,7 @@ import {
 } from '../src/routes/external/oauthCallback.js'
 import { membership, seedAllowlistedContext } from './fixtures/contextAllowlist.js'
 import { mintMcpState } from './fixtures/mcpOAuthState.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -29,9 +30,14 @@ import { MockGateway } from './mockGateway.js'
  */
 
 const mockPoolQuery = vi.fn()
-vi.mock('../src/db.js', () => ({
-  pool: { query: (...args: unknown[]) => mockPoolQuery(...args) },
-}))
+vi.mock('../src/db.js', () => {
+  const pool = { query: (...args: unknown[]) => mockPoolQuery(...args) }
+  return {
+    pool,
+    withTransaction: (work: Parameters<ReturnType<typeof transactionOfActiveAccount>>[0]) =>
+      transactionOfActiveAccount(pool)(work),
+  }
+})
 
 const MCP_NS = config.mcpServersNamespace
 const SERVER = 'gdrive'
