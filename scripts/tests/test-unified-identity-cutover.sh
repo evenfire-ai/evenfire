@@ -796,8 +796,51 @@ expect_text "$TMP/out" 'ran with another commit' 'going on with another product'
 git_repo reset -q --hard "$before"
 pass 'a run goes on from the step that stopped, also with a repaired rehearsal'
 
-# ── The words of the owner command ──────────────────────────────────────────
+# ── What a check takes for a yes ────────────────────────────────────────────
 
+# Real checks with answers that are made up. The right answer is a yes, and one that only
+# looks like it is not.
+cat >"$TMP/answers.sh" <<'CASES'
+source "$REPO/scripts/e2e/unified-identity-cutover.sh"
+set +e
+PRIVATE="$1" SECRETS="$1"
+for name in password admin-email; do echo x >"$1/$name"; done
+after_a_pause() { "$@"; }
+sleep() { :; }
+# "answers" has lines like "GET 200 {...}", and "rows" what the database says.
+ask() {
+  local status
+  ANSWER="$PRIVATE/answer.json"
+  status="$(sed -n "s/^$3 \([0-9]*\) .*/\1/p" "$PRIVATE/answers")"
+  [ -n "$status" ] || return 1
+  jq -nc --arg text "$(sed -n "s/^$3 [0-9]* //p" "$PRIVATE/answers")" --argjson status "$status" '{$status, $text}' >"$ANSWER"
+  case " $5 " in *" $status "*) ;; *) return 1 ;; esac
+}
+sql() { cat "$PRIVATE/rows"; }
+CLOSED='GET 200 {"identityMode":"unavailable"}'
+is() { # <yes|no> <what the case is> <question>
+  local answer=no
+  ! $3 >/dev/null 2>&1 || answer=yes
+  [ "$answer" = "$1" ] || echo "$2: $answer"
+}
+printf '%s\nPOST 503 {"error":"authority_unverifiable"}\n' "$CLOSED" >"$1/answers"
+is yes 'administration is closed' administration_is_closed
+printf '%s\n' "$CLOSED" >"$1/answers"
+is no 'a sign-in without an answer, while administration is closed' administration_is_closed
+printf '%s\nPOST 503 {"error":"upstream"}\n' "$CLOSED" >"$1/answers"
+is no 'a sign-in with another failure, while administration is closed' administration_is_closed
+printf '%s\nPOST 200 {}\n' "$CLOSED" >"$1/answers"
+is no 'a sign-in that works, while administration is closed' administration_is_closed
+echo 'GET 404 {}' >"$1/answers"
+echo 0 >"$1/rows"
+is yes 'a file that is gone' 'file_is_not_there file-1'
+echo 'GET 403 {}' >"$1/answers"
+echo 1 >"$1/rows"
+is no 'a file that is there and refused' 'file_is_not_there file-1'
+CASES
+mkdir "$TMP/answered"
+wrong="$(REPO="$REPO" "$BASH" "$TMP/answers.sh" "$TMP/answered" </dev/null 2>"$TMP/err")" || fail 'the answers could not be asked'
+[ -z "$wrong" ] || fail "a check takes the wrong answer: $wrong"
 # What the rehearsal looks for in the output of the owner command is what that says.
 owner_text() { # <variable of the rehearsal>
   (source "$REPO/scripts/e2e/unified-identity-cutover.sh" && printf '%s' "${!1}")
@@ -815,7 +858,7 @@ done
 ) >"$TMP/came-back" || fail 'the owner command cannot say what came back'
 grep -qE -- "$(owner_text RECIPES_CAME_BACK)" "$TMP/came-back" ||
   fail 'the owner command names a service that came back in other words'
-pass 'the rehearsal knows the words of the owner command'
+pass 'a check says yes to its own reason only, and knows the words of the owner command'
 
 # ── Stopping the rehearsal ──────────────────────────────────────────────────
 

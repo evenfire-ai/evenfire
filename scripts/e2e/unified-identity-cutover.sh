@@ -426,7 +426,11 @@ old_file_is_there() {
   FILE_ID="$(recall file)"
   [ -n "$FILE_ID" ] && member_reads 'second text'
 }
-file_is_not_there() { ask external-rest-api member GET "/api/v1/me/gfs/proxy/$1?drive=main" '403 404'; }
+# A member gets no file that is there and not for them either. So the database is asked too.
+file_is_not_there() {
+  ask external-rest-api member GET "/api/v1/me/gfs/proxy/$1?drive=main" '403 404' &&
+    answers 0 "SELECT count(*) FROM gfs_resources WHERE resource_id::text = '$1' AND deleted_at IS NULL"
+}
 
 use_installation() {
   check_file_system
@@ -617,9 +621,14 @@ start_control_api_by_hand() {
   kc -n control-plane rollout status deployment/control-api --timeout=300s
 }
 administration_is_closed() {
+  local body
   ask control-api nobody GET /api/v1/admin/auth/capabilities 200 || return 1
   answer_text | jq -e '.identityMode == "unavailable"' >/dev/null || return 1
-  ! sign_in_admin
+  # sign_in_admin asks the same first, and then sends no password. This one sends it.
+  body="$(jq -Rsc --rawfile email "$SECRETS/admin-email" '{email: $email, username: $email, password: .}' \
+    <"$SECRETS/password")" || return 1
+  after_a_pause ask control-api nobody POST /api/v1/admin/auth/login 503 "$body" || return 1
+  answer_text | jq -e '.error == "authority_unverifiable"' >/dev/null
 }
 
 # ── The steps ───────────────────────────────────────────────────────────────
