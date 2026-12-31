@@ -2079,7 +2079,7 @@ Because of the first two, the order matters:
    same release stops sending the team of the session to the Host. While an old
    and a new version of the two run side by side, in either order, the Host
    answers 401 (`teamId mismatch`) to users whose session has a team. It stops
-   when both are up to date. The order of the other services does not matter.
+   when both are up to date. This removal sets no order for the other services.
 2. Restart `host-context-controller-api-gateway`. Applying the release restarts
    it only if its Deployment changed since the release you run, and this removal
    does not change it. Its pods mount `nginx.conf` with `subPath` and never see a
@@ -2094,14 +2094,13 @@ Because of the first two, the order matters:
 
 3. Delete the values after the rollback window closes. Leaving them set
    does no harm.
-4. To go back to an earlier rpc-proxy image after you deleted them, set them
-   again first. That image then starts, but its desktop view works only if you
-   also go back to the earlier control-api image, because the earlier rpc-proxy
-   requires the `desktop:view` scope and the new control-api never grants it, and
-   restore the `/api/v1/desktop/` route and the rpc-proxy ingress rule of the
-   host-context-controller API gateway. After you apply the earlier
-   ConfigMap, restart the gateway with the commands in step 2: for the same
-   reason, a running pod keeps answering 403 on that route.
+4. To go back to an earlier rpc-proxy image, go back to the earlier control-api
+   image too. With only one of them back, the Host keeps answering the 401 of
+   step 1. If you deleted the values, set them again first. To have the desktop
+   view again, also restore the `/api/v1/desktop/` route and the rpc-proxy
+   ingress rule of the host-context-controller API gateway. After you apply the
+   earlier ConfigMap, restart the gateway with the commands in step 2: for the
+   same reason, a running pod keeps answering 403 on that route.
 5. `deploy/scripts/gen-jwt-keys.sh` no longer creates the two secrets, and
    running it again deletes them from `rpc-proxy-secrets`. Do not rotate keys
    with it during the rollback window, or set both values again afterwards. Do
