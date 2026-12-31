@@ -174,7 +174,7 @@ describe('the invitation of an administrator with unified accounts', () => {
     [
       'rate_limited',
       answer(429, { error: 'rate_limited', retryAfterSeconds: 40 }),
-      'Evenfire cannot check passwords right now. Try again in a moment.',
+      'Evenfire is busy right now. Nothing was created. Try again in a moment.',
     ],
     ['request_timed_out', 'lost', UNKNOWN_OUTCOME],
     [
