@@ -454,6 +454,8 @@ how_they_agree() {
     echo "The switch was interrupted. Run activate again, it finishes it."
   elif [ -z "$OLD_DATABASE" ] && restore_is_not_safe; then
     echo "First make the restored database safe: $(again prepare-reopen) --reason <text>"
+  elif [ "$FLOOR_SAYS" = identity_keys_missing ] && [ -z "$LOOK_RECEIPT" ]; then
+    echo "This database had no first setup yet, and no command here writes a release floor for that. Put back the one that was kept next to a backup: \"What the backup does not cover\" in docs/deploy/control-database-backup.md."
   elif [ "$FLOOR_SAYS" = identity_keys_missing ]; then
     echo "This writes into the release floor what the database says: $(again status)"
   else

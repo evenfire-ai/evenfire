@@ -501,6 +501,13 @@ back_on_the_old_volume; cluster 'c["maps"]["control-api-release-floor"]["data"][
 INPUT='' run "${OLD[@]}" --deployment d-1
 nothing_started 5 'a release floor without its entries' 'entries_missing' 'put back the release floor that was kept next to the backup'
 not_said 'a release floor without its entries' 'run activate again'
+# Without a first setup there is no receipt, and nothing here can write such a release floor.
+stopped_cluster; cluster 'c["maps"]["control-api-release-floor"]["data"]["requiredCapabilities"] = "'"$ENTRIES"'"'; unified setup_pending '' installed
+INPUT='' run --command status
+expect 5 'status on an old volume without a first setup' '--command start --old-database --deployment <id>$'
+INPUT='' run "${OLD[@]}" --deployment d-1
+nothing_started 5 'an old volume without a first setup' 'had no first setup yet' 'Put back the one that was kept next to a backup'
+not_said 'an old volume without a first setup' '--command status'
 # Old accounts, and a release floor that says something else. That way ends nothing either.
 stopped_cluster; floor_keys receipt-1; INPUT='' run "${OLD[@]}"
 nothing_started 5 'old accounts and a floor with keys' '--command prepare-reactivation$'
