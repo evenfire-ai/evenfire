@@ -4088,7 +4088,8 @@ export class AppService {
       const releaseWake = this.beginWakeAuthTransition()
       try {
         // Both begin in this very step: no part of an upload leaves after the logout, and a quit
-        // from here on finds the removal under way and waits for it.
+        // from here on finds the removal under way. Only on macOS does it wait for it: elsewhere the
+        // removal may be cut half way, and the next start may sign the user in again.
         const uploadsStopped = this.suspendDesktopGfsUploadsForAuthBoundary().catch(error => {
           console.warn('[AppService] Failed to suspend GFS uploads at a logout:', error)
         })
