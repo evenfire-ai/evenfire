@@ -137,14 +137,16 @@ owner of the deployment decides and records the actual values.
 
 ## Restore for real
 
-> **Rehearsed on a local cluster only**, from zsh: steps 1 to 7 with an empty volume in
-> a place of its own, and step 2 also with a claim that was being deleted, with a claim
-> that was gone, and on storage that gives the old directory again. **Not rehearsed:**
-> the storage of a cloud provider, an external database, bash 3.2 on a cluster, a backup
-> that is older than the release that is deployed, the present form of step 3, and the
-> script that stops the services, makes the database safe and starts them again (steps 1
-> and 4 to 7). It has run only with stand-ins for a cluster. Treat the steps as a plan
-> there until a restore drill confirms them.
+> **Rehearsed on a local cluster only**, from zsh and bash 5: steps 1 to 7 with an empty
+> volume in a place of its own, and with backups from before and after the
+> [switch to unified accounts](unified-accounts.md). Step 2 also with a claim that was being
+> deleted, with a claim that was gone, and on storage that gives the old directory again.
+> Nobody waited for the time that step 5 asks for: the rehearsal set the time of the stop
+> back. **Not rehearsed:** the storage of a cloud provider, an external database, bash 3.2
+> on a cluster, a backup that is older than the release that is deployed, a Global File
+> System in another namespace than `gfs`, and steps 2 to 4 of
+> [After a restore](control-database-daily-backup.md#after-a-restore). Treat the steps as a
+> plan there until a restore drill confirms them.
 
 A restore returns the database to the moment of the backup:
 
