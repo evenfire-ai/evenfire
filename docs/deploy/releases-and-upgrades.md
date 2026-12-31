@@ -463,7 +463,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
-| [Remote desktop view removed](#remote-desktop-view-removed)                              | You run rpc-proxy, or you create its secrets with `gen-jwt-keys.sh`. rpc-proxy no longer reads six settings, but the earlier image does not start without two of them. Delete them only after the rollback window.                                                                                                                                                                                                                                                                                          |
+| [Remote desktop view removed](#remote-desktop-view-removed)                              | You run rpc-proxy, or you create its secrets with `gen-jwt-keys.sh`. rpc-proxy no longer reads six settings, but the earlier image does not start without two of them. Delete them only after the rollback window. Deploy control-api and rpc-proxy together.                                                                                                                                                                                                                                               |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
 
 #### Snippet runner Node permissions
@@ -2074,8 +2074,12 @@ rpc-proxy no longer reads six variables:
 
 Because of the first two, the order matters:
 
-1. Roll out the new images with the values you have still set. The order between
-   services does not matter.
+1. Roll out the new images with the values you have still set. Deploy
+   control-api and rpc-proxy together. This removal does not need it, but the
+   same release stops sending the team of the session to the Host. While an old
+   and a new version of the two run side by side, in either order, the Host
+   answers 401 (`teamId mismatch`) to users whose session has a team. It stops
+   when both are up to date. The order of the other services does not matter.
 2. Restart `host-context-controller-api-gateway`. Applying the release restarts
    it only if its Deployment changed since the release you run, and this removal
    does not change it. Its pods mount `nginx.conf` with `subPath` and never see a
