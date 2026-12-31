@@ -370,7 +370,7 @@ describe('ProfileAdminHome — members invitations', () => {
     })
     expect(
       screen.getByText(
-        /This ends their team memberships, social channels, personal connectors, sessions, and access to agents, plugins and EvenDrive files\./
+        /This ends their team memberships, social channels, personal connectors, sessions, open approval requests, member invitations and password resets sent to the member's email, and access to agents, plugins and EvenDrive files\./
       )
     ).toBeInTheDocument()
 
