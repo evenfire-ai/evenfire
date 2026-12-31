@@ -97,6 +97,11 @@ is rejected rather than silently recreated or reassigned. Retiring a linked
 Control Admin revokes its active generation and disables the admin in the same
 transaction; physical purge is a separately governed retention operation.
 
+With [unified accounts](../deploy/unified-accounts.md) the first administrator
+is one account, and is linked to themselves. Being demoted or removed ends the
+link. See
+[Member accounts as parent](../architecture/gfs-desktop-operator-parity.md#member-accounts-as-parent).
+
 This initial-setup link is deliberately separate from invitations and ordinary
 member provisioning. Those flows do not create, repair, or reassign an operator
 link.

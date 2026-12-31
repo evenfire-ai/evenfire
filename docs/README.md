@@ -59,9 +59,9 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Configure approvals](how-to/configure-approvals.md)                          | Human-in-the-loop tool gates                                              |
 | [Add an MCP server](how-to/add-mcp-server.md)                                 | Dev-mode JSON, CRD, or Control UI path                                    |
 | [Desktop setup & updates](how-to/desktop-setup-and-updates.md)                | Environments, invitation setup, updates                                   |
-| [Manage users and teams](how-to/manage-users-and-teams.md)                    | Members, teams, roles, control admins, agent access                       |
+| [Manage users and teams](how-to/manage-users-and-teams.md)                    | Members, teams, roles, administrators, agent access                       |
 | [Member invitations on self-hosted](how-to/member-invitations-self-hosted.md) | Hosted mode zero-config emails vs running your own service                |
-| [OIDC sign-in](../control-api/README.md#oidc-member-sign-in-unreleased)       | Member sign-in (unreleased, off by default) and a provider checklist      |
+| [OIDC sign-in](../control-api/README.md#oidc-member-sign-in-unreleased)       | Member and administrator sign-in (unreleased) and a provider checklist    |
 | [Track usage & set budgets](how-to/token-budgets-and-usage.md)                | Enable budgets, scope, block vs warn                                      |
 | [Connect to the registry](how-to/connect-to-registry.md)                      | Self-hosted registry connect flow                                         |
 | [Publish a plugin](how-to/publish-plugin-to-registry.md)                      | Publish under your org with an `efrk_` key                                |
@@ -91,7 +91,9 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Host PVC layout upgrade](deploy/host-pvc-layout-upgrade.md)                     | Upgrading stateless Hosts from v0.10.x / v0.11.x                 |
 | [LLM catalog seed retirement](deploy/llm-catalog-seed-retirement-upgrade.md)     | `0135_llm_retire_seeded_catalog`: seeds handed over, prices kept |
 | **Runbooks**                                                                     |                                                                  |
+| [Switch to unified accounts](deploy/unified-accounts.md)                         | Turn administrators into members, once, with one command         |
 | [Control database backup and restore](deploy/control-database-backup.md)         | Back up `control-postgres`, prove the backup, restore it         |
+| [Daily database backup](deploy/control-database-daily-backup.md)                 | What a daily backup job does, and what to do after a restore     |
 | [GFS permission store](deploy/gfs-permission-store.md)                           | `gfs_controller` DB credential: provisioning, rotation, recovery |
 | [Password work ownership recovery](how-to/password-work-ownership-recovery.md)   | Recover the bcrypt work-bounding singleton                       |
 | [MCP secret rollback permits](how-to/control-api-mcp-secret-rollback-permits.md) | Short-lived permits for the legacy MCP secret rollback path      |

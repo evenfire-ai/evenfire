@@ -154,6 +154,11 @@ Two things follow from this that are worth knowing up front:
 - **It repairs itself.** control-api re-checks the Secret at startup and every 10
   minutes (`REGISTRY_PULL_SECRET_RECONCILE_INTERVAL_MS`), so a copy that was
   deleted or emptied comes back without an install to trigger it.
+- **It follows your connection.** Disconnecting leaves the Secret alone, so what you
+  installed goes on pulling its images. After you connect again, control-api replaces all
+  three copies with a key of the new organization, within 10 minutes or with the next
+  install. From then on private images of the earlier organization can no longer be
+  pulled. See [Connect again](../how-to/connect-to-registry.md#connect-again).
 
 If you would rather provision the Secret yourself, read the pre-provisioning rules
 in [Connect to the registry](../how-to/connect-to-registry.md#api-keys-for-programmatic-publishing)
@@ -263,7 +268,7 @@ Field-by-field reference and the update/delete routes are in
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `control-api` will not start, complains about the URL | `CLERUM_REGISTRY_URL` is not in the allowlist. Add it to `CLERUM_REGISTRY_URL_ALLOWLIST` (see step 1).                                                                                                                                                                                                                             |
 | No Connect panel, no banner                           | The deployment is in `managed` mode. Managed deployments are connected for you and have nothing to configure.                                                                                                                                                                                                                      |
-| `org_name_taken` on registration                      | Another deployment holds that organization name. Pick a different one and register again. Nothing was saved.                                                                                                                                                                                                                       |
+| `org_name_taken` on registration                      | A deployment holds that organization name. It keeps the name when it disconnects, so this can be your own from before. Pick a different one and register again, or ask the people who run the registry. Nothing was saved.                                                                                                         |
 | `org_blocklisted` on registration                     | The name is reserved. Pick a different one.                                                                                                                                                                                                                                                                                        |
 | Connect panel stuck at **Finishing the connection**   | The inline redeem did not land. Press **Finish connecting**; it needs no token. Reach for **Start over** only when the panel says the credentials were issued but never stored.                                                                                                                                                    |
 | `deployment_suspended`                                | Evenfire suspended the deployment. Contact support. Do **not** press Start over: a suspension is reversible, a destroyed keypair is not.                                                                                                                                                                                           |

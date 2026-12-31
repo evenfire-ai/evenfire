@@ -563,6 +563,7 @@ sign-in screen offers **Continue with** only then. See
 | [Channels open to everyone](#channels-open-to-everyone)                                  | You use Slack, Teams or Telegram channels. A new channel gives its agent to every active member by default. Roll the CRDs, control-api, then Control UI, and roll control-api back only together with Control UI.                                                                                                                                                                                                                                                                                           |
 | [Refused messages of external channels](#refused-messages-of-external-channels)          | You upgrade to the release that adds the Refusals page (migration `0173_external_channel_refused_messages`). It stores the text of refused messages, which every Control UI administrator can read.                                                                                                                                                                                                                                                                                                         |
 | [Identity migration schema](#identity-migration-schema)                                  | You upgrade to the release with the migration `0174_identity_migration_foundation`. After it, do not deploy a release without `identity-foundation` (only the scripts of this release and later ones refuse it, and with an external database only once you record the floor), and the GFS credential scripts have to come from this release or a later one.                                                                                                                                                |
+| [Unified account schema](#unified-account-schema)                                        | You upgrade to the release with the migrations `0175_unified_identity_authority` to `0191_trigger_grants_member_actor`. They change nothing that you see. Each locks one table for a moment. The migration script and the GFS credential scripts have to come from this release or a later one.                                                                                                                                                                                                             |
 | [Restricted database logins](production.md#serve-with-the-restricted-logins)             | control-api or workflow-recipes logs `serving_role_is_owner` after the upgrade, or your overlay sets `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE`. With the flag on, a service that still connects as the Postgres owner does not start.                                                                                                                                                                                                                                                                        |
 | [Google ID token sign-in removed](#google-id-token-sign-in-removed)                      | You set `CONTROL_API_GOOGLE_CLIENT_ID`, or your own client calls `POST /api/v1/auth/google`. That sign-in no longer exists. Delete the setting after the upgrade.                                                                                                                                                                                                                                                                                                                                           |
 | [Slack conversation read](../how-to/connect-slack.md#upgrade-order)                      | You upgrade to the release where a Slack mention reads the conversation around it. Apply the CommunicationChannel CRD, roll control-api and mcp-host, apply the `nginx-workflow-approval-gateway` ConfigMap and restart that Deployment, then roll channel-reader, and control-ui last. With another order, Slack mentions get a `host_upgrading` or `sender_check_unavailable` reply. The later release where a thread reply without a mention reads its thread also rolls mcp-host before channel-reader. |
@@ -1981,8 +1982,8 @@ and Telegram channels changes who gets an agent:
   Every account later receives the agent of every channel that you open. Not only
   operators can bring in an account:
   - A member who is Leader or Inviter of a team can invite any email address, and
-    no operator approves it. Any signed-in member can create a team through the
-    API and is its Leader.
+    no operator approves it. Without [unified accounts](#unified-account-schema),
+    any signed-in member can create a team through the API and is its Leader.
   - Your OIDC provider creates accounts on a first sign-in when its settings let
     it. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
     [control-api README](../../control-api/README.md). Entra ID creates them
@@ -2131,8 +2132,8 @@ again.
 
 The control-api migration `0174_identity_migration_foundation` adds two columns
 to `users` and two empty tables, `identity_migration_plans` and
-`identity_migration_journal`. No sign-in, permission or page uses them, and
-every existing user stays a member.
+`identity_migration_journal`. No sign-in, permission or page changes, and every
+existing user stays a member.
 
 - **The scripts of this release and later ones refuse an older release
   afterwards.** This is the first release whose schema sets the
@@ -2164,9 +2165,57 @@ every existing user stays a member.
   per attempt. After three attempts it fails and has changed nothing. The
   migration Job then starts again by itself; if the Job fails too, run the
   migration script again.
-- **Nothing else has to be done now.** A later release moves administrators into
-  the member accounts. How to prepare for it is in
-  [Identity migration: evidence and attestation](identity-migration.md).
+- **Nothing else has to be done now.** The administrators move into the member
+  accounts only when whoever runs the installation
+  [switches to unified accounts](unified-accounts.md).
+
+### Unified account schema
+
+The control-api migrations `0175_unified_identity_authority` to
+`0191_trigger_grants_member_actor` prepare for administrators who are member
+accounts. They add three tables, and columns to 15 existing ones. The new table
+`identity_authority` records an upgraded deployment as `legacy`, which means that
+`control_admin_users` still holds the administrators. No sign-in, permission or
+page changes.
+
+- **The switch is a step of its own**, and nothing in an upgrade makes it: see
+  [Switch to unified accounts](unified-accounts.md). An installation that is connected to
+  a plugin registry disconnects before it, and connects again afterwards.
+- **Do not change `identity_authority` by hand.** The row is not a setting: no
+  other step of a switch follows from it. If the row is gone or contradicts the
+  identity keys of the [release floor](production.md#install-order), or if these
+  keys are incomplete or unknown, control-api closes administration: sign-in,
+  setup and every administrator route answer 503 with `authority_unverifiable`,
+  and its log names the reason. Members cannot create a team then, with the same
+  answer. Those whose address is stored with capitals or outer spaces cannot sign
+  in with their password then, change it, or get a password reset. A password reset
+  that names nobody cannot be redeemed then: its link answers 503 and stays as it is.
+  These are the ones from before the accounts were unified, and those that somebody
+  asks for while the keys are missing altogether. Once row and keys agree on unified
+  accounts, such a link is refused, and the person asks for a new one. Other members
+  are not affected otherwise. The pod stays healthy. No deployment has these keys yet.
+- **If your overlay replaces the control-api Deployment**, take over the volume
+  `release-floor` and its mount from the base. The volume is optional: a
+  deployment without the ConfigMap starts and works as before.
+- **Run `provision-gfs-db.sh` from this release or a later one** after the
+  migrations. The two Global File System roles can read two new columns, and the
+  script of an earlier release refuses that. The script of this release works
+  before and after the migrations.
+- **Run `run-control-api-db-migration.sh` from this release or a later one**
+  too. Its verification compares all public tables with the list that comes with
+  it. The script of an earlier release does not know the three new tables and
+  stops with `relation privileges differ`.
+- **Each migration locks its own table** for a moment, and about half of them
+  also block writes to `users`. The previous control-api can keep serving. While one
+  waits for a long transaction, new requests that use the table wait too, for at
+  most 10 seconds per attempt. After three attempts it fails, and that migration
+  has changed nothing. The migration Job then starts again by itself, and
+  continues with the first migration that is missing.
+- **The five largest tables are scanned once** (`users`, `invitations`,
+  `administrative_events`, `workflow_runs` and `workflow_runs_audit`). Reads and
+  writes go on during the scan. It runs after the new columns of the table are
+  committed, and a scan that fails is not repeated in the same run. The columns
+  stay, and the next run continues from there.
 
 ### Removing a member ends their grants and sessions
 
@@ -2205,7 +2254,8 @@ nothing.
 **When a removal cannot start.** A removal waits while somebody else changes the
 same member or while one of their connectors is being renewed. If it cannot go on,
 it answers `503` with the code `removal_busy` and `Retry-After`, and it changes
-nothing. Send the same request again.
+nothing. Send the same request again. With
+[unified accounts](#unified-account-schema) the code is `identity_busy`.
 
 **Rolling out.** control-api, control-ui and profile-ui change, in any order, and
 there is no migration. Until control-api is updated, a removal behaves as before.
@@ -2229,6 +2279,40 @@ product used this sign-in by default.
   rollback needs them too.
 - You can delete `GOOGLE_CLIENT_ID` and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` from
   profile-ui at any time. It does not read them.
+
+### Pending invitations on a plain OIDC sign-in
+
+This applies if you turned on the unreleased OIDC member sign-in and account
+creation is off. A plain sign-in, without the invitation link, now creates the
+account from a pending member invitation to the same address when the issuer
+sends `email_verified: true`. That claim is the only proof that the person holds
+the invited address, so configure an issuer that verifies addresses. A
+configured required claim still applies. Check your pending invitations before
+you upgrade, and cancel those you no longer want accepted.
+See "OIDC member sign-in" in the
+[control-api README](../../control-api/README.md).
+
+### Password setup invitations sent before the upgrade
+
+From this release, **Resend invite** for a member who accepted an invitation but
+has not set a password sends an invitation that names no team. Accepting it
+changes none of their teams or roles.
+
+An invitation that an earlier release sent this way still names the teams and
+roles of the invitation that the member had accepted most recently, and accepting
+it applies them again. It stays valid for up to 7 days after it was sent. After
+control-api runs this release, replace the ones that are still pending:
+
+1. In the Control UI, open the Members tab. Look for members with a warning icon
+   next to their email address, which means that they still have to set a
+   password, and with a row under **Pending invitations**.
+2. Choose **Cancel** in the menu of each such row. **Resend** there sends the same
+   invitation again, with its teams.
+3. Choose **Resend invite** in the member's row menu.
+
+An invitation that adds such a member to another team is listed the same way. If
+you cancel one, invite the member to that team again. Pending invitations of
+people who are not members yet need no change.
 
 ### Remote OAuth connectors in the Marketplace
 

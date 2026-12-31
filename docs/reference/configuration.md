@@ -117,6 +117,15 @@ it must stay below the hard limit too:
 See the [upgrade note](../deploy/releases-and-upgrades.md#hcc-networkpolicy-pass-bounds)
 and the [HCC README](../../host-context-controller/README.md#networkpolicy).
 
+For administrators with a member account, control-api has two time limits. A
+Kubernetes write gets 30 seconds
+(`CONTROL_API_ADMIN_KUBERNETES_WRITE_TIMEOUT_MS`, default `30000`; less while a
+database transaction waits for the write). A file transfer is closed when nothing
+moves for 5 minutes (`CONTROL_API_TRANSFER_IDLE_TIMEOUT_MS`, default `300000`).
+For the files of a shared filesystem, a value above 5 minutes only helps an upload
+that pauses or a download whose reader pauses: an answer that stays silent ends
+after 5 minutes anyway.
+
 ## Where every variable is documented
 
 | Service                          | Reference                                                                                                                |

@@ -252,16 +252,19 @@ with its first reason, also when the same message is accepted later.
 
 ## How it is wired
 
-The browser only ever calls same-origin `/control-api/*`. A Next.js route
+The pages only ever call same-origin `/control-api/*`. A Next.js route
 handler (`app/control-api/[...path]/route.ts`) proxies those requests
 server-side to `CONTROL_API_INTERNAL_URL`, stripping hop-by-hop headers.
 Requests other than GET and HEAD get an upstream timeout set by
 `CONTROL_API_PROXY_TIMEOUT_MS` (default 300 s); GFS upload-v2 part requests use
-`CONTROL_UI_GFS_UPLOAD_PROXY_TIMEOUT_MS` (default 600 s). The browser never
-holds a `control-api` bearer token
-and never learns its internal address — the admin session is an HttpOnly
-cookie that page JavaScript cannot read, forwarded upstream by the route
-handler.
+`CONTROL_UI_GFS_UPLOAD_PROXY_TIMEOUT_MS` (default 600 s). On `control-api`,
+`CONTROL_API_GFSC_PROXY_TIMEOUT_MS` and `CONTROL_API_TRANSFER_IDLE_TIMEOUT_MS`
+limit a file write as well (default 300 s each): the shortest limit ends the
+request. Above 300 s they have no effect while `control-api` waits for the answer
+to a write, because its `fetch` gives up then by itself. The browser never holds a
+`control-api` bearer token and never learns its internal address — the admin
+session is an HttpOnly cookie that page JavaScript cannot read, forwarded
+upstream by the route handler.
 
 ```mermaid
 flowchart LR
@@ -272,15 +275,31 @@ flowchart LR
 
 ## Auth posture
 
-Admin login is username/password, posted to control-api
-`POST /api/v1/admin/auth/login`; the session is a signed admin JWT in an
-HttpOnly cookie set by control-api. The bootstrap admin comes from
+Admin login is posted to control-api `POST /api/v1/admin/auth/login`; the
+session is a signed admin JWT in an HttpOnly cookie set by control-api. Who signs
+in depends on the accounts of the installation.
+
+Without unified accounts it is a Control Admin account, with username and
+password. The first one comes from
 `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME` / `CONTROL_API_ADMIN_BOOTSTRAP_PASSWORD_HASH`,
 and an account locks after repeated failed logins
 (`CONTROL_API_ADMIN_AUTH_MAX_FAILURES`, default 5, for
-`CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`, default 15). The only unauthenticated
-routes are the public token flows: admin invitations, password resets, and
-email confirmations. Full detail — including the CSRF protection on the
+`CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`, default 15).
+
+With [unified accounts](../deploy/unified-accounts.md)
+administrators sign in with the address and the password of their member account,
+and as long as there is no administrator, the same page creates the first one.
+The sign-in page can also have a button for the identity provider of the members.
+It posts to `/api/oidc/start`, and the provider returns to `/api/oidc/callback`.
+Both are route handlers of Control UI that call control-api themselves. Without
+unified accounts there is no button. See
+[Administrators of Control UI](../../control-api/README.md#administrators-of-control-ui).
+
+Besides the sign-in page, the only unauthenticated routes are the public token
+flows (admin invitations, password resets, and email confirmations). Unified
+accounts add the first setup, the sign-in through the identity provider, and
+`/control-admin-onboarding`, where the mail to somebody who became an
+administrator leads. Full detail — including the CSRF protection on the
 invitation and password-reset form posts — is in
 [`control-ui/README.md` § Authentication](../../control-ui/README.md#authentication).
 

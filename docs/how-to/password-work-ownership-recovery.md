@@ -7,6 +7,7 @@ or a process restart does not prove that the old computation stopped.
 
 A crashed owner or an ambiguous acquisition/release can therefore leave password
 verification unavailable. Other authentication methods keep their existing policies.
+The first setup with unified accounts uses the singleton too, and answers 429 then.
 Verified password-reset recovery also uses this singleton to bound password hashing,
 but does not reserve the anonymous login pace. If the owner is busy or unavailable,
 recovery fails closed and can be retried after the sanitized `Retry-After` interval.
@@ -111,6 +112,8 @@ This is a privileged, separately authorized operational change, not an API endpo
    record or missing row means the observation is stale; stop and investigate.
 5. Keep the aggregate pace and identifier state intact. Resume only ownership-aware
    instances and verify ordinary password authentication and current service health.
+   While the [first setup with unified accounts](../deploy/production.md#first-setup-with-unified-accounts)
+   is pending, nobody can sign in yet: repeat the setup instead.
 
 ## Reconcile an abandoned identifier operation
 

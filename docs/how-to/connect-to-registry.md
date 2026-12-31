@@ -48,12 +48,48 @@ walks `disconnected → connecting → connected`:
 > suspended deployment can be reversed by Evenfire, and **Start over** would
 > destroy a keypair you may still need.
 
+A connection is meant to stay, so Control UI has no button that ends one that works. Only
+when Control API cannot read the key of the connection does the panel show **Start over**
+for it, and that deletes the connection for good. There is one reason to end one that
+works: disconnect before the
+[switch to unified accounts](../deploy/unified-accounts.md#the-plugin-registry), and
+[connect again](#connect-again) afterwards.
+
 ## What connecting gives you
 
 - **Install** connectors and recipes from the catalog into your cluster.
 - **Publish** your own connectors and recipes under `@<your-org>/…` — see
   [Publish a plugin to the registry](publish-plugin-to-registry.md).
 - **SSO** to registry API keys from your own Control UI.
+
+## Connect again
+
+An installation that was disconnected connects again like a new one, under a new
+organization name. The registry keeps the earlier organization and its name. Whoever
+requests the registration is the one who can manage the API keys of the new organization,
+so let somebody connect who stays an administrator.
+
+- **Until you connect again**, what you installed keeps running and keeps pulling its
+  images. You cannot install or upgrade anything whose image is on the evenfire registry.
+- **After you connected**, control-api replaces the key in the `evenfire-registry-pull`
+  Secrets with one of the new organization, within 10 minutes or with the next install.
+  The new key opens public images, images of the new organization and images granted to
+  it. It does not open **private images of the earlier organization**. A pod that has to
+  pull one fails with `ImagePullBackOff`, so publish those plugins under the new
+  organization and install them again, or ask the people who run the registry for a grant.
+- **A copy that you made by hand**, in any namespace, keeps its earlier key. control-api
+  never changes a Secret without the label `clerum.io/managed-by: control-api`. Renew
+  such a copy by hand after you connected again.
+
+To see that the key was replaced, run this before and after. It prints no secret:
+
+```bash
+kubectl get secrets -A --field-selector metadata.name=evenfire-registry-pull \
+  -o custom-columns='NAMESPACE:.metadata.namespace,CONNECTION:.metadata.annotations.clerum\.io/pull-key-deployment-id'
+```
+
+`CONNECTION` has a new value afterwards, the same one in all three namespaces. If it does
+not change, look for `registry_pull_secret` in the log of control-api.
 
 ## API keys for programmatic publishing
 
@@ -109,8 +145,10 @@ others via `CLERUM_REGISTRY_URL_ALLOWLIST`.
 
 Registration is refused up front, before anything is saved, in these cases:
 
-- **`org_name_taken`** — another deployment already holds that organization
-  name. Pick a different one and request again.
+- **`org_name_taken`** — a deployment already holds that organization name. A
+  name stays taken when its deployment disconnects, so you also see this when you
+  connect again under the name that you had before. Pick a different one and
+  request again, or ask the people who run the registry.
 - **`org_blocklisted`** — the name is reserved. Pick a different one.
 - **`invalid_contact_email`** — the address was rejected. Correct it and retry.
 - **`registration_capacity` / `rate_limited`** — the registry is throttling

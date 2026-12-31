@@ -1,6 +1,8 @@
 # How to: manage users, teams, roles, and agent access
 
-evenfire has two separate kinds of people:
+Until whoever runs the installation
+[switches to unified accounts](../deploy/unified-accounts.md), evenfire has two separate
+kinds of accounts:
 
 - **Members** are Desktop App users. They belong to **teams**, and each team
   membership has a **team role**. Members and teams decide who can use which
@@ -9,7 +11,10 @@ evenfire has two separate kinds of people:
   [Control UI](../surfaces/control-ui.md). They live in a separate account pool
   and are not team members unless you also give them Desktop App access.
 
-Both are managed in **Control UI → Users & Teams**.
+With unified accounts there is one kind: an administrator is a member who can also use
+the Control UI. An installation can also
+[begin with them](../deploy/production.md#first-setup-with-unified-accounts). This page
+says where the two differ. Everybody is managed in **Control UI → Users & Teams**.
 
 ## Where it lives
 
@@ -17,7 +22,7 @@ Both are managed in **Control UI → Users & Teams**.
 | ------------- | ----------------------------------- | -------------------------------------------------------------------------------------- |
 | Members tab   | `/users-and-teams/users`            | List members and pending member invitations; create, open, or delete a member          |
 | Teams tab     | `/users-and-teams/teams`            | List teams; create, open, or delete a team                                             |
-| Admins tab    | `/users-and-teams/admins`           | List control admins and pending admin invitations; invite or delete an admin           |
+| Admins tab    | `/users-and-teams/admins`           | List administrators and pending admin invitations; invite an admin, and delete one or, with unified accounts, [demote or remove](#promote-demote-or-remove-with-unified-accounts) them |
 | Invite admin  | `/users-and-teams/admins/new`       | The admin invitation wizard                                                            |
 | Member detail | `/users-and-teams/users/<id>/<tab>` | Tabs: **Contact**, **Linked accounts**, **Communication Channels**, **Teams**, **Agents** |
 | Team detail   | `/users-and-teams/teams/<id>/<tab>` | Tabs: **Members**, **Agents**                                                          |
@@ -53,18 +58,27 @@ These roles govern what a member can do **for their own teams** from the
 - An `admin` can delete another member's account only if they are `admin` on
   **every** team that member belongs to.
 
+A new role counts from the next request, without signing in again: control-api
+checks the current team role each time, not the role in the session token.
+
 An `admin` or `inviter` can invite any email address, and no operator approves
 the invitation. When the person accepts, the new account also gets the agents of
 the channels that are open to everyone: see
 [Agent access through external channels](#agent-access-through-external-channels).
 
-An operator is not the only one who gives these roles. Any signed-in member can
-create a team through the API (`POST /api/v1/team` of external-rest-api) and is
-the `admin` of that team.
+An operator is not the only one who gives these roles. While Control Admin
+accounts administer the deployment, any signed-in member can create a team
+through the API (`POST /api/v1/team` of external-rest-api) and is the `admin` of
+that team. With
+[unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema)
+only administrators create teams, in the Control UI. The API then refuses with
+403 and `team_creation_requires_administrator`, also when the member is an
+administrator.
 
 Control admins are not limited by team roles. Every change you make in the
 Control UI goes through the control-admin API, whatever team role the target
-holds.
+holds. With unified accounts, the team and member pages therefore offer no team role
+for an administrator. They stay in their teams, and the role they have there is kept.
 
 ### The global `users.role` column
 
@@ -94,7 +108,24 @@ cancel them. Member invitations expire after **7 days**.
 
 When you change the email address of a member, the open member and password
 reset invitations to the old address are revoked, so invite the person again at
-the new address if they still need an invitation.
+the new address if they still need an invitation. With
+[unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema) the
+address is what the member signs in with, and changing it is an action of its own:
+**Change email…** on the **Contact** tab. The new address of somebody else counts at
+once. Your own changes when you open the link that is sent to it. See
+[Addresses](../../control-api/README.md#addresses).
+
+A member who accepted the invitation but has not set a password yet is marked
+with a warning on the Members tab. **Resend invite** in the row menu sends them a
+new invitation, which names no team: accepting it changes none of their teams or
+roles.
+
+With [unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema) an
+administrator can be invited to a team like everybody else. Accepting gives them the
+team, but no invitation signs an administrator in or sets their first password. An
+administrator who has no password yet uses **Forgot password** on the sign-in page.
+**Send password reset** in the row menu sends them that same mail. While the page cannot
+tell who is an administrator, the action is called **Send password email**.
 
 ### Invitations need a registration service
 
@@ -119,6 +150,15 @@ Control admins are stored in their own table (`control_admin_users`), separate
 from members. Each one has the single role `admin` and a status of `active` or
 `disabled`.
 
+With [unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema)
+an administrator is a member with a designation instead. Whoever runs an installation
+[switches it to them](../deploy/unified-accounts.md) once. Then, and only then, administrators sign in to the Control UI
+with the address and the password of their member account, or through the identity
+provider of the members. The sign-in page has a button for the provider when it is
+[set up for the Control UI](../../control-api/README.md#administrators-of-control-ui).
+A member who is not an administrator is refused there. A refusal after the provider
+still creates or links their account, as a sign-in to Profile UI does.
+
 ### Invite a control admin
 
 Admins tab → **Invite admin** opens `/users-and-teams/admins/new`:
@@ -137,7 +177,64 @@ the Desktop App step because the person is already a member.
 Admin invitations go through the same registration service as member
 invitations.
 
+#### With unified accounts
+
+The same page works differently once a deployment has unified accounts. You enter the
+email, and the page says what will happen before you confirm it.
+
+- An administrator is a member, so inviting the address of a member makes that member an
+  administrator at once. The promotion itself sends no mail, and there is nothing to accept.
+  The page then says who was promoted, and asks whether to
+  [tell them by mail](#tell-an-administrator-by-mail-with-unified-accounts).
+- Everybody else gets a mail. They choose a name and a password, and get one account
+  that is a member and an administrator. They are in no team, and sign in afterwards.
+- The invitation ends when whoever sent it stops being an administrator, and when the
+  member with its address becomes an administrator, gets another address or is removed.
+- If somebody joins with its address in another way, the link cannot be used while they
+  have that address. The invitation stays in the list until it expires, so promote the
+  member or revoke the invitation.
+- There is no **Create access to Desktop App**, no `replaceInviter`, and no **Delete
+  admin**: administrators are [demoted or removed](#promote-demote-or-remove-with-unified-accounts)
+  as members are.
+
+### Promote, demote or remove with unified accounts
+
+The row menu of the Members tab and the **Contact** tab of a member have the actions that
+fit the person: **Make administrator** for a member, **Demote** for an administrator, and
+**Remove** for both. The row menu of the Admins tab has **Demote** and **Remove**, and
+**Send password reset** for somebody who has no password yet. For yourself there is none of
+them. **Make administrator**, **Demote** and **Remove** open a confirmation that names the
+person. After a promotion the dialog asks whether to
+[tell them by mail](#tell-an-administrator-by-mail-with-unified-accounts).
+
+| Action                 | What it does                                                                                                                                                                      |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Make administrator** | Gives a member full access to the Control UI, with the account they have                                                                                                            |
+| **Demote**             | Ends the access to the Control UI at once, the EvenDrive operator link and the open admin invitations they sent. They stay a member, with their password, teams and agents          |
+| **Remove**             | Ends the whole account, as **Delete member** does: see [Removing people and teams](#removing-people-and-teams)                                                                       |
+
+You cannot demote or remove yourself, and the last administrator who can sign in cannot
+be demoted or removed. If somebody else changed the person in the meantime, nothing is
+done: the confirmation shows what changed and asks again. If somebody else has removed
+them, there is nothing left to confirm, and the page of that member says so.
+
+If the administrator of the first setup only prepared the installation, the Users & Teams
+pages remind the other administrators to demote or remove that person until it is done.
+
+### Tell an administrator by mail with unified accounts
+
+**Send email about admin access** in the row menu of the Admins tab sends an administrator a
+mail that says that they are one. After every promotion Control UI asks whether to send it: in
+the Members tab, on the page of the member, and after an invitation that promoted a member.
+Nothing sends this mail by itself. It is no invitation and sets no password: for somebody who
+has none yet, use **Send password reset** first. If the mail cannot be sent, the person is an
+administrator all the same. The mail goes through the
+[member registration service](#invitations-need-a-registration-service), and one from before
+this mail has to be updated first.
+
 ### Hand over an admin seat with `replaceInviter` (API only)
+
+This is for control admins in their own table, not for unified accounts.
 
 `POST /api/v1/admin/control-admin-invitations` accepts an optional boolean
 `replaceInviter`. No Control UI screen sets it.
@@ -335,8 +432,9 @@ accounts, so check who can create one:
 
 - An operator, in the Control UI.
 - A member who is Leader or Inviter of a team. They can invite any email address
-  and no operator approves it. Any signed-in member can create a team through
-  the API and is its Leader.
+  and no operator approves it. Without
+  [unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema),
+  any signed-in member can create a team through the API and is its Leader.
 - Your OIDC provider, on a first sign-in, when its settings let it create
   accounts. See `CONTROL_API_OIDC_ACCOUNT_CREATION` in the
   [control-api README](../../control-api/README.md). Entra ID creates them
@@ -352,8 +450,8 @@ members and teams". New accounts then get neither the agent nor a place in the
 list from those channels. A person who is invited to a team that has the agent
 still gets it through the team. People who already have the agent keep it until
 you revoke it on the agent's **Access** tab. Giving fewer people the Leader or
-Inviter role does not prevent it, because a member can create a team. You can
-cancel a pending invitation on the Members tab.
+Inviter role does not prevent it without unified accounts, because a member can
+then create a team. You can cancel a pending invitation on the Members tab.
 
 #### New accounts that do not get the agent
 
@@ -377,9 +475,10 @@ it, or when you open a channel after they joined.
 - No member account can be created while Kubernetes does not answer, because
   control-api reads the open channels to know which agents to give, even when no
   channel is open. Accepting an invitation or a first sign-in then fails, and no
-  member account is created. Try again when the cluster answers. control-api does
-  not read the channels for the account of the first-run setup, or for a
-  [guest without an invitation](#new-accounts-that-do-not-get-the-agent).
+  member account is created. Try again when the cluster answers. The first setup
+  with unified accounts needs the channels too. Without unified accounts,
+  control-api does not read the channels for the account of the first-run setup.
+  It never does for a [guest without an invitation](#new-accounts-that-do-not-get-the-agent).
 
 #### Members without the agent of an open channel
 
@@ -459,8 +558,11 @@ There is no "deactivate" for members. The options are:
   the member was the only person on some teams, you can tick **Delete empty
   teams too**. The account is hard-deleted, or kept as a retired record if it was
   ever linked to a control admin, if the person ever signed in through OIDC, or
-  if OIDC member sign-in is on. Its linked accounts are disabled either way. A
-  hard delete also deletes the person's
+  if OIDC member sign-in is on. With
+  [unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema)
+  the record is always kept, the email address stays reserved, and a team admin
+  cannot delete an administrator. The person's linked accounts are disabled
+  either way. A hard delete also deletes the person's
   [exclusions](#agent-access-through-external-channels): if you invite them
   again, exclude them again.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
@@ -473,7 +575,9 @@ There is no "deactivate" for members. The options are:
   revoked. It also revokes their pending or opened Control Admin invitations
   and any pending paired Desktop invitations. The record is kept as `disabled`
   for audit and is hidden from the list. You cannot delete your own admin
-  account. Deleting an admin does not delete a member account they also hold.
+  account. Deleting an admin does not delete a member account they also hold. With
+  unified accounts there is
+  [**Demote** and **Remove**](#promote-demote-or-remove-with-unified-accounts) instead.
 
 ### After you delete a member
 
@@ -503,7 +607,9 @@ There is no "deactivate" for members. The options are:
 3. **Pending invitations.** Check **Pending invitations** on the Members tab and
    cancel those that you do not want to keep.
 4. **Administrator account.** If the person also has an administrator account,
-   delete it on the Admins tab.
+   delete it on the Admins tab. With
+   [unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema)
+   there is no second account, and this step does not apply.
 5. **Connector providers.** Evenfire deletes the person's connector sign-ins on
    its side only. If the access has to end at the provider too, end it there.
 

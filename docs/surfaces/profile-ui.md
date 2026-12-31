@@ -13,7 +13,8 @@ Surfaces](README.md) for how the three consoles divide the platform.
 
 1. **An invite is created** — either by an admin in the [Control
    UI](control-ui.md) (through `control-api`), or by an authenticated
-   Profile UI member at `/members/invite`, which posts to `external-rest-api
+   Profile UI member at `/members/invite` (hidden for an administrator, who
+   manages teams in Control UI), which posts to `external-rest-api
 POST /api/v1/members/invite`.
 2. **The invitation email reaches the invitee** — sent by evenfire's shared
    registration hub in [hosted
@@ -48,6 +49,10 @@ GET /api/v1/invitations/token/:token` before it renders.
    the invitation, because only a pending member invitation is carried into a
    sign-in. The button posts the invitation token to `/api/oidc/start`, which
    starts the provider sign-in with it, or without it if it is malformed.
+   An administrator who accepts an invitation gets no session and cannot set a
+   password with it. The page then says that the teams were added, and leads to the
+   sign-in: see
+   [Administrators of Control UI](../../control-api/README.md#administrators-of-control-ui).
 5. **The person signs in with the new password** and lands on the profile home.
    Profile UI offers a Download Evenfire link — not an automatic handoff. The
    member installs the [Desktop App](desktop-app.md) themselves and completes

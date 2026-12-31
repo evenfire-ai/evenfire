@@ -242,7 +242,7 @@ spec:
         - name: control-api # workflow-recipes
           env:
             - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
-              value: "true"
+              value: 'true'
 ```
 
 Do not put it in `control-api-config`. The migration Job reads that ConfigMap
@@ -442,6 +442,11 @@ run it so it matches those selectors or patch those NetworkPolicies in your
 overlay. That ingress must set the real client address, without a port, as the
 last `X-Forwarded-For` entry: `webhook-proxy` counts its per-client limits by
 that entry. If the last entry is a proxy of yours, all clients share one limit.
+With [unified accounts](releases-and-upgrades.md#unified-account-schema) the
+password sign-in to the Control UI depends on that entry too: `control-api` admits
+five attempts a minute for each address, in one count with Profile UI and the
+Desktop App. If the entry is a proxy of yours, five attempts by anybody close this
+sign-in for all administrators until the next minute.
 
 **Rate-limit the webhook hostname at the edge.** `webhook-proxy` forwards the
 Slack, Teams and Telegram callbacks (`/webhooks/slack/<target>`,
@@ -472,6 +477,16 @@ port-forwards; set them in your overlay:
 | `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`                                                                                       | `external-rest-api`  |
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                 | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
+
+With [unified accounts](releases-and-upgrades.md#unified-account-schema),
+administrators can sign in to Control UI through the identity provider of the
+members. An installation from before them [switches once](unified-accounts.md). Without
+them nothing here applies. The button needs the member sign-in to be on, and
+`CONTROL_API_CONTROL_UI_BASE_URL` set to the public `https` origin of Control UI.
+Register `<that origin>/api/oidc/callback` at the provider as a second redirect
+URI, beside the one of Profile UI. Your ingress has to send every path of the
+Control UI host to `control-ui`, `/api/oidc/*` too. See
+[Administrators of Control UI](../../control-api/README.md#administrators-of-control-ui).
 
 Sign-in with Google goes through OIDC. The earlier sign-in with a Google ID token
 is no longer available: see
@@ -634,10 +649,10 @@ workflow-recipes inject into the pods they create. Images are built for
 and digests. Two HCC image settings are **not** covered by the component and
 default to local names:
 
-| HCC env var                    | Default                          | Set it when                  |
-| ------------------------------ | -------------------------------- | ---------------------------- |
-| `CONTEXT_MAPPER_GFSC_IMAGE`    | `clerum/gfs-controller:test`     | You use a GlobalFileSystem   |
-| `CONTEXT_MAPPER_DESKTOP_IMAGE` | `clerum/mcp-host-desktop:latest` | Any Host sets `spec.desktop` |
+| HCC env var                    | Default                          | Set it when                                                                                                               |
+| ------------------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `CONTEXT_MAPPER_GFSC_IMAGE`    | `clerum/gfs-controller:test`     | Always. A GlobalFileSystem uses it, and the [switch to unified accounts](unified-accounts.md) needs it as a plain `value` |
+| `CONTEXT_MAPPER_DESKTOP_IMAGE` | `clerum/mcp-host-desktop:latest` | Any Host sets `spec.desktop`                                                                                              |
 
 **ConfigMaps base does not define.** HCC mounts `mcp-host-config` into every
 agent pod with `envFrom`, and `rpc-proxy` reads `rpc-proxy-config`. Neither is
@@ -812,7 +827,7 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   (with `CONTROL_API_USER_ACCESS_ACTION_CONTEXT_V2` unset that is every Host
   route except session search, which is V2-only and answers 403 as before)
   (RPC Proxy logs `control-api answered the host resolve without an edge
-  assertion`); while RPC Proxy is old and
+assertion`); while RPC Proxy is old and
   the Hosts are new, every Host answers 401 until HCC has replaced them all.
   Roll back by hand in this order: HCC, wait until the label check below
   lists nothing, then RPC Proxy, then control-api.
@@ -884,22 +899,21 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   `claims-rejected`. `not-a-string` does not occur over HTTP, because Node
   joins repeated headers into one string. The others mean:
 
-  | What you see                                              | Meaning                                                                                                                                                                                         |
-  | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `missing`                                                 | An RPC Proxy older than this release, or a V2 request with no assertion.                                                                                                                        |
-  | `v2-refused`                                              | The request carries V2 authority: the V2 policy is on. Turn it off.                                                                                                                             |
-  | `no-verification-key`                                     | `CLERUM_AUTH_JWT_PUBLIC_KEY` is empty and `CLERUM_ENABLE_AUTH=false`. With auth on (the default), a Host with no key does not start.                                                            |
-  | `verify-failed` with `JsonWebTokenError` on every request | The Host's key or issuer differs from control-api's signer.                                                                                                                                     |
-  | `verify-failed` with `TokenExpiredError`                  | Clock skew, or a request at the end of its assertion's life.                                                                                                                                    |
-  | `typ-mismatch`                                            | Signed by the right key for the edge audience, but with another header type: control-api and Host versions differ.                                                                              |
-  | `claims-rejected` with `claimError`                       | The assertion's host, user, team or scope does not match this Host or route; `claimError` names which, for example `host mismatch`, `sub mismatch`, `teamId mismatch` or `route scope missing`. |
+  | What you see                                              | Meaning                                                                                                                                                                                          |
+  | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | `missing`                                                 | An RPC Proxy older than this release, or a V2 request with no assertion.                                                                                                                         |
+  | `v2-refused`                                              | The request carries V2 authority: the V2 policy is on. Turn it off.                                                                                                                              |
+  | `no-verification-key`                                     | `CLERUM_AUTH_JWT_PUBLIC_KEY` is empty and `CLERUM_ENABLE_AUTH=false`. With auth on (the default), a Host with no key does not start.                                                             |
+  | `verify-failed` with `JsonWebTokenError` on every request | The Host's key or issuer differs from control-api's signer.                                                                                                                                      |
+  | `verify-failed` with `TokenExpiredError`                  | Clock skew, or a request at the end of its assertion's life.                                                                                                                                     |
+  | `typ-mismatch`                                            | Signed by the right key for the edge audience, but with another header type: control-api and Host versions differ.                                                                               |
+  | `claims-rejected` with `claimError`                       | The assertion's host, user, team or scope does not match this Host or route; `claimError` names which, for example `host mismatch`, `sub mismatch`, `teamId mismatch` or `route scope missing`.  |
   | `claims-rejected` with `claimError: iat is in the future` | The assertion was issued more than 5 seconds ahead of the Host's clock: the Host's clock is behind control-api's. Fix the node's time sync; the Host refuses every RPC Proxy request until then. |
 
 - **Image tags.** Never republish a Host or RPC Proxy image tag. The HCC
   barrier checks the pod template label, not the image. A republished tag
   lets a Host pod with the old label start on the new image (wake from zero,
-  eviction, node drain) while RPC Proxy is still old, and that Host answers
-  401.
+  eviction, node drain) while RPC Proxy is still old, and that Host answers 401.
 - **Host restarts.** The upgrade replaces every Host Deployment. Host
   Deployments use the `Recreate` strategy, HCC does not wait for one Host to
   come back before it replaces the next (`HCC_HOST_FULL_RECONCILE_CONCURRENCY`,
@@ -966,6 +980,7 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   delete the reader pods created before you did: a pod takes them from its
   ServiceAccount only when it is created. HCC keeps them, because it never
   updates a reader ServiceAccount that exists.
+
 - **Key sync after every overlay apply.** From this release every Desktop →
   Host route depends on `CLERUM_AUTH_JWT_PUBLIC_KEY` in `mcp-host-config`;
   before it, only `POST /v1/runtime/compact` and session search did. An
@@ -1051,9 +1066,11 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    Secrets and public-key ConfigMaps that carry them. Then run
    [`deploy/scripts/apply-inter-service-tokens.sh`](../../deploy/scripts/apply-inter-service-tokens.sh)
    for the service-to-service tokens with the same explicit context:
+
    ```bash
    CONTEXT="$KCTX" bash deploy/scripts/apply-inter-service-tokens.sh
    ```
+
    Know these before you run them:
    - `gen-jwt-keys.sh` generates **new** keys on every run. Running it again
      rotates every key, including the OAuth encryption key. Run it once and
@@ -1143,7 +1160,6 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    refuses the apply that would repair it. That can happen on a first install,
    for example when your overlay names a StorageClass that the cluster does not
    have. Repair the database on its own first, in this order:
-
    1. Find out why it does not start. `kubectl describe` on the claim and the pod
       that this lists says more:
 
@@ -1209,9 +1225,13 @@ kubectl --context "${KCTX:?set it first}" cluster-info
      --type merge -p '{"data":{"requiredCapabilities":"<recorded value>"}}'
    ```
 
-   If you do not have it, delete the ConfigMap. The check then asks the database, and
-   step 5 records the floor again when the release has the new schema. With an external
-   database, [record it by hand](identity-migration.md#record-the-release-floor-for-an-external-database)
+   If you do not have it, and the ConfigMap has no `identityAuthority`, delete the
+   ConfigMap. With that key the deployment has
+   [unified accounts](releases-and-upgrades.md#unified-account-schema), and without
+   the key control-api closes administration: open an issue for Evenfire instead.
+   After the deletion the check asks the database, and step 5 records the floor again
+   when the release has the new schema. With an external database,
+   [record it by hand](identity-migration.md#record-the-release-floor-for-an-external-database)
    instead:
 
    ```bash
@@ -1272,6 +1292,9 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    `ADMIN_BOOTSTRAP_PASSWORD_HASH` is unset; that placeholder is not a usable
    password.
    The minikube seed scripts are test tooling; do not use them here.
+   With unified accounts there is no bootstrap admin: see
+   [First setup with unified accounts](#first-setup-with-unified-accounts) before you
+   run step 5.
 
 7. **UIs and the Desktop App.** `control-ui` and `profile-ui` are in base. The
    Desktop App is distributed to users, not deployed; see
@@ -1303,6 +1326,308 @@ compatibility contract](../architecture/gfs-desktop-operator-parity.md#rollout-a
 before upgrading. The first rollout intentionally requires one sign-in per
 existing external session, and direct callers of `DELETE /api/v1/members/:userId`
 must send both a non-empty `reason` and an `Idempotency-Key`.
+
+## First setup with unified accounts
+
+With [unified accounts](releases-and-upgrades.md#unified-account-schema) there is no
+bootstrap administrator. The first administrator is a member account that you create
+yourself, once, before anything outside the cluster can reach Control UI or Control
+API: until then whoever comes first becomes the administrator.
+
+**No release can be installed like this yet.** Its images need the capability
+`identity-canonical`. Without it the script of step 2 refuses with
+`release_below_floor` and applies nothing. These steps are for the in-cluster
+`control-postgres`.
+
+1. Follow the [install order](#install-order) up to the overlay, and leave out of the
+   overlay everything that makes Control UI or Control API reachable from outside,
+   such as the Ingress.
+
+2. In step 5 there, choose an id for this deployment, from letters, digits, dots,
+   dashes and underscores. Keep it: every later run of the script needs the same one.
+
+   ```bash
+   CONTEXT="${KCTX:?}" ALLOWED_CONTEXTS="${KCTX:?}" \
+     bash deploy/scripts/run-control-api-db-migration.sh --overlay '<your-overlay>' \
+     --fresh-install '<deployment id>'
+   ```
+
+   It refuses with `ingress_open` while it sees a way in from outside. It does not see
+   every way, such as a proxy of your own. Then set the logins, as step 5 says.
+
+3. In another terminal, with `KCTX` set there too, open a way to control-api and leave
+   it open:
+
+   ```bash
+   kubectl --context "${KCTX:?}" -n control-plane port-forward --address 127.0.0.1 \
+     service/control-api 18090:8090
+   ```
+
+   Go on only after it prints `Forwarding from 127.0.0.1:18090`. If it ends with an
+   error instead, another program may have this port, and would get the password. Then take
+   another number, there and in the next step.
+
+4. Ask whether the setup is open:
+
+   ```bash
+   PORT=18090
+   curl -sS --noproxy '*' "http://127.0.0.1:$PORT/api/v1/admin/auth/capabilities"
+   ```
+
+   It has to say `"identityMode":"canonical"` and `"setup":"pending"`. If it says
+   `unavailable`, wait two minutes and ask again: a pod sees a new release floor only
+   after a while.
+
+   Control UI has a page for steps 5 and 6. To use it instead, open a way to
+   `service/control-ui` (port 3000) as in step 3, and open it in a browser. It asks for the
+   address, the name and the password.
+
+5. Enter the address and the name of the administrator:
+
+   ```bash
+   ADDRESS='<address>'
+   NAME='<name>'
+   ```
+
+   Then the password, 8 to 256 characters. It is not shown, and it does not get into
+   the history of the shell. Paste this block alone:
+
+   ```bash
+   printf 'Password: '; IFS= read -rs PASSWORD; echo
+   ```
+
+6. Create the administrator:
+
+   ```bash
+   printf '%s' "${PASSWORD:?}" |
+     jq -Rs --arg email "${ADDRESS:?}" --arg name "${NAME:?}" \
+       '{email: $email, name: $name, password: .}' |
+     curl -sS --noproxy '*' -w '\n%{http_code}\n' -H 'content-type: application/json' --data-binary @- \
+       "http://127.0.0.1:${PORT:?}/api/v1/admin/auth/setup"
+   unset PASSWORD
+   ```
+
+   | Answer                                         | Meaning                                                                                                                                                                      |
+   | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | 200                                            | Done. This works once                                                                                                                                                        |
+   | 400                                            | The error names what is wrong with the address, the name or the password                                                                                                     |
+   | 409 `setup_unavailable`                        | The setup is done already. If it was not you, **do not open the installation**: somebody else is its administrator                                                           |
+   | 409 `setup_account_not_verified`               | The address belongs to a member, and this is not their password, or they cannot sign in with one. The log of control-api has the reason (`first_setup_refused`)              |
+   | 429                                            | Another password is being checked, or there were too many wrong ones. Wait as long as `retryAfterSeconds` says. If it does not stop after a few minutes, see below the table |
+   | 503 `account_rules_not_in_force`               | The migrations are not complete. The log names what is missing                                                                                                               |
+   | 503 `setup_state_conflict`                     | The setup is pending, and there is an active administrator. The log has their number. See below the table                                                                    |
+   | 503 `authority_unverifiable`                   | The database and the release floor do not belong together                                                                                                                    |
+   | 503 `Initial admin setup is incomplete; retry` | It failed, and the log has the cause (`first_setup_failed`). Ask as in step 4 whether the setup is still open, and if so, repeat steps 5 and 6                               |
+
+   If no answer comes, or a 503, ask as in step 4: `"setup":"done"` means that it worked.
+
+   **If the 429 does not stop after a few minutes**, the check of passwords is stuck, and
+   waiting does not help. The one exception is the address of a member after five wrong
+   passwords: that is a lock, and it ends after 15 minutes. For everything else, follow
+   [Recover password verification ownership](../how-to/password-work-ownership-recovery.md).
+   It needs the login of the owner of the database, and no administrator. Then repeat
+   steps 5 and 6.
+
+   **`setup_state_conflict` does not come about by itself:** somebody has changed the
+   database by hand. Stop, and look at the database before you go on.
+
+7. End the command of step 3. Now apply the overlay with the Ingress, and sign in to
+   Control UI with the address and the password.
+
+8. Write the receipt of the setup into the release floor. A database without this receipt,
+   such as a backup from before the setup, is refused from then on:
+
+   ```bash
+   deploy/scripts/run-control-api-owner-command.sh --context "${KCTX:?}" --command status
+   ```
+
+   It has to end with `The release floor says the same now.` It can run as often as you
+   like, and says `The release floor says the same.` from the second time on.
+
+Take a [backup](control-database-backup.md) now. **A backup from before the first setup
+opens the setup again when it is restored**, and whoever comes first becomes the
+administrator. Before you restore one, remove everything that makes Control UI or Control
+API reachable from outside, as in step 1. The [restore](control-database-backup.md#restore-for-real)
+says how the release floor forgets the receipt again.
+
+## When no administrator can sign in
+
+With [unified accounts](releases-and-upgrades.md#unified-account-schema) whoever runs
+the installation can make a member an administrator again, and give them a new password
+in the same step. It needs access to the cluster, but no administrator, no provider and
+no email. It creates no account: the address has to belong to an active member. Without
+unified accounts it refuses with `legacy_accounts` and changes nothing.
+
+**Is this the reason?** `--command status` says whether the database and the release floor
+agree. If they do not, no administrator can sign in, and this command does not help:
+
+```bash
+deploy/scripts/run-control-api-owner-command.sh --context "${KCTX:?}" --command status
+```
+
+Then enter the address of the member, and why you do this. The reason goes into the audit
+log, so it must not contain a secret:
+
+```bash
+ADDRESS='<address>'
+REASON='<reason, 1 to 500 characters>'
+```
+
+Run the command from the root of the checkout, in a terminal. It asks for the new password
+twice, 8 to 256 characters, and does not show it. If the member knows their password, leave
+out `--reset-password`. Paste this block alone:
+
+```bash
+deploy/scripts/run-control-api-owner-command.sh --context "${KCTX:?}" --command recover \
+  --email "${ADDRESS:?}" --reason "${REASON:?}" --reset-password
+```
+
+With an [external database](#migrate-an-external-database), create the Secret
+`control-api-postgres-owner` as in step 1 there, and add `--external-database` to both
+commands. Afterwards delete the Secret and your file: they hold the password of the owner.
+
+The script starts a pod with the image and the settings of the control-api that is
+deployed, runs `node dist/recoverAdministrator.js` in it with the login of the owner of the
+database, and deletes the pod at every end. It takes the id of the deployment from the
+release floor, **not from the database**, because the comparison of the two is what
+protects you. Its last lines say what is true and what to do next.
+
+**If it does not say what happened,** for example because the connection to the cluster
+broke, run the same command again. It is right in both cases, and brings the member to the
+state that you want.
+
+| Reason                       | What to do                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `deployment_mismatch`        | **Stop: this is the database of another installation.** Do not try another id. Find out which database it is       |
+| `user_not_found`             | No member has this address. Check how it is written                                                                |
+| `user_retired`               | The member was removed. Take another one                                                                           |
+| `setup_pending`              | There was no first administrator yet: do the [first setup](#first-setup-with-unified-accounts)                     |
+| `legacy_accounts`            | This installation has no unified accounts                                                                          |
+| `authority_unverifiable`     | The record of the accounts in the database is missing or damaged. Restore the [backup](control-database-backup.md) |
+| `account_rules_not_in_force` | The migrations are not complete. Run them again                                                                    |
+
+**The command cannot see that the database was restored.** The id is the one of the
+installation, so a restored backup of the same installation passes the comparison. What
+was changed after that backup is missing in it, also who was made or removed as an
+administrator. After a restore, do
+[these steps](control-database-daily-backup.md#after-a-restore) first. While the script
+knows of a restore that is not finished, it refuses.
+
+A change ends every earlier administrator session of this member, and an open
+administrator invitation to their address. With a new password they are signed out of Profile UI and the Desktop App too, the links to reset a
+password that they have not used end, and they can sign in at once.
+Without one, a member who is locked after wrong passwords still gets a 429 at the
+sign-in until the lock ends, after 15 minutes at the latest.
+
+If the sign-in still fails, with the answer 429 for everybody who has a password, the
+check of passwords itself is stuck. The recovery works then too, but does not repair
+that: see
+[Recover password verification ownership](../how-to/password-work-ownership-recovery.md).
+
+## Ask who is an administrator
+
+`node dist/administratorStatus.js` says whether people are administrators now. Run it in
+the control-api that is serving. It only reads, with the login of that pod, and needs no
+password. It needs [unified accounts](unified-accounts.md).
+
+It takes no arguments. The question is one line of JSON on its standard input, because a
+cluster can record the arguments of `kubectl exec`, and an address must not be there. To
+ask about an address, enter it first. Paste this block alone:
+
+```bash
+printf 'Address: '; IFS= read -r ADDRESS
+```
+
+Then ask:
+
+```bash
+printf '%s\n' "${ADDRESS:?}" | jq -Rc '{emails: [.]}' |
+  kubectl --context "${KCTX:?}" -n control-plane exec -i deployment/control-api \
+    -c control-api -- node dist/administratorStatus.js
+```
+
+An address is found as an administrator invitation finds it. Capitals and outer spaces
+do not matter for an address in printable ASCII. One with other letters is found when it
+is given as the account stores it. Where the account stores another spelling, the answer
+says `ambiguous`.
+
+The question can have four lists, with 0 to 20 entries altogether. `{}` asks
+about the installation only:
+
+```json
+{
+  "users": ["<id of a member>"],
+  "emails": ["<address>"],
+  "invitations": ["<id of an invitation>"],
+  "requests": [{ "by": "<id of the administrator>", "key": "<idempotency key>" }]
+}
+```
+
+The answer is one line of JSON with `outcome`, and each list in the order of the
+question. The log goes to stderr and can name ids, never an address:
+
+```json
+{
+  "outcome": "answered",
+  "deploymentId": "<id>",
+  "setup": "done",
+  "receiptId": "<id>",
+  "users": [],
+  "emails": [{ "userId": "<id>", "exists": true, "active": true, "isAdministrator": true }],
+  "invitations": [],
+  "requests": []
+}
+```
+
+`setup` is `pending` until the first setup has made the first administrator, and `done`
+after it. `receiptId` is the id of the receipt in the record of the accounts, or `null`.
+After the first setup it belongs into the release floor, so that a database that does not
+have this receipt is refused:
+[step 8 of the first setup](#first-setup-with-unified-accounts) writes it there.
+
+| Field             | Meaning                                                                                                                                                     |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `userId`          | The member, or `null` if there is none                                                                                                                      |
+| `exists`          | There is such a member, also a removed one                                                                                                                  |
+| `active`          | The member was not removed                                                                                                                                  |
+| `isAdministrator` | They are an administrator now. Always `false` for a removed member                                                                                          |
+| `ambiguous`       | Only for an address: it fits two accounts, or one that is stored in another spelling. `active` and `isAdministrator` are `null`: not known. Ask with the id |
+| `state`           | Only for an invitation of an administrator, see below                                                                                                       |
+
+An invitation is `pending`, `expired`, `accepted`, `revoked` or `unknown`. The other
+fields are about the member who accepted it, as they are now. Until somebody accepts it,
+`userId` is `null` and the rest is `false`. An expired invitation shows as `revoked`
+after a new one to the same address has replaced it. `unknown` is an id that no
+invitation of a member account has.
+
+A promotion or an invitation is sent with an `Idempotency-Key` header, and its answer
+can get lost. `requests` says whether it arrived, without sending it again: each entry
+has `by`, the id of the administrator who sent it, and `key`, the key; a key outside
+printable ASCII cannot be asked about. An entry of the
+answer has one of these as `outcome`:
+
+| `outcome`   | Meaning and other fields                                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `none`      | No invitation and no promotion or demotion was committed with this key for this administrator                             |
+| `invited`   | An invitation. `invitationId`, and `state`, `userId`, `exists`, `active` and `isAdministrator` as for `invitations`       |
+| `promoted`  | A promotion. `userId`, `exists`, `active` and `isAdministrator` of the person, as they are now                            |
+| `demoted`   | A demotion, with the same fields                                                                                          |
+| `ambiguous` | The key was used for an invitation and also for a promotion or a demotion. Look at who administers and at the invitations |
+
+`none` is final only when the request cannot be under way any more: one that is not
+committed yet shows as `none`.
+
+| Exit code | Meaning                                          |
+| --------- | ------------------------------------------------ |
+| 0         | `answered`                                       |
+| 1         | No answer. The log names the cause. Ask again    |
+| 2         | The command or the question was not as expected  |
+| 3         | `refused`: no answer. `code` says why, see below |
+
+| `code`                      | Meaning                                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `unified_accounts_required` | This installation has no unified accounts                                                         |
+| `authority_unverifiable`    | The release floor and the database do not agree on who administers, or one of them cannot be read |
 
 ## Upgrades
 

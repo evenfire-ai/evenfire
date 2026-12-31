@@ -55,6 +55,8 @@ an admin login — it is not an open dashboard (source: `control-ui/README.md`
 Desktop App session cannot reach secrets, cost records, or the admin control
 plane — its only CRD read is the access-checked `WorkflowRecipe` passthrough —
 and an admin's Control UI session cannot invoke agents through `rpc-proxy`.
+With [unified accounts](../deploy/unified-accounts.md) an administrator can use
+both with the same account, and the two sessions stay separate.
 
 ## Where the surfaces are not the answer
 

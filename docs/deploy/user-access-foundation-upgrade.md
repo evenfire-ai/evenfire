@@ -70,6 +70,8 @@ pins this pairing:
 
 - Switch team and create team work. The old control-api ignores the session
   header.
+- Renaming a team works for its current admins: External REST reads the caller's
+  current role from the old control-api before it sends the change.
 - A password reset succeeds and asks the user to sign in again.
 - A replayed invitation accept behaves as before this release: External REST
   sets the session cookie from the token the old control-api returns.
@@ -336,8 +338,9 @@ before this release.
   Job: a transaction that has written to `gfs_grants`, `gfs_shares`,
   `gfs_desktop_operator_links` or `control_admin_users` and stays open longer
   fails that Job attempt. `team_members` and `users` are written by every
-  sign-in, so `0146` and `0147` retry a lost lock wait (`lockRetries: 2`): after
-  a 10 s `lock_timeout` the transaction rolls back, holds no lock, waits 1 s
+  sign-in, so `0146` and `0147` retry a lost lock wait or a lost deadlock
+  (`lockRetries: 2`): after a 10 s `lock_timeout`, or when PostgreSQL ends the
+  transaction to resolve a deadlock, it rolls back, holds no lock, waits 1 s
   (then 2 s) and starts again, for at most three attempts. Each of the two can
   thus block sign-ins for up to about 30 s in total, in three 10 s windows
   spread over about 33 s (the 1 s and 2 s pauses hold no lock), before it

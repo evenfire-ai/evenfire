@@ -2,7 +2,8 @@
 
 `control-postgres` has no replication and no scheduled backup job. These two
 scripts take a backup on demand and prove that it restores. Run both before an
-upgrade that changes the database schema.
+upgrade that changes the database schema. For a job of your own that takes one
+every day, see [daily backup](control-database-daily-backup.md).
 
 A backup holds account data, password hashes and other sensitive rows. **Access
 to a backup equals access to all accounts.**
@@ -10,6 +11,7 @@ to a backup equals access to all accounts.**
 ## What you need
 
 - `kubectl` with access to `exec` into `deployment/control-postgres`.
+- `jq`, to save the release floor.
 - Docker on the machine that verifies the backup, with free disk for a second
   copy of the database. The check runs the `postgres:16-alpine` that Docker has
   locally, so the server must be Postgres 16. The script pulls it only when there is
@@ -89,21 +91,33 @@ Use one directory per tenant and per run.
   alone. A new cluster has none. If the backup already holds the newer schema,
   the [release floor check](production.md#install-order) still refuses an older
   release there, and the next migration run records the floor again. If the
-  backup is older than that schema, nothing refuses an older release. Keep the
-  recorded value next to the backup (it prints nothing when none is recorded):
+  backup is older than that schema, nothing refuses an older release.
+
+  A deployment with unified accounts also has `identityAuthority`,
+  `deploymentId` and `identityReceiptId` in it. Without them control-api closes
+  administration on the restored database. So keep all keys of the ConfigMap
+  next to the backup. The second command names the keys that the first one
+  saved. Without a ConfigMap the file is empty and no key is named. If `kubectl`
+  fails, no file is written: run the command again.
 
   ```bash
-  kubectl --context <kube-context> -n control-plane get configmap control-api-release-floor \
-    --ignore-not-found -o jsonpath='{.data.requiredCapabilities}'
+  FLOOR=$(kubectl --context <kube-context> -n control-plane get configmap control-api-release-floor \
+    --ignore-not-found -o json) &&
+    printf '%s' "$FLOOR" |
+    jq -c '{apiVersion, kind, metadata: (.metadata | {name, namespace}), data}' \
+      >"$BACKUP/release-floor.json"
+  jq -r '.data // {} | keys[]' "$BACKUP/release-floor.json"
   ```
 
-  If it printed a value, create the floor in the new cluster before the first
-  deploy. An empty value would refuse every release:
+  If the second command named a key, create the floor in the new cluster before
+  the first deploy. With an empty file there is nothing to create:
 
   ```bash
-  kubectl --context <new-context> -n control-plane create configmap control-api-release-floor \
-    --from-literal=requiredCapabilities=<recorded value>
+  kubectl --context <new-context> create -f "$BACKUP/release-floor.json"
   ```
+
+  With `identityAuthority` recorded, the migration script refuses an empty
+  database (`authority_unverifiable`), so restore the database before you run it.
 
 - **File system volumes**: agent workspaces, Global File System content and
   workflow output.
@@ -127,17 +141,25 @@ owner of the deployment decides and records the actual values.
 > a place of its own, and step 2 also with a claim that was being deleted, with a claim
 > that was gone, and on storage that gives the old directory again. **Not rehearsed:**
 > the storage of a cloud provider, an external database, bash 3.2 on a cluster, a backup
-> that is older than the release that is deployed, and the present form of steps 3 and 6,
-> which changed after the rehearsal and have run only against a test database. Treat the
-> steps as a plan there until a restore drill confirms them.
+> that is older than the release that is deployed, the present form of step 3, and the
+> script that stops the services, makes the database safe and starts them again (steps 1
+> and 4 to 7). It has run only with stand-ins for a cluster. Treat the steps as a plan
+> there until a restore drill confirms them.
 
 A restore returns the database to the moment of the backup:
 
-- Members removed, passwords changed and sessions revoked **after** the backup
-  are valid again. Keep a list of them and repeat them before you open access.
+- Members removed and passwords changed **after** the backup are valid again. Keep a
+  list of them and repeat them before you open access. A command after step 4 ends all
+  sessions, open invitations and workflow runs.
 - Global File System metadata is then older than the files on the volumes. Files
   written after the backup are not listed, and removed ones can reappear in
   listings without their content.
+- With unified accounts, a backup from before the
+  [first setup](production.md#first-setup-with-unified-accounts) opens the setup again,
+  and whoever comes first becomes the administrator. Do the setup again before you open
+  access.
+- A backup from before the [switch to unified accounts](unified-accounts.md) brings the old
+  administrator accounts back.
 
 This covers the `control-plane` namespace only. Restore into a **new, empty
 volume**. Verify the backup first. A restored backup does not lower the
@@ -178,42 +200,18 @@ volume](#go-back-to-the-old-volume).
    }
    ```
 
-   Write down the replica counts that these two commands show: later steps need
-   them.
+   Then stop everything that uses the database. The script writes down in the cluster how
+   many replicas each service had and when it was stopped, because the later steps need
+   both:
 
    ```bash
-   kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
-     get deployment host-context-controller control-api workflow-recipes trace-maintenance-worker
-   kubectl --context "${KCTX:?set it as in step 1}" -n gfs get deployment gfsc-writer gfsc-reader
+   deploy/scripts/run-control-api-owner-command.sh \
+     --context "${KCTX:?set it as in step 1}" --command stop
    ```
 
-   Then stop everything that uses the database. The host-context-controller goes
-   first, and the block waits until it is gone, because it can start the GFS
-   controllers again:
-
-   ```bash
-   {
-     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
-     STOPPED=no
-     kubectl --context "$KCTX" -n "$NS" scale --replicas=0 deployment/host-context-controller && {
-       kubectl --context "$KCTX" -n "$NS" wait --for=delete pod -l app=host-context-controller --timeout=180s
-       PODS=$(kubectl --context "$KCTX" -n "$NS" get pods -l app=host-context-controller -o name) &&
-         [ -z "$PODS" ] &&
-         kubectl --context "$KCTX" -n "$NS" scale --replicas=0 \
-           deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker &&
-         STOPPED=yes
-     }
-     [ "$STOPPED" = yes ] && echo "OK: the services are at 0." || echo "STOP: see the errors above."
-   }
-   ```
-
-   After `STOP`, repair what the errors name and run the block again. After `OK`,
-   if you use the Global File System, stop its controllers too:
-
-   ```bash
-   kubectl --context "${KCTX:?set it as in step 1}" -n gfs scale --replicas=0 \
-     deployment/gfsc-writer deployment/gfsc-reader
-   ```
+   Go on when it says `Everything that uses the database is stopped`. After an error,
+   repair what it names and run it again. If somebody has stopped control-api before, only
+   they know the replica counts: the script then says how to name them.
 
 2. Give `control-postgres` an empty volume and keep the old one. `Retain` keeps the
    old disk when its claim goes. Set it first, while Postgres still runs: a claim
@@ -391,9 +389,7 @@ volume](#go-back-to-the-old-volume).
    ```
 
    After `STOP`, repair what the errors name and run it again. After `OK`, start the
-   platform again with steps 5 to 7. In step 6 leave out the blocks before the controllers
-   are scaled up, because the old database still has the passwords of both roles, and in
-   step 7 there is nothing to repeat.
+   platform again with step 6 of [Go back to the old volume](#go-back-to-the-old-volume).
 
    **On a local cluster only**, you can still restore on such storage, with a volume that
    you create by hand. Give it a `hostPath` in a new, empty directory that the node keeps
@@ -530,26 +526,24 @@ volume](#go-back-to-the-old-volume).
    `Runtime role Secrets must contain connection-string`, is not an error: step 5 takes
    care of that.
 
+   **Now make the database safe**, while everything is still stopped: do step 1 of
+   [After a restore](control-database-daily-backup.md#after-a-restore). Everything that
+   ended after the backup is open again until then. The script then says when
+   control-api may start.
+
 5. Set the role passwords again from the existing Secrets with
-   [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh),
-   then start control-api and wait until it is ready.
+   [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh):
 
    ```bash
    CONTEXT="${KCTX:?set it as in step 1}" ALLOWED_CONTEXTS="$KCTX" \
-     deploy/scripts/provision-control-api-runtime-roles.sh &&
-     kubectl --context "$KCTX" -n "${NS:?set it as in step 1}" \
-       scale --replicas='<count>' deployment/control-api &&
-     kubectl --context "$KCTX" -n "$NS" rollout status deployment/control-api --timeout=180s
+     deploy/scripts/provision-control-api-runtime-roles.sh
    ```
 
-6. If you use the Global File System, let
-   [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore the
-   login of its two roles from the existing Secrets. It tests the login from the
-   control-api pod, so step 5 comes first. See
-   [GFS credential lifecycle](gfs-permission-store.md).
+   **Only if you use the Global File System**, prepare the login of its two roles too. Step
+   6 gives it back.
 
-   Mark both roles `NOLOGIN`. The script gives a login back only while the Secret of the
-   role says `ready`, so the block looks at both first:
+   Mark both roles `NOLOGIN`. The script of step 6 gives a login back only while the Secret
+   of the role says `ready`, so the block looks at both first:
 
    ```bash
    {
@@ -563,12 +557,12 @@ volume](#go-back-to-the-old-volume).
    }
    ```
 
-   After `OK`, go on with the controllers. After `STOP` with an error, repair what it
+   After `OK`, go on with `start` below. After `STOP` with an error, repair what it
    names and run the block again. After `STOP` without an error, a Secret is not `ready`:
    an earlier run of the script was interrupted, for example in a restore before this
    one, and nothing was changed. Give both roles the password that their Secret has
    instead. The `SET` in this block keeps the passwords out of the server log when a
-   statement fails. The script then goes on from there:
+   statement fails. The script of step 6 then goes on from there:
 
    ```bash
    {
@@ -586,15 +580,28 @@ volume](#go-back-to-the-old-volume).
    }
    ```
 
-   After `OK`, **scale both controllers back up**. The script needs a pod of each. Do not
-   wait for them to become ready: they cannot until their login is restored.
+   After `OK`, go on with `start`.
+
+   **Start the services**, in a terminal that stays open:
 
    ```bash
-   kubectl --context "${KCTX:?set it as in step 1}" -n gfs scale --replicas='<count>' deployment/gfsc-writer &&
-     kubectl --context "$KCTX" -n gfs scale --replicas='<count>' deployment/gfsc-reader
+   deploy/scripts/run-control-api-owner-command.sh \
+     --context "${KCTX:?set it as in step 1}" --command start
    ```
 
-   Then run the script for both roles:
+   It starts control-api not sooner than one hour and five minutes after the stop, or tokens
+   from before are exchanged for new ones: [how long, and
+   why](control-database-daily-backup.md#after-a-restore). Before that it only says when the
+   time is over. Then it asks whether every way in is still closed, and starts control-api.
+   It asks once for step 6, if you use the Global File System, and once for step 7. When it
+   ends before the last step, run it again.
+
+6. Only when `start` asks for it: let
+   [`provision-gfs-db.sh`](../../deploy/scripts/provision-gfs-db.sh) restore the login of
+   the two roles of the Global File System from the existing Secrets, in another terminal.
+   It tests the login from the control-api pod, and it needs a pod of each controller, so
+   `start` has started them before it asks. They become ready only now. See [GFS credential
+   lifecycle](gfs-permission-store.md).
 
    ```bash
    GFS_RESTORE_ACTIVE_NOLOGIN=true GFS_RECOVER_ABANDONED_STATE=true \
@@ -607,20 +614,28 @@ volume](#go-back-to-the-old-volume).
    example because a rollout took too long, repair what it names and run **only this last
    block** again. It goes on with the rollout that was interrupted. If it says
    `authentication rejected`, the roles do not have the passwords of the Secrets: run the
-   block that gives them these passwords, then this one again.
+   block of step 5 that gives them these passwords, then this one again. Then answer `yes`.
 
-7. Start `workflow-recipes` and `trace-maintenance-worker` with their earlier
-   replica counts, then the host-context-controller.
+7. When `start` asks for it, check that you can sign in, and do steps 2 to 4 of
+   [After a restore](control-database-daily-backup.md#after-a-restore) now. Workflow runs
+   start again with `workflow-recipes`, and must not have rights that were taken away
+   after the backup. Until you open access, this is a way to Control UI, in another
+   terminal:
 
    ```bash
    kubectl --context "${KCTX:?set it as in step 1}" -n "${NS:?set it as in step 1}" \
-     scale --replicas='<count>' deployment/workflow-recipes &&
-     kubectl --context "$KCTX" -n "$NS" scale --replicas='<count>' deployment/trace-maintenance-worker &&
-     kubectl --context "$KCTX" -n "$NS" scale --replicas='<count>' deployment/host-context-controller
+     port-forward --address 127.0.0.1 service/control-ui 13080:3000
    ```
 
-   Check that you can sign in, repeat the removals, password changes and revocations
-   made after the backup, and only then open access and turn automatic deploys on again.
+   Go on only after it prints `Forwarding from 127.0.0.1:13080`: otherwise another program
+   may have this port, and would get your password. Open that address in a browser.
+
+   Then answer `yes`. The script starts the other services with their earlier replica
+   counts, the host-context-controller last. At its end it shows a command that deletes the
+   `mcp-host` pods of recipes: run it. These pods have lost their access and still look
+   healthy, and `workflow-recipes` makes new ones.
+
+   Only then open access and turn automatic deploys on again.
    When the restore is confirmed, [delete the old volume](#delete-a-kept-volume).
 
 ### Go back to the old volume
@@ -632,8 +647,8 @@ Use this when the restore cannot be finished. It puts Postgres back on the volum
 from before the restore. The new volume is kept too: what was written after the
 restore is only there.
 
-1. If you have started a service since, stop everything again with the last two
-   blocks of step 1. This lists the volumes of the claim and changes nothing:
+1. If you have started a service since, stop everything again with the last block of
+   step 1. This lists the volumes of the claim and changes nothing:
 
    ```bash
    kubectl --context "${KCTX:?set it as in step 1}" get pv --sort-by=.metadata.creationTimestamp \
@@ -752,11 +767,40 @@ restore is only there.
    it is the same, run the command once more. If it shows the same again, the database is
    broken: begin step 2 of the restore again. All volumes are kept.
 
-6. Start the platform with [steps 5 to 7 of the restore](#restore-for-real). In step 6
-   leave out the blocks before the controllers are scaled up: the old database still has
-   the passwords of both roles, and a login that you take away here cannot be given back
-   while a Secret is not `ready`. In step 7 there is nothing to repeat, because the old
-   database still has every change. The volume that is left over is now the new one.
+6. Start the platform with the old database:
+
+   ```bash
+   deploy/scripts/run-control-api-owner-command.sh \
+     --context "${KCTX:?set it as in step 1}" --command start --old-database
+   ```
+
+   It does not wait and ends nothing, because the old database still has every change.
+   - If control-api does not become ready, run the first block of step 5 of the restore, and
+     then this one again.
+   - If it says that the release floor names no deployment, the restore has taken the id of
+     the installation out of it. Name the id, and the script writes it back before it starts
+     anything. This ends nothing either:
+
+     ```bash
+     DEPLOYMENT='<id of the installation>'
+     ```
+
+     ```bash
+     deploy/scripts/run-control-api-owner-command.sh \
+       --context "${KCTX:?set it as in step 1}" --command start --old-database \
+       --deployment "${DEPLOYMENT:?}"
+     ```
+
+     `prepare-reactivation` has shown this id in the restore. It is also the `deploymentId`
+     in the `release-floor.json` that you [keep next to a
+     backup](#what-the-backup-does-not-cover). Do not copy the one that the script now shows
+     for the database: only an id from another place proves that this is not the database of
+     another installation.
+
+   - If you use the Global File System, and the restore had come as far as step 6, run the
+     block of step 6 afterwards: the Secrets may have newer passwords than the old database.
+
+   The volume that is left over is now the new one.
 
 ### Delete a kept volume
 

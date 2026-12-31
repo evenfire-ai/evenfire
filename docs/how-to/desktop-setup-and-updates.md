@@ -28,7 +28,9 @@ explicit **Reactivate Desktop GFS operator access** action that creates a new
 generation from retained history; it never restores a revoked row in place.
 Retiring the linked Control Admin revokes the active generation before the
 admin is disabled. Invitations and ordinary member provisioning do not create,
-repair, or reassign this link.
+repair, or reassign this link. With [unified accounts](../deploy/unified-accounts.md)
+the first administrator is one account, which this setting links to itself, and signs
+in to the Desktop App and to Control UI with the same address and password.
 
 ## The environment model
 

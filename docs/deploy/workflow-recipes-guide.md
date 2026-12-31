@@ -62,7 +62,8 @@ Operator (admin)
 | `POST`   | `/api/v1/admin/recipes/validate`     | Validate without deploying |
 | `GET`    | `/api/v1/admin/recipes/:name/status` | Deployment status          |
 
-All routes require authentication. `POST /api/v1/admin/auth/login` (username/password)
+All routes require authentication. `POST /api/v1/admin/auth/login` (username/password;
+with [unified accounts](unified-accounts.md) the e-mail address goes into `username`)
 does **not** return a token in the response body — it sets an HttpOnly session cookie
 (`control_ui_admin_session`) and responds with `{ "me": { ... } }`. The admin gate
 (`requireAuthForControlUI`) reads the session **only** from that cookie and ignores the
@@ -250,6 +251,7 @@ make minikube-pf-all          # all port-forwards
 
 ```bash
 # Login stores the HttpOnly session cookie in a cookie jar.
+# With unified accounts, "username" takes the e-mail address of the administrator.
 curl -s -c /tmp/clerum-admin.jar -X POST http://localhost:8090/api/v1/admin/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"<password>"}' | jq .
@@ -458,7 +460,7 @@ npx playwright test control-ui/recipes.spec.ts --reporter=line
 
 Once fixed, `global-setup.ts` is meant to perform the admin login itself
 (`TEST_ADMIN_USERNAME` / `TEST_ADMIN_PASSWORD`, defaulting to the minikube
-bootstrap admin) — no admin token is passed on the command line.
+bootstrap admin; with unified accounts `ADMIN_EMAIL` instead of the username) — no admin token is passed on the command line.
 
 **Test groups as written in the spec file** (none of them currently execute) (`tests/e2e/playwright/control-ui/recipes.spec.ts`, 24 tests in 4
 `describe` blocks):

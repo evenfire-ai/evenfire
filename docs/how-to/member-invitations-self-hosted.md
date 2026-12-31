@@ -87,7 +87,9 @@ hub as well.
 The hub binds each credential to exactly one domain and refuses to send an
 invitation whose link points anywhere else. Member invitations link to your
 Profile UI; admin invitations, email confirmations, and admin password resets
-link to your Control UI — so when those are different hostnames, control-api
+link to your Control UI. With [unified accounts](../deploy/unified-accounts.md) an
+administrator gets the password reset of a member, which links to Profile UI, and the
+mail about admin access links to Control UI. When those are different hostnames, control-api
 holds one credential for each and signs every request with the credential
 matching that request's destination. This is also *why* both base URLs must
 be real, publicly resolvable domains: the domain is what the credential is
@@ -122,6 +124,8 @@ running:
 |---|---|---|
 | Invitations return `503 member_registration_unavailable` | The hub is unreachable, or enrollment hasn't succeeded yet | Check egress to `registration.evenfire.ai`. Nothing to restart — control-api retries on the next invitation. |
 | Invitations return `503 member_registration_misconfigured`; the boot log says "requires a real, publicly resolvable domain" | A UI base URL points at `localhost`, an IP literal, or a single-word hostname | Set the two UI base URLs to real domains. |
+| The mail to a member who became an administrator returns `503 member_registration_misconfigured` | `CONTROL_API_CONTROL_UI_BASE_URL` contains `?` or `#` | Set it to the plain address of Control UI. |
+| The same mail returns `501 onboarding_email_not_supported` | The member-registration service is older than this mail | Update the service. The person is an administrator all the same. |
 | control-api refuses to start, naming `CONTROL_API_MEMBER_REGISTRATION_HMAC_KID` / `…_TENANT_ID` | Leftover remote-mode identity from a previous setup | Remove those two variables — hosted mode manages its own identity. |
 | Boot log warns `CONTROL_API_MEMBER_REGISTRATION_HMAC_SECRET is set but IGNORED` | The standard deploy injects this legacy value | Nothing — harmless by design. |
 

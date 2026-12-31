@@ -359,6 +359,9 @@ Algorithm:
      module-level and a cold start can pin a null org, `registryClient.ts`), then
      `org_unresolved` (409). The two sibling self-service routes already do this forced
      refresh; this one must match.
+   - The registry names another client than the connection does →
+     `registry_connection_changed` (409). It happens when another replica has connected
+     again. The next pass reads both anew, so it is enough to try again.
 3. **Read + classify.** `getSecret` re-throws 404 (`secretService.ts:25-31`), so:
    - `404` → **absent** → go to step 4.
    - any other status (esp. **403**) → **abort before minting**.
@@ -410,6 +413,7 @@ else is 500. The mint carries a bounded timeout — `authedFetch` only bounds GE
 | `metadata.name`             | `evenfire-registry-pull`                                                                                                                                                                                                                                                                 | `EVENFIRE_REGISTRY_PULL_SECRET_NAME` (`registryImagePullSecret.ts:15`) |
 | `metadata.namespace`        | **`targetNs`** = the McpServer's own namespace — must co-locate with the pod, since `imagePullSecrets` are namespace-local. Provisioning **refuses** any `targetNs` other than `config.mcpServersNamespace` (§7.1 step 2), so a `body.namespace` override cannot redirect the credential | `registry.ts:1011`, `reconciler.ts:946-948`                            |
 | `metadata.labels`           | `clerum.io/managed-by: control-api` (provenance label — the ownership marker)                                                                                                                                                                                                            | precedent `registry.ts:1206-1209`, `workflow-recipes secretFactory`    |
+| `metadata.annotations`      | `clerum.io/pull-key-fingerprint` and `clerum.io/pull-key-deployment-id` (§7.6). Only on copies that control-api writes                                                                                                                                                                   | `registryPullSecretService.ts`                                         |
 | `type`                      | `kubernetes.io/dockerconfigjson`                                                                                                                                                                                                                                                         | kubelet contract                                                       |
 | `data['.dockerconfigjson']` | base64 payload **verbatim** (do not double-encode; use `data`, not `stringData`)                                                                                                                                                                                                         | `secretService.ts:44`; `secrets.ts:110-121`                            |
 
@@ -491,8 +495,9 @@ Two independent guarantees, both required:
 
 Because the pull-only mint is **rotate-on-call**, a blind re-mint would orphan the
 working on-cluster key — so read-before-mint (§7.1 step 2) is the load-bearing
-idempotency guarantee: control-api mints only when the Secret is absent or broken, and
-never for an `'exists-ours'`/`'exists-foreign'` hit.
+idempotency guarantee: control-api mints only when the Secret is absent or broken, or was
+made with another connection (§7.6), and never for an `'exists-ours'`/`'exists-foreign'`
+hit.
 
 Leaving a foreign Secret unwritten is **not** on its own sufficient, because the key is
 per-org: a mint for any _other_ namespace revokes the foreign copy's credential too, with
@@ -521,7 +526,39 @@ enforces between operator and tenant, applied within a single cluster.
   Posture in one line: _control-api owns rotation for Secrets it owns and never touches a
   foreign Secret._
 
-  **Not shipped (accepted gap):** there is no reactive trigger on an observed
+- **Connecting again.** A key belongs to the connection it was made with. Every copy
+  names the deployment of that connection in the annotation
+  `clerum.io/pull-key-deployment-id`, which is no secret. A copy of ours that names
+  another deployment than the current one is replaced in the next pass, which is the next
+  install or the periodic one: one mint, then an update in place, so no namespace is
+  without a Secret in between. It compares the deployment and not the organization,
+  because an organization name that the registry has freed can come back with another
+  connection. The mint ends only the previous key of the _new_ organization. The earlier
+  key works until the registry ends it.
+  - While there is no connection, a pass changes and deletes nothing. What is installed
+    goes on pulling with the earlier key.
+  - The new key opens the images of the new organization, images granted to it, and
+    public ones. Private images of the earlier organization can no longer be pulled.
+  - A copy of ours without the annotation was written by an earlier release. An update
+    makes no new key for it, because a mint also ends the key in every copy that somebody
+    made by hand. If its `creationTimestamp` is later than `created_at` of the
+    connection, its key was made with this connection, and it only gets the annotation.
+    If it is earlier, or less than five minutes later, the times do not tell: earlier
+    releases also wrote new keys into Secrets that were there, and the two times are of
+    two clocks. control-api then asks the registry with the key itself
+    (`GET /api/v1/whoami`), which makes no key and ends none. A key of the current
+    organization stays, any other one is replaced. Without an answer the pass fails and
+    changes nothing.
+  - A copy made by hand keeps the key that it has. After connecting again, whoever made
+    it has to renew it by hand.
+  - A foreign copy is never written. A usable one still forbids the mint (§7.4), so a
+    copy that is out of date then fails the install with
+    `foreign_secret_would_be_revoked`.
+  - The service logs `registry_pull_secret_of_earlier_connection` when it finds such a
+    copy. If the mint fails, the copies stay as they are, the install fails, and the
+    periodic pass logs a warning and tries again.
+
+- **Accepted gap.** There is no reactive trigger on an observed
   `401`/`ImagePullBackOff`, and no admin "re-provision" action. A key revoked
   **out-of-band** is therefore not self-healed — the stored blob still decodes and still
   matches the host, so it reads as healthy. Today's remedy is to delete the Secret and
@@ -758,7 +795,7 @@ path and reads as `'exists-foreign'` if the mode ever flips.
 
 | #   | Risk                                                                                                                                                          | Mitigation                                                                                                                                                                                                                            |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| R1  | Rotate-on-call mint orphans a working on-cluster key (blind re-mint).                                                                                         | Read-before-mint is mandatory — mint only when the Secret is absent/broken (§7.1); in-process serialization on the Secret name.                                                                                                       |
+| R1  | Rotate-on-call mint orphans a working on-cluster key (blind re-mint).                                                                                         | Read-before-mint is mandatory — mint only when the Secret is absent, broken or of another connection (§7.1, §7.6); in-process serialization on the Secret name.                                                                       |
 | R2  | Clobbering an operator/MCC Secret.                                                                                                                            | Mode gate + `managed-by` ownership read; foreign Secrets are never written (§7.4); unlabeled-⇒-foreign invariant noted (§7.2).                                                                                                        |
 | R3  | Pull Secret in the wrong namespace → ref silently unresolved (`imagePullSecrets` are namespace-local).                                                        | Provision into `targetNs` so it co-locates with the pod, and **refuse** any `targetNs` other than `config.mcpServersNamespace` (§7.1 step 2); a `403` read aborts before minting as a second line of defence.                         |
 | R4  | Self-hosted registry identity / org mapping not yet established (no claimed client, `orgName` null).                                                          | **Throws** `registry_not_connected` / `org_unresolved` (409) rather than skipping, so the install fails instead of attaching an unresolvable ref; a cached null org is retried once with `{force:true}` before failing (§7.1 step 2). |

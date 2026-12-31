@@ -1,6 +1,7 @@
 # Identity migration: evidence and attestation
 
-Administrators and members become one kind of account. Before that, an
+Administrators and members become one kind of account with the
+[switch to unified accounts](unified-accounts.md). Before that, an
 administrator attests that the installation is ready, and Control API says in a
 **manifest** what is still missing. Nothing in this guide changes an account, a
 sign-in or a permission.
@@ -15,12 +16,13 @@ self-hosted one that was connected in Control UI, and a managed one that gets it
 connection from the configuration. Control API decides whether it applies, and the
 evidence cannot say that it does not.
 
-- **With a connection to a Registry** you cannot finish the migration without the
-  evidence of the Registry operator. Nothing replaces it.
-- **Without a connection,** if there never was one, you state `neverConnected`
-  instead: see [What the result means](#what-the-result-means). Run the blocks in
-  [Who does what](#who-does-what), which define `identity` and the names that the
-  later commands use, and go on with [step 4](#4-attest).
+**Disconnect before the switch to unified accounts, and connect again afterwards.** The
+switch is not made while there is a connection, so for it you need no evidence: do
+[The plugin registry](unified-accounts.md#the-plugin-registry). An installation without a
+connection needs a statement instead: see
+[What the result means](#what-the-result-means). Run the
+blocks in [Who does what](#who-does-what), which define `identity` and the names that
+the later commands use, and go on with [step 4](#4-attest).
 
 **The evidence never closes the question of Registry access.** Whatever the
 result is, this procedure ends no access to the Registry. In the terms of the
@@ -323,13 +325,13 @@ cat "$WORK/corroboration.json"
 
 If the file is empty, the reason is on the screen:
 
-| Code                                    | What to do                                                                                                                                                                             |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `not_self_hosted`                       | There is no connection, or the configuration holds the key. Follow [Managed](#managed), or go to step 4                                                                                |
-| `registry_url_not_configured`           | Set `CLERUM_REGISTRY_URL` for Control API again                                                                                                                                        |
-| `registry_signing_material_unavailable` | Control API cannot read or use the key of the connection. After a change of its encryption key, set the earlier one again. Otherwise [connect again](../how-to/connect-to-registry.md) |
-| `registry_status_unavailable`           | The Registry gave no usable answer. Repeat it. If it stays, look for `identity_migration_registry_status_failed` in the log of Control API, which names the reason                     |
-| Every other code                        | See [Exit codes and refusals](#exit-codes-and-refusals)                                                                                                                                |
+| Code                                    | What to do                                                                                                                                                                                                                                                                                                  |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `not_self_hosted`                       | There is no connection, or the configuration holds the key. Follow [Managed](#managed), or go to step 4                                                                                                                                                                                                     |
+| `registry_url_not_configured`           | Set `CLERUM_REGISTRY_URL` for Control API again                                                                                                                                                                                                                                                             |
+| `registry_signing_material_unavailable` | Control API cannot read or use the key of the connection. After a change of its encryption key, set the earlier one again. Otherwise end the connection with **Start over** in Control UI under **Marketplace → Connect**, which deletes it for good, and [connect again](../how-to/connect-to-registry.md) |
+| `registry_status_unavailable`           | The Registry gave no usable answer. Repeat it. If it stays, look for `identity_migration_registry_status_failed` in the log of Control API, which names the reason                                                                                                                                          |
+| Every other code                        | See [Exit codes and refusals](#exit-codes-and-refusals)                                                                                                                                                                                                                                                     |
 
 `designatedSub` is `null` here, because the status does not name the designated
 administrator. For a self-hosted deployment it is taken from the evidence alone.
@@ -359,10 +361,10 @@ plan changes afterwards, it no longer counts, and a new one is needed. Without a
 change it counts for 15 minutes. So settle the administrators first, then look up
 the facts, and get the evidence from the Registry (steps 1 to 3) last.
 
-Keep the file with the facts, `facts.json`, outside of `$WORK`. The later switch
-needs an attestation that is not older than 15 minutes, so you attest again right
-before it: read the manifest, check that the facts are still true, ask for the
-evidence again and send it.
+Keep the file with the facts, `facts.json`, outside of `$WORK`. The
+[switch](unified-accounts.md) needs an attestation that is not older than 15 minutes, so
+its script sends `attestation.json` again. Before you start it, check that the facts are
+still true, and build the file again if an account or a plan has changed.
 
 **A new shell does not know the names of this guide.** Run the blocks of
 [Who does what](#who-does-what) again, and with a connection to the Registry also
@@ -484,7 +486,7 @@ administrator, so write no credential into it.
 | `oidcCallback`              | A member signed in through the OIDC provider, like `watchAndFeed`. Not applicable only if members cannot sign in through one: with `CONTROL_API_OIDC_MEMBER_SIGN_IN` set, a reason keeps the manifest blocked. If nobody can sign in through it, repair its settings, or unset that switch if members no longer use it                 |
 | `managedServiceVersion`     | `{"version": "<version>"}` of the managed service. Not applicable for a self-hosted installation                                                                                                                                                                                                                                       |
 | `memberRegistrationVersion` | `{"version": "<version>"}` of the service that registers members. Not applicable if none is used                                                                                                                                                                                                                                       |
-| `registry`                  | The evidence of steps 1 to 3, or `{"neverConnected": "<reason>"}`                                                                                                                                                                                                                                                                      |
+| `registry`                  | The evidence of steps 1 to 3, or `{"neverConnected": "<reason>"}`, or `{"disconnected": "<reason>"}`                                                                                                                                                                                                                                   |
 
 These commands show the images and the release floor:
 
@@ -650,9 +652,10 @@ Then write the facts into the file `facts.json` in the same directory:
 }
 ```
 
-**With a connection to the Registry,** get the evidence now (steps 1 to 3) and add
-it. The administrator who attests has the Registry operator show them the entry in
-the access log:
+**With a connection to the Registry,** and not for the switch, which needs an installation
+that is [disconnected](unified-accounts.md#the-plugin-registry): get the evidence now
+(steps 1 to 3) and add it. The administrator who attests has the Registry operator show
+them the entry in the access log:
 
 ```bash
 jq -c .accessReference "$WORK/transcript.json"
@@ -677,19 +680,33 @@ jq --slurpfile manifest "$WORK/manifest.json" --slurpfile transcript "$WORK/tran
   }' "$WORK/facts.json" >"$WORK/attestation.json"
 ```
 
-**Without a connection, now and at any time before,** write the reason into a file.
-Every character may be in it, also an apostrophe:
+**Without a connection now,** say which of the two is true. It was
+never connected to a Registry:
+
+```bash
+STATEMENT=neverConnected
+```
+
+Or it was connected once, and is not any more:
+
+```bash
+STATEMENT=disconnected
+```
+
+Write the reason into a file, and for `disconnected` also since when. Every character may
+be in it, also an apostrophe:
 
 ```bash
 cat >"$WORK/reason.txt" <<'TEXT'
-<why it was never connected>
+<why it was never connected, or why and when it was disconnected>
 TEXT
 ```
 
 ```bash
-jq --slurpfile manifest "$WORK/manifest.json" --rawfile reason "$WORK/reason.txt" '. + {
+jq --slurpfile manifest "$WORK/manifest.json" --rawfile reason "$WORK/reason.txt" \
+  --arg statement "${STATEMENT:?}" '. + {
     observedDigest: $manifest[0].digest,
-    registry: { neverConnected: $reason }
+    registry: { ($statement): $reason }
   }' "$WORK/facts.json" >"$WORK/attestation.json"
 ```
 
@@ -723,14 +740,14 @@ the evidence from the Registry again first (steps 1 to 3).
 | 4             | Nobody knows whether it was recorded, or it was recorded and the answer could not be printed. Run the same command with the same file and with the key that the client shows. It is recorded once only                                              |
 | 129, 130, 143 | You stopped it. If the client shows a key, the same applies as for 4                                                                                                                                                                                |
 
-| Code when attesting                                                       | What to do                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `invalid_attestation`                                                     | The named field is missing, has another form, or has a character or a word that is not allowed. Correct it in `facts.json`, and build `attestation.json` again                                                                                                                                                                                                                |
+| Code when attesting                                                       | What to do                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `invalid_attestation`                                                     | The named field is missing, has another form, or has a character or a word that is not allowed. Correct it in `facts.json`, and build `attestation.json` again                                                                                                                                                                                                                           |
 | `invalid_attestation` with a field that begins with `registry.transcript` | The evidence has a form that Control API does not take. Do not edit it. `signingKeyIds` or `subjects`: there may be too many, see [When repeating does not help](#when-repeating-does-not-help). Every other field: tell the Registry operator which one it is, and ask for new evidence as in [step 2](#2-ask-for-the-evidence). With `registry.corroboration` repeat step 3 |
-| `observation_stale`                                                       | An account or a plan has changed since you read the manifest. Start [Write and send it](#write-and-send-it) again                                                                                                                                                                                                                                                             |
-| `registry_evidence_unverified`                                            | The evidence does not count. See the cause in [What the result means](#what-the-result-means)                                                                                                                                                                                                                                                                                 |
-| `registry_connected`                                                      | It says "never connected", but there is a connection. Get the evidence: start at [step 1](#1-read-the-administrators)                                                                                                                                                                                                                                                         |
-| `registry_not_connected`                                                  | It has evidence, but there is no connection now. If there was one before, connect again, or see [What the result means](#what-the-result-means) if that is not possible. Otherwise state `neverConnected`                                                                                                                                                                     |
+| `observation_stale`                                                       | An account or a plan has changed since you read the manifest. Start [Write and send it](#write-and-send-it) again                                                                                                                                                                                                                                                                        |
+| `registry_evidence_unverified`                                            | The evidence does not count. See the cause in [What the result means](#what-the-result-means)                                                                                                                                                                                                                                                                                            |
+| `registry_connected`                                                      | It says `neverConnected` or `disconnected`, but there is a connection. [Disconnect](unified-accounts.md#disconnect) before the switch, and [connect again](unified-accounts.md#connect-again) afterwards                                                                                                                                                                                 |
+| `registry_not_connected`                                                  | It has evidence, but there is no connection now. State `disconnected` if there was one before, otherwise `neverConnected`                                                                                                                                                                                                                                                                |
 
 | Code of every command             | What to do                                                                                                                                                                                                                           |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -740,6 +757,7 @@ the evidence from the Registry again first (steps 1 to 3).
 | `too_many_requests`               | Wait for as long as the client says, or a few minutes if it says nothing. `plans` and `manifest` work together 30 times a minute for one administrator                                                                               |
 | `sign_in_failed`                  | Control API cannot sign anybody in at the moment. Look at its log                                                                                                                                                                    |
 | `no_session`, `unexpected_answer` | With HTTP 500 or higher, look at the log of Control API. Otherwise the answer does not come from it: `BASE_URL` has to end with `/control-api`, and no other sign-in page may be in front of it: see [Who does what](#who-does-what) |
+| `migration_closed`                | Member accounts administer this installation already. There is nothing left to prepare                                                                                                                                               |
 | `actor_not_current`               | The administrator was disabled, or the session has ended. Run it again as an active administrator                                                                                                                                    |
 | `schema_not_complete`             | See `SCHEMA_NOT_COMPLETE` below                                                                                                                                                                                                      |
 | `stored_plan_unreadable`          | A stored plan is damaged. Stop, and open an issue for Evenfire, with the code and without the contents of the row                                                                                                                    |
@@ -755,7 +773,8 @@ Registry 15 minutes after the evidence was taken, if that is earlier.
 
 `attestation.notApplicable` shows every field that has a reason in place of a fact,
 with the reason. `registry` is there too when the attestation says that the
-installation was never connected. Control API cannot check a reason, so the reasons
+installation was never connected, and `registry.disconnected` when it says that it was
+disconnected. Control API cannot check a reason, so the reasons
 are looked at again before the switch.
 
 `registryContainment` is always `OPEN`: see
@@ -766,15 +785,15 @@ the evidence: see [What the evidence contains](#what-the-evidence-contains).
 resets of administrators and members, changes of e-mail addresses and links of
 Desktop operators that the later switch will revoke. They block nothing.
 
-| Blocker                        | Cause                                                                                                                                                                       | What to do                                                                                                                           |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `SCHEMA_NOT_COMPLETE`          | `schemaShape` is `ABSENT` or `PARTIAL`: the [migration](releases-and-upgrades.md#identity-migration-schema) has not run. `RECORD_DRIFT`: its record and the tables disagree | Run the migration of this release. With `RECORD_DRIFT` do not repair tables by hand: restore a backup, or open an issue for Evenfire |
-| `NO_ADMINISTRATOR`             | No administrator is active                                                                                                                                                  | Activate one                                                                                                                         |
-| `NO_CURRENT_PLAN`              | There is no plan for this administrator, it is out of date, or it cannot be read                                                                                            | `identity classify`. If that answers `stored_plan_unreadable`, see [above](#exit-codes-and-refusals)                                 |
-| `NO_CURRENT_ATTESTATION`       | Nobody has attested, the attestation is older than 15 minutes, or something has changed since                                                                               | Attest again, without `--idempotency-key`: a repeated key shows the earlier receipt and makes nothing newer                          |
-| `ATTESTATION_INCOMPLETE`       | `attestation.openFields` names what is missing, failed, or not as the table above asks for                                                                                  | Settle it, and attest again. `registry`, although you stated `neverConnected`: see [What the result means](#what-the-result-means)   |
-| `REGISTRY_EVIDENCE_UNVERIFIED` | `registry.cause` says why, often `stale`                                                                                                                                    | See [What the result means](#what-the-result-means), and attest again with new evidence                                              |
-| Every other code               | It is about the member account of one administrator                                                                                                                         | See [Settle the administrators first](#settle-the-administrators-first)                                                              |
+| Blocker                        | Cause                                                                                                                                                                       | What to do                                                                                                                                           |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SCHEMA_NOT_COMPLETE`          | `schemaShape` is `ABSENT` or `PARTIAL`: the [migration](releases-and-upgrades.md#identity-migration-schema) has not run. `RECORD_DRIFT`: its record and the tables disagree | Run the migration of this release. With `RECORD_DRIFT` do not repair tables by hand: restore a backup, or open an issue for Evenfire                 |
+| `NO_ADMINISTRATOR`             | No administrator is active                                                                                                                                                  | Activate one                                                                                                                                         |
+| `NO_CURRENT_PLAN`              | There is no plan for this administrator, it is out of date, or it cannot be read                                                                                            | `identity classify`. If that answers `stored_plan_unreadable`, see [above](#exit-codes-and-refusals)                                                 |
+| `NO_CURRENT_ATTESTATION`       | Nobody has attested, the attestation is older than 15 minutes, or something has changed since                                                                               | Attest again, without `--idempotency-key`: a repeated key shows the earlier receipt and makes nothing newer                                          |
+| `ATTESTATION_INCOMPLETE`       | `attestation.openFields` names what is missing, failed, or not as the table above asks for                                                                                  | Settle it, and attest again. `registry`, although you stated `neverConnected` or `disconnected`: see [What the result means](#what-the-result-means) |
+| `REGISTRY_EVIDENCE_UNVERIFIED` | `registry.cause` says why, often `stale`                                                                                                                                    | See [What the result means](#what-the-result-means), and attest again with new evidence                                                              |
+| Every other code               | It is about the member account of one administrator                                                                                                                         | See [Settle the administrators first](#settle-the-administrators-first)                                                                              |
 
 ## What the evidence contains
 
@@ -819,19 +838,22 @@ The manifest has the result in the field `registry.trust`, and the cause in
 
 **`NOT_APPLICABLE` means that there is no connection now.** It does not say whether
 there was one before. The administrator who records the attestation therefore has
-to state in it that this installation was **never connected**, with a reason.
-Without the statement the migration stays blocked.
+to state in it which one is true, with a reason: this installation was **never
+connected**, or it was **disconnected**. Without the statement the migration stays
+blocked.
 
-If a connection was removed, that statement would be wrong. Then
-[connect again](../how-to/connect-to-registry.md) and ask for the evidence afterwards.
-Control API notices this if evidence was ever attested here: `registry` then stays in
-`attestation.openFields`, whatever reason is stated, until there is a connection and
-an attestation with evidence again. The accounts of the earlier connection appear
-there only as a number, in `accountsInOtherDeployments`.
+If a connection was removed, "never connected" would be wrong. Control API notices this if
+evidence was ever attested here: `registry` then stays in `attestation.openFields` until
+the attestation says `disconnected`. That counts only while there is no connection. If
+somebody connects again after the attestation, the migration is blocked again, and the
+switch is refused.
 
-If the Registry is gone, or refuses this deployment, there is no way yet, and the
-migration stays blocked. Open an issue for Evenfire. Put no key and no evidence into
-it.
+"Disconnected" ends no access in the Registry either. The earlier organization still
+exists there, with its keys and tokens. Tell the people who run the Registry, as
+[Connect again](unified-accounts.md#connect-again) says.
+
+If the Registry is gone, or refuses this deployment,
+[disconnect](unified-accounts.md#disconnect) and state that.
 
 **`CORROBORATED` does not mean that access is under control.** It means that the
 evidence covers every administrator, is recent and is about this deployment. That
@@ -867,7 +889,7 @@ last.
   - `rejected`: ask the Registry operator for the reason, and
     [connect again](../how-to/connect-to-registry.md).
   - `suspended`: ask the Registry operator whether the suspension can end. The migration
-    stays blocked as long as the deployment is suspended.
+    stays blocked as long as the deployment is suspended and connected.
 
   When the deployment is `approved`, start at step 1.
 

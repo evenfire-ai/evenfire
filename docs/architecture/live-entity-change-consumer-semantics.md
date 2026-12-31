@@ -24,6 +24,9 @@ which resources it shows, and main forwards keyed events to every window. The De
 describes the window's reaction to those events; the stream's transport rules (heartbeat watchdog,
 backoff, session guards) live in main's watch client.
 
+How fast both streams end when an administrator changes is in
+[Open streams when the administrator changes](gfs-desktop-operator-parity.md#open-streams-when-the-administrator-changes).
+
 | Input | Desktop (GFS watch) | Control UI (operator stream) | Required visible result |
 | --- | --- | --- | --- |
 | `heartbeat` | Main only: rearms the stream watchdog. Never reaches a window. | Update transport liveness only. | No query, list, selection, dialog, or preview mutation. |

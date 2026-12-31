@@ -38,7 +38,11 @@ bcrypt work: password verification, recovery hashing, accepted-invitation passwo
 setup, and authenticated password changes. Recovery and password-setting work bypass
 the anonymous 1-per-7.5-second start pace, so that rate limit does not cover aggregate
 bcrypt starts across these member-account flows. Control Admin credentials use a
-separate authentication subsystem outside this policy. Distributed sources can
+separate authentication subsystem outside this policy. With
+[unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema)
+administrators are members, so their sign-in to Control UI and the change of their
+password there are part of it. The current password that a member gives to change it in
+Profile UI then counts for the same failure state as well. Distributed sources can
 consume the public pace while staying below their individual source limits. Ordinary
 anonymous logins can consequently receive HTTP 429 during sustained pressure. This
 availability tradeoff is retained; the global starvation mechanism has not been
@@ -56,12 +60,36 @@ invitation or recovery session cookie it receives and answers with
 and a link to sign in. The person then authenticates through the ordinary login
 route; only that login issues a session.
 
+With [unified accounts](../deploy/releases-and-upgrades.md#unified-account-schema) a
+reset also belongs to one person and to the state of their account when they asked for
+it. It is stored with both, and compared when the link is redeemed. The link is no
+longer valid after any of these, also when the change is undone:
+
+- another password or another address of the person, also when only its capitals change
+- a sign-out everywhere
+- a promotion to administrator, or the end of it
+- the removal of the person
+
+It is never valid for somebody else who has the address later. A change that happens
+while the mail is on its way counts as well. The answer to the request is the same in
+all these cases, and so is the one to an address without an account. A reset that was
+asked for before accounts were unified names nobody, and is no longer valid either: the
+person asks for a new one. While the authority record cannot be verified, such a link
+answers 503 `authority_unavailable` with `Retry-After` and stays as it is. One that was
+asked for while the release floor had no identity keys names nobody either, and is
+refused in the same way.
+
 Recovery hashes use the existing durable `password_verification_work` singleton.
 Authenticated password changes and accepted-invitation password setup use that same
 owner. This keeps member-account bcrypt concurrency at one across service processes
 and fails closed when the owner is busy or database authority is unavailable. There
 is no recovery queue or second concurrent member-account bcrypt lane. A request may
 receive 429 while the owner is held; retry after its sanitized `Retry-After` interval.
+
+One command hashes a password outside this owner: the
+[recovery of an administrator](../deploy/production.md#when-no-administrator-can-sign-in).
+An owner that was left behind blocks every password sign-in, and the command has to work
+then too. Somebody starts it by hand, in a pod of its own, for one password.
 
 Password reset keeps the public success quota and legacy admission hold. The
 credential-generation fence clears failures, uncertainty and cooldown state for the
@@ -70,7 +98,9 @@ endpoint, reused after redemption, or used to create a session before the passwo
 transaction commits.
 
 Reset-link issuance retains the existing five-per-minute per-email limiter in
-Control API and the five-per-minute External REST limiter. Completing a link is
+Control API and the five-per-minute External REST limiter. With unified accounts,
+**Forgot password** in Control UI asks for the same reset, behind its own limits, and
+counts for the same per-email limiter. Completing a link is
 also source-limited at ten requests per minute and uses the one-time pending-link
 state plus the global durable bcrypt owner; the endpoint does not reserve the
 anonymous login pace.

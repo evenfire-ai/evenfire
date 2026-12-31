@@ -176,6 +176,7 @@ your own NetworkPolicy that allows your Prometheus to reach those ports.
 | `clerum_llm_catalog_prune_runs_total`                 | control-api | Catalog prune runs, by `outcome` (`completed`, `aborted` on a failed LIST/query or `prune_threw`, `skipped`) |
 | `clerum_llm_catalog_pruned_models_total`              | control-api | Stale catalog models nobody used that the catalog prune disabled                                             |
 | `clerum_llm_catalog_prune_run_record_failures_total`  | control-api | Prune runs whose row could not be written to `llm_catalog_prune_runs` (the run itself still counts above)  |
+| `clerum_admin_write_unchecked_total`                  | control-api | Successful administrator writes that did not check the administrator again right before their effect, by `effect` (`database`, `outside`, `both`). A defect of a route; the log line `admin_write_unchecked` names it |
 
 For guardrail behaviour, see [Configure guardrails](../how-to/configure-guardrails.md).
 
@@ -231,6 +232,7 @@ These signals exist in the code today. Thresholds are up to you.
 | mcp-host `/v1/runtime/health` returns `503`, or `mcp_host_runtime_auth_degraded` is `1` | The Host's runtime auth is degraded.                                                    |
 | `rate(clerum_llm_allowlist_configmap_write_failures_total[15m]) > 0`                    | Postgres and the delivered LLM allowlist ConfigMap have drifted.                        |
 | `increase(clerum_llm_allowlist_missing_total[15m]) > 0`                                 | mcp-host is running without the allowlist ConfigMap.                                    |
+| `increase(clerum_admin_write_unchecked_total[15m]) > 0`                                 | A route wrote without its last check, so a demoted administrator could still use it.    |
 | `clerum_mcp_host_guardrail_decisions_total{reason_code="hook_unavailable"}` increasing  | A guardrail hook is unreachable. With `failMode: closed`, users get refusals.           |
 | `increase(clerum_llm_fallback_total[15m]) > 0`                                          | Primary LLM calls are failing over.                                                     |
 

@@ -99,7 +99,7 @@ to it.)
 | `ARGS="--skip-build"`                                                   | off           | Re-deploys without acquiring images (~1 min). The overlay follows the mode recorded in `deploy/minikube/.image-manifest.json`, not `IMAGE_SOURCE`. It does not change the DB default: on an existing cluster pair it with `REUSE_DB=true` unless you want the DB rebuilt too.                               |
 | `REUSE_DB=true` or `ARGS="--keep-db"`                                   | off           | Keeps the existing `control-postgres-data` volume instead of rebuilding the DB.                                                                                                                                                                                                                             |
 | `ARGS="--reset-db"`                                                     | on            | Rebuilds the DB (already the default). On a cluster that already has the volume it also needs `CONTROL_DB_RESET_PVC_UID` (see below).                                                                                                                                                                       |
-| `ARGS="--defer-bootstrap-seed"` or `MINIKUBE_DEFER_BOOTSTRAP_SEED=true` | off           | Skips the admin/user seed so the first admin is created through the Control UI setup screen (`/api/v1/admin/auth/setup`). Requires `IMAGE_SOURCE=local` and the `minimal` seed profile; `ADMIN_PASSWORD` is then not needed.                                                                                |
+| `ARGS="--defer-bootstrap-seed"` or `MINIKUBE_DEFER_BOOTSTRAP_SEED=true` | off           | Skips the admin/user seed so the first admin is created with a request to `POST /api/v1/admin/auth/setup`. Control UI has a page for this only with unified accounts. Requires `IMAGE_SOURCE=local` and the `minimal` seed profile; `ADMIN_PASSWORD` is then not needed.                                    |
 | `ARGS="--force-keys"`                                                   | off           | Regenerates all JWT signing keys; invalidates existing tokens.                                                                                                                                                                                                                                              |
 | `MINIKUBE_MEMORY=<MB>`, `MINIKUBE_CPUS=<n>`                             | `10240`, `6`  | Size of the minikube VM when setup has to start it (`scripts/minikube/start.sh`).                                                                                                                                                                                                                           |
 
@@ -772,7 +772,7 @@ kubectl --context clerum-test -n control-plane get pvc control-postgres-data \
 
 # 2. Paste that UID as a literal value (or `none` if there is no PVC):
 CONTROL_DB_RESET_PVC_UID=<uid-from-previous-step> make minikube-db-reset
-# → Allows re-running the initial admin setup in Control UI
+# → Allows running the initial admin setup again (POST /api/v1/admin/auth/setup)
 ```
 
 Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.

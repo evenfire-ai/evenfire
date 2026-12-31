@@ -114,9 +114,11 @@ It seeds for you:
 
 - an agent: Host `chatllm` + an empty Context `context1` (no MCP servers —
   install connectors from the registry) + a CommunicationChannel
-- one account, using the `ADMIN_PASSWORD` you set in `.env`: username
+- one administrator, using the `ADMIN_PASSWORD` you set in `.env`: username
   **`admin`** for the Control UI and email **`admin@evenfire.local`** for the
-  Desktop App — the same account, and the sole Desktop App member. It is also
+  Desktop App. These are two accounts with the same password at first, because
+  this setup does not use [unified accounts](../deploy/unified-accounts.md). The
+  second one is the sole Desktop App member, and also
   the initial EvenDrive (GFS) operator. A default re-run of setup rebuilds
   the control database, so it seeds a fresh link. With `REUSE_DB=true` it
   keeps the database and never recreates a revoked operator link or adds a

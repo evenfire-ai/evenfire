@@ -43,9 +43,9 @@
 - Configure approvals: how-to/configure-approvals.md
 - Add MCP server: how-to/add-mcp-server.md
 - Desktop setup & updates (environments, invitation, updates): how-to/desktop-setup-and-updates.md
-- Manage users and teams (roles, control admins, agent access): how-to/manage-users-and-teams.md
+- Manage users and teams (roles, administrators, agent access): how-to/manage-users-and-teams.md
 - Member invitations on self-hosted (hosted mode vs your own service): how-to/member-invitations-self-hosted.md
-- OIDC member sign-in (unreleased, off by default; settings and a provider checklist): ../control-api/README.md#oidc-member-sign-in-unreleased
+- OIDC sign-in of members and administrators (unreleased, off by default; settings and a provider checklist): ../control-api/README.md#oidc-member-sign-in-unreleased
 - Track usage & set token budgets: how-to/token-budgets-and-usage.md
 - Connect a self-hosted deployment to the registry: how-to/connect-to-registry.md
 - Publish a plugin to the registry (efrk_ org key): how-to/publish-plugin-to-registry.md
@@ -67,7 +67,9 @@
 - Monitoring and observability: operations/monitoring.md
 - Upgrade: workflow output PVC ownership: deploy/workflow-output-pvc-upgrade.md
 - Upgrade: Plugin Workload SDK (promptBridge / clientNotifications): deploy/plugin-workload-sdk-upgrade.md
+- Switch an installation from old administrator accounts to unified accounts: deploy/unified-accounts.md
 - Control database backup and restore: deploy/control-database-backup.md
+- Daily backup of the control database, and what to do after a restore: deploy/control-database-daily-backup.md
 - GFS permission store credential (provision, rotate, recover): deploy/gfs-permission-store.md
 - Runbook: password work ownership recovery: how-to/password-work-ownership-recovery.md
 - Runbook: MCP secret rollback permits: how-to/control-api-mcp-secret-rollback-permits.md

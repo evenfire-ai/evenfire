@@ -1658,6 +1658,7 @@ Same UI handles in-place edits (`/workflow-recipes/[ns]/[name]?edit=1`), uninsta
 # Login sets an HttpOnly session cookie (control_ui_admin_session) — it does
 # NOT return a token in the body. Store it in a cookie jar with -c, then send
 # it back with -b; the admin gate ignores the Authorization header.
+# With unified accounts, "username" takes the e-mail address of the administrator.
 curl -s -c /tmp/clerum-admin.jar -X POST http://localhost:8090/api/v1/admin/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"<password>"}' | jq .
