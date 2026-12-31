@@ -1701,7 +1701,8 @@ describeRealPostgres('what administrators do with the Registry', () => {
         const before = await withoutMark(change)
         await watched()
         expect(await pass()).toBe(true)
-        expect(toTheRegistry()).toEqual([KEY_IS_ASKED, KEY_IS_ASKED, KEY_IS_ASKED])
+        // Once, because all three copies hold the same key.
+        expect(toTheRegistry()).toEqual([KEY_IS_ASKED])
         expect(sent()).toEqual([PUT, PUT, PUT])
         expect(keysIn(await copies())).toEqual(keysIn(before))
       })

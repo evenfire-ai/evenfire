@@ -601,12 +601,23 @@ type Connection = Pick<RegistryConnectionRow, 'deploymentId' | 'createdAt'> & { 
 async function isOfConnection(
   copy: SecretView,
   { createdAt, orgName }: Connection,
-  host: string
+  host: string,
+  organizationOf: typeof organizationOfPullKey
 ): Promise<boolean> {
   const age = Number(copy.createdAt) - createdAt.getTime()
   if (age > CLOCK_DIFFERENCE_MS) return true
   const key = keyIn(copy, host)
-  return key !== undefined && (await organizationOfPullKey(key)) === orgName
+  return key !== undefined && (await organizationOf(key)) === orgName
+}
+
+/** Asks once for each key. The copies mostly hold the same one, and the pass has a lock. */
+function askOncePerKey(): typeof organizationOfPullKey {
+  const answers = new Map<string, Promise<string | null>>()
+  return key => {
+    const answer = answers.get(key) ?? organizationOfPullKey(key)
+    answers.set(key, answer)
+    return answer
+  }
 }
 
 /** The key in a copy that `buildDockerconfigjson` has written. */
@@ -988,10 +999,12 @@ async function ensureLocked(
   const { deploymentId, orgName } = connection
   // ── Read + classify every target BEFORE minting anything ──────────────────
   const states = new Map<string, TargetState>()
+  const organizationOf = askOncePerKey()
   for (const ns of targets) {
     const state = classify(await readCurrent(gateway, ns), host, deploymentId)
     const isKnown = state.kind !== 'valid' || state.isNamed
-    const isGood = isKnown || (await isOfConnection(state.observed, connection, host))
+    const isGood =
+      isKnown || (await isOfConnection(state.observed, connection, host, organizationOf))
     states.set(ns, isGood ? state : { kind: 'earlier', observed: state.observed })
   }
 
