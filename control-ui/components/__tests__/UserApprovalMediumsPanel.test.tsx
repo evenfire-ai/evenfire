@@ -698,7 +698,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       workspace: null,
       provider: 'Telegram',
       effect:
-        'This ends every link this member has in Telegram and excludes them from it until an administrator reverts the exclusion through the API.',
+        "This ends every link this member has in Telegram and excludes them from it until an administrator reverts the exclusion through the API. It can also end other members' links to a Telegram account this member has linked.",
     },
     {
       medium: 'slack',

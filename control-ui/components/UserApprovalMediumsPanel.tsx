@@ -30,7 +30,9 @@ const END_REASON_LABELS: Record<ExternalChannelLinkEndReason, string> = {
  *
  * control-api excludes the member from the account's whole workspace, tenant or Telegram, not
  * only from one conversation. An account stored without a workspace has no such scope, so only
- * its own link ends.
+ * its own link ends. Several members can link one Telegram account, and control-api ends all of
+ * those links. It finds the accounts by the member's stored records, so an account whose record
+ * was deleted keeps the links of the others.
  */
 function removalEffect({
   medium,
@@ -42,7 +44,10 @@ function removalEffect({
     slack: `Slack workspace ${providerWorkspaceId}`,
     teams: `Microsoft Teams tenant ${providerWorkspaceId}`,
   }[medium]
-  return `This ends every link this member has in ${scope} and excludes them from it until an administrator reverts the exclusion through the API.`
+  const effect = `This ends every link this member has in ${scope} and excludes them from it until an administrator reverts the exclusion through the API.`
+  return medium === 'telegram'
+    ? `${effect} It can also end other members' links to a Telegram account this member has linked.`
+    : effect
 }
 
 type Props = {
