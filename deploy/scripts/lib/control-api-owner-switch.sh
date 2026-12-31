@@ -512,10 +512,13 @@ start_others() {
 }
 
 tell_long_stop() {
+  local place
   services_stopped_long || return 0
+  place="$(services_patiently services_runs_place "$CONTEXT")" || place='?'
+  case "$place" in '?'*) place='<CLERUM_SANDBOX_NAMESPACE of workflow-recipes>' ;; esac
   note "The services were stopped for more than 50 minutes. The hosts of recipes that ran all that time"
   note "have lost their access and still look healthy. Delete their pods, workflow-recipes makes new ones:"
-  note "  kubectl --context $(owner_pod_quoted "$CONTEXT") -n sandbox-recipes delete pod -l clerum.io/component=workflow-mcp-host"
+  note "  kubectl --context $(owner_pod_quoted "$CONTEXT") -n $place delete pod -l clerum.io/component=workflow-mcp-host"
 }
 
 # Writes the three keys. Says nothing: it also runs where no output may fail. Sets

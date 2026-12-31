@@ -75,10 +75,12 @@ database](production.md#migrate-an-external-database).
      --reason "${REASON:?}" --list
    ```
 
-   **It asks before it deletes workflow runs.** It lists the runs in the cluster that have
-   not ended. They would go on with their old rights, although the restored database shows
-   them as `Canceled`. A run that was started after the backup is in this list too. It never
-   deletes a recipe. A deleted run stays in the cluster until `workflow-recipes` runs again,
+   **It asks before it deletes workflow runs.** It lists the runs of this installation that
+   have not ended. They would go on with their old rights, although the restored database
+   shows them as `Canceled`. A run that was started after the backup is in this list too. It
+   never deletes a recipe, nor a run of a second installation in the cluster: it looks only
+   in the namespace that `workflow-recipes` uses, which is `sandbox-recipes` unless its
+   setting `CLERUM_SANDBOX_NAMESPACE` names another. A deleted run stays in the cluster until `workflow-recipes` runs again,
    which then removes the rest of it, such as its Secrets. What it has already written to the
    output volume of its recipe stays there. If the recipe has `workloads`, their pods come
    back until then. The deletion has still worked: nothing uses these pods any more.

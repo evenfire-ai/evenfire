@@ -236,8 +236,8 @@ pass 'stop takes over what somebody else has stopped, and loses no count'
 # ---- prepare-reopen ----
 
 stopped_cluster
-for phase in completed failed cancelled; do run_of team "$phase-run" "$phase"; done
-run_of team recipe-itself running clerum.io/recipe
+for phase in completed failed cancelled; do run_of sandbox-recipes "$phase-run" "$phase"; done
+run_of sandbox-recipes recipe-itself running clerum.io/recipe
 INPUT='' run "${REOPEN[@]}"
 expect 0 'a restored database' 'All sessions have ended' 'invitations 2' 'Administrators: 1 active' 'Members: 2 active' \
   'Keep the line with database_restore' 'The release floor says the same' 'control-api may start at 20.* in 6[0-9] minutes' 'step 5 of the restore'
@@ -272,14 +272,14 @@ done
 pass 'a result that nobody sees is no success, and the same command goes on from there'
 
 stopped_cluster
-run_of team first-run running; run_of other waiting-run ''; run_of team recipe-itself running clerum.io/recipe
+run_of sandbox-recipes first-run running; run_of sandbox-recipes waiting-run ''; run_of sandbox-recipes recipe-itself running clerum.io/recipe
 INPUT=$'no\n' run "${REOPEN[@]}"
-expect 1 'runs that nobody wants to delete' 'team/first-run \(running\)' 'other/waiting-run \(unknown\)' 'the runs were not deleted'
+expect 1 'runs that nobody wants to delete' 'sandbox-recipes/first-run \(running\)' 'sandbox-recipes/waiting-run \(unknown\)' 'the runs were not deleted'
 not_said 'runs that nobody wants to delete' 'recipe-itself'
 never_called 'runs that nobody wants to delete' 'delete (workflowrecipes|pods -l clerum.io/recipe)|--reopen'
 INPUT=$'yes\n' run "${REOPEN[@]}"
 expect 0 'runs that are left in the cluster' 'All sessions have ended'
-for call in 'namespace=team delete workflowrecipes.clerum.io first-run .*--wait=false' 'namespace=other delete workflowrecipes.clerum.io waiting-run' \
+for call in 'namespace=sandbox-recipes delete workflowrecipes.clerum.io first-run .*--wait=false' 'namespace=sandbox-recipes delete workflowrecipes.clerum.io waiting-run' \
   'namespace=sandbox-recipes delete pods -l clerum.io/recipe=first-run,clerum.io/managed-by=wrc' 'clerum.io/recipe=waiting-run,'; do
   called "$call" || fail "there was no call '$call'"
 done
@@ -290,11 +290,81 @@ never_called 'runs that are left in the cluster' 'recipe-itself'
 INPUT='' run "${REOPEN[@]}"
 expect 0 'runs that only wait for their end'
 never_called 'runs that only wait for their end' 'delete workflowrecipes'
-stopped_cluster; : >"$STATE/run-comes"
+stopped_cluster; printf sandbox-recipes >"$STATE/run-comes"
 INPUT='' run "${REOPEN[@]}"
 expect 1 'a run that starts in between' 'there is a new workflow run'
 [ -z "$(note_value reopenedAt)" ] || fail 'a run that starts in between: the database counts as safe'
 pass 'only runs that have not ended are deleted, and only when a person says so'
+
+# The runs of a second installation are not ours. Nobody is asked about them, they stay,
+# and they do not stop the restore, also when one of them starts in between. Nor do the
+# ways in to that installation.
+beside_another() { # <what>: after `yes`, or without an answer when we have no run
+  expect 0 "$1" 'All sessions have ended'
+  not_said "$1" 'of-another|sandbox-recipes-b|control-plane-b'
+  never_called "$1" 'sandbox-recipes-b|control-plane-b'
+}
+second_installation() {
+  stopped_cluster
+  run_of sandbox-recipes-b of-another running
+  cluster 'c["services"] = [{ "metadata" => { "namespace" => "control-plane-b", "name" => "control-ui" }, "spec" => { "type" => "NodePort" } }]
+    c["deployments"]["control-plane-b/workflow-recipes"] = c["deployments"]["control-plane/workflow-recipes"].merge("other" => true, "replicas" => 2)'
+}
+second_installation; INPUT='' run "${REOPEN[@]}"
+beside_another 'only the other installation has a run'
+[ "$(still_open)" = '0 0 of-another' ] || fail "only the other installation has a run: $(still_open)"
+second_installation; printf sandbox-recipes-b >"$STATE/run-comes"; INPUT='' run "${REOPEN[@]}"
+beside_another 'a run of the other installation that starts in between'
+second_installation; run_of sandbox-recipes first-run running
+INPUT=$'no\n' run "${REOPEN[@]}"
+expect 1 'a no beside another installation' 'sandbox-recipes/first-run' 'the runs were not deleted'
+not_said 'a no beside another installation' 'of-another'
+INPUT=$'yes\n' run "${REOPEN[@]}"
+beside_another 'a yes beside another installation'
+[ "$(still_open)" = '0 0 of-another deleted' ] || fail "a yes beside another installation: $(still_open)"
+
+# workflow-recipes watches one namespace, and its setting says which. Each line: that
+# namespace, or the reason why nobody knows it, and its container. `yes` is a ConfigMap
+# that has the setting, and `no` one that nobody may read.
+deployment_of workflow-recipes.yaml workflow-recipes >"$TMP/workflow-recipes.json"
+RUNS_KEY='"name" => "CLERUM_SANDBOX_NAMESPACE"'
+runs_setting() { # <changes of the container>
+  cluster 'c["maps"]["yes"] = { "data" => { "CLERUM_SANDBOX_NAMESPACE" => "team" } }; c["forbidden"] = ["no"]
+    one = c["deployments"]["control-plane/workflow-recipes"]
+    box = one["object"]["spec"]["template"]["spec"]["containers"][0]
+    '"$1"
+}
+while IFS='|' read -r wanted change; do
+  what="the setting of workflow-recipes: $change"
+  stopped_cluster; runs_setting "$change"; INPUT='' run "${REOPEN[@]}"
+  expect 0 "$what, no runs" 'All sessions have ended'
+  stopped_cluster; run_of team in-team running; run_of sandbox-recipes in-default running; runs_setting "$change"
+  INPUT=$'yes\n' run "${REOPEN[@]}"
+  case "$wanted" in
+    team) expect 0 "$what" ' team/in-team'; [ "$(still_open)" = '0 0 deleted in-default' ] || fail "$what: $(still_open)" ;;
+    sandbox-recipes) expect 0 "$what" ' sandbox-recipes/in-default'; [ "$(still_open)" = '0 0 in-team deleted' ] || fail "$what: $(still_open)" ;;
+    *)
+      not_safe 1 "$what" "uses for its runs: $wanted" 'Nothing was deleted' ' team/in-team' ' sandbox-recipes/in-default'
+      not_said "$what" 'Type yes'
+      never_called "$what" 'delete (workflowrecipes|pods -l clerum.io/recipe)|--reopen'
+      ;;
+  esac
+done <<LINES
+sandbox-recipes|
+sandbox-recipes|one["object"] = JSON.parse(File.read("$TMP/workflow-recipes.json"))
+team|box["env"] = [{ $RUNS_KEY, "value" => "team" }]
+team|box["envFrom"] = [{ "configMapRef" => { "name" => "yes" } }]
+team|box["env"] = [{ $RUNS_KEY, "valueFrom" => { "configMapKeyRef" => { "name" => "yes", "key" => "CLERUM_SANDBOX_NAMESPACE" } } }]
+the ConfigMap no could not be read|box["envFrom"] = [{ "configMapRef" => { "name" => "no" } }]
+it may come from a Secret|box["env"] = [{ $RUNS_KEY, "valueFrom" => { "secretKeyRef" => { "name" => "yes", "key" => "x" } } }]
+"Team" is not the name of a namespace|box["env"] = [{ $RUNS_KEY, "value" => "Team" }]
+there is no such Deployment|c["deployments"].delete("control-plane/workflow-recipes")
+LINES
+# One answer that is lost is asked for again.
+stopped_cluster; run_of team in-team running; fault fail '=metadata.name=workflow-recipes'; INPUT='' run "${REOPEN[@]}"
+expect 0 'an answer about the runs that is lost' 'All sessions have ended'
+[ -e "$STATE/struck" ] || fail 'an answer about the runs that is lost: nobody asked'
+pass 'only the runs of this installation are looked at and deleted'
 
 reset_cluster; INPUT='' run "${REOPEN[@]}"
 expect 1 'prepare-reopen while everything serves' 'not stopped for a restore' '--command stop$'
@@ -404,8 +474,13 @@ INPUT=$'yes\nyes\n' run --command start
 expect 1 'rights that nobody has confirmed' 'every right that was taken away after the backup'
 [ "$(counts)" = '0 3 0 0 1 2' ] || fail "workflow-recipes runs before the rights are taken away again: $(counts)"
 INPUT="$ALL_YES" run --command start
-expect 0 'a start after a restore' 'started again as they were' 'delete pod -l clerum.io/component=workflow-mcp-host'
+expect 0 'a start after a restore' 'started again as they were' 'n sandbox-recipes delete pod -l clerum.io/component=workflow-mcp-host'
 [ "$(counts)/$(note_is)" = "$SERVES/" ] || fail "after a restore the services run as $(counts), and the note is '$(note_is)'"
+# The advice about the hosts of recipes names the namespace of this installation too.
+stopped_cluster; runs_setting 'box["envFrom"] = [{ "configMapRef" => { "name" => "yes" } }]'; stopped_since 90; INPUT='' run --command start --old-database
+expect 0 'the hosts of recipes in another namespace' '-n team delete pod -l clerum.io/component=workflow-mcp-host'
+stopped_cluster; runs_setting 'box["envFrom"] = [{ "configMapRef" => { "name" => "no" } }]'; stopped_since 90; INPUT='' run --command start --old-database
+expect 0 'the hosts of recipes, and nobody knows where' '-n <CLERUM_SANDBOX_NAMESPACE of workflow-recipes> delete pod -l' 'started again as they were'
 pass 'start waits, asks and starts in the right order after a restore'
 
 # The longest access decides, wherever its setting is.
@@ -463,7 +538,7 @@ back_on_the_old_volume() {
   INPUT='' run "${REOPEN[@]}"
   INPUT='' run --command prepare-reactivation
   expect 0 'the way for an older backup' 'It named the deployment d-1' 'If you go back to the old database'
-  unified initialized receipt-1; run_of team first-run running
+  unified initialized receipt-1; run_of sandbox-recipes first-run running
   cluster 'c["db"]["open"] = { "sessions" => 5, "invitations" => 2 }; c["deployments"]["control-plane/control-api"]["replicas"] = 1'
   INPUT='' run --command stop
   expect 0 'the second stop'

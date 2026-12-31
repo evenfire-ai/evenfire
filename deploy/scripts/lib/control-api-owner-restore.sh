@@ -154,11 +154,14 @@ restore_is_stopped() {
     "They can write into the restored database, and give out new access. Stop them again: $(again stop)"
 }
 
-# open_runs: one line for each run in the cluster that has not ended, with its namespace,
-# its name, its phase, and "deleted" when it is only waiting for its end. Never a recipe:
-# only a run has this label.
+# open_runs: one line for each run of this installation that has not ended, with its
+# namespace, its name, its phase, and "deleted" when it is only waiting for its end. Never
+# a recipe: only a run has this label. RUNS_PLACE says where the runs are. When nobody
+# knows it, these are the runs of the whole cluster: without any, there is none of ours.
 open_runs() {
-  kubectl --context="$CONTEXT" get workflowrecipes.clerum.io --all-namespaces \
+  local where="--namespace=$RUNS_PLACE"
+  case "$RUNS_PLACE" in '?'*) where=--all-namespaces ;; esac
+  kubectl --context="$CONTEXT" get workflowrecipes.clerum.io "$where" \
     -l clerum.io/workflow-run-id -o json | ruby -rjson -e '
     JSON.parse(STDIN.read).fetch("items").each do |run|
       about = run["metadata"]
@@ -173,7 +176,19 @@ open_runs() {
 
 end_open_runs() {
   local runs open namespace name phase state
+  RUNS_PLACE="$(services_patiently services_runs_place "$CONTEXT")" ||
+    die 1 "the Deployment workflow-recipes could not be read, see above."
   runs="$(open_runs)" || die 1 "the workflow runs could not be read, see above."
+  [ -n "$runs" ] || return 0
+  case "$RUNS_PLACE" in
+    '?'*)
+      note "These workflow runs have not ended, and nobody knows whether they are of this installation:"
+      while read -r namespace name phase state; do note "  $namespace/$name ($phase)"; done <<<"$runs"
+      die 1 "this script cannot read which namespace workflow-recipes uses for its runs: ${RUNS_PLACE#\? }. Nothing was deleted." \
+        "The Deployment control-plane/workflow-recipes needs CLERUM_SANDBOX_NAMESPACE as a plain value, and stays at" \
+        "0 replicas. Or somebody has to run this who may read it."
+      ;;
+  esac
   open="$(grep ' open$' <<<"$runs" || true)"
   if [ -n "$open" ]; then
     note "These workflow runs have not ended. They would go on with the rights from before the restore:"
@@ -181,13 +196,12 @@ end_open_runs() {
     ask yes "Delete these runs and their pods? Their recipes stay. Type yes:" ||
       die 1 "the runs were not deleted, so the database was not made safe either."
   fi
-  [ -n "$runs" ] || return 0
   while read -r namespace name phase state; do
     if [ "$state" = open ]; then
       kubectl --context="$CONTEXT" --namespace="$namespace" delete workflowrecipes.clerum.io "$name" \
         --ignore-not-found --wait=false >&2 </dev/null || die 1 "the run $namespace/$name could not be deleted, see above."
     fi
-    kubectl --context="$CONTEXT" --namespace=sandbox-recipes delete pods \
+    kubectl --context="$CONTEXT" --namespace="$namespace" delete pods \
       -l "clerum.io/recipe=$name,clerum.io/managed-by=wrc" --timeout=120s >&2 </dev/null ||
       die 1 "the pods of the run $namespace/$name could not be deleted, see above."
   done <<<"$runs"

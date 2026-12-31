@@ -216,7 +216,7 @@ run_program = lambda do |program, arguments|
     db["open"].transform_values! { 0 }
     save
     if File.exist?("#{STATE}/run-comes")
-      $cluster["runs"] << { "metadata" => { "namespace" => "team", "name" => "late", "labels" => { "clerum.io/workflow-run-id" => "9" } } }
+      $cluster["runs"] << { "metadata" => { "namespace" => File.read("#{STATE}/run-comes"), "name" => "late", "labels" => { "clerum.io/workflow-run-id" => "9" } } }
       save
     end
     warn '{"action":"database_restore"}'
@@ -312,11 +312,13 @@ when 'get deployments -o jsonpath={range .items[*]}{.metadata.namespace}/{.metad
   unexpected("a search in one namespace") unless namespace == :all
   lost if $cluster["noSearch"]
   puts "control-plane/control-ui=1", "rpc-proxy/rpc-proxy=1", deployments.map { |key, one| "#{key}=#{one["replicas"]}" }
-when "get deployments --field-selector metadata.name=host-context-controller -o json"
-  unexpected("a search in one namespace") unless namespace == :all
+when /\Aget deployments --field-selector metadata\.name=(host-context-controller|workflow-recipes) -o json\z/
+  name = $1
+  # A file system can be of any installation, and a run only of ours.
+  unexpected("a search in another place") unless namespace == (name == "workflow-recipes" ? "control-plane" : :all)
   lost if $cluster["noSearch"]
-  answer.call({ "items" => deployments.select { |key, _| key.end_with?("/host-context-controller") }.map { |key, one|
-    { "metadata" => { "namespace" => key.split("/")[0], "name" => "host-context-controller" } }.merge(one["object"]) } })
+  answer.call({ "items" => deployments.select { |key, _| key.end_with?("/#{name}") && [:all, key.split("/")[0]].include?(namespace) }.map { |key, one|
+    { "metadata" => { "namespace" => key.split("/")[0], "name" => name } }.merge(one["object"]) } })
 when /\Aget deployment (\S+) -o json\z/
   one = deployments["#{namespace}/#{$1}"] or exit 1
   one["object"]["spec"]["replicas"] = one["replicas"]
@@ -376,7 +378,7 @@ when "port-forward --address 127.0.0.1 service/control-ui :3000"
   sleep
 # ---- workflow runs ----
 when "get workflowrecipes.clerum.io -l clerum.io/workflow-run-id -o json"
-  answer.call({ "items" => chosen.call($cluster["runs"]) })
+  answer.call({ "items" => chosen.call($cluster["runs"].select { |run| [:all, run["metadata"]["namespace"]].include?(namespace) }) })
 when /\Adelete workflowrecipes.clerum.io (\S+) --ignore-not-found --wait=false\z/
   $cluster["runs"].each do |run|
     # Only workflow-recipes takes the finalizer away, and it is stopped.
@@ -384,7 +386,8 @@ when /\Adelete workflowrecipes.clerum.io (\S+) --ignore-not-found --wait=false\z
   end
   save
 when /\Adelete pods -l clerum.io\/recipe=(\S+),clerum.io\/managed-by=wrc --timeout=120s\z/
-  unexpected("pods in another namespace") unless namespace == "sandbox-recipes"
+  # workflow-recipes makes the pods of a run next to it.
+  unexpected("pods in another namespace") unless $cluster["runs"].any? { |run| run["metadata"].values_at("namespace", "name") == [namespace, $1] }
 # ---- ways in ----
 when "get services -o json" then answer.call({ "items" => $cluster["services"] })
 when "get ingresses.networking.k8s.io -o json", "get httproutes.gateway.networking.k8s.io -o json"

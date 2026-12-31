@@ -78,34 +78,50 @@ services_without_others() {
   done
 }
 
-# services_files_users <context>: one line for every host-context-controller of the cluster:
-# its namespace, and the namespace that it uses for its Global File System. That is how the
-# cluster says to whom one belongs. When it cannot be read there is a "?" and the reason.
+# services_files_users <context>: for every host-context-controller of the cluster the
+# namespace that it uses for its Global File System, as services_values prints it. That is
+# how the cluster says to whom one belongs.
 services_files_users() {
-  local context="$1" controllers maps='' place name map
-  controllers="$(kubectl --context="$context" get deployments --all-namespaces \
-    --field-selector=metadata.name=host-context-controller -o json)" || return 1
+  services_values "$1" --all-namespaces host-context-controller CONTEXT_MAPPER_GFS_NAMESPACE gfs
+}
+
+# services_runs_place <context>: the namespace in which this installation has its recipes
+# and their runs, or a "?" and the reason why nobody knows it. workflow-recipes watches
+# only this one, and may make runs only there.
+services_runs_place() {
+  services_values "$1" --namespace=control-plane workflow-recipes CLERUM_SANDBOX_NAMESPACE sandbox-recipes |
+    sed 's/^control-plane //'
+}
+
+# services_values <context> <where> <deployment> <key> <default>: one line for every
+# Deployment with this name, its namespace and the value of this setting in it. When that
+# cannot be read there is a "?" and the reason. <where> is --all-namespaces or one of them.
+services_values() {
+  local context="$1" where="$2" found maps='' place name map
+  shift 2
+  found="$(kubectl --context="$context" get deployments "$where" \
+    --field-selector="metadata.name=$1" -o json)" || return 1
   while read -r place name; do
     [ -n "$name" ] || continue
     map="$(services_patiently services_kubectl "$context" "$place" get configmap "$name" --ignore-not-found -o json </dev/null)" || map=false
     maps="$maps$(printf ',["%s/%s",%s]' "$place" "$name" "${map:-null}")"
-  done <<<"$(printf '[%s]' "$controllers" | services_files_settings maps)"
-  printf '[%s%s]' "$controllers" "$maps" | services_files_settings values
+  done <<<"$(printf '[%s]' "$found" | services_values_of maps "$@")"
+  printf '[%s%s]' "$found" "$maps" | services_values_of values "$@"
 }
 
-# services_files_settings maps|values: reads [<host-context-controllers>, [<ConfigMap>, <what
-# is in it, null, or false when it could not be read>], ...]. Prints the ConfigMaps that can
-# decide, or the values as Kubernetes gives them to the container: a later entry wins, `env`
-# wins over `envFrom`, and what is optional can be missing. An empty one means gfs, as in
-# host-context-controller.
-services_files_settings() {
+# services_values_of maps|values <deployment> <key> <default>: reads [<the Deployments>,
+# [<ConfigMap>, <what is in it, null, or false when it could not be read>], ...]. Prints the
+# ConfigMaps that can decide, or the values as Kubernetes gives them to the container, which
+# has the name of the Deployment: a later entry wins, `env` wins over `envFrom`, and what is
+# optional can be missing. An empty one means the default.
+services_values_of() {
   ruby -rjson -e '
-    key = "CONTEXT_MAPPER_GFS_NAMESPACE"
-    controllers, *maps = JSON.parse(STDIN.read)
+    wanted, name_of_box, key, default = ARGV
+    found, *maps = JSON.parse(STDIN.read)
     maps = maps.to_h
-    places = controllers.fetch("items").map do |controller|
-      place = controller.dig("metadata", "namespace")
-      box = controller.dig("spec", "template", "spec", "containers").find { |one| one["name"] == "host-context-controller" } || {}
+    places = found.fetch("items").map do |deployment|
+      place = deployment.dig("metadata", "namespace")
+      box = deployment.dig("spec", "template", "spec", "containers").find { |one| one["name"] == name_of_box } || {}
       # A plain value, or a ConfigMap, the name in it, and whether it has to be there.
       sources = (box["envFrom"] || []).select { |one| key.start_with?(one["prefix"].to_s) }
         .map { |one| [one["configMapRef"], key.delete_prefix(one["prefix"].to_s), false] }
@@ -114,7 +130,7 @@ services_files_settings() {
         [from["configMapKeyRef"], from.dig("configMapKeyRef", "key"), true]
       end
       sources = sources.drop(sources.rindex { |one| one.is_a?(String) }.to_i)
-      if ARGV[0] == "maps"
+      if wanted == "maps"
         sources.each { |map, _| puts "#{place} #{map["name"]}" if map.is_a?(Hash) }
         next
       end
@@ -130,13 +146,13 @@ services_files_settings() {
         elsif needed && !map["optional"] then unknown = "#{what} has no #{name}"
         end
       end
-      value = "gfs" if value.empty?
+      value = default if value.empty?
       unknown ||= "#{value.inspect} is not the name of a namespace" unless value.match?(/\A[a-z0-9]([a-z0-9-]*[a-z0-9])?\z/)
       puts "#{place} #{unknown ? "? #{unknown}" : value}"
       place
     end
-    puts "control-plane ? there is no such Deployment" unless ARGV[0] == "maps" || places.include?("control-plane")
-  ' "$1"
+    puts "control-plane ? there is no such Deployment" unless wanted == "maps" || places.include?("control-plane")
+  ' "$@"
 }
 
 # services_know_others <what services_files_users has printed>: sets FILES_OTHERS. A
