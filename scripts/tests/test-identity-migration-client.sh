@@ -681,6 +681,7 @@ for output in closed closed-directly unread ignored; do
   expect_code 4 "a recorded answer that is $output"
   expect_error 'This was recorded, but' "a recorded answer that is $output"
   expect_error "--idempotency-key $(sent '.[1].key')" "a recorded answer that is $output"
+  ! grep -qE '[{}]|elsewhere' "$TMP/err" || fail "a recorded answer that is $output: some of it is on stderr"
   expect_session_ended "a recorded answer that is $output"
   expect_sent length 3 "a recorded answer that is $output"
   answers "[[200,$lines]]"
@@ -690,6 +691,23 @@ for output in closed closed-directly unread ignored; do
 done
 rm -f "$STATE/answers"
 pass 'the session ends before the answer is printed, and a write that was not shown names its key'
+
+# What was meant for a closed stderr must not get into the JSON.
+answers '[[200,"{\"status\":\"BLOCKED\",\"registry\":{\"facts\":{}}}"]]'
+CLOSED='2>&-' client manifest
+expect_code 3 'a manifest with a closed stderr'
+[ "$(jq -rs 'map(.status) | join(" ")' "$TMP/out")" = BLOCKED ] || fail 'a manifest with a closed stderr: more than the answer is on stdout'
+answers '[[409,"{\"error\":\"observation_stale\"}"]]'
+CLOSED='2>&-' client classify
+expect_code 1 'a refusal with a closed stderr'
+[ ! -s "$TMP/out" ] || fail 'a refusal with a closed stderr: something is on stdout'
+expect_session_ended 'a refusal with a closed stderr'
+# Nobody can confirm an entry of the access log that was not shown.
+CLOSED='2>&-' client --payload "$TMP/attest.json" attest
+expect_code 1 'attest with a closed stderr'
+expect_sent length 0 'attest with a closed stderr'
+rm -f "$STATE/answers"
+pass 'with a closed stderr nothing but the answer is on stdout'
 
 # ── Usage ───────────────────────────────────────────────────────────────────
 

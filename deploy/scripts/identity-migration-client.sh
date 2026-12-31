@@ -235,10 +235,11 @@ send() { # <method> <path> <idempotency key> [curl option...]
 }
 
 # The exit code counts, also when nobody reads what is on stderr. In a process of
-# its own, so that what could not be printed does not stay for the next curl.
+# its own, so that what could not be printed does not stay for the next curl. bash 3.2
+# would go on after an exec that failed, and print to stdout.
 say() { # <line...>
   (
-    exec >&2
+    exec >&2 || exit
     printf '%s\n' "$@"
   ) || true
 }
@@ -406,6 +407,8 @@ in_flight=''
 # what bash could not print it would hand to the next curl as its settings.
 sign_out
 if ! printf '%s\n' "$pretty" 2>/dev/null; then
+  # bash 3.2 keeps the start of it for whatever is printed next.
+  printf '\n' >/dev/null || true
   if [ "$method" = GET ]; then
     say 'The answer could not be printed.'
     exit 1
