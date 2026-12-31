@@ -11,8 +11,11 @@ This page is for everybody who runs Evenfire themselves. It needs your cluster, 
 backup and the checkout of your release, and nothing from anybody else. Only with a
 connection to a plugin registry there is somebody to talk to, the people who run it.
 
-> **Not rehearsed on a cluster yet.** The script was tested only with stand-ins for the
-> cluster and the database. Treat this page as a plan until a rehearsal confirms it.
+> **Rehearsed on a local cluster only**, with the database in the cluster: the upgrade, the
+> switch, a switch that was interrupted, and a restore of backups from before and after it.
+> **Not rehearsed:** a connection to a [plugin registry](#the-plugin-registry), so neither
+> the disconnecting nor the connecting again, a real identity provider, and a database
+> outside of the cluster. Treat this page as a plan there.
 
 ## What to know before you decide
 
@@ -21,8 +24,10 @@ connection to a plugin registry there is somebody to talk to, the people who run
 - **Nobody can work meanwhile.** Every way in is closed from step 3 of the script until you
   have signed in at the end. That is as long as a backup and its check take, and then about
   half an hour at most: up to 5 minutes to stop the services, a few minutes for the switch,
-  and up to 10 minutes to start them. This was not measured on a cluster yet. Workflow runs
-  that are under way can fail, so let them end before.
+  and up to 10 minutes to start them. In the rehearsal all of it took about one minute, but
+  with a tiny database, everything on one computer, the images already there, and every
+  question answered at once. Yours takes longer. Workflow runs that are under way can fail,
+  so let them end before.
 - **An older release can no longer be deployed**, from step 2 of the script on. This stays
   so when you give up the switch.
 - **A connection to a plugin registry has to end before.** You connect again afterwards, as
@@ -346,9 +351,9 @@ Repeat the rehearsal until it says `Nothing is against the switch`.
    and its password. An identity provider does not work there, only on the address that is
    configured for it.
 
-   Control UI marks its session cookie as secure, and this address is plain http. Whether a
-   browser keeps the cookie then was not tried yet for each of them. If the sign-in page
-   comes back and names no error, take another browser.
+   Control UI marks its session cookie as secure, and this address is plain http. Chromium
+   keeps the cookie there. Other browsers were not tried. If the sign-in page comes back and
+   names no error, take one that is based on Chromium.
 
 6. Do what else the last lines of the script say: open the ways in, go on with what you have
    paused, and make a new backup. A backup from before the switch brings the old accounts
