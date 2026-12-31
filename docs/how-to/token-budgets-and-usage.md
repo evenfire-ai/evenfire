@@ -33,7 +33,8 @@ scoped to a team does not cover it.
 A workflow run a user starts without an approval from a team has no team
 either, even if only a team gives the user access to the recipe. Workflow calls
 carry no Context to resolve one from, so a budget scoped to a team never covers
-that run. To limit those runs, scope the budget to the recipe.
+that run. To limit those runs, scope the budget to the recipe, which only the
+API accepts (see [Scope](#scope)).
 
 ## Where to see it
 
