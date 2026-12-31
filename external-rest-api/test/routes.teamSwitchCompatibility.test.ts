@@ -64,6 +64,11 @@ describe('legacy team-switch compatibility', () => {
           })
           return { token: 'synthetic-team-b-token', sessionContract: 'v1', deprecated: true }
         }
+        // The rename reads the caller's current role in the team first.
+        if (method === 'GET' && path === '/external/teams/team-b/users/user-1/current') {
+          expect(options).toMatchObject({ userSessionToken: 'synthetic-team-b-token' })
+          return { id: 'team-b', name: 'Team B', role: 'admin' }
+        }
         if (method === 'PUT' && path === '/external/teams/team-b/name') {
           expect(options).toMatchObject({ userSessionToken: 'synthetic-team-b-token' })
           return { id: 'team-b', name: 'Renamed Team B' }

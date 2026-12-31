@@ -331,6 +331,10 @@ export function createMembersRouter(): Router {
             return
           }
         }
+        if (error instanceof ControlApiError && error.code === 'target_is_administrator') {
+          res.status(403).json({ error: 'Only an administrator can remove an administrator' })
+          return
+        }
         if (message.includes('(403)')) {
           res.status(403).json({ error: 'You do not control all teams this member belongs to' })
           return

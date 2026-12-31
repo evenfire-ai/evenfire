@@ -62,8 +62,10 @@ export async function acceptInvitation(
     userId: string
     // A replay of an already accepted invitation is an explicit success without
     // a session: control-api does not mint one for a token that no longer
-    // proves a pending capability.
+    // proves a pending capability. The first acceptance by an administrator is
+    // answered like that too, and then has signInRequired as well.
     replay?: true
+    signInRequired?: true
     token?: string
   }
 }> {
@@ -77,6 +79,7 @@ export async function acceptInvitation(
       email: string
       userId: string
       replay?: true
+      signInRequired?: true
       token?: string
     }>('POST', '/external/invitations/accept', {
       body: {

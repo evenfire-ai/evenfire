@@ -154,7 +154,7 @@ export function createTeamRouter(): Router {
 
       const result = await inviteMember({ ...auth, sessionToken }, email, role)
       if (result.error === 'forbidden') {
-        res.status(403).json({ error: 'You are not allowed to invite members' })
+        res.status(403).json({ error: 'You are not allowed to invite with those permissions' })
         return
       }
       res.status(201).json(result.invited)

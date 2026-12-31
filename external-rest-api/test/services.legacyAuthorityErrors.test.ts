@@ -124,21 +124,31 @@ describe('legacy authority adapters', () => {
   })
 
   it('keeps the rename bare 401, live demotion and outages, and maps the rest to not_found', async () => {
-    clientMock.controlApiRequest.mockRejectedValueOnce(bareUnauthorized())
+    // The rename reads the caller's current role first; the failures of that read are
+    // in routes.teamRoleAuthority.test.ts. Here it answers admin and the PUT fails.
+    const failRename = (error: ControlApiError) =>
+      clientMock.controlApiRequest
+        .mockResolvedValueOnce({ id: auth.teamId, name: 'Core', role: 'admin' })
+        .mockRejectedValueOnce(error)
+
+    failRename(bareUnauthorized())
     await expect(renameTeam(auth, 'Renamed')).rejects.toMatchObject(BARE_UNAUTHORIZED_REJECTION)
 
-    clientMock.controlApiRequest.mockRejectedValueOnce(upstream(403))
+    failRename(upstream(403))
     await expect(renameTeam(auth, 'Renamed')).resolves.toEqual({ error: 'forbidden' })
 
     for (const status of [404, 500]) {
-      clientMock.controlApiRequest.mockRejectedValueOnce(upstream(status))
+      failRename(upstream(status))
       await expect(renameTeam(auth, 'Renamed')).resolves.toEqual({ error: 'not_found' })
     }
 
-    clientMock.controlApiRequest.mockRejectedValueOnce(upstream(503))
+    failRename(upstream(503))
     await expect(renameTeam(auth, 'Renamed')).rejects.toMatchObject({ status: 503 })
 
-    expect(clientMock.controlApiRequest).toHaveBeenCalledTimes(5)
+    // Witness: every case got past the role read and sent its PUT.
+    expect(clientMock.controlApiRequest.mock.calls.map(([method]) => method)).toEqual(
+      Array.from({ length: 5 }, () => ['GET', 'PUT']).flat()
+    )
   })
 
   it('keeps the member-read bare 401, live demotion and outages, and maps the rest to not_found', async () => {
@@ -258,9 +268,9 @@ describe('legacy authority adapters', () => {
           .set('authorization', 'Bearer synthetic-session-token')
           .send({ name: 'Renamed' }),
       call: [
-        'PUT',
-        `/external/teams/${auth.teamId}/name`,
-        { body: { name: 'Renamed' }, userSessionToken: 'synthetic-session-token' },
+        'GET',
+        `/external/teams/${auth.teamId}/users/${auth.userId}/current`,
+        { userSessionToken: 'synthetic-session-token' },
       ],
     },
     {

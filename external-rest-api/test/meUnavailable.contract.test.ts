@@ -16,7 +16,7 @@ vi.mock('../src/controlApiClient.js', async importOriginal => {
 })
 vi.mock('../src/authToken.js', () => ({ verifyToken: mocks.verifyToken }))
 
-describe('External REST /me unavailable producer contract', () => {
+describe('External REST /me producer contract', () => {
   beforeEach(() => {
     mocks.controlApiRequest.mockReset()
     mocks.verifyToken.mockReset().mockReturnValue({
@@ -113,6 +113,45 @@ describe('External REST /me unavailable producer contract', () => {
       '/external/users/synthetic-member-id/me',
       expect.objectContaining({ userSessionToken: 'synthetic-session-token' })
     )
+  })
+
+  // The answer that getMe of control-api builds (src/services/directory/membership.ts).
+  it.each([
+    { whose: 'an administrator', mark: { isAdministrator: true } },
+    { whose: 'an ordinary member', mark: {} },
+  ])('passes on what control-api says about $whose, and adds nothing', async ({ mark }) => {
+    const me = {
+      id: 'synthetic-member-id',
+      email: 'member@example.invalid',
+      name: 'Synthetic Member',
+      picture: null,
+      teamId: null,
+      teamName: null,
+      role: null,
+      ...mark,
+      profile: {
+        displayName: 'Synthetic Member',
+        channels: {
+          emails: [],
+          telegramHandles: [],
+          slackUserNames: [],
+          telegramIds: [],
+          discordUserNames: [],
+          whatsappNumbers: [],
+        },
+      },
+    }
+    mocks.controlApiRequest.mockResolvedValue(me)
+    const app = express()
+    app.use(createMeRouter())
+    app.use(externalRestPublicErrorHandler)
+
+    const response = await request(app)
+      .get('/me')
+      .set('authorization', 'Bearer synthetic-session-token')
+
+    expect(response.status).toBe(200)
+    expect(response.body).toEqual(me)
   })
 
   it('answers a rejected edge token on /me with the invalid_session envelope', async () => {

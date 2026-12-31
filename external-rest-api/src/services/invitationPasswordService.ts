@@ -30,11 +30,13 @@ function invitationPasswordDomainError(
   | 'expired'
   | 'invalid_password'
   | 'password_already_set'
+  | 'target_is_administrator'
   | null {
   const code = error.code
   if (error.status === 400 && code === 'invalid_password') return 'invalid_password'
   if (error.status === 401 && code === 'user_retired') return 'not_found'
   if (error.status === 403 && code === 'forbidden') return 'forbidden'
+  if (error.status === 403 && code === 'target_is_administrator') return 'target_is_administrator'
   if (error.status === 404 && code === 'not_found') return 'not_found'
   if (error.status === 409 && code === 'invitation_not_accepted') return 'not_accepted'
   if (error.status === 409 && code === 'invitation_not_pending') return 'not_pending'
@@ -107,6 +109,7 @@ export async function setupInvitationPassword(
     | 'expired'
     | 'invalid_password'
     | 'password_already_set'
+    | 'target_is_administrator'
   data?: InvitationPreview & { passwordUpdated: boolean }
 }> {
   try {

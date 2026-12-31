@@ -92,6 +92,19 @@ function sendAcceptInvitationError(res: Response, error: AcceptInvitationError):
   res.status(response.status).json(response.body)
 }
 
+const ADMINISTRATOR_PASSWORD_REFUSED =
+  'An administrator cannot set a password with an invitation. Use "Forgot password" on the sign-in page.'
+
+/** They sent a password along with the acceptance, which has added these teams. */
+function administratorAcceptedResponse(teams: readonly unknown[] = []) {
+  const added = teams.length === 1 ? 'The team was' : 'The teams were'
+  const error =
+    teams.length === 0
+      ? ADMINISTRATOR_PASSWORD_REFUSED
+      : `${added} added to your account. ${ADMINISTRATOR_PASSWORD_REFUSED}`
+  return { status: 403, body: { error, code: 'target_is_administrator' } }
+}
+
 function sendInvitationPasswordError(
   res: Response,
   error:
@@ -103,6 +116,7 @@ function sendInvitationPasswordError(
     | 'invalid_invitation'
     | 'invalid_password'
     | 'password_already_set'
+    | 'target_is_administrator'
 ): void {
   if (error === 'invalid_invitation') {
     res.status(400).json({ error: 'invalid_invitation' })
@@ -114,6 +128,10 @@ function sendInvitationPasswordError(
   }
   if (error === 'forbidden') {
     res.status(403).json({ error: 'Invitation is invalid or unavailable' })
+    return
+  }
+  if (error === 'target_is_administrator') {
+    res.status(403).json({ error: ADMINISTRATOR_PASSWORD_REFUSED, code: 'target_is_administrator' })
     return
   }
   if (error === 'not_accepted') {
@@ -241,7 +259,11 @@ async function invitationPasswordAuthFromRequest(req: Request): Promise<
   // A replay is an explicit success without a session. It must not continue
   // into the password change: the token no longer proves a pending invitation,
   // so it maps exactly like a not-pending acceptance instead of the 502 that
-  // marks a broken first-acceptance response.
+  // marks a broken first-acceptance response. The first acceptance by an
+  // administrator gives no session either, and says so.
+  if (accepted.data?.signInRequired) {
+    return administratorAcceptedResponse(accepted.data.teams)
+  }
   if (accepted.data?.replay) {
     return fallbackAcceptErrorResponse('not_pending')
   }

@@ -11,7 +11,8 @@
 
 ## Key Endpoints
 
-- `GET /api/v1/me` - current user + team + profile
+- `GET /api/v1/me` - current user + team + profile, with `isAdministrator: true` only for an
+  administrator
 - `GET /api/v1/me/contexts` - contexts authorized for the authenticated user
 - `GET /api/v1/me/agents` - agents authorized for the authenticated user
 - `GET /api/v1/me/sessions` - the user's desktop session catalog (`agent?`, `limit?`, `cursor?`)
@@ -21,12 +22,18 @@
 - `GET /api/v1/team/contexts` - contexts authorized for the authenticated team
 - `GET /api/v1/team/agents` - agents authorized for the authenticated team
 - `POST /api/v1/rpc/token` - issue short-lived RPC access token for `rpc-proxy`
+- `POST /api/v1/team` - create a team as the signed-in member, who becomes its `admin`. A deployment with
+  [unified accounts](../docs/deploy/releases-and-upgrades.md#unified-account-schema) answers
+  `403 {"error":"team_creation_requires_administrator"}`: only administrators create teams there, in
+  the Control UI. The answer is `503` with `authority_unverifiable` while control-api cannot verify who
+  administers the deployment
 - `GET /api/v1/team/members` - list team members
 - `POST /api/v1/team/members/invite` - invite member (`admin/inviter`)
 - `DELETE /api/v1/team/members/:userId` - remove member (`admin`)
 - `DELETE /api/v1/members/:userId` - retire a member account (`admin`); requires
   JSON `{ "reason": "<non-empty>" }` and an `Idempotency-Key` header. Missing
-  fields return `400`; this is a breaking v1 contract for direct clients.
+  fields return `400`; this is a breaking v1 contract for direct clients. Once
+  administrators are member accounts, one of them cannot be retired here (`403`).
 - `POST /api/v1/invitations/accept` - accept invitation after profile-ui sign-in
 - `GET /api/v1/directory/search?q=...` - lookup directory users for channel mapping
 
@@ -35,6 +42,12 @@
 - `admin`: invite and delete members
 - `inviter`: invite members
 - `member`: basic profile usage
+
+`control-api` checks the caller's current role on every team change. The role in
+the session token decides nothing: `external-rest-api` forwards the request and
+answers `403` when `control-api` refuses it. Before it renames a team it also
+reads the caller's current role, because `control-api` checks the role on that
+route only since v0.13.0.
 
 ## Environment
 

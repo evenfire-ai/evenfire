@@ -256,13 +256,29 @@ describe('routes/members', () => {
     }
   )
 
-  it('forwards a removal that is busy with its text and the time to wait', async () => {
+  it.each([
+    ['target_is_administrator', 'Only an administrator can remove an administrator'],
+    ['forbidden_uncontrolled_teams', 'You do not control all teams this member belongs to'],
+  ])('says why a retirement is refused: %s', async (code, error) => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
-    const body = {
-      error: 'removal_busy',
-      message: 'Nothing was changed. Try again in a moment.',
-      correlationId: 'retirement-correlation',
-    }
+    memberManagementMock.deleteManagedUser.mockRejectedValueOnce(
+      new ControlApiError('Control API request failed (403)', 403, { error: code })
+    )
+
+    await request(makeApp())
+      .delete(`/members/${TARGET_USER_ID}`)
+      .set('authorization', 'Bearer good-token')
+      .set('Idempotency-Key', 'retirement-replay-key')
+      .send({ reason: 'account closed' })
+      .expect(403, { error })
+  })
+
+  it.each([
+    { error: 'removal_busy', message: 'Nothing was changed. Try again in a moment.' },
+    { error: 'identity_busy' },
+  ])('forwards a removal that is busy and the time to wait: $error', async busy => {
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    const body = { ...busy, correlationId: 'retirement-correlation' }
     memberManagementMock.deleteManagedUser.mockRejectedValueOnce(
       new ControlApiError('Control API is busy', 503, body, {
         'retry-after': '5',

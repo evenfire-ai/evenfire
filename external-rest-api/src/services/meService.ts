@@ -131,6 +131,7 @@ export async function getMe(userId: string, teamId: string, sessionToken: string
       teamId: string | null
       teamName: string | null
       role: TeamRole | null
+      isAdministrator?: true
       profile: { displayName: string; channels: unknown }
     }>('GET', `/external/users/${userId}/me`, { query: { teamId }, userSessionToken: sessionToken })
     return {

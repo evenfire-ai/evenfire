@@ -9,14 +9,15 @@ import { config } from '../src/config.js'
  * The head External REST edge against the base control-api producer.
  *
  * The fixture bodies below are a snapshot of the base control-api at
- * `56c5e49cd` (identical to `562d2e480` for these files). The seam is a loopback
+ * `56c5e49cd` (identical to `562d2e480` for these files; the two team routes of the
+ * rename are the same in v0.12.0 and v0.12.1). The seam is a loopback
  * `node:http` stub with the real `createApp()`, `controlApiClient` and `fetch`;
  * only the edge's local session verifier is mocked, so a red comes from the base
  * producer contract rather than from a mocked client.
  *
  * The stub enforces the two base preconditions the edge depends on:
  *   - 401 `{"error":"Unauthorized"}` without `x-user-session-token` on
- *     `/external/users/*` and `/external/teams`;
+ *     `/external/users/*` and `/external/teams*`;
  *   - 400 `{"error":"invalid payload"}` when a `/external/auth/session-token`
  *     body is missing one of `userId`, `email`, `teamId`, `role`.
  */
@@ -65,6 +66,8 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 
 function createBaseControlApiProducer() {
   const calls: RecordedCall[] = []
+  // The role in the caller's active team_members row, which base reads for `/current`.
+  const membership: { role: 'admin' | 'inviter' | 'member' } = { role: 'member' }
   const server = createServer(async (req, res) => {
     const body = await readJsonBody(req)
     const path = req.url ?? ''
@@ -81,7 +84,7 @@ function createBaseControlApiProducer() {
     // Base preconditions: the session-plane routes require the forwarded
     // session token, and the session-token mint requires its four body fields.
     if (
-      (path.startsWith('/api/v1/external/users/') || path === '/api/v1/external/teams') &&
+      (path.startsWith('/api/v1/external/users/') || path.startsWith('/api/v1/external/teams')) &&
       !sessionToken
     ) {
       respond(401, { error: 'Unauthorized' })
@@ -106,6 +109,19 @@ function createBaseControlApiProducer() {
     }
     if (req.method === 'GET' && path.startsWith('/api/v1/external/users/')) {
       respond(200, { team_id: NEXT_TEAM_ID, role: 'member', team_name: 'Synthetic Next Team' })
+      return
+    }
+    if (
+      req.method === 'GET' &&
+      path === `/api/v1/external/teams/${CURRENT_TEAM_ID}/users/${MEMBER_ID}/current`
+    ) {
+      respond(200, { id: CURRENT_TEAM_ID, name: 'Synthetic Team', role: membership.role })
+      return
+    }
+    // Base checks that the session's team is the team in the path. The role check of
+    // this route came with v0.13.0, so the stub answers every role.
+    if (req.method === 'PUT' && path === `/api/v1/external/teams/${CURRENT_TEAM_ID}/name`) {
+      respond(200, { id: CURRENT_TEAM_ID, name: body?.name })
       return
     }
     if (req.method === 'POST' && path === '/api/v1/external/teams') {
@@ -143,7 +159,7 @@ function createBaseControlApiProducer() {
     }
     respond(500, { error: 'unexpected_test_upstream_request' })
   })
-  return { server, calls }
+  return { server, calls, membership }
 }
 
 describe('head External REST against the base control-api', () => {
@@ -166,6 +182,7 @@ describe('head External REST against the base control-api', () => {
 
   beforeEach(() => {
     producer.calls.length = 0
+    producer.membership.role = 'member'
   })
 
   afterAll(async () => {
@@ -220,6 +237,46 @@ describe('head External REST against the base control-api', () => {
       teamId: CREATED_TEAM_ID,
       role: 'admin',
     })
+  })
+
+  it.each(['inviter', 'member'] as const)(
+    'refuses a rename by a current %s before the base rename route is called',
+    async role => {
+      producer.membership.role = role
+
+      const response = await request(createApp())
+        .put('/api/v1/team/name')
+        .set('authorization', `Bearer ${BASE_SESSION_TOKEN}`)
+        .send({ name: 'Synthetic Renamed Team' })
+
+      expect(response.status).toBe(403)
+      expect(response.body).toEqual({ error: 'You are not allowed to rename the team' })
+      expect(producer.calls.map(call => `${call.method} ${call.path}`)).toEqual([
+        `GET /api/v1/external/teams/${CURRENT_TEAM_ID}/users/${MEMBER_ID}/current`,
+      ])
+    }
+  )
+
+  it('renames a team for a current admin against the base routes', async () => {
+    producer.membership.role = 'admin'
+
+    const response = await request(createApp())
+      .put('/api/v1/team/name')
+      .set('authorization', `Bearer ${BASE_SESSION_TOKEN}`)
+      .send({ name: 'Synthetic Renamed Team' })
+
+    expect(response.status).toBe(200)
+    expect(response.body).toEqual({
+      team: { id: CURRENT_TEAM_ID, name: 'Synthetic Renamed Team' },
+    })
+    expect(producer.calls.map(call => `${call.method} ${call.path}`)).toEqual([
+      `GET /api/v1/external/teams/${CURRENT_TEAM_ID}/users/${MEMBER_ID}/current`,
+      `PUT /api/v1/external/teams/${CURRENT_TEAM_ID}/name`,
+    ])
+    expect(producer.calls.map(call => call.sessionToken)).toEqual([
+      BASE_SESSION_TOKEN,
+      BASE_SESSION_TOKEN,
+    ])
   })
 
   it('never publishes the base session token from a password reset', async () => {
