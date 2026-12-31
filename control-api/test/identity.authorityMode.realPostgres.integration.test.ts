@@ -703,7 +703,12 @@ describeRealPostgres('the authority of a deployment on real PostgreSQL', () => {
       expect(routes.length).toBeGreaterThan(200)
       for (const { method, path } of routes) {
         const response = await request(app)[method as 'get'](path).set('Cookie', cookie)
-        yield { name: `${method} ${path}`, status: response.status, body: response.body as unknown }
+        yield {
+          name: `${method} ${path}`,
+          status: response.status,
+          body: response.body as unknown,
+          cookies: response.headers['set-cookie'] as unknown,
+        }
       }
     }
     const PUBLIC_ROUTES = [
@@ -771,13 +776,32 @@ describeRealPostgres('the authority of a deployment on real PostgreSQL', () => {
           expect(response.body, path).toEqual(refusal)
           expect(response.headers['set-cookie'], path).toBeUndefined()
         }
-        for await (const response of signedIn()) {
-          expect(response).toEqual({ name: response.name, status: 503, body: refusal })
+        // The sign-out alone removes the cookie, and says what it could not do.
+        const signOut = {
+          name: 'post /api/v1/admin/auth/logout',
+          status: 503,
+          body: {
+            ...refusal,
+            message: expect.stringMatching(/signed out in this browser.*not ended on the server/),
+          },
+          cookies: [expect.stringContaining(`${CONTROL_UI_ADMIN_SESSION_COOKIE}=;`)],
         }
+        const names: string[] = []
+        for await (const response of signedIn()) {
+          const { name } = response
+          names.push(name)
+          expect(response).toEqual(
+            name === signOut.name
+              ? signOut
+              : { name, status: 503, body: refusal, cookies: undefined }
+          )
+        }
+        expect(names).toContain(signOut.name)
         // Mounted with router.use, so it is not in that list.
         const proxied = await get('/gfs/proxy/v1/resources/root/children')
         expect(proxied.status).toBe(503)
         expect(proxied.body).toEqual(refusal)
+        expect(proxied.headers['set-cookie']).toBeUndefined()
         expect((await resolveExternalGfsAuthority(desktopUserId)).kind).not.toBe('linked-admin')
         // Without a session the answer is the usual one.
         expect((await request(app).get('/api/v1/admin/auth/me')).status).toBe(401)
