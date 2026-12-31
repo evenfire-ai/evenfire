@@ -20,6 +20,7 @@ import { setUserContexts } from '../src/services/directory/contextAccess.js'
 import { passwordLoginData } from '../src/services/directory/login.js'
 import {
   acceptInvitationById,
+  createPasswordSetupInvitationForUser,
   deleteManagedUserForUser,
   softDeleteMember,
 } from '../src/services/directory/membership.js'
@@ -684,6 +685,10 @@ describeRealPostgres('member removal ends the access of the member on real Postg
     const adminDesktop = await acceptedInvitation({
       purpose: 'admin_desktop_access',
       acceptedUserId: userId,
+    })
+    const passwordReset = await acceptedInvitation({
+      purpose: 'password_reset',
+      acceptedUserId: userId,
       teamId: null,
     })
     const formerAddress = await fixture.invite(`former-${email}`, {
@@ -719,7 +724,14 @@ describeRealPostgres('member removal ends the access of the member on real Postg
 
     // Added after the sign-in, which claims the ones that name no account.
     const withoutAccount = await acceptedInvitation({})
-    const ids = [invitationId, withoutAccount, ofAnother, adminDesktop, formerAddress]
+    const ids = [
+      invitationId,
+      withoutAccount,
+      ofAnother,
+      adminDesktop,
+      passwordReset,
+      formerAddress,
+    ]
     const before = await invitations(ids)
     expect(before.map(row => row.status)).toEqual(ids.map(() => 'accepted'))
 
@@ -730,7 +742,8 @@ describeRealPostgres('member removal ends the access of the member on real Postg
       [invitationId]: 'revoked',
       [withoutAccount]: 'revoked',
       [ofAnother]: 'accepted',
-      [adminDesktop]: 'accepted',
+      [adminDesktop]: 'revoked',
+      [passwordReset]: 'accepted',
       [formerAddress]: 'revoked',
     })
     const acceptedAt = (rows: typeof after) =>
@@ -743,8 +756,9 @@ describeRealPostgres('member removal ends the access of the member on real Postg
     expect((await accounts()).rows).toEqual([])
     expect(await requestProfilePasswordReset(email)).toEqual({ requested: true })
     const resets = await testPool.query(
-      `SELECT id FROM invitations WHERE email = $1 AND purpose = 'password_reset'`,
-      [email]
+      `SELECT id FROM invitations
+        WHERE email = $1 AND purpose = 'password_reset' AND id <> $2`,
+      [email, passwordReset]
     )
     expect(resets.rows).toEqual([])
 
@@ -765,6 +779,61 @@ describeRealPostgres('member removal ends the access of the member on real Postg
     ])
     expect(members.rows).toEqual([])
   })
+
+  describe.each(['member_invitation', 'admin_desktop_access'] as const)(
+    'an accepted invitation (%s) whose account was deleted',
+    purpose => {
+      it('gives its team to no other member', async () => {
+        const teamId = await fixture.seedTeam('ended-team')
+        const ownTeamId = await fixture.seedTeam('own-team')
+        const member = await fixture.seedUser('other-member', 'deleted')
+        const email = `ended-${randomUUID()}@fixture.test`
+        const invitationId = await fixture.invite(email, { purpose, teamId })
+        const accepted = await acceptInvitationById([], email, invitationId)
+        if ('error' in accepted) throw new Error(String(accepted.error))
+        const teamsOf = async (userId: string) =>
+          (
+            await testPool.query<{ team_id: string }>(
+              `SELECT team_id::text AS team_id FROM team_members WHERE user_id = $1`,
+              [userId]
+            )
+          ).rows.map(row => row.team_id)
+        expect(await teamsOf(accepted.data.userId)).toEqual([teamId])
+
+        expect(await removeByAdministrator(accepted.data.userId)).toMatchObject({
+          outcome: 'deleted',
+        })
+        const { rows } = await testPool.query(
+          `SELECT status, accepted_user_id FROM invitations WHERE id = $1`,
+          [invitationId]
+        )
+        expect(rows).toEqual([{ status: 'revoked', accepted_user_id: null }])
+
+        await updateAdminUserContext(member.id, email, undefined, [])
+        expect(await createPasswordSetupInvitationForUser(member.id)).toEqual({
+          error: 'no_accepted_invitation',
+        })
+        // The sign-in restores a missing membership from the member's own invitation.
+        await fixture.invite(email, {
+          purpose,
+          status: 'accepted',
+          teamId: ownTeamId,
+          acceptedUserId: member.id,
+        })
+        const password = 'ended-invitation-fixture'
+        await testPool.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
+          member.id,
+          await bcrypt.hash(password, 12),
+        ])
+        await testPool.query('DELETE FROM password_verification_pace')
+        expect(await passwordLoginData({ email, password })).toMatchObject({
+          user: { id: member.id },
+          membership: { team_id: ownTeamId },
+        })
+        expect(await teamsOf(member.id)).toEqual([ownTeamId])
+      })
+    }
+  )
 
   describe('when an administrator changes the address of a member', () => {
     const open = [

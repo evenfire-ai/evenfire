@@ -214,10 +214,12 @@ export async function endInvitationsToFormerAddressInTransaction(
 }
 
 /**
- * Revokes the accepted `member_invitation` invitations of an account that is
- * about to be deleted: an accepted invitation stands for the membership of its
- * account and ends with it. `accepted_at` stays. A retired account keeps them,
- * because every use of one checks the lifecycle of the account.
+ * Revokes the accepted invitations of an account that is about to be deleted,
+ * for both purposes that carry teams: an accepted invitation stands for the
+ * membership of its account and ends with it. `accepted_at` stays. A
+ * `password_reset` invitation carries no teams and stays as it is. A retired
+ * account keeps its invitations, because every use of one checks the lifecycle
+ * of the account.
  */
 export async function endAcceptedInvitationsInTransaction(
   db: DbClient,
@@ -229,7 +231,7 @@ export async function endAcceptedInvitationsInTransaction(
        FROM users member
       WHERE member.id = $1::uuid
         AND invitations.status = 'accepted'
-        AND invitations.purpose = 'member_invitation'
+        AND invitations.purpose IN ('member_invitation', 'admin_desktop_access')
         AND (
           invitations.accepted_user_id = member.id
           OR (
