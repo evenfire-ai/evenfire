@@ -22,7 +22,7 @@
  * Requires:
  *   - minikube cluster with the credential-rotation feature deployed
  *   - port-forward to control-api on :8090 (`make minikube-pf-all`)
- *   - kubectl configured for context KUBECTL_CONTEXT (default clerum-test)
+ *   - kubectl configured for context KUBECONTEXT (default clerum-test)
  *
  * Run:
  *   cd tests/e2e && npx vitest run integration/mcp-secret-rotation-failure

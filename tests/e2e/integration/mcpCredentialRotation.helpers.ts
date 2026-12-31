@@ -24,8 +24,8 @@
  */
 import { execFileSync, spawn } from 'child_process'
 import { createHash, randomBytes } from 'crypto'
+import { kubeContext } from '../helpers.js'
 import { ADMIN_SESSION_COOKIE, adminLogin as signIn } from '../helpers/adminLogin.js'
-import { requireSafeKubeContext } from '../helpers/safeTarget.js'
 import {
   CONTROL_API_URL,
   deleteJson,
@@ -56,10 +56,8 @@ function requireSafeName(envName: string, value: string): string {
   return value
 }
 
-export const KUBECTL_CONTEXT = requireSafeName(
-  'KUBECTL_CONTEXT',
-  requireSafeKubeContext(process.env.KUBECTL_CONTEXT ?? 'clerum-test')
-)
+// The same cluster as the RPC tokens and the Host status of mcp-host/tool-discovery.test.ts.
+const KUBE_CONTEXT = requireSafeName('KUBECONTEXT', kubeContext())
 export const MCP_SERVERS_NAMESPACE = requireSafeName(
   'TEST_MCP_SERVERS_NAMESPACE',
   process.env.TEST_MCP_SERVERS_NAMESPACE ?? 'mcp-server'
@@ -131,9 +129,9 @@ function tokenizeArgs(args: string): string[] {
 
 export function kubectl(args: string): string {
   // execFileSync (no shell): the context and every token go in as argv elements,
-  // so nothing is interpolated into a command line. KUBECTL_CONTEXT is also
+  // so nothing is interpolated into a command line. KUBE_CONTEXT is also
   // validated at the source (requireSafeName).
-  return execFileSync('kubectl', ['--context', KUBECTL_CONTEXT, ...tokenizeArgs(args)], {
+  return execFileSync('kubectl', ['--context', KUBE_CONTEXT, ...tokenizeArgs(args)], {
     encoding: 'utf-8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim()
@@ -151,7 +149,7 @@ export function kubectlApply(yaml: string): string {
   // execFileSync (no shell): the YAML goes in via stdin and the context via an
   // argv element, so nothing is interpolated into a command line at all.
   // Closes CodeQL #828.
-  return execFileSync('kubectl', ['--context', KUBECTL_CONTEXT, 'apply', '-f', '-'], {
+  return execFileSync('kubectl', ['--context', KUBE_CONTEXT, 'apply', '-f', '-'], {
     encoding: 'utf-8',
     input: yaml,
   }).trim()
@@ -707,7 +705,7 @@ export async function withServicePortForward<T>(
     'kubectl',
     [
       '--context',
-      KUBECTL_CONTEXT,
+      KUBE_CONTEXT,
       '-n',
       namespace,
       'port-forward',

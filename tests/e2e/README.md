@@ -72,8 +72,7 @@ What the two files allow:
   `E2E_ALLOWED_CONTEXTS` (names with commas between them) replaces the first two. Only the
   name is checked, not the server behind it. The Vitest suites use the first of `KUBECONTEXT`,
   `KUBE_CONTEXT` and `MINIKUBE_PROFILE` that is set, or else `clerum-test`, and never the context
-  that kubectl has selected. The connector rotation suites and `channel-reader-via-api` read
-  `KUBECTL_CONTEXT` instead.
+  that kubectl has selected. Only `channel-reader-via-api` reads `KUBECTL_CONTEXT` instead.
 - **Addresses:** on this computer only, unless `E2E_ALLOW_REMOTE=1`. A port-forward into another
   cluster looks local too.
 - **Registry:** the scripts that publish or install refuse a control-api whose registry is not in

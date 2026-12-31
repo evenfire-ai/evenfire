@@ -48,7 +48,7 @@ const files = [
   ['tests/e2e/mcp-host/desktop-proxy-hop-e2e.test.ts', 'KUBECONTEXT', ['RPC_PROXY_URL']],
   ['tests/e2e/mcp-host/desktop-tools-e2e.test.ts', 'KUBECONTEXT', ['MCP_HOST_URL']],
   ['tests/e2e/mcp-host/sse-redaction.test.ts', 'KUBECONTEXT', ['MCP_HOST_URL']],
-  ['tests/e2e/integration/mcpCredentialRotation.helpers.ts', 'KUBECTL_CONTEXT', []],
+  ['tests/e2e/integration/mcpCredentialRotation.helpers.ts', 'KUBECONTEXT', []],
   ['tests/e2e/integration/network-policies.test.ts', 'KUBECONTEXT', []],
   ['tests/e2e/integration/registry-pull-secret-runtime.test.ts', 'KUBECONTEXT', []],
   ['tests/e2e/playwright/control-ui/communication-channel-access.helpers.ts', 'KUBECONTEXT', []],
@@ -135,7 +135,7 @@ const callers = [
   ['tests/e2e/gfsFixtureCore.ts', 'E2E_K8S_CONTEXT', ["kubectlOut(['get', 'pods'])"]],
   [
     'tests/e2e/integration/mcpCredentialRotation.helpers.ts',
-    'KUBECTL_CONTEXT',
+    'KUBECONTEXT',
     ["kubectl('get pods')", "kubectlApply('{}')"],
   ],
   [
