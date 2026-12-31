@@ -358,13 +358,23 @@ for db in not_deployed empty absent present partial unreadable; do
   expect "$without" "$without_rc" "database=$db with runtime-role-login only"
 done
 [ "$without" = target_unreadable ] || fail "the comparison ran without a refusal"
-reset_state; database absent; write_floor control-api:runtime-role-login
-publish registry example/control-api:other runtime-role-login
-guard "$OTHER_TOOLING" --image control-api=example/control-api:other
-expect eligible 0 "a floor that names runtime-role-login"
-guard_old
-expect release_below_floor 3 "a floor that names runtime-role-login, older image"
 pass "a capability that no floor names changes no answer"
+
+# The floor names the schema as well, so that it decides without the database.
+BOTH_TOOLING="$TMP/both-tooling"
+mkdir -p "$BOTH_TOOLING"
+printf '{"capabilities": ["identity-foundation", "runtime-role-login"]}\n' \
+  >"$BOTH_TOOLING/control-api-release-capabilities.json"
+reset_state; database absent
+write_floor control-api:identity-foundation,control-api:runtime-role-login
+publish registry example/control-api:both identity-foundation,runtime-role-login
+guard "$BOTH_TOOLING" --image control-api=example/control-api:both
+expect eligible 0 "a floor that names runtime-role-login"
+guard "$BOTH_TOOLING" --image control-api=example/control-api:new
+expect release_below_floor 3 "a floor that names runtime-role-login, image without it"
+guard "$CAPABLE_TOOLING" --image control-api=example/control-api:both
+expect release_below_floor 3 "a floor that names runtime-role-login, tooling without it"
+pass "a floor that names runtime-role-login refuses a release without it"
 
 reset_state; database absent; write_floor control-api:identity-foundation
 guard_old
