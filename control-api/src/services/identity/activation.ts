@@ -330,13 +330,6 @@ async function insertAdministrator(
   return inserted.rowCount ?? 0
 }
 
-/** The id that the Registry knows somebody by, if its evidence says that it still does. */
-function registrySubjectOf(legacyAdminId: string, { registry }: Manifest): string | null {
-  if (registry.trust !== 'CORROBORATED') return null
-  const subject = registry.facts.subjects.find(({ sub }) => sub === legacyAdminId)
-  return subject?.accounts.some(({ binding }) => binding === 'bound') ? legacyAdminId : null
-}
-
 /** One statement writes each account: the mark, the generation and, for a new one, the password. */
 async function moveAdministrators(
   db: DbTransactionClient,
@@ -362,10 +355,12 @@ async function moveAdministrators(
             )
           ).rowCount
     if (written !== 1) throw new Error(`the account ${person.userId} was not written`)
+    // Without `registry_subject`: the switch refuses a connection to the Registry, so
+    // nobody keeps an id there.
     await db.query(
-      `INSERT INTO identity_admin_mappings (legacy_admin_id, user_id, registry_subject)
-       VALUES ($1::uuid, $2::uuid, $3)`,
-      [person.legacyAdminId, person.userId, registrySubjectOf(person.legacyAdminId, manifest)]
+      `INSERT INTO identity_admin_mappings (legacy_admin_id, user_id)
+       VALUES ($1::uuid, $2::uuid)`,
+      [person.legacyAdminId, person.userId]
     )
     moved.push(person)
   }

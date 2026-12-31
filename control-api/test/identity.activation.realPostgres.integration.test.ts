@@ -284,10 +284,7 @@ describeRealPostgres('the switch to member accounts', () => {
       ])
     })
 
-    it.each([
-      ['keeps the id in the Registry of those whose account there is bound', false],
-      ['has no id in the Registry after the installation was disconnected', true],
-    ])('the mapping %s', async (_title, isDisconnected) => {
+    it('is refused while connected to the Registry, and the mapping has no id there afterwards', async () => {
       const { matched, single } = await here.prepare()
       const deploymentId = randomUUID()
       const keyId = randomUUID()
@@ -352,17 +349,18 @@ describeRealPostgres('the switch to member accounts', () => {
           accessLogEntrySeen: true,
         },
       })
-      if (isDisconnected) {
-        await here.db.query('DELETE FROM registry_connection')
-        await here.attest(single.id, { registry: { disconnected: 'Disconnected for the switch' } })
-      }
-      const evidence = await here.evidence()
-      evidence.registry.status = isDisconnected ? 'not_applicable' : 'contained'
-      await here.switched({ evidence })
+      expect(await here.activate({ evidence: await here.evidence() })).toMatchObject({
+        outcome: 'refused',
+        reasons: [{ code: 'registry_connected' }],
+      })
+
+      await here.db.query('DELETE FROM registry_connection')
+      await here.attest(single.id, { registry: { disconnected: 'Disconnected for the switch' } })
+      await here.switched()
       const mappings = await here.rowsOf('identity_admin_mappings')
       expect(
         Object.fromEntries(mappings.map(row => [row.legacy_admin_id, row.registry_subject]))
-      ).toEqual({ [matched.id]: isDisconnected ? null : matched.id, [single.id]: null })
+      ).toEqual({ [matched.id]: null, [single.id]: null })
     })
 
     it('writes one statement for each person, one event and one line of the log', async () => {

@@ -29,7 +29,7 @@ function evidence(): ActivationEvidence {
       readAt: ago(MINUTE),
     },
     registry: {
-      status: 'contained',
+      status: 'not_applicable',
       evidenceDigest: 'b'.repeat(64),
       approvedBy: 'Fixture Owner',
       observedAt: ago(MINUTE),
@@ -101,7 +101,9 @@ describe('the evidence of the switch', () => {
     ['manifest.approved.0.branch', 'new_user'],
     ['openChannelAgents.readAt', '2026-12-30'],
     ['openChannelAgents.agents.0.agentName', 'fixture@example.test'],
-    ['registry.status', 'skipped'],
+    // Neither would ask whether there is still a connection to the Registry.
+    ['registry.status', 'contained'],
+    ['registry.status', 'accepted_window'],
     ['registry.approvedBy', 'fixture@example.test'],
     ['registry.approvedBy', ''],
     ['handover.status', 'pending'],

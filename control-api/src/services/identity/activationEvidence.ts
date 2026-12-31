@@ -42,11 +42,12 @@ const activationEvidenceSchema = z.strictObject({
     readAt: time,
   }),
   /**
-   * What was done about the access that the old administrators have in the Registry.
-   * `evidenceDigest` is the SHA-256 of the record that shows it.
+   * That there is no connection to the Registry, through which the old administrators
+   * could keep access. The switch asks for one all the same. `evidenceDigest` is the
+   * SHA-256 of the record that shows it.
    */
   registry: z.strictObject({
-    status: z.enum(['contained', 'not_applicable', 'accepted_window']),
+    status: z.literal('not_applicable'),
     evidenceDigest: digest,
     approvedBy: plainText,
     observedAt: time,

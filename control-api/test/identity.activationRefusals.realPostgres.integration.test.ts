@@ -204,29 +204,14 @@ describeRealPostgres('the switch to member accounts is not made', () => {
       })
     })
 
-    it('when an old administrator would keep access to the Registry for a while', async () => {
-      await here.prepare()
-      const evidence = await changedEvidence(({ registry }) => {
-        registry.status = 'accepted_window'
-      })
-      await refusedWith([{ code: 'registry_window_not_decided' }], { evidence })
-    })
-
     it('and says to disconnect from the Registry first and to connect again afterwards', async () => {
       await here.prepare()
-      const kept = await changedEvidence(({ registry }) => {
-        registry.status = 'accepted_window'
-      })
       const said = () => log.lines.filter(line => line.includes('registry_in_the_way'))
-      await refusal({ evidence: kept })
-      expect(said()).toHaveLength(1)
-      expect(said()[0]).toContain('"code":"registry_window_not_decided"')
-      expect(said()[0]).toMatch(/Disconnect .* before the switch.* Connect it again after/)
-
       Object.assign(config, { registryConnectionMode: 'managed', registryAuthEnabled: true })
       await refusal({ evidence: await here.evidence() })
-      expect(said()).toHaveLength(2)
-      expect(said()[1]).toContain('"code":"registry_connected"')
+      expect(said()).toHaveLength(1)
+      expect(said()[0]).toContain('"code":"registry_connected"')
+      expect(said()[0]).toMatch(/Disconnect .* before the switch.* Connect it again after/)
     })
 
     it.each([
@@ -592,7 +577,6 @@ describeRealPostgres('the switch to member accounts is not made', () => {
       )
     })
     const evidence = await changedEvidence(one => {
-      one.registry.status = 'accepted_window'
       one.handover.observedAt = '2026-01-01T00:00:00.000Z'
       delete one.reviewedAddresses
     })
@@ -601,11 +585,12 @@ describeRealPostgres('the switch to member accounts is not made', () => {
          (singleton, operation_id, owner_instance, owner_host, owner_pid)
        VALUES (true, gen_random_uuid(), gen_random_uuid(), 'fixture', 1)`
     )
+    Object.assign(config, { registryConnectionMode: 'managed', registryAuthEnabled: true })
     await refusedWith(
       [
         { code: 'evidence_stale', fields: ['handover.observedAt'] },
         { code: 'password_work_abandoned', rows: 1 },
-        { code: 'registry_window_not_decided' },
+        { code: 'registry_connected' },
         { code: 'CANONICAL_EMAIL_COLLISION', accounts: [ids.sort()] },
         { code: 'addresses_not_reviewed', digest: expect.any(String) as unknown as string },
       ],

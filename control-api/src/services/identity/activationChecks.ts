@@ -63,8 +63,6 @@ export type ActivationReason =
   /** Something about the administrators changed since the manifest of the evidence. */
   | { code: 'manifest_changed' }
   | { code: 'approved_list_differs'; missing: string[]; unexpected: string[] }
-  /** The evidence keeps the Registry. Disconnect first, and connect again afterwards. */
-  | { code: 'registry_window_not_decided' }
   /** There is a connection to the Registry. Disconnect first, and connect again afterwards. */
   | { code: 'registry_connected' }
   /** Under the locks the administrators were not exactly the approved ones. */
@@ -248,42 +246,28 @@ function manifestReasons(manifest: Manifest, evidence: ActivationEvidence): Acti
 }
 
 /**
- * Whether what was done about the Registry is enough to switch. The Registry knows an
- * administrator by the id of their account, and that is another one afterwards. Nothing
- * is carried over: an installation disconnects before the switch, and connects again
- * when it has unified accounts. So a connection is refused, and `accepted_window`, which
- * would keep the access of the old administrators for a while, is refused too.
+ * Whether there is a connection to the Registry, whatever the evidence says. The Registry
+ * knows an administrator by the id of their account, and that is another one afterwards.
+ * Nothing is carried over: an installation disconnects before the switch, and connects
+ * again when it has unified accounts. So a connection is refused.
  *
- * The reasons are only codes, so the log says what to do.
+ * The reason is only a code, so the log says what to do.
  */
-async function registryReasons(
-  db: DbClient,
-  evidence: ActivationEvidence
-): Promise<ActivationReason[]> {
-  const reasons = await findRegistryReasons(db, evidence)
-  for (const { code } of reasons) {
-    logger.warn(
-      { event: 'identity_activation_registry_in_the_way', code },
-      'Disconnect this installation from the Registry before the switch, and take the evidence ' +
-        'again. Connect it again after the switch.'
-    )
-  }
-  return reasons
-}
-
-async function findRegistryReasons(
-  db: DbClient,
-  { registry }: ActivationEvidence
-): Promise<ActivationReason[]> {
-  if (registry.status === 'accepted_window') return [{ code: 'registry_window_not_decided' }]
-  if (registry.status === 'contained') return []
+async function registryReasons(db: DbClient): Promise<ActivationReason[]> {
   const { connection } = await readRegistryConnection(db)
   // A managed deployment is connected through its configuration and has no row. The
   // question for a self-hosted one would read the same row again, on another connection.
   const isConnected =
     connection !== 'none' ||
     (config.registryConnectionMode === 'managed' && (await isRegistryAuthActive()))
-  return isConnected ? [{ code: 'registry_connected' }] : []
+  if (!isConnected) return []
+  const code = 'registry_connected'
+  logger.warn(
+    { event: 'identity_activation_registry_in_the_way', code },
+    'Disconnect this installation from the Registry before the switch, and take the evidence ' +
+      'again. Connect it again after the switch.'
+  )
+  return [{ code }]
 }
 
 /** A floor with old accounts has no identity keys at all, so it names no installation. */
@@ -360,7 +344,7 @@ export async function examine(
   const { rows } = work.rows[0] as { rows: number }
   if (rows > 0) reasons.push({ code: 'password_work_abandoned', rows })
 
-  reasons.push(...(await registryReasons(db, evidence)))
+  reasons.push(...(await registryReasons(db)))
   const manifest = await readManifest(db, now)
   reasons.push(...manifestReasons(manifest, evidence))
   const addresses = await reviewAddresses(db)

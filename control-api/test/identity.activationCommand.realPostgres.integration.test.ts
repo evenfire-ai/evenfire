@@ -232,7 +232,7 @@ describeRealPostgres('the command that switches to member accounts', () => {
   it('ends with 3 and every reason when it refuses, and says that nothing was tried', async () => {
     await here.prepare()
     const evidence = await here.evidence()
-    evidence.registry.status = 'accepted_window'
+    evidence.handover.observedAt = '2026-01-01T00:00:00.000Z'
     const file = await evidenceFile(evidence)
     await here.quiet()
     const other = new Client({ connectionString: here.url(), application_name: 'fixture-other' })
@@ -246,8 +246,8 @@ describeRealPostgres('the command that switches to member accounts', () => {
           deploymentId: DEPLOYMENT,
           trial: 'not_run',
           reasons: [
+            { code: 'evidence_stale', fields: ['handover.observedAt'] },
             { code: 'connections_open', connections: [{ applicationName: 'fixture-other' }] },
-            { code: 'registry_window_not_decided' },
           ],
         })
       }
