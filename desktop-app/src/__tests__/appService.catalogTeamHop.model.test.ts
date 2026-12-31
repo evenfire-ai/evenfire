@@ -1,22 +1,23 @@
 /**
  * The session catalog read against the team queue of main. A transient team
  * hop (`runWithTeamContext` to another team: workflows, RPC tokens of another
- * team's hosts) installs that team's session token
- * between two `switch-team` calls without any change the renderer can see.
- * control-api filters a catalog page by the token's team, so a read that
- * leaves inside the hop lists the other team's sessions, and a tail cursor
- * (hashed with the team) is refused.
+ * team's hosts) gives the session that team between two `switch-team` calls,
+ * without any change the renderer can see.
+ *
+ * The fake server lists the sessions of the user with the agents of every team,
+ * and its cursors name no team, so it answers the same inside a hop and outside.
+ * What this file holds is the order: a read takes its turn behind the hops
+ * already queued, asks for no team of its own and never leaves after a logout.
  *
  * Only `fetch` is faked (`createFakeExternalRest`): AppService and AuthClient
- * are real. This file adds the catalog route: its pages come from the
- * contract's `buildSessionCatalogPage`, and a cursor is checked with the
- * contract's `decodeSessionCatalogCursor` against the token's team, as
- * control-api's read service does.
+ * are real. The fake gives a token of its own to each `switch-team`, which is
+ * how the tests tell where a request left. This file adds the catalog route: its
+ * pages and cursors come from the contract.
  *
  * Invariants:
- * - S-T1: every catalog request carries a token of the session's deliberate
- *   team at that instant (the last team fixed by sign-in or a deliberate
- *   switch, or the target of a deliberate switch in flight).
+ * - S-T1: every catalog request leaves with the session in its deliberate team
+ *   at that instant (the last team fixed by sign-in or a deliberate switch, or
+ *   the target of a deliberate switch in flight), and so outside any hop.
  * - K-T1: no `switch-team` call is caused by a catalog read, nor by a listing of
  *   workflow approvals.
  *
@@ -59,7 +60,6 @@ const RUNS = Number(process.env.CATALOG_HOP_MODEL_RUNS ?? 100)
 const SEED = Number(process.env.CATALOG_HOP_MODEL_SEED ?? 16_101)
 
 const USER_ID = '0b9f6a4e-6d1c-4c3e-9a51-2f0d3c8e7a10'
-// control-api only scopes a cursor by a team id that is a UUID.
 const TEAM_A = '11111111-1111-4111-8111-111111111111'
 const TEAM_B = '22222222-2222-4222-8222-222222222222'
 const TEAM_C = '33333333-3333-4333-8333-333333333333'
@@ -90,11 +90,11 @@ const CATALOG_ROWS = [
   catalogRow('chat-3', Date.UTC(2026, 11, 1, 10)),
 ]
 
-/** The cursor control-api issues for team `teamId` after the first row. */
-function cursorFor(teamId: string): string {
+/** The cursor of the fake server after the first row. */
+function cursorAfterFirst(): string {
   const page = buildSessionCatalogPage(CATALOG_ROWS.slice(0, 2), {
     userId: USER_ID,
-    teamId,
+    teamId: null,
     agent: null,
     limit: 1,
   })
@@ -104,10 +104,10 @@ function cursorFor(teamId: string): string {
 
 const CATALOG_PATH = '/api/v1/me/sessions'
 
-function catalogRoute({ userId, teamId, url }: RouteContext): RouteReply {
+function catalogRoute({ userId, url }: RouteContext): RouteReply {
   const limit = Number(url.searchParams.get('limit') ?? 50)
   const cursor = url.searchParams.get('cursor')
-  const query = { userId, teamId, agent: null }
+  const query = { userId, teamId: null, agent: null }
   let rows = CATALOG_ROWS
   if (cursor !== null) {
     const position = decodeSessionCatalogCursor(cursor, query)
@@ -235,14 +235,14 @@ describe('the catalog read across a transient team hop', () => {
     expect(page.items.map(item => item.chatId)).toEqual(['chat-1', 'chat-2'])
   })
 
-  it('S-16-1b: a tail asked during a hop keeps its cursor valid', async () => {
+  it('S-16-1b: a tail asked during a hop waits for it too, and goes on from its cursor', async () => {
     const fake = createFakeRest([TEAM_A, TEAM_B])
     const service = signedIn(fake)
     const inHop = fake.rest.hold(workflowsOfTeam(TEAM_B))
     const workflows = listWorkflows(service)
     await inHop.reached
 
-    const tail = readCatalog(service, { limit: 2, cursor: cursorFor(TEAM_A) })
+    const tail = readCatalog(service, { limit: 2, cursor: cursorAfterFirst() })
     await ticks()
     inHop.release()
     const page = await tail
@@ -414,10 +414,9 @@ class CatalogTail extends Step {
     return 'tail'
   }
   start(real: Real) {
-    // Issued for the team the renderer sees now, as the feed's cursor would be.
     const read: Promise<CatalogSessionsPage> = readCatalog(real.service, {
       limit: 2,
-      cursor: cursorFor(real.deliberate),
+      cursor: cursorAfterFirst(),
     })
     track(real, read)
   }

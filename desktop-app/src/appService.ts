@@ -1193,6 +1193,7 @@ export type GfsNavigationResolution =
   | { status: 'resolved'; resource: ResolvedGfsResource }
   | { status: 'superseded' }
   | { status: 'unavailable' }
+  | { status: 'session_unconfirmed' }
 
 // Only thrown before the editor transport is invoked.
 class EditorPreDispatchExpiry extends Error {}
@@ -1255,14 +1256,13 @@ export class AppService {
   private nativeAuthEnvironmentCommitQueue: Promise<void> = Promise.resolve()
   private gfsAuthEpoch = 0
   private gfsDispatchBlocked = true
-  // A transient runWithTeamContext hop temporarily installs another team's
-  // token in sessionToken. Existing GFS jobs keep their scope and go on, sending
-  // with whichever token is current, but no new GFS upload starts then.
+  // A transient runWithTeamContext hop temporarily gives the session another
+  // team; its token stays the same. Existing GFS jobs keep their scope and go
+  // on, but no new GFS upload starts then.
   // Exempt: the click-navigation read (resolveGfsUriForNavigation) may run
-  // with the hop token and is deliberately not gated on this depth. GFS
-  // authority is per user, not per team: the server mints a user-scoped token
-  // and resolves across every active membership, so the hop token reads
-  // exactly what the home token would, and blocking would drop real clicks.
+  // inside a hop and is deliberately not gated on this depth. GFS authority is
+  // per user, not per team: the server resolves across every active membership,
+  // so it reads the same there, and blocking would drop real clicks.
   private gfsTransientTeamHopDepth = 0
   private gfsOwnedTeamTransitionDepth = 0
   // While a `runWithTeamContext` hop that will restore the original team is in
@@ -4073,7 +4073,7 @@ export class AppService {
     editorEvidence: 'session_expired' | null
   }> {
     const receipt = this.captureEditorReceipt(workspace, isDocumentCurrent, true)
-    // The legacy request starts immediately; it cannot borrow a transient team's token as editor authority.
+    // The legacy request starts immediately; but not as editor authority inside a team hop.
     const committedAtStart = Boolean(
       receipt && this.gfsOwnedTeamTransitionDepth === 0 && this.editorReceiptMatches(receipt)
     )
@@ -4122,9 +4122,8 @@ export class AppService {
    * this never throws: the caller needs to tell "the session this click
    * belonged to is gone" (drop silently) from "nothing to open" (tell the user).
    *
-   * Authority is `(gfsAuthEpoch, me.id)`, not the token: transient team hops
-   * swap the token without changing GFS authority, which the server scopes to
-   * the user, so comparing tokens would drop legitimate clicks.
+   * Authority is `(gfsAuthEpoch, me.id)`, not the token: a renewal replaces the
+   * token of the same session, so comparing tokens would drop legitimate clicks.
    */
   async resolveGfsUriForNavigation(uri: string): Promise<GfsNavigationResolution> {
     const userId = this.me?.id
@@ -4137,7 +4136,9 @@ export class AppService {
       resource = await this.sendWithSession(token => this.gfsClient.resolveUri(uri, token))
     } catch (error) {
       if (!stillCurrent()) return { status: 'superseded' }
-      // The renderer shows one generic message for every failure cause. Only
+      // It says nothing about the location, which may open in a moment.
+      if (error instanceof SessionUnconfirmedError) return { status: 'session_unconfirmed' }
+      // The renderer shows one generic message for every other failure. Only
       // the error class is logged: GfsUriError messages embed the URI the
       // renderer sent, and a CR/LF in it would forge log lines.
       console.warn(
@@ -4290,11 +4291,10 @@ export class AppService {
    * a valid Host reference included) are dropped from the page, not the page.
    */
   async listCatalogSessions(query: CatalogSessionsQuery): Promise<CatalogSessionsPage> {
-    // The read waits for the team hops already queued: during a hop the session
-    // token is another team's, and control-api filters the page by the token's
-    // team, so the page would list that team's sessions without any change the
-    // renderer could see. No team is named: a deliberate team switch that lands
-    // while the read waits must not turn it into a hop back to the old team.
+    // The page holds the user's sessions with the agents of every team, and a
+    // cursor goes on in any of them, so no team is named: naming one would turn
+    // the read into a team hop. It still takes its turn behind the hops already
+    // queued, like every other read of a team.
     const raw = await this.runWithTeamContext(null, token =>
       this.authClient.listMySessions(token, query)
     )
@@ -4868,7 +4868,7 @@ export class AppService {
 
   async listGfsUploadSessions(drive?: string): Promise<DesktopGfsUploadSummary[]> {
     // Listing persisted state is read-only and must remain available while a
-    // finite internal team hop temporarily borrows another team's token.
+    // finite internal team hop temporarily borrows another team.
     const scope = this.currentDesktopGfsUploadScope(drive, { allowTransientTeamHop: true })
     const state = await this.readDesktopGfsUploadState()
     return state.records
@@ -5713,12 +5713,10 @@ export class AppService {
 
   async refreshAccessCatalog(): Promise<AccessCatalog> {
     this.rpcTokenManager.clear()
-    // The catalog belongs to one committed session and is stamped with that
-    // session's team. A transient team hop and a deliberate team switch replace
-    // the committed token and principal in steps while they hold the native
-    // commit owner, so the session is read and the requests are sent under that
-    // owner, and the catalog is published under it. The answers are awaited
-    // outside the owner: nothing else waits for a catalog build.
+    // The catalog is stamped with the session's team. Team hops, switches and
+    // renewals change the session while they hold the commit owner, so it is
+    // read, asked with and published under that owner. The answers are awaited
+    // outside it: nothing else waits for a catalog build.
     for (let build = 1; build <= 2; build += 1) {
       const ready = this.waitForToken()
       if (ready) await ready
@@ -5744,9 +5742,9 @@ export class AppService {
             'stale_auth_epoch: the session ended while the access catalog was being built'
           )
         }
-        // A transient team hop gives the session a new token and restores the
-        // same principal without advancing the generation, so the token is not
-        // compared: a catalog built across a hop still belongs to this session.
+        // The token is not compared: a renewal replaces it and the session goes
+        // on. A transient team hop restores the same principal without advancing
+        // the generation, so a catalog built across one still belongs here.
         if (
           this.sessionGeneration !== session.sessionGeneration ||
           this.me.teamId !== session.me.teamId

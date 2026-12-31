@@ -22,6 +22,7 @@ import {
   resolvedDirectory,
   resolvedFile,
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
+import { SESSION_UNCONFIRMED_TEXT } from '../../../../src/sessionUnconfirmed'
 
 // The real navigation controller and the real activation core; only the main
 // process bridge (resolve, user-navigation generation, openUrl) is
@@ -34,7 +35,10 @@ type Resolution = Awaited<ReturnType<Window['clerum']['gfs']['resolveForNavigati
 // module's note on `DownloadResult`).
 type ResolvedResource = Awaited<ReturnType<typeof resolveResource>>
 type ResolvedKind = 'dir' | 'markdown' | 'image' | 'binary'
-type Outcome = { kind: ResolvedKind; index: number } | { kind: 'unavailable' }
+type Outcome =
+  | { kind: ResolvedKind; index: number }
+  | { kind: 'unavailable' }
+  | { kind: 'session_unconfirmed' }
 
 const RESOURCE_INDEXES = [0, 1, 2] as const
 let producedResources: Record<ResolvedKind, ResolvedResource[]>
@@ -50,13 +54,13 @@ beforeAll(async () => {
   }
 })
 
-function resourceFor(outcome: Exclude<Outcome, { kind: 'unavailable' }>): ResolvedResource {
+function resourceFor(outcome: Extract<Outcome, { index: number }>): ResolvedResource {
   return producedResources[outcome.kind][outcome.index]!
 }
 
 function scriptedResolution(outcome: Outcome): Resolution {
-  return outcome.kind === 'unavailable'
-    ? { status: 'unavailable' }
+  return !('index' in outcome)
+    ? { status: outcome.kind }
     : ({ status: 'resolved', resource: resourceFor(outcome) } as Resolution)
 }
 
@@ -74,7 +78,7 @@ function tabKey(tab: WorkspaceTab): string {
 }
 
 /** Independent of `gfsResourceOpenTarget`: the destination L1 requires per kind. */
-function expectedDestinationKey(outcome: Exclude<Outcome, { kind: 'unavailable' }>): string {
+function expectedDestinationKey(outcome: Extract<Outcome, { index: number }>): string {
   const { gfsUri } = resourceFor(outcome)
   switch (outcome.kind) {
     case 'dir':
@@ -376,6 +380,17 @@ describe('chat link activation — scenarios', () => {
     await release(0)
     expect(h.pushToast.mock.calls).toEqual([[CHAT_GFS_LINK_UNAVAILABLE_MESSAGE, 'error']])
     expect({ tabs: h.tabs(), active: h.activeKey() }).toEqual(before)
+  })
+
+  it('says that the session could not be confirmed, not that the location is unavailable', async () => {
+    const { gate, release } = manualGates()
+    const h = createHarness(gate)
+    await h.userNavigation('plugins')
+    const tabs = h.tabs()
+    await h.clickGfs('gfs://main/later', { kind: 'session_unconfirmed' })
+    await release(0)
+    expect(h.pushToast.mock.calls).toEqual([[SESSION_UNCONFIRMED_TEXT, 'error']])
+    expect(h.tabs()).toEqual(tabs)
   })
 
   it('S-8: a web click with a gfs resolve pending opens only the browser', async () => {
@@ -697,7 +712,7 @@ function applyCompletions(model: RefModel, real: Harness) {
     const click = model.pending.get(callId)!
     model.pending.delete(callId)
     if (click.seq !== model.navSeq || click.sessionVersion !== model.sessionVersion) continue
-    if (click.outcome.kind === 'unavailable') model.toasts += 1
+    if (!('index' in click.outcome)) model.toasts += 1
     else openInModel(model, expectedDestinationKey(click.outcome))
   }
   model.appliedCompletions = real.completions.length

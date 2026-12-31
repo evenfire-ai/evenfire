@@ -66,6 +66,17 @@ describe('a start with a saved session', () => {
     expect(session.renewals()).toBe(1)
   })
 
+  it('takes the user id of `/me` in either of its spellings', async () => {
+    const session = await started()
+    const id = sessionUuid('user-a').replace(/-/g, '').toUpperCase()
+    session.overrides.set(ME, {
+      status: 200,
+      body: { id, email: 'user-a@example.test', teamId: null },
+    })
+    expect(await session.open()).toMatchObject({ authenticated: true, me: { id } })
+    expect(session.disk.token).toBe(session.token)
+  })
+
   it('renews an expired token once, and saves the new one before anybody uses it', async () => {
     const session = await started({ age: 9 * HOUR })
     let release!: () => void

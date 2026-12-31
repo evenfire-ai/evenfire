@@ -201,6 +201,7 @@ declare global {
         /**
          * Never rejects. `superseded`: the session the call started under is gone
          * (drop silently). `unavailable`: nothing to open (tell the user).
+         * `session_unconfirmed`: not known, because the session was not (say that).
          */
         resolveForNavigation: (uri: string) => Promise<
           | {
@@ -209,6 +210,7 @@ declare global {
             }
           | { status: 'superseded' }
           | { status: 'unavailable' }
+          | { status: 'session_unconfirmed' }
         >
         download: (
           uri: string,
