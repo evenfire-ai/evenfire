@@ -1823,6 +1823,9 @@ jobs:
       - name: Test the ghcr render guard
         run: bash scripts/tests/test-ghcr-render-guard.sh
 
+      - name: Test the rehearsal of the switch to unified accounts
+        run: bash scripts/tests/test-unified-identity-cutover.sh
+
   shell-syntax-part-2:
     name: Shell script syntax (part 2/4)
     runs-on: ubuntu-latest
@@ -1993,9 +1996,6 @@ jobs:
         # macOS gives TMPDIR a trailing slash, so "${TMPDIR:-/tmp}/x" holds an
         # interior "//"; run the contract suite in that shape too (#1942).
         run: TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh
-
-      - name: Test the rehearsal of the switch to unified accounts
-        run: bash scripts/tests/test-unified-identity-cutover.sh
 
   shell-syntax-part-4:
     name: Shell script syntax (part 4/4)
