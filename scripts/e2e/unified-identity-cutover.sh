@@ -24,6 +24,8 @@ SERVICES_NOTE=control-api-owner-command-state
 # in start_service_before_last_answer.
 STEP_LINE='s/^\[owner-command\] Step \([0-9][0-9]*\) of .*/\1/p'
 LAST_QUESTION='type the name of the context'
+# After a long stop the command shows this one with its context, to be run by a person.
+DELETE_RECIPE_HOSTS='-n sandbox-recipes delete pod -l clerum.io/component=workflow-mcp-host'
 WORKFLOW=unified-identity-cutover
 BROWSERS="$REPO_ROOT/tests/e2e/playwright"
 
@@ -592,6 +594,13 @@ start_restored() {
   answer yes && apart_ends_with 900 0
 }
 
+# Without the services these pods have lost their access, and they still look healthy.
+delete_recipe_hosts() {
+  apart_says "$DELETE_RECIPE_HOSTS" || return 1
+  # shellcheck disable=SC2086 # The words of a command.
+  change delete-recipe-hosts kc $DELETE_RECIPE_HOSTS
+}
+
 # control-api is started by hand, as somebody could do it who does not know the guide.
 start_control_api_by_hand() {
   set_logins || return 1
@@ -771,6 +780,7 @@ step_6() {
   check 'the database and the release floor say the old accounts' installation_has legacy
   check 'the services have their logins' change set-logins set_logins
   check 'the services start again, and the file system gets its logins' start_restored
+  check 'the pods of recipes that have lost their access are deleted, as the command says' delete_recipe_hosts
   check 'all services run again, and the command left nothing in the cluster' wait_for 300 services_run
   check 'the accounts are those of the backup' accounts_are_unchanged
   check 'both administrators and the member can sign in' everybody_can_sign_in
@@ -864,6 +874,7 @@ step_8() {
   reopen
   check 'the services have their logins' change set-logins set_logins
   check 'the services start again, and the file system gets its logins' start_restored
+  check 'the pods of recipes that have lost their access are deleted, as the command says' delete_recipe_hosts
   check 'all services run again, and the command left nothing in the cluster' wait_for 300 services_run
   check 'an administrator who was signed in before the restore is not any more' is_signed_out earlier-admin
   check 'a member who was signed in before the restore is not any more' is_signed_out earlier-member
@@ -871,6 +882,9 @@ step_8() {
   check 'the file from before the backup can be read' member_reads 'first text'
   check 'the file from after the backup is not there' file_is_not_there "$lost"
   use_installation
+  not_covered 'the rights that were taken away after the backup, which somebody has to find in the logs and take away again'
+  not_covered 'the schedules of recipes that are gone, which somebody has to delete after a restore'
+  not_covered 'new pods in place of the deleted ones of recipes: no recipe of this rehearsal has such a pod'
 }
 write_file_in_new_folder() { give_folder && member_writes_file; }
 

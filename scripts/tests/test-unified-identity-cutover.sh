@@ -115,6 +115,8 @@ case "$command" in
     echo 1 >"$S/replicas-gfsc-writer"
     asks yes 'Is step 6 done?' && asks yes 'Can you sign in?' || exit 1
     starts_services
+    [ -e "$S/shows-no-hosts" ] ||
+      note "  kubectl --context $context -n sandbox-recipes delete pod -l clerum.io/component=workflow-mcp-host"
     ;;
   activate)
     note 'Step 1 of 10: look at the installation.'
@@ -247,6 +249,7 @@ case "$*" in
     name="${name#* rollout status deployment/}"
     [ ! -e "$S/not-ready-${name%% *}" ]
     ;;
+  *' -n sandbox-recipes delete pod -l clerum.io/component=workflow-mcp-host') echo delete_recipe_hosts >>"$S/calls" ;;
   *' scale --replicas=1 deployment/workflow-recipes') echo 1 >"$S/replicas-workflow-recipes" ;;
   *' patch configmap control-api-owner-command-state '*'"stoppedAt":null'*) rm -f "$S/stopped-at" ;;
   *' patch configmap control-api-owner-command-state '*) touch "$S/stopped-at" ;;
@@ -507,6 +510,7 @@ owner prepare-reactivation: 0
 set_logins
 give_file_logins_back
 owner start: 0
+delete_recipe_hosts
 owner activate: 130
 owner start: 0
 owner activate: 130
@@ -525,6 +529,7 @@ owner start: 1
 set_logins
 give_file_logins_back
 owner start: 0
+delete_recipe_hosts
 empty_installation
 migration --overlay --fresh-install rehearsal-RUN
 kill_migration_pod
@@ -557,6 +562,7 @@ expect_text "$LOG" 'without service, from step 3 to the first good sign-in: ' 't
 awk 'NR == 1 { backup = $1 } NR < 8 { sum += $1 } NR == 8 { whole = $1 } END { exit !(backup >= 1 && sum <= whole) }' \
   "$TMP/times" || fail 'the time without service leaves out the backup or the first sign-in'
 for text in 'a connection to a real plugin registry' 'an image registry that wants a sign-in' 'the wait of 65 minutes' \
+  'the rights that were taken away after the backup' 'the schedules of recipes that are gone' \
   'the window of the Desktop app' 'a real identity provider' 'hosted for a customer' \
   'closing the ways in from outside' 'an install into a cluster that never had one'; do
   [ "$(grep -cF -- "$text" "$LOG")" -ge 2 ] || fail "the log does not name at its end what was not checked: $text"
@@ -641,6 +647,7 @@ fails 7 legacy +does-not-look-again 'the same command goes on, and refuses to sw
 fails 7 legacy +evidence-is-old 'the same command goes on, and refuses to switch'
 fails 7 legacy +can-be-interrupted 'a Ctrl-C while the switch is written does not count'
 fails 8 canonical file_is_not_there 'the file from after the backup is not there'
+fails 8 canonical +shows-no-hosts 'the pods of recipes that have lost their access are deleted'
 fails 9 canonical second_setup_is_refused 'nobody can do the setup a second time'
 pass 'a check that fails ends the run, and what was started ends with it'
 
