@@ -177,6 +177,13 @@ up. Everything else stays on the release digest, and the run ends with an
 explicit `SHADOWED:` list of what is local and what is not. The next
 `make minikube-setup` re-pulls and discards the shadow set.
 
+If your tree brings a newer database schema than the published release, that
+setup is refused with `release_below_floor` after the pre-gate, and so is
+`make minikube-deploy-all` when you run it yourself: both check the published
+control-api, which is older than the database now. Keep using
+`make minikube-pre-gate-sync`, which checks the images it built, or see
+[Going back to an older branch](#going-back-to-an-older-branch).
+
 Two changes it cannot cover in that mode, both of which stop the gate instead of
 passing it: a changed path that maps to no image at all, and a cluster whose
 release images name no commit this clone has (so the changed set is unknowable).
@@ -770,9 +777,28 @@ Without `CONTROL_DB_RESET_PVC_UID` the target stops with an error.
 **Development profiles only.** The database wipe does not delete the release
 floor, the ConfigMap `control-api-release-floor`. Once a profile has run a
 branch with a newer database schema, an older branch is refused with
-`release_below_floor` (or `pin_missing`): `make minikube-db-reset` and
-`ARGS="--reset-db"` refuse before anything is wiped, and `make minikube-setup`
-and `make minikube-deploy-all` refuse before the overlay is applied.
+`release_below_floor` (or `pin_missing`): `make minikube-setup` and
+`make minikube-pre-gate-sync` refuse before they change the cluster,
+`make minikube-db-reset` refuses before anything is wiped,
+`make minikube-deploy-all` refuses before the overlay is applied, and
+`make minikube-deploy-service SVC=control-api` refuses before the build. A setup or
+a service deploy that builds the images itself checks them once more, before the
+wipe, the overlay or the restart.
+
+`make minikube-pre-gate-sync` checks a second time, when its images are built. Until
+that check accepts them, `control-api` and `workflow-recipes` stay at 0 replicas,
+because the new images have replaced the ones they ran. That is so when the check
+refuses them, and also when the run ends before the check has an answer, for example
+because `control-postgres` does not start or because you interrupt it. The last lines
+of the output say which of the two it was. The next run that passes builds the images
+again and starts both. A database reset does not begin while `control-api` is at 0, and
+it brings `workflow-recipes` back to the count it finds. If you are going to wipe the
+database anyway, start both right before the reset. Do not do that otherwise:
+
+```bash
+kubectl --context clerum-test -n control-plane scale --replicas=1 \
+  deployment/control-api deployment/workflow-recipes
+```
 
 To move such a profile back, check out the older branch and rebuild its images
 first. The images already on the profile come from the newer branch, and the
@@ -801,13 +827,16 @@ kubectl --context clerum-test -n control-plane delete configmap control-api-rele
   CONTROL_DB_RESET_PVC_UID='<uid>' make minikube-setup
 ```
 
-A damaged floor stops the same four commands, before anything is wiped or the
-overlay is applied: `requiredCapabilities` is there but empty or malformed, or
-the ConfigMap cannot be parsed. The two that wipe also stop when the ConfigMap
-cannot be read at all. The message names the cause. If the cluster did not
-answer, bring it back and run the command again. If the floor itself is damaged,
-delete the ConfigMap as above and run the command again: a wipe then goes ahead,
-and an apply is judged by the database instead.
+A damaged floor stops the same commands at the same point:
+`requiredCapabilities` is there but empty or malformed, or the ConfigMap cannot be
+parsed. Before a wipe, before the restart of `control-api` alone, and at the second
+check of `make minikube-pre-gate-sync`, they also stop when the ConfigMap cannot be read
+at all. That second check then leaves `control-api` and `workflow-recipes` at 0
+replicas, like a refusal. The message names the cause. If the cluster did not answer,
+bring it back and run the command again. If the floor itself is damaged, delete the
+ConfigMap as above and run the command again: a wipe then goes ahead, and an apply or a
+restart is judged by the database instead. Keep a floor that the message calls in order:
+what it records is still needed.
 
 Do not do this on a cluster with data you need: going back below a recorded
 floor is not supported there.
