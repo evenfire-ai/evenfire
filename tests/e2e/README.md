@@ -58,6 +58,27 @@ Additionally, **bash E2E scripts** in `scripts/e2e/` exercise full WorkflowRecip
   `E2E_RUN_MCP_COMPACTION=1`, `E2E_RUN_CRON_SCHEDULER=1`, or
   `E2E_RUN_TELEGRAM_HTTP_DIRECT=1`.
 
+### Which systems a run may change
+
+Many of these tests and scripts create, change and delete data. Every TypeScript file here that
+calls `kubectl` uses a context that was checked with `helpers/safeTarget.ts`; most take it from
+`kubeContext()` in `helpers.ts`. `control-api-k8s`, `channel-reader-via-api`, `workflow-lifecycle`
+and the tests that load `mcp-host/runtimeAuth.ts` look at their addresses too, before the first
+change. Bash scripts do both with `scripts/e2e/e2e-lib.sh`. Not every script does, and not every
+test looks at its addresses, so look at your kubectl context and your port-forwards yourself too.
+What the two files allow:
+
+- **kubectl context:** `minikube`, `clerum-test` or a generated `clerum-*-<8hex>` profile.
+  `E2E_ALLOWED_CONTEXTS` (names with commas between them) replaces the first two. Only the
+  name is checked, not the server behind it. The Vitest suites use the first of `KUBECONTEXT`,
+  `KUBE_CONTEXT` and `MINIKUBE_PROFILE` that is set, or else `clerum-test`, and never the context
+  that kubectl has selected. The connector rotation suites and `channel-reader-via-api` read
+  `KUBECTL_CONTEXT` instead.
+- **Addresses:** on this computer only, unless `E2E_ALLOW_REMOTE=1`. A port-forward into another
+  cluster looks local too.
+- **Registry:** the scripts that publish or install refuse a control-api whose registry is not in
+  its cluster, unless `E2E_ALLOW_REMOTE=1`. By default Minikube uses the public registry.
+
 ### Canonical Seeded Identity
 
 Cluster-backed E2E must use the same login identity as the seed scripts.
@@ -230,7 +251,7 @@ Reason:
 Suggested order:
 
 ```bash
-./node_modules/.bin/playwright test --config control-ui/playwright.config.ts control-ui/e2e/workflow-endpoints.spec.ts control-ui/e2e/crd-trigger-schema.spec.ts control-ui/e2e/workflow-auth-hostRefs.spec.ts control-ui/e2e/trigger-grants-ui.spec.ts control-ui/e2e/trigger-grants-audit.spec.ts
+KUBECONTEXT=clerum-test ./node_modules/.bin/playwright test --config control-ui/playwright.config.ts control-ui/e2e/workflow-endpoints.spec.ts control-ui/e2e/crd-trigger-schema.spec.ts control-ui/e2e/workflow-auth-hostRefs.spec.ts control-ui/e2e/trigger-grants-ui.spec.ts control-ui/e2e/trigger-grants-audit.spec.ts
 npm --prefix desktop-app run test:e2e:playwright -- --grep "workflows|crd-fields|approval"
 ```
 

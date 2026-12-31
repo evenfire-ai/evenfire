@@ -12,44 +12,12 @@
  *   cd tests/e2e && npx vitest run mcp-host/desktop-tools-e2e.test.ts
  */
 import { beforeAll, describe, expect, it } from 'vitest'
-import { execSync } from 'child_process'
-import { createRequire } from 'module'
-import { MCP_HOST_URL, fetchJson, healthCheck, sleep, waitForIdle } from '../helpers'
-
-const require = createRequire(import.meta.url)
-const jwt = require('jsonwebtoken')
+import { MCP_HOST_URL, fetchJson, healthCheck, sleep, waitForIdle } from '../helpers.js'
+import { generateClusterJwt } from './runtimeAuth.js'
 
 const TASK_TIMEOUT = 120_000 // 2 min — LLM + tool execution
 
 let authToken: string
-
-/** Generate a JWT signed with the cluster's actual private key. */
-function generateClusterJwt(): string {
-  // Extract the RPC JWT private key from the cluster
-  const keyB64 = execSync(
-    "kubectl get secret control-api-secrets -n control-plane -o jsonpath='{.data.CONTROL_API_RPC_JWT_PRIVATE_KEY}'",
-    { encoding: 'utf-8' }
-  ).replace(/'/g, '')
-  const privateKey = Buffer.from(keyB64, 'base64').toString('utf-8')
-
-  return jwt.sign(
-    {
-      sub: 'e2e-desktop-test',
-      typ: 'user',
-      teamId: 'e2e-team',
-      scopes: ['host:message:invoke', 'host:status:read', 'host:task:read', 'host:activity:read'],
-      hostRefs: ['chatllm'],
-      jti: `e2e-desktop-${Date.now()}`,
-    },
-    privateKey,
-    {
-      algorithm: 'RS256',
-      issuer: 'control-api',
-      audience: 'rpc-proxy',
-      expiresIn: '1h',
-    }
-  )
-}
 
 /** Authenticated fetch helper. */
 async function authedFetch(
@@ -120,7 +88,11 @@ async function sendAndWaitForResult(
 describe('Desktop Tools E2E', () => {
   beforeAll(async () => {
     // Generate auth token from cluster secrets
-    authToken = generateClusterJwt()
+    authToken = generateClusterJwt(
+      ['host:message:invoke', 'host:status:read', 'host:task:read', 'host:activity:read'],
+      ['chatllm'],
+      'e2e-desktop-test'
+    )
 
     // Health check (authenticated)
     const { status } = await authedFetch(`${MCP_HOST_URL}/v1/runtime/health`)

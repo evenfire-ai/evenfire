@@ -28,6 +28,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 E2E_WORKFLOW_MODEL_PROVIDER="${E2E_WORKFLOW_MODEL_PROVIDER:-${CLERUM_MODEL_PROVIDER:-zai}}"
 E2E_WORKFLOW_MODEL_NAME="${E2E_WORKFLOW_MODEL_NAME:-${CLERUM_MODEL_NAME:-glm-4.7}}"
 source "${SCRIPT_DIR}/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
 
 # Always use kctl below so branch-scoped E2E runs do not inherit another
 # worktree's kubectl current-context.
@@ -62,6 +64,7 @@ if is_branch_scoped_e2e_context "$RUN_CONTEXT"; then
 fi
 log "Using Kubernetes context: ${RUN_CONTEXT}"
 log "Using control-api URL: ${CONTROL_API_URL}"
+# With unified accounts the administrator signs in with ADMIN_EMAIL instead.
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASS="${ADMIN_PASS:-changeme123!}"
 
@@ -70,7 +73,7 @@ SFS_HASH=$(printf '%s' "${SFS_NS}/${SFS_NAME}" | shasum -a 256 | cut -c1-10)
 WFC_NAME="wfc-${SFS_HASH}"
 PVC_NAME="sfs-${SFS_HASH}-files"
 SFS_SELECTOR="clerum.io/sharedfilesystem=${SFS_NAME},clerum.io/sharedfilesystem-namespace=${SFS_NS}"
-ADMIN_JAR=""
+ADMIN_HEADER_FILE=""
 
 cleanup() {
   header "Cleanup"
@@ -84,20 +87,17 @@ cleanup() {
   kctl delete pvc "$PVC_NAME" -n "$SFS_NS" --ignore-not-found 2>/dev/null || true
   kctl delete job -n "$SFS_NS" -l "$SFS_SELECTOR" --ignore-not-found 2>/dev/null || true
   kctl delete networkpolicy -n "$SFS_NS" -l "$SFS_SELECTOR" --ignore-not-found 2>/dev/null || true
-  [ -n "${ADMIN_JAR:-}" ] && rm -f "$ADMIN_JAR" >/dev/null 2>&1 || true
+  [ -n "${ADMIN_HEADER_FILE:-}" ] && rm -f "$ADMIN_HEADER_FILE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
+# Leaves the session as a header line in a file that only this user can read, and
+# that cleanup removes.
 get_admin_session() {
-  local resp
-  [ -n "${ADMIN_JAR:-}" ] || return 1
-  : > "$ADMIN_JAR"
-  resp=$(curl -sf -X POST "${CONTROL_API_URL}/api/v1/admin/auth/login" \
-    -c "$ADMIN_JAR" \
-    -H "Content-Type: application/json" \
-    -d "$(jq -cn --arg u "$ADMIN_USER" --arg p "$ADMIN_PASS" \
-      '{username: $u, password: $p}')" 2>/dev/null || echo "")
-  echo "$resp" | jq -e '.me.id // empty' >/dev/null 2>&1
+  [ -n "${ADMIN_HEADER_FILE:-}" ] || return 1
+  admin_login_use_curl "$CONTROL_API_URL"
+  admin_login ADMIN_USER ADMIN_EMAIL ADMIN_PASS || return 1
+  printf 'Cookie: %s=%s\n' "$ADMIN_LOGIN_COOKIE" "$ADMIN_LOGIN_SESSION" >"$ADMIN_HEADER_FILE"
 }
 
 wfc_service_probe() {
@@ -261,18 +261,26 @@ fi
 
 # Phase 6 — Authenticated wfc HTTP path through control-api admin proxy
 header "Phase 6 — wfc HTTP auth path through admin proxy"
-ADMIN_JAR=$(mktemp)
+ADMIN_HEADER_FILE=$(mktemp)
 if ! get_admin_session; then
-  fail "Admin login failed at ${CONTROL_API_URL}; run seed-test-data or set ADMIN_USER/ADMIN_PASS"
+  fail "Admin login failed at ${CONTROL_API_URL}: ${ADMIN_LOGIN_PROBLEM}; run seed-test-data or set ADMIN_USER/ADMIN_PASS, or ADMIN_EMAIL with unified accounts"
   print_results
   exit 1
 else
   ok "Admin session cookie obtained for control-api proxy"
-  ADMIN_PROXY_CURL=(-b "$ADMIN_JAR" -c "$ADMIN_JAR")
+  ADMIN_PROXY_CURL=(-H "@$ADMIN_HEADER_FILE")
   WFC_SIGNED_BODY=$(mktemp)
   WFC_SIGNED_STATUS=$(curl -sS -o "$WFC_SIGNED_BODY" -w "%{http_code}" -X POST \
     "${CONTROL_API_URL}/api/v1/admin/shared-filesystems/${SFS_NAME}/to""ken" \
     "${ADMIN_PROXY_CURL[@]}" || true)
+  WFC_SIGNED_ERROR=$(jq -r '.error // empty' "$WFC_SIGNED_BODY" 2>/dev/null || echo "")
+  # Nobody asks again about a token that has been handed out. An administrator with
+  # a member account gets none, because it would outlive a demotion, and uses the
+  # proxy. Only an administrator from before the member accounts still gets one.
+  BROWSING_TOKENS=yes
+  if [ "$WFC_SIGNED_STATUS" = "410" ] && [ "$WFC_SIGNED_ERROR" = "browsing_token_gone" ]; then
+    BROWSING_TOKENS=no
+  fi
   WFC_SIGNED_CLAIMS=$(jq -r '.["to" + "ken"] // empty' "$WFC_SIGNED_BODY" \
     | node -e 'const fs = require("fs"); const signed = fs.readFileSync(0, "utf8").trim(); const part = signed.split(".")[1]; if (!part) process.exit(1); const body = part.replace(/-/g, "+").replace(/_/g, "/"); process.stdout.write(Buffer.from(body, "base64").toString("utf8"));' \
     2>/dev/null || echo "{}")
@@ -280,7 +288,9 @@ else
   WFC_SIGNED_NS=$(printf '%s' "$WFC_SIGNED_CLAIMS" | jq -r '.sharedFileSystemNamespace // empty' 2>/dev/null || echo "")
   WFC_SIGNED_SCOPES=$(printf '%s' "$WFC_SIGNED_CLAIMS" \
     | jq -r '(.scopes // []) | sort | join(",")' 2>/dev/null || echo "")
-  if [ "$WFC_SIGNED_STATUS" = "200" ] \
+  if [ "$BROWSING_TOKENS" = "no" ]; then
+    ok "Control-api hands out no wfc browsing token to a member account; the proxy is the only way"
+  elif [ "$WFC_SIGNED_STATUS" = "200" ] \
     && [ "$WFC_SIGNED_SFS" = "$SFS_NAME" ] \
     && [ "$WFC_SIGNED_NS" = "$SFS_NS" ] \
     && [ "$WFC_SIGNED_SCOPES" = "files:read,files:write" ]; then
@@ -320,6 +330,11 @@ else
     "${ADMIN_PROXY_CURL[@]}" >/dev/null || true
 
   header "Phase 6c - wfc read/write scope enforcement"
+fi
+
+if [ "$BROWSING_TOKENS" = "no" ]; then
+  log "Skipped: this phase needs a browsing token with one scope, and control-api answers 410 browsing_token_gone to a member account"
+else
   READ_CLAIM_BODY=$(mktemp)
   READ_CLAIM_STATUS=$(curl -sS -o "$READ_CLAIM_BODY" -w "%{http_code}" -X POST \
     "${CONTROL_API_URL}/api/v1/admin/shared-filesystems/${SFS_NAME}/to""ken" \
@@ -407,7 +422,7 @@ else
   fail "Could not plant symlinked ancestor fixture"
 fi
 
-if [ ! -s "$ADMIN_JAR" ]; then
+if [ ! -s "$ADMIN_HEADER_FILE" ]; then
   fail "Cannot run symlinked ancestor proxy check without an admin session"
 fi
 

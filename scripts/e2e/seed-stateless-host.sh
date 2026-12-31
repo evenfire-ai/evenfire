@@ -23,6 +23,8 @@
 # cluster includes spec.lifecycle (fails loudly otherwise), kubectl + jq.
 # ======================================================================
 set -euo pipefail
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 CONTEXT="${CONTEXT:-$(kubectl config current-context)}"
 KC="kubectl --context=${CONTEXT}"
@@ -31,7 +33,10 @@ STATELESS_HOST="${E2E_STATELESS_HOST_REF:-chatllm-stateless}"
 SOURCE_HOST="${E2E_HOST_REF:-chatllm}"
 HOST_NS="${MCP_HOST_NS:-mcp-host}"
 DEV_EMAIL="${E2E_DEV_LOGIN_EMAIL:-test@clerum.io}"
+# The username signs in while the installation has the old administrator accounts,
+# the address once it has unified ones. On minikube it is the one of the base seed.
 ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
+ADMIN_EMAIL="${ADMIN_EMAIL:-}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 CONTROL_API_NS="${CONTROL_API_NS:-control-plane}"
 CONTROL_API_SVC="${CONTROL_API_SVC:-control-api}"
@@ -120,6 +125,9 @@ if [ -z "$ADMIN_PASSWORD" ] && is_minikube_context; then
   ADMIN_PASSWORD="$(printf '%s%s' 'changeme123' '!')"
 fi
 [ -n "$ADMIN_PASSWORD" ] || die "ADMIN_PASSWORD is required"
+if [ -z "$ADMIN_EMAIL" ] && is_minikube_context; then
+  ADMIN_EMAIL="admin@clerum.io"
+fi
 
 applied_flag="$($KC get host "$STATELESS_HOST" -n "$HOST_NS" \
   -o jsonpath='{.spec.lifecycle.stateless}' 2>/dev/null || echo "")"
@@ -129,14 +137,12 @@ fi
 ok "Host '${STATELESS_HOST}' present with spec.lifecycle.stateless=true (contextRef=$(echo "$NEW_JSON" | jq -r '.spec.contextRef') secretRef=$(echo "$NEW_JSON" | jq -r '.spec.secretRef'))"
 
 # ─── Step 2: control-api admin session ────────────────────────────────
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/e2e/seed-port-forward.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/seed-port-forward.sh"
-HEADER_FILE="$(mktemp "${TMPDIR:-/tmp}/seed-stateless-headers.XXXXXX")"
-cleanup() {
-  seed_port_forward_close
-  rm -f "$HEADER_FILE" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
+source "${SCRIPT_DIR}/seed-port-forward.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
+trap seed_port_forward_close EXIT
 # Without `exit` the seed would go on after a signal, with its port-forward closed.
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -146,44 +152,24 @@ seed_port_forward_open "$CONTEXT" "$CONTROL_API_NS" "$CONTROL_API_SVC" "$CONTROL
   || die "no port-forward of this seed to ${CONTROL_API_NS}/${CONTROL_API_SVC}:8090 on local port ${CONTROL_API_LOCAL_PORT}. No request was sent: whatever listens there can belong to another cluster. Free the port or set STATELESS_SEED_CAPI_LOCAL_PORT."
 CAPI_BASE="http://127.0.0.1:${CONTROL_API_LOCAL_PORT}/api/v1"
 
-: > "$HEADER_FILE"
-seed_port_forward_is_alive \
-  || die "the port-forward of this seed to ${CONTROL_API_NS}/${CONTROL_API_SVC} has ended. The administrator's password was not sent: whatever listens on local port ${CONTROL_API_LOCAL_PORT} now can belong to another cluster."
-LOGIN_RESP="$(curl -sS -w '\n%{http_code}' -D "$HEADER_FILE" \
-  -X POST "$CAPI_BASE/admin/auth/login" \
-  -H 'Content-Type: application/json' \
-  -d "$(jq -cn --arg u "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" '{username: $u, password: $p}')" || true)"
-LOGIN_CODE="$(echo "$LOGIN_RESP" | tail -n1)"
-[[ "$LOGIN_CODE" =~ ^2 ]] || die "admin login failed (status=${LOGIN_CODE}) — run the base seed first (scripts/e2e/seed-e2e-data.sh bootstraps the admin)"
-
-ADMIN_COOKIE=""
-while IFS= read -r header; do
-  header="${header%$'\r'}"
-  case "$(printf '%s' "$header" | tr '[:upper:]' '[:lower:]')" in
-    set-cookie:*)
-      cookie="${header#*:}"
-      cookie="${cookie#"${cookie%%[![:space:]]*}"}"
-      case "$cookie" in
-        control_ui_admin_session=*)
-          ADMIN_COOKIE="${cookie#control_ui_admin_session=}"
-          ADMIN_COOKIE="${ADMIN_COOKIE%%;*}"
-          ;;
-      esac
-      ;;
-  esac
-done < "$HEADER_FILE"
-[ -n "$ADMIN_COOKIE" ] || die "admin login did not return a control_ui_admin_session cookie"
+require_own_port_forward() {
+  seed_port_forward_is_alive ||
+    die "the port-forward of this seed to ${CONTROL_API_NS}/${CONTROL_API_SVC} has ended. The administrator's password was not sent: whatever listens on local port ${CONTROL_API_LOCAL_PORT} now can belong to another cluster."
+}
+admin_login_use_curl "http://127.0.0.1:${CONTROL_API_LOCAL_PORT}"
+ADMIN_LOGIN_BEFORE_REQUEST=require_own_port_forward
+admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD \
+  || die "admin login failed: ${ADMIN_LOGIN_PROBLEM} — run the base seed first (scripts/e2e/seed-e2e-data.sh bootstraps the admin)"
 ok "admin session obtained"
-
-AUTH_HDR=(-H "Cookie: control_ui_admin_session=${ADMIN_COOKIE}" -H 'Content-Type: application/json')
 
 admin_call() {
   # admin_call METHOD URL [BODY] → ADMIN_BODY on 2xx, dies otherwise.
   local method="$1" url="$2" body="${3:-}" resp code
   if [ -n "$body" ]; then
-    resp="$(curl -sS -w '\n%{http_code}' -X "$method" "$url" "${AUTH_HDR[@]}" -d "$body" || true)"
+    resp="$(admin_session_curl -sS -w '\n%{http_code}' -X "$method" "$url" \
+      -H 'Content-Type: application/json' -d "$body" || true)"
   else
-    resp="$(curl -sS -w '\n%{http_code}' -X "$method" "$url" "${AUTH_HDR[@]}" || true)"
+    resp="$(admin_session_curl -sS -w '\n%{http_code}' -X "$method" "$url" || true)"
   fi
   code="$(echo "$resp" | tail -n1)"
   ADMIN_BODY="$(echo "$resp" | sed '$d')"

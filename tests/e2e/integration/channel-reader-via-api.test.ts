@@ -28,9 +28,10 @@
  *   - kubectl configured for context KUBECTL_CONTEXT (default clerum-test)
  *
  * Env:
- *   CONTROL_API_URL          (default http://localhost:8090)
- *   KUBECTL_CONTEXT          (default clerum-test)
- *   TEST_ADMIN_USERNAME      (default admin)
+ *   CONTROL_API_URL          (default http://localhost:8090; elsewhere only with E2E_ALLOW_REMOTE=1)
+ *   KUBECTL_CONTEXT          (default clerum-test; others only with E2E_ALLOWED_CONTEXTS)
+ *   TEST_ADMIN_USERNAME      (default admin; the old administrator accounts)
+ *   ADMIN_EMAIL              (no default; needed instead with unified accounts)
  *   TEST_ADMIN_PASSWORD      (default changeme123!)
  *   TEST_CONTEXT_REF         (default context1)
  *   TEST_HOST_SECRET_REF     (default chatllm-api-keys)
@@ -43,9 +44,10 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execSync } from 'child_process'
 import { randomBytes } from 'crypto'
+import { adminLogin } from '../helpers/adminLogin.js'
+import { requireLocalAddress, requireSafeKubeContext } from '../helpers/safeTarget.js'
 import {
   CONTROL_API_URL,
-  bearer,
   deleteJson,
   isServiceUp,
   postJson,
@@ -54,7 +56,8 @@ import {
 
 // ─── Configuration ──────────────────────────────────────────────────────────
 
-const KUBECTL_CONTEXT = process.env.KUBECTL_CONTEXT ?? 'clerum-test'
+const KUBECTL_CONTEXT = requireSafeKubeContext(process.env.KUBECTL_CONTEXT ?? 'clerum-test')
+requireLocalAddress('CONTROL_API_URL', CONTROL_API_URL)
 const TEST_CONTEXT_REF = process.env.TEST_CONTEXT_REF ?? 'context1'
 const TEST_HOST_SECRET_REF = process.env.TEST_HOST_SECRET_REF ?? 'chatllm-api-keys'
 const TG_BOT_TOKEN = process.env.TG_BOT_TOKEN ?? 'fake-bot-token-for-shape-only'
@@ -124,7 +127,7 @@ async function waitFor<T>(
 // ─── Test fixture lifecycle ─────────────────────────────────────────────────
 
 let controlApiUp = false
-let adminToken = ''
+let adminCookie = ''
 
 // Opt-in skip: set when running unit-test pipelines that don't have the
 // minikube/dev cluster up. Default behavior is fail-fast — silently passing
@@ -147,22 +150,15 @@ beforeAll(async () => {
   }
 
   // Login. Uses default admin/changeme123! — override via TEST_ADMIN_*.
-  const adminUsername = process.env.TEST_ADMIN_USERNAME ?? 'admin'
-  const adminPassword = process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!'
-  const { status, data } = await postJson<{ token?: string }>(
-    `${CONTROL_API_URL}/api/v1/admin/auth/login`,
-    { username: adminUsername, password: adminPassword }
-  )
-  if (status === 200 && data.token) {
-    adminToken = data.token
-  } else {
-    // Login failure with a reachable control-api always fails — there is no
-    // valid scenario where the suite should pass with no admin token.
-    throw new Error(
-      `[channel-reader-via-api] admin login failed (status=${status}). ` +
-        `Override credentials with TEST_ADMIN_USERNAME / TEST_ADMIN_PASSWORD if defaults are wrong.`
-    )
-  }
+  // A refusal with a reachable control-api fails the suite: there is no valid
+  // scenario where it should pass with no administrator signed in.
+  const { cookie } = await adminLogin({
+    baseUrl: CONTROL_API_URL,
+    username: process.env.TEST_ADMIN_USERNAME ?? 'admin',
+    usernameVariable: 'TEST_ADMIN_USERNAME',
+    password: process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!',
+  })
+  adminCookie = cookie
 
   // Pre-create supporting fixtures (Host CRD requires both).
   // We trust the cluster has TEST_CONTEXT_REF + TEST_HOST_SECRET_REF
@@ -207,15 +203,15 @@ describe('channel-reader via control-api', () => {
   let initialDeployUid = ''
   let initialAnnotationHash = ''
 
-  it('admin login produced a JWT', () => {
+  it('admin login produced a session', () => {
     if (!controlApiUp) return
-    expect(adminToken.length).toBeGreaterThan(0)
+    expect(adminCookie.length).toBeGreaterThan(0)
   })
 
   it(
     'Host CRD is reconciled by HCC into a per-host channel-reader Deployment',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       const dep = await waitFor(
         `Deployment ${DEPLOY_NAME} in ${CHANNELS_NAMESPACE}`,
@@ -239,7 +235,7 @@ describe('channel-reader via control-api', () => {
   )
 
   it('POST /admin/communication-channels creates the CC', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     // The generic admin/:resource router uses POST for create and PUT for
     // update (PUT requires existing resource). UI hits PUT for both because
@@ -259,7 +255,7 @@ describe('channel-reader via control-api', () => {
           ],
         },
       },
-      bearer(adminToken)
+      { Cookie: adminCookie }
     )
     expect([200, 201]).toContain(status)
 
@@ -271,7 +267,7 @@ describe('channel-reader via control-api', () => {
   })
 
   it('PUT /admin/communication-channels/:name updates the CC (rotation of allowed senders)', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const { status } = await putJson(
       `${CONTROL_API_URL}/api/v1/admin/communication-channels/${encodeURIComponent(CHANNEL_NAME)}`,
@@ -287,7 +283,7 @@ describe('channel-reader via control-api', () => {
           ],
         },
       },
-      bearer(adminToken)
+      { Cookie: adminCookie }
     )
     expect(status).toBe(200)
 
@@ -298,7 +294,7 @@ describe('channel-reader via control-api', () => {
   })
 
   it('PUT /admin/communication-channels/:name/credentials creates the credentials Secret and CC ref', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const { status, data } = await putJson<{
       name: string
@@ -308,7 +304,7 @@ describe('channel-reader via control-api', () => {
     }>(
       `${CONTROL_API_URL}/api/v1/admin/communication-channels/${encodeURIComponent(CHANNEL_NAME)}/credentials`,
       { 'telegram-bot-token': TG_BOT_TOKEN },
-      bearer(adminToken)
+      { Cookie: adminCookie }
     )
     expect(status).toBe(200)
     expect(data.name).toBe(CHANNEL_NAME)
@@ -330,7 +326,7 @@ describe('channel-reader via control-api', () => {
   it(
     'HCC patches credentials-revision annotation within timeout',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       const annotationHash = await waitFor(
         `clerum.io/credentials-revision annotation on ${DEPLOY_NAME}`,
@@ -351,7 +347,7 @@ describe('channel-reader via control-api', () => {
   it(
     'pod rolls and ends up Running without static credential env values',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       // Wait for the new ReplicaSet's pod to be Ready
       await waitFor(
@@ -392,7 +388,7 @@ describe('channel-reader via control-api', () => {
   )
 
   it('channel-reader egress policy does not allow the workflow approval gateway', () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const policy = kubectl(
       `get networkpolicy channel-reader-${TEST_HOST}-egress -n ${CHANNELS_NAMESPACE} -o yaml`
@@ -408,7 +404,7 @@ describe('channel-reader via control-api', () => {
   it.skipIf(!HAS_LIVE_BOT_TOKEN)(
     'channel-reader connects to Telegram (requires real TG_BOT_TOKEN)',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       await waitFor(
         `"[Telegram] Connected as @" log line in pod`,
@@ -423,12 +419,12 @@ describe('channel-reader via control-api', () => {
   )
 
   it('PUT /admin/communication-channels/:name/credentials with same data is idempotent', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const { status, data } = await putJson<{ rotated: boolean }>(
       `${CONTROL_API_URL}/api/v1/admin/communication-channels/${encodeURIComponent(CHANNEL_NAME)}/credentials`,
       { 'telegram-bot-token': TG_BOT_TOKEN },
-      bearer(adminToken)
+      { Cookie: adminCookie }
     )
     expect(status).toBe(200)
     expect(data.rotated).toBe(true)
@@ -444,12 +440,12 @@ describe('channel-reader via control-api', () => {
   it(
     'PUT /admin/communication-channels/:name/credentials with different data updates the annotation',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       const { status, data } = await putJson<{ rotated: boolean }>(
         `${CONTROL_API_URL}/api/v1/admin/communication-channels/${encodeURIComponent(CHANNEL_NAME)}/credentials`,
         { 'telegram-bot-token': TG_BOT_TOKEN_ROTATED },
-        bearer(adminToken)
+        { Cookie: adminCookie }
       )
       expect(status).toBe(200)
       expect(data.rotated).toBe(true)
@@ -471,7 +467,7 @@ describe('channel-reader via control-api', () => {
   )
 
   it('CommunicationChannel still points at the credentials Secret after rotation', () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const ref = kubectl(
       `get communicationchannel ${CHANNEL_NAME} -n ${CHANNELS_NAMESPACE} -o jsonpath='{.spec.credentialsSecretRef.name}'`
@@ -480,11 +476,11 @@ describe('channel-reader via control-api', () => {
   })
 
   it('DELETE /admin/communication-channels/:name removes the credentials Secret', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const { status } = await deleteJson(
       `${CONTROL_API_URL}/api/v1/admin/communication-channels/${encodeURIComponent(CHANNEL_NAME)}`,
-      bearer(adminToken)
+      { Cookie: adminCookie }
     )
     expect(status).toBe(200)
 
@@ -514,7 +510,7 @@ describe('channel-reader via control-api', () => {
   it(
     'DELETE Host CRD cascades the channel-reader Deployment',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       kubectl(`delete host ${TEST_HOST} -n ${HOST_NAMESPACE} --ignore-not-found`)
 

@@ -476,7 +476,7 @@ test.afterEach(async () => {
 test('unauthenticated access does not expose the agent connector inventory', async ({ page }) => {
   // E2E_GUARDIAN_NAVIGATION: negative-route-guard — verify the protected agent route without a session.
   await page.goto('/agents/chatllm/connectors')
-  await expect(page.getByLabel('Username or email')).toBeVisible()
+  await expect(page.locator('#cu-login-user')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
   await expect(page.getByLabel('Main navigation')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Add connector', exact: true })).toHaveCount(0)

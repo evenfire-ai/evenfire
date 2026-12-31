@@ -1,17 +1,24 @@
 import { execFileSync } from 'child_process'
 import { createRequire } from 'module'
-import { MCP_HOST_URL, RPC_PROXY_URL, fetchJson, kubectl } from '../helpers.js'
+import { MCP_HOST_URL, RPC_PROXY_URL, fetchJson, kubeContext, kubectl } from '../helpers.js'
+import { requireLocalAddress } from '../helpers/safeTarget.js'
 import { E2E_TEST_EMAIL, getE2ETestCandidateEmails } from '../testUser.js'
 
 const require = createRequire(import.meta.url)
 const jwt = require('jsonwebtoken')
 const EXTERNAL_REST_API_URL = process.env.EXTERNAL_REST_API_URL || 'http://localhost:8091'
-const KUBECTL_CONTEXT = process.env.KUBECTL_CONTEXT || process.env.CONTEXT || 'clerum-test'
 const E2E_TEST_PASSWORD =
   process.env.E2E_DESKTOP_PASSWORD || process.env.ADMIN_PASSWORD || 'changeme123!'
 
+// This file reads the key that signs tokens, and sends a password and tokens to these
+// addresses. A test that loads it stops here with the wrong target.
+kubeContext()
+requireLocalAddress('EXTERNAL_REST_API_URL', EXTERNAL_REST_API_URL)
+requireLocalAddress('MCP_HOST_URL', MCP_HOST_URL)
+requireLocalAddress('RPC_PROXY_URL', RPC_PROXY_URL)
+
 function kubectlWithContext(args: string[]): string {
-  return execFileSync('kubectl', ['--context', KUBECTL_CONTEXT, ...args], {
+  return execFileSync('kubectl', ['--context', kubeContext(), ...args], {
     encoding: 'utf-8',
   }).trim()
 }
@@ -60,13 +67,13 @@ export function assertRpcAuthChainReady(): void {
     if (rpcProxyKey !== mcpHostKey) {
       throw new Error(
         [
-          `E2E auth preflight failed for context "${KUBECTL_CONTEXT}".`,
+          `E2E auth preflight failed for context "${kubeContext()}".`,
           'rpc-proxy and control-api are using a different JWT public key than mcp-host.',
           "This causes rpc-proxy -> mcp-host calls to fail with 'Invalid token'.",
           '',
           'Fix:',
           '  1. make minikube-sync-auth-key',
-          `  2. CONTEXT=${KUBECTL_CONTEXT} E2E_DEV_LOGIN_EMAIL=${E2E_TEST_EMAIL} scripts/minikube/seed-test-data.sh`,
+          `  2. CONTEXT=${kubeContext()} E2E_DEV_LOGIN_EMAIL=${E2E_TEST_EMAIL} scripts/minikube/seed-test-data.sh`,
         ].join('\n')
       )
     }
@@ -76,7 +83,7 @@ export function assertRpcAuthChainReady(): void {
     }
     throw new Error(
       [
-        `Unable to verify the cluster auth chain for context "${KUBECTL_CONTEXT}".`,
+        `Unable to verify the cluster auth chain for context "${kubeContext()}".`,
         'Cluster-backed mcp-host E2E requires live access to rpc-proxy-secrets and mcp-host-config.',
         `Original error: ${error instanceof Error ? error.message : String(error)}`,
       ].join('\n')
@@ -175,9 +182,9 @@ export async function issueRealRpcToken(scopes: string[], hostRefs: string[]): P
 
   throw new Error(
     [
-      `No authorized E2E user found for host access in context "${KUBECTL_CONTEXT}".`,
+      `No authorized E2E user found for host access in context "${kubeContext()}".`,
       `Canonical seeded user: ${E2E_TEST_EMAIL}`,
-      `Seed command: CONTEXT=${KUBECTL_CONTEXT} E2E_DEV_LOGIN_EMAIL=${E2E_TEST_EMAIL} scripts/minikube/seed-test-data.sh`,
+      `Seed command: CONTEXT=${kubeContext()} E2E_DEV_LOGIN_EMAIL=${E2E_TEST_EMAIL} scripts/minikube/seed-test-data.sh`,
       `Failures: ${failures.join('; ')}`,
     ].join('\n')
   )

@@ -122,6 +122,8 @@
 # the lane retires the person and deletes the agent and context grants written
 # since the phase started. The admin calls run inside the control-api pod
 # (admin-operations.cjs); the password and the session go through stdin only.
+# The administrator signs in with ADMIN_USERNAME (default: admin) or, with unified
+# accounts, with ADMIN_EMAIL, which has no default.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
@@ -144,6 +146,8 @@ source "$SCRIPT_DIR/e2e-lib.sh"
 source "$SCRIPT_DIR/load-dotenv.sh"
 # shellcheck source=scripts/e2e/admin-credentials.sh
 source "$SCRIPT_DIR/admin-credentials.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "$SCRIPT_DIR/../lib/admin-login.sh"
 
 CHANNELS_NS=channels
 CONTROL_PLANE_NS=control-plane
@@ -873,15 +877,15 @@ admin_program() {
   node "$LANE_DIR/admin-operations.cjs" program "$1" "$CONTROL_API_PORT" ${2+"$2"}
 }
 
-# admin_exec: runs the program on stdin inside the control-api pod.
-admin_exec() {
-  kctl -n "$CONTROL_PLANE_NS" exec "deployment/$CONTROL_API" -i -c "$CONTROL_API" -- node -
+# in_control_api <command...>: runs it inside the control-api pod with our stdin.
+in_control_api() {
+  kctl -n "$CONTROL_PLANE_NS" exec "deployment/$CONTROL_API" -i -c "$CONTROL_API" -- "$@"
 }
 
 # admin_operation <operation> <input json>: one operation with the admin session.
 # Its result line is printed and kept in <run dir>/admission-admin.log.
 admin_operation() {
-  printf '%s' "$admin_session" | admin_program "$1" "$2" | admin_exec | tee -a "$RUN_DIR/admission-admin.log"
+  printf '%s' "$admin_session" | admin_program "$1" "$2" | in_control_api node - | tee -a "$RUN_DIR/admission-admin.log"
 }
 
 # admission_check <number> <admitted|refused> <notices> <text>: sends message
@@ -954,10 +958,14 @@ run_admission() {
     admission_abort 'cannot resolve the admin password'
     return 2
   fi
-  if ! admin_session="$(e2e_write_nul_credentials "${ADMIN_USERNAME:-admin}" "$admin_secret" | admin_program login | admin_exec)"; then
-    admission_abort "the admin login on $CONTROL_API failed"
+  # shellcheck disable=SC2034 # both are read by their name
+  local admin_name="${ADMIN_USERNAME:-admin}"
+  admin_login_use_exec "http://localhost:$CONTROL_API_PORT" in_control_api
+  if ! admin_login admin_name ADMIN_EMAIL admin_secret; then
+    admission_abort "the admin login on $CONTROL_API failed: $ADMIN_LOGIN_PROBLEM"
     return 2
   fi
+  admin_session="$ADMIN_LOGIN_SESSION"
   if ! PRIVATE_DIR="$(mktemp -d "${tmp_root%/}/slack-lane.XXXXXX")" ||
     ! printf '%s' "$admin_session" |
     admin_program retire-user "{\"email\":\"$MEMBER_EMAIL\",\"idempotencyKey\":\"slack-lane-$RUN_EPOCH\"}" \

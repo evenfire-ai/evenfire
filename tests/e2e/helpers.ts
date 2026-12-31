@@ -2,17 +2,26 @@
  * E2E test helpers — shared utilities for all test suites.
  */
 import { execSync } from 'child_process'
+import { requireSafeKubeContext } from './helpers/safeTarget.js'
 
 export const MCP_HOST_URL = process.env.MCP_HOST_URL || 'http://localhost:8080'
 export const CTX_MAPPER_URL = process.env.CTX_MAPPER_URL || 'http://localhost:8081'
-export const KUBE_CONTEXT =
-  process.env.KUBECONTEXT ||
-  process.env.KUBE_CONTEXT ||
-  process.env.MINIKUBE_PROFILE ||
-  'clerum-test'
 export const MCP_HOST_NAMESPACE = process.env.E2E_MCP_HOST_NAMESPACE || 'mcp-host'
 export const RPC_PROXY_URL = process.env.RPC_PROXY_URL || 'http://localhost:8094'
 export const DEFAULT_HOST_REF = process.env.E2E_HOST_REF ?? 'chatllm'
+
+/**
+ * The cluster of these tests, for `kubectl --context`. Every call goes through the check, so
+ * that nobody uses a context that was not checked, or checks another one than is used.
+ */
+export function kubeContext(): string {
+  return requireSafeKubeContext(
+    process.env.KUBECONTEXT ||
+      process.env.KUBE_CONTEXT ||
+      process.env.MINIKUBE_PROFILE ||
+      'clerum-test'
+  )
+}
 
 let cachedMcpHostDeployment: string | undefined
 
@@ -237,13 +246,15 @@ export async function getGlobalMcpInventory(): Promise<any> {
 
 /** Run a kubectl command and return stdout. */
 export function kubectl(args: string): string {
-  return execSync(`kubectl --context=${shellQuote(KUBE_CONTEXT)} ${args}`, {
+  return execSync(`kubectl --context=${shellQuote(kubeContext())} ${args}`, {
     encoding: 'utf-8',
   }).trim()
 }
 
 export function resolveMcpHostDeployment(): string {
   if (cachedMcpHostDeployment) return cachedMcpHostDeployment
+  // Here, because the loop below takes every failure for a name that does not exist.
+  kubeContext()
 
   const configured = process.env.E2E_MCP_HOST_DEPLOYMENT
     ? [process.env.E2E_MCP_HOST_DEPLOYMENT]

@@ -5,16 +5,13 @@
 //   node admin-operations.cjs program <operation> <port> [<input json>]
 //
 // prints a program that the lane pipes into `kubectl exec -i ... -- node -`.
-// The secret of the call is read from stdin and only ever written into that
-// program, so it reaches no argument list: for `login` the admin user name and
-// password separated by a NUL byte, for every other operation the admin session
-// `login` printed.
+// The admin session is read from stdin and only ever written into that program,
+// so it reaches no argument list. The lane gets it from scripts/lib/admin-login.sh.
 //
 // In the pod the program prints one line and exits 0, or prints the failed call
 // (method, path, status and error code, never a body) on stderr and exits 1.
 //
 // Operations and their input:
-//   login                                 prints the admin session
 //   set-access   {channel, mode}          saves the channel as the edit page
 //                does after an access edit: `accessChange` with the access it
 //                read and the new one. `members` is saved with an empty list
@@ -59,7 +56,7 @@ function client({ port, session }) {
         .join(' ')
       throw new Error(`${method} ${url.pathname}: HTTP ${response.status} ${code}`.trimEnd())
     }
-    return { answer, response }
+    return answer
   }
 }
 
@@ -74,23 +71,13 @@ function readAccess(channel) {
 }
 
 const OPERATIONS = {
-  async login(call, { username, password }) {
-    const { response } = await call('POST', '/auth/login', { username, password })
-    const cookie = response.headers
-      .getSetCookie()
-      .find(value => value.startsWith(`${SESSION_COOKIE}=`))
-    const session = cookie ? cookie.slice(SESSION_COOKIE.length + 1).split(';')[0] : ''
-    if (!session) throw new Error('the login set no admin session cookie')
-    return session
-  },
-
   async 'set-access'(call, { channel, mode }) {
     const path = `/communication-channels/${encodeURIComponent(channel)}`
-    const { answer: stored } = await call('GET', path)
+    const stored = await call('GET', path)
     const base = readAccess(stored)
     const shown =
       mode === 'workspace' ? { users: base.users, teams: base.teams } : { users: [], teams: [] }
-    const { answer: saved } = await call('PUT', path, {
+    const saved = await call('PUT', path, {
       spec: { ...stored.spec, access: { mode, ...shown } },
       accessChange: { base, access: mode === 'workspace' ? { mode } : { mode, ...shown } },
     })
@@ -98,7 +85,7 @@ const OPERATIONS = {
     if (saved.accessChangeApplied !== true) {
       throw new Error(`PUT ${path}: the server did not process accessChange`)
     }
-    const after = readAccess((await call('GET', path)).answer)
+    const after = readAccess(await call('GET', path))
     if (after.mode !== mode || after.users.length || after.teams.length) {
       throw new Error(
         `${channel} is stored with mode ${after.mode}, ${after.users.length} user(s) and ${after.teams.length} team(s), not ${mode} with an empty list`
@@ -108,15 +95,15 @@ const OPERATIONS = {
   },
 
   async 'create-user'(call, { email, name }) {
-    const { answer } = await call('POST', '/users', { email, name })
+    const answer = await call('POST', '/users', { email, name })
     return { id: answer.id }
   },
 
   async 'revoke-agent'(call, { userId, agent }) {
     const path = `/users/${encodeURIComponent(userId)}/agents`
-    const { answer: current } = await call('GET', path)
+    const current = await call('GET', path)
     if (!current.agentNames.includes(agent)) throw new Error(`the user does not hold ${agent}`)
-    const { answer: updated } = await call('PUT', path, {
+    const updated = await call('PUT', path, {
       agentNames: current.agentNames.filter(name => name !== agent),
       expectedCurrentAgentNames: [...current.agentNames, ...(current.deletedAgentNames || [])],
     })
@@ -125,7 +112,7 @@ const OPERATIONS = {
   },
 
   async 'retire-user'(call, { email, idempotencyKey }) {
-    const { answer } = await call('GET', `/users?q=${encodeURIComponent(email)}`)
+    const answer = await call('GET', `/users?q=${encodeURIComponent(email)}`)
     const user = answer.items.find(item => item.email === email && item.lifecycleState === 'active')
     if (!user) return { retired: null }
     await call(
@@ -140,22 +127,14 @@ const OPERATIONS = {
 
 async function run({ operation, port, session, input }) {
   const result = await OPERATIONS[operation](client({ port, session }), input)
-  process.stdout.write(`${typeof result === 'string' ? result : JSON.stringify(result)}\n`)
+  process.stdout.write(`${JSON.stringify(result)}\n`)
 }
 
-function buildProgram(operation, port, inputText, secret) {
+function buildProgram(operation, port, inputText, session) {
   if (!Object.hasOwn(OPERATIONS, operation)) throw new Error(`unknown operation ${operation}`)
   if (!/^\d+$/.test(String(port || ''))) throw new Error(`invalid port ${port}`)
-  if (!secret) throw new Error('no secret on stdin')
-  const call = { operation, port: Number(port) }
-  if (operation === 'login') {
-    const [username, password] = secret.split('\0')
-    if (!username || !password) throw new Error('login needs <user name> NUL <password> on stdin')
-    call.input = { username, password }
-  } else {
-    call.session = secret
-    call.input = JSON.parse(inputText)
-  }
+  if (!session) throw new Error('no admin session on stdin')
+  const call = { operation, port: Number(port), session, input: JSON.parse(inputText) }
   return `globalThis.LANE_ADMIN_CALL = ${JSON.stringify(call)}\n${fs.readFileSync(__filename, 'utf8')}`
 }
 

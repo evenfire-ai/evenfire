@@ -17,7 +17,7 @@
  *
  * Prerequisites:
  *   1. Minikube running with mcp-host deployed from this branch.
- *   2. kubectl context = clerum-test (or override KUBECTL_CONTEXT).
+ *   2. kubectl context clerum-test (or another one in KUBECONTEXT).
  *   3. Port-forward: `kubectl port-forward svc/chatllm -n mcp-host 8080:8080`.
  *   4. Real LLM API key in chatllm-api-keys (must support shell_exec).
  *
@@ -25,12 +25,8 @@
  *   cd tests/e2e && npx vitest run mcp-host/sse-redaction.test.ts
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { execSync } from 'child_process'
-import { createRequire } from 'module'
 import { MCP_HOST_URL, kubectl, sleep } from '../helpers.js'
-
-const require = createRequire(import.meta.url)
-const jwt = require('jsonwebtoken')
+import { generateClusterJwt } from './runtimeAuth.js'
 
 // Probe value chosen to bypass BasicSafety.SECRET_PATTERNS so the test
 // specifically exercises the ConfigStore literal-substring redaction pass.
@@ -47,38 +43,6 @@ interface SseEvent {
 }
 
 let authToken: string
-
-/** Sign a cluster-internal JWT directly with control-api's private key. */
-function generateClusterJwt(): string {
-  const keyB64 = execSync(
-    "kubectl --context=clerum-test get secret control-api-secrets -n control-plane -o jsonpath='{.data.CONTROL_API_RPC_JWT_PRIVATE_KEY}'",
-    { encoding: 'utf-8' }
-  ).replace(/'/g, '')
-  const privateKey = Buffer.from(keyB64, 'base64').toString('utf-8')
-
-  return jwt.sign(
-    {
-      sub: 'e2e-sse-redaction',
-      typ: 'user',
-      teamId: 'e2e-team',
-      scopes: [
-        'host:message:invoke',
-        'host:task:read',
-        'host:activity:read',
-        'host:approval:write',
-      ],
-      hostRefs: [HOST_REF],
-      jti: `e2e-sse-redaction-${Date.now()}`,
-    },
-    privateKey,
-    {
-      algorithm: 'RS256',
-      issuer: 'control-api',
-      audience: 'rpc-proxy',
-      expiresIn: '1h',
-    }
-  )
-}
 
 /** POST /v1/runtime/messages?async=true and return the new taskId + sender. */
 async function postAsyncMessage(content: string): Promise<{ taskId: string; sender: string }> {
@@ -228,7 +192,11 @@ async function getTaskResultAuthed(taskId: string, timeoutMs: number): Promise<u
 
 describe('SSE redaction e2e — boundary chokepoint', () => {
   beforeAll(async () => {
-    authToken = generateClusterJwt()
+    authToken = generateClusterJwt(
+      ['host:message:invoke', 'host:task:read', 'host:activity:read', 'host:approval:write'],
+      [HOST_REF],
+      'e2e-sse-redaction'
+    )
 
     // Recreate the per-Host env Secret so the probe is the only entry.
     try {

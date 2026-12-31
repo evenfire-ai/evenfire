@@ -9,11 +9,21 @@
  * connection refused (port not listening) would indicate a policy gap.
  */
 import { beforeAll, describe, expect, it } from 'vitest'
-import { execFileSync } from 'child_process'
+import { type StdioOptions, execFileSync } from 'child_process'
 import { readFileSync } from 'node:fs'
+import { kubeContext } from '../helpers.js'
 
 // Short timeout for negative tests — we expect these to time out
 const NP_TIMEOUT = 3
+const KUBE_CONTEXT = kubeContext()
+
+function kubectl(args: string[], options: { timeout?: number; stdio?: StdioOptions } = {}): string {
+  // TM-3: use execFileSync to avoid shell interpolation
+  return execFileSync('kubectl', ['--context', KUBE_CONTEXT, ...args], {
+    encoding: 'utf-8',
+    ...options,
+  })
+}
 
 // ─── Cluster reachability gate ───────────────────────────────────────────────
 // This suite drives kubectl against a live minikube cluster (Calico CNI + all
@@ -42,8 +52,7 @@ let clusterReachable = false
  */
 function probeClusterReachable(): boolean {
   try {
-    execFileSync('kubectl', ['get', 'ns', 'default', '-o', 'name'], {
-      encoding: 'utf-8',
+    kubectl(['get', 'ns', 'default', '-o', 'name'], {
       timeout: 15_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -67,8 +76,7 @@ function getMcpHostRuntimeName(): string {
 
   for (const candidate of ['chatllm', 'mcp-host']) {
     try {
-      execFileSync('kubectl', ['get', 'svc', candidate, '-n', 'mcp-host'], {
-        encoding: 'utf-8',
+      kubectl(['get', 'svc', candidate, '-n', 'mcp-host'], {
         timeout: 10_000,
       })
       cachedMcpHostRuntimeName = candidate
@@ -91,8 +99,7 @@ function getChannelReaderPodName(): string | null {
 
   for (const selector of ['app=channel-reader', 'app.kubernetes.io/name=channel-reader']) {
     try {
-      const podName = execFileSync(
-        'kubectl',
+      const podName = kubectl(
         [
           'get',
           'pods',
@@ -104,7 +111,7 @@ function getChannelReaderPodName(): string | null {
           '-o',
           'jsonpath={.items[0].metadata.name}',
         ],
-        { encoding: 'utf-8', timeout: 10_000 }
+        { timeout: 10_000 }
       ).trim()
       if (podName) {
         cachedChannelReaderPodName = podName
@@ -134,9 +141,7 @@ function testConnectivity(
   // Support both deployment names (prefixed with deployment/) and bare pod names
   const execTarget = fromTarget.includes('/') ? fromTarget : `deployment/${fromTarget}`
   try {
-    // TM-3: use execFileSync to avoid shell interpolation
-    execFileSync(
-      'kubectl',
+    kubectl(
       [
         'exec',
         '-n',
@@ -148,7 +153,7 @@ function testConnectivity(
         `--timeout=${NP_TIMEOUT}`,
         targetUrl,
       ],
-      { encoding: 'utf-8', timeout: (NP_TIMEOUT + 5) * 1000 }
+      { timeout: (NP_TIMEOUT + 5) * 1000 }
     )
     // wget succeeded — HTTP response received
     return { reachable: true, statusCode: 200 }
@@ -216,8 +221,7 @@ describe('NetworkPolicy Enforcement (Calico)', () => {
     clusterReachable = probeClusterReachable()
     if (clusterReachable) return
 
-    const msg =
-      '[network-policies] kubernetes cluster not reachable (kubectl get ns default failed)'
+    const msg = `[network-policies] kubernetes cluster "${KUBE_CONTEXT}" not reachable (kubectl get ns default failed)`
     if (REQUIRE_CLUSTER) {
       throw new Error(
         `${msg}. Refusing to skip: E2E_REQUIRE_CLUSTER/CI is set, and a silent skip here ` +
@@ -238,21 +242,21 @@ describe('NetworkPolicy Enforcement (Calico)', () => {
   // ─── Prerequisite Check ──────────────────────────────────────────────
   it('Calico CNI is active', ctx => {
     if (!clusterReachable) ctx.skip()
-    const pods = execFileSync(
-      'kubectl',
-      ['get', 'pods', '-n', 'kube-system', '-l', 'k8s-app=calico-node', '--no-headers'],
-      { encoding: 'utf-8' }
-    )
+    const pods = kubectl([
+      'get',
+      'pods',
+      '-n',
+      'kube-system',
+      '-l',
+      'k8s-app=calico-node',
+      '--no-headers',
+    ])
     expect(pods).toContain('Running')
   })
 
   it('codex-llm-proxy ingress and egress policies exist', ctx => {
     if (!clusterReachable) ctx.skip()
-    const nps = execFileSync(
-      'kubectl',
-      ['get', 'networkpolicy', '-n', 'control-plane', '--no-headers'],
-      { encoding: 'utf-8' }
-    )
+    const nps = kubectl(['get', 'networkpolicy', '-n', 'control-plane', '--no-headers'])
     expect(nps).toContain('codex-llm-proxy-ingress')
     expect(nps).toContain('codex-llm-proxy-egress')
     expect(nps).toContain('control-api-to-codex-llm-proxy')
@@ -264,27 +268,21 @@ describe('NetworkPolicy Enforcement (Calico)', () => {
     for (const ns of namespaces) {
       let nps: string
       try {
-        nps = execFileSync(
-          'kubectl',
-          [
-            'get',
-            'networkpolicy',
-            '-n',
-            ns,
-            '-l',
-            'clerum.io/policy-type=default-deny',
-            '--no-headers',
-          ],
-          { encoding: 'utf-8' }
-        )
+        nps = kubectl([
+          'get',
+          'networkpolicy',
+          '-n',
+          ns,
+          '-l',
+          'clerum.io/policy-type=default-deny',
+          '--no-headers',
+        ])
       } catch {
         nps = 'NONE'
       }
       // Check for deny-all by name if label selector didn't work
       if (nps.includes('NONE')) {
-        const allNps = execFileSync('kubectl', ['get', 'networkpolicy', '-n', ns, '--no-headers'], {
-          encoding: 'utf-8',
-        })
+        const allNps = kubectl(['get', 'networkpolicy', '-n', ns, '--no-headers'])
         expect(allNps).toContain('deny-all')
       }
     }
@@ -449,8 +447,7 @@ describe('NetworkPolicy Enforcement (Calico)', () => {
      */
     function findExecPod(namespace: string, labelSelector: string): string | null {
       try {
-        const output = execFileSync(
-          'kubectl',
+        const output = kubectl(
           [
             'get',
             'pods',
@@ -462,7 +459,7 @@ describe('NetworkPolicy Enforcement (Calico)', () => {
             '-o',
             'jsonpath={.items[0].metadata.name}',
           ],
-          { encoding: 'utf-8', timeout: 10_000 }
+          { timeout: 10_000 }
         ).trim()
         return output || null
       } catch {

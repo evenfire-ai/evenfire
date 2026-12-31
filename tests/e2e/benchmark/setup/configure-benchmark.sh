@@ -12,8 +12,16 @@
 # Usage:
 #   bash tests/e2e/benchmark/setup/configure-benchmark.sh
 #
+# It works on the cluster of KUBECONTEXT, or else of the current context, and refuses one that
+# scripts/e2e/e2e-lib.sh does not allow.
+#
 
 set -euo pipefail
+
+# shellcheck source=scripts/e2e/e2e-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../../../scripts/e2e/e2e-lib.sh"
+E2E_KUBECONTEXT="$(current_e2e_context || true)"
+require_safe_kube_context
 
 NS_MCP="mcp-host"
 NS_CTRL="control-plane"
@@ -29,7 +37,7 @@ echo ""
 # ---- 1. Patch ConfigMap ----
 echo "[1/5] Patching ConfigMap ${CONFIGMAP} for benchmark mode..."
 
-kubectl patch configmap "${CONFIGMAP}" -n "${NS_MCP}" --type=merge -p '{
+kctl patch configmap "${CONFIGMAP}" -n "${NS_MCP}" --type=merge -p '{
   "data": {
     "CLERUM_ENABLE_APPROVAL": "false",
     "CLERUM_AGENT_MAX_TOOL_CALLS": "200",
@@ -47,7 +55,7 @@ echo "[2/5] Verifying API keys in secret ${SECRET}..."
 
 KEYS_PRESENT=0
 for KEY in openai-api-key claude-api-key zai-api-key bailian-api-key; do
-  VAL=$(kubectl get secret "${SECRET}" -n "${NS_MCP}" -o jsonpath="{.data.${KEY}}" 2>/dev/null || echo "")
+  VAL=$(kctl get secret "${SECRET}" -n "${NS_MCP}" -o jsonpath="{.data.${KEY}}" 2>/dev/null || echo "")
   if [ -n "${VAL}" ] && [ "${VAL}" != "" ]; then
     # Decode and check it's not a placeholder
     DECODED=$(echo "${VAL}" | base64 -d 2>/dev/null || echo "")
@@ -82,13 +90,13 @@ echo "[3/5] Ensuring /workspace/benchmark/ directory exists..."
 
 # Get the mcp-host pod name
 MCP_HOST_DEPLOYMENT="${E2E_MCP_HOST_DEPLOYMENT:-chatllm}"
-if ! kubectl get deployment "${MCP_HOST_DEPLOYMENT}" -n "${NS_MCP}" >/dev/null 2>&1; then
+if ! kctl get deployment "${MCP_HOST_DEPLOYMENT}" -n "${NS_MCP}" >/dev/null 2>&1; then
   MCP_HOST_DEPLOYMENT="mcp-host"
 fi
 
-POD=$(kubectl get pods -n "${NS_MCP}" -l "app=${MCP_HOST_DEPLOYMENT}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+POD=$(kctl get pods -n "${NS_MCP}" -l "app=${MCP_HOST_DEPLOYMENT}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
 if [ -n "${POD}" ]; then
-  kubectl exec "${POD}" -n "${NS_MCP}" -- mkdir -p /workspace/benchmark 2>/dev/null || true
+  kctl exec "${POD}" -n "${NS_MCP}" -- mkdir -p /workspace/benchmark 2>/dev/null || true
   echo "  Workspace directory ready."
 else
   echo "  Warning: mcp-host pod not found (will be created after restart)."
@@ -98,27 +106,27 @@ fi
 echo ""
 echo "[4/5] Restarting mcp-host to pick up ConfigMap changes..."
 
-kubectl rollout restart "deployment/${MCP_HOST_DEPLOYMENT}" -n "${NS_MCP}"
+kctl rollout restart "deployment/${MCP_HOST_DEPLOYMENT}" -n "${NS_MCP}"
 echo "  Restart triggered."
 
 # ---- 5. Wait for readiness ----
 echo ""
 echo "[5/5] Waiting for mcp-host to be ready..."
 
-kubectl rollout status "deployment/${MCP_HOST_DEPLOYMENT}" -n "${NS_MCP}" --timeout=120s
+kctl rollout status "deployment/${MCP_HOST_DEPLOYMENT}" -n "${NS_MCP}" --timeout=120s
 
 # Wait a bit more for the pod to fully initialize
 sleep 5
 
 # Get new pod name after restart
-NEW_POD=$(kubectl get pods -n "${NS_MCP}" -l "app=${MCP_HOST_DEPLOYMENT}" -o jsonpath='{.items[0].metadata.name}')
+NEW_POD=$(kctl get pods -n "${NS_MCP}" -l "app=${MCP_HOST_DEPLOYMENT}" -o jsonpath='{.items[0].metadata.name}')
 echo "  Pod: ${NEW_POD}"
 
 # Ensure workspace dir on new pod
-kubectl exec "${NEW_POD}" -n "${NS_MCP}" -- mkdir -p /workspace/benchmark 2>/dev/null || true
+kctl exec "${NEW_POD}" -n "${NS_MCP}" -- mkdir -p /workspace/benchmark 2>/dev/null || true
 
 # Health check via kubectl exec (no port-forward needed)
-HEALTH=$(kubectl exec "${NEW_POD}" -n "${NS_MCP}" -- wget -qO- http://localhost:8080/v1/runtime/health 2>/dev/null || echo "")
+HEALTH=$(kctl exec "${NEW_POD}" -n "${NS_MCP}" -- wget -qO- http://localhost:8080/v1/runtime/health 2>/dev/null || echo "")
 if echo "${HEALTH}" | grep -q '"ok"'; then
   echo "  Health check: PASSED"
 else

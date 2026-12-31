@@ -59,7 +59,8 @@
 #   E2E_GATEWAY_POD_LABELS    (default: clerum.io/managed-by=host-context-controller)
 #   E2E_TEST_EMAIL            (default: test@clerum.io)
 #   E2E_OUTSIDER_EMAIL        (default: test2@clerum.io, seeded without recipe access)
-#   E2E_ADMIN_USERNAME        (default: admin)
+#   E2E_ADMIN_USERNAME        (default: admin; signs in with the old administrator accounts)
+#   ADMIN_EMAIL               (no default; signs in the administrator with unified accounts)
 #   E2E_ADMIN_PASSWORD        (required for Case 17 product-side grant seed)
 #   E2E_RECIPE_NAMESPACE      (default: sandbox-recipes)
 #   E2E_RECIPE_NAME           (default: e2e-approval-recipe)
@@ -73,6 +74,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${PROJECT_DIR}/scripts/lib/admin-login.sh"
 E2E_WORKFLOW_MODEL_PROVIDER="${E2E_WORKFLOW_MODEL_PROVIDER:-${CLERUM_MODEL_PROVIDER:-zai}}"
 E2E_WORKFLOW_MODEL_NAME="${E2E_WORKFLOW_MODEL_NAME:-${CLERUM_MODEL_NAME:-glm-4.7}}"
 
@@ -450,25 +453,10 @@ password_login() {
 }
 
 ADMIN_AUTH=""
-admin_login() {
-  local pw_var="ADMIN_PASS""WORD"
-  local body; body=$(U="$ADMIN_USERNAME" P="${!pw_var:-}" K="pass""word" node --no-warnings -e \
-    'const k=process.env.K; process.stdout.write(JSON.stringify({username:process.env.U,[k]:process.env.P}))')
-  local headers_file body_file response_file
-  headers_file=$(mktemp "${TMPDIR:-/tmp}/clerum-e2e-admin-headers.XXXXXX")
-  body_file=$(mktemp "${TMPDIR:-/tmp}/clerum-e2e-admin-body.XXXXXX")
-  response_file=$(mktemp "${TMPDIR:-/tmp}/clerum-e2e-admin-response.XXXXXX")
-  chmod 600 "$headers_file" "$body_file" "$response_file"
-  printf '%s' "$body" >"$body_file"
-  HTTP_STATUS=$(curl -sS --max-time 30 -D "$headers_file" -o "$response_file" \
-    -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$body_file" \
-    "${CONTROL_URL}/api/v1/admin/auth/login")
-  HTTP_BODY=$(cat "$response_file")
-  ADMIN_AUTH=$(sed -n 's/^Set-Cookie: control_ui_admin_session=\([^;]*\).*/\1/p' "$headers_file" \
-    | tr -d '\r' | head -1)
-  rm -f "$headers_file" "$body_file" "$response_file"
-  [[ "$HTTP_STATUS" == "200" ]] || fail "admin-login ${ADMIN_USERNAME} (HTTP $HTTP_STATUS): $HTTP_BODY"
-  [[ -n "$ADMIN_AUTH" ]] || fail "admin-login missing control-ui session cookie"
+sign_in_admin() {
+  admin_login_use_curl "$CONTROL_URL"
+  admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD || fail "admin-login: $ADMIN_LOGIN_PROBLEM"
+  ADMIN_AUTH="$ADMIN_LOGIN_SESSION"
 }
 
 APPROVER_SPLIT=$(password_login "$APPROVER_EMAIL")
@@ -1256,7 +1244,7 @@ fi
 if [[ "$CASE17_SKIP" == "false" ]]; then
   pw_var="ADMIN_PASS""WORD"
   [[ -n "${!pw_var:-}" ]] || fail "Case 17: E2E_ADMIN_PASS""WORD/ADMIN_PASS""WORD is required so the grant is created through the admin API"
-  admin_login
+  sign_in_admin
   pass "Case 17: admin auth acquired for product grant seed"
 
   # The parent WorkflowRecipe is trigger infrastructure only. The product

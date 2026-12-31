@@ -16,16 +16,19 @@
 #
 # Prerequisites:
 #   make minikube-setup        # full stack incl. evenfire-registry side-by-side
-#   # PFs (minikube path; on GKE set REGISTRY_API to the public URL instead):
+#   # PFs (minikube path; on GKE set REGISTRY_API to the public URL and E2E_ALLOW_REMOTE=1):
 #   kubectl --context=clerum-test -n control-plane port-forward svc/control-api 8090:8090 &
 #   kubectl --context=clerum-test -n registry      port-forward svc/registry-api 8085:8085 &
 #
 # Env overrides:
-#   KUBECONTEXT          — default clerum-test (allowlist enforced by e2e-lib.sh)
+#   KUBECONTEXT          — default the current one (allowlist enforced by e2e-lib.sh)
 #   CONTROL_API          — default http://127.0.0.1:8090
 #   REGISTRY_API         — default http://127.0.0.1:8085
+#   E2E_ALLOW_REMOTE     — 1 allows addresses that are not on this computer; an install
+#                          report is then stored in that registry
 #   REGISTRY_NS          — default registry
-#   ADMIN_USER           — default admin
+#   ADMIN_USER           — default admin (the old administrator accounts)
+#   ADMIN_EMAIL          — no default; needed instead with unified accounts
 #   ADMIN_PASS           — default changeme123!
 #
 # Exit: 0 if all checks pass; non-zero with FAIL count otherwise.
@@ -35,13 +38,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/e2e-lib.sh"
-require_safe_kube_context
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
+# Named, so that kctl stays with the checked context when another one is selected meanwhile.
+E2E_KUBECONTEXT="$(current_e2e_context || true)"
+require_safe_kube_context || exit 1
 
 CONTROL_API="${CONTROL_API:-http://127.0.0.1:8090}"
 REGISTRY_API="${REGISTRY_API:-http://127.0.0.1:8085}"
 REGISTRY_NS="${REGISTRY_NS:-registry}"
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASS="${ADMIN_PASS:-changeme123!}"
+# An install report is stored in the registry behind REGISTRY_API.
+require_local_address CONTROL_API "$CONTROL_API" || exit 1
+require_local_address REGISTRY_API "$REGISTRY_API" || exit 1
 
 # When the registry is reached off-cluster (e.g. registry.evenfire.ai on GKE),
 # in-pod probes against the in-cluster URL fail and the registry-side ingress
@@ -430,20 +440,15 @@ section_voucher() {
   fi
 
   # Authenticated → 200 + voucher
-  local login_body
-  login_body=$(curl -sf -X POST "${CONTROL_API}/api/v1/admin/auth/login" \
-    -H "Content-Type: application/json" \
-    -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASS}\"}" 2>/dev/null || echo "")
-  local admin_token
-  admin_token=$(echo "$login_body" | jq -r '.token // empty')
-  if [ -z "$admin_token" ]; then
-    fail "Admin login failed (cannot mint voucher) — check ADMIN_PASS"
+  admin_login_use_curl "$CONTROL_API"
+  if ! admin_login ADMIN_USER ADMIN_EMAIL ADMIN_PASS; then
+    fail "Admin login failed (cannot mint voucher): ${ADMIN_LOGIN_PROBLEM}"
     return
   fi
-  ok "Admin login succeeded (got session token)"
+  ok "Admin login succeeded (got a session)"
 
   local v_body
-  v_body=$(curl -sf -X POST -H "Authorization: Bearer ${admin_token}" \
+  v_body=$(admin_session_curl -sf -X POST \
     -H 'Content-Type: application/json' -d '{}' \
     "${CONTROL_API}/api/v1/registry/identity-voucher" 2>/dev/null || echo "")
   local voucher

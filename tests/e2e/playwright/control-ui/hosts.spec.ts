@@ -6,12 +6,14 @@
  */
 import type { Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { requireSafeKubeContext } from '../../helpers/safeTarget'
 import { type HostCr, controlApi } from '../helpers/api-client'
 import { expect, test } from '../helpers/auth-fixture'
 import { CUI_DASHBOARD, CUI_HOSTS } from '../helpers/selectors'
 
-const KUBE_CONTEXT =
+const contextName =
   process.env.KUBECONTEXT ?? process.env.E2E_K8S_CONTEXT ?? process.env.K8S_CONTEXT
+const KUBE_CONTEXT = contextName && requireSafeKubeContext(contextName)
 const CHANNEL_READER_NAMESPACE = process.env.E2E_CHANNEL_READER_NAMESPACE ?? 'channels'
 const FIRST_PARTY_CHANNEL_WORKFLOW_CONTROL_SCOPES = [
   'workflow:list',

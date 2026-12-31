@@ -3,7 +3,7 @@
 # E2E smoke: control-api ↔ evenfire-registry publish/update/remove contract.
 #
 # Drives the round-trip a Control UI user takes when managing registry entries:
-#   1. login as admin against control-api (POST /api/v1/admin/auth/login)
+#   1. sign in as administrator to control-api
 #   2. publish a transient entry (POST /api/v1/admin/registry/entries)
 #   3. read it back (GET /api/v1/admin/registry/entries/:name/versions/:version)
 #   4. update version metadata (PUT /api/v1/admin/registry/entries/:name/versions/:version)
@@ -16,25 +16,41 @@
 # regressions in the canPublish / scope-binding code (PR #5) by exercising the
 # real publish path with a real Bearer.
 #
-# Usage:
+# Usage, with a local port-forward:
+#   CONTROL_API_BASE_URL=http://localhost:<port> \
+#   CONTROL_API_ADMIN_USERNAME=admin \
+#   CONTROL_API_ADMIN_PASSWORD='...' \
+#   ./scripts/e2e/e2e-registry-publish-update-remove.sh
+#
+# It refuses a control-api that is not on this computer, and a control-api that uses a registry
+# outside its cluster. The second is the default on Minikube too: the entry would be published in
+# the public registry. To find out, it asks the control-api of KUBECONTEXT, or else of the current
+# context. E2E_ALLOW_REMOTE=1 allows both, and then no context is needed:
+#   E2E_ALLOW_REMOTE=1 \
 #   CONTROL_API_BASE_URL=https://example.com \
 #   CONTROL_API_ADMIN_USERNAME=admin \
 #   CONTROL_API_ADMIN_PASSWORD='********' \
 #   ./scripts/e2e/e2e-registry-publish-update-remove.sh
 #
-# Or against a local port-forward:
-#   CONTROL_API_BASE_URL=http://127.0.0.1:8090 \
-#   CONTROL_API_ADMIN_USERNAME=admin \
-#   CONTROL_API_ADMIN_PASSWORD='...' \
-#   ./scripts/e2e/e2e-registry-publish-update-remove.sh
+# With unified accounts ADMIN_EMAIL takes the place of CONTROL_API_ADMIN_USERNAME.
 #
 # Idempotent cleanup: on success, the published version is soft-deleted; on
 # failure, the trap prints what was left behind so the operator can clean up.
 set -euo pipefail
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
-BASE_URL="${CONTROL_API_BASE_URL:?must set CONTROL_API_BASE_URL (e.g. https://example.com)}"
-ADMIN_USER="${CONTROL_API_ADMIN_USERNAME:?must set CONTROL_API_ADMIN_USERNAME}"
-ADMIN_PASS="${CONTROL_API_ADMIN_PASSWORD:?must set CONTROL_API_ADMIN_PASSWORD}"
+BASE_URL="${CONTROL_API_BASE_URL:?must set CONTROL_API_BASE_URL, the address of a local port-forward}"
+: "${CONTROL_API_ADMIN_PASSWORD:?must set CONTROL_API_ADMIN_PASSWORD}"
+
+# shellcheck source=scripts/e2e/e2e-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/admin-login.sh"
+
+E2E_KUBECONTEXT="$(current_e2e_context || true)"
+require_local_address CONTROL_API_BASE_URL "$BASE_URL" || exit 1
+require_local_registry || exit 1
 
 # Cap diagnostic output. Defaults to compact; export E2E_VERBOSE=1 to dump
 # full HTTP bodies.
@@ -53,9 +69,8 @@ cleanup() {
   if [ "$CLEANUP_NEEDED" -eq 1 ]; then
     echo
     echo "[cleanup] removing entry ${ENTRY_NAME}@${ENTRY_VERSION} (best-effort)"
-    curl -sS -o /dev/null -w "  HTTP %{http_code}\n" \
-      -X DELETE "${BASE_URL}/api/v1/admin/registry/entries/${ENTRY_NAME}/versions/${ENTRY_VERSION}" \
-      -H "Authorization: Bearer ${SESSION_JWT:-}" || true
+    admin_session_curl -sS -o /dev/null -w "  HTTP %{http_code}\n" \
+      -X DELETE "${BASE_URL}/api/v1/admin/registry/entries/${ENTRY_NAME}/versions/${ENTRY_VERSION}" || true
   fi
   exit "$status"
 }
@@ -69,13 +84,11 @@ http_call() {
   local body="${1:-}"
   local resp
   if [ -n "$body" ]; then
-    resp=$(curl -sS -w "\n__HTTP__%{http_code}" -X "$method" "${BASE_URL}${path}" \
-      -H "Authorization: Bearer ${SESSION_JWT}" \
+    resp=$(admin_session_curl -sS -w "\n__HTTP__%{http_code}" -X "$method" "${BASE_URL}${path}" \
       -H "Content-Type: application/json" \
       -d "$body")
   else
-    resp=$(curl -sS -w "\n__HTTP__%{http_code}" -X "$method" "${BASE_URL}${path}" \
-      -H "Authorization: Bearer ${SESSION_JWT}")
+    resp=$(admin_session_curl -sS -w "\n__HTTP__%{http_code}" -X "$method" "${BASE_URL}${path}")
   fi
   HTTP_CODE="${resp##*__HTTP__}"
   HTTP_BODY="${resp%__HTTP__*}"
@@ -111,34 +124,14 @@ extract_json_field() {
 }
 
 # ── 1. Admin login ─────────────────────────────────────────────────────────────
-log_step "1. POST /api/v1/admin/auth/login as ${ADMIN_USER}"
-LOGIN_BODY=$(jq -cn --arg u "$ADMIN_USER" --arg p "$ADMIN_PASS" '{username: $u, password: $p}')
-LOGIN_RESP=$(curl -sS -w "\n__HTTP__%{http_code}" -X POST \
-  "${BASE_URL}/api/v1/admin/auth/login" \
-  -H "Content-Type: application/json" \
-  -d "${LOGIN_BODY}")
-LOGIN_CODE="${LOGIN_RESP##*__HTTP__}"
-LOGIN_BODY_TEXT="${LOGIN_RESP%__HTTP__*}"
-if [ "$LOGIN_CODE" != "200" ]; then
-  echo "FAIL: login expected 200, got ${LOGIN_CODE}" >&2
-  echo "${LOGIN_BODY_TEXT}" | head -c 500 >&2
+log_step "1. Sign in as the administrator"
+admin_login_use_curl "$BASE_URL"
+if ! admin_login CONTROL_API_ADMIN_USERNAME ADMIN_EMAIL CONTROL_API_ADMIN_PASSWORD; then
+  echo "FAIL: ${ADMIN_LOGIN_PROBLEM}" >&2
   CLEANUP_NEEDED=0
   exit 1
 fi
-SESSION_JWT=$(echo "${LOGIN_BODY_TEXT}" | node -e "
-  let r='';process.stdin.on('data',d=>r+=d);
-  process.stdin.on('end',()=>{
-    const j=JSON.parse(r);
-    process.stdout.write(j.token || j.accessToken || j.jwt || '');
-  });
-")
-if [ -z "$SESSION_JWT" ]; then
-  echo "FAIL: login response had no token/accessToken/jwt field" >&2
-  echo "${LOGIN_BODY_TEXT}" | head -c 500 >&2
-  CLEANUP_NEEDED=0
-  exit 1
-fi
-echo "  ✓ login OK (jwt len=${#SESSION_JWT})"
+echo "  ✓ login OK"
 
 # ── 2. Publish ─────────────────────────────────────────────────────────────────
 log_step "2. POST /api/v1/admin/registry/entries (publish ${ENTRY_NAME}@${ENTRY_VERSION})"

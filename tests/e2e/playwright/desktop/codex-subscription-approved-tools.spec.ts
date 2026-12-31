@@ -36,13 +36,10 @@ if (!['deterministic', 'real'].includes(mode))
   throw new Error('APPROVED_TOOLS_UPSTREAM_MODE must be deterministic or real')
 if (mode === 'real' && process.env.CODEX_REAL_UPSTREAM_CONFIRM !== '1')
   throw new Error('Real subscription requires explicit CODEX_REAL_UPSTREAM_CONFIRM=1')
-for (const key of [
-  'TEST_ADMIN_USERNAME',
-  'TEST_ADMIN_PASSWORD',
-  'TEST_USER_EMAIL',
-  'TEST_USER_PASSWORD',
-])
-  required(key)
+for (const key of ['TEST_ADMIN_PASSWORD', 'TEST_USER_EMAIL', 'TEST_USER_PASSWORD']) required(key)
+// With unified accounts ADMIN_EMAIL signs in. Which of the two is needed, the
+// sign-in finds out from control-api.
+if (!process.env.ADMIN_EMAIL) required('TEST_ADMIN_USERNAME')
 for (const key of ['EXTERNAL_REST_API_BASE_URL', 'RPC_PROXY_BASE_URL']) localUrl(required(key))
 if (process.env.PLAYWRIGHT_DESKTOP_BUILT !== 'true')
   throw new Error('Verified Desktop build is required; this lane never skips')
@@ -165,7 +162,7 @@ test('unauthenticated agent route guard prevents connector use', async ({ page }
   await page.goto(`/agents/${scenario.agentName}/connectors`)
   const visitedRoute = await protectedRouteRequest
   expect(new URL(visitedRoute.url()).pathname).toBe(protectedRoute)
-  await expect(page.getByLabel('Username or email')).toBeVisible()
+  await expect(page.locator('#cu-login-user')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Add connector', exact: true })).toHaveCount(0)
   await expect(page.getByLabel('Main navigation')).toHaveCount(0)

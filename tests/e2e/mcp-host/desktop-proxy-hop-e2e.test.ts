@@ -9,37 +9,12 @@
  *   3. rpc-proxy has desktopCookieSecret configured
  */
 import { beforeAll, describe, expect, it } from 'vitest'
-import { execSync } from 'child_process'
-import { createRequire } from 'module'
-
-const require = createRequire(import.meta.url)
-const jwt = require('jsonwebtoken')
+import { generateClusterJwt } from './runtimeAuth.js'
 
 const RPC_PROXY_URL = process.env.RPC_PROXY_URL || 'http://localhost:8094'
 const HOST_REF = process.env.E2E_HOST_REF || 'chatllm'
 
 let cookieValue: string
-
-/** Sign a JWT with the cluster's private key. */
-function generateClusterJwt(scopes: string[], hostRefs: string[]): string {
-  const keyB64 = execSync(
-    "kubectl get secret control-api-secrets -n control-plane -o jsonpath='{.data.CONTROL_API_RPC_JWT_PRIVATE_KEY}'",
-    { encoding: 'utf-8' }
-  ).replace(/'/g, '')
-  const privateKey = Buffer.from(keyB64, 'base64').toString('utf-8')
-  return jwt.sign(
-    {
-      sub: 'e2e-proxy-hop',
-      typ: 'user',
-      teamId: 'e2e-team',
-      scopes,
-      hostRefs,
-      jti: `e2e-${Date.now()}`,
-    },
-    privateKey,
-    { algorithm: 'RS256', issuer: 'control-api', audience: 'rpc-proxy', expiresIn: '5m' }
-  )
-}
 
 describe('Desktop Proxy Hop E2E (Layer 1)', () => {
   beforeAll(async () => {

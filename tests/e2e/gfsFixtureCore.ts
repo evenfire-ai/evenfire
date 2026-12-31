@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { requireSafeKubeContext } from './helpers/safeTarget'
 
 export const GFS_E2E_DRIVE = 'main'
 
@@ -70,7 +71,7 @@ export function kubectlContext(): string {
       'GFS E2E fixtures require E2E_K8S_CONTEXT, KUBECONTEXT, K8S_CONTEXT, or CONTEXT'
     )
   }
-  return context
+  return requireSafeKubeContext(context)
 }
 
 export function sqlLiteral(value: string): string {

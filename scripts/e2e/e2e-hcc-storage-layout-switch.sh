@@ -29,6 +29,8 @@
 # E2E_825_RESULT=PASS only when every defined scenario ran and passed.
 set -euo pipefail
 umask 077
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -498,7 +500,7 @@ SOURCE_HOST_JSON="$(kctl get host "$SOURCE_HOST" -n "$HOST_NS" -o json)" || die 
 FIXTURE_IMAGE="$(kctl get deployment "$SOURCE_HOST" -n "$HOST_NS" \
   -o jsonpath='{.spec.template.spec.containers[?(@.name=="mcp-host")].image}')"
 [ -n "$FIXTURE_IMAGE" ] || die "could not read the ${SOURCE_HOST} image for the PVC fixture"
-admin_login || die 'admin login failed'
+sign_in_admin || die 'admin login failed'
 admin GET "${CAPI}/admin/users?q=$(jq -rn --arg q "$DEV_EMAIL" '$q|@uri')" || true
 USER_ID="$(jq -r --arg e "$DEV_EMAIL" '.items[]? | select((.email // "") == $e) | .id' <<<"$HTTP_BODY" | head -n1)"
 [ -n "$USER_ID" ] || die "user ${DEV_EMAIL} not found (${HTTP_CODE})"

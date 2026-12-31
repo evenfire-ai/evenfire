@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { requireSafeKubeContext } from '../../helpers/safeTarget'
 import { required } from './approved-tools-scenarios'
 
 // Saving a model binding or an approval map changes the agent's contract, which
@@ -33,7 +34,7 @@ function readAgentDeployment(agentName: string): DeploymentSnapshot {
     'kubectl',
     [
       '--context',
-      required('MINIKUBE_PROFILE'),
+      requireSafeKubeContext(required('MINIKUBE_PROFILE')),
       '--request-timeout=30s',
       '-n',
       NAMESPACE,

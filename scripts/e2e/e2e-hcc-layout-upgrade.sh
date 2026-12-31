@@ -43,6 +43,8 @@
 # trap). No kubectl exec into Host Pods, no SQLite reads or writes.
 set -euo pipefail
 umask 077
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -207,7 +209,7 @@ hold_forwards() {
 }
 
 login_all() {
-  admin_login || return 1
+  sign_in_admin || return 1
   admin GET "${CAPI}/admin/users?q=$(jq -rn --arg q "$DEV_EMAIL" '$q|@uri')" || true
   USER_ID="$(jq -r --arg e "$DEV_EMAIL" '.items[]? | select((.email // "") == $e) | .id' <<<"$HTTP_BODY" | head -n1)"
   [ -n "$USER_ID" ] || { fail "user ${DEV_EMAIL} not found (${HTTP_CODE})"; return 1; }

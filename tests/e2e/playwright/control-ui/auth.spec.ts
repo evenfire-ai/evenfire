@@ -5,6 +5,7 @@
  * Prerequisites: make minikube-pf-all
  */
 import { expect, test } from '@playwright/test'
+import { adminSignInNameOn } from '../../helpers/adminLogin.js'
 import { CUI_AUTH, CUI_DASHBOARD } from '../helpers/selectors'
 
 const ADMIN_USERNAME = process.env.TEST_ADMIN_USERNAME ?? 'admin'
@@ -50,7 +51,7 @@ test.describe('Control UI — Auth', () => {
   })
 
   test('shows error on invalid credentials', async ({ page }) => {
-    await page.fill(CUI_AUTH.USERNAME_INPUT, 'admin')
+    await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, 'admin'))
     await page.fill(CUI_AUTH.PASSWORD_INPUT, 'wrong-password-12345')
     await page.click(CUI_AUTH.SIGN_IN_BUTTON)
     await expect(page.locator(CUI_AUTH.ERROR_MESSAGE)).toBeVisible({
@@ -59,7 +60,7 @@ test.describe('Control UI — Auth', () => {
   })
 
   test('logs in with valid credentials and shows dashboard', async ({ page }) => {
-    await page.fill(CUI_AUTH.USERNAME_INPUT, ADMIN_USERNAME)
+    await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, ADMIN_USERNAME))
     await page.fill(CUI_AUTH.PASSWORD_INPUT, ADMIN_PASSWORD)
     await page.click(CUI_AUTH.SIGN_IN_BUTTON)
 
@@ -80,7 +81,10 @@ test.describe('Control UI — Auth', () => {
     // Wait for the auth page to fully render (React hydration)
     await page.locator(CUI_AUTH.USERNAME_INPUT).waitFor({ state: 'visible' })
     const pageText = await page.locator('main').textContent()
-    expect(pageText).toContain('Sign in with your configured operator account')
+    // The second one with unified accounts, where an administrator is a member.
+    expect(pageText).toMatch(
+      /Sign in with (your configured operator account|the email address and password of your Evenfire account)\./
+    )
     // Should NOT expose a hardcoded password like 'changeme123!' in the UI
     expect(pageText).not.toContain('changeme123!')
     expect(pageText).not.toContain('clerum-admin-2026')
@@ -88,7 +92,7 @@ test.describe('Control UI — Auth', () => {
 
   test('logs out and returns to login form', async ({ page }) => {
     // Login first
-    await page.fill(CUI_AUTH.USERNAME_INPUT, ADMIN_USERNAME)
+    await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, ADMIN_USERNAME))
     await page.fill(CUI_AUTH.PASSWORD_INPUT, ADMIN_PASSWORD)
     await page.click(CUI_AUTH.SIGN_IN_BUTTON)
     await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible({

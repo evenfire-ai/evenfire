@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { adminLogin } from '../../tests/e2e/helpers/adminLogin.ts'
 import {
   openOwnedFile,
   readOwnedDescriptor,
@@ -452,21 +453,24 @@ async function main() {
   ]).trim()
   if (!authValue) throw new Error('Owned lane admin login is not configured')
   const ADMIN_PASSWORD = authValue
-  const auth = await controlApiFetch(`${api}/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      username: process.env.ADMIN_USERNAME ?? 'admin',
-      password: ADMIN_PASSWORD,
-    }),
-    signal: AbortSignal.timeout(20_000),
+  // With unified accounts the administrator signs in with ADMIN_EMAIL.
+  const { cookie } = await adminLogin({
+    baseUrl: api.replace(/\/api\/v1$/, ''),
+    username: process.env.ADMIN_USERNAME ?? 'admin',
+    password: ADMIN_PASSWORD,
+    send: async ({ method, url, body }) => {
+      const answer = await controlApiFetch(url, {
+        method,
+        ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body }),
+        signal: AbortSignal.timeout(20_000),
+      })
+      return {
+        status: answer.status,
+        setCookies: answer.headers.getSetCookie(),
+        body: await answer.text(),
+      }
+    },
   })
-  if (!auth.ok) throw new Error(`Owned lane admin login failed (${auth.status})`)
-  const cookie = auth.headers
-    .getSetCookie()
-    .find(value => value.startsWith('control_ui_admin_session='))
-    ?.split(';')[0]
-  if (!cookie) throw new Error('Admin session missing')
   const privateValues = [ADMIN_PASSWORD, cookie, cookie.slice(cookie.indexOf('=') + 1)]
   const report = output => {
     const file = openOwnedFile(evidence, 'playwright.log', { create: true })

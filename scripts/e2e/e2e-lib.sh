@@ -132,6 +132,50 @@ require_safe_kube_context() {
   return 1
 }
 
+# An address on this computer. One that only looks like it, such as localhost.example.com
+# or localhost@example.com, is not.
+is_local_address() {
+  local pattern='^https?://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?(/[^[:space:]]*)?$'
+  [[ "$1" =~ $pattern ]]
+}
+
+_refuse_address() {
+  local host=${2#*://}
+  host=${host%%/*}
+  echo "Refusing to run E2E: $1 is ${host##*@}, which is not $3." >&2
+  echo "Set E2E_ALLOW_REMOTE=1 only when everything there may be changed." >&2
+  return 1
+}
+
+# For every address that a script signs in at or sends changes to. A local address can be a
+# port-forward into any cluster, also into another one than the checked context; that is not
+# seen here.
+require_local_address() {
+  local name=$1 address=$2
+  [ "${E2E_ALLOW_REMOTE:-}" = "1" ] && return 0
+  is_local_address "$address" && return 0
+  _refuse_address "$name" "$address" "on this computer"
+}
+
+# For scripts that make control-api publish, install or report an install: all three write to
+# the registry that control-api uses, and by default that is the public one, on Minikube too.
+# No route tells which it is, so the running control-api of the checked context is asked.
+require_local_registry() {
+  local address in_cluster='^https?://[a-z0-9-]+\.[a-z0-9-]+\.svc(\.cluster\.local)?(:[0-9]+)?(/[^[:space:]]*)?$'
+  [ "${E2E_ALLOW_REMOTE:-}" = "1" ] && return 0
+  require_safe_kube_context || return 1
+  address="$(kctl -n "$CONTROL_NS" exec deploy/control-api -c control-api -- \
+    node -p 'process.env.CLERUM_REGISTRY_URL || ""' || true)"
+  if [ -z "$address" ]; then
+    echo "Refusing to run E2E: could not read which registry control-api uses." >&2
+    echo "Set E2E_ALLOW_REMOTE=1 only when that registry may be changed, whichever it is." >&2
+    return 1
+  fi
+  [[ "$address" =~ $in_cluster ]] && return 0
+  is_local_address "$address" && return 0
+  _refuse_address "the registry of control-api" "$address" "in the cluster or on this computer"
+}
+
 # Detect minikube context (Calico CNI has partial NP enforcement)
 _is_minikube() {
   local context

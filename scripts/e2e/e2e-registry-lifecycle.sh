@@ -10,13 +10,18 @@
 #   5. Uninstall all → verify complete cleanup
 #
 # Prerequisites:
-#   make minikube-status && context = clerum-test
+#   make minikube-status
+#   KUBECONTEXT, or else the current context: a local one (see require_safe_kube_context)
 #   Port-forwards: control-api:8090, registry-api:8085
-#   Admin setup done (POST /admin/auth/setup)
+#   control-api uses the registry in the cluster. By default it uses the public one, and every
+#   install is reported there: refused without E2E_ALLOW_REMOTE=1
+#   Admin setup done; ADMIN_EMAIL, when the installation has unified accounts
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
 
 CONTROL_API="http://localhost:8090"
 REGISTRY_API="http://localhost:8085"
@@ -40,26 +45,20 @@ RECIPE_NAME=""
 # ─── Auth ─────────────────────────────────────────────────────────────
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASS="${ADMIN_PASS:-changeme123!}"
-_TOKEN=""
-get_token() {
-  [ -n "$_TOKEN" ] && { echo "$_TOKEN"; return; }
-  _TOKEN=$(curl -s -X POST "${CONTROL_API}/api/v1/admin/auth/login" \
-    -H "Content-Type: application/json" \
-    -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASS}\"}" 2>/dev/null | jq -r '.token // empty')
-  echo "$_TOKEN"
+sign_in_admin() {
+  admin_login_use_curl "$CONTROL_API"
+  admin_login ADMIN_USER ADMIN_EMAIL ADMIN_PASS || fail "$ADMIN_LOGIN_PROBLEM"
 }
 
 api() {
   local method=$1 path=$2 data=${3:-}
-  local t; t=$(get_token)
-  [ -z "$t" ] && { echo '{"error":"auth_failed"}'; return 1; }
+  [ -z "$ADMIN_LOGIN_SESSION" ] && { echo '{"error":"auth_failed"}'; return 1; }
   if [ -n "$data" ]; then
-    curl -s -X "$method" "${CONTROL_API}${path}" \
-      -H "Content-Type: application/json" -H "Authorization: Bearer $t" \
+    admin_session_curl -s -X "$method" "${CONTROL_API}${path}" \
+      -H "Content-Type: application/json" \
       -d "$data" 2>/dev/null
   else
-    curl -s -X "$method" "${CONTROL_API}${path}" \
-      -H "Authorization: Bearer $t" 2>/dev/null
+    admin_session_curl -s -X "$method" "${CONTROL_API}${path}" 2>/dev/null
   fi
 }
 
@@ -78,11 +77,11 @@ wait_for_phase() {
   local name=$1 expected=$2 timeout=$3 elapsed=0
   while [ $elapsed -lt "$timeout" ]; do
     local phase
-    phase=$(kubectl get workflowrecipe "$name" -n "$SANDBOX_NS" \
+    phase=$(kctl get workflowrecipe "$name" -n "$SANDBOX_NS" \
       -o jsonpath='{.status.workflowExecution.phase}' 2>/dev/null || echo "unknown")
     [ "$phase" = "$expected" ] && return 0
     [ "$phase" = "failed" ] && [ "$expected" != "failed" ] && {
-      local msg; msg=$(kubectl get workflowrecipe "$name" -n "$SANDBOX_NS" \
+      local msg; msg=$(kctl get workflowrecipe "$name" -n "$SANDBOX_NS" \
         -o jsonpath='{.status.workflowExecution.message}' 2>/dev/null || echo "")
       warn "Workflow failed: $msg"
       return 1
@@ -90,13 +89,13 @@ wait_for_phase() {
     sleep "$POLL_SEC"
     elapsed=$((elapsed + POLL_SEC))
   done
-  warn "Timeout (${timeout}s) waiting for phase=$expected (current=$(kubectl get workflowrecipe "$name" -n "$SANDBOX_NS" -o jsonpath='{.status.workflowExecution.phase}' 2>/dev/null || echo 'unknown'))"
+  warn "Timeout (${timeout}s) waiting for phase=$expected (current=$(kctl get workflowrecipe "$name" -n "$SANDBOX_NS" -o jsonpath='{.status.workflowExecution.phase}' 2>/dev/null || echo 'unknown'))"
   return 1
 }
 
 # Every Context name with its sorted allowlist; fails unless the listing is real.
 contexts_snapshot() {
-  kubectl get contexts -n "$MCP_NS" -o json 2>/dev/null | jq -cS '
+  kctl get contexts -n "$MCP_NS" -o json 2>/dev/null | jq -cS '
     if (.items | type) == "array" then
       [.items[] | {name: .metadata.name, mcpServers: ((.spec.mcpServers // []) | sort)}]
       | sort_by(.name)
@@ -127,7 +126,7 @@ assert_install_left_contexts_untouched() {
   else
     ok "${server_name} is in no Context allowlist after install"
   fi
-  server_json=$(kubectl get mcpserver "$server_name" -n "$MCP_NS" -o json 2>/dev/null || echo "")
+  server_json=$(kctl get mcpserver "$server_name" -n "$MCP_NS" -o json 2>/dev/null || echo "")
   if [ -n "$server_json" ] && jq -e '.spec | has("contextRef") | not' <<<"$server_json" >/dev/null; then
     ok "${server_name} has no spec.contextRef"
   else
@@ -160,9 +159,9 @@ VALID_BUNDLE=$(printf 'apiVersion: clerum.io/v1alpha1\nkind: McpServer\nmetadata
 # exists); kubectl delete is the fallback for whatever the API could not remove.
 cleanup_stale_mcpservers() {
   local r
-  kubectl get mcpserver -n "$MCP_NS" -o name 2>/dev/null | grep -E "e2e-|mock-mcp" | while read -r r; do
+  kctl get mcpserver -n "$MCP_NS" -o name 2>/dev/null | grep -E "e2e-|mock-mcp" | while read -r r; do
     api DELETE "/api/v1/admin/registry/uninstall/${r#*/}" >/dev/null 2>&1 || true
-    kubectl delete "$r" -n "$MCP_NS" --ignore-not-found 2>/dev/null || true
+    kctl delete "$r" -n "$MCP_NS" --ignore-not-found 2>/dev/null || true
   done
 }
 
@@ -170,20 +169,28 @@ if [[ "${E2E_REGISTRY_LIFECYCLE_LIB_ONLY:-}" == "true" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
+# ─── Only a local cluster and a local registry ───────────────────────
+# Everything below deletes, so the context is named and checked first. kctl then stays with
+# it, also when somebody selects another one meanwhile.
+E2E_KUBECONTEXT="$(current_e2e_context || true)"
+require_safe_kube_context || exit 1
+require_local_registry || exit 1
+
 # ─── Cleanup stale K8s resources from previous runs ──────────────────
 # Delete any leftover McpServers, recipes, secrets and deployments created by e2e.
+sign_in_admin
 cleanup_stale_mcpservers
-kubectl get workflowrecipe -n "$SANDBOX_NS" -o name 2>/dev/null | grep -E "e2e-|mock-mcp" | while read -r r; do
-  kubectl delete "$r" -n "$SANDBOX_NS" --ignore-not-found 2>/dev/null || true
+kctl get workflowrecipe -n "$SANDBOX_NS" -o name 2>/dev/null | grep -E "e2e-|mock-mcp" | while read -r r; do
+  kctl delete "$r" -n "$SANDBOX_NS" --ignore-not-found 2>/dev/null || true
 done
-kubectl get deploy -n "$MCP_NS" -o name 2>/dev/null | grep -E "e2e-|mock-mcp" | while read -r r; do
-  kubectl delete "$r" -n "$MCP_NS" --ignore-not-found 2>/dev/null || true
+kctl get deploy -n "$MCP_NS" -o name 2>/dev/null | grep -E "e2e-|mock-mcp" | while read -r r; do
+  kctl delete "$r" -n "$MCP_NS" --ignore-not-found 2>/dev/null || true
 done
-kubectl get secret -n "$MCP_NS" -o name 2>/dev/null | grep "e2e-" | while read -r r; do
-  kubectl delete "$r" -n "$MCP_NS" --ignore-not-found 2>/dev/null || true
+kctl get secret -n "$MCP_NS" -o name 2>/dev/null | grep "e2e-" | while read -r r; do
+  kctl delete "$r" -n "$MCP_NS" --ignore-not-found 2>/dev/null || true
 done
 # Cleanup sandbox pods
-kubectl delete pods -n "$SANDBOX_NS" -l "clerum.io/managed-by=wrc" --ignore-not-found 2>/dev/null || true
+kctl delete pods -n "$SANDBOX_NS" -l "clerum.io/managed-by=wrc" --ignore-not-found 2>/dev/null || true
 sleep 3
 
 # ─── Cleanup stale registry entries from previous runs ───────────────
@@ -198,7 +205,7 @@ header "Registry Full Lifecycle E2E Tests"
 # ═══════════════════════════════════════════════════════════════════════
 
 # Detect context
-CONTEXT_NAME=$(kubectl get contexts -n "$MCP_NS" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+CONTEXT_NAME=$(kctl get contexts -n "$MCP_NS" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
 [ -z "$CONTEXT_NAME" ] && { fail "No Context CRD found in $MCP_NS namespace"; exit 1; }
 log "Using context: $CONTEXT_NAME"
 CONTEXTS_BEFORE=$(contexts_snapshot || echo "")
@@ -308,7 +315,7 @@ if [ -n "$LOCAL_SERVER_NAME" ]; then
   ok "Installed: $LOCAL_SERVER_NAME"
 
   # Verify labels
-  LABELS=$(kubectl get mcpserver "$LOCAL_SERVER_NAME" -n "$MCP_NS" -o jsonpath='{.metadata.labels}' 2>/dev/null || echo "{}")
+  LABELS=$(kctl get mcpserver "$LOCAL_SERVER_NAME" -n "$MCP_NS" -o jsonpath='{.metadata.labels}' 2>/dev/null || echo "{}")
   [ "$(echo "$LABELS" | jq -r '.["clerum.io/catalog-id"] // empty')" = "e2e-mock-mcp" ] && ok "Label catalog-id" || fail "Missing catalog-id"
   [ "$(echo "$LABELS" | jq -r '.["clerum.io/server-mode"] // empty')" = "local" ] && ok "Label server-mode=local" || fail "Wrong server-mode"
 
@@ -319,8 +326,8 @@ if [ -n "$LOCAL_SERVER_NAME" ]; then
   else
     fail "Pod not ready for $LOCAL_SERVER_NAME (HCC did not create Deployment within ${POD_TIMEOUT}s)"
     # Diagnostic output
-    kubectl get deployments -n "$MCP_NS" 2>/dev/null | head -5 || true
-    kubectl logs deployment/host-context-controller -n control-plane --tail=20 2>/dev/null | grep -iE "$LOCAL_SERVER_NAME|error" || true
+    kctl get deployments -n "$MCP_NS" 2>/dev/null | head -5 || true
+    kctl logs deployment/host-context-controller -n control-plane --tail=20 2>/dev/null | grep -iE "$LOCAL_SERVER_NAME|error" || true
   fi
 
   assert_install_left_contexts_untouched "$LOCAL_SERVER_NAME" "$CONTEXTS_BEFORE"
@@ -352,16 +359,16 @@ if [ "$REMOTE_SERVER_NAME" = "e2e-remote-srv" ]; then
   ok "Installed remote: $REMOTE_SERVER_NAME"
 
   # Labels
-  MODE=$(kubectl get mcpserver "$REMOTE_SERVER_NAME" -n "$MCP_NS" -o jsonpath='{.metadata.labels.clerum\.io/server-mode}' 2>/dev/null || echo "")
+  MODE=$(kctl get mcpserver "$REMOTE_SERVER_NAME" -n "$MCP_NS" -o jsonpath='{.metadata.labels.clerum\.io/server-mode}' 2>/dev/null || echo "")
   [ "$MODE" = "remote" ] && ok "Label server-mode=remote" || fail "Wrong mode: $MODE"
 
   assert_install_left_contexts_untouched "$REMOTE_SERVER_NAME" "$REMOTE_CONTEXTS_BEFORE"
 
   # Secret
-  kubectl get secret "${REMOTE_SERVER_NAME}-credentials" -n "$MCP_NS" >/dev/null 2>&1 && ok "Credentials Secret exists" || fail "Secret missing"
+  kctl get secret "${REMOTE_SERVER_NAME}-credentials" -n "$MCP_NS" >/dev/null 2>&1 && ok "Credentials Secret exists" || fail "Secret missing"
 
   # Remote spec
-  BASE_URL=$(kubectl get mcpserver "$REMOTE_SERVER_NAME" -n "$MCP_NS" -o jsonpath='{.spec.remote.baseUrl}' 2>/dev/null || echo "")
+  BASE_URL=$(kctl get mcpserver "$REMOTE_SERVER_NAME" -n "$MCP_NS" -o jsonpath='{.spec.remote.baseUrl}' 2>/dev/null || echo "")
   [ -n "$BASE_URL" ] && ok "Remote baseUrl: $BASE_URL" || fail "Missing remote.baseUrl"
 else
   fail "Remote install failed: $(echo "$RINSTALL" | jq -r '.error // .')"
@@ -380,7 +387,7 @@ if [ -n "$RECIPE_NAME" ]; then
   ok "Recipe installed: $RECIPE_NAME"
 
   # CRD labels
-  RLABELS=$(kubectl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" -o jsonpath='{.metadata.labels}' 2>/dev/null || echo "{}")
+  RLABELS=$(kctl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" -o jsonpath='{.metadata.labels}' 2>/dev/null || echo "{}")
   [ "$(echo "$RLABELS" | jq -r '.["clerum.io/catalog-id"] // empty')" = "e2e-workflow-recipe" ] && ok "Recipe label catalog-id" || fail "Missing recipe catalog-id"
 
   # Verify workflow pods are created in sandbox-recipes (namespace splitting)
@@ -389,9 +396,9 @@ if [ -n "$RECIPE_NAME" ]; then
   MCP_HOST_READY=false
   _elapsed=0
   while [ $_elapsed -lt "$POD_TIMEOUT" ]; do
-    _coord=$(kubectl get pods -n "$SANDBOX_NS" -l "clerum.io/recipe=${RECIPE_NAME},clerum.io/component=workflow-coordinator" \
+    _coord=$(kctl get pods -n "$SANDBOX_NS" -l "clerum.io/recipe=${RECIPE_NAME},clerum.io/component=workflow-coordinator" \
       -o jsonpath='{.items[0].status.phase}' 2>/dev/null || echo "")
-    _mhost=$(kubectl get pods -n "$SANDBOX_NS" -l "clerum.io/recipe=${RECIPE_NAME},clerum.io/component=workflow-mcp-host" \
+    _mhost=$(kctl get pods -n "$SANDBOX_NS" -l "clerum.io/recipe=${RECIPE_NAME},clerum.io/component=workflow-mcp-host" \
       -o jsonpath='{.items[0].status.phase}' 2>/dev/null || echo "")
     [ -n "$_coord" ] && COORD_READY=true
     [ -n "$_mhost" ] && MCP_HOST_READY=true
@@ -408,7 +415,7 @@ if [ -n "$RECIPE_NAME" ]; then
     ok "Workflow completed"
 
     # Verify steps
-    STEPS=$(kubectl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" -o jsonpath='{.status.steps}' 2>/dev/null || echo "[]")
+    STEPS=$(kctl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" -o jsonpath='{.status.steps}' 2>/dev/null || echo "[]")
     COMPUTE_PHASE=$(echo "$STEPS" | jq -r '.[] | select(.id=="compute") | .phase // "unknown"')
     OUTPUT_PHASE=$(echo "$STEPS" | jq -r '.[] | select(.id=="generate-output") | .phase // "unknown"')
     [ "$COMPUTE_PHASE" = "completed" ] && ok "Step compute: completed" || fail "Step compute: $COMPUTE_PHASE"
@@ -420,7 +427,7 @@ if [ -n "$RECIPE_NAME" ]; then
     echo "$COMPUTE_OUT" | grep -q "42" && ok "Compute output contains 10+32=42" || warn "Add result not found"
 
     # Verify output file — WRC creates pods with clerum.io/recipe label in sandbox-recipes
-    MCP_HOST_POD=$(kubectl get pods -n "$SANDBOX_NS" \
+    MCP_HOST_POD=$(kctl get pods -n "$SANDBOX_NS" \
       -l "clerum.io/recipe=${RECIPE_NAME},clerum.io/component=workflow-mcp-host" \
       -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
     if [ -n "$MCP_HOST_POD" ]; then
@@ -428,13 +435,13 @@ if [ -n "$RECIPE_NAME" ]; then
       # Output file depends on LLM calling clerum__generate_markdown tool correctly.
       # This is non-deterministic — the LLM may complete the step without tool calls.
       # We verify the output dir exists (infra) and check file as best-effort.
-      OUTPUT_DIR_EXISTS=$(kubectl exec "$MCP_HOST_POD" -n "$SANDBOX_NS" -- ls -d /output 2>/dev/null && echo "yes" || echo "no")
+      OUTPUT_DIR_EXISTS=$(kctl exec "$MCP_HOST_POD" -n "$SANDBOX_NS" -- ls -d /output 2>/dev/null && echo "yes" || echo "no")
       [ "$OUTPUT_DIR_EXISTS" = "yes" ] && ok "Output dir /output exists" || warn "Output dir not found (non-root FS?)"
 
-      ARTIFACTS=$(kubectl exec "$MCP_HOST_POD" -n "$SANDBOX_NS" -- ls /output/ 2>/dev/null || echo "")
+      ARTIFACTS=$(kctl exec "$MCP_HOST_POD" -n "$SANDBOX_NS" -- ls /output/ 2>/dev/null || echo "")
       if echo "$ARTIFACTS" | grep -q "e2e-result.md"; then
         ok "Output file e2e-result.md exists"
-        CONTENT=$(kubectl exec "$MCP_HOST_POD" -n "$SANDBOX_NS" -- cat /output/e2e-result.md 2>/dev/null || echo "")
+        CONTENT=$(kctl exec "$MCP_HOST_POD" -n "$SANDBOX_NS" -- cat /output/e2e-result.md 2>/dev/null || echo "")
         echo "$CONTENT" | grep -qi "test passed\|passed\|result" && ok "Output content validated" || warn "Expected content not found (LLM non-determinism)"
       else
         warn "Output file e2e-result.md not found (LLM may not have called clerum__generate_markdown)"
@@ -444,14 +451,14 @@ if [ -n "$RECIPE_NAME" ]; then
       fail "mcp-host pod not found in $SANDBOX_NS (label: clerum.io/recipe=${RECIPE_NAME})"
       # Diagnostic: show what pods exist
       log "Pods in $SANDBOX_NS:"
-      kubectl get pods -n "$SANDBOX_NS" --show-labels 2>/dev/null || true
+      kctl get pods -n "$SANDBOX_NS" --show-labels 2>/dev/null || true
       log "Pods matching recipe name in all namespaces:"
-      kubectl get pods -A -l "clerum.io/recipe=${RECIPE_NAME}" 2>/dev/null || true
+      kctl get pods -A -l "clerum.io/recipe=${RECIPE_NAME}" 2>/dev/null || true
     fi
   else
     fail "Workflow did not complete within ${WORKFLOW_TIMEOUT}s"
     # Print phase info for debugging
-    kubectl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" -o jsonpath='{.status.workflowExecution}' 2>/dev/null | jq . || true
+    kctl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" -o jsonpath='{.status.workflowExecution}' 2>/dev/null | jq . || true
   fi
 else
   fail "Recipe install failed: $(echo "$RINSTALL" | jq -r '.error // .')"
@@ -526,7 +533,7 @@ if [ -n "$RECIPE_NAME" ]; then
   # Uninstall v1
   api DELETE "/api/v1/admin/registry/uninstall/${RECIPE_NAME}?type=recipe" >/dev/null 2>&1
   sleep 3
-  kubectl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" >/dev/null 2>&1 && fail "v1 recipe still exists in ${SANDBOX_NS}" || ok "v1 recipe uninstalled"
+  kctl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" >/dev/null 2>&1 && fail "v1 recipe still exists in ${SANDBOX_NS}" || ok "v1 recipe uninstalled"
 
   # Install v2
   RV2=$(api POST "/api/v1/admin/registry/install-recipe" "{
@@ -548,10 +555,10 @@ if [ -n "$LOCAL_SERVER_NAME" ]; then
   echo "$UNINST" | jq -r '.deleted[]' 2>/dev/null | grep -q "McpServer" && ok "McpServer deleted" || warn "McpServer delete not confirmed"
 
   sleep 3
-  kubectl get mcpserver "$LOCAL_SERVER_NAME" -n "$MCP_NS" >/dev/null 2>&1 && fail "McpServer still exists" || ok "McpServer gone from cluster"
+  kctl get mcpserver "$LOCAL_SERVER_NAME" -n "$MCP_NS" >/dev/null 2>&1 && fail "McpServer still exists" || ok "McpServer gone from cluster"
 
   # Context cleaned
-  CTX_AFTER=$(kubectl get contexts "$CONTEXT_NAME" -n "$MCP_NS" -o jsonpath='{.spec.mcpServers}' 2>/dev/null || echo "[]")
+  CTX_AFTER=$(kctl get contexts "$CONTEXT_NAME" -n "$MCP_NS" -o jsonpath='{.spec.mcpServers}' 2>/dev/null || echo "[]")
   echo "$CTX_AFTER" | grep -q "$LOCAL_SERVER_NAME" && fail "Still in context" || ok "Removed from context allowlist"
 else
   warn "No local server to uninstall"
@@ -563,8 +570,8 @@ header "Group 8: Uninstall Remote MCP Server"
 if [ -n "$REMOTE_SERVER_NAME" ]; then
   api DELETE "/api/v1/admin/registry/uninstall/${REMOTE_SERVER_NAME}" >/dev/null 2>&1
   sleep 3
-  kubectl get mcpserver "$REMOTE_SERVER_NAME" -n "$MCP_NS" >/dev/null 2>&1 && fail "Remote McpServer still exists" || ok "Remote McpServer gone"
-  kubectl get secret "${REMOTE_SERVER_NAME}-credentials" -n "$MCP_NS" >/dev/null 2>&1 && fail "Remote Secret still exists" || ok "Remote Secret gone"
+  kctl get mcpserver "$REMOTE_SERVER_NAME" -n "$MCP_NS" >/dev/null 2>&1 && fail "Remote McpServer still exists" || ok "Remote McpServer gone"
+  kctl get secret "${REMOTE_SERVER_NAME}-credentials" -n "$MCP_NS" >/dev/null 2>&1 && fail "Remote Secret still exists" || ok "Remote Secret gone"
 else
   warn "No remote server to uninstall"
 fi
@@ -575,7 +582,7 @@ header "Group 9: Uninstall Recipe"
 if [ -n "$RECIPE_NAME" ]; then
   api DELETE "/api/v1/admin/registry/uninstall/${RECIPE_NAME}?type=recipe" >/dev/null 2>&1
   sleep 5
-  kubectl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" >/dev/null 2>&1 && fail "Recipe still exists in ${SANDBOX_NS}" || ok "Recipe gone from cluster"
+  kctl get workflowrecipe "$RECIPE_NAME" -n "$SANDBOX_NS" >/dev/null 2>&1 && fail "Recipe still exists in ${SANDBOX_NS}" || ok "Recipe gone from cluster"
 else
   warn "No recipe to uninstall"
 fi
@@ -583,13 +590,13 @@ fi
 # ═══ Group 10: Clean State Verification ═══════════════════════════════
 header "Group 10: Clean State"
 
-E2E_MCP=$(kubectl get mcpserver -n "$MCP_NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep "^e2e-\|^mcp-e2e-" | wc -l | tr -d ' ')
+E2E_MCP=$(kctl get mcpserver -n "$MCP_NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep "^e2e-\|^mcp-e2e-" | wc -l | tr -d ' ')
 [ "$E2E_MCP" -eq 0 ] && ok "No e2e McpServers remain" || fail "$E2E_MCP e2e McpServers remain"
 
-E2E_WR=$(kubectl get workflowrecipe -n "$SANDBOX_NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep "^e2e-\|^recipe-e2e-" | wc -l | tr -d ' ')
+E2E_WR=$(kctl get workflowrecipe -n "$SANDBOX_NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep "^e2e-\|^recipe-e2e-" | wc -l | tr -d ' ')
 [ "$E2E_WR" -eq 0 ] && ok "No e2e WorkflowRecipes remain" || fail "$E2E_WR e2e WorkflowRecipes remain"
 
-E2E_SEC=$(kubectl get secret -n "$MCP_NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep "^e2e-" | wc -l | tr -d ' ')
+E2E_SEC=$(kctl get secret -n "$MCP_NS" -o jsonpath='{.items[*].metadata.name}' 2>/dev/null | tr ' ' '\n' | grep "^e2e-" | wc -l | tr -d ' ')
 [ "$E2E_SEC" -eq 0 ] && ok "No e2e Secrets remain" || fail "$E2E_SEC e2e Secrets remain"
 
 # ═══════════════════════════════════════════════════════════════════════

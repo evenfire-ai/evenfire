@@ -110,7 +110,7 @@ def _is_fixture_agent_guard(text: str, path: Path, match: re.Match[str]) -> bool
     ):
         return False
     if not re.search(
-        r"expect\(page\.getByLabel\(['\"]Username or email['\"]\)\)\.toBeVisible\(\)",
+        r"expect\(page\.locator\(['\"]#cu-login-user['\"]\)\)\.toBeVisible\(\)",
         body,
     ):
         return False

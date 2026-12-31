@@ -34,7 +34,7 @@ test.describe('Codex subscription admission', () => {
       // The public root owns sign-in; next retains the protected destination.
       url => url.pathname === '/' && url.searchParams.get('next') === next
     )
-    await expect(page.getByLabel('Username or email')).toBeVisible()
+    await expect(page.locator('#cu-login-user')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
     await expect(page.getByLabel('Main navigation')).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Add subscription' })).toHaveCount(0)

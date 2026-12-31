@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { requireSafeKubeContext } from '../../helpers/safeTarget'
 import { controlApi } from '../helpers/api-client'
 import { expect, test } from '../helpers/auth-fixture'
 import { CUI_DASHBOARD, CUI_RECIPES } from '../helpers/selectors'
@@ -19,8 +20,9 @@ const API_HELPDESK_PLUGIN_WRONG_NS_RECIPE = 'e2e-api-helpdesk-plugin-wrong-ns'
 const API_TRANSPORT_PUBLIC_WEB_RECIPE = 'e2e-api-transport-public-web'
 const API_RUNTIME_PUBLIC_WEB_RECIPE = 'e2e-api-runtime-public-web'
 const SANDBOX_RECIPES_NS = 'sandbox-recipes'
-const KUBE_CONTEXT =
+const contextName =
   process.env.KUBECONTEXT ?? process.env.E2E_K8S_CONTEXT ?? process.env.K8S_CONTEXT
+const KUBE_CONTEXT = contextName && requireSafeKubeContext(contextName)
 
 type NetworkPolicy = {
   spec?: {

@@ -59,7 +59,8 @@
  * Requires (each guarded — the suite SKIPS rather than fails when unavailable):
  *   - minikube cluster `clerum-test` running, kubectl context reachable
  *   - control-api port-forwarded on :8090   (make minikube-pf-control-ui)
- *   - admin credentials via TEST_ADMIN_PASSWORD (or ADMIN_PASSWORD)
+ *   - admin credentials via TEST_ADMIN_PASSWORD (or ADMIN_PASSWORD); with unified
+ *     accounts also ADMIN_EMAIL
  *   - REGISTRY_CONNECTION_MODE=self-hosted with a connected registry org
  *   - the private registry entries named below installable by this deployment
  *
@@ -70,7 +71,8 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { KUBE_CONTEXT, kubectl, sleep } from '../helpers.js'
+import { kubeContext, kubectl, sleep } from '../helpers.js'
+import { adminLogin } from '../helpers/adminLogin.js'
 import { CONTROL_API_URL, fetchJson, isServiceUp } from './helpers.integration.js'
 
 // ─── Contract constants (must match the shipped implementation) ──────────────
@@ -92,6 +94,7 @@ const CONTROL_PLANE_NS = safeToken(process.env.E2E_CONTROL_PLANE_NAMESPACE ?? 'c
 /** `platformWorkloadNamespaces()` in control-api/src/services/registryPullSecretService.ts. */
 const PLATFORM_NAMESPACES = [...new Set([MCP_SERVERS_NS, SANDBOX_NS, SANDBOX_UI_NS])]
 
+const KUBE_CONTEXT = kubeContext()
 const MINIKUBE_PROFILE = safeToken(process.env.MINIKUBE_PROFILE ?? KUBE_CONTEXT, 'MINIKUBE_PROFILE')
 
 // ─── Fixtures (private, platform-registry-hosted) ───────────────────────────
@@ -286,22 +289,11 @@ async function login(): Promise<string> {
   const password = process.env.TEST_ADMIN_PASSWORD ?? process.env.ADMIN_PASSWORD ?? ''
   if (!password) return ''
   try {
-    const res = await fetch(`${CONTROL_API_URL}/api/v1/admin/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (res.status !== 200) return ''
-    const raw =
-      typeof res.headers.getSetCookie === 'function'
-        ? res.headers.getSetCookie()
-        : [res.headers.get('set-cookie') ?? '']
-    return raw
-      .filter(Boolean)
-      .map(c => c.split(';')[0].trim())
-      .join('; ')
-  } catch {
+    const { cookie } = await adminLogin({ baseUrl: CONTROL_API_URL, username, password })
+    return cookie
+  } catch (error) {
+    // The caller reports the missing session, and fails where a cluster is required.
+    console.warn(`[pull-secret-runtime] ${(error as Error).message}`)
     return ''
   }
 }
@@ -502,7 +494,7 @@ beforeAll(async () => {
 
   adminCookie = await login()
   if (!adminCookie) {
-    unmet('admin login failed (set TEST_ADMIN_PASSWORD)')
+    unmet('admin login failed (set TEST_ADMIN_PASSWORD, and ADMIN_EMAIL with unified accounts)')
     return
   }
 

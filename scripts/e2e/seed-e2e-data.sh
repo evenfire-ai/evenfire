@@ -46,15 +46,23 @@
 #   E2E_PLUGIN_SDK_DEMO_PROVIDER     promptBridge provider (default: E2E/CLERUM provider)
 #   E2E_PLUGIN_SDK_DEMO_TARGET_REF   ordered policy target id (default: primary)
 #   E2E_PLUGIN_SDK_DEMO_CREDENTIAL_SLOT Secret data key owned by provider (derived when omitted)
-#   ADMIN_USERNAME       admin user     (default: admin)
-#   ADMIN_EMAIL          bootstrap email (default: admin@evenfire.local for
-#                        SEED_PROFILE=minimal, otherwise admin@clerum.io)
+#   ADMIN_USERNAME       admin user     (default: admin; signs in while the
+#                        installation has the old administrator accounts)
+#   ADMIN_EMAIL          admin address: signs in with unified accounts, and is
+#                        needed for the first setup of every installation
+#                        (default on minikube only, where this seed makes the
+#                        account: admin@evenfire.local for SEED_PROFILE=minimal,
+#                        otherwise admin@clerum.io)
+#   ADMIN_NAME           name that the first setup gives the administrator with
+#                        unified accounts (default: ADMIN_USERNAME)
 #   ADMIN_PASSWORD       admin pass     (REQUIRED — bootstrap or rotated)
 #   CONTROL_API_NS       ns             (default: control-plane)
 #   CONTROL_API_LOCAL_PORT  local port of the port-forward (default: 18090)
 # ======================================================================
 
 set -euo pipefail
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -67,6 +75,10 @@ source "${SCRIPT_DIR}/admin-credentials.sh"
 source "${SCRIPT_DIR}/minimal-bootstrap-contract.sh"
 # shellcheck source=scripts/e2e/seed-port-forward.sh
 source "${SCRIPT_DIR}/seed-port-forward.sh"
+# shellcheck source=scripts/e2e/desktop-login-seed.sh
+source "${SCRIPT_DIR}/desktop-login-seed.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${REPO_ROOT}/scripts/lib/admin-login.sh"
 
 # ─── Config (all overridable) ──────────────────────────────────────────
 CONTEXT="${CONTEXT:-$(kubectl config current-context)}"
@@ -105,11 +117,16 @@ AGENT_NAME="${E2E_HOST_REF:-chatllm}"
 CONTEXT_ID="${E2E_CONTEXT_ID:-context1}"
 
 ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
+ADMIN_NAME="${ADMIN_NAME:-$ADMIN_USERNAME}"
+# Elsewhere than on minikube somebody else made the administrator, and nobody can
+# know the address. The sign-in and the setup say so when they need it.
 if [ -z "${ADMIN_EMAIL:-}" ]; then
   if [ "$SEED_PROFILE" = "minimal" ]; then
     ADMIN_EMAIL="admin@evenfire.local"
-  else
+  elif is_minikube_context; then
     ADMIN_EMAIL="admin@clerum.io"
+  else
+    ADMIN_EMAIL=""
   fi
 fi
 if [ "$SEED_PROFILE" = "minimal" ]; then
@@ -194,9 +211,6 @@ if [ -z "$PLUGIN_SDK_DEMO_CREDENTIAL_SLOT" ]; then
     *) die "Cannot derive a credential slot for provider '$PLUGIN_SDK_DEMO_PROVIDER'; set E2E_PLUGIN_SDK_DEMO_CREDENTIAL_SLOT explicitly" ;;
   esac
 fi
-
-# shellcheck source=scripts/e2e/desktop-login-seed.sh
-source "${SCRIPT_DIR}/desktop-login-seed.sh"
 
 seed_desktop_login_if_enabled() {
   local enabled="$SEED_DESKTOP_LOGIN"
@@ -351,12 +365,9 @@ $KC -n "$CONTROL_API_NS" get svc "$CONTROL_API_SVC" >/dev/null 2>&1 \
 
 # ─── Port-forwards (trap cleanup on any exit path) ─────────────────────
 AUTH_COOKIE_JAR="$(mktemp "${TMPDIR:-/tmp}/clerum-seed-admin-cookie.XXXXXX")"
-AUTH_HEADER_FILE="$(mktemp "${TMPDIR:-/tmp}/clerum-seed-admin-headers.XXXXXX")"
-ADMIN_SESSION_COOKIE=""
 cleanup() {
   seed_port_forward_close
   [ -n "$AUTH_COOKIE_JAR" ] && rm -f "$AUTH_COOKIE_JAR" >/dev/null 2>&1 || true
-  [ -n "$AUTH_HEADER_FILE" ] && rm -f "$AUTH_HEADER_FILE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 # Without `exit` the seed would go on after a signal, with its port-forward closed.
@@ -375,37 +386,23 @@ require_own_port_forward() {
     die "the port-forward of this seed to $CONTROL_API_NS/$CONTROL_API_SVC has ended. The administrator's password was not sent: whatever listens on local port $CONTROL_API_LOCAL_PORT now can belong to another cluster."
 }
 
-capture_admin_session_cookie() {
-  local header lower cookie
-  ADMIN_SESSION_COOKIE=""
-  while IFS= read -r header; do
-    header="${header%$'\r'}"
-    lower="$(printf '%s' "$header" | tr '[:upper:]' '[:lower:]')"
-    case "$lower" in
-      set-cookie:*)
-        cookie="${header#*:}"
-        cookie="${cookie#"${cookie%%[![:space:]]*}"}"
-        case "$cookie" in
-          control_ui_admin_session=*)
-            ADMIN_SESSION_COOKIE="${cookie#control_ui_admin_session=}"
-            ADMIN_SESSION_COOKIE="${ADMIN_SESSION_COOKIE%%;*}"
-            ;;
-        esac
-        ;;
-    esac
-  done < "$AUTH_HEADER_FILE"
+admin_login_use_curl "http://127.0.0.1:${CONTROL_API_LOCAL_PORT}"
+ADMIN_LOGIN_BEFORE_REQUEST=require_own_port_forward
 
-  [ -n "$ADMIN_SESSION_COOKIE" ] || return 1
-
-  # Control API sets Secure cookies in production, but this script reaches it
-  # through a local HTTP port-forward. Write a local-only jar entry so curl
-  # sends the authenticated cookie back to 127.0.0.1 without exposing the value
-  # in process arguments.
+# Control API sets Secure cookies in production, but this script reaches it
+# through a local HTTP port-forward. Write a local-only jar entry so curl
+# sends the authenticated cookie back to 127.0.0.1 without exposing the value
+# in process arguments.
+store_admin_session() {
   {
     printf '# Netscape HTTP Cookie File\n'
-    printf '127.0.0.1\tFALSE\t/\tFALSE\t0\tcontrol_ui_admin_session\t%s\n' \
-      "$ADMIN_SESSION_COOKIE"
+    printf '127.0.0.1\tFALSE\t/\tFALSE\t0\t%s\t%s\n' "$ADMIN_LOGIN_COOKIE" "$ADMIN_LOGIN_SESSION"
   } > "$AUTH_COOKIE_JAR"
+}
+
+# What the administrator signs in with, once control-api has said it.
+administrator() {
+  if [ "$ADMIN_LOGIN_MODE" = canonical ]; then printf '%s' "$ADMIN_EMAIL"; else printf '%s' "$ADMIN_USERNAME"; fi
 }
 
 AUTH_CURL=(-b "$AUTH_COOKIE_JAR" -c "$AUTH_COOKIE_JAR" -H 'Content-Type: application/json')
@@ -423,39 +420,43 @@ admin_get() {
 }
 
 login_admin_only() {
-  local resp body code
-  log "Admin login as '$ADMIN_USERNAME'"
-  : > "$AUTH_HEADER_FILE"
-  require_own_port_forward
-  resp="$(curl -sS -w '\n%{http_code}' -D "$AUTH_HEADER_FILE" \
-    -X POST "$CAPI_BASE/admin/auth/login" \
-    -H 'Content-Type: application/json' \
-    -d "$(jq -cn --arg u "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" \
-      '{username: $u, password: $p}')" || true)"
-  body="$(echo "$resp" | sed '$d')"
-  code="$(echo "$resp" | tail -n1)"
-  if ! [[ "$code" =~ ^2 ]]; then
-    die "Admin login failed (status=$code body=$body)"
-  fi
-  capture_admin_session_cookie || die "Admin login did not return an admin session cookie"
-  ok "Admin session cookie obtained"
+  log "Admin login"
+  admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD || die "Admin login failed: $ADMIN_LOGIN_PROBLEM"
+  store_admin_session
+  ok "Signed in as '$(administrator)'"
 }
 
 perform_initial_setup() {
-  local response
-  : > "$AUTH_HEADER_FILE"
-  require_own_port_forward
-  response="$(curl -sS -w '\n%{http_code}' -D "$AUTH_HEADER_FILE" \
-    -X POST "$CAPI_BASE/admin/auth/setup" \
-    -H 'Content-Type: application/json' \
-    -d "$(jq -cn --arg e "$ADMIN_EMAIL" --arg u "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" \
-      '{email: $e, username: $u, password: $p}')" || true)"
-  SETUP_BODY="$(echo "$response" | sed '$d')"
-  SETUP_CODE="$(echo "$response" | tail -n1)"
+  if admin_setup ADMIN_USERNAME ADMIN_EMAIL ADMIN_NAME ADMIN_PASSWORD; then
+    store_admin_session
+  fi
+  SETUP_CODE="$ADMIN_LOGIN_STATUS"
+}
+
+# With unified accounts the administrator and the Desktop identity are one member
+# account, so the operator link of that account is its own.
+verify_minimal_unified_administrator() {
+  local admin_id status
+  admin_id="$(printf '%s' "$ADMIN_LOGIN_BODY" | jq -r --arg email "$ADMIN_EMAIL" \
+    '.me | select(.email == $email) | .id // empty')"
+  [ -n "$admin_id" ] || die "Minimal bootstrap signed in an administrator other than '$ADMIN_EMAIL'"
+  ADMIN_GET_BODY=""
+  admin_get "$CAPI_BASE/admin/control-admins/$admin_id/gfs-operator-link" \
+    "GET /admin/control-admins/:adminId/gfs-operator-link"
+  status="$(echo "$ADMIN_GET_BODY" | jq -r --arg id "$admin_id" \
+    'if .desktopUserId == $id then .gfsOperatorLinkStatus else "missing" end')"
+  if [ "$status" != "active" ]; then
+    die "Minimal bootstrap is incomplete: the account of the administrator '$ADMIN_EMAIL' has no active Desktop operator link (status=$status)."
+  fi
+  ok "Initial admin '$ADMIN_EMAIL' has an active Desktop operator link (userId=${admin_id:0:8}…)"
 }
 
 verify_minimal_operator_bootstrap() {
   local admin_count admin_id status source desktop_user_id link_admin_id
+  if [ "$ADMIN_LOGIN_MODE" = canonical ]; then
+    verify_minimal_unified_administrator
+    return
+  fi
   ADMIN_GET_BODY=""
   admin_get "$CAPI_BASE/admin/control-admins" "GET /admin/control-admins"
   admin_count="$(echo "$ADMIN_GET_BODY" | jq -r --arg username "$ADMIN_USERNAME" --arg email "$ADMIN_EMAIL" \
@@ -485,36 +486,33 @@ verify_minimal_operator_bootstrap() {
   ok "Initial admin '$ADMIN_USERNAME' has active initial_setup Desktop operator link (desktopUserId=${desktop_user_id:0:8}…)"
 }
 
-login_first_legacy() {
-  local response body code
-  log "Admin login as '$ADMIN_USERNAME'"
-  : > "$AUTH_HEADER_FILE"
-  require_own_port_forward
-  response="$(curl -sS -w '\n%{http_code}' -D "$AUTH_HEADER_FILE" \
-    -X POST "$CAPI_BASE/admin/auth/login" \
-    -H 'Content-Type: application/json' \
-    -d "$(jq -cn --arg u "$ADMIN_USERNAME" --arg p "$ADMIN_PASSWORD" \
-      '{username: $u, password: $p}')" || true)"
-  body="$(echo "$response" | sed '$d')"
-  code="$(echo "$response" | tail -n1)"
-  if [[ "$code" =~ ^2 ]]; then
-    capture_admin_session_cookie || die "Admin login did not return an admin session cookie"
-    ok "Admin session cookie obtained"
+login_or_set_up() {
+  local refusal='' wrong_password
+  log "Admin login"
+  if admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD; then
+    store_admin_session
+    ok "Signed in as '$(administrator)'"
     return
   fi
-  if [ "$code" != "401" ]; then
-    die "Admin login failed (status=$code body=$body)"
+  wrong_password="ADMIN_PASSWORD is wrong for user '$(administrator)' ($ADMIN_LOGIN_PROBLEM)"
+  # With unified accounts an installation that was not set up refuses with 409.
+  # The old accounts have a technical administrator from the start, so there it is
+  # a 401, as with a wrong password.
+  if [ "$ADMIN_LOGIN_STATUS" = "401" ]; then
+    [ "$ADMIN_LOGIN_SETUP" != "done" ] || die "Admin already exists but login failed — $wrong_password"
+    refusal=" If this administrator exists already, $wrong_password."
+  elif [ "$ADMIN_LOGIN_STATUS" != "409" ] || [ "$ADMIN_LOGIN_SETUP" != pending ]; then
+    die "Admin login failed: $ADMIN_LOGIN_PROBLEM"
   fi
   log "Login did not return an admin session; attempting first-time bootstrap"
   perform_initial_setup
   if [ "$SETUP_CODE" = "409" ]; then
-    die "Admin already exists but login failed — ADMIN_PASSWORD is wrong for user '$ADMIN_USERNAME'"
+    die "Admin already exists but login failed — $wrong_password"
   fi
-  if ! [[ "$SETUP_CODE" =~ ^2 ]]; then
-    die "Bootstrap failed (status=$SETUP_CODE body=$SETUP_BODY)"
+  if [ -z "$ADMIN_LOGIN_SESSION" ]; then
+    die "Bootstrap failed: $ADMIN_LOGIN_PROBLEM$refusal"
   fi
-  capture_admin_session_cookie || die "Bootstrap did not return an admin session cookie"
-  ok "Bootstrapped initial admin '$ADMIN_USERNAME'"
+  ok "Bootstrapped initial admin '$(administrator)'"
 }
 
 # ─── Step 1: Bootstrap before login for the minimal self-hosted path ───
@@ -528,18 +526,17 @@ if [ "$SEED_PROFILE" = "minimal" ]; then
   log "Minimal self-hosted bootstrap: attempting /admin/auth/setup before any admin login"
   perform_initial_setup
   setup_outcome="$(clerum_minimal_setup_outcome "$SETUP_CODE")"
-  if [ "$setup_outcome" = "setup_succeeded" ]; then
-    capture_admin_session_cookie || die "Bootstrap did not return an admin session cookie"
-    ok "Bootstrapped initial admin '$ADMIN_USERNAME' with Desktop workspace"
-  elif [ "$setup_outcome" = "setup_already_consumed" ]; then
+  if [ "$setup_outcome" = "setup_succeeded" ] && [ -n "$ADMIN_LOGIN_SESSION" ]; then
+    ok "Bootstrapped initial admin '$(administrator)' with Desktop workspace"
+  elif [ "$setup_outcome" = "setup_already_consumed" ] && [ "$ADMIN_LOGIN_SETUP" != pending ]; then
     log "Initial setup already consumed; validating the existing governed link after login"
     login_admin_only
   else
-    die "Bootstrap failed (status=$SETUP_CODE body=$SETUP_BODY)"
+    die "Bootstrap failed: $ADMIN_LOGIN_PROBLEM"
   fi
   verify_minimal_operator_bootstrap
 else
-  login_first_legacy
+  login_or_set_up
 fi
 
 admin_post() {

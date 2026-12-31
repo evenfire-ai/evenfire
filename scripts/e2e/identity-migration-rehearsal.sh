@@ -12,6 +12,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 # shellcheck source=scripts/minikube/context-identity.sh
 source "$REPO_ROOT/scripts/minikube/context-identity.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "$REPO_ROOT/scripts/lib/admin-login.sh"
 
 STEP_COUNT=8
 MIGRATION=0174_identity_migration_foundation
@@ -1015,8 +1017,7 @@ process.stdin.on("end", async () => {
       for await (const part of answer.body) process.stdout.write(part)
       return
     }
-    const cookies = answer.headers.getSetCookie().map(cookie => cookie.split(";")[0])
-    process.stdout.write(JSON.stringify({ status: answer.status, cookies, text: await answer.text() }))
+    process.stdout.write(JSON.stringify({ status: answer.status, text: await answer.text() }))
   } catch {
     process.stderr.write("no answer\n")
     process.exit(1)
@@ -1047,7 +1048,7 @@ address_of() { # <service>: sets where the request runs
   esac
 }
 
-# The answer goes to ANSWER as {status, cookies, text}. Succeeds only with one
+# The answer goes to ANSWER as {status, text}. Succeeds only with one
 # of the expected statuses.
 ask() { # <service> <who> <method> <path> <expected statuses> [<body>]
   local pod request
@@ -1063,12 +1064,17 @@ ask() { # <service> <who> <method> <path> <expected statuses> [<body>]
 answer_text() { jq -r .text "$ANSWER"; }
 
 sign_in_admin() {
-  local body
-  body="$(jq -Rsc '{username: "admin", password: .}' <"$SECRETS/password")" || return 1
-  ask control-api nobody POST /api/v1/admin/auth/login 200 "$body" || return 1
-  jq -er '.cookies[] | select(startswith("control_ui_admin_session=")) | sub("^[^=]*="; "")' "$ANSWER" |
-    tr -d '\n' >"$SECRETS/admin-session" || return 1
-  [ -s "$SECRETS/admin-session" ]
+  local pod ADMIN_USERNAME=admin ADMIN_PASSWORD ADMIN_EMAIL
+  ADMIN_PASSWORD="$(cat "$SECRETS/password")" && ADMIN_EMAIL="$(cat "$SECRETS/admin-email")" || return 1
+  address_of control-api || return 1
+  pod="$(ready_pod "$SERVICE_NAMESPACE" app=control-api control-api)" || return 1
+  admin_login_use_exec "http://localhost:$SERVICE_PORT" \
+    kc -n "$SERVICE_NAMESPACE" exec -i "$pod" -c control-api --
+  if ! admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD 2>"$PRIVATE/answer.error"; then
+    printf '%s\n' "$ADMIN_LOGIN_PROBLEM" >>"$PRIVATE/answer.error"
+    return 1
+  fi
+  printf '%s' "$ADMIN_LOGIN_SESSION" >"$SECRETS/admin-session"
 }
 
 sign_in_member() {

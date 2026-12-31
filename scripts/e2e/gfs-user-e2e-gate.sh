@@ -10,6 +10,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/load-dotenv.sh"
 # shellcheck source=scripts/e2e/admin-credentials.sh
 source "${SCRIPT_DIR}/admin-credentials.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
 CONTEXT="${CONTEXT:?set CONTEXT to an allowed branch/clerum-test profile (never a prod context)}"
 GFS_NS="${GFS_NS:-gfs}"
 CONTROL_NS="${CONTROL_NS:-control-plane}"
@@ -83,15 +85,16 @@ EXT_POD="$(ready_pod "$PROFILES_NS" "app=external-rest-api")"
 http_status() { printf '%s' "$1" | cut -f1; }
 http_body() { printf '%s' "$1" | cut -f2-; }
 admin_http() {
-  kc -n "$CONTROL_NS" exec "$CONTROL_POD" -- node -e '
-    const [method, path, token, body] = process.argv.slice(1)
+  printf '%s' "$E2E_ADMIN_TOKEN" | kc -n "$CONTROL_NS" exec -i "$CONTROL_POD" -- node -e '
+    const [method, path, body] = process.argv.slice(1)
+    const token = require("fs").readFileSync(0, "utf8")
     fetch("http://localhost:'"$CONTROL_API_PORT"'" + path, {
       method,
       headers: { Cookie: "control_ui_admin_session=" + token, "Content-Type": "application/json" },
       body: body || undefined,
     }).then(async r => { process.stdout.write(r.status + "\t" + await r.text()) })
       .catch(e => { process.stderr.write(e.message); process.exit(1) })
-  ' "$1" "$2" "$E2E_ADMIN_TOKEN" "${3:-}"
+  ' "$1" "$2" "${3:-}"
 }
 ic_http() {
   kc -n "$CONTROL_NS" exec "$CONTROL_POD" -- node -e '
@@ -194,6 +197,7 @@ cleanup() {
   exit "$exit_status"
 }
 trap cleanup EXIT
+# With unified accounts the operator signs in with ADMIN_EMAIL instead.
 CONTROL_ADMIN_USER="${CONTROL_ADMIN_USER:-admin}"
 # The seed (scripts/e2e/seed-e2e-data.sh) sets the admin password from the
 # canonical repository .env, so the login resolves it the same way; the local
@@ -228,38 +232,12 @@ ensure_operator_session() {
   if [[ -n "${E2E_ADMIN_TOKEN:-}" ]]; then
     return 0
   fi
-  local admin_password login_payload login_resp login_status login_body session_cookie
+  local admin_password
+  # shellcheck disable=SC2034 # read by its name
   admin_password="$(operator_admin_password)" || die "operator admin credential is required to acquire the Control UI session"
-  login_payload="$(jq -cn --arg u "$CONTROL_ADMIN_USER" --arg p "$admin_password" '{username:$u,password:$p}')"
-  login_resp="$(kc -n "$CONTROL_NS" exec -i "$CONTROL_POD" -- node -e '
-    let input = ""
-    process.stdin.setEncoding("utf8")
-    process.stdin.on("data", chunk => { input += chunk })
-    process.stdin.on("end", async () => {
-      try {
-        const payload = JSON.parse(input)
-        const response = await fetch("http://localhost:'"$CONTROL_API_PORT"'/api/v1/admin/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        })
-        const cookies = typeof response.headers.getSetCookie === "function"
-          ? response.headers.getSetCookie()
-          : [response.headers.get("set-cookie")].filter(Boolean)
-        const raw = cookies.map(String).find(cookie => cookie.startsWith("control_ui_admin_session=")) || ""
-        const value = raw ? raw.split(";")[0].split("=").slice(1).join("=") : ""
-        process.stdout.write(response.status + "\t" + value + "\t" + await response.text())
-      } catch (error) {
-        process.stderr.write(error.message)
-        process.exit(1)
-      }
-    })
-  ' <<<"$login_payload")"
-  login_status="$(http_status "$login_resp")"
-  session_cookie="$(printf '%s' "$login_resp" | cut -f2)"
-  login_body="$(printf '%s' "$login_resp" | cut -f3-)"
-  [[ "$login_status" == "200" && -n "$session_cookie" ]] || die "operator admin login failed (status=$login_status body=$login_body)"
-  export E2E_ADMIN_TOKEN="$session_cookie"
+  admin_login_use_exec "http://localhost:$CONTROL_API_PORT" kc -n "$CONTROL_NS" exec -i "$CONTROL_POD" --
+  admin_login CONTROL_ADMIN_USER ADMIN_EMAIL admin_password || die "operator admin login failed: $ADMIN_LOGIN_PROBLEM"
+  export E2E_ADMIN_TOKEN="$ADMIN_LOGIN_SESSION"
   ok "operator session obtained through seeded admin login"
 }
 ensure_operator_session

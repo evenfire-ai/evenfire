@@ -20,9 +20,10 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execSync } from 'node:child_process'
+import { adminLogin } from '../helpers/adminLogin.js'
+import { requireLocalAddress } from '../helpers/safeTarget.js'
 import {
   CONTROL_API_URL,
-  bearer,
   deleteJson,
   fetchJson,
   isServiceUp,
@@ -39,11 +40,13 @@ const POLL_INTERVAL_MS = 10_000
 const SMOKE_RECIPE = 'wf-integration-smoke'
 /** Namespace where coordinator + mcp_host Pods are created */
 const SANDBOX_NS = 'sandbox-recipes'
+// kubectl below always names clerum-test.
+requireLocalAddress('CONTROL_API_URL', CONTROL_API_URL)
 
 // ─── State ──────────────────────────────────────────────────────────────────
 
 let controlApiUp = false
-let adminToken = ''
+let adminCookie = ''
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -66,7 +69,7 @@ function kubectl(args: string): string | null {
 /** Poll workflow phase until terminal or timeout. Returns final phase. */
 async function waitForWorkflowPhase(
   recipeName: string,
-  token: string,
+  cookie: string,
   terminalPhases: string[],
   timeoutMs: number
 ): Promise<string> {
@@ -77,7 +80,9 @@ async function waitForWorkflowPhase(
     // control-api /status returns resource.status directly (not wrapped in { status: ... })
     const { status, data } = await fetchJson<{
       workflowExecution?: { phase?: string }
-    }>(`${CONTROL_API_URL}/api/v1/admin/recipes/${recipeName}/status`, { headers: bearer(token) })
+    }>(`${CONTROL_API_URL}/api/v1/admin/recipes/${recipeName}/status`, {
+      headers: { Cookie: cookie },
+    })
 
     if (status === 200 && data) {
       const phase = (data as { workflowExecution?: { phase?: string } }).workflowExecution?.phase
@@ -130,22 +135,23 @@ beforeAll(async () => {
     return
   }
 
-  const adminUsername = process.env.TEST_ADMIN_USERNAME ?? 'admin'
-  const adminPassword = process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!'
-  const { status, data } = await postJson<{ token?: string }>(
-    `${CONTROL_API_URL}/api/v1/admin/auth/login`,
-    { username: adminUsername, password: adminPassword }
-  )
-
-  if (status === 200 && data.token) {
-    adminToken = data.token
-  } else {
-    console.log('[workflow-lifecycle] Admin login failed — tests will be skipped')
+  try {
+    const { cookie } = await adminLogin({
+      baseUrl: CONTROL_API_URL,
+      username: process.env.TEST_ADMIN_USERNAME ?? 'admin',
+      usernameVariable: 'TEST_ADMIN_USERNAME',
+      password: process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!',
+    })
+    adminCookie = cookie
+  } catch (error) {
+    console.log(`[workflow-lifecycle] ${(error as Error).message} — tests will be skipped`)
   }
 
   // Pre-cleanup: remove leftover recipe from a previous crashed run
-  if (adminToken) {
-    await deleteJson(`${CONTROL_API_URL}/api/v1/admin/recipes/${SMOKE_RECIPE}`, bearer(adminToken))
+  if (adminCookie) {
+    await deleteJson(`${CONTROL_API_URL}/api/v1/admin/recipes/${SMOKE_RECIPE}`, {
+      Cookie: adminCookie,
+    })
     // Remove any leftover Pods — ignore errors
     kubectl(
       `delete pods -n ${SANDBOX_NS} -l clerum.io/recipe=${SMOKE_RECIPE} --ignore-not-found=true`
@@ -154,9 +160,11 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
-  if (!adminToken) return
+  if (!adminCookie) return
   // Best-effort cleanup
-  await deleteJson(`${CONTROL_API_URL}/api/v1/admin/recipes/${SMOKE_RECIPE}`, bearer(adminToken))
+  await deleteJson(`${CONTROL_API_URL}/api/v1/admin/recipes/${SMOKE_RECIPE}`, {
+    Cookie: adminCookie,
+  })
   kubectl(
     `delete pods -n ${SANDBOX_NS} -l clerum.io/recipe=${SMOKE_RECIPE} --ignore-not-found=true`
   )
@@ -173,8 +181,8 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
 
   it('admin login succeeds', async () => {
     if (!controlApiUp) return
-    expect(adminToken).toBeTruthy()
-    expect(adminToken.length).toBeGreaterThan(10)
+    expect(adminCookie).toBeTruthy()
+    expect(adminCookie.length).toBeGreaterThan(10)
   })
 
   it('WRC is running in control-plane', () => {
@@ -185,7 +193,7 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   })
 
   it('creates WorkflowRecipe with two steps — default model zai/glm-4.7', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const recipeBody = {
       metadata: { name: SMOKE_RECIPE },
@@ -213,7 +221,7 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
     const { status, data } = await postJson<{ metadata?: { name: string } }>(
       `${CONTROL_API_URL}/api/v1/admin/recipes`,
       recipeBody,
-      bearer(adminToken)
+      { Cookie: adminCookie }
     )
 
     expect(status).toBe(201)
@@ -221,7 +229,7 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   }, 15_000)
 
   it('WRC creates coordinator Pod in sandbox-recipes within 60s', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const found = await waitForPod(
       SANDBOX_NS,
@@ -233,7 +241,7 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   }, 70_000)
 
   it('WRC creates mcp_host Pod in sandbox-recipes within 60s', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const found = await waitForPod(
       SANDBOX_NS,
@@ -245,7 +253,7 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   }, 70_000)
 
   it('mcp_host Pod env has CLERUM_WORKFLOW_ENABLED=true', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const out = await waitForKubectlOutput(
       `get pods -n ${SANDBOX_NS} -l clerum.io/recipe=${SMOKE_RECIPE},clerum.io/component=workflow-mcp-host -o jsonpath='{.items[0].spec.containers[0].env}'`
@@ -262,12 +270,12 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   it(
     'WorkflowRecipe reaches terminal phase (completed or failed) within 5 minutes',
     async () => {
-      if (!controlApiUp || !adminToken) return
+      if (!controlApiUp || !adminCookie) return
 
       const terminalPhases = ['completed', 'failed', 'timed_out']
       const finalPhase = await waitForWorkflowPhase(
         SMOKE_RECIPE,
-        adminToken,
+        adminCookie,
         terminalPhases,
         WORKFLOW_TIMEOUT_MS
       )
@@ -281,7 +289,7 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   )
 
   it('coordinator Pod reached terminal state (Succeeded or Failed)', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const out = kubectl(
       `get pods -n ${SANDBOX_NS} -l clerum.io/recipe=${SMOKE_RECIPE},clerum.io/component=workflow-coordinator --no-headers`
@@ -302,11 +310,11 @@ describe('WorkflowRecipe lifecycle — coordinator + mcp_host two-Pod model', ()
   }, 15_000)
 
   it('WorkflowRecipe CRD has workflowExecution.phase after workflow runs', async () => {
-    if (!controlApiUp || !adminToken) return
+    if (!controlApiUp || !adminCookie) return
 
     const { status, data } = await fetchJson<Record<string, unknown>>(
       `${CONTROL_API_URL}/api/v1/admin/recipes/${SMOKE_RECIPE}/status`,
-      { headers: bearer(adminToken) }
+      { headers: { Cookie: adminCookie } }
     )
 
     expect([200, 404]).toContain(status)

@@ -118,7 +118,9 @@ admin GET http://127.0.0.1:1/admin && rpc GET http://127.0.0.1:2/rpc && echo "CO
   }
 })
 
-test('admin_login and user_login keep passwords out of jq argv', () => {
+const ADMIN_LOGIN_LIB = fileURLToPath(new URL('../lib/admin-login.sh', import.meta.url))
+
+test('sign_in_admin and user_login keep passwords out of jq argv', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'e2e-825-login-'))
   try {
     const realJq = spawnSync('bash', ['-c', 'command -v jq'], { encoding: 'utf8' }).stdout.trim()
@@ -137,41 +139,59 @@ test('admin_login and user_login keep passwords out of jq argv', () => {
     const body = `
 fail() { echo "FAIL — $*"; }
 curl() {
-  local prev= a
-  for a in "$@"; do
-    [ "$prev" = -D ] && printf 'Set-Cookie: control_ui_admin_session=c1; Path=/\\r\\n' >"$a"
-    prev=$a
-  done
+  case "\${@: -1}" in
+    */api/v1/admin/auth/capabilities)
+      printf 'HTTP/1.1 200 OK\\r\\n\\r\\n{"identityMode":"%s","setup":"done"}\\n200' "$MODE"
+      return
+      ;;
+  esac
   cat >>"$SENT"; echo >>"$SENT"
-  printf '{"token":"t1"}\\n200'
+  case "\${@: -1}" in
+    */api/v1/admin/auth/login)
+      printf 'HTTP/1.1 200 OK\\r\\nSet-Cookie: control_ui_admin_session=c1; Path=/\\r\\n\\r\\n{"me":{}}\\n200'
+      ;;
+    *) printf '{"token":"t1"}\\n200' ;;
+  esac
 }
-SCRATCH="$DIR" CAPI=http://127.0.0.1:1 EXT_BASE=http://127.0.0.1:2 HTTP_HEADERS=()
-ADMIN_USERNAME=admin ADMIN_PASSWORD='admin fixture-pw-1' DEV_EMAIL=dev@example.test DEV_PASSWORD='dev"fixture-pw-2'
+source "$ADMIN_LOGIN_LIB"
+SCRATCH="$DIR" CAPI=http://127.0.0.1:1/api/v1 EXT_BASE=http://127.0.0.1:2 HTTP_HEADERS=()
+ADMIN_USERNAME=admin ADMIN_EMAIL=admin@example.test ADMIN_PASSWORD='admin fixture-pw-1' DEV_EMAIL=dev@example.test DEV_PASSWORD='dev"fixture-pw-2'
 ${helper('http')}
-${helper('admin_login')}
+${helper('sign_in_admin')}
 ${helper('user_login')}
-admin_login && user_login && echo "OK $ADMIN_COOKIE $SESSION_TOKEN"
+sign_in_admin && user_login && echo "OK $ADMIN_COOKIE $SESSION_TOKEN"
 `
-    const run = bash(body, {
-      DIR: dir,
-      SENT: sent,
-      JQ_ARGV: jqArgv,
-      PATH: `${bin}:${process.env.PATH}`,
-    })
-    assert.equal(run.status, 0, run.stderr)
-    assert.equal(run.stdout.trim(), 'OK c1 t1')
+    for (const [mode, name] of [
+      ['legacy', { username: 'admin' }],
+      ['canonical', { email: 'admin@example.test' }],
+    ]) {
+      writeFileSync(sent, '')
+      const run = bash(body, {
+        DIR: dir,
+        SENT: sent,
+        MODE: mode,
+        ADMIN_LOGIN_LIB,
+        JQ_ARGV: jqArgv,
+        PATH: `${bin}:${process.env.PATH}`,
+      })
+      assert.equal(run.status, 0, run.stderr)
+      assert.equal(run.stdout.trim(), 'OK c1 t1')
+      // Witness: jq built both login bodies, and they carry the exact passwords.
+      assert.deepEqual(
+        readFileSync(sent, 'utf8')
+          .trim()
+          .split('\n')
+          .map(line => JSON.parse(line)),
+        [
+          { ...name, password: 'admin fixture-pw-1' },
+          { email: 'dev@example.test', password: 'dev"fixture-pw-2' },
+        ]
+      )
+    }
     const args = readFileSync(jqArgv, 'utf8')
     assert.doesNotMatch(args, /fixture-pw/)
-    // Witness: jq built both login bodies, and they carry the exact passwords.
     assert.match(args, /username/)
     assert.match(args, /email/)
-    assert.deepEqual(
-      readFileSync(sent, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
-      [
-        { username: 'admin', password: 'admin fixture-pw-1' },
-        { email: 'dev@example.test', password: 'dev"fixture-pw-2' },
-      ]
-    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -434,7 +454,7 @@ test('login_all regrant grants every created Host before it mints', () => {
   const run = arg => bash(`
     set -u
     calls=()
-    admin_login() { calls+=(admin_login); }
+    sign_in_admin() { calls+=(sign_in_admin); }
     admin() { HTTP_CODE=200; HTTP_BODY='{"items":[{"id":"t1","email":"u@x"}]}'; }
     user_login() { calls+=(user_login); }
     grant_host() { calls+=("grant:$1"); }
@@ -448,10 +468,10 @@ test('login_all regrant grants every created Host before it mints', () => {
   `)
   const regrant = run('regrant')
   assert.equal(regrant.status, 0, regrant.stderr)
-  assert.equal(regrant.stdout.trim(), 'admin_login\nuser_login\ngrant:host-a\ngrant:host-b\nmint\nRC=0')
+  assert.equal(regrant.stdout.trim(), 'sign_in_admin\nuser_login\ngrant:host-a\ngrant:host-b\nmint\nRC=0')
   // Witness: the plain call reaches the mint and grants nothing.
   const plain = run('')
-  assert.equal(plain.stdout.trim(), 'admin_login\nuser_login\nmint\nRC=0')
+  assert.equal(plain.stdout.trim(), 'sign_in_admin\nuser_login\nmint\nRC=0')
 })
 
 test('the lane T5 tree is classified as superseded, not refused', () => {

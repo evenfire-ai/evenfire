@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -14,6 +16,15 @@ ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-changeme123!}}"
 source "${SCRIPT_DIR}/e2e-lib.sh"
 # shellcheck source=scripts/e2e/_lib/custom-coordinator-sdk.sh
 source "${SCRIPT_DIR}/_lib/custom-coordinator-sdk.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
+
+# Before --cleanup-only and before the cleanup trap. KUBECONTEXT is what the functions in _lib use.
+E2E_KUBECONTEXT="${E2E_KUBECONTEXT:-${KCTX:-}}"
+E2E_KUBECONTEXT="$(current_e2e_context || true)"
+require_safe_kube_context || exit 1
+KUBECONTEXT="$E2E_KUBECONTEXT"
+require_local_address E2E_CONTROL_API_URL "$CONTROL_URL" || exit 1
 
 RECIPE_NAME="e2e-custom-coordinator-sdk"
 RECIPE_FILE="${PROJECT_DIR}/tests/e2e/fixtures/custom-coordinator-sdk.yaml"
@@ -89,6 +100,7 @@ custom_coordinator_curl_config_quote() {
   printf '%s' "$value"
 }
 
+# Sends with the administrator's session, which is in no file and no argument.
 custom_coordinator_http_json() {
   local method=$1 url=$2 body=${3:-}
   shift 3 2>/dev/null || shift $#
@@ -122,7 +134,7 @@ custom_coordinator_http_json() {
   } >"$cfg"
 
   set +e
-  raw=$(curl --config "$cfg" 2>/dev/null)
+  raw=$(admin_session_curl --config "$cfg" 2>/dev/null)
   rc=$?
   set -e
   custom_coordinator_http_json_cleanup
@@ -158,28 +170,13 @@ PY
 
 custom_coordinator_require_admin_auth() {
   if [ -z "$E2E_ADMIN_AUTH" ]; then
-    local body
-    body=$(ADMIN_USERNAME="$ADMIN_USERNAME" ADMIN_PASSWORD="$ADMIN_PASSWORD" node --no-warnings -e '
-const body = {
-  username: process.env.ADMIN_USERNAME,
-  password: process.env.ADMIN_PASSWORD,
-    }
-process.stdout.write(JSON.stringify(body))
-')
-    if ! custom_coordinator_http_json POST "${CONTROL_URL}/api/v1/admin/auth/login" "$body"; then
-      fail "admin login request failed for custom coordinator on-demand workflow (HTTP ${HTTP_STATUS}): ${HTTP_BODY}" >&2
+    admin_login_use_curl "$CONTROL_URL"
+    if ! admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD; then
+      fail "custom coordinator on-demand workflow: ${ADMIN_LOGIN_PROBLEM}" >&2
       exit 1
     fi
-    if [ "$HTTP_STATUS" != "200" ]; then
-      fail "admin login failed for custom coordinator on-demand workflow (HTTP ${HTTP_STATUS})" >&2
-      exit 1
-    fi
-    E2E_ADMIN_AUTH=$(custom_coordinator_json_get "$HTTP_BODY" token)
-    if [ -z "$E2E_ADMIN_AUTH" ]; then
-      fail "admin login response missing token for custom coordinator on-demand workflow" >&2
-      exit 1
-    fi
-    log "admin JWT obtained for custom coordinator on-demand workflow" >&2
+    E2E_ADMIN_AUTH="$ADMIN_LOGIN_SESSION"
+    log "admin session obtained for custom coordinator on-demand workflow" >&2
   fi
   printf '%s' "$E2E_ADMIN_AUTH"
 }
@@ -195,9 +192,9 @@ const body = {
 process.stdout.write(JSON.stringify(body))
 ')
   idempotency_key="custom-coordinator-${name}-$(date +%s)-${RANDOM}"
+  ADMIN_LOGIN_SESSION="$auth"
   if ! custom_coordinator_http_json POST "${CONTROL_URL}/api/v1/admin/workflows/${RECIPE_NS}/${name}/trigger" \
     "$body" \
-    "Authorization: Bearer ${auth}" \
     "Idempotency-Key: ${idempotency_key}"; then
     fail "admin trigger request failed for ${name} (HTTP ${HTTP_STATUS}): ${HTTP_BODY}" >&2
     exit 1

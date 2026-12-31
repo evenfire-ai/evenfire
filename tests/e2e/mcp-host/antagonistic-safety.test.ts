@@ -1,6 +1,4 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import { execSync } from 'child_process'
-import { createRequire } from 'module'
 import {
   DEFAULT_HOST_REF,
   MCP_HOST_URL,
@@ -8,10 +6,7 @@ import {
   getHostActivity,
   getStatus as getHostStatus,
 } from '../helpers.js'
-import { issueRealRpcToken } from './runtimeAuth.js'
-
-const require = createRequire(import.meta.url)
-const jwt = require('jsonwebtoken')
+import { generateClusterJwt, issueRealRpcToken } from './runtimeAuth.js'
 
 type ActivitySnapshot = {
   nextCursor: string | null
@@ -26,38 +21,6 @@ let authToken: string
 // Status and activity admit only rpc-proxy at the Host, so they are read through
 // rpc-proxy with a real user's RPC token.
 let readToken: string
-
-function generateClusterJwt(): string {
-  const keyB64 = execSync(
-    "kubectl get secret control-api-secrets -n control-plane -o jsonpath='{.data.CONTROL_API_RPC_JWT_PRIVATE_KEY}'",
-    { encoding: 'utf-8' }
-  ).replace(/'/g, '')
-  const privateKey = Buffer.from(keyB64, 'base64').toString('utf-8')
-
-  return jwt.sign(
-    {
-      sub: 'e2e-antagonistic-test',
-      typ: 'user',
-      teamId: 'e2e-team',
-      scopes: [
-        'host:message:invoke',
-        'host:status:read',
-        'host:task:read',
-        'host:activity:read',
-        'host:approval:write',
-      ],
-      hostRefs: ['chatllm'],
-      jti: `e2e-antagonistic-${Date.now()}`,
-    },
-    privateKey,
-    {
-      algorithm: 'RS256',
-      issuer: 'control-api',
-      audience: 'rpc-proxy',
-      expiresIn: '1h',
-    }
-  )
-}
 
 async function authedFetchJson(
   url: string,
@@ -194,7 +157,17 @@ async function waitForActivitySnapshot(
 
 describe('Antagonistic safety E2E', () => {
   beforeAll(async () => {
-    authToken = generateClusterJwt()
+    authToken = generateClusterJwt(
+      [
+        'host:message:invoke',
+        'host:status:read',
+        'host:task:read',
+        'host:activity:read',
+        'host:approval:write',
+      ],
+      ['chatllm'],
+      'e2e-antagonistic-test'
+    )
     readToken = await issueRealRpcToken(
       ['host:status:read', 'host:activity:read'],
       [DEFAULT_HOST_REF]

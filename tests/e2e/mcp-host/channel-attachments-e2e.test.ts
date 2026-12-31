@@ -32,7 +32,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { DEFAULT_HOST_REF, KUBE_CONTEXT, MCP_HOST_NAMESPACE, MCP_HOST_URL } from '../helpers.js'
+import { DEFAULT_HOST_REF, MCP_HOST_NAMESPACE, MCP_HOST_URL, kubeContext } from '../helpers.js'
 
 const require = createRequire(import.meta.url)
 const { realPng } =
@@ -40,6 +40,7 @@ const { realPng } =
     realPng: (width: number, height: number, seed?: number) => Buffer
   }
 
+const KUBE_CONTEXT = kubeContext()
 const CHANNELS_NAMESPACE = 'channels'
 const CONTROL_PLANE_NAMESPACE = 'control-plane'
 const RUN_ID = `e2e1640-${Date.now().toString(36)}`

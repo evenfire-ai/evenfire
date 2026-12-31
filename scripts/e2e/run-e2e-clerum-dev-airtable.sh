@@ -29,6 +29,7 @@
 #   CONTEXT            — kubectl context
 #                        (default: gke_your-gcp-project_us-central1-a_example-dev)
 #   ADMIN_USER         — admin username (default: admin)
+#   ADMIN_EMAIL        — address of the administrator; needed instead of ADMIN_USER with unified accounts
 #   ADMIN_PASS         — admin password (default: changeme123!)
 #   SPEC               — Playwright spec path
 #                        (default: e2e/registry-airtable-e2e.spec.ts)
@@ -154,6 +155,7 @@ log "Running Playwright Airtable spec: $SPEC"
 CONTROL_API_URL="http://localhost:${API_PORT}" \
 CONTROL_UI_URL="http://localhost:${UI_PORT}" \
 ADMIN_USER="$ADMIN_USER" \
+ADMIN_EMAIL="${ADMIN_EMAIL:-}" \
 ADMIN_PASS="$ADMIN_PASS" \
 AIRTABLE_API_KEY="$AIRTABLE_API_KEY" \
 AIRTABLE_BASE_ID="$AIRTABLE_BASE_ID" \

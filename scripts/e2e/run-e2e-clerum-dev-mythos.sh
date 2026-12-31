@@ -37,6 +37,7 @@
 # Env overrides:
 #   CONTEXT         — kubectl context (default: gke_your-gcp-project_us-central1-a_example-dev)
 #   ADMIN_USER      — admin username (default: admin)       [propagated but spec hardcodes]
+#   ADMIN_EMAIL     — address of the administrator; needed instead of ADMIN_USER with unified accounts
 #   ADMIN_PASS      — admin password (default: changeme123!)   [propagated but spec hardcodes]
 #   SPEC            — Playwright spec path (default: e2e/gke-workflow-mythos.spec.ts)
 #   WALL_TIMEOUT    — outer bash guard (default: 60m). Set to 0 to disable.
@@ -156,6 +157,7 @@ log "  Outer wall-clock guard: $WALL_TIMEOUT"
 # filter silently became empty and Playwright ran the entire testDir.
 export CONTROL_API_URL="http://localhost:${API_PORT}"
 export CONTROL_UI_URL="http://localhost:${UI_PORT}"
+export ADMIN_EMAIL="${ADMIN_EMAIL:-}"
 export ADMIN_USER ADMIN_PASS SPEC
 
 run_playwright() {

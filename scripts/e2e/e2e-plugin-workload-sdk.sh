@@ -14,6 +14,7 @@
 # Token-dependent steps (grant creation, SDK call assertions, audit query)
 # use E2E_ADMIN_TOKEN when supplied, otherwise the gate acquires an ephemeral
 # session from the seeded admin on an explicitly selected local minikube profile.
+# With unified accounts that admin signs in with ADMIN_EMAIL, which has no default.
 #
 # Usage:
 #   E2E_PLUGIN_SDK_WRITE_CONFIRM=1 KUBECONTEXT=clerum-test \
@@ -21,6 +22,8 @@
 #   E2E_PLUGIN_SDK_WRITE_CONFIRM=1 bash scripts/e2e/e2e-plugin-workload-sdk.sh --cleanup-only
 
 set -euo pipefail
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -38,6 +41,8 @@ source "${SCRIPT_DIR}/load-dotenv.sh"
 dotenv_load_canonical_root "${REPO_ROOT}"
 # shellcheck source=scripts/e2e/admin-credentials.sh
 source "${SCRIPT_DIR}/admin-credentials.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
 export RECIPE_NS="${RECIPE_NS:-sandbox-recipes}"
 # shellcheck source=e2e-lib.sh
 source "${SCRIPT_DIR}/e2e-lib.sh"
@@ -508,47 +513,18 @@ ensure_operator_session() {
     return 0
   fi
 
-  local admin_password admin_username pod response status session_cookie
+  local admin_password admin_username pod
+  # shellcheck disable=SC2034 # both are read by their name
   admin_password="$(operator_admin_password)" || return 1
+  # shellcheck disable=SC2034
   admin_username="${E2E_ADMIN_USERNAME:-admin}"
   pod="$(control_api_pod)" || return 1
-
-  # NUL-delimited stdin keeps both credentials out of local and remote argv.
-  response="$(
-    e2e_write_nul_credentials "$admin_username" "$admin_password" \
-      | kctl exec -i "$pod" -n "$CONTROL_NS" -- node -e '
-    const chunks = []
-    process.stdin.on("data", chunk => chunks.push(Buffer.from(chunk)))
-    process.stdin.on("end", async () => {
-      try {
-        const input = Buffer.concat(chunks)
-        const separator = input.indexOf(0)
-        if (separator < 0) throw new Error("invalid login input")
-        const username = input.subarray(0, separator).toString("utf8")
-        const password = input.subarray(separator + 1).toString("utf8")
-        const response = await fetch("http://localhost:8090/api/v1/admin/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ username, password }),
-        })
-        const cookies = typeof response.headers.getSetCookie === "function"
-          ? response.headers.getSetCookie()
-          : [response.headers.get("set-cookie")].filter(Boolean)
-        const raw = cookies.map(String).find(cookie => cookie.startsWith("control_ui_admin_session=")) || ""
-        const value = raw ? raw.split(";")[0].split("=").slice(1).join("=") : ""
-        process.stdout.write(String(response.status) + "\t" + value)
-      } catch (error) {
-        process.stderr.write(error.message)
-        process.exit(1)
-      }
-    })
-  '
-  )" || return 1
-  status="$(printf '%s' "$response" | cut -f1)"
-  session_cookie="$(printf '%s' "$response" | cut -f2)"
-  [[ "$status" == "200" && -n "$session_cookie" ]] || return 1
-  E2E_ADMIN_TOKEN="$session_cookie"
-  return 0
+  admin_login_use_exec http://localhost:8090 kctl exec -i "$pod" -n "$CONTROL_NS" --
+  if ! admin_login admin_username ADMIN_EMAIL admin_password; then
+    printf 'admin sign-in: %s\n' "$ADMIN_LOGIN_PROBLEM" >&2
+    return 1
+  fi
+  E2E_ADMIN_TOKEN="$ADMIN_LOGIN_SESSION"
 }
 
 operator_session_gate() {

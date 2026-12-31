@@ -10,10 +10,15 @@
 #   make minikube-status  (all services OK)
 #   kubectl --context=clerum-test port-forward -n control-plane svc/control-api 8090:8090 &
 #   kubectl --context=clerum-test port-forward -n registry svc/registry-api 8085:8085 &
+#   ADMIN_EMAIL, when the installation has unified accounts
+#   control-api uses the registry in the cluster. By default it uses the public one, and every
+#   install is reported there: refused without E2E_ALLOW_REMOTE=1
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${SCRIPT_DIR}/../lib/admin-login.sh"
 
 CONTROL_API="${CONTROL_API_BASE_URL:-http://127.0.0.1:8090}"
 REGISTRY_API="${REGISTRY_API_BASE_URL:-http://127.0.0.1:8085}"
@@ -26,36 +31,24 @@ KC=(kubectl --context="${KUBECTL_CONTEXT}")
 # ─── Auth ─────────────────────────────────────────────────────────────
 ADMIN_USER="${ADMIN_USER:-admin}"
 ADMIN_PASS="${ADMIN_PASS:-changeme123!}"
-_CACHED_TOKEN=""
-get_admin_token() {
-  if [ -n "$_CACHED_TOKEN" ]; then
-    echo "$_CACHED_TOKEN"
-    return
-  fi
-  local resp
-  resp=$(curl -sf -X POST "${CONTROL_API}/api/v1/admin/auth/login" \
-    -H "Content-Type: application/json" \
-    -d "{\"username\":\"${ADMIN_USER}\",\"password\":\"${ADMIN_PASS}\"}" 2>/dev/null || echo "")
-  _CACHED_TOKEN=$(echo "$resp" | jq -r '.token // empty')
-  echo "$_CACHED_TOKEN"
+sign_in_admin() {
+  admin_login_use_curl "$CONTROL_API"
+  admin_login ADMIN_USER ADMIN_EMAIL ADMIN_PASS || fail "$ADMIN_LOGIN_PROBLEM"
 }
 
 api() {
   local method=$1 path=$2 data=${3:-}
-  local token
-  token=$(get_admin_token)
-  if [ -z "$token" ]; then
+  if [ -z "$ADMIN_LOGIN_SESSION" ]; then
     echo '{"error":"auth_failed"}'
     return 1
   fi
   if [ -n "$data" ]; then
-    curl -sf -X "$method" "${CONTROL_API}${path}" \
+    admin_session_curl -sf -X "$method" "${CONTROL_API}${path}" \
       -H "Content-Type: application/json" \
-      -H "Authorization: Bearer $token" \
       -d "$data" 2>/dev/null || echo '{"error":"request_failed"}'
   else
-    curl -sf -X "$method" "${CONTROL_API}${path}" \
-      -H "Authorization: Bearer $token" 2>/dev/null || echo '{"error":"request_failed"}'
+    admin_session_curl -sf -X "$method" "${CONTROL_API}${path}" \
+      2>/dev/null || echo '{"error":"request_failed"}'
   fi
 }
 
@@ -119,6 +112,13 @@ if [[ "${E2E_REGISTRY_INSTALL_LIB_ONLY:-}" == "true" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
+# ─── Only a local cluster, control-api and registry ───────────────────
+# REGISTRY_API is only read.
+E2E_KUBECONTEXT="$KUBECTL_CONTEXT"
+require_safe_kube_context || exit 1
+require_local_address CONTROL_API_BASE_URL "$CONTROL_API" || exit 1
+require_local_registry || exit 1
+
 # ═══════════════════════════════════════════════════════════════════════
 header "Registry Install E2E Tests"
 # ═══════════════════════════════════════════════════════════════════════
@@ -150,6 +150,7 @@ fi
 
 # ── Test 3: Search via control-api ────────────────────────────────────
 header "Test 3: Search Catalog via control-api"
+sign_in_admin
 SEARCH=$(api GET "/api/v1/admin/registry/entries?entryType=mcp-server&limit=5")
 SEARCH_COUNT=$(echo "$SEARCH" | jq -r '.data | length // 0')
 if [ "$SEARCH_COUNT" -gt 0 ]; then

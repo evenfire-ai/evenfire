@@ -5,12 +5,14 @@
  */
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { requireSafeKubeContext } from '../../helpers/safeTarget'
 import { adminSessionCookieHeader } from '../helpers/session-cookie'
 
 const CONTROL_API_PORT = 8090
 const CONTROL_API_URL = process.env.CONTROL_API_URL ?? `http://127.0.0.1:${CONTROL_API_PORT}`
-const KUBE_CONTEXT =
+const contextName =
   process.env.KUBECONTEXT ?? process.env.E2E_K8S_CONTEXT ?? process.env.K8S_CONTEXT
+const KUBE_CONTEXT = contextName && requireSafeKubeContext(contextName)
 const CHANNELS_NAMESPACE = 'channels'
 const CHANNEL_CRD = 'communicationchannels.clerum.io'
 const REQUEST_TIMEOUT_MS = 30_000

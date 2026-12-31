@@ -15,6 +15,7 @@
 import { request } from '@playwright/test'
 import fs from 'fs'
 import path from 'path'
+import { adminLogin, sendWithPlaywright } from '../helpers/adminLogin.js'
 import { CONTROL_UI_ADMIN_SESSION_COOKIE } from './helpers/session-cookie'
 
 const CONTROL_UI_URL = process.env.CONTROL_UI_URL ?? 'http://127.0.0.1:3000'
@@ -46,24 +47,19 @@ export default async function globalSetup(): Promise<void> {
   // ── 2. Admin login → persist session-cookie storageState ──────────────────
   const apiCtx = await request.newContext({ baseURL: CONTROL_API_URL })
   try {
-    const res = await apiCtx.post('/api/v1/admin/auth/login', {
-      data: { username: ADMIN_USERNAME, password: ADMIN_PASSWORD },
-      timeout: 10_000,
+    // The session travels in the httpOnly CONTROL_UI_ADMIN_SESSION_COOKIE, which
+    // this context captures.
+    const { me } = await adminLogin({
+      baseUrl: CONTROL_API_URL,
+      username: ADMIN_USERNAME,
+      usernameVariable: 'TEST_ADMIN_USERNAME',
+      password: ADMIN_PASSWORD,
+      send: sendWithPlaywright(apiCtx),
     })
-
-    if (!res.ok()) {
-      const body = await res.text()
-      throw new Error(`Admin login failed (HTTP ${res.status()}): ${body}`)
-    }
-
-    // Cookie-only admin session (commit 0230b3166): the login body is
-    // {me: {id, username, email, role}} and the session travels in the
-    // httpOnly CONTROL_UI_ADMIN_SESSION_COOKIE captured by this context.
-    const body = (await res.json()) as { me?: { username?: string } }
-    if (!body.me?.username) {
+    if (!me?.username) {
       throw new Error('Admin login response missing me.username field')
     }
-    console.log(`[playwright] ✓ Admin login verified (session cookie for ${body.me.username})`)
+    console.log(`[playwright] ✓ Admin login verified (session cookie for ${me.username})`)
 
     // ── 2b. Save storageState (cookies) for the authedPage fixture ─────────
     const authDir = path.join(__dirname, '.auth')
@@ -86,7 +82,7 @@ export default async function globalSetup(): Promise<void> {
   } catch (err) {
     throw new Error(
       `Admin login failed at ${CONTROL_API_URL}.\n` +
-        `Credentials: ${ADMIN_USERNAME} / (password from TEST_ADMIN_PASSWORD)\n` +
+        `Credentials: ${ADMIN_USERNAME} / (password from TEST_ADMIN_PASSWORD), or ADMIN_EMAIL with unified accounts\n` +
         `Error: ${err}`
     )
   } finally {

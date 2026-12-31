@@ -50,15 +50,22 @@
 #   E2E_RECIPE_NAMESPACE      (default: sandbox-recipes -- canonical post PR #196)
 #   E2E_INTERNAL_CONTROL_JWT_WRC_HMAC_SECRET / E2E_INTERNAL_CONTROL_JWT_HCC_HMAC_SECRET  (HS256 secret -- auto-read from cluster
 #                                          Secret internal-control-jwt-secrets if unset)
-#   E2E_ADMIN_USERNAME        (default: admin)
-#   E2E_ADMIN_PASSWORD        (REQUIRED -- used to acquire an admin JWT for PUT /grants; see Case 2 seed)
-#   K8S_CONTEXT               (default: clerum-test)
+#   E2E_ADMIN_USERNAME        (default: admin; signs in with the old administrator accounts)
+#   ADMIN_EMAIL               (no default; signs in the administrator with unified accounts)
+#   E2E_ADMIN_PASSWORD        (REQUIRED -- signs in the administrator for PUT /grants; see Case 2 seed)
+#   K8S_CONTEXT               (default: clerum-test; others only when e2e-lib.sh allows them)
+#   E2E_ALLOW_REMOTE          (1 allows the two addresses above to be on another computer)
 # ═══════════════════════════════════════════════════════════════════════
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# Before the functions below: this script has its own log, fail and warn.
+# shellcheck source=scripts/e2e/e2e-lib.sh
+source "${SCRIPT_DIR}/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${PROJECT_DIR}/scripts/lib/admin-login.sh"
 E2E_WORKFLOW_MODEL_PROVIDER="${E2E_WORKFLOW_MODEL_PROVIDER:-${CLERUM_MODEL_PROVIDER:-openai}}"
 E2E_WORKFLOW_MODEL_NAME="${E2E_WORKFLOW_MODEL_NAME:-${CLERUM_MODEL_NAME:-gpt-5.4-mini}}"
 
@@ -89,6 +96,10 @@ K8S_CONTEXT="${K8S_CONTEXT:-clerum-test}"
 KC="kubectl --context=${K8S_CONTEXT}"
 CONTROL_URL="${E2E_CONTROL_API_URL:-http://localhost:8090}"
 EXT_URL="${E2E_EXTERNAL_REST_API_URL:-http://localhost:8091}"
+E2E_KUBECONTEXT="$K8S_CONTEXT"
+require_safe_kube_context || exit 1
+require_local_address E2E_CONTROL_API_URL "$CONTROL_URL" || exit 1
+require_local_address E2E_EXTERNAL_REST_API_URL "$EXT_URL" || exit 1
 GATEWAY_SVC="${E2E_GATEWAY_SVC:-nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092}"
 GATEWAY_NS="${E2E_GATEWAY_NS:-mcp-host}"
 GATEWAY_POD_LABELS="${E2E_GATEWAY_POD_LABELS:-clerum.io/managed-by=host-context-controller}"
@@ -102,6 +113,7 @@ PG_SEL="${E2E_POSTGRES_POD_SELECTOR:-app=control-postgres}"
 RECIPE_NS="${E2E_RECIPE_NAMESPACE:-sandbox-recipes}"
 SANDBOX_NS="sandbox-recipes"
 
+# shellcheck disable=SC2034 # read by its name
 ADMIN_USERNAME="${E2E_ADMIN_USERNAME:-admin}"
 ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-}}"
 [[ -n "$ADMIN_PASSWORD" ]] || fail "E2E_ADMIN_PASSWORD missing -- required to grant users via PUT /admin/workflows/:ns/:name/grants (replaced the old psql INSERT seed so grants go through the canonical admin API)"
@@ -170,7 +182,7 @@ http_request() {
     [[ -n "$body_file" ]] && printf 'data-binary = "@%s"\n' "$(curl_config_quote "$body_file")"
   } >"$cfg"
 
-  raw=$(curl --config "$cfg" 2>/dev/null)
+  raw=$("${HTTP_CURL:-curl}" --config "$cfg" 2>/dev/null)
   rc=$?
   rm -f "$cfg" "$body_file"
   if [[ "$rc" -ne 0 ]]; then
@@ -178,6 +190,11 @@ http_request() {
   fi
   HTTP_STATUS=$(echo "$raw" | tail -n1)
   HTTP_BODY=$(echo "$raw" | sed '$d')
+}
+
+# The same with the administrator's session, which is in no file and no argument.
+admin_request() {
+  HTTP_CURL=admin_session_curl http_request "$@"
 }
 
 # JSON field extractor via node.
@@ -339,22 +356,11 @@ dev_login() {
   echo "$token|$uid"
 }
 
-# admin_login: obtains an admin JWT via POST /admin/auth/login. Required so the
-# script can PUT workflow grants through the canonical admin API instead of
-# writing directly to user_workflow_triggers.
-#
-# The body is built via `node -e JSON.stringify(...)` instead of `printf %s`
-# so that ADMIN_PASSWORD values containing double-quotes, backslashes, or
-# other JSON-special characters are correctly escaped. printf with %s is
-# unsafe here because it would produce malformed JSON on e.g. `admin"123!`.
-admin_login() {
-  local body; body=$(U="$ADMIN_USERNAME" P="$ADMIN_PASSWORD" node --no-warnings -e \
-    'process.stdout.write(JSON.stringify({username:process.env.U,password:process.env.P}))')
-  http_request POST "${CONTROL_URL}/api/v1/admin/auth/login" "$body"
-  [[ "$HTTP_STATUS" == "200" ]] || fail "admin-login ${ADMIN_USERNAME} (HTTP $HTTP_STATUS): $HTTP_BODY"
-  local token; token=$(json_field "$HTTP_BODY" "o.token")
-  [[ -n "$token" ]] || fail "admin-login missing token: $HTTP_BODY"
-  echo "$token"
+# Required so the script can PUT workflow grants through the canonical admin API
+# instead of writing directly to user_workflow_triggers.
+sign_in_admin() {
+  admin_login_use_curl "$CONTROL_URL"
+  admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD || fail "admin-login: $ADMIN_LOGIN_PROBLEM"
 }
 
 USER_A_SPLIT=$(dev_login "$USER_A_EMAIL")
@@ -371,8 +377,8 @@ USER_B_TOKEN="${USER_B_SPLIT%%|*}"
 USER_B_ID="${USER_B_SPLIT##*|}"
 pass "User B logged in (user_id=$USER_B_ID)"
 
-ADMIN_TOKEN=$(admin_login)
-pass "Admin logged in (username=$ADMIN_USERNAME)"
+sign_in_admin
+pass "Admin logged in ($ADMIN_LOGIN_MODE administrator accounts)"
 echo ""
 
 create_approved_runtime_approval() {
@@ -504,13 +510,13 @@ admin_create_team_for_user() {
   local user_id="$2"
   local body team_id
   body=$(printf '{"name":"%s"}' "$name")
-  http_request POST "${CONTROL_URL}/api/v1/admin/teams" "$body" "$(authz_header "$ADMIN_TOKEN")"
+  admin_request POST "${CONTROL_URL}/api/v1/admin/teams" "$body"
   [[ "$HTTP_STATUS" == "200" ]] || fail "admin team create expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
   team_id=$(json_field "$HTTP_BODY" "o.id")
   [[ "$team_id" =~ ^[0-9a-fA-F-]{36}$ ]] || fail "admin team create returned invalid id: $HTTP_BODY"
   # POST /admin/teams creates the team only; membership is a separate call.
   body=$(printf '{"userId":"%s","role":"admin"}' "$user_id")
-  http_request POST "${CONTROL_URL}/api/v1/admin/teams/${team_id}/members" "$body" "$(authz_header "$ADMIN_TOKEN")"
+  admin_request POST "${CONTROL_URL}/api/v1/admin/teams/${team_id}/members" "$body"
   [[ "$HTTP_STATUS" == "200" ]] || fail "admin team member add expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
   echo "$team_id"
 }
@@ -564,11 +570,10 @@ echo ""
 # ─── Seed grant via admin API ────────────────────────────────────────
 # Must run AFTER Case 1 applies the recipe: PUT /admin/workflows/:ns/:name/grants
 # validates the recipe exists via `findRecipeNamespace` and returns 404 otherwise.
-# Uses the ADMIN_TOKEN from admin_login() in Phase 1.
+# Uses the session from sign_in_admin in Phase 1.
 log "Seed grant: PUT /admin/workflows/${RECIPE_NS}/${RECIPE_A_NAME}/grants"
-http_request PUT "${CONTROL_URL}/api/v1/admin/workflows/${RECIPE_NS}/${RECIPE_A_NAME}/grants" \
-  "{\"userIds\":[\"${USER_A_ID}\"]}" \
-  "Authorization: Bearer ${ADMIN_TOKEN}"
+admin_request PUT "${CONTROL_URL}/api/v1/admin/workflows/${RECIPE_NS}/${RECIPE_A_NAME}/grants" \
+  "{\"userIds\":[\"${USER_A_ID}\"]}"
 if [[ "$HTTP_STATUS" == "200" ]]; then
   pass "Seed grant: user A authorized on $RECIPE_A_NAME via admin API"
 else
@@ -702,9 +707,8 @@ pass "Case 2e.2: created Team B for team grant via admin API (team_id=$TEAM_GRAN
 USER_A_TEAM_GRANT_SESSION=$(issue_session_for_team "$USER_A_TOKEN" "$TEAM_GRANT_ID")
 pass "Case 2e.3: issued user A session scoped to granted Team B"
 
-http_request PUT "${CONTROL_URL}/api/v1/admin/workflows/${RECIPE_NS}/${RECIPE_TEAM_NAME}/team-grants" \
-  "{\"teamIds\":[\"${TEAM_GRANT_ID}\"]}" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request PUT "${CONTROL_URL}/api/v1/admin/workflows/${RECIPE_NS}/${RECIPE_TEAM_NAME}/team-grants" \
+  "{\"teamIds\":[\"${TEAM_GRANT_ID}\"]}"
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.4: team grants PUT expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
 TEAM_GRANT_SEEN=$(json_field "$HTTP_BODY" "(o.teamIds||[]).includes('${TEAM_GRANT_ID}')")
 if [[ "$TEAM_GRANT_SEEN" == "true" ]]; then
@@ -720,33 +724,27 @@ else
   fail "Case 2e.5: expected 1 team grant audit row, got ${TEAM_GRANT_AUDIT_COUNT}"
 fi
 
-http_request PUT "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${TEAM_GRANT_ID}" "" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request PUT "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${TEAM_GRANT_ID}" ""
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.6: allow Team B for approvals expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
-http_request PUT "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${USER_A_TEAM_ID}" "" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request PUT "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${USER_A_TEAM_ID}" ""
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.6: allow Team A for negative approvals expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
 pass "Case 2e.6: approval target teams allowlisted via admin API"
 
 TEAM_REVOKE_ID=$(admin_create_team_for_user "e2e-trigger-team-revoke-${RECIPE_TEAM_NAME}" "$USER_A_ID")
 CREATED_TEAMS+=("$TEAM_REVOKE_ID")
-http_request PUT "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${TEAM_REVOKE_ID}" "" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request PUT "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${TEAM_REVOKE_ID}" ""
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.6a: allow temporary approval team expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
-http_request GET "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams" "" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request GET "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams" ""
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.6a: allowed-teams list expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
 ALLOWLIST_TEMP_SEEN=$(json_field "$HTTP_BODY" "(o.items||[]).some(x=>x.id==='${TEAM_REVOKE_ID}')")
 [[ "$ALLOWLIST_TEMP_SEEN" == "true" ]] \
   && pass "Case 2e.6a: approval allowed-teams list includes temporary team" \
   || fail "Case 2e.6a: allowed-teams list missing temporary team: $HTTP_BODY"
-http_request DELETE "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${TEAM_REVOKE_ID}" "" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request DELETE "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams/${TEAM_REVOKE_ID}" ""
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.6b: allowed-teams revoke expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
 ALLOWLIST_REMOVED=$(json_field "$HTTP_BODY" "o.removed")
 [[ "$ALLOWLIST_REMOVED" == "true" ]] || fail "Case 2e.6b: expected removed=true, got $HTTP_BODY"
-http_request GET "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams" "" \
-  "$(authz_header "$ADMIN_TOKEN")"
+admin_request GET "${CONTROL_URL}/api/v1/admin/workflow-recipes/${RECIPE_NS}/${RECIPE_TEAM_NAME}/allowed-teams" ""
 [[ "$HTTP_STATUS" == "200" ]] || fail "Case 2e.6b: allowed-teams list after revoke expected HTTP 200, got $HTTP_STATUS: $HTTP_BODY"
 ALLOWLIST_REVOKED_SEEN=$(json_field "$HTTP_BODY" "(o.items||[]).some(x=>x.id==='${TEAM_REVOKE_ID}')")
 [[ "$ALLOWLIST_REVOKED_SEEN" == "false" ]] \

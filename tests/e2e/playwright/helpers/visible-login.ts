@@ -1,4 +1,5 @@
 import { type Page, expect } from '@playwright/test'
+import { adminSignInNameOn } from '../../helpers/adminLogin.js'
 
 const ADMIN_USERNAME = process.env.TEST_ADMIN_USERNAME ?? 'admin'
 const ADMIN_PASSWORD = process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!'
@@ -7,8 +8,8 @@ const DESKTOP_EMAIL =
 const DESKTOP_PASSWORD = process.env.TEST_USER_PASSWORD ?? 'changeme123!'
 
 export async function loginControlUiVisible(page: Page): Promise<void> {
-  await expect(page.getByLabel('Username or email')).toBeVisible({ timeout: 20_000 })
-  await page.getByLabel('Username or email').fill(ADMIN_USERNAME)
+  await expect(page.locator('#cu-login-user')).toBeVisible({ timeout: 20_000 })
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USERNAME))
   await page.getByLabel('Password').fill(ADMIN_PASSWORD)
   const login = page.waitForResponse(
     response =>

@@ -8,7 +8,9 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { execFileSync } from 'child_process'
-import { KUBE_CONTEXT, mcpHostExec } from '../helpers.js'
+import { kubeContext, mcpHostExec } from '../helpers.js'
+import { adminLogin } from '../helpers/adminLogin.js'
+import { requireLocalAddress } from '../helpers/safeTarget.js'
 import {
   CONTROL_API_URL,
   MCP_HOST_URL,
@@ -16,7 +18,6 @@ import {
   bearer,
   fetchJson,
   isServiceUp,
-  postJson,
 } from '../integration/helpers.integration.js'
 import { E2E_TEST_HOST_REF } from '../testUser.js'
 import { generateClusterJwt, issueRealRpcToken } from './runtimeAuth.js'
@@ -24,6 +25,11 @@ import { generateClusterJwt, issueRealRpcToken } from './runtimeAuth.js'
 type ArtifactListResponse = {
   artifacts?: Array<{ name?: string; sizeBytes?: number; format?: string }>
 }
+
+// The context and the addresses of runtimeAuth.js are checked there.
+requireLocalAddress('CONTROL_API_URL', CONTROL_API_URL)
+requireLocalAddress('MCP_HOST_URL', MCP_HOST_URL)
+requireLocalAddress('RPC_PROXY_URL', RPC_PROXY_URL)
 
 const HOST_REF = E2E_TEST_HOST_REF
 const RUN_ID = `e2e-pr91-${Date.now()}`
@@ -51,7 +57,7 @@ const WRONG_HOST_REF = HOST_REF === 'not-chatllm' ? 'not-chatllm-alt' : 'not-cha
 // broker limit. Keep aligned with mcp-host/src/workflow/artifactPaths.ts.
 const MCP_HOST_MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 
-let adminToken = ''
+let adminCookie = ''
 let rpcToken = ''
 let missingTaskScopeToken = ''
 let wrongHostRefRuntimeToken = ''
@@ -64,7 +70,7 @@ function shellQuote(value: string): string {
 }
 
 function kctl(args: string[], input?: string): string {
-  return execFileSync('kubectl', ['--context', KUBE_CONTEXT, ...args], {
+  return execFileSync('kubectl', ['--context', kubeContext(), ...args], {
     encoding: 'utf-8',
     input,
     timeout: 20_000,
@@ -102,16 +108,13 @@ async function fetchBytes(
 }
 
 async function loginAdmin(): Promise<string> {
-  const username = process.env.TEST_ADMIN_USERNAME ?? 'admin'
-  const password = process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!'
-  const { status, data } = await postJson<{ token?: string }>(
-    `${CONTROL_API_URL}/api/v1/admin/auth/login`,
-    { username, password }
-  )
-  if (status !== 200 || !data.token) {
-    throw new Error(`Admin login failed for artifact E2E (HTTP ${status})`)
-  }
-  return data.token
+  const { cookie } = await adminLogin({
+    baseUrl: CONTROL_API_URL,
+    username: process.env.TEST_ADMIN_USERNAME ?? 'admin',
+    usernameVariable: 'TEST_ADMIN_USERNAME',
+    password: process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!',
+  })
+  return cookie
 }
 
 function upsertSyntheticHostSecret(): void {
@@ -337,7 +340,7 @@ beforeAll(async () => {
 
   fixturesPrepared = true
   prepareArtifactFixtures()
-  adminToken = await loginAdmin()
+  adminCookie = await loginAdmin()
   rpcToken = await issueRealRpcToken(
     ['host:status:read', 'host:activity:read', 'host:task:read'],
     [HOST_REF]
@@ -550,7 +553,7 @@ describe('control-api admin host artifact boundary', () => {
     )
     expect(noToken.status).toBe(401)
 
-    const headers = bearer(adminToken)
+    const headers = { Cookie: adminCookie }
     const list = await fetchJson<ArtifactListResponse>(
       `${CONTROL_API_URL}/api/v1/admin/hosts/${encodeURIComponent(HOST_REF)}/artifacts`,
       { headers }
@@ -596,7 +599,7 @@ describe('control-api admin host artifact boundary', () => {
   })
 
   it('rejects traversal, backslash, null-byte, symlink, directory, and oversized artifacts through K8s exec', async () => {
-    const headers = bearer(adminToken)
+    const headers = { Cookie: adminCookie }
     const invalidNames = ['../../etc/passwd', 'bad/name.txt', 'bad\\name.txt', 'bad\0name.txt']
 
     for (const name of invalidNames) {

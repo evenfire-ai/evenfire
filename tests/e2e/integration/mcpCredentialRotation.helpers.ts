@@ -24,6 +24,8 @@
  */
 import { execFileSync, spawn } from 'child_process'
 import { createHash, randomBytes } from 'crypto'
+import { ADMIN_SESSION_COOKIE, adminLogin as signIn } from '../helpers/adminLogin.js'
+import { requireSafeKubeContext } from '../helpers/safeTarget.js'
 import {
   CONTROL_API_URL,
   deleteJson,
@@ -56,7 +58,7 @@ function requireSafeName(envName: string, value: string): string {
 
 export const KUBECTL_CONTEXT = requireSafeName(
   'KUBECTL_CONTEXT',
-  process.env.KUBECTL_CONTEXT ?? 'clerum-test'
+  requireSafeKubeContext(process.env.KUBECTL_CONTEXT ?? 'clerum-test')
 )
 export const MCP_SERVERS_NAMESPACE = requireSafeName(
   'TEST_MCP_SERVERS_NAMESPACE',
@@ -204,11 +206,6 @@ export async function waitFor<T>(
 
 // ─── control-api admin auth ─────────────────────────────────────────────────
 
-/** Cookie name control-api's admin session lives in — must match
- * control-api/src/middleware/controlUIAuth.ts (readCookie) and the
- * Set-Cookie written by control-api/src/routes/admin/auth.ts. */
-export const ADMIN_SESSION_COOKIE = 'control_ui_admin_session'
-
 /**
  * Cookie header for authenticated /admin requests.
  *
@@ -226,36 +223,15 @@ export function adminSessionHeader(session: string): Record<string, string> {
   return { Cookie: `${ADMIN_SESSION_COOKIE}=${session}` }
 }
 
-/**
- * Logs in as the admin and returns the session JWT extracted from the
- * login response's Set-Cookie header. Uses `fetch` directly (not postJson)
- * because the shared fetchJson helper deliberately exposes only
- * { status, data } — and the credential ONLY exists in a response header.
- */
+/** Logs in as the admin and returns the session, which is the value of the cookie. */
 export async function adminLogin(): Promise<string> {
-  const adminUsername = process.env.TEST_ADMIN_USERNAME ?? 'admin'
-  const adminPassword = process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!'
-  const res = await fetch(`${CONTROL_API_URL}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: adminUsername, password: adminPassword }),
+  const { session } = await signIn({
+    baseUrl: CONTROL_API_URL,
+    username: process.env.TEST_ADMIN_USERNAME ?? 'admin',
+    usernameVariable: 'TEST_ADMIN_USERNAME',
+    password: process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!',
   })
-  if (res.status !== 200) {
-    throw new Error(
-      `admin login failed (status=${res.status}, body=${await res.text()}). Override with ` +
-        `TEST_ADMIN_USERNAME / TEST_ADMIN_PASSWORD if the cluster's defaults differ.`
-    )
-  }
-  const setCookies = res.headers.getSetCookie()
-  for (const cookie of setCookies) {
-    const match = cookie.match(new RegExp(`^${ADMIN_SESSION_COOKIE}=([^;]+)`))
-    if (match) return match[1]
-  }
-  throw new Error(
-    `admin login returned 200 but no "${ADMIN_SESSION_COOKIE}" Set-Cookie header. ` +
-      `Set-Cookie headers received: ${JSON.stringify(setCookies)}. The control-api auth ` +
-      `contract (httpOnly session cookie) may have changed — see control-api/src/routes/admin/auth.ts.`
-  )
+  return session
 }
 
 /**

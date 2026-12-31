@@ -4,13 +4,17 @@
 # fixture scripts only. The caller sets HOST_NS, HCC_NS, HCC_DEPLOY, CAPI,
 # EXT_BASE, RPC_BASE, ADMIN_USERNAME, ADMIN_PASSWORD, DEV_EMAIL, DEV_PASSWORD,
 # SOURCE_HOST_JSON, SCRATCH, FIXTURE_POD_REGISTRY, FIXTURE_IMAGE, RUN,
-# LAYOUT_SCRIPT, the timeouts, and the state below.
+# LAYOUT_SCRIPT, the timeouts, and the state below. With unified accounts it
+# sets ADMIN_EMAIL too, which signs in instead of ADMIN_USERNAME.
+
+# shellcheck source=scripts/lib/admin-login.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/admin-login.sh"
 
 # ─── HTTP ─────────────────────────────────────────────────────────────
 # http METHOD URL [BODY] [MAX_SECONDS] → HTTP_CODE, HTTP_BODY. A transport
 # failure is HTTP_CODE=000 and a non-zero return. The body goes to curl on
-# stdin, never in argv, because login bodies carry passwords; the login
-# helpers hand the password to jq through its environment for the same reason.
+# stdin, never in argv, because login bodies carry passwords; user_login hands
+# the password to jq through its environment for the same reason.
 http() {
   local method=$1 url=$2 body=${3:-} max=${4:-60} resp
   local args=(-sS -m "$max" -w '\n%{http_code}' -X "$method" "$url")
@@ -34,23 +38,10 @@ auth_header() {
 admin() { HTTP_HEADERS=(-H "@$(auth_header admin "Cookie: control_ui_admin_session=${ADMIN_COOKIE}")"); http "$@"; }
 rpc() { HTTP_HEADERS=(-H "@$(auth_header rpc "Authorization: Bearer ${RPC_TOKEN}")"); http "$@"; }
 
-admin_login() {
-  local headers="${SCRATCH}/admin-login.headers" line cookie
-  HTTP_HEADERS=(-D "$headers")
-  http POST "${CAPI}/admin/auth/login" \
-    "$(ADMIN_PASSWORD="$ADMIN_PASSWORD" jq -cn --arg u "$ADMIN_USERNAME" '{username:$u,password:env.ADMIN_PASSWORD}')" || true
-  [[ "$HTTP_CODE" =~ ^2 ]] || { fail "admin login returned ${HTTP_CODE}"; return 1; }
-  while IFS= read -r line; do
-    line="${line%$'\r'}"
-    case "$(tr '[:upper:]' '[:lower:]' <<<"$line")" in
-      set-cookie:*control_ui_admin_session=*)
-        cookie="${line#*control_ui_admin_session=}"
-        ADMIN_COOKIE="${cookie%%;*}"
-        ;;
-    esac
-  done <"$headers"
-  rm -f "$headers"
-  [ -n "$ADMIN_COOKIE" ] || { fail 'admin login set no control_ui_admin_session cookie'; return 1; }
+sign_in_admin() {
+  admin_login_use_curl "${CAPI%/api/v1}"
+  admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD || { fail "admin login failed: ${ADMIN_LOGIN_PROBLEM}"; return 1; }
+  ADMIN_COOKIE="$ADMIN_LOGIN_SESSION"
 }
 
 user_login() {

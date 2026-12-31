@@ -7,35 +7,11 @@
  *   3. Host CRD chatllm has spec.desktop enabled
  */
 import { describe, expect, it } from 'vitest'
-import { execSync } from 'child_process'
-import { createRequire } from 'module'
-
-const require = createRequire(import.meta.url)
-const jwt = require('jsonwebtoken')
+import { generateClusterJwt } from './runtimeAuth.js'
 
 const RPC_PROXY_URL = process.env.RPC_PROXY_URL || 'http://localhost:8094'
 const HCC_URL = process.env.HCC_URL || 'http://localhost:8081'
 const HOST_REF = process.env.E2E_HOST_REF || 'chatllm'
-
-function generateClusterJwt(scopes: string[], hostRefs: string[]): string {
-  const keyB64 = execSync(
-    "kubectl get secret control-api-secrets -n control-plane -o jsonpath='{.data.CONTROL_API_RPC_JWT_PRIVATE_KEY}'",
-    { encoding: 'utf-8' }
-  ).replace(/'/g, '')
-  const privateKey = Buffer.from(keyB64, 'base64').toString('utf-8')
-  return jwt.sign(
-    {
-      sub: 'e2e-auth',
-      typ: 'user',
-      teamId: 'e2e-team',
-      scopes,
-      hostRefs,
-      jti: `e2e-${Date.now()}`,
-    },
-    privateKey,
-    { algorithm: 'RS256', issuer: 'control-api', audience: 'rpc-proxy', expiresIn: '5m' }
-  )
-}
 
 describe('Desktop Auth Flow E2E (Layer 2)', () => {
   describe('Happy path', () => {

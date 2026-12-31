@@ -8,16 +8,30 @@
 #   - admin workflow lane auth returning opaque 401
 #
 # Requires:
-#   - minikube 'clerum-test' running + PFs at localhost:3000/8090
-#   - bootstrap admin creds admin/changeme123!
+#   - minikube 'clerum-test' running + PFs at localhost:3000/8090; another context through CTX
+#     only when e2e-lib.sh allows it, another CONTROL_API than a local one only with
+#     E2E_ALLOW_REMOTE=1
+#   - bootstrap admin creds admin/changeme123! (or ADMIN_USERNAME and ADMIN_PASSWORD);
+#     with unified accounts ADMIN_EMAIL instead of the username
 #
 # Exits 0 on success, 1 on any assertion failure.
 
 set -euo pipefail
 umask 077
+# `bash -x` must not show the password.
+{ set +x; } 2>/dev/null
 
 CONTROL_API="${CONTROL_API:-http://localhost:8090}"
 CTX="${CTX:-clerum-test}"
+ADMIN_USERNAME="${ADMIN_USERNAME:-admin}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-changeme123!}"
+# shellcheck source=scripts/e2e/e2e-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/e2e/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/admin-login.sh"
+E2E_KUBECONTEXT="$CTX"
+require_safe_kube_context || exit 1
+require_local_address CONTROL_API "$CONTROL_API" || exit 1
 NS_CRD="sandbox-recipes"
 RECIPE_NAME="smoke-grants-$(date +%s)"
 
@@ -78,11 +92,9 @@ trap cleanup EXIT
 
 # 1. admin login
 step "1. admin login"
-ADMIN_TOKEN=$(curl -sS -X POST "$CONTROL_API/api/v1/admin/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"changeme123!"}' | jq -r '.token')
-[[ -n "$ADMIN_TOKEN" && "$ADMIN_TOKEN" != "null" ]] || fail "admin login returned no token"
-pass "admin token obtained (len=${#ADMIN_TOKEN})"
+admin_login_use_curl "$CONTROL_API"
+admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD || fail "$ADMIN_LOGIN_PROBLEM"
+pass "signed in"
 
 # 2. seed test users
 step "2. seed 4 test users"
@@ -115,9 +127,8 @@ pass "recipe created"
 
 # 4. GET empty
 step "4. GET /grants (expect empty)"
-RESP=$(curl -sS -w "\n%{http_code}" -X GET \
-  "$CONTROL_API/api/v1/admin/workflows/$NS_CRD/$RECIPE_NAME/grants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN")
+RESP=$(admin_session_curl -sS -w "\n%{http_code}" -X GET \
+  "$CONTROL_API/api/v1/admin/workflows/$NS_CRD/$RECIPE_NAME/grants")
 BODY=$(echo "$RESP" | sed '$d'); CODE=$(echo "$RESP" | tail -n 1)
 [[ "$CODE" == "200" ]] || fail "GET /grants: expected 200, got $CODE -- body: $BODY"
 COUNT=$(echo "$BODY" | jq '.items | length')
@@ -126,9 +137,8 @@ pass "GET /grants returned 200 with empty items"
 
 # 5. PUT 3 users - bulk regression
 step "5. PUT /grants [A, B, C]"
-RESP=$(curl -sS -w "\n%{http_code}" -X PUT \
+RESP=$(admin_session_curl -sS -w "\n%{http_code}" -X PUT \
   "$CONTROL_API/api/v1/admin/workflows/$NS_CRD/$RECIPE_NAME/grants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"userIds\":[\"$USER_A\",\"$USER_B\",\"$USER_C\"]}")
 BODY=$(echo "$RESP" | sed '$d'); CODE=$(echo "$RESP" | tail -n 1)
@@ -158,9 +168,8 @@ step "6. PUT /grants [A, D] - diff: keep A, revoke B+C, add D"
 # ambiguity when interpolating it back into a SQL literal.
 T_BEFORE_DIFF=$(psql_run "SELECT to_char(NOW(), 'YYYY-MM-DD\"T\"HH24:MI:SS.US') || 'Z';" | head -n 1 | xargs)
 sleep 1
-RESP=$(curl -sS -w "\n%{http_code}" -X PUT \
+RESP=$(admin_session_curl -sS -w "\n%{http_code}" -X PUT \
   "$CONTROL_API/api/v1/admin/workflows/$NS_CRD/$RECIPE_NAME/grants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"userIds\":[\"$USER_A\",\"$USER_D\"]}")
 BODY=$(echo "$RESP" | sed '$d'); CODE=$(echo "$RESP" | tail -n 1)
@@ -188,9 +197,8 @@ pass "2 revoke rows share created_at -- BULK revoke INSERT confirmed"
 # 7. UUID case-insensitivity
 step "7. regression(codex-P2.1): uppercase UUID accepted + normalized"
 USER_A_UPPER=$(echo "$USER_A" | tr 'a-f' 'A-F')
-RESP=$(curl -sS -w "\n%{http_code}" -X PUT \
+RESP=$(admin_session_curl -sS -w "\n%{http_code}" -X PUT \
   "$CONTROL_API/api/v1/admin/workflows/$NS_CRD/$RECIPE_NAME/grants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d "{\"userIds\":[\"$USER_A_UPPER\"]}")
 BODY=$(echo "$RESP" | sed '$d'); CODE=$(echo "$RESP" | tail -n 1)
@@ -206,9 +214,8 @@ import json
 uuids = [f"00000000-0000-4000-8000-{i:012x}" for i in range(501)]
 print(json.dumps({"userIds": uuids}))
 ')
-RESP=$(curl -sS -w "\n%{http_code}" -X PUT \
+RESP=$(admin_session_curl -sS -w "\n%{http_code}" -X PUT \
   "$CONTROL_API/api/v1/admin/workflows/$NS_CRD/$RECIPE_NAME/grants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d "$BULK")
 BODY=$(echo "$RESP" | sed '$d'); CODE=$(echo "$RESP" | tail -n 1)
@@ -234,9 +241,8 @@ step "10. regression: /external/workflows/.../grants inaccessible"
 # both prove the endpoint is absent
 # from the external attack surface. A 200/403 would be the failure
 # (meaning the route IS reachable externally).
-RESP=$(curl -sS -w "\n%{http_code}" -X PUT \
+RESP=$(admin_session_curl -sS -w "\n%{http_code}" -X PUT \
   "$CONTROL_API/api/v1/external/workflows/$NS_CRD/$RECIPE_NAME/grants" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
   -d '{"userIds":[]}')
 CODE=$(echo "$RESP" | tail -n 1)
 if [[ "$CODE" == "404" || "$CODE" == "401" ]]; then

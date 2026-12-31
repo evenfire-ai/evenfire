@@ -36,7 +36,8 @@ All commands use the verified `MINIKUBE_PROFILE`, matching explicit
 Required environment: `APPROVED_TOOLS_CANONICAL_ROOT`, fresh existing child
 directory `APPROVED_TOOLS_EVIDENCE_DIR` under canonical `.local-notes/infra/runs`,
 `APPROVED_TOOLS_UPSTREAM_MODE=deterministic`, existing admin login variables
-`TEST_ADMIN_USERNAME`/`TEST_ADMIN_PASSWORD`, isolated member and unauthorized-user passwords
+`TEST_ADMIN_USERNAME`/`TEST_ADMIN_PASSWORD` (with unified accounts `ADMIN_EMAIL` instead of the
+username), isolated member and unauthorized-user passwords
 `TEST_USER_PASSWORD`/`APPROVED_TOOLS_UNAUTHORIZED_PASSWORD`, and the owned Control UI/REST/RPC URLs
 required by the Playwright runner. Preparation assigns fresh `${run}@example.test` and `${run}-unauthorized@example.test`
 identities to both setup and the runner. Credentials stay in the process environment

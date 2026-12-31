@@ -33,6 +33,7 @@
 # Env overrides:
 #   CONTEXT            — kubectl context (default: clerum-test)
 #   ADMIN_USER         — admin username (default: admin)
+#   ADMIN_EMAIL        — address of the administrator; needed instead of ADMIN_USER with unified accounts
 #   ADMIN_PASS         — admin password (default: changeme123!)
 #   SPECS              — space-separated Playwright spec paths (default: all 4 registry specs)
 #   AIRTABLE_API_KEY   — optional; if unset, airtable spec self-skips via test.skip()
@@ -194,6 +195,7 @@ export CONTROL_API_URL="http://localhost:${API_PORT}"
 export CONTROL_UI_URL="http://localhost:${UI_PORT}"
 export REGISTRY_URL="http://localhost:${REGISTRY_PORT}"
 export KUBECTL_CONTEXT="$CONTEXT"
+export ADMIN_EMAIL="${ADMIN_EMAIL:-}"
 export ADMIN_USER ADMIN_PASS SPECS PLAYWRIGHT_TIMEOUT
 # Airtable creds — forwarded only if set. `${VAR+x}` keeps unset vars
 # unset in the child (instead of exporting them as empty strings).

@@ -1259,12 +1259,14 @@ async function main() {
   )
   readOwnedFile(path.dirname(seedFile), path.basename(seedFile), 128 * 1024)
   for (const name of [
-    'TEST_ADMIN_USERNAME',
     'TEST_ADMIN_PASSWORD',
     'TEST_USER_PASSWORD',
     'APPROVED_TOOLS_UNAUTHORIZED_PASSWORD',
   ])
     required(name)
+  // With unified accounts ADMIN_EMAIL signs in. Which of the two is needed, the
+  // sign-in finds out from control-api.
+  if (!process.env.ADMIN_EMAIL) required('TEST_ADMIN_USERNAME')
   // The supported Minikube overlays enable these already. Refuse a stale or
   // differently configured runtime; fixture setup must not weaken feature gates.
   for (const [deploymentName, keys] of [
@@ -1570,7 +1572,7 @@ async function main() {
       scenarios: allScenarios,
       workflowScenario,
       userDisplayName: run,
-      adminUsername: required('TEST_ADMIN_USERNAME'),
+      adminUsername: process.env.TEST_ADMIN_USERNAME,
       adminPassword: required('TEST_ADMIN_PASSWORD'),
       userEmail: required('TEST_USER_EMAIL'),
       userPassword: required('TEST_USER_PASSWORD'),

@@ -5,12 +5,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export RECIPE_NS="${RECIPE_NS:-sandbox-recipes}"
 source "${SCRIPT_DIR}/e2e-lib.sh"
+# shellcheck source=scripts/lib/admin-login.sh
+source "${PROJECT_DIR}/scripts/lib/admin-login.sh"
 require_safe_kube_context
 
 MCP_SERVER_NS="${MCP_SERVER_NS:-mcp-server}"
 CONTROL_PORT="${CONTROL_API_PORT:-8090}"
 CONTROL_URL="${E2E_CONTROL_API_URL:-http://127.0.0.1:${CONTROL_PORT}}"
 E2E_ADMIN_AUTH="${E2E_CONTROL_API_ADMIN_TOKEN:-}"
+# With unified accounts the administrator signs in with ADMIN_EMAIL instead.
 ADMIN_USERNAME="${E2E_ADMIN_USERNAME:-${ADMIN_USERNAME:-admin}}"
 ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-changeme123!}}"
 
@@ -232,10 +235,9 @@ http_json() {
   local method=$1 url=$2 body=${3:-}
   shift 3 2>/dev/null || shift $#
 
-  local cfg body_file raw rc header_file
+  local cfg body_file raw rc
   cfg=$(mktemp "${TMPDIR:-/tmp}/clerum-snippet-e2e-curl.XXXXXX")
   chmod 600 "$cfg"
-  header_file="${HTTP_HEADER_FILE:-}"
   body_file=""
   if [ -n "$body" ]; then
     body_file=$(mktemp "${TMPDIR:-/tmp}/clerum-snippet-e2e-body.XXXXXX")
@@ -250,7 +252,6 @@ http_json() {
     printf 'max-time = 30\n'
     printf 'request = "%s"\n' "$(curl_config_quote "$method")"
     printf 'url = "%s"\n' "$(curl_config_quote "$url")"
-    [ -n "$header_file" ] && printf 'dump-header = "%s"\n' "$(curl_config_quote "$header_file")"
     printf 'header = "Content-Type: application/json"\n'
     for hdr in "$@"; do
       printf 'header = "%s"\n' "$(curl_config_quote "$hdr")"
@@ -270,19 +271,6 @@ http_json() {
   HTTP_BODY=$(printf '%s' "$raw" | sed '$d')
 }
 
-
-admin_session_from_headers() {
-  local header_file=$1
-  awk '
-    BEGIN { IGNORECASE = 1 }
-    /^[Ss]et-[Cc]ookie:[[:space:]]*control_ui_admin_session=/ {
-      sub(/^[Ss]et-[Cc]ookie:[[:space:]]*control_ui_admin_session=/, "")
-      sub(/;.*/, "")
-      print
-      exit
-    }
-  ' "$header_file"
-}
 json_get() {
   local json=$1 path=$2
   JSON_INPUT="$json" JSON_PATH="$path" python3 - <<'PY'
@@ -303,40 +291,16 @@ print(value)
 PY
 }
 
+# Leaves the session in E2E_ADMIN_AUTH.
 require_admin_auth() {
-  if [ -z "$E2E_ADMIN_AUTH" ]; then
-    local body header_file
-    body=$(ADMIN_USERNAME="$ADMIN_USERNAME" ADMIN_PASSWORD="$ADMIN_PASSWORD" node --no-warnings -e '
-const body = {
-  username: process.env.ADMIN_USERNAME,
-  password: process.env.ADMIN_PASSWORD,
-}
-process.stdout.write(JSON.stringify(body))
-')
-    header_file=$(mktemp "${TMPDIR:-/tmp}/clerum-snippet-e2e-headers.XXXXXX")
-    chmod 600 "$header_file"
-    if ! HTTP_HEADER_FILE="$header_file" http_json POST "${CONTROL_URL}/api/v1/admin/auth/login" "$body"; then
-      rm -f "$header_file"
-      fail "admin login request failed for hybrid on-demand workflow (HTTP ${HTTP_STATUS}): ${HTTP_BODY}" >&2
-      exit 1
-    fi
-    if [ "$HTTP_STATUS" != "200" ]; then
-      rm -f "$header_file"
-      fail "admin login failed for hybrid on-demand workflow (HTTP ${HTTP_STATUS})" >&2
-      exit 1
-    fi
-    E2E_ADMIN_AUTH=$(json_get "$HTTP_BODY" token)
-    if [ -z "$E2E_ADMIN_AUTH" ]; then
-      E2E_ADMIN_AUTH=$(admin_session_from_headers "$header_file")
-    fi
-    rm -f "$header_file"
-    if [ -z "$E2E_ADMIN_AUTH" ]; then
-      fail "admin login response missing token for hybrid on-demand workflow" >&2
-      exit 1
-    fi
-    log "admin JWT obtained for hybrid on-demand workflow" >&2
+  [ -z "$E2E_ADMIN_AUTH" ] || return 0
+  admin_login_use_curl "$CONTROL_URL"
+  if ! admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD; then
+    fail "admin login failed for hybrid on-demand workflow: ${ADMIN_LOGIN_PROBLEM}"
+    exit 1
   fi
-  printf '%s' "$E2E_ADMIN_AUTH"
+  E2E_ADMIN_AUTH="$ADMIN_LOGIN_SESSION"
+  log "admin session obtained for hybrid on-demand workflow"
 }
 
 trigger_workflow_as_admin() {
@@ -938,8 +902,8 @@ else
   exit 1
 fi
 
-HYBRID_ADMIN_TOKEN=$(require_admin_auth)
-HYBRID_RUN_ID=$(trigger_workflow_as_admin "$HYBRID_NAME" "$HYBRID_ADMIN_TOKEN")
+require_admin_auth
+HYBRID_RUN_ID=$(trigger_workflow_as_admin "$HYBRID_NAME" "$E2E_ADMIN_AUTH")
 ok "hybrid snippet workflow triggered through admin onDemand run ${HYBRID_RUN_ID:0:8}"
 if HYBRID_CHILD_NAME=$(wait_for_child_recipe_by_run_id "$HYBRID_RUN_ID" 180); then
   ok "hybrid snippet child WorkflowRecipe '${HYBRID_CHILD_NAME}' created for run ${HYBRID_RUN_ID:0:8}"

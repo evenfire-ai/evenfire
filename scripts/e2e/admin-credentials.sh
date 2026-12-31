@@ -72,12 +72,3 @@ e2e_resolve_admin_password() {
   fi
   return 1
 }
-
-# Write credentials as two NUL-delimited fields for a stdin consumer. Keeping
-# this byte-level contract in one helper prevents shell escape typos (for
-# example, an octal escape followed by an identifier) from corrupting login
-# input while keeping both values out of argv.
-e2e_write_nul_credentials() {
-  local username="${1-}" password="${2-}"
-  printf '%s\0%s' "${username}" "${password}"
-}

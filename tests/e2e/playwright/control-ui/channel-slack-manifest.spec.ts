@@ -103,7 +103,7 @@ test.describe('Control UI — Slack App Manifest E2E (#1640)', () => {
       await page.goto(`${loopbackOrigin}/communication-channels/new`, {
         waitUntil: 'domcontentloaded',
       })
-      await expect(page.getByLabel('Username or email')).toBeVisible({ timeout: 20_000 })
+      await expect(page.locator('#cu-login-user')).toBeVisible({ timeout: 20_000 })
       await expect(page.getByLabel('Password')).toBeVisible()
       await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible()
       await expect(page.locator('#ch-name')).toBeHidden()
