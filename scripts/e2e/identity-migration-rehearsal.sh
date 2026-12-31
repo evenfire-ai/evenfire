@@ -78,6 +78,9 @@ made for this run: a profile belongs to a worktree and its branch.
 No other Minikube cluster may run at the same time: Docker may not have the
 memory for two, and then the other one can stop as well.
 
+The setup hashes the password of the administrator with a package of
+control-api. Install it before the first run: npm ci in the folder control-api.
+
 "delete" deletes the cluster of the run and its private files. When the cluster
 is gone already, it deletes what the run left on this computer.
 
@@ -464,6 +467,14 @@ require_commands() {
   for name in "$@"; do
     command -v "$name" >/dev/null || refuse "the command $name is missing."
   done
+}
+
+# scripts/minikube/generate-keys.sh stops without it, but only when the cluster
+# is there already, and a stop in step 1 costs the cluster.
+require_password_hashing() {
+  [ ! -f "$REPO_ROOT/control-api/node_modules/bcryptjs/index.js" ] || return 0
+  tell "To install it: (cd $REPO_ROOT/control-api && npm ci)"
+  refuse 'the package bcryptjs of control-api is not installed, and the setup needs it.'
 }
 
 newest_release() {
@@ -1764,6 +1775,7 @@ run_command() {
   require_no_other_cluster
   use_free_seed_port
   if [ "$FROM" = 1 ]; then
+    require_password_hashing
     measure_machine
     require_machine
     resolve_old_images

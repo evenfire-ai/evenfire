@@ -41,7 +41,10 @@ cp "$ROOT/deploy/scripts/identity-migration-client.sh" "$REPO/deploy/scripts/"
 IMAGES='control-api external-rest-api gfs-controller host-context-controller workflow-recipes'
 for name in $IMAGES; do printf '  - name: clerum/%s\n    newName: ghcr.io/evenfire-ai/%s\n' "$name" "$name"; done \
   >"$REPO/deploy/components/ghcr-images/kustomization.yaml"
-printf 'deploy/minikube/.image-manifest.json\n.local-notes/\n' >"$REPO/.gitignore"
+printf 'deploy/minikube/.image-manifest.json\n.local-notes/\nnode_modules/\n' >"$REPO/.gitignore"
+# The setup hashes a password with it.
+mkdir -p "$REPO/control-api/node_modules/bcryptjs"
+touch "$REPO/control-api/node_modules/bcryptjs/index.js"
 RECOVERY="$REPO/.local-notes/infra/runs/writer-recovery"
 
 # The scripts that the rehearsal starts. All of them are this one program.
@@ -757,6 +760,14 @@ fresh_state
 touch "$S/docker-broken"
 run
 refused_at_start 'Docker does not say which clusters are running' 'a list of the running clusters that cannot be read'
+
+# The setup would notice it after the cluster was made.
+fresh_state
+mv "$REPO/control-api/node_modules" "$TMP/node_modules"
+run
+mv "$TMP/node_modules" "$REPO/control-api/node_modules"
+refused_at_start 'the package bcryptjs of control-api is not installed' 'a checkout without the package that hashes the password'
+expect_text "$TMP/err" "(cd $REPO/control-api && npm ci)" 'how to install the package'
 
 fresh_state
 rehearse run --profile "$PROFILE" --work-dir "$WORK" --min-free-disk-gib 999999
