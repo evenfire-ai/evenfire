@@ -68,8 +68,11 @@ Options:
                          images have to be published.
   --saved-images <file>  Only with step 1, for a slow connection: an absolute path
                          of an archive of "docker save" with images of the old
-                         release. The setup downloads what is not in it, and the
-                         images are checked in the same way.
+                         release. The setup downloads what is not in it. The
+                         images of ghcr.io/evenfire-ai are compared with the
+                         published digests as always. Images of others in it, such
+                         as postgres or node, are used without a check: take a
+                         file that you made yourself.
   --from <step>          Go on from this step after it stopped. Step 1 cannot be
                          continued: delete the cluster and start again with
                          another --work-dir. The commit has to be the same, except
