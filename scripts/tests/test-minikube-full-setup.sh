@@ -1895,9 +1895,10 @@ assert_the_deploy_tree_variable_is_refused_outside_a_release_install() {
 # The release floor before the pull
 # ---------------------------------------------------------------------------
 #
-# The real step 5 of full-setup.sh with the real preflight-release-floor.sh,
-# followed by the real step that asks whether control-api is ready. What they
-# start is replaced by recorders. Whether a release is below the floor is the
+# The real release-floor check of full-setup.sh, which stands before the CRDs, and
+# its real step 5, both in the order of the file and with the real
+# preflight-release-floor.sh, followed by the real step that asks whether
+# control-api is ready. What they start is replaced by recorders. Whether a release is below the floor is the
 # business of test-control-api-release-floor.sh; here a stub answers, except
 # after use_the_real_floor_check.
 #
@@ -1908,6 +1909,7 @@ prepare_release_floor_project() { # <dir>
   local d="$1" name
   mkdir -p "$d/bin" "$d/project/scripts/minikube" "$d/project/deploy/scripts"
   cp "$REPO_ROOT/scripts/minikube/preflight-release-floor.sh" "$d/project/scripts/minikube/"
+  cp -R "$REPO_ROOT/scripts/minikube/unbuilt-image-shim" "$d/project/scripts/minikube/"
   for name in scripts/minikube/build-images.sh scripts/minikube/pull-images.sh \
     scripts/minikube/render-profile-ui-origin-patch.sh deploy/scripts/minikube-detect-k8s-api-ip.sh; do
     printf '#!/usr/bin/env bash\necho "${0##*/}${*:+ $*}" >>"$TEST_LOG_FILE"\n' >"$d/project/$name"
@@ -1985,7 +1987,13 @@ run_images_and_classification() { # <dir> [assignments...]
     echo 'SCRIPT_DIR="$PROJECT_DIR/scripts/minikube" PROFILE=fixture KC="kubectl --context=fixture"'
     echo 'SKIP_BUILD=false SKIP_UIS=false EFFECTIVE_IMAGE_TAG=v0.0.0-test WRITER_RECOVERY=false'
     printf 'ACTIVE_MINIKUBE_KUSTOMIZE_DIR=/kustomize ACTIVE_MINIKUBE_RENDER_DIR=%q\n' "$render"
-    awk '/^step_header 5 /{s=1; next} s{print} s && /^fi$/{exit}' "$FULL_SETUP_UNDER_TEST"
+    # In the order of the file: a check that moved behind the pull shows here.
+    awk '/^t2_profile_context_identity_check$/{floor=1; next}
+      floor && /^[^#]/{print}
+      floor && /--before "\$RELEASE_FLOOR_BEFORE"$/{floor=0}
+      /^step_header 5 /{images=1; next}
+      images{print}
+      images && /^fi$/{images=0}' "$FULL_SETUP_UNDER_TEST"
     sed -n '/^control_api_is_ready() {/,/^}/p' "$FULL_SETUP_UNDER_TEST"
     awk '/^if \[ "\$RESET_DB" = true \]; then$/{s=1; block=""}
       s{block=block $0 "\n"}
@@ -2020,6 +2028,7 @@ assert_a_release_below_the_floor_is_refused_before_any_image_is_pulled() {
   refused 'a recorded floor and a database reset' TEST_FLOOR=recorded RESET_DB=true
   refused 'the schema without a recorded floor'
   refused 'the migration script of the release' TEST_FLOOR=recorded MIGRATION_FROM_DEPLOY_TREE=true
+  refused 'images that are still to be built here' TEST_FLOOR=recorded IMAGE_SOURCE=local
 
   # After a restore control-api has no replicas. The setup must not stop for that
   # reason, which says nothing about the release.
@@ -2031,7 +2040,7 @@ assert_a_release_below_the_floor_is_refused_before_any_image_is_pulled() {
     problems+="witness: the step after the images was not reached: $(tail -n 2 "$d/out"); "
   rm -rf "$d"
   if [ -z "$problems" ]; then
-    pass "a published release below the floor is refused before any image is pulled or renamed, also with control-api at zero replicas"
+    pass "a release below the floor is refused before any image is pulled, built or renamed, also with control-api at zero replicas"
   else
     fail "$problems"
   fi
@@ -2067,6 +2076,11 @@ assert_a_damaged_release_floor_stops_the_setup_before_any_image_is_pulled() {
     ends 0 pulled DONE TEST_FLOOR=recorded RESET_DB="$reset"
     grep -q '^crane config' "$d/ops.log" || problems+="${label}: the labels of the release were not read; "
     ends 3 untouched release_below_floor TEST_FLOOR=recorded RESET_DB="$reset" TEST_LABELS=
+    # Images that are still to be built have no labels, so none is read.
+    ends 3 untouched "could not be read or used; the error above says why. Stopping before $step." \
+      TEST_FLOOR=malformed RESET_DB="$reset" IMAGE_SOURCE=local
+    ends 0 pulled DONE TEST_FLOOR=recorded RESET_DB="$reset" IMAGE_SOURCE=local TEST_LABELS=
+    ! grep -q '^crane' "$d/ops.log" || problems+="${label}: the label of the previous build was read; "
   done
   # A cluster that does not answer may get the apply that repairs it, but no reset.
   ends 3 untouched 'could not be read; the error above says why. Stopping before the database reset.' \
@@ -2108,8 +2122,10 @@ reconcile-gfs"
   ran 'a database reset without a recorded floor' "$patches
 build-images.sh --public-only
 pull-images.sh" TEST_SCHEMA=present RESET_DB=true
-  ran 'images that are built here' "build-images.sh --skip-public
-reconcile-gfs" TEST_SCHEMA=present TEST_FLOOR=recorded IMAGE_SOURCE=local
+  ran 'images that are built here' "$patches
+floor-check --check-release-floor --overlay /render labels=registry
+build-images.sh --skip-public
+reconcile-gfs" IMAGE_SOURCE=local
   rm -rf "$d"
   if [ -z "$problems" ]; then
     pass "without a floor, before a reset without a recorded floor, and with images built here the setup goes on as before"

@@ -44,6 +44,12 @@ const TEXTS = new Map<string, string>([
   ['invalid_invitation', 'This admin invitation is invalid or expired.'],
   ['not_found', 'This link is invalid or expired.'],
   ['rate_limited', 'Too many attempts. Try again later.'],
+  // Only the answer of control-api says that nothing was changed. After a
+  // timeout nobody knows.
+  [
+    'removal_busy',
+    'Nothing was changed. Someone else is changing the administrator you replace, or one of their connectors is being renewed. Try again in a moment.',
+  ],
   [
     REQUEST_TIMED_OUT_CODE,
     'Request timed out. Check that Control API and member-registration-service are running.',

@@ -11,22 +11,6 @@
     },
     {
       "lockfile": "channel-reader",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "channel-reader",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "channel-reader",
       "advisory": "GHSA-2x7j-588g-ccc2",
       "package": "nodemailer",
       "severity": "high",
@@ -83,22 +67,6 @@
     },
     {
       "lockfile": "control-api",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "control-api",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "control-api",
       "advisory": "GHSA-jqcg-44mw-7w3h",
       "package": "proxy-addr",
       "severity": "critical",
@@ -157,22 +125,6 @@
       "lockfile": "host-context-controller",
       "advisory": "GHSA-mwp4-54f8-5fhr",
       "package": "ip-address",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "host-context-controller",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "host-context-controller",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
       "severity": "high",
       "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
       "expires": "2027-02-28"
@@ -323,22 +275,6 @@
     },
     {
       "lockfile": "mcp-host",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "mcp-host",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "mcp-host",
       "advisory": "GHSA-28wg-ghj8-5hjv",
       "package": "nanoid",
       "severity": "high",
@@ -357,22 +293,6 @@
       "lockfile": "mcp-host",
       "advisory": "GHSA-mrhx-c7xc-m3w5",
       "package": "zod",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "mcp-servers",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "mcp-servers",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
       "severity": "high",
       "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
       "expires": "2027-02-28"
@@ -810,22 +730,6 @@
       "expires": "2027-02-28"
     },
     {
-      "lockfile": "tests/e2e/fixtures",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "tests/e2e/fixtures",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
       "lockfile": "tests/e2e/fixtures/mock-mcp-server",
       "advisory": "GHSA-22jm-h49p-29qw",
       "package": "@modelcontextprotocol/sdk",
@@ -1157,22 +1061,6 @@
       "lockfile": "workflow-recipes",
       "advisory": "GHSA-mwp4-54f8-5fhr",
       "package": "ip-address",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "workflow-recipes",
-      "advisory": "GHSA-2883-xcg3-v3hh",
-      "package": "js-yaml",
-      "severity": "high",
-      "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
-      "expires": "2027-02-28"
-    },
-    {
-      "lockfile": "workflow-recipes",
-      "advisory": "GHSA-5p4m-2wfm-xmqj",
-      "package": "js-yaml",
       "severity": "high",
       "tracking": "https://github.com/evenfire-ai/evenfire/issues/939",
       "expires": "2027-02-28"

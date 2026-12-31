@@ -857,7 +857,7 @@ for name in $IMAGES; do
 done
 expect_text "$LOG" 'free disk space: ' 'the start of the log'
 expect_text "$LOG" 'NOT CHECKED, because this rehearsal cannot show it:' 'the end of the log'
-expect_text "$LOG" '  make minikube-deploy-service: it has no release floor check' 'the end of the log'
+expect_text "$LOG" '  make minikube-db-reset, make minikube-deploy-service and the sync before a gate with the old release' 'the end of the log'
 expect_text "$LOG" 'free disk space where Docker keeps its data: 50 GiB' 'the disk of Docker'
 expect_text "$S/calls" 'MINIKUBE_MEMORY=10240' 'the memory of the cluster'
 [ ! -e "$WORK/running" ] || fail 'a run that has ended keeps its lock'

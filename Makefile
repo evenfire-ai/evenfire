@@ -637,7 +637,26 @@ minikube-deploy-service-body:
 	@$(if $(MINIKUBE_DEPLOY_NAMESPACE),:,echo "ERROR: NS required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
 	@$(if $(MINIKUBE_EFFECTIVE_DEPLOYMENT),:,echo "ERROR: effective DEPLOYMENT could not be resolved from SVC"; exit 1)
 	@echo "Deploying image selector $(MINIKUBE_DEPLOY_SERVICE) to deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) in namespace $(MINIKUBE_DEPLOY_NAMESPACE)"
+	@# A control-api of an older checkout must not start on a newer database. Before
+	@# the build only the deploy tooling can be judged, and after it the image. This
+	@# target always builds the image that the plain minikube overlay pins, so that
+	@# overlay is checked, whatever images the profile runs.
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "control-api" ]; then \
+		$(MAKE) --no-print-directory minikube-detect-k8s-api-ip; \
+	fi
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "control-api" ]; then \
+		bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+			--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube && \
+		bash scripts/minikube/preflight-release-floor.sh --context $(MINIKUBE_PROFILE) \
+			--overlay deploy/overlays/minikube --image-source unbuilt --before restart; \
+	fi
 	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=$(MINIKUBE_DEPLOY_SERVICE)
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "control-api" ]; then \
+		bash scripts/minikube/preflight-release-floor.sh --context $(MINIKUBE_PROFILE) \
+			--overlay deploy/overlays/minikube --image-source local --before restart || { \
+			echo "ERROR: control-api was not restarted. On a profile with local images, a new control-api pod would start the image that was just built and not accepted. Check out a branch that the check accepts and run this again." >&2; exit 1; \
+		}; \
+	fi
 	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "rpc-proxy" ]; then \
 		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
 			--context "$(MINIKUBE_PROFILE)" --restart-proxy; \

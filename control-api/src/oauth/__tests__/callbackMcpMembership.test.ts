@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mockPoolQuery = vi.fn()
 vi.mock('../../db.js', () => ({
   pool: { query: (...args: unknown[]) => mockPoolQuery(...args) },
+  withTransaction: (work: Parameters<CallbackDeps['runInTransaction']>[0]) =>
+    transactionOfActiveAccount({ query: mockPoolQuery })(work),
 }))
 
 const { config } = await import('../../config.js')
@@ -10,10 +12,12 @@ const { handleOAuthCallback } = await import('../callback.js')
 const { mintMcpState } = await import('../../../test/fixtures/mcpOAuthState.js')
 const { buildOAuthCallbackDeps } = await import('../../routes/external/oauthCallback.js')
 const { MockGateway } = await import('../../../test/mockGateway.js')
+const { transactionOfActiveAccount } = await import('../../../test/helpers/personalGrantConsent.js')
 const { membership, seedAgentHost, seedAllowlistedContext } =
   await import('../../../test/fixtures/contextAllowlist.js')
 
 type CallbackInput = import('../callback.js').CallbackInput
+type CallbackDeps = import('../callback.js').CallbackDeps
 
 /**
  * Guards-before-exchange ordering for the mcp callback, through the

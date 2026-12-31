@@ -1703,8 +1703,7 @@ step_8() {
   check 'the migration script refuses it and starts no Job' \
     is_refused migration "$below" with_old_image_record offer_migration_script
   not_covered 'deploy paths of other repositories, such as managed or infrastructure deploys'
-  not_covered 'make minikube-db-reset and the sync before a gate with the old release: they build and judge local images only'
-  not_covered 'make minikube-deploy-service: it has no release floor check'
+  not_covered 'make minikube-db-reset, make minikube-deploy-service and the sync before a gate with the old release: they use and judge local images only'
   not_covered 'an installation that is connected to a Registry'
   note "The scripts that $(shown release "$OLD_RELEASE") itself ships have no release floor check, and neither has kubectl: step 4 started the old release by hand."
 }

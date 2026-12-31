@@ -450,11 +450,10 @@ apply_image_tag_override() {
 #
 # AN OLDER SCRIPT HAS NO RELEASE FLOOR CHECK (the first one came after v0.14.0).
 # The ordinary path does not depend on it: preflight-release-floor.sh of this
-# checkout runs before the images are pulled and before the overlay is applied.
-# The first of the two goes on when it cannot read the database, and --skip-build
-# leaves it out; the writer recovery then has no other check than the migration
-# script's. The database reset always runs this checkout's script. So both refuse
-# the variable.
+# checkout runs before the CRDs and again before the overlay is applied. The first
+# goes on when it cannot read the database, and the writer recovery does not have
+# the second, so only the migration script of that release would check there. The
+# database reset always runs this checkout's script. So both refuse the variable.
 case "${MINIKUBE_MIGRATION_FROM_DEPLOY_TREE:-false}" in
   true|1|yes) MIGRATION_FROM_DEPLOY_TREE=true ;;
   false|0|no) MIGRATION_FROM_DEPLOY_TREE=false ;;
@@ -946,6 +945,33 @@ t2_profile_status
 t2_context_check
 t2_profile_context_identity_check
 
+# Refuse a release that is older than the control database before this setup
+# changes the cluster: the CRDs below are its first change. It also comes before
+# published images are pulled in step 5: the pull gives them the clerum/*:test
+# names that the running pods of a local build use, and build-images.sh and
+# pull-images.sh both rewrite the image record. Images that this run still has to
+# build do not exist yet, so for them the deploy tooling of the checkout decides
+# here, and step 6 checks the images themselves. A new profile, or one without a
+# database, passes. The check renders the overlay, which needs both generated
+# patches; step 6b writes them again (idempotent).
+bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
+CONTEXT="${PROFILE}" OVERLAY_DIR="${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}" \
+  "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+RELEASE_FLOOR_IMAGE_SOURCE="$IMAGE_SOURCE"
+if [ "$IMAGE_SOURCE" = local ] && [ "$SKIP_BUILD" != true ]; then
+  RELEASE_FLOOR_IMAGE_SOURCE=unbuilt
+fi
+# A database reset removes the schema, so before one only a recorded floor
+# counts. Deleting that record is the documented way back to an older branch.
+RELEASE_FLOOR_BEFORE=apply
+if [ "$RESET_DB" = true ]; then
+  RELEASE_FLOOR_BEFORE=database-reset
+fi
+bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
+  --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" \
+  --image-source "$RELEASE_FLOOR_IMAGE_SOURCE" --before "$RELEASE_FLOOR_BEFORE"
+
 # This is intentionally after the profile becomes reachable but before the
 # first setup apply. A stopped profile may be started safely; an active journal
 # must be fenced before any workload/configuration mutation.
@@ -1140,28 +1166,6 @@ if [ "$SKIP_BUILD" = true ]; then
     fi
   fi
 elif [ "$IMAGE_SOURCE" = ghcr ]; then
-  # A release below the release floor is refused here, before the first image is
-  # pulled: the pull gives its images the clerum/*:test names that the running
-  # pods of a local build use, and build-images.sh and pull-images.sh both
-  # rewrite the image record. Step 6 checks again, after the pull and not on
-  # every path.
-  #
-  # The check renders the overlay, which needs both generated patches. Step 6b
-  # writes them again (idempotent).
-  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
-    --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
-  CONTEXT="${PROFILE}" OVERLAY_DIR="${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}" \
-    "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
-  # A database reset removes the schema, so before one only a recorded floor
-  # counts. Deleting that record is the documented way back to an older branch.
-  RELEASE_FLOOR_ARGS=()
-  if [ "$RESET_DB" = true ]; then
-    RELEASE_FLOOR_ARGS+=(--before database-reset)
-  fi
-  bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
-    --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE" \
-    ${RELEASE_FLOOR_ARGS[@]+"${RELEASE_FLOOR_ARGS[@]}"}
-
   # ORDER MATTERS. build-images.sh regenerates
   # deploy/minikube/.image-manifest.json on EVERY invocation, including
   # --only= runs (its header comment claims otherwise; the code at the bottom
@@ -1946,8 +1950,10 @@ if [ "$RESET_DB" = true ]; then
 elif [ "$WRITER_RECOVERY" = true ]; then
   log "Deferring the full kustomize overlay until control-api/runtime roles converge"
 else
-  # The reset and writer-recovery paths run the migration script, and so its
-  # release-floor check, before their full apply. This path does not.
+  # The check before the CRDs covers every path, but images that this run built
+  # only by their deploy tooling. The reset path asks again in the migration
+  # script, before its full apply. A writer recovery does too, unless it resumes
+  # after its migrations. This path runs no migration first, so it asks here.
   bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
     --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE"
   check_profile_ui_origin_patch

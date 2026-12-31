@@ -140,7 +140,79 @@ WRC_REPLICAS=1
 CONTROL_API_FENCED=false
 CONTROL_API_REPLICAS=1
 
-fence_workflow_reconciler() {
+# Until the release floor check accepts the images of a build, neither writer may
+# start with them, and both stay at 0 however the run ends. The count to go back
+# to is noted on each Deployment before the first of them is stopped, so that a
+# later run whose check passes starts them again and leaves alone a service that
+# somebody had stopped before.
+HELD_REPLICAS_ANNOTATION=clerum.io/pre-gate-held-replicas
+WRC_NOTED=false
+CONTROL_API_NOTED=false
+NOTES_BY_HAND=""
+PRE_GATE_WRITERS_HELD=false
+# Whether the check has answered in this run. Without an answer the images are
+# not refused, only unknown, and the output says so.
+PRE_GATE_IMAGES_REFUSED=false
+
+# held_replicas <deployment>: the noted count, or nothing. A note on a Deployment
+# that is not at 0 is out of date: something else has started it since.
+held_replicas() {
+  local state
+  if ! state="$(${KC} get "deployment/$1" -n control-plane --ignore-not-found \
+    -o jsonpath='{.spec.replicas}|{.metadata.annotations.clerum\.io/pre-gate-held-replicas}')"; then
+    log "ERROR: unable to read whether an earlier run stopped $1" >&2
+    return 1
+  fi
+  if [[ "${state}" =~ ^0\|[0-9]+$ ]]; then
+    printf '%s' "${state#*|}"
+  fi
+}
+
+# note_held_replicas <deployment> <count>: an error does not stop the run, but the
+# last lines of a run that leaves the service stopped then say how to note it.
+note_held_replicas() {
+  local note="${HELD_REPLICAS_ANNOTATION}=$2"
+  if ! ${KC} annotate "deployment/$1" -n control-plane "${note}" --overwrite >/dev/null; then
+    log "WARNING: could not note the replica count $2 on $1"
+    NOTES_BY_HAND+="${NOTES_BY_HAND:+ && }${KC} -n control-plane annotate deployment/$1 ${note} --overwrite"
+  fi
+}
+
+# After a service was started again, its note must not decide a later run.
+clear_held_replicas() {
+  ${KC} annotate "deployment/$1" -n control-plane "${HELD_REPLICAS_ANNOTATION}-" >/dev/null ||
+    log "WARNING: could not remove the annotation ${HELD_REPLICAS_ANNOTATION} from $1"
+}
+
+# Says what is stopped, why, and what to do. It runs last, from the EXIT trap, so
+# that nothing scrolls it away.
+report_held_writers() {
+  local names=""
+  if [[ "${CONTROL_API_FENCED}" == true ]]; then names=control-api; fi
+  if [[ "${WRC_FENCED}" == true ]]; then names+="${names:+ and }workflow-recipes"; fi
+  # A new profile may not have the Deployments yet.
+  [[ -n "${names}" ]] || return 0
+  log "ERROR: ${names} are STOPPED (0 replicas) and were not started again."
+  if [[ "${PRE_GATE_IMAGES_REFUSED}" == "true" ]]; then
+    log "Why: the release floor check did not accept the images that this profile has now. The [release-floor] lines above give the reason. An older release must not write to this database."
+    log "What to do: repair what those lines name, or check out a branch that is at least as new as the database. Then run make minikube-pre-gate-sync again: it builds the images, checks them, and starts what it stopped."
+    log "To stay on this older branch, see 'Going back to an older branch' in docs/deploy/minikube.md. That deletes the data."
+  else
+    log "Why: this run ended before the release floor check had judged the images that this profile has now. They are not refused, but nobody knows whether they may write to this database."
+    log "What to do: repair what stopped the run, see above, and run make minikube-pre-gate-sync again: it builds the images, checks them, and starts what it stopped."
+  fi
+  if [[ -n "${NOTES_BY_HAND}" ]]; then
+    log "Before that run, note the replica counts by hand, or it will not start them: ${NOTES_BY_HAND}"
+  fi
+}
+
+# The release floor check that the overlay deploy at the end runs too.
+check_release_floor() { # <unbuilt|local> <apply|migration>
+  bash "${SCRIPT_DIR}/preflight-release-floor.sh" --context "${PROFILE}" \
+    --overlay "${PRE_GATE_RENDER_DIR}" --image-source "$1" --before "$2"
+}
+
+note_workflow_reconciler() {
   local deployment_probe
   if ! deployment_probe="$(${KC} get deployment/workflow-recipes -n control-plane 2>&1)"; then
     if [[ "${deployment_probe}" == *NotFound* || "${deployment_probe}" == *"not found"* ]]; then
@@ -152,6 +224,19 @@ fence_workflow_reconciler() {
   fi
   WRC_REPLICAS="$(${KC} get deployment/workflow-recipes -n control-plane -o jsonpath='{.spec.replicas}')"
   WRC_REPLICAS="${WRC_REPLICAS:-1}"
+  local held
+  held="$(held_replicas workflow-recipes)" || return 1
+  if [[ -n "${held}" ]]; then
+    WRC_REPLICAS="${held}"
+    WRC_FENCED=true
+    PRE_GATE_WRITERS_HELD=true
+  fi
+  WRC_NOTED=true
+  note_held_replicas workflow-recipes "${WRC_REPLICAS}"
+}
+
+fence_workflow_reconciler() {
+  [[ "${WRC_NOTED}" == true ]] || return 0
   log "Fencing workflow reconciler at ${WRC_REPLICAS} replica(s) before schema migration"
   WRC_FENCED=true
   ${KC} scale deployment/workflow-recipes -n control-plane --replicas=0 >/dev/null
@@ -175,9 +260,11 @@ restore_workflow_reconciler() {
     return 1
   fi
   WRC_FENCED=false
+  WRC_NOTED=false
+  clear_held_replicas workflow-recipes
 }
 
-fence_control_api() {
+note_control_api() {
   local deployment_probe
   if ! deployment_probe="$(${KC} get deployment/control-api -n control-plane 2>&1)"; then
     if [[ "${deployment_probe}" == *NotFound* || "${deployment_probe}" == *"not found"* ]]; then
@@ -193,6 +280,19 @@ fence_control_api() {
     log "ERROR: unable to determine control-api replica count; refusing schema-first sync"
     return 1
   fi
+  local held
+  held="$(held_replicas control-api)" || return 1
+  if [[ -n "${held}" ]]; then
+    CONTROL_API_REPLICAS="${held}"
+    CONTROL_API_FENCED=true
+    PRE_GATE_WRITERS_HELD=true
+  fi
+  CONTROL_API_NOTED=true
+  note_held_replicas control-api "${CONTROL_API_REPLICAS}"
+}
+
+fence_control_api() {
+  [[ "${CONTROL_API_NOTED}" == true ]] || return 0
   log "Fencing Control API writers at ${CONTROL_API_REPLICAS} replica(s) before schema migration"
   CONTROL_API_FENCED=true
   ${KC} scale deployment/control-api -n control-plane --replicas=0 >/dev/null
@@ -216,10 +316,19 @@ restore_control_api() {
     return 1
   fi
   CONTROL_API_FENCED=false
+  CONTROL_API_NOTED=false
+  clear_held_replicas control-api
 }
 
 restore_pre_gate_writers() {
   local status=0
+  # A run that ended between its notes and the scale-down stopped nothing.
+  if [[ "${CONTROL_API_NOTED}" == true && "${CONTROL_API_FENCED}" != true ]]; then clear_held_replicas control-api; fi
+  if [[ "${WRC_NOTED}" == true && "${WRC_FENCED}" != true ]]; then clear_held_replicas workflow-recipes; fi
+  if [[ "${PRE_GATE_WRITERS_HELD}" == "true" ]]; then
+    report_held_writers
+    return 1
+  fi
   # Restore Control API first so it can serve the final readiness checks; WRC
   # remains last because it is the consumer that must stay stopped until every
   # migration, writer restart, and legacy-policy gate has completed.
@@ -677,6 +786,17 @@ fi
 cluster_changed=false
 infra_changed=false
 
+# After a run whose images were not accepted, the marker still describes the sync
+# before it, but the profile has those images and both writers are at 0. On the
+# commit of the marker nothing would be planned, and they would stay there.
+for writer in control-api workflow-recipes; do
+  writer_held="$(held_replicas "${writer}")" || exit 1
+  if [[ -n "${writer_held}" ]]; then
+    log "An earlier run stopped ${writer} and did not start it again; forcing a cluster sync, which builds and checks the images again"
+    FORCE_CLUSTER_SYNC=true
+  fi
+done
+
 if [[ "${FORCE_CLUSTER_SYNC}" == "true" ]] || has_changed cluster "${cluster_fingerprint}"; then
   cluster_changed=true
 elif ! cluster_marker_matches "${cluster_fingerprint}" "${WORKTREE_ID}"; then
@@ -746,6 +866,14 @@ if [[ "${cluster_changed}" == "true" ]]; then
   fi
   log "Cluster sync plan before ${GATE_NAME}: images=$(incremental_target_summary), full-image-build=${INCREMENTAL_FULL_IMAGE_BUILD}, full-deployment=${INCREMENTAL_FULL_DEPLOYMENT}"
 
+  # Refuse an older checkout before the CRDs, the writer fence and the build. The
+  # images do not exist yet, so its deploy tooling decides here, and the images
+  # are checked after the build below.
+  if incremental_requires_database_reconcile && ! check_release_floor unbuilt apply; then
+    log "ERROR: the release floor check stopped this run before it changed the cluster"
+    exit 1
+  fi
+
   if [[ "${INCREMENTAL_FULL_IMAGE_BUILD}" == "true" ||
         "${INCREMENTAL_FULL_DEPLOYMENT}" == "true" ]]; then
     (
@@ -775,6 +903,8 @@ if [[ "${cluster_changed}" == "true" ]]; then
   fi
 
   if incremental_requires_database_reconcile; then
+    note_workflow_reconciler
+    note_control_api
     fence_workflow_reconciler
     fence_control_api
   fi
@@ -782,7 +912,20 @@ if [[ "${cluster_changed}" == "true" ]]; then
   incremental_build_images
 
   if incremental_requires_database_reconcile; then
+    # From here on the profile has the images of this build under the tags that
+    # both writers use, so neither may start before the check accepts them,
+    # whatever ends the run. The images are in the profile's daemon, also on a
+    # ghcr profile.
+    PRE_GATE_WRITERS_HELD=true
     rollout_if_present control-plane control-postgres
+    floor_status=0
+    check_release_floor local migration || floor_status=$?
+    if [[ "${floor_status}" -ne 0 ]]; then
+      # 3 is the answer of the check. Anything else means that it did not finish.
+      if [[ "${floor_status}" -eq 3 ]]; then PRE_GATE_IMAGES_REFUSED=true; fi
+      exit 1
+    fi
+    PRE_GATE_WRITERS_HELD=false
     # The migration script EXTRACTS THE CONTROL-API IMAGE from the overlay it
     # renders. Hardcoding the local overlay here yielded clerum/control-api:test
     # on a ghcr cluster -- an image that does not exist there, so the migration

@@ -25,6 +25,18 @@ fail() {
   exit 1
 }
 pass() { printf 'PASS: %s\n' "$*"; }
+# For the stubs. $STATE/signal-at holds a signal and a part of a call. When that call
+# comes, every process of the run gets the signal, as from a terminal, and the call
+# does nothing.
+signal_at() {
+  local signal call
+  [ -e "$FLOOR_STATE/signal-at" ] || return 0
+  read -r signal call <"$FLOOR_STATE/signal-at"
+  [[ "$1" == *"$call"* ]] || return 0
+  rm "$FLOOR_STATE/signal-at"
+  kill "-$signal" 0
+}
+export -f signal_at
 
 cat >"$BIN/kubectl" <<'STUB'
 #!/usr/bin/env bash
@@ -33,9 +45,11 @@ S="${FLOOR_STATE:?}"
 if [[ "${1:-}" == --context=* ]]; then shift; fi
 args="$*"
 printf 'kubectl %s\n' "$args" >>"$S/calls.log"
+signal_at "kubectl $args"
 case "$args" in
   'get configmap control-api-release-floor '*)
     [ ! -e "$S/floor-error" ] || { echo 'Error from server (Forbidden): configmaps is forbidden' >&2; exit 1; }
+    [ ! -e "$S/floor-error-once" ] || { rm "$S/floor-error-once"; echo 'Unable to connect to the server' >&2; exit 1; }
     [ ! -e "$S/floor.json" ] || cat "$S/floor.json"
     ;;
   'get deployment control-postgres '*)
@@ -48,6 +62,35 @@ case "$args" in
     ;;
   'get nodes '*)
     cat "$S/nodes"
+    ;;
+  *deployment/control-api\ * | *deployment/workflow-recipes\ *)
+    # The two services that pre-gate-sync.sh stops: their replica count, and the
+    # count that a refused run noted, are files, so that they outlive one run.
+    service=control-api
+    [[ "$args" != *workflow-recipes* ]] || service=workflow-recipes
+    if [ -e "$S/no-services" ]; then
+      [[ "$args" != *--ignore-not-found* ]] || exit 0
+      echo 'Error from server (NotFound): deployments.apps not found' >&2
+      exit 1
+    fi
+    case "$args" in
+      *'{.spec.replicas}|'*)
+        printf '%s|' "$(cat "$S/replicas-$service")"
+        [ ! -e "$S/held-$service" ] || cat "$S/held-$service"
+        ;;
+      *'{.spec.replicas}'*) cat "$S/replicas-$service" ;;
+      scale\ *) printf '%s\n' "${args##*--replicas=}" >"$S/replicas-$service" ;;
+      annotate\ *held-replicas-*) rm -f "$S/held-$service" ;;
+      annotate\ *held-replicas=*)
+        [ ! -e "$S/annotate-error" ] || { echo 'Error from server (Forbidden): forbidden' >&2; exit 1; }
+        value="${args#*held-replicas=}"
+        printf '%s' "${value%% *}" >"$S/held-$service"
+        ;;
+    esac
+    ;;
+  'get deployment host-context-controller '*'-o json')
+    printf '{"spec":{"template":{"spec":{"containers":[{"env":[{"name":"%s","value":"signed-assertion-v1"}]}]}}}}\n' \
+      CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL
     ;;
   exec\ *)
     sql="$(cat)"
@@ -130,6 +173,7 @@ cat >"$BIN/docker" <<'STUB'
 set -euo pipefail
 S="${FLOOR_STATE:?}"
 printf 'docker[%s] %s\n' "${DOCKER_HOST:-host}" "$*" >>"$S/calls.log"
+signal_at "docker $*"
 ref="${!#}"
 file="$S/daemon/$(printf '%s' "$ref" | tr '/:' '__')"
 [ -e "$file" ] || { echo "Error: No such image: $ref" >&2; exit 1; }
@@ -140,6 +184,7 @@ cat >"$BIN/minikube" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'minikube %s\n' "$*" >>"${FLOOR_STATE:?}/calls.log"
+[ ! -e "$FLOOR_STATE/no-daemon" ] || { echo '# this profile has no daemon to offer'; exit 0; }
 echo 'export DOCKER_HOST="minikube-daemon"'
 STUB
 chmod +x "$BIN"/*
@@ -267,6 +312,12 @@ cell() {
           expect target_unreadable 3 "$name"
           no_write "$name"
           no_label_read "$name"
+        elif [ "$record" = record ] && [ "$floor/$db" = none/partial ]; then
+          expect floor_not_recorded 3 "$name"
+          no_write "$name"
+          grep -q 'the schema is incomplete, so there is nothing to record yet' "$TMP/stderr" \
+            || fail "$name does not say why nothing was recorded"
+          ! grep -q 'could not write' "$TMP/stderr" || fail "$name blames the ConfigMap"
         else
           expect "$1" "$2" "$name"
           no_write "$name"
@@ -294,6 +345,19 @@ for db in not_deployed empty absent present partial unreadable; do
   cell unreadable "$db" target_unreadable 3 target_unreadable 3
 done
 pass "every floor, database and pin combination gives its reason and exit code"
+
+# Every state between "none of it" and "all of it" has a part of the schema: the
+# plans table, the journal table, and the row of the migration that made them.
+for found in 't|f|f' 'f|t|f' 'f|f|t' 't|t|f' 't|f|t' 'f|t|t'; do
+  reset_state; database present
+  printf '%s|t\n' "${found%|*}" >"$STATE/tables"
+  printf '%s\n' "${found##*|}" >"$STATE/row"
+  guard_old
+  expect release_below_floor 3 "an old release on a schema with $found"
+  guard_new
+  expect floor_missing 0 "a capable release on a schema with $found"
+done
+pass "a_part_of_the_schema_is_never_read_as_none"
 
 reset_state; database present
 guard_new
@@ -350,6 +414,15 @@ guard "$TMP/no-tooling-file" --image control-api=example/control-api:new
 expect release_below_floor 3 "a missing tooling file has no capability"
 guard "$TMP/broken-tooling" --image control-api=example/control-api:new
 expect pin_unreadable 3 "a tooling file that does not parse"
+# A capability counts by its whole name.
+mkdir -p "$TMP/similar-tooling"
+printf '{"capabilities": ["identity-foundation-draft"]}\n' \
+  >"$TMP/similar-tooling/control-api-release-capabilities.json"
+publish registry example/control-api:similar 'no-identity-foundation,identity-foundation-draft'
+guard "$CAPABLE_TOOLING" --image control-api=example/control-api:similar
+expect release_below_floor 3 "an image with a similar capability"
+guard "$TMP/similar-tooling" --image control-api=example/control-api:new
+expect release_below_floor 3 "tooling with a similar capability"
 pass "the pins are capable only when the image and the tooling are"
 
 # Without a floor only the schema capability decides. Any other one, here the
@@ -366,13 +439,23 @@ for db in not_deployed empty absent present partial unreadable; do
   expect "$without" "$without_rc" "database=$db with runtime-role-login only"
 done
 [ "$without" = target_unreadable ] || fail "the comparison ran without a refusal"
-reset_state; database absent; write_floor control-api:runtime-role-login
-publish registry example/control-api:other runtime-role-login
-guard "$OTHER_TOOLING" --image control-api=example/control-api:other
-expect eligible 0 "a floor that names runtime-role-login"
-guard_old
-expect release_below_floor 3 "a floor that names runtime-role-login, older image"
 pass "a capability that no floor names changes no answer"
+
+# The floor names the schema as well, so that it decides without the database.
+BOTH_TOOLING="$TMP/both-tooling"
+mkdir -p "$BOTH_TOOLING"
+printf '{"capabilities": ["identity-foundation", "runtime-role-login"]}\n' \
+  >"$BOTH_TOOLING/control-api-release-capabilities.json"
+reset_state; database absent
+write_floor control-api:identity-foundation,control-api:runtime-role-login
+publish registry example/control-api:both identity-foundation,runtime-role-login
+guard "$BOTH_TOOLING" --image control-api=example/control-api:both
+expect eligible 0 "a floor that names runtime-role-login"
+guard "$BOTH_TOOLING" --image control-api=example/control-api:new
+expect release_below_floor 3 "a floor that names runtime-role-login, image without it"
+guard "$CAPABLE_TOOLING" --image control-api=example/control-api:both
+expect release_below_floor 3 "a floor that names runtime-role-login, tooling without it"
+pass "a floor that names runtime-role-login refuses a release without it"
 
 reset_state; database absent; write_floor control-api:identity-foundation
 guard_old
@@ -426,14 +509,14 @@ ruby -rjson -e '
 grep -q '^floor-written replace' "$STATE/calls.log" || fail "an existing ConfigMap was not replaced"
 pass "recording_keeps_unrelated_keys"
 
-# Nothing was unreadable here: the floor and the database were read, and the
-# write is what failed. The release itself is not refused.
+# Nothing was unreadable here, and the schema is complete: only the write failed.
+# So it has a code of its own, next to target_unreadable and floor_not_recorded.
 for existing in none unrelated; do
   reset_state; database present; : >"$STATE/floor-write-error"
   [ "$existing" = none ] \
     || printf '{"kind":"ConfigMap","data":{"deploymentId":"d-1"}}\n' >"$STATE/floor.json"
   guard_new --record-floor
-  expect floor_not_recorded 3 "a floor that cannot be written ($existing ConfigMap)"
+  expect floor_write_failed 3 "a floor that cannot be written ($existing ConfigMap)"
   no_write "a floor that cannot be written ($existing ConfigMap)"
   grep -q 'could not write ConfigMap control-plane/control-api-release-floor' "$TMP/stderr" \
     || fail "the failed write does not name the ConfigMap"
@@ -443,6 +526,69 @@ done
 guard_new
 expect floor_missing 0 "a plain check when the floor cannot be written"
 pass "a_floor_that_cannot_be_written_has_its_own_code"
+
+# A floor that names other services only says nothing about control-api yet: the
+# database decides, as before the first record. The other entries count as ever.
+for others in gfs-controller:identity-canonical \
+  'gfs-controller:identity-canonical,old-control-api:identity-foundation'; do
+  name="a floor without control-api ($others)"
+  other_pins=(--image gfs-controller=example/gfs:new --image old-control-api=example/control-api:new)
+  reset_state; write_floor "$others"
+  publish registry example/gfs:new identity-canonical
+  publish registry example/gfs:old
+
+  database present
+  guard_old "${other_pins[@]}"
+  expect release_below_floor 3 "$name, an old release on the new schema"
+  guard_new "${other_pins[@]}"
+  expect floor_missing 0 "$name, a capable release"
+  no_write "$name"
+  database partial
+  guard_old "${other_pins[@]}"
+  expect release_below_floor 3 "$name, an old release on a part of the schema"
+  database unreadable
+  guard_old "${other_pins[@]}"
+  expect target_unreadable 3 "$name, an old release and an unreadable database"
+  guard_new "${other_pins[@]}"
+  expect eligible 0 "$name, a capable release and an unreadable database"
+  database absent
+  guard_old "${other_pins[@]}"
+  expect floor_not_crossed 0 "$name, an old release without the schema"
+  guard_old "${other_pins[@]/example\/gfs:new/example/gfs:old}"
+  expect release_below_floor 3 "$name, another service that lacks its entry"
+  guard_old
+  expect pin_missing 3 "$name, another service without a pin"
+
+  # The first record adds the entry and keeps the others.
+  database present
+  guard_new "${other_pins[@]}" --record-floor
+  expect floor_recorded 0 "$name, the first record"
+  [ "$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["data"]["requiredCapabilities"]' "$STATE/floor.json")" \
+    = "$others,control-api:identity-foundation" ] || fail "$name: the first record lost an entry"
+  database absent
+  guard_old "${other_pins[@]}"
+  expect release_below_floor 3 "$name, after the first record"
+done
+pass "a_floor_without_control_api_does_not_let_an_old_control_api_through"
+
+# An entry for control-api with only another capability does not name the schema
+# either.
+EARLIER_TOOLING="$TMP/earlier-scripts"
+cp -R "$OLD_TOOLING" "$EARLIER_TOOLING"
+reset_state; database present; write_floor control-api:earlier
+publish registry example/control-api:old earlier
+publish registry example/control-api:new earlier,identity-foundation
+printf '{"capabilities": ["earlier"]}\n' >"$EARLIER_TOOLING/control-api-release-capabilities.json"
+guard "$EARLIER_TOOLING" --image control-api=example/control-api:old
+expect release_below_floor 3 "a floor with another capability of control-api, an old release on the new schema"
+printf '{"capabilities": ["earlier", "identity-foundation"]}\n' >"$EARLIER_TOOLING/control-api-release-capabilities.json"
+guard "$EARLIER_TOOLING" --image control-api=example/control-api:new
+expect floor_missing 0 "a floor with another capability of control-api, a capable release"
+guard "$EARLIER_TOOLING" --image control-api=example/control-api:new --record-floor
+expect floor_recorded 0 "a floor with another capability of control-api, the first record of the schema"
+grep -q '"requiredCapabilities":"control-api:earlier,control-api:identity-foundation"' "$STATE/floor.json" \
+  || fail "the first record of the schema did not add its entry"
+pass "a_floor_that_does_not_name_the_schema_leaves_the_decision_to_the_database"
 
 usage_case() {
   RC=0
@@ -484,6 +630,14 @@ guard "$CAPABLE_TOOLING" --label-source docker --image control-api=clerum/contro
 expect eligible 0 "multi-node profile"
 grep -q '^docker\[host\] image inspect' "$STATE/calls.log" || fail "multi-node did not use the host daemon"
 ! grep -q '^minikube' "$STATE/calls.log" || fail "multi-node used docker-env"
+# An answer without a daemon would leave the host's one selected, whose image of
+# the same name says nothing about the profile.
+printf 'node/one\n' >"$STATE/nodes"
+: >"$STATE/calls.log"
+: >"$STATE/no-daemon"
+guard "$CAPABLE_TOOLING" --label-source docker --image control-api=clerum/control-api:test
+expect pin_unreadable 3 "a profile whose daemon is not known"
+! grep -q '^docker' "$STATE/calls.log" || fail "the host daemon was read for a one-node profile"
 pass "minikube_local_image_uses_docker"
 
 # ---- run-control-api-db-migration.sh ----
@@ -591,11 +745,24 @@ grep -q 'MANIFEST_UNKNOWN: example/control-api:unpublished' "$TMP/stderr" \
   || fail "the registry's own error is not shown"
 reset_state; database absent; : >"$STATE/schema-on-job"; : >"$STATE/floor-write-error"
 render example/control-api:new
-unrecorded floor_not_recorded
+unrecorded floor_write_failed
 rm "$STATE/floor-write-error"
 migrate "$CAPABLE_TOOLING"
 [ "$RC" = 0 ] && grep -q '^floor-written create' "$STATE/calls.log" \
   || fail "the next run did not record the floor"
+
+# The Job leaves only a part of the schema.
+reset_state; database partial
+render example/control-api:new
+migrate "$CAPABLE_TOOLING"
+grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
+[ "$RC" != 0 ] || fail "a migration that left the schema incomplete ended as a success"
+grep -q 'the migration Job completed, but the schema is incomplete' "$TMP/stderr" \
+  || fail "the incomplete schema is not explained"
+! grep -q 'refused this release' "$TMP/stderr" || fail "the release is blamed for an incomplete schema"
+! grep -q 'the migration is applied and verified' "$TMP/stderr" \
+  || fail "an incomplete schema is reported as an applied migration"
+no_write "a migration that left the schema incomplete"
 pass "a_verified_migration_never_ends_quietly_without_its_floor"
 
 reset_state; database absent; : >"$STATE/job-fails"
@@ -1015,6 +1182,477 @@ for path in full-setup deploy-all; do
     || fail "$path apply continues over an unready database without a warning"
 done
 pass "a_damaged_floor_stops_an_apply_and_an_unready_target_does_not"
+
+# A floor that is in order is not to be deleted: that would lose what it records.
+keeps_a_good_floor() { # <name>
+  [ "$RC" != 0 ] || fail "$1 continued"
+  applies_nothing "$1"
+  grep -q 'ERROR: the release floor is recorded and in order, but' "$TMP/stderr" || fail "$1 does not say what is wrong"
+  ! grep -q 'delete configmap' "$TMP/stderr" || fail "$1 offers to delete a floor that is in order"
+}
+for path in full-setup deploy-all; do
+  schema_without_floor; write_floor control-api:identity-foundation; : >"$STATE/floor-error-once"
+  apply_path "$path" local
+  keeps_a_good_floor "$path apply over a floor that could not be read at first"
+done
+# The database decides under a floor of another service, and cannot be read.
+for path in full-setup deploy-all reset-full-setup reset-make; do
+  schema_without_floor; : >"$STATE/rollout-error"
+  write_floor workflow-recipes:identity-canonical
+  publish daemon example/control-api:old
+  publish daemon example/workflow-recipes:new identity-canonical
+  render example/control-api:old with-others
+  case "$path" in
+    reset-*) reset_path "${path#reset-}" false ;;
+    *) apply_path "$path" local ;;
+  esac
+  keeps_a_good_floor "$path under a floor of another service, with an unreadable database"
+  ! storage_reset || fail "$path wiped the database"
+done
+pass "a_floor_that_is_in_order_is_never_offered_for_deletion"
+
+# ---- full-setup.sh: the check before the CRDs ----
+
+# From the identity checks of the cluster to the CRDs, run as written.
+FULL_SETUP_CRDS="$TMP/full-setup-crds.sh"
+{
+  echo 'set -euo pipefail'
+  echo 'log() { :; }; ok() { :; }; step_header() { :; }; err() { printf "%s\n" "$*" >&2; }'
+  echo 't2_profile_status() { :; }; t2_context_check() { :; }; t2_profile_context_identity_check() { :; }'
+  echo 'guard_interrupted_writer_recovery() { echo writer-recovery-fence >>"$FLOOR_STATE/calls.log"; }'
+  sed -n '/^t2_profile_status$/,/^ok "All CRDs installed"/p' "$ROOT/scripts/minikube/full-setup.sh"
+} >"$FULL_SETUP_CRDS"
+grep -q 'clerum-crds/crds/' "$FULL_SETUP_CRDS" || fail "the CRD block of full-setup.sh was not found"
+
+# setup_crds <local|ghcr> <reset true|false> <skip build true|false>; sets RC.
+setup_crds() {
+  RC=0
+  : >"$STATE/calls.log"
+  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" PROFILE=test-context PROJECT_DIR="$REPO" \
+    SCRIPT_DIR="$REPO/scripts/minikube" IMAGE_SOURCE="$1" RESET_DB="$2" SKIP_BUILD="$3" TOTAL_STEPS=9 \
+    KC='kubectl --context=test-context' ACTIVE_MINIKUBE_RENDER_DIR="$TMP/overlay" \
+    ACTIVE_MINIKUBE_KUSTOMIZE_DIR="$TMP/overlay" \
+    "$BASH" "$FULL_SETUP_CRDS" >"$TMP/stderr" 2>&1 || RC=$?
+}
+crds_applied() { grep -q '^kubectl apply -f .*/crds/' "$STATE/calls.log"; }
+capable_tooling_in_repo() { cp "$CAPABLE_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"; }
+old_tooling_in_repo() { cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"; }
+
+# The profile runs the newer image; the checkout is older.
+for mode in 'local false' 'ghcr false' 'ghcr true'; do
+  name="full-setup ($mode) of an older checkout"
+  reset_state; database present; write_floor control-api:identity-foundation
+  publish daemon example/control-api:new identity-foundation
+  render example/control-api:new
+  [ "$mode" = 'local false' ] || render example/control-api:old
+  # shellcheck disable=SC2086
+  for reset in false true; do
+    setup_crds ${mode% *} "$reset" "${mode#* }"
+    [ "$RC" != 0 ] || fail "$name, reset=$reset, was accepted"
+    grep -q 'release_below_floor' "$TMP/stderr" || fail "$name, reset=$reset, does not name the refusal"
+    ! grep -q '^writer-recovery-fence' "$STATE/calls.log" || fail "$name, reset=$reset, fenced the writers"
+    applies_nothing "$name, reset=$reset,"
+  done
+done
+# Without a build the image that is there runs, so its label counts too.
+reset_state; database present; write_floor control-api:identity-foundation
+publish daemon example/control-api:old
+render example/control-api:old
+capable_tooling_in_repo
+setup_crds local false true
+old_tooling_in_repo
+[ "$RC" != 0 ] && ! crds_applied || fail "full-setup --skip-build does not look at the image it is going to run"
+pass "full_setup_refuses_an_older_release_before_the_crds"
+
+# Everything else goes on: no database yet, a newer checkout, a database that is
+# wiped anyway, and a cluster that this setup may be about to repair.
+for db in not_deployed absent; do
+  reset_state; database "$db"; render example/control-api:old
+  setup_crds local true false
+  [ "$RC" = 0 ] && crds_applied || fail "full-setup stops on a profile whose database is $db"
+  setup_crds local false false
+  [ "$RC" = 0 ] && crds_applied || fail "full-setup, keeping the database, stops when it is $db"
+  no_label_read "full-setup on a profile whose database is $db"
+done
+reset_state; database present; write_floor control-api:identity-foundation
+render example/control-api:unbuilt
+capable_tooling_in_repo
+setup_crds local false false
+old_tooling_in_repo
+[ "$RC" = 0 ] && crds_applied || fail "full-setup refuses a capable checkout before its first build"
+check_line="$(line_of '^kubectl get configmap control-api-release-floor')"
+detect_line="$(line_of '^detect-api-ip')"
+apply_line="$(line_of '^kubectl apply -f')"
+[ -n "$detect_line" ] && [ "$detect_line" -lt "$check_line" ] && [ "$check_line" -lt "$apply_line" ] \
+  || fail "full-setup does not check between its generated patches and its first apply"
+schema_without_floor
+setup_crds local true false
+[ "$RC" = 0 ] && crds_applied || fail "full-setup counts the schema that its reset removes"
+schema_without_floor; : >"$STATE/rollout-error"
+setup_crds local false false
+[ "$RC" = 0 ] && crds_applied || fail "full-setup is blocked by an unready database"
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "full-setup goes on unchecked without a warning"
+pass "full_setup_goes_on_without_a_database_and_with_a_newer_checkout"
+
+# ---- pre-gate-sync: a check before it changes anything, one after its build ----
+
+# The cluster part of pre-gate-sync.sh, run as written in the copy of the
+# repository, with its real fences and its real EXIT trap. What has nothing to do
+# with the release floor is replaced by recorders. A build puts what $STATE/built
+# says into the profile's daemon, under the tag the services already use.
+PRE_GATE="$REPO/scripts/minikube/pre-gate-sync.sh"
+: >"$REPO/deploy/scripts/provision-control-api-runtime-roles.sh"
+: >"$REPO/scripts/minikube/rpc-proxy-edge-rollout-gate.sh"
+PRE_GATE_RUN="$TMP/pre-gate-run.sh"
+{
+  cat <<'DRIVER'
+set -- --gate manual --skip-port-forwards
+export PRE_GATE_SYNC_CONFIG_ONLY=true MINIKUBE_PROFILE=test-context IMAGE_SOURCE=local
+source "$PRE_GATE" >/dev/null
+record() { printf '%s\n' "$*" >>"$FLOOR_STATE/calls.log"; }
+for replaced in preflight_host_lifecycle_probe run_if_changed ensure_artifact \
+  assert_no_legacy_prompt_bridge_grants ensure_evenfire_registry incremental_restart_targets \
+  assert_workflow_gateway_prompt_bridge_finalization_route assert_hcc_gateway_np08_routes \
+  rollout_namespace_deployments incremental_verify_gfs_if_required rollout_restart_with_retry \
+  persist_state has_changed; do
+  eval "$replaced() { :; }"
+done
+has_changed() { return 1; }
+cluster_marker_matches() { [ -e "$FLOOR_STATE/marker-matches" ]; }
+persist_cluster_marker() { record marker-stamped; }
+pre_gate_marker_cluster_fingerprint() { echo fingerprint; }
+pre_gate_marker_infra_fingerprint() { echo fingerprint; }
+incremental_plan() {
+  record "plan forced=$FORCE_CLUSTER_SYNC"
+  INCREMENTAL_TARGETS=('control-api|control-plane|control-api')
+  INCREMENTAL_FULL_DEPLOYMENT=true
+}
+incremental_build_images() {
+  record build
+  [ ! -e "$FLOOR_STATE/build-fails" ] || return 1
+  cp "$FLOOR_STATE/built" "$FLOOR_STATE/daemon/clerum_control-api_test"
+  [ ! -e "$FLOOR_STATE/build-breaks-overlay" ] || rm "$FLOOR_STATE/render.yaml"
+}
+# The GFS step runs its probe inside control-api.
+provision_gfs_serving() {
+  record "gfs-provisioning control-api=$(cat "$FLOOR_STATE/replicas-control-api")"
+  [ "$(cat "$FLOOR_STATE/replicas-control-api")" != 0 ]
+}
+make() { record "make $*"; }
+PRE_GATE_RENDER_DIR="$OVERLAY"
+DRIVER
+  sed -n '/^log "Evaluating sync requirements/,$p' "$ROOT/scripts/minikube/pre-gate-sync.sh"
+} >"$PRE_GATE_RUN"
+
+# pre_gate <old|capable>: a run of a checkout with that tooling; sets RC. It has
+# a process group of its own, so that an interruption ends the run and not the test.
+OWN_GROUP='trap("INT", "DEFAULT"); Process.setpgid(0, 0); exec(*ARGV)'
+pre_gate() {
+  RC=0
+  : >"$STATE/calls.log"
+  rm -f "$STATE/job.json"
+  local tooling="$OLD_TOOLING"
+  [ "$1" = old ] || tooling="$CAPABLE_TOOLING"
+  cp "$tooling/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" TMPDIR="$TMP" PRE_GATE="$PRE_GATE" OVERLAY="$TMP/overlay" \
+    ruby -e "$OWN_GROUP" "$BASH" "$PRE_GATE_RUN" >"$TMP/stderr" 2>&1 </dev/null || RC=$?
+  cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+}
+# running <control-api> <workflow-recipes>: the replica counts now.
+running() {
+  [ "$(cat "$STATE/replicas-control-api") $(cat "$STATE/replicas-workflow-recipes")" = "$1 $2" ]
+}
+# profile <built capabilities>: a profile with both services running, and what
+# the next build makes of control-api.
+profile() {
+  reset_state; database present
+  render clerum/control-api:test
+  publish daemon clerum/control-api:test identity-foundation
+  image_config "${1:-}" >"$STATE/built"
+  echo 1 >"$STATE/replicas-control-api"
+  echo 2 >"$STATE/replicas-workflow-recipes"
+}
+
+# An older checkout is refused by its deploy tooling. The image on the profile
+# still is the newer one, so its label must neither be asked nor believed.
+for floor in recorded none; do
+  name="pre-gate-sync of an older checkout, floor $floor"
+  profile
+  [ "$floor" = none ] || write_floor 'control-api:identity-foundation,workflow-recipes:identity-canonical'
+  render clerum/control-api:test with-others
+  pre_gate old
+  [ "$RC" != 0 ] || fail "$name was accepted"
+  grep -q 'release_below_floor' "$TMP/stderr" || fail "$name does not name the refusal"
+  grep -q 'the deploy tooling in .* lacks identity-foundation' "$TMP/stderr" || fail "$name does not say what lacks"
+  ! grep -Eq 'image .* lacks' "$TMP/stderr" || fail "$name judges an image that is not built yet"
+  no_label_read "$name"
+  ! grep -Eq '^(make|build|kubectl scale)' "$STATE/calls.log" || fail "$name changed something before refusing"
+  applies_nothing "$name"
+  running 1 2 || fail "$name stopped a service"
+  ! grep -q 'STOPPED' "$TMP/stderr" || fail "$name says that something is stopped"
+done
+pass "pre_gate_sync_refuses_an_older_checkout_before_it_changes_anything"
+
+# A capable checkout, or a profile without the schema, goes on.
+profile identity-foundation; write_floor control-api:identity-foundation
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 || fail "pre-gate-sync refused a capable checkout"
+check_line="$(line_of '^kubectl get configmap control-api-release-floor')"
+crds_line="$(line_of '^make minikube-deploy-crds')"
+[ -n "$check_line" ] && [ -n "$crds_line" ] && [ "$check_line" -lt "$crds_line" ] \
+  || fail "pre-gate-sync applies the CRDs before the check"
+for db in absent not_deployed; do
+  profile; database "$db"
+  pre_gate old
+  [ "$RC" = 0 ] && running 1 2 || fail "pre-gate-sync refused a profile whose database is $db"
+done
+pass "pre_gate_sync_goes_on_with_a_capable_checkout_and_without_the_schema"
+
+# The image that was built decides. If it is refused, neither service may start
+# with it, and the output says so last.
+refused_after_the_build() { # <name>
+  [ "$RC" != 0 ] || fail "$1 was accepted"
+  grep -q '^build$' "$STATE/calls.log" || fail "$1 stopped before its build"
+  running 0 0 || fail "$1 started a service again"
+  ! grep -Eq '^(job-created|marker-stamped|gfs-provisioning)' "$STATE/calls.log" || fail "$1 went on after the refusal"
+  tail -8 "$TMP/stderr" >"$TMP/last-lines"
+  grep -q 'control-api and workflow-recipes are STOPPED' "$TMP/last-lines" || fail "$1 does not say last what is stopped"
+  grep -q 'release floor check did not accept' "$TMP/last-lines" || fail "$1 does not say why"
+  grep -q 'make minikube-pre-gate-sync' "$TMP/last-lines" || fail "$1 does not say what to do"
+}
+profile; write_floor control-api:identity-foundation
+pre_gate capable
+refused_after_the_build "a build without the capability"
+grep -q 'image clerum/control-api:test lacks identity-foundation' "$TMP/stderr" \
+  || fail "the second check does not read the image that was built"
+
+# The next run may be of the commit that the marker describes, which alone would
+# mean that there is nothing to do.
+: >"$STATE/marker-matches"
+image_config identity-foundation >"$STATE/built"
+: >"$STATE/build-fails"
+pre_gate capable
+[ "$RC" != 0 ] && running 0 0 || fail "a run that failed before its check started the refused image"
+echo 1 >"$STATE/replicas-control-api" # started by hand
+pre_gate capable
+[ "$RC" != 0 ] && running 0 0 || fail "a run that failed before its check started the refused workflow-recipes"
+rm "$STATE/build-fails"
+pre_gate capable
+[ "$RC" = 0 ] || fail "a good run after a refused one failed"
+grep -q '^plan forced=true' "$STATE/calls.log" || fail "a good run after a refused one builds nothing"
+running 1 2 || fail "a good run after a refused one does not start both services again"
+[ ! -e "$STATE/held-control-api" ] && [ ! -e "$STATE/held-workflow-recipes" ] \
+  || fail "a good run leaves the note of the refused one"
+pre_gate capable
+! grep -q '^plan' "$STATE/calls.log" || fail "a run after the good one is forced again"
+
+# A service that was at 0 before the refused run stays there.
+profile; write_floor control-api:identity-foundation
+echo 0 >"$STATE/replicas-workflow-recipes"
+pre_gate capable
+[ "$RC" != 0 ] && running 0 0 || fail "expected a refusal"
+image_config identity-foundation >"$STATE/built"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 0 || fail "a good run started a service that somebody had stopped"
+
+# When the counts cannot be noted, the output says how to do it by hand.
+profile; write_floor control-api:identity-foundation
+: >"$STATE/annotate-error"
+pre_gate capable
+refused_after_the_build "a refusal that cannot be noted"
+grep -q 'kubectl --context=test-context -n control-plane annotate deployment/workflow-recipes clerum.io/pre-gate-held-replicas=2' \
+  "$TMP/stderr" || fail "no command to note a count that could not be noted"
+
+# Any other failure starts both again.
+profile identity-foundation; write_floor control-api:identity-foundation; : >"$STATE/job-fails"
+pre_gate capable
+[ "$RC" != 0 ] && running 1 2 || fail "a failed migration left a service stopped"
+! grep -q 'STOPPED' "$TMP/stderr" || fail "a failed migration says that something is stopped"
+pass "a_build_that_is_refused_is_not_started_and_a_later_good_run_starts_both"
+
+# Before the build an unready database may be the one this run repairs. After
+# it, with the services already stopped, nobody knows whether the build may run.
+profile; : >"$STATE/query-error"
+pre_gate old
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" && grep -q '^build$' "$STATE/calls.log" \
+  || fail "an unready database stops pre-gate-sync before the build"
+refused_after_the_build "a build for a database that cannot be read"
+grep -q 'ERROR.*the control database could not be read' "$TMP/stderr" \
+  || fail "the second check does not say that the database could not be read"
+# The same with a floor that cannot be read: a warning before the build, a stop after it.
+profile identity-foundation; : >"$STATE/floor-error"
+pre_gate capable
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "a floor that cannot be read stops pre-gate-sync before the build"
+refused_after_the_build "a build under a floor that cannot be read"
+pass "pre_gate_sync_starts_nothing_while_the_database_is_unreadable"
+
+# A run can also end between its build and the answer of the check. Nobody has
+# judged the images then, so nothing may start with them either, and the output
+# must not call it a refusal.
+unchecked_after_the_build() { # <name>
+  [ "$RC" != 0 ] || fail "$1 ended as a success"
+  grep -q '^build$' "$STATE/calls.log" || fail "$1 stopped before its build"
+  running 0 0 || fail "$1 started images that no check has accepted"
+  ! grep -Eq '^(job-created|marker-stamped|gfs-provisioning)' "$STATE/calls.log" || fail "$1 went on"
+  tail -4 "$TMP/stderr" >"$TMP/last-lines"
+  grep -q 'control-api and workflow-recipes are STOPPED' "$TMP/last-lines" || fail "$1 does not say last what is stopped"
+  grep -q 'ended before the release floor check had judged the images' "$TMP/last-lines" || fail "$1 does not say why"
+  ! grep -q 'did not accept' "$TMP/stderr" || fail "$1 calls it a refusal"
+  grep -q 'make minikube-pre-gate-sync' "$TMP/last-lines" || fail "$1 does not say what to do"
+}
+profile; : >"$STATE/rollout-error"
+pre_gate old
+grep -q 'WARNING.*target_unreadable' "$TMP/stderr" || fail "an unready control-postgres stops pre-gate-sync before the build"
+unchecked_after_the_build "a build before control-postgres is ready"
+# The database comes back, and this older checkout is not started on it.
+rm "$STATE/rollout-error"
+pre_gate old
+[ "$RC" != 0 ] && running 0 0 || fail "an older checkout was started once the database was back"
+image_config identity-foundation >"$STATE/built"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 || fail "a good run does not start what an unchecked run stopped"
+
+profile; write_floor control-api:identity-foundation; echo INT docker >"$STATE/signal-at"
+pre_gate capable
+[ ! -e "$STATE/signal-at" ] || fail "the second check was not interrupted"
+unchecked_after_the_build "an interruption during the second check"
+image_config identity-foundation >"$STATE/built"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 || fail "a good run does not start what an interrupted run stopped"
+
+# A check that fails before it has an answer has not refused anything.
+profile identity-foundation; : >"$STATE/build-breaks-overlay"
+pre_gate capable
+unchecked_after_the_build "an overlay that cannot be rendered for the second check"
+
+# On a new profile there is no service that could be stopped.
+profile; : >"$STATE/rollout-error"; : >"$STATE/no-services"
+pre_gate old
+[ "$RC" != 0 ] && ! grep -q 'STOPPED' "$TMP/stderr" || fail "a service that does not exist is reported as stopped"
+pass "a_build_that_no_check_has_judged_is_not_started"
+
+# The counts are noted before anything is stopped, so a run that is killed leaves
+# them, and the next good run starts both.
+no_notes() { [ ! -e "$STATE/held-control-api" ] && [ ! -e "$STATE/held-workflow-recipes" ]; }
+profile identity-foundation; write_floor control-api:identity-foundation; echo KILL docker >"$STATE/signal-at"
+pre_gate capable
+[ "$RC" = 137 ] && running 0 0 || fail "expected a run that is killed with both services stopped"
+pre_gate capable
+[ "$RC" = 0 ] && running 1 2 && no_notes || fail "a good run does not start what a killed run stopped"
+first_scale="$(line_of '^kubectl scale ')"
+for service in control-api workflow-recipes; do
+  noted="$(line_of "^kubectl annotate deployment/$service .*held-replicas=")"
+  [ -n "$noted" ] && [ "$noted" -lt "$first_scale" ] || fail "the count of $service is noted after the first scale-down"
+done
+
+# An interruption before a service is stopped leaves it running and leaves no note,
+# which could start it later against somebody's will.
+for call in annotate\ deployment/{control-api,workflow-recipes} scale\ deployment/{control-api,workflow-recipes}; do
+  profile identity-foundation; echo "INT $call" >"$STATE/signal-at"
+  pre_gate capable
+  [ "$RC" != 0 ] && [ ! -e "$STATE/signal-at" ] || fail "an interruption at '$call' did not end the run"
+  ! grep -q '^build$' "$STATE/calls.log" || fail "an interruption at '$call' came after the build"
+  running 1 2 && no_notes || fail "an interruption at '$call' leaves a stopped service or a note"
+done
+
+# A service at 0 on purpose does not make the run one that follows a stopped one: a
+# failed build still starts the other service again.
+profile identity-foundation; echo 0 >"$STATE/replicas-workflow-recipes"; : >"$STATE/build-fails"
+pre_gate capable
+[ "$RC" != 0 ] && running 1 0 && no_notes || fail "a failed build leaves control-api stopped beside a service at 0"
+pass "the_counts_are_noted_before_a_service_is_stopped"
+
+# ---- make minikube-deploy-service SVC=control-api ----
+
+# The recipe as written, with a build that puts what $STATE/built says into the
+# profile's daemon, under the tag the Deployment uses.
+cat >"$REPO/scripts/minikube/build-images.sh" <<'STUB'
+#!/usr/bin/env bash
+printf 'build %s\n' "$*" >>"$FLOOR_STATE/calls.log"
+cp "$FLOOR_STATE/built" "$FLOOR_STATE/daemon/clerum_control-api_test"
+STUB
+chmod 755 "$REPO/scripts/minikube/build-images.sh"
+# deploy_service <old|capable tooling> [service] [make option]; sets RC.
+deploy_service() {
+  RC=0
+  : >"$STATE/calls.log"
+  local tooling="$OLD_TOOLING"
+  [ "$1" = old ] || tooling="$CAPABLE_TOOLING"
+  cp "$tooling/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+  FLOOR_STATE="$STATE" PATH="$BIN:$PATH" make ${3:+"$3"} -C "$REPO" MAKE=: MINIKUBE_PROFILE=test-context \
+    SVC="${2:-control-api}" NS=control-plane minikube-deploy-service-body >"$TMP/stderr" 2>&1 || RC=$?
+  cp "$OLD_TOOLING/control-api-release-capabilities.json" "$REPO/deploy/scripts/"
+}
+restarted() { grep -q '^kubectl .*rollout restart deployment/control-api' "$STATE/calls.log"; }
+
+for floor in recorded none; do
+  profile
+  [ "$floor" = none ] || write_floor control-api:identity-foundation
+  deploy_service old
+  [ "$RC" != 0 ] && grep -q 'release_below_floor' "$TMP/stderr" \
+    || fail "deploy-service accepted an older checkout, floor $floor"
+  ! grep -q '^build' "$STATE/calls.log" && ! restarted \
+    || fail "deploy-service of an older checkout changed something, floor $floor"
+done
+
+profile; write_floor control-api:identity-foundation
+deploy_service capable
+[ "$RC" != 0 ] && grep -q 'image clerum/control-api:test lacks identity-foundation' "$TMP/stderr" \
+  || fail "deploy-service does not judge the image that it built"
+! restarted || fail "deploy-service started an image that was refused"
+grep -q 'a new control-api pod would start the image that was just built and not accepted' "$TMP/stderr" \
+  || fail "deploy-service does not say that the refused image is on the profile"
+
+for unusable in query-error floor-error; do
+  profile; : >"$STATE/$unusable"
+  deploy_service old
+  [ "$RC" != 0 ] && ! grep -q '^build' "$STATE/calls.log" && ! restarted \
+    || fail "deploy-service went on without an answer ($unusable)"
+  grep -q 'ERROR.*could not be read.* Stopping before the restart' "$TMP/stderr" \
+    || fail "deploy-service does not say why it stopped ($unusable)"
+done
+
+profile identity-foundation; write_floor control-api:identity-foundation
+deploy_service capable
+[ "$RC" = 0 ] && restarted || fail "deploy-service refused a capable checkout"
+profile; database absent
+deploy_service old
+[ "$RC" = 0 ] && restarted || fail "deploy-service refused a profile without the schema"
+profile; write_floor control-api:identity-foundation
+deploy_service old control-ui
+[ "$RC" = 0 ] && ! grep -q 'control-api-release-floor' "$STATE/calls.log" \
+  || fail "deploy-service asks the control-api floor for another service"
+pass "deploy_service_checks_control_api_before_its_build_and_before_its_restart"
+
+# make -n runs a recipe line all the same when the line names $(MAKE), so the
+# check must not share a line with one.
+profile; write_floor control-api:identity-foundation
+deploy_service old control-api -n
+[ "$RC" = 0 ] && [ ! -s "$STATE/calls.log" ] \
+  || fail "a dry run of deploy-service ran something: $(cat "$STATE/calls.log")"
+grep -q 'preflight-release-floor.sh' "$TMP/stderr" || fail "a dry run of deploy-service does not show the check"
+pass "a_dry_run_of_deploy_service_runs_nothing"
+
+# ---- what docs/deploy/production.md says to apply without the check ----
+
+# A database that does not start is repaired with an apply of its own. The label
+# in the guide has to select all of control-postgres and nothing else.
+label="$(sed -n 's/^ *kubectl .* apply -k <your-overlay> -l \([^ ]*\)$/\1/p' "$ROOT/docs/deploy/production.md")"
+[ -n "$label" ] || fail "the guide no longer applies control-postgres alone"
+selected="$(ruby -ryaml -e '
+  key, value = ARGV.shift.split("=")
+  ARGV.sort.each do |file|
+    YAML.load_stream(File.read(file)) do |doc|
+      labels = doc.is_a?(Hash) ? doc.dig("metadata", "labels") : nil
+      next unless labels.is_a?(Hash) && labels[key] == value
+      puts "#{doc["kind"]}/#{doc.dig("metadata", "name")}"
+    end
+  end
+' "$label" $(find "$ROOT/deploy/base" -name '*.yaml'))"
+[ "$selected" = "PersistentVolumeClaim/control-postgres-data
+Deployment/control-postgres
+Service/control-postgres" ] || fail "'-l $label' in the guide selects: $selected"
+pass "the_guide_repairs_control_postgres_without_the_rest_of_the_release"
 
 # ---- how long the migration script lets the guard wait for the database ----
 

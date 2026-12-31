@@ -11,8 +11,9 @@
 # Prints exactly one reason code on stdout; diagnostics go to stderr.
 # Exit 0: the release may be applied. Exit 2: usage.
 # Exit 3: do not go on. The code says why: the release is refused, or something
-# could not be read, so nobody knows. With --record-floor the migration is done
-# already, and the floor is not recorded.
+# could not be read, so nobody knows. With --record-floor the migration has run
+# already, and the floor is not recorded: floor_write_failed when only the write
+# failed, floor_not_recorded when the schema is incomplete.
 set -euo pipefail
 
 CAPABILITY_LABEL='ai.evenfire.capabilities'
@@ -37,7 +38,8 @@ Usage:
 Environment:
   CONTROL_API_FLOOR_DB_WAIT_SECONDS
                   Bound on the wait for control-postgres (default 120).
-                  With a recorded floor the database is not read.
+                  The database is not read when the recorded floor names the
+                  new schema.
 EOF
   exit 2
 }
@@ -263,8 +265,9 @@ pins_are_capable() {
   return "$capable"
 }
 
-# Writes back the ConfigMap as read, plus the schema entry. The resourceVersion
-# it carries makes the API server refuse the write if it changed meanwhile.
+# Writes back the ConfigMap as read, plus the schema entry after the entries it
+# has for other services. The resourceVersion it carries makes the API server
+# refuse the write if it changed meanwhile.
 record_floor() {
   local current="$1" verb=replace merged
   [ -n "$current" ] || verb=create
@@ -275,7 +278,9 @@ record_floor() {
       "apiVersion" => "v1", "kind" => "ConfigMap",
       "metadata" => { "name" => name, "namespace" => namespace },
     } : JSON.parse(text)
-    map["data"] = (map["data"] || {}).merge("requiredCapabilities" => entry)
+    data = map["data"] || {}
+    recorded = data["requiredCapabilities"].to_s.split(",").map(&:strip)
+    map["data"] = data.merge("requiredCapabilities" => (recorded | [entry]).join(","))
     print JSON.generate(map)
   ' "$FLOOR_CONFIGMAP" "$NAMESPACE" "$SCHEMA_FLOOR_ENTRY")" || return 1
   printf '%s' "$merged" | kctl "$verb" -f - >&2
@@ -285,13 +290,18 @@ record_floor() {
 floor_configmap="$(read_floor_configmap)" || finish target_unreadable
 recorded_entries="$(floor_entries "$floor_configmap")" || finish target_unreadable
 
-# A recorded floor decides without the database, so that a broken one cannot
-# block the release that repairs it.
+# A recorded floor that names the schema decides without the database, so that a
+# broken one cannot block the release that repairs it.
 if [ -n "$recorded_entries" ]; then
   # Entries match [a-z0-9:-], so word splitting yields exactly one per line.
   # shellcheck disable=SC2086
   pins_are_capable $recorded_entries || finish release_below_floor
-  finish eligible
+  if grep -Fxq -- "$SCHEMA_FLOOR_ENTRY" <<<"$recorded_entries"; then
+    finish eligible
+  fi
+  # The floor says nothing about the schema yet, so the database decides, as it
+  # does before the first record. That record adds the entry.
+  note "the recorded floor does not name ${SCHEMA_FLOOR_ENTRY}, so the database decides"
 fi
 
 database="$(database_state)"
@@ -312,9 +322,14 @@ pins_are_capable "$SCHEMA_FLOOR_ENTRY" || finish release_below_floor
 if [ "$database" = present ] && [ "$RECORD_FLOOR" = true ]; then
   if ! record_floor "$floor_configmap"; then
     note "could not write ConfigMap ${NAMESPACE}/${FLOOR_CONFIGMAP}"
-    finish floor_not_recorded
+    finish floor_write_failed
   fi
   finish floor_recorded
 fi
-note "WARNING: the database has the ${SCHEMA_CAPABILITY} schema (${database}) but no floor is recorded"
+if [ "$RECORD_FLOOR" = true ]; then
+  # A migration must not end quietly without its floor here either.
+  note "the database has only a part of the ${SCHEMA_CAPABILITY} schema: the schema is incomplete, so there is nothing to record yet. Look at the migration: its Job log says what it did"
+  finish floor_not_recorded
+fi
+note "WARNING: the database has the ${SCHEMA_CAPABILITY} schema (${database}) but no floor is recorded for it"
 finish floor_missing

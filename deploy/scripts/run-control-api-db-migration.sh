@@ -52,8 +52,8 @@ Environment:
                builds).
   CONTROL_API_FLOOR_DB_WAIT_SECONDS
                Bound on the release-floor check's wait for control-postgres
-               (default: the --timeout value). With a recorded floor the check
-               does not read the database.
+               (default: the --timeout value). The check does not read the
+               database when the recorded floor names the new schema.
 EOF
 }
 
@@ -623,8 +623,9 @@ extract_optional_image() {
   ' "$RENDERED_MANIFEST_FILE" "$1"
 }
 
-# Without a recorded floor the guard waits for control-postgres before the
-# rollout wait below does, so it gets the same budget unless the caller chose one.
+# Unless the recorded floor names the new schema, the guard waits for
+# control-postgres before the rollout wait below does, so it gets the same budget
+# unless the caller chose one.
 run_release_floor_guard() {
   CONTROL_API_FLOOR_DB_WAIT_SECONDS="${CONTROL_API_FLOOR_DB_WAIT_SECONDS:-$TIMEOUT_SECONDS}" \
     bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
@@ -635,12 +636,16 @@ run_release_floor_guard() {
 
 # Before the migration: refuses a release that lacks a capability the target
 # already requires. With --record-floor, after the verified migration: writes the
-# floor. Whatever goes wrong then, the schema is in place and only the floor is
-# missing, so the message must not read as a refusal.
+# floor. What goes wrong then is no refusal of the release, so the message must not
+# read as one: only the floor is missing, or the schema is incomplete
+# (floor_not_recorded), and then the release must not be rolled out.
 check_release_floor() {
   local reason
   if ! reason="$(run_release_floor_guard "$@")"; then
     reason="${reason:-no reason reported}"
+    if [ "$reason" = floor_not_recorded ]; then
+      die "the migration Job completed, but the schema is incomplete, so no release floor was recorded (floor_not_recorded). Look at the Job log above, and do not roll out this release before a run of this script ends without an error"
+    fi
     if [ "${1:-}" = --record-floor ]; then
       die "the migration is applied and verified, but its release floor is not recorded ($reason). Fix the error above, then run this script again"
     fi
