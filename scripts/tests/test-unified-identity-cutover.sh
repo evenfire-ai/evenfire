@@ -361,12 +361,23 @@ run_control_api_of() { stand_in run_control_api_of "$1" && echo "$1" >"$S/contro
 ready_pod() { echo pod; }
 name_in() { jq -r .email | sed -e 's/@.*//' -e 's/-[0-9a-f]*$//'; }
 admin_login() { # <names of the variables with the username, the address and the password>
-  ADMIN_LOGIN_PROBLEM='refused' ADMIN_LOGIN_SESSION=fixture-session
+  ADMIN_LOGIN_PROBLEM='refused' ADMIN_LOGIN_SESSION=fixture-session ADMIN_LOGIN_STATUS=000
+  control_api_is_there || return 1
   ADMIN_LOGIN_STATUS="$(check-password admin "${!1}")"
   [ "$ADMIN_LOGIN_STATUS" = 200 ]
 }
+# "slow-start" has one line for every request that control-api does not answer yet.
+control_api_is_there() {
+  [ -s "$S/slow-start" ] || return 0
+  sed 1d "$S/slow-start" >"$S/slow-start.new" && mv "$S/slow-start.new" "$S/slow-start"
+  return 1
+}
 ask() {
   ANSWER="$PRIVATE/answer.json"
+  if [ "$1 $2 $3 $4 $5" = 'control-api nobody GET /api/v1/admin/users 401 403' ]; then
+    control_api_is_there
+    return
+  fi
   [ "$1 $2 $3 $4" = 'external-rest-api nobody POST /api/v1/auth/password-login' ] || { echo "ask $*" >>"$S/unknown"; return 1; }
   jq -nc --argjson status "$(check-password member "$(name_in <<<"$6")")" '{$status, text: "{\"token\": \"fixture-session\"}"}' >"$ANSWER"
   jq -e '.status == 200' "$ANSWER" >/dev/null
@@ -577,6 +588,30 @@ for text in 'a connection to a real plugin registry' 'an image registry that wan
   [ "$(grep -cF -- "$text" "$LOG")" -ge 2 ] || fail "the log does not name at its end what was not checked: $text"
 done
 pass 'Ctrl-C is the one of a terminal, times are measured, and the log names what was not checked'
+
+# A sign-in that fails costs a pause before the next one, and that is not of the switch. So
+# the first one comes when control-api answers, and a pause that is still there is named.
+for lines in 2 '2 and a refused sign-in'; do
+  after_step 3 legacy
+  cat >"$S/hook" <<'HOOK'
+eval "$(declare -f switch | sed '1s/switch/make_the_switch/')"
+switch() { make_the_switch && printf 'no\nno\n' >"$S/slow-start"; }
+step_5() { :; }; step_6() { :; }; step_7() { :; }; step_8() { :; }; step_9() { :; }
+HOOK
+  [ "$lines" = 2 ] || cat >>"$S/hook" <<'HOOK'
+eval "$(declare -f control_api_answers | sed '1s/control_api_answers/it_answers/')"
+control_api_answers() { it_answers && echo no >"$S/slow-start"; }
+HOOK
+  run --from 4
+  expect_status 0 "a slow start, $lines"
+  if [ "$lines" = 2 ]; then
+    expect_no_text "$LOG" 'the pause of this rehearsal' "a slow start, $lines"
+  else
+    grep -qE 'Up to ([1-9]|1[0-3]) s of the last two are the pause of this rehearsal' "$LOG" ||
+      fail "a slow start, $lines: the log does not name the pause in the time without service"
+  fi
+done
+pass 'the time without service has the whole backup in it, and names a pause of the rehearsal'
 
 for secret in "$WORK"/private/secrets/*; do
   for file in "$LOG" "$TMP/out" "$S/calls" "$S/kubectl"; do
@@ -811,6 +846,7 @@ ready_workloads
 workloads_are_ready_again
 services_and_floor
 is_signed_in admin
+control_api_answers
 is_signed_out admin
 is_signed_out member
 cannot_sign_in member member

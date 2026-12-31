@@ -317,6 +317,8 @@ say_times() {
   say "  TIME         step 9, start the services: $((STEP_TIMES[10] - STEP_TIMES[9])) s"
   say "  TIME         after that, until the first good sign-in: $((signed_in - STEP_TIMES[10])) s"
   say "  TIME         without service, from step 3 to the first good sign-in: $((signed_in - STEP_TIMES[3])) s"
+  [ "$LAST_PAUSE" = 0 ] ||
+    note "Up to $LAST_PAUSE s of the last two are the pause of this rehearsal between two sign-ins, and not of the switch."
   note 'The answers came at once here. With a person every question takes longer.'
 }
 
@@ -328,6 +330,8 @@ is_signed_in() { # <session>
     *) ask external-rest-api "$1" GET /api/v1/me 200 ;;
   esac
 }
+# Without a password, so nobody has to wait before the next try.
+control_api_answers() { ask control-api nobody GET /api/v1/admin/users '401 403'; }
 is_signed_out() {
   case "$1" in
     *admin) ask control-api "$1" GET /api/v1/admin/users '401 403' ;;
@@ -696,6 +700,7 @@ step_4() {
     # Under another name, because the next sign-in replaces it.
     cp -- "$SECRETS/admin-session" "$SECRETS/earlier-admin-session"
     check 'the switch goes through, with a verified backup from after the ways in were closed' switch
+    check 'control-api answers again' wait_for 300 control_api_answers
     check 'an administrator can sign in' wait_for 300 sign_in_admin
     check 'the times of its steps are known' say_times
   fi

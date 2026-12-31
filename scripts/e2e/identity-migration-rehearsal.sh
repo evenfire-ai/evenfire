@@ -1093,12 +1093,15 @@ answer_text() { jq -r .text "$ANSWER"; }
 # after the last one, and that keeps both limits. The time is in a file, because a part of
 # these commands runs in a subshell. See docs/operations/password-admission.md. Should a
 # 429 come all the same, admin_login waits by itself, and ADMIN_LOGIN_LONGEST_WAIT ends that.
+# LAST_PAUSE is for who measures a time.
+LAST_PAUSE=0
 after_a_pause() { # <command that has a password checked once>
   local file="$PRIVATE/last-password-check" passed=13 status=0
   [ ! -s "$file" ] || passed=$(($(date +%s) - $(cat "$file")))
   # A clock that was set back must not make this wait long.
   [ "$passed" -ge 0 ] || passed=0
-  [ "$passed" -ge 13 ] || sleep "$((13 - passed))"
+  LAST_PAUSE=$((passed < 13 ? 13 - passed : 0))
+  [ "$LAST_PAUSE" = 0 ] || sleep "$LAST_PAUSE"
   "$@" || status=$?
   date +%s >"$file"
   return "$status"
