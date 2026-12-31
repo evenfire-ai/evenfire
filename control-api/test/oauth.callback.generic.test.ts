@@ -10,6 +10,7 @@ import {
 import { deriveOAuthEncryptionKey } from '../src/oauth/encryption.js'
 import { resolveServerOAuthSubject } from '../src/oauth/mcpServerOAuthSpec.js'
 import { mintMcpState } from './fixtures/mcpOAuthState.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 
 /**
  * S3.2 / DEC-28 + DEC-17 — the GENERIC auth-code exchange goes through the
@@ -109,10 +110,10 @@ async function genericInput(deps: CallbackDeps): Promise<CallbackInput> {
 }
 
 function baseDeps(overrides: Partial<CallbackDeps>): CallbackDeps {
+  const db = { query: vi.fn().mockResolvedValue({ rows: [], rowCount: 1 }) }
   return {
-    db: {
-      query: vi.fn().mockResolvedValue({ rows: [], rowCount: 1 }),
-    } as unknown as CallbackDeps['db'],
+    db: db as unknown as CallbackDeps['db'],
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader: { read: vi.fn(async () => null) },
     userServerAccessReader: vi.fn(async () => true),
     fetchFn: (async () => {
@@ -135,6 +136,7 @@ describe('handleOAuthCallback — generic exchange is IP-pinned (DEC-17)', () =>
     const db = { query: vi.fn().mockResolvedValue({ rows: [], rowCount: 1 }) }
     const deps = baseDeps({
       db: db as unknown as CallbackDeps['db'],
+      runInTransaction: transactionOfActiveAccount(db),
       mcpServerReader: genericReader(false),
       secretReader: { read: vi.fn(async () => ({})) } as unknown as CallbackDeps['secretReader'],
       fetchFn: fetchFn as unknown as typeof fetch,

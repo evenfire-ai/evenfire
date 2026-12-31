@@ -45,6 +45,7 @@ import {
   dcrPilot,
   makeDiscoveryTransport,
 } from './fixtures/remoteOAuthDiscovery.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { MockGateway } from './mockGateway.js'
 
@@ -223,6 +224,7 @@ describeRealPostgres(
       }
       const deps: CallbackDeps = {
         db,
+        runInTransaction: transactionOfActiveAccount(db),
         recipeReader: { read: async () => null },
         mcpServerReader: subjectReader(gateway),
         userServerAccessReader: async () => true,

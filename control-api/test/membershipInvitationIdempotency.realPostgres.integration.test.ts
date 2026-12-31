@@ -363,18 +363,19 @@ describeRealPostgres('membership invitation acceptance idempotency on real Postg
       { team_id: teamId, role: 'member', status: 'active' },
     ])
 
-    // The FK clears accepted_user_id when the previous owner is deleted; the
-    // legacy backfill then records the current owner as a replay.
+    // The FK clears accepted_user_id when the previous owner is deleted. The
+    // invitation then belongs to nobody.
     await holder.pool.query(`DELETE FROM users WHERE id = $1`, [previousOwnerId])
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
       status: 'accepted',
       accepted_user_id: null,
     })
-    await expect(acceptInvitationById([], invitation.email, invitation.id)).resolves.toMatchObject({
-      data: { accepted: true, userId: ownerId, replay: true },
+    await expect(acceptInvitationById([], invitation.email, invitation.id)).resolves.toEqual({
+      error: 'not_pending',
     })
     await expect(invitationState(invitation.id)).resolves.toMatchObject({
-      accepted_user_id: ownerId,
+      status: 'accepted',
+      accepted_user_id: null,
     })
   })
 

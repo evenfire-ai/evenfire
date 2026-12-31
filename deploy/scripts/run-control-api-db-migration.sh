@@ -52,8 +52,8 @@ Environment:
                builds).
   CONTROL_API_FLOOR_DB_WAIT_SECONDS
                Bound on the release-floor check's wait for control-postgres
-               (default: the --timeout value). With a recorded floor the check
-               does not read the database.
+               (default: the --timeout value). The check does not read the
+               database when the recorded floor names the new schema.
 EOF
 }
 
@@ -623,8 +623,9 @@ extract_optional_image() {
   ' "$RENDERED_MANIFEST_FILE" "$1"
 }
 
-# Without a recorded floor the guard waits for control-postgres before the
-# rollout wait below does, so it gets the same budget unless the caller chose one.
+# Unless the recorded floor names the new schema, the guard waits for
+# control-postgres before the rollout wait below does, so it gets the same budget
+# unless the caller chose one.
 run_release_floor_guard() {
   CONTROL_API_FLOOR_DB_WAIT_SECONDS="${CONTROL_API_FLOOR_DB_WAIT_SECONDS:-$TIMEOUT_SECONDS}" \
     bash "${SCRIPT_DIR}/check-control-api-release-floor.sh" \
@@ -637,6 +638,9 @@ run_release_floor_guard() {
 check_release_floor() {
   local reason
   if ! reason="$(run_release_floor_guard "$@")"; then
+    if [ "$reason" = floor_not_recorded ]; then
+      die "the migration Job completed, but the schema is incomplete, so no release floor was recorded (floor_not_recorded). Look at the Job log above, and do not roll out this release before a run of this script ends without an error"
+    fi
     die "release floor check refused this release: ${reason:-no reason reported}"
   fi
   log "Release floor: $reason"
@@ -669,7 +673,10 @@ build_job_manifest() {
     pod_spec = tpl["spec"] || {}
     container = (pod_spec["containers"] || []).find { |c| c["name"] == "control-api" }
     abort("control-api container not found in rendered Deployment") unless container
-    migration_env = container.fetch("env", []).reject { |env| env["name"] == "CONTROL_API_PG_CONNECTION_STRING" }
+    # The migrations connect as the owner, so the Job gets neither the login of
+    # the serving container nor its demand for a restricted one.
+    serving_only = %w[CONTROL_API_PG_CONNECTION_STRING CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE]
+    migration_env = container.fetch("env", []).reject { |env| serving_only.include?(env["name"]) }
 
     postgres_secret = lambda do |name|
       {

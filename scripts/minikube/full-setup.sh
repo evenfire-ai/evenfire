@@ -895,6 +895,30 @@ t2_profile_status
 t2_context_check
 t2_profile_context_identity_check
 
+# Refuse a release that is older than the control database before this setup
+# changes the cluster: the CRDs below are its first change. Images that this run
+# still has to build do not exist yet, so for them the deploy tooling of the
+# checkout decides here, and step 6 checks the images themselves. A new profile,
+# or one without a database, passes. The check renders the overlay, which needs
+# both generated patches; step 6b writes them again (idempotent).
+bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"
+CONTEXT="${PROFILE}" OVERLAY_DIR="${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}" \
+  "${PROJECT_DIR}/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+RELEASE_FLOOR_IMAGE_SOURCE="$IMAGE_SOURCE"
+if [ "$IMAGE_SOURCE" = local ] && [ "$SKIP_BUILD" != true ]; then
+  RELEASE_FLOOR_IMAGE_SOURCE=unbuilt
+fi
+# A database reset removes the schema, so before one only a recorded floor
+# counts. Deleting that record is the documented way back to an older branch.
+RELEASE_FLOOR_BEFORE=apply
+if [ "$RESET_DB" = true ]; then
+  RELEASE_FLOOR_BEFORE=database-reset
+fi
+bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
+  --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" \
+  --image-source "$RELEASE_FLOOR_IMAGE_SOURCE" --before "$RELEASE_FLOOR_BEFORE"
+
 # This is intentionally after the profile becomes reachable but before the
 # first setup apply. A stopped profile may be started safely; an active journal
 # must be fenced before any workload/configuration mutation.
@@ -1871,8 +1895,10 @@ if [ "$RESET_DB" = true ]; then
 elif [ "$WRITER_RECOVERY" = true ]; then
   log "Deferring the full kustomize overlay until control-api/runtime roles converge"
 else
-  # The reset and writer-recovery paths run the migration script, and so its
-  # release-floor check, before their full apply. This path does not.
+  # The check before the CRDs covers every path, but images that this run built
+  # only by their deploy tooling. The reset path asks again in the migration
+  # script, before its full apply. A writer recovery does too, unless it resumes
+  # after its migrations. This path runs no migration first, so it asks here.
   bash "${SCRIPT_DIR}/preflight-release-floor.sh" \
     --context "${PROFILE}" --overlay "$ACTIVE_MINIKUBE_RENDER_DIR" --image-source "$IMAGE_SOURCE"
   check_profile_ui_origin_patch

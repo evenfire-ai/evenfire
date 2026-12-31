@@ -11,6 +11,7 @@ import {
 import { deriveOAuthEncryptionKey } from '../src/oauth/encryption.js'
 import { resolveServerOAuthSubject } from '../src/oauth/mcpServerOAuthSpec.js'
 import { mintMcpState } from './fixtures/mcpOAuthState.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 
 /**
  * The mcp-subject OAuth callback, per-user flavor and dispatch. The
@@ -118,6 +119,7 @@ function buildDeps(opts: { subject?: McpServerOAuthSubject | null; subjectError?
   return {
     deps: {
       db: db as unknown as CallbackDeps['db'],
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader,
       mcpServerReader,
       // Per-user servers: a Context of the user enables the server.
