@@ -211,14 +211,19 @@ services_to_stop() {
 }
 
 # services_files_are_clear <namespace of a Global File System> <what services_files_users
-# has printed>: says what is not clear, and what to do.
+# has printed>: says what is not clear, and what to do. FILES_SAID has what this run has
+# said already about those of other installations: `activate` looks more than once.
+unset FILES_SAID
 services_files_are_clear() {
-  local place="$1" users="$2" ours others unknown
+  local place="$1" users="$2" ours others unknown said
   ours="$(sed -n 's/^control-plane //p' <<<"$users")"
   others="$(awk -v place="$place" '$1 != "control-plane" && $2 == place { printf "%s%s", and, $1; and = " and " }' <<<"$users")"
   unknown="$(services_files_unknown "$users")"
   if services_is_of_others "$place"; then
-    owner_pod_note "The Global File System in the namespace $place belongs to another installation: the host-context-controller of $others uses it. It is left alone."
+    said="The Global File System in the namespace $place belongs to another installation: the host-context-controller of $others uses it. It is left alone."
+    case "${FILES_SAID:-}" in *"$said"*) return 0 ;; esac
+    owner_pod_note "$said"
+    FILES_SAID="${FILES_SAID:-}$said"
     return 0
   fi
   if [ "$ours" = "$place" ]; then

@@ -279,6 +279,9 @@ for kind in $FILES_CERTAIN; do
   [ "$(grep -Ec 'scale deployment/gfsc-(writer|reader) --replicas=0$' "$STATE/calls.log")" = "$wanted" ] ||
     fail "a file system ($kind): its controllers were not stopped"
   others_run "a file system ($kind)"
+  # The script looks twice, and says it once.
+  case "$kind" in other | other-map | only-other) wanted=1 ;; *) wanted=0 ;; esac
+  [ "$(grep -c 'It is left alone' "$TMP/stderr")" = "$wanted" ] || fail "a file system ($kind): not said $wanted times that another one is left alone"
 done
 refused_before_a_stop() { # <what> <pattern> ...
   expect 1 "$@" 'What is true now: This run has switched nothing. The services run as before'
