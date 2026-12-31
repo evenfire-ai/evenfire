@@ -687,6 +687,13 @@ create_cluster() {
   CLUSTER_EXISTS=yes
 }
 
+# A new node pulls the images of its network plugin from the internet, and the
+# setup waits three minutes for them. It can be repeated then, but step 1 of this
+# rehearsal cannot, so a slow connection would cost the cluster.
+network_is_ready() {
+  kc -n kube-system wait pod -l k8s-app=calico-node --for=condition=Ready --timeout=10s >/dev/null 2>&1
+}
+
 delete_cluster() {
   require_own_cluster
   say 'This will be deleted:'
@@ -1164,6 +1171,7 @@ step_1() {
   check 'the profile belongs to this checkout and branch, and neither Minikube nor Docker has it yet' name_is_free
   check 'the cluster was created by this run and carries its marker' create_cluster
   check 'Docker has enough free disk space for the run' docker_has_space
+  check 'the network plugin of the cluster has its images and is ready' wait_for 1200 network_is_ready
   make_credentials
   check 'the old release installs with its own migration script' change install-old-release install_old_release
   note 'The setup of this checkout applied its newer CRDs under the old release. An upgrade passes through that state too.'

@@ -136,6 +136,8 @@ case "$target" in
     [ ! -e "$S/delete-is-stopped" ] || exit 1
     ;;
   minikube-setup)
+    # The real one waits three minutes only.
+    [ ! -e "$S/network-waits" ] || exit 1
     env >"$S/setup-environment"
     printf '%s' "$ADMIN_PASSWORD" >"$S/password"
     record() { printf '{"profile":"%s","imageSource":"%s","imageTag":"%s"}\n' "$MINIKUBE_PROFILE" "$IMAGE_SOURCE" "$MINIKUBE_IMAGE_TAG" >"$RECORD"; }
@@ -495,6 +497,13 @@ case "$what" in
     [ "$(replicas control-postgres)" = 0 ] || [ ! -e "$S/claim" ] || [ -e "$S/volume" ] || echo "volume-$RANDOM" >"$S/volume"
     ;;
   # The real one waits, and fails when its time is over.
+  # Ready after so many questions.
+  'wait pod -l k8s-app=calico-node --for=condition=Ready '*)
+    [ -e "$S/network-waits" ] || exit 0
+    left="$(cat "$S/network-waits")"
+    if [ "$left" -gt 1 ]; then echo $((left - 1)) >"$S/network-waits"; else rm "$S/network-waits"; fi
+    exit 1
+    ;;
   'wait --for=delete pod -l app='*)
     name="${what#*app=}"
     name="${name%% *}"
@@ -854,6 +863,8 @@ pass 'a start that fails late says how to delete what it left, and deletes nothi
 # ── The whole run ───────────────────────────────────────────────────────────
 
 fresh_state
+# The images of the network plugin arrive late.
+echo 3 >"$S/network-waits"
 run --keep
 expect_status 0 'the whole run'
 expect_text "$TMP/out" 'RESULT: every check of the 8 steps passed.' 'the whole run'
@@ -969,7 +980,13 @@ for free in 24 25; do
   expect_status $((25 - free)) "$free GiB where Docker keeps its data"
   expect_text "$LOG" "free disk space where Docker keeps its data: $free GiB (limit 25)" "$free GiB where Docker keeps its data"
 done
-pass 'the disk and the memory that Docker really has are what counts'
+fresh_state
+echo 999999 >"$S/network-waits"
+whole
+expect_status 1 'a network that does not get ready'
+expect_text "$LOG" 'FAILED       the network plugin of the cluster has its images and is ready' 'a network that does not get ready'
+expect_no_text "$S/calls" minikube-setup 'a network that does not get ready'
+pass 'the disk and the memory that Docker really has are what counts, and the setup waits for the network'
 
 after_step_1
 real_from 2
