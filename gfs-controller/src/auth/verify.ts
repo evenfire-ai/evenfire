@@ -33,6 +33,13 @@ export interface GfsVerifiedClaims {
   pathBindings: GfsPathBinding[]
   /** users.lifecycle_version or control_admin_users.session_version. */
   authGeneration?: number
+  /**
+   * Set for an administrator who is a member account: `sub` is then a users.id,
+   * and only that account decides. Absent for an old administrator account.
+   */
+  regime?: 'canonical_admin'
+  /** users.admin_authority_generation as text; always and only present with `regime`. */
+  adminGeneration?: string
   brokeredAuthority?: GfsBrokeredAuthority
   principalType?: 'user' | 'control-admin'
   iat: number
@@ -104,6 +111,34 @@ function parseBrokeredAuthority(raw: unknown, sub: string): GfsBrokeredAuthority
           ),
         }),
   }
+}
+
+const ADMIN_GENERATION_RE = /^[1-9]\d*$/
+
+/**
+ * A token names either an old administrator account (`authGeneration`) or a
+ * member account that administers (`regime` with `adminGeneration`). Anything
+ * between the two is refused: a claim that were ignored here would let the
+ * token be judged by the other kind's rules.
+ */
+function parseMemberAdministrator(
+  record: Record<string, unknown>,
+  sub: string
+): { regime: 'canonical_admin'; adminGeneration: string } | undefined {
+  const { regime, adminGeneration } = record
+  if (regime === undefined && adminGeneration === undefined) return undefined
+  if (regime !== 'canonical_admin') throw new GfsAuthError('invalid regime')
+  if (typeof adminGeneration !== 'string' || !ADMIN_GENERATION_RE.test(adminGeneration)) {
+    throw new GfsAuthError('invalid adminGeneration')
+  }
+  if (record.authGeneration !== undefined) {
+    throw new GfsAuthError('regime and authGeneration exclude each other')
+  }
+  if (record.principalType !== 'control-admin') {
+    throw new GfsAuthError('regime requires control-admin principalType')
+  }
+  if (!UUID_RE.test(sub)) throw new GfsAuthError('regime requires a UUID sub')
+  return { regime, adminGeneration }
 }
 
 export class GfsAuthError extends Error {
@@ -240,6 +275,8 @@ export function verifyGfsToken(token: string, opts: VerifyOptions): GfsVerifiedC
     throw new GfsAuthError('brokeredAuthority requires control-admin principalType')
   }
 
+  const memberAdministrator = parseMemberAdministrator(record, sub)
+
   let actionAuthority: FilesystemActionAuthorityV2 | undefined
   try {
     actionAuthority = parseGfsActionAuthority(record.actionAuthority, {
@@ -258,6 +295,7 @@ export function verifyGfsToken(token: string, opts: VerifyOptions): GfsVerifiedC
     scopes,
     pathBindings: parsePathBindings(record.pathBindings),
     ...(rawAuthGeneration === undefined ? {} : { authGeneration: Number(rawAuthGeneration) }),
+    ...memberAdministrator,
     ...(brokeredAuthority ? { brokeredAuthority } : {}),
     ...(principalType ? { principalType } : {}),
     ...(actionAuthority ? { actionAuthority } : {}),

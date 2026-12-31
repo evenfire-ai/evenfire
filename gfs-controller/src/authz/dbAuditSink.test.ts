@@ -108,6 +108,24 @@ describe("DbAuditSink", () => {
     ]);
   });
 
+  it("keeps the hash of a stored row and hashes the kind of a canonical administrator", async () => {
+    // Literals, because rows with these hashes are stored and can be checked again later.
+    const stored = new AuditDb();
+    await new DbAuditSink(stored).record(directDecision);
+    expect(stored.values[1]).toBeNull();
+    expect(stored.values[6]).toBe(
+      "3db07bf94a27e3daa38abed246c7c5069ac79230ab5def55905874742f0fd2bf"
+    );
+
+    const canonical = new AuditDb();
+    const actorOnBehalfOf = "canonical_admin:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    await new DbAuditSink(canonical).record({ ...directDecision, actorOnBehalfOf });
+    expect(canonical.values[1]).toBe(actorOnBehalfOf);
+    expect(canonical.values[6]).toBe(
+      "8aa61682bfdb2cfdd44e513fb194e67c0cd86ca22033b7aca9fb583f1e765b59"
+    );
+  });
+
   it("uses a deterministic hash that changes when only actor attribution changes", async () => {
     const ordinary = new AuditDb();
     const linked = new AuditDb();

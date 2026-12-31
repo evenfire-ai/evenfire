@@ -288,6 +288,77 @@ describe('verifyGfsToken', () => {
   })
 })
 
+describe('verifyGfsToken for an administrator who is a member account', () => {
+  const memberAdmin = {
+    ...goodPayload,
+    sub: CONTROL_ADMIN_ID,
+    principalType: 'control-admin',
+    regime: 'canonical_admin',
+    adminGeneration: '7',
+  }
+  const verify = (payload: Record<string, unknown>) =>
+    verifyGfsToken(sign(payload), { key, audience: AUD })
+  const without = (claim: keyof typeof memberAdmin) => {
+    const { [claim]: _, ...rest } = memberAdmin
+    return rest
+  }
+
+  it.each([
+    ['direct', memberAdmin],
+    ['brokered', { ...memberAdmin, brokeredAuthority: linkedAdminAuthority }],
+  ])('passes on the regime and the generation of a %s token', (_form, payload) => {
+    const claims = verify(payload)
+    expect(claims).toMatchObject({
+      sub: CONTROL_ADMIN_ID,
+      principalType: 'control-admin',
+      regime: 'canonical_admin',
+      adminGeneration: '7',
+    })
+    expect(claims).not.toHaveProperty('authGeneration')
+  })
+
+  it('keeps a generation that a number could not hold', () => {
+    const adminGeneration = '9007199254740993'
+    expect(verify({ ...memberAdmin, adminGeneration }).adminGeneration).toBe(adminGeneration)
+  })
+
+  it('adds nothing to a token without a regime', () => {
+    const claims = verify({
+      ...goodPayload,
+      sub: CONTROL_ADMIN_ID,
+      principalType: 'control-admin',
+      authGeneration: 3,
+    })
+    expect(claims).not.toHaveProperty('regime')
+    expect(claims).not.toHaveProperty('adminGeneration')
+  })
+
+  it.each([
+    ['an unknown regime', { ...memberAdmin, regime: 'control_admin' }],
+    ['an empty regime', { ...memberAdmin, regime: '' }],
+    ['a regime that is null', { ...memberAdmin, regime: null }],
+    ['a generation without a regime', without('regime')],
+    ['a regime without a generation', without('adminGeneration')],
+    ['a generation that is a number', { ...memberAdmin, adminGeneration: 7 }],
+    ['a generation that is null', { ...memberAdmin, adminGeneration: null }],
+    ['the generation zero', { ...memberAdmin, adminGeneration: '0' }],
+    ['a generation with a leading zero', { ...memberAdmin, adminGeneration: '07' }],
+    ['a generation with a sign', { ...memberAdmin, adminGeneration: '+7' }],
+    ['a generation with a space', { ...memberAdmin, adminGeneration: '7 ' }],
+    ['the generation of an old account as well', { ...memberAdmin, authGeneration: 3 }],
+    [
+      'the generation of an old account as well, in a brokered token',
+      { ...memberAdmin, authGeneration: 3, brokeredAuthority: linkedAdminAuthority },
+    ],
+    ['the principal type of a user', { ...memberAdmin, principalType: 'user' }],
+    ['no principal type', without('principalType')],
+    ['a subject that is not a UUID', { ...memberAdmin, sub: 'host:1st:mcp-host/standalone' }],
+  ])('refuses %s', (_name, payload) => {
+    expect(() => verify(payload)).toThrow(GfsAuthError)
+    expect(verify(memberAdmin).regime).toBe('canonical_admin')
+  })
+})
+
 describe('verifyGfsToken lifetime claim requirements', () => {
   it('REJECTS a signed sample with no expiration', () => {
     const sample = signWithLifetimeClaims(goodPayload)

@@ -101,13 +101,20 @@ reports ready when it could not verify the store — it can never serve requests
 it cannot authorize. A fresh checkout ships empty key/DSN placeholders, so gfsc
 stays not-ready until deploy provisioning populates them.
 
+While the authority record says `canonical`, administrators are member accounts,
+and `/readyz` also needs `SELECT` on `users.is_administrator`,
+`users.admin_authority_generation` and
+`gfs_desktop_operator_links.canonical_admin_user_id`. In legacy mode, and on a
+schema without the record, these columns are not needed.
+
 ## Identity schema metric
 
 Writer and reader each export `gfs_identity_schema_prepared` on `/metrics`. It
 is `1` only when `users.is_administrator` and `users.admin_authority_generation`
 exist with their type, `NOT NULL` and default, the replica's database role can
-`SELECT` both, and the check that the generation is positive is in place. Nothing
-reads these columns yet, and `/readyz` does not depend on the metric.
+`SELECT` both, and the check that the generation is positive is in place. gfsc
+reads both for administrators who are member accounts. `/readyz` does not depend
+on the metric.
 
 The service reads this at start and every 30 seconds, and logs
 `[gfsc] identity_schema shape=ABSENT|PARTIAL|COMPLETE missing=...` when the

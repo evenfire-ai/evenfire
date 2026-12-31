@@ -16,6 +16,9 @@ import { AuthzContext } from "./permissionClient";
  *                             a Control Admin from a user; an omitted marker is
  *                             conservatively a user. Linked-admin metadata is
  *                             validated separately and rechecks active admin state.
+ *                             A Control Admin with the signed `regime` is a member
+ *                             account that administers and is read from `users`;
+ *                             without it, an account of `control_admin_users`.
  *   - `host:1st:<ns>/<name>` → 1st-party Host (HCC).            subjects = { sub }
  *   - `host:3rd:<ns>/<name>` → 3rd-party recipe mcp-host (WRC). subjects = { sub }
  *
@@ -106,6 +109,108 @@ function generationMatches(value: unknown, expected: unknown): boolean {
   return actual !== null && wanted !== null && actual === wanted;
 }
 
+type ResolvableClaims = {
+  sub: string;
+  drive: string;
+  brokeredAuthority?: GfsBrokeredAuthority;
+  principalType?: "user" | "control-admin";
+  authGeneration?: number;
+  regime?: "canonical_admin";
+  adminGeneration?: string;
+};
+
+function isCurrentLink(row: Record<string, unknown> | undefined, token: GfsBrokeredAuthority) {
+  return (
+    row !== undefined &&
+    token.linkLineageId !== undefined &&
+    String(row.lineage_id).toLowerCase() === token.linkLineageId.toLowerCase() &&
+    generationMatches(row.generation, token.linkGeneration)
+  );
+}
+
+/**
+ * True while the member account administers and `generation` is its current one.
+ * One statement reads the mode and the account together, so a switch of the mode
+ * or a change of the account cannot fall between two reads.
+ */
+async function isCurrentMemberAdministrator(
+  db: SubjectsDb,
+  userId: string,
+  generation: string
+): Promise<boolean> {
+  const { rows } = await db.query(
+    `SELECT 1
+       FROM identity_authority authority
+       JOIN users parent ON parent.id = $1
+      WHERE authority.mode = 'canonical'
+        AND parent.lifecycle_state = 'active'
+        AND parent.is_administrator
+        AND parent.admin_authority_generation::text = $2`,
+    [userId, generation]
+  );
+  return rows.length === 1;
+}
+
+/**
+ * A token with a regime. The member account behind it decides alone: whatever is
+ * missing or stale ends in a refusal, and `control_admin_users` is never asked,
+ * not even when a link still names an account there.
+ */
+async function resolveMemberAdministrator(
+  db: SubjectsDb,
+  claims: ResolvableClaims,
+  administratorId: string,
+  requestId: string | undefined
+): Promise<AuthzContext> {
+  if (
+    claims.regime !== "canonical_admin" ||
+    claims.adminGeneration === undefined ||
+    claims.authGeneration !== undefined ||
+    claims.principalType !== "control-admin" ||
+    !UUID_SUB.test(administratorId)
+  ) {
+    return denySubject("administrator token does not name one kind of account");
+  }
+  if (!(await isCurrentMemberAdministrator(db, administratorId, claims.adminGeneration))) {
+    return denySubject("administrator account is not current");
+  }
+  // The name audit rows give this account, so that its id is not taken for the
+  // id of an old administrator account.
+  const auditName = `canonical_admin:${administratorId}`;
+  const operator = { drive: claims.drive, subjects: ["operator:"], isOperator: true, requestId };
+  const brokered = claims.brokeredAuthority;
+  if (!brokered) return { ...operator, primarySubject: auditName };
+
+  if (brokered.controlAdminId.toLowerCase() !== administratorId) {
+    return denySubject("linked administrator is not the subject of the token");
+  }
+  const desktopUserId = brokered.desktopUserId.toLowerCase();
+  const user = await readActiveUser(db, desktopUserId);
+  if (!user || !generationMatches(user.lifecycle_version, brokered.desktopUserGeneration)) {
+    return denySubject("linked Desktop user is retired or stale");
+  }
+  const link = await db.query(
+    `SELECT lineage_id, generation
+       FROM gfs_desktop_operator_links
+      WHERE user_id = $1
+        AND canonical_admin_user_id = $2
+        AND state = 'active'
+        AND source = 'initial_setup'
+      LIMIT 1`,
+    [desktopUserId, administratorId]
+  );
+  if (!isCurrentLink(link.rows[0], brokered)) {
+    return denySubject("linked Desktop operator generation is not active");
+  }
+  return {
+    ...operator,
+    primarySubject: administratorId,
+    effectiveControlAdminId: auditName,
+    desktopUserId,
+    authoritySource: "linked-admin",
+  };
+}
+
 /**
  * Resolve a verified token's principal into the AuthzContext gfsc authorizes
  * against. Any store error PROPAGATES (fail-closed) — the caller maps it to a
@@ -113,13 +218,7 @@ function generationMatches(value: unknown, expected: unknown): boolean {
  */
 export async function resolveAuthzContext(
   db: SubjectsDb,
-  claims: {
-    sub: string;
-    drive: string;
-    brokeredAuthority?: GfsBrokeredAuthority;
-    principalType?: "user" | "control-admin";
-    authGeneration?: number;
-  },
+  claims: ResolvableClaims,
   requestId?: string
 ): Promise<AuthzContext> {
   const sub = claims.sub;
@@ -127,6 +226,10 @@ export async function resolveAuthzContext(
   // principals byte-for-byte stable, while making signed UUID subjects
   // independent of hex casing across verify and authorization resolution.
   const canonicalSub = UUID_SUB.test(sub) ? sub.toLowerCase() : sub;
+
+  if (claims.regime !== undefined || claims.adminGeneration !== undefined) {
+    return resolveMemberAdministrator(db, claims, canonicalSub, requestId);
+  }
 
   if (claims.brokeredAuthority) {
     const brokered = claims.brokeredAuthority;
@@ -161,12 +264,7 @@ export async function resolveAuthzContext(
         LIMIT 1`,
       [canonicalDesktopUserId, canonicalBrokeredAdminId]
     );
-    const currentLink = link.rows[0] as { lineage_id?: unknown; generation?: unknown } | undefined;
-    if (
-      !currentLink ||
-      String(currentLink.lineage_id).toLowerCase() !== brokered.linkLineageId.toLowerCase() ||
-      !generationMatches(currentLink.generation, brokered.linkGeneration)
-    ) {
+    if (!isCurrentLink(link.rows[0], brokered)) {
       return denySubject("linked Desktop operator generation is not active");
     }
     return {

@@ -42,9 +42,25 @@ export interface UploadPrincipal {
   /** Signed authority metadata must survive every check-time reauthorization. */
   authGeneration?: number
   principalType?: 'user' | 'control-admin'
+  /** Both set for an administrator who is a member account, see GfsVerifiedClaims. */
+  regime?: 'canonical_admin'
+  adminGeneration?: string
   brokeredAuthority?: GfsBrokeredAuthority
   /** Immutable selected-path provenance; never a reusable bearer credential. */
   actionAuthority?: FilesystemActionAuthorityV2
+}
+
+/** The signed claims of an upload's principal, for resolving its subjects again. */
+export function uploadPrincipalClaims(principal: UploadPrincipal) {
+  return {
+    sub: principal.ownerSubject,
+    drive: principal.drive,
+    authGeneration: principal.authGeneration,
+    principalType: principal.principalType,
+    regime: principal.regime,
+    adminGeneration: principal.adminGeneration,
+    brokeredAuthority: principal.brokeredAuthority,
+  }
 }
 
 export interface CreateUploadSessionInput extends UploadPrincipal {

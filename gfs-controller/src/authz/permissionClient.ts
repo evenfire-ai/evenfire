@@ -30,12 +30,19 @@ export interface AuthzContext {
   subjects: string[];
   /** True iff the principal is a cluster operator (intrinsic full authority). */
   isOperator: boolean;
-  /** The token's `sub`, recorded verbatim in the audit row. */
+  /**
+   * The actor audit rows name: the token's `sub`, or `canonical_admin:<id>` for a
+   * member account that acts directly as administrator.
+   */
   primarySubject: string;
   requestId?: string;
   /** Desktop actor for a user-session or linked-admin broker request. */
   desktopUserId?: string;
-  /** Effective linked Control Admin. Absent for ordinary users/direct admins. */
+  /**
+   * Effective linked Control Admin as audit rows name it: the bare id of an old
+   * account, `canonical_admin:<id>` for a member account. Absent for ordinary
+   * users/direct admins.
+   */
   effectiveControlAdminId?: string;
   /** Broker authority provenance; separate from permission-store evidence. */
   authoritySource?: "user-session" | "linked-admin";

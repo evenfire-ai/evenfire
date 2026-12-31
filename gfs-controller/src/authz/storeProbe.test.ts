@@ -83,6 +83,8 @@ interface FakeClientBehavior {
   canMutateManifests?: boolean;
   canMutateAudit?: boolean;
   canUpdateAuditSequence?: boolean;
+  /** What the second statement finds. Absent: the role cannot read the mode. */
+  administrators?: { canonical?: boolean; columnsReady?: boolean } | { queryError: Error };
   queryError?: Error;
 }
 
@@ -92,8 +94,10 @@ function fakeClientFactory(behavior: FakeClientBehavior): {
   ends: () => number;
   lastDsn: () => string | null;
   lastSql: () => string | null;
+  queries: () => number;
 } {
   let created = 0;
+  let queries = 0;
   let ends = 0;
   let lastDsn: string | null = null;
   let lastSql: string | null = null;
@@ -107,8 +111,19 @@ function fakeClientFactory(behavior: FakeClientBehavior): {
       },
       query: async (sql: string) => {
         lastSql = sql;
+        queries += 1;
         if (behavior.queryHangs) return new Promise<never>(() => undefined);
         if (behavior.queryError) throw behavior.queryError;
+        if (behavior.administrators && sql.includes("FROM identity_authority")) {
+          if ("queryError" in behavior.administrators) throw behavior.administrators.queryError;
+          const { canonical, columnsReady } = behavior.administrators;
+          return {
+            rows:
+              canonical === undefined
+                ? []
+                : [{ is_canonical: canonical, administrator_columns_ready: columnsReady }],
+          };
+        }
         return {
           rows: [
             {
@@ -139,6 +154,7 @@ function fakeClientFactory(behavior: FakeClientBehavior): {
               authority_users_privileges_ready: behavior.authorityUsersPrivilegesReady !== false,
               authority_admin_privileges_ready: behavior.authorityAdminPrivilegesReady !== false,
               authority_links_privileges_ready: behavior.authorityLinksPrivilegesReady !== false,
+              authority_mode_readable: behavior.administrators !== undefined,
               can_mutate_resources: behavior.canMutateResources === true,
               can_mutate_grants: behavior.canMutateGrants === true,
               can_mutate_shares: behavior.canMutateShares === true,
@@ -163,6 +179,7 @@ function fakeClientFactory(behavior: FakeClientBehavior): {
     ends: () => ends,
     lastDsn: () => lastDsn,
     lastSql: () => lastSql,
+    queries: () => queries,
   };
 }
 
@@ -320,6 +337,51 @@ describe("createPermissionStoreProbe", () => {
       await expect(probe()).rejects.toThrow(/reader has forbidden GFS mutation privileges.*migration 0074_gfs_runtime_role_exact_contract /s);
     }
   );
+
+  describe.each(["reader", "writer"] as const)("%s and the columns of member administrators", (storageRole) => {
+    const probeWith = (administrators: FakeClientBehavior["administrators"]) => {
+      const client = fakeClientFactory({ administrators });
+      const probe = createPermissionStoreProbe({
+        pool: fakePool(),
+        connectionString: DSN,
+        intervalMs: INTERVAL,
+        storageRole,
+        clientFactory: client.factory,
+        now: () => 0,
+      });
+      return { client, probe };
+    };
+
+    it("does not ask for them on a schema that has no readable mode", async () => {
+      const { client, probe } = probeWith(undefined);
+      await expect(probe()).resolves.toBeUndefined();
+      expect(client.queries()).toBe(1);
+    });
+
+    it.each([
+      ["in legacy mode", { canonical: false, columnsReady: false }],
+      ["without an authority record", {}],
+      ["in canonical mode with all of them", { canonical: true, columnsReady: true }],
+    ])("is ready %s", async (_name, administrators) => {
+      const { client, probe } = probeWith(administrators);
+      await expect(probe()).resolves.toBeUndefined();
+      expect(client.queries()).toBe(2);
+      expect(client.ends()).toBe(1);
+    });
+
+    it("is not ready in canonical mode without them, and asks again at once", async () => {
+      const { client, probe } = probeWith({ canonical: true, columnsReady: false });
+      await expect(probe()).rejects.toThrow(/member administrators/);
+      await expect(probe()).rejects.toThrow(/member administrators/);
+      expect(client.created()).toBe(2);
+      expect(client.ends()).toBe(2);
+    });
+
+    it("is not ready when a readable mode cannot be read after all", async () => {
+      const { probe } = probeWith({ queryError: new Error("relation is gone") });
+      await expect(probe()).rejects.toThrow(/relation is gone/);
+    });
+  });
 
   it("does not apply reader-only negative privilege checks to the writer", async () => {
     const { factory } = fakeClientFactory({

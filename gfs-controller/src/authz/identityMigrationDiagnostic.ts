@@ -1,8 +1,9 @@
 /**
  * Reports whether the columns of control-api migration
  * 0174_identity_migration_foundation are ready for this controller to read:
- * `users.is_administrator` and `users.admin_authority_generation`. Nothing in
- * the controller uses them, and `/readyz` never depends on this.
+ * `users.is_administrator` and `users.admin_authority_generation`. The subject
+ * resolver reads them for administrators who are member accounts. `/readyz`
+ * never depends on this report: it has its own check, in canonical mode only.
  *
  * The answer is for the controller's own login (`gfs_controller` or
  * `gfs_controller_reader`), which owns no table. So the query reads the

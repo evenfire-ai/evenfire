@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { FilesystemActionAuthorityV2 } from '../auth/actionAuthority'
 import type { DbAuditSink, PermissionClient } from '../authz/permissionClient'
 import { createGfsUploadFinalizer } from './uploadFinalizer'
-import type { UploadPartRow, UploadSessionRow } from './uploadSession'
+import type { UploadPartRow, UploadPrincipal, UploadSessionRow } from './uploadSession'
 
 const UPLOAD_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const PARENT_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -133,7 +133,7 @@ function finalizerHarness(
     writeService: writeService as never,
     audit: {} as DbAuditSink,
   })
-  return { finalizer, permissions, client, writeService }
+  return { finalizer, permissions, client, writeService, pool }
 }
 
 describe('production GFS upload finalizer seam', () => {
@@ -232,6 +232,101 @@ describe('production GFS upload finalizer seam', () => {
         expect.stringContaining("SET state = 'completed'"),
         expect.arrayContaining([UPLOAD_ID])
       )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('checks a member administrator again before publication, by the regime of the token', async () => {
+    const administratorId = '22222222-2222-4222-8222-222222222222'
+    const root = await mkdtemp(join(tmpdir(), 'gfs-upload-finalizer-administrator-'))
+    try {
+      const partPath = join(root, '.uploads', UPLOAD_ID, 'parts', '0.part')
+      await mkdir(join(root, '.uploads', UPLOAD_ID, 'parts'), { recursive: true })
+      await writeFile(partPath, BODY)
+      const harness = finalizerHarness(root, () => ({ generation: 1, bypassed: false }))
+      const finalize = () =>
+        harness.finalizer(
+          {
+            ...session(),
+            ownerSubject: administratorId,
+            primarySubject: `canonical_admin:${administratorId}`,
+          },
+          [part(root)],
+          undefined,
+          undefined,
+          {
+            drive: 'main',
+            ownerSubject: administratorId,
+            primarySubject: `canonical_admin:${administratorId}`,
+            principalType: 'control-admin',
+            regime: 'canonical_admin',
+            adminGeneration: '7',
+          }
+        )
+
+      // The account no longer administers: nothing is marked as completed.
+      await expect(finalize()).rejects.toMatchObject({ code: 'subject_denied' })
+      expect(harness.client.query).not.toHaveBeenCalled()
+
+      harness.pool.query.mockResolvedValue({ rows: [{}] })
+      await expect(finalize()).resolves.toMatchObject({ resourceId: UPLOAD_ID })
+      expect(harness.pool.query).toHaveBeenLastCalledWith(
+        expect.stringContaining('identity_authority'),
+        [administratorId, '7']
+      )
+      expect(harness.permissions.authorize).toHaveBeenCalledWith(
+        expect.objectContaining({
+          isOperator: true,
+          primarySubject: `canonical_admin:${administratorId}`,
+        }),
+        PARENT_ID,
+        'write'
+      )
+      expect(harness.writeService.create).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          mutation: expect.objectContaining({ subject: `canonical_admin:${administratorId}` }),
+        })
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('names who finished an upload in its history, not who began it', async () => {
+    const userId = '22222222-2222-4222-8222-222222222222'
+    const administrator = `canonical_admin:${userId}`
+    const root = await mkdtemp(join(tmpdir(), 'gfs-upload-finalizer-names-'))
+    try {
+      const partPath = join(root, '.uploads', UPLOAD_ID, 'parts', '0.part')
+      await mkdir(join(root, '.uploads', UPLOAD_ID, 'parts'), { recursive: true })
+      await writeFile(partPath, BODY)
+      const harness = finalizerHarness(root, () => ({ generation: 1, bypassed: false }))
+      const current = { lifecycle_state: 'active', lifecycle_version: 1 }
+      harness.pool.query.mockResolvedValue({ rows: [current] })
+      const named = () => harness.writeService.create.mock.lastCall![0].mutation.subject
+      const finish = (begunBy: string, by: Partial<UploadPrincipal> & { primarySubject: string }) =>
+        harness.finalizer(
+          { ...session(), ownerSubject: userId, primarySubject: begunBy },
+          [part(root)],
+          undefined,
+          undefined,
+          { drive: 'main', ownerSubject: userId, ...by }
+        )
+
+      await finish(administrator, { primarySubject: userId, authGeneration: 1 })
+      expect(named()).toBe(userId)
+      await finish(userId, {
+        primarySubject: administrator,
+        principalType: 'control-admin',
+        regime: 'canonical_admin',
+        adminGeneration: '7',
+      })
+      expect(named()).toBe(administrator)
+
+      // A caller without a principal leaves only the name that the session has.
+      await harness.finalizer(session(), [part(root)])
+      expect(named()).toBe(FINALIZER_SUBJECT)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

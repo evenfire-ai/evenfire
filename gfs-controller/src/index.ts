@@ -3,7 +3,6 @@ import { constants } from 'node:fs'
 import { lstat, mkdir, open, rm, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
-import { GfsError } from './api/errors'
 import { GfsServingHandler } from './api/serve'
 import { createGfsAuthorityCheckpointer } from './auth/actionAuthority'
 import { KeyConfigError, loadVerificationKey } from './auth/keys'
@@ -29,8 +28,8 @@ import { buildAgentRateLimits } from './quota/rateLimit'
 import { startPr2ReadinessReporter } from './pr2ReadinessReporter'
 import { GfsServer, ReadinessDeps } from './server'
 import { BlobStore } from './storage/blobStore'
-import { createGfsUploadFinalizer } from './upload/uploadFinalizer'
-import { GfsUploadSessionService, uploadCapabilities } from './upload/uploadSession'
+import { createGfsUploadService } from './upload/uploadService'
+import { type GfsUploadSessionService, uploadCapabilities } from './upload/uploadSession'
 
 async function assertUploadV2Ready(
   pool: Pool,
@@ -199,36 +198,14 @@ async function main(): Promise<void> {
       }),
       ...(writeService
         ? {
-            uploadService: (uploadServiceForCleanup = new GfsUploadSessionService({
-              db: pool,
-              tx: new PgTransactor(pool),
+            uploadService: (uploadServiceForCleanup = createGfsUploadService({
+              pool,
               blobs,
               storageMountPath: config.storageMountPath,
               config: config.uploadV2,
-              authorize: async (principal, operation, targetRid) => {
-                if (!targetRid) throw new GfsError('path_invalid', 'upload target is required')
-                const targetContext = await resolveAuthzContext(pool, {
-                  sub: principal.ownerSubject,
-                  drive: principal.drive,
-                  ...(principal.authGeneration === undefined
-                    ? {}
-                    : { authGeneration: principal.authGeneration }),
-                  ...(principal.principalType ? { principalType: principal.principalType } : {}),
-                  ...(principal.brokeredAuthority
-                    ? { brokeredAuthority: principal.brokeredAuthority }
-                    : {}),
-                })
-                const decision = await permissions.authorize(targetContext, targetRid, 'write')
-                if (!decision.allowed)
-                  throw new GfsError('forbidden', `not authorized to ${operation} upload`)
-              },
-              finalize: createGfsUploadFinalizer({
-                pool,
-                storageMountPath: config.storageMountPath,
-                permissions,
-                writeService,
-                audit,
-              }),
+              permissions,
+              writeService,
+              audit,
             })),
           }
         : {}),

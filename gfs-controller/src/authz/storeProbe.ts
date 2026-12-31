@@ -167,6 +167,24 @@ const AUTHORITY_PROJECTION_SQL =
   "AND has_column_privilege(current_user, 'public.gfs_desktop_operator_links', 'state', 'SELECT') " +
   "AND has_column_privilege(current_user, 'public.gfs_desktop_operator_links', 'source', 'SELECT') END) AS authority_links_privileges_ready";
 
+// Whether this role can read the mode at all. A schema from before the authority
+// record has no such table, and a replica must stay ready on it.
+const AUTHORITY_MODE_SQL =
+  ", EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.identity_authority') " +
+  "AND attname = 'mode' AND NOT attisdropped " +
+  "AND has_column_privilege(current_user, attrelid, attnum, 'SELECT')) AS authority_mode_readable";
+
+// Asked only when the mode can be read. In canonical mode the administrators are
+// member accounts, and every one of their requests reads these three columns.
+const MEMBER_ADMINISTRATORS_SQL =
+  "SELECT mode = 'canonical' AS is_canonical, (SELECT count(*) = 3 " +
+  "FROM (VALUES ('users', 'is_administrator', 'bool'), ('users', 'admin_authority_generation', 'int8'), " +
+  "('gfs_desktop_operator_links', 'canonical_admin_user_id', 'uuid')) AS needed (tab, col, typ) " +
+  "JOIN pg_attribute a ON a.attrelid = to_regclass('public.' || needed.tab) AND a.attname = needed.col " +
+  "AND a.atttypid = needed.typ::regtype AND NOT a.attisdropped " +
+  "AND has_column_privilege(current_user, a.attrelid, a.attnum, 'SELECT')) AS administrator_columns_ready " +
+  "FROM identity_authority";
+
 // The reader is deliberately read-only except for append-only audit records.
 // Positive checks alone are insufficient: a stale/manual grant would keep the
 // role Ready while silently expanding its blast radius. These checks use the
@@ -174,6 +192,7 @@ const AUTHORITY_PROJECTION_SQL =
 const READER_COHERENCE_SQL =
   BASE_COHERENCE_SQL +
   AUTHORITY_PROJECTION_SQL +
+  AUTHORITY_MODE_SQL +
   ", has_table_privilege(current_user, 'gfs_resources', 'INSERT, UPDATE, DELETE, TRUNCATE') AS can_mutate_resources, " +
   "has_table_privilege(current_user, 'gfs_grants', 'INSERT, UPDATE, DELETE, TRUNCATE') AS can_mutate_grants, " +
   "has_table_privilege(current_user, 'gfs_shares', 'INSERT, UPDATE, DELETE, TRUNCATE') AS can_mutate_shares, " +
@@ -184,6 +203,7 @@ const READER_COHERENCE_SQL =
 const WRITER_COHERENCE_SQL =
   BASE_COHERENCE_SQL +
   AUTHORITY_PROJECTION_SQL +
+  AUTHORITY_MODE_SQL +
   ", has_table_privilege(current_user, 'gfs_blob_manifests', 'SELECT') AS can_read_manifests, " +
   "has_table_privilege(current_user, 'gfs_blob_manifests', 'INSERT') AS can_insert_manifests, " +
   "has_table_privilege(current_user, 'gfs_blob_manifests', 'UPDATE') AS can_update_manifests, " +
@@ -346,6 +366,21 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
           "permission store coherence check failed: GFS lifecycle authority projection is missing " +
             "(control-api migrations 0095_gfs_lifecycle_authority_projection/0096_control_admin_session_version_default not applied?)"
         );
+      }
+      if (row?.authority_mode_readable === true) {
+        const { rows } = await withTimeout(
+          client.query(MEMBER_ADMINISTRATORS_SQL),
+          connectTimeoutMs,
+          "permission store administrator query"
+        );
+        if (clientError.error) throw clientError.error;
+        if (rows[0]?.is_canonical === true && rows[0].administrator_columns_ready !== true) {
+          throw new Error(
+            "permission store coherence check failed: the columns of member administrators are " +
+              "missing or not readable (control-api migrations 0174_identity_migration_foundation/" +
+              "0181_unified_identity_operator_links not applied, or their grants drifted?)"
+          );
+        }
       }
       if (
         opts.storageRole === "reader" &&

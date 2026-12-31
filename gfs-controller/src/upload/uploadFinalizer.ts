@@ -9,7 +9,12 @@ import type { GfsResource } from '../api/read'
 import type { DbAuditSink, PermissionClient } from '../authz/permissionClient'
 import { resolveAuthzContext } from '../authz/subjectResolver'
 import { GfsWriteService, type TxClient } from '../db/writeStore'
-import type { UploadPartRow, UploadPrincipal, UploadSessionRow } from './uploadSession'
+import {
+  type UploadPartRow,
+  type UploadPrincipal,
+  type UploadSessionRow,
+  uploadPrincipalClaims,
+} from './uploadSession'
 
 function orderedUploadStream(
   storageMountPath: string,
@@ -93,7 +98,12 @@ export function createGfsUploadFinalizer(
       ...(session.wholeSha256 ? { expectedSha256: session.wholeSha256 } : {}),
     }
     const mutation = {
-      subject: session.primarySubject,
+      // The audit names who finishes the upload. The session has the name of who
+      // opened it, which can be the same person in another role: a member then, an
+      // administrator now, or the reverse. That name counts only for a caller
+      // without a principal. There is none today: the one caller is
+      // GfsUploadSessionService.complete, which always hands its principal over.
+      subject: principal?.primarySubject ?? session.primarySubject,
       requestId: session.uploadId,
       audit: deps.audit,
     }
@@ -127,19 +137,10 @@ export function createGfsUploadFinalizer(
       // GFS-09: the V2 live checkpoint for finalization is the one the finalize
       // request already passed (serve.ts checkpointRouteAuthority), outside this
       // publication transaction. Here only the local permission check repeats.
-      const targetContext = await resolveAuthzContext(deps.pool, {
-        sub: reauthorizationPrincipal.ownerSubject,
-        drive: reauthorizationPrincipal.drive,
-        ...(reauthorizationPrincipal.authGeneration === undefined
-          ? {}
-          : { authGeneration: reauthorizationPrincipal.authGeneration }),
-        ...(reauthorizationPrincipal.principalType
-          ? { principalType: reauthorizationPrincipal.principalType }
-          : {}),
-        ...(reauthorizationPrincipal.brokeredAuthority
-          ? { brokeredAuthority: reauthorizationPrincipal.brokeredAuthority }
-          : {}),
-      })
+      const targetContext = await resolveAuthzContext(
+        deps.pool,
+        uploadPrincipalClaims(reauthorizationPrincipal)
+      )
       const decision = await deps.permissions.authorize(targetContext, targetRid, 'write')
       publicationSignal?.throwIfAborted()
       if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {

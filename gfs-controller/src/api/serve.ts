@@ -91,7 +91,13 @@ export interface ServingDeps {
   resolveContext: (
     claims: Pick<
       GfsVerifiedClaims,
-      'sub' | 'drive' | 'brokeredAuthority' | 'principalType' | 'authGeneration'
+      | 'sub'
+      | 'drive'
+      | 'brokeredAuthority'
+      | 'principalType'
+      | 'authGeneration'
+      | 'regime'
+      | 'adminGeneration'
     >,
     requestId?: string
   ) => Promise<AuthzContext>
@@ -540,6 +546,8 @@ export class GfsServingHandler {
       primarySubject: ctx.primarySubject,
       ...(claims.authGeneration === undefined ? {} : { authGeneration: claims.authGeneration }),
       ...(claims.principalType ? { principalType: claims.principalType } : {}),
+      ...(claims.regime ? { regime: claims.regime } : {}),
+      ...(claims.adminGeneration ? { adminGeneration: claims.adminGeneration } : {}),
       ...(claims.brokeredAuthority ? { brokeredAuthority: claims.brokeredAuthority } : {}),
       ...(claims.actionAuthority ? { actionAuthority: claims.actionAuthority } : {}),
     }
@@ -803,6 +811,8 @@ export class GfsServingHandler {
           ...(claims.brokeredAuthority ? { brokeredAuthority: claims.brokeredAuthority } : {}),
           ...(claims.principalType ? { principalType: claims.principalType } : {}),
           ...(claims.authGeneration === undefined ? {} : { authGeneration: claims.authGeneration }),
+          ...(claims.regime ? { regime: claims.regime } : {}),
+          ...(claims.adminGeneration ? { adminGeneration: claims.adminGeneration } : {}),
         },
         requestId
       )

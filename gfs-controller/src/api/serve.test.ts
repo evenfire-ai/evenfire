@@ -438,6 +438,64 @@ describe('GFS Upload v2 route contract', () => {
     })
   })
 
+  it('hands the regime of a member administrator to the resolver and to the upload service', async () => {
+    const administratorId = '22222222-2222-4222-8222-222222222222'
+    const claims: GfsVerifiedClaims = {
+      ...USER_WRITE_CLAIMS,
+      sub: administratorId,
+      principalType: 'control-admin',
+      regime: 'canonical_admin',
+      adminGeneration: '7',
+    }
+    const context = { ...CTX, primarySubject: `canonical_admin:${administratorId}` }
+    let resolved: unknown
+    let received: Record<string, unknown> | undefined
+    const res = new FakeRes()
+    await run(
+      uploadDeps({
+        verifyToken: () => claims,
+        resolveContext: async handed => {
+          resolved = handed
+          return context
+        },
+        uploadService: {
+          ...uploadDeps().uploadService,
+          create: async (input: Record<string, unknown>) => {
+            received = input
+            return { created: true, session: UPLOAD_SESSION }
+          },
+        } as ServingDeps['uploadService'],
+      }),
+      reqBody('/v1/uploads', {
+        method: 'POST',
+        auth: 'Bearer t',
+        body: {
+          operation: 'create',
+          parentRid: RID,
+          name: 'payload.bin',
+          sizeBytes: 4,
+          idempotencyKey: UPLOAD_ID,
+        },
+      }),
+      res
+    )
+    expect(res.statusCode).toBe(201)
+    expect(resolved).toEqual({
+      sub: administratorId,
+      drive: 'main',
+      principalType: 'control-admin',
+      regime: 'canonical_admin',
+      adminGeneration: '7',
+    })
+    expect(received).toMatchObject({
+      ownerSubject: administratorId,
+      primarySubject: `canonical_admin:${administratorId}`,
+      principalType: 'control-admin',
+      regime: 'canonical_admin',
+      adminGeneration: '7',
+    })
+  })
+
   it('creates a session with a Location and writer authorization', async () => {
     const res = new FakeRes()
     const authorize = async () => ({ allowed: true })
