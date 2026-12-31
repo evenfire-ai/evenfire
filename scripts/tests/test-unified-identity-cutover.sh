@@ -57,24 +57,25 @@ done >"$REPO/deploy/components/ghcr-images/kustomization.yaml"
 cat >"$TMP/owner" <<'FAKE'
 #!/bin/bash
 S=@STATE@
-command='' dry='' context='' why=''
+command='' dry='' old='' context='' why=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --context) context="$2" ;;
     --command) command="$2" ;;
     --dry-run) dry=' --dry-run'; shift; continue ;;
+    --old-database) old=' --old-database'; shift; continue ;;
   esac
   shift 2
 done
 echo "$context" >>"$S/contexts"
-echo "owner $command$dry" >>"$S/calls"
+echo "owner $command$dry$old" >>"$S/calls"
 note() { printf '[owner-command] %s\n' "$*" >&2; }
 asks() { local typed=''; note "$2"; IFS= read -r typed; [ "$typed" = "$1" ]; }
 finish() {
   code=$?
   trap '' INT TERM
   rm -f "$S/pod"
-  echo "owner $command$dry: $code" >>"$S/calls"
+  echo "owner $command$dry$old: $code" >>"$S/calls"
   exit "$code"
 }
 trap finish EXIT
@@ -105,6 +106,12 @@ case "$command" in
   prepare-reactivation) : >"$S/floor" ;;
   start)
     if [ "$(cat "$S/note" 2>/dev/null)" = activate ] && [ "$(cat "$S/mode")" = legacy ]; then
+      starts_services
+      exit 0
+    fi
+    if [ -n "$old" ]; then
+      [ "$(cat "$S/note" 2>/dev/null)" = restore ] || exit 2
+      floor_fits || exit 5
       starts_services
       exit 0
     fi
@@ -497,6 +504,8 @@ sign-in admin admin: 401
 run_control_api_of NEW
 no_old_administrator
 owner stop: 0
+owner start --old-database: 0
+owner stop: 0
 replace_volume
 load_backup before-switch
 run_new_migration
@@ -700,6 +709,7 @@ run --from 6
 expect_status 0 'step 6 again after the release floor was changed'
 expect_text "$LOG" 'the release floor says the old accounts already' 'step 6 again after the release floor was changed'
 expect_no_text "$S/calls" start_control_api_by_hand 'step 6 again after the release floor was changed'
+expect_no_text "$S/calls" --old-database 'step 6 again after the release floor was changed'
 expect_text "$S/calls" 'load_backup before-switch' 'step 6 again after the release floor was changed'
 # Nothing runs any more when a restore is repeated, and then the stop keeps its time. That
 # is from the first try, or set back, and the wait would be over.

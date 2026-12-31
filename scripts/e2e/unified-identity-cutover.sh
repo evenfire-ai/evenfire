@@ -764,6 +764,12 @@ reopen() {
 
 step_6() {
   require_file_logins
+  if ! services_are_noted; then
+    check 'the script stops everything that uses the database' owner_ends_with 0 stop
+    check 'who gives the restore up starts the services with the old database, without a wait' \
+      owner_ends_with 0 start --old-database
+    check 'all services run again' wait_for 300 services_run
+  fi
   restore before-switch
   check 'the old accounts are back in the database' database_says legacy
   if floor_says legacy; then
@@ -787,7 +793,7 @@ step_6() {
   check 'the file from before the switch can be read' old_file_is_there
   use_installation
   not_covered 'the wait of 65 minutes after a restore: the rehearsal sets the time of the stop back'
-  not_covered 'keeping the old volume during a restore, as the guide asks for: the rehearsal deletes it'
+  not_covered 'keeping the old volume during a restore, as the guide asks for, and going back to it: the rehearsal deletes it. So the release floor does not get its deployment back that way either'
 }
 
 # The first Ctrl-C: some services are stopped, and nothing is switched.
