@@ -98,7 +98,7 @@ async function confirmChange(page: Page, change: 'promote' | 'demote') {
   await expect(question).toBeHidden()
 }
 
-/** Whatever went wrong before: the test member does not stay an administrator. */
+/** Does nothing when the test has demoted the member already. */
 async function demoteAgain(page: Page) {
   const { admins } = await readAdministrators(page)
   for (const { id, adminGeneration } of admins.filter(({ email }) => email === MEMBER.email)) {
@@ -106,16 +106,15 @@ async function demoteAgain(page: Page) {
       headers: { 'Idempotency-Key': randomUUID() },
       data: { observedGeneration: adminGeneration, confirm: { action: 'demote', userId: id } },
     })
-    expect(answer.status(), 'the test member must not stay an administrator').toBe(200)
+    expect(answer.status()).toBe(200)
   }
 }
 
-/** And no invitation stays open. */
 async function cancelInvitation(page: Page, invited: string) {
   const { invitations } = await readAdministrators(page)
   for (const { id } of invitations.filter(({ email }) => email === invited)) {
     const answer = await page.request.delete(`${API}/control-admin-invitations/${id}`)
-    expect(answer.status(), 'the invitation must not stay open').toBe(200)
+    expect(answer.status()).toBe(200)
   }
 }
 
@@ -126,6 +125,12 @@ function skipWhen(condition: boolean, reason: string) {
     test.skip(condition, reason)
   })
 }
+
+/**
+ * What the running test has to take back, and what to do by hand when that fails. A hook does
+ * it: that runs after a test that ran out of time too, and with a time limit of its own.
+ */
+let cleanUp: { run: () => Promise<void>; byHand: string } | null = null
 
 /** Playwright's rule for a Secure cookie in the requests of a test (isLocalHostname). */
 function requireHostWithSession() {
@@ -146,6 +151,15 @@ test.describe('Control UI — administrators with unified accounts', () => {
 
   test.beforeEach(requireHostWithSession)
 
+  test.afterEach(async () => {
+    if (!cleanUp) return
+    const { run, byHand } = cleanUp
+    cleanUp = null
+    await run().catch(error => {
+      throw new Error(`The test could not clean up. ${byHand}\n${error}`)
+    })
+  })
+
   test('an administrator promotes and demotes', async ({ page, browser }) => {
     // Four sign-ins, with 13 seconds before each of them.
     test.setTimeout(240_000)
@@ -153,30 +167,30 @@ test.describe('Control UI — administrators with unified accounts', () => {
     expect(await signIn(page, ADMINISTRATOR)).toBe(200)
     await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
 
-    try {
-      // Before: the member is signed in nowhere, and the page does not say why.
-      const before = await signInElsewhere(browser, MEMBER)
-      expect(before.status).toBe(401)
-      await expect(before.page.getByRole('alert')).toHaveText(NO_ADMINISTRATOR)
+    // Before: the member is signed in nowhere, and the page does not say why.
+    const before = await signInElsewhere(browser, MEMBER)
+    expect(before.status).toBe(401)
+    await expect(before.page.getByRole('alert')).toHaveText(NO_ADMINISTRATOR)
 
-      // Promote the member. They sign in with the password that they have already.
-      await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
-      await page.getByRole('tab', { name: /^Members/ }).click()
-      await page.getByPlaceholder('Search members').fill(MEMBER.email)
-      await page.getByRole('row').filter({ hasText: MEMBER.email }).click()
-      await confirmChange(page, 'promote')
-      const promoted = await signInElsewhere(browser, MEMBER)
-      expect(promoted.status).toBe(200)
-      await expect(promoted.page.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
-
-      // Demote them. That ends the session that they have, and they get no other one.
-      await confirmChange(page, 'demote')
-      await promoted.page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
-      await expect(promoted.page.locator(CUI_AUTH.USERNAME_INPUT)).toBeVisible()
-      expect((await signInElsewhere(browser, MEMBER)).status).toBe(401)
-    } finally {
-      await demoteAgain(page)
+    // Promote the member. They sign in with the password that they have already.
+    await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
+    await page.getByRole('tab', { name: /^Members/ }).click()
+    await page.getByPlaceholder('Search members').fill(MEMBER.email)
+    await page.getByRole('row').filter({ hasText: MEMBER.email }).click()
+    cleanUp = {
+      run: () => demoteAgain(page),
+      byHand: `${MEMBER.email} can still be an administrator. Demote this person in Control UI.`,
     }
+    await confirmChange(page, 'promote')
+    const promoted = await signInElsewhere(browser, MEMBER)
+    expect(promoted.status).toBe(200)
+    await expect(promoted.page.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
+
+    // Demote them. That ends the session that they have, and they get no other one.
+    await confirmChange(page, 'demote')
+    await promoted.page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
+    await expect(promoted.page.locator(CUI_AUTH.USERNAME_INPUT)).toBeVisible()
+    expect((await signInElsewhere(browser, MEMBER)).status).toBe(401)
   })
 
   test.describe('with mail', () => {
@@ -190,28 +204,28 @@ test.describe('Control UI — administrators with unified accounts', () => {
       expect(await signIn(page, ADMINISTRATOR)).toBe(200)
       await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
 
-      try {
-        await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
-        await page.getByRole('tab', { name: /^Admins/ }).click()
-        await page.getByRole('button', { name: 'Invite admin' }).click()
-        const lookup = page.waitForResponse(response => response.url().endsWith('/lookup'))
-        await page.getByRole('textbox', { name: 'Email' }).fill(invited)
-        await page.getByRole('button', { name: 'Continue' }).click()
-        expect(await (await lookup).json()).toMatchObject({ kind: 'new_account' })
-        const invitation = page.waitForResponse(response =>
-          response.url().endsWith('/control-admin-invitations')
-        )
-        await page.getByRole('button', { name: /^Send invit/ }).click()
-        expect(
-          (await invitation).status(),
-          'the invitation was not sent. Set E2E_NO_MAIL=1 where nothing can send mail'
-        ).toBe(201)
-        expect((await readAdministrators(page)).invitations.map(({ email }) => email)).toContain(
-          invited
-        )
-      } finally {
-        await cancelInvitation(page, invited)
+      cleanUp = {
+        run: () => cancelInvitation(page, invited),
+        byHand: `The invitation to ${invited} can still be open. Cancel it in Control UI.`,
       }
+      await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
+      await page.getByRole('tab', { name: /^Admins/ }).click()
+      await page.getByRole('button', { name: 'Invite admin' }).click()
+      const lookup = page.waitForResponse(response => response.url().endsWith('/lookup'))
+      await page.getByRole('textbox', { name: 'Email' }).fill(invited)
+      await page.getByRole('button', { name: 'Continue' }).click()
+      expect(await (await lookup).json()).toMatchObject({ kind: 'new_account' })
+      const invitation = page.waitForResponse(response =>
+        response.url().endsWith('/control-admin-invitations')
+      )
+      await page.getByRole('button', { name: /^Send invit/ }).click()
+      expect(
+        (await invitation).status(),
+        'the invitation was not sent. Set E2E_NO_MAIL=1 where nothing can send mail'
+      ).toBe(201)
+      expect((await readAdministrators(page)).invitations.map(({ email }) => email)).toContain(
+        invited
+      )
     })
   })
 })
