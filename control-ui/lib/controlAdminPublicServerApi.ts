@@ -110,10 +110,10 @@ export async function readIdentityCapabilitiesServer(): Promise<IdentityCapabili
       signal: AbortSignal.timeout(PUBLIC_TOKEN_TIMEOUT_MS),
     })
     if (res.ok) return parseIdentityCapabilities(await res.json())
-    // The answer of something else than control-api may be no JSON. That is a failure too.
-    if (isMissingCapabilitiesRoute(res.status, await res.json())) {
-      return CAPABILITIES_BEFORE_THE_ROUTE
-    }
+    // Only the body of a 404 says more. The answer of something else than control-api may be
+    // no JSON, and then the status is what helps in the log.
+    const body: unknown = res.status === 404 ? await res.json().catch(() => null) : null
+    if (isMissingCapabilitiesRoute(res.status, body)) return CAPABILITIES_BEFORE_THE_ROUTE
     throw new Error(`the identity capabilities answered ${res.status}`)
   } catch (error) {
     console.warn('[ControlUI] the identity capabilities could not be read', {

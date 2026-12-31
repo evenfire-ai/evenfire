@@ -100,6 +100,26 @@ describe('the link that confirms a new address', () => {
   })
 })
 
+it.each([
+  [502, '<html><body>Bad Gateway</body></html>'],
+  [503, ''],
+  [404, '<html><body>Not Found</body></html>'],
+])('a %i without JSON about the accounts is logged with its status', async (status, body) => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/capabilities')
+        ? new Response(body, { status })
+        : Response.json(done(false).body)
+    )
+  )
+  render(await ConfirmControlAdminEmailPage({ params: Promise.resolve({ token: TOKEN }) }))
+  expect(wayOn()).toHaveTextContent('Return to settings')
+  expect(vi.mocked(console.warn).mock.calls).toEqual([
+    [expect.any(String), { reason: `the identity capabilities answered ${status}` }],
+  ])
+})
+
 describe('the link that resets a password', () => {
   async function openReset({ status, body }: ReturnType<typeof refused>) {
     vi.stubGlobal(
