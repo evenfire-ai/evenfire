@@ -535,7 +535,7 @@ volume](#go-back-to-the-old-volume).
      : "${KCTX:?}" "${NS:?}"
      (
        . deploy/scripts/lib/gfs-dsn-probe.sh
-       SQL=
+       SQL='SET log_min_error_statement = panic;' # keeps a failed statement out of the server log
        for role in gfs_controller:gfs-controller-db gfs_controller_reader:gfs-controller-reader-db; do
          PASSWORD=$(kubectl --context "$KCTX" -n gfs get secret "${role#*:}" -o jsonpath='{.data.connection-string}' | base64 -d | gfs_dsn_password) ||
            { echo "No valid connection string in ${role#*:}"; exit 1; }

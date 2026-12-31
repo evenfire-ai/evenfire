@@ -730,6 +730,9 @@ def password(dsn):
 
 
 if line.startswith("exec -i deployment/control-postgres -- sh -c "):
+    if "GUIDE_PG" in os.environ:
+        docker = os.environ["REAL_DOCKER"]
+        os.execv(docker, [docker, "exec", "-i", os.environ["GUIDE_PG"]] + args[7:])
     alter(line + sys.stdin.read())
     done()
 if line.startswith("exec -i deploy/control-postgres -- psql"):
@@ -1035,7 +1038,7 @@ GRANT SELECT, DELETE ON schema_migrations TO trace_maintenance_runtime;
 GRANT SELECT ON users TO workflow_recipes_runtime;
 GRANT SELECT (id, status) ON control_admin_users TO gfs_controller, gfs_controller_reader;
 REVOKE CONNECT ON DATABASE profiles FROM PUBLIC;
-GRANT CONNECT ON DATABASE profiles TO control_api_runtime, gfs_controller_reader;
+GRANT CONNECT ON DATABASE profiles TO control_api_runtime, gfs_controller, gfs_controller_reader;
 ALTER DATABASE profiles SET statement_timeout = '41s';
 ALTER ROLE control_api_runtime IN DATABASE profiles SET lock_timeout = '7s';
 CREATE DATABASE fixture_extra;
@@ -1196,6 +1199,106 @@ shows '^STOP: roles NOT restored. Volume pv-new-2, tables: 3' 'a volume with tab
 [ -z "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]')" ] || fail 'a volume with tables is labeled as seen empty'
 [ "$(target_sql 'SELECT count(*) FROM users')" = 3 ] || fail 'the restored database was changed by a second paste'
 pass 'step 3 of the restore guide restores a backup, shows no account and never drops a finished restore'
+
+# ── step 6 of the restore guide, on the restored database ──────────────────
+# The server asks for the password over TCP, as it does for the GFS controllers.
+"$REAL_DOCKER" exec "$TARGET" sh -c \
+  'printf "local all all trust\nhost all all all scram-sha-256\n" >"$PGDATA/pg_hba.conf"'
+[ "$(target_sql 'SELECT pg_reload_conf()')" = t ] || fail 'the server did not read its new rules'
+secret_password() { # <secret>
+  ruby -rjson -rbase64 -ruri -e '
+    puts URI(Base64.decode64(JSON.parse(File.read(ARGV[0]))["secrets"][ARGV[1]]["data"]["connection-string"])).password
+  ' "$GFS_MODEL" "$1"
+}
+gfs_login() { # <role> <secret>: log in with the password of the Secret, and say how the server checked it
+  # shellcheck disable=SC2016
+  secret_password "$2" | "$REAL_DOCKER" exec -i "$TARGET" sh -c 'IFS= read -r PGPASSWORD; export PGPASSWORD
+    exec psql -XAtqw -h 127.0.0.1 -U "$1" -d profiles -c "SELECT current_user, system_user"' sh "$1" >"$TMP/login" 2>&1
+}
+both_refused() { # <error of the server> <what>
+  local pair
+  for pair in gfs_controller:gfs-controller-db gfs_controller_reader:gfs-controller-reader-db; do
+    ! gfs_login "${pair%:*}" "${pair#*:}" || fail "$2: ${pair%:*} can log in"
+    grep -q "$1" "$TMP/login" || { cp "$TMP/login" "$TMP/out"; fail "$2: ${pair%:*} was refused for another reason"; }
+  done
+}
+both_log_in() { # <what>
+  local pair role
+  for pair in gfs_controller:gfs-controller-db gfs_controller_reader:gfs-controller-reader-db; do
+    role="${pair%:*}"
+    gfs_login "$role" "${pair#*:}" && [ "$(cat "$TMP/login")" = "$role|scram-sha-256:$role" ] ||
+      { cp "$TMP/login" "$TMP/out"; fail "$1: $role cannot log in with the password of its Secret"; }
+  done
+}
+no_password_in() { # <file>...
+  local secret
+  for secret in gfs-controller-db gfs-controller-reader-db; do
+    [ -n "$(secret_password "$secret")" ] || fail "no password in $secret"
+    ! secret_password "$secret" | grep -qF -f - -- "$@" || fail "the password of $secret appears in: $*"
+  done
+}
+gfs_model 's["committed"].transform_values! { SecureRandom.hex(24) }'
+secret_state rollout-running
+for _ in $(seq 1 100); do
+  gfs_login gfs_controller gfs-controller-db || break # the new rules are in force
+  sleep 0.1
+done
+both_refused 'password authentication failed' 'after the restore'
+
+# The statements wait for a lock while the process lists are read.
+"$REAL_DOCKER" exec "$TARGET" psql -Xq -U fixture_admin -d profiles \
+  -c 'BEGIN; LOCK TABLE pg_authid IN SHARE MODE; SELECT pg_sleep(60)' >"$TMP/holder.out" 2>&1 &
+holder=$!
+on_pg_authid() { # <true|false>: is a lock granted, or waited for?
+  for _ in $(seq 1 100); do
+    [ "$(target_sql "SELECT count(*) FROM pg_locks WHERE relation = 'pg_authid'::regclass
+      AND mode IN ('ShareLock', 'RowExclusiveLock') AND granted = $1")" = 0 ] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+on_pg_authid true || { cp "$TMP/holder.out" "$TMP/out"; fail 'the lock was not taken'; }
+: >"$TMP/out"
+paste_gfs "$GFS_PASSWORD_BLOCK" &
+pasted=$!
+on_pg_authid false || fail 'the block with the passwords does not reach the server'
+ps -axww -o command >"$TMP/processes-here"
+"$REAL_DOCKER" exec "$TARGET" sh -c 'for p in /proc/[0-9]*; do tr "\0" " " <"$p/cmdline"; echo; done' \
+  >"$TMP/processes-pod" 2>/dev/null || true # the next lines see whether the list has the command
+grep -q "exec -i $TARGET sh -c psql -Xq" "$TMP/processes-here" && grep -q '^psql -Xq -v ON_ERROR_STOP=1' "$TMP/processes-pod" ||
+  fail 'the process lists were read too early or too late'
+target_sql "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)' AND pid <> pg_backend_pid()" >/dev/null
+wait "$holder" || true # its session was ended
+wait "$pasted" || true # the line below judges it
+[ "$(cat "$TMP/out")" = OK ] || fail 'the block with the passwords shows something else than OK'
+no_password_in "$TMP/processes-here" "$TMP/processes-pod"
+both_log_in 'after the block with the passwords'
+
+secret_state ready
+: >"$TMP/out"
+paste_gfs "$GFS_NOLOGIN_BLOCK" || true # the line below judges it
+[ "$(tail -n 1 "$TMP/out")" = OK ] || fail 'the login of the roles was not taken away'
+both_refused 'is not permitted to log in' 'after NOLOGIN'
+secret_state rollout-running
+: >"$TMP/out"
+paste_gfs "$GFS_PASSWORD_BLOCK" || true # the line below judges it
+[ "$(cat "$TMP/out")" = OK ] || fail 'a role without a login did not get its password'
+both_log_in 'after NOLOGIN and the block with the passwords'
+paste_gfs "$GFS_NOLOGIN_BLOCK" || true # the lines below judge it
+grep -q '^STOP: the Secrets say: rollout-running rollout-running' "$TMP/out" || fail 'the state of the Secrets is not shown'
+both_log_in 'after a NOLOGIN block that stopped'
+
+# The server logs a statement that fails, and these have the passwords in them.
+target_sql 'ALTER ROLE gfs_controller_reader RENAME TO fixture_renamed' >/dev/null
+: >"$TMP/out"
+paste_gfs "$GFS_PASSWORD_BLOCK" || true # the line below judges it
+grep -q '^STOP: see above' "$TMP/out" && grep -q 'role "gfs_controller_reader" does not exist' "$TMP/out" ||
+  fail 'a role that is missing is not named'
+target_sql 'ALTER ROLE fixture_renamed RENAME TO gfs_controller_reader' >/dev/null
+"$REAL_DOCKER" logs "$TARGET" >"$TMP/server.log" 2>&1
+grep -q 'role "gfs_controller_reader" does not exist' "$TMP/server.log" || fail 'the log of the server was not read'
+no_password_in "$TMP/out" "$TMP/server.log"
+pass 'step 6 of the restore guide gives both GFS roles the password of their Secret and shows it nowhere'
 
 # ── the first blocks of the guide ──────────────────────────────────────────
 mkdir "$TMP/guide-backup"
