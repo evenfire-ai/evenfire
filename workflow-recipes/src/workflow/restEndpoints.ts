@@ -27,6 +27,7 @@ import {
 import type { DbRunProcessor, WorkflowRunPhase } from '../reconciler/dbRunProcessor'
 import { getErrorCode } from '../reconciler/k8sErrors'
 import { classifyWorkflowRunStoreError } from '../reconciler/workflowRunStoreErrors'
+import { type AdminProofCheck, createAdminProofCheck } from './adminProofCheck'
 import { JwtTokenFactory } from './jwtTokenFactory'
 import {
   CODEX_UNASSIGNED_CONNECTION_KEY,
@@ -52,6 +53,7 @@ const WORKFLOW_RUN_ID_LABEL = 'clerum.io/workflow-run-id'
 type WorkflowEndpointHandlerOptions = {
   traceReporter?: GovernedTraceReporter | null
   dbRunProcessor?: DbRunProcessor | null
+  checkAdminProof?: AdminProofCheck
 }
 
 type JsonPatchOperation = {
@@ -575,6 +577,36 @@ export function createWorkflowEndpointHandlers(
   const statusOutputPreviewMaxChars = loadConfig().workflowStepOutputPreviewMaxChars
   const traceReporter = options.traceReporter ?? null
   const dbRunProcessor = options.dbRunProcessor ?? null
+  const checkAdminProof = options.checkAdminProof ?? createAdminProofCheck()
+
+  /**
+   * Asks once more for the administrator who wants something from the storage of a
+   * recipe. Has to be the last call before each request to the storage. Returns the
+   * answer for somebody who is not one any more, or null.
+   *
+   * Without a delegation there is nothing to ask: the token is one of an
+   * administrator from before the change to member accounts, or of a member.
+   * `deleted` names the files that are gone already.
+   */
+  async function stopForAdmin(
+    claims: AuthenticatedRequest['tokenClaims'],
+    deleted?: string[]
+  ): Promise<{ status: number; body: Record<string, unknown> } | null> {
+    if (!claims.adminDelegation) return null
+    const answer = await checkAdminProof(claims.adminDelegation)
+    if (answer === 'current') return null
+    log.warn('Stopped before the storage of a recipe because of its administrator', {
+      recipeName: claims.recipeName,
+      admin: claims.sub,
+      answer,
+      ...(deleted ? { deleted } : {}),
+    })
+    const [status, error, message] =
+      answer === 'refused'
+        ? [403, 'admin_proof_stale', 'The administrator who asked for this is not one any more.']
+        : [503, 'admin_proof_unverifiable', 'It cannot be verified who asks for this. Try again.']
+    return { status, body: { error, message, ...(deleted ? { deleted } : {}) } }
+  }
 
   async function readRecipe(recipeName: string, namespace: string): Promise<unknown | null> {
     try {
@@ -1513,6 +1545,8 @@ export function createWorkflowEndpointHandlers(
       const notFoundRetryDelays =
         backend.component === 'mcp-host' ? [] : ARTIFACT_READER_NOT_FOUND_RETRY_DELAYS_MS
       for (let attempt = 0; ; attempt++) {
+        const stopped = await stopForAdmin(claims)
+        if (stopped) return stopped
         try {
           upstream = await fetch(target, {
             method: 'GET',
@@ -1637,8 +1671,11 @@ export function createWorkflowEndpointHandlers(
         backends: backends.map(backend => backend.component),
       })
 
+      const deleted: string[] = []
       for (const backend of backends) {
         const target = `${backend.url}/api/v1/workflow/artifacts`
+        const stopped = await stopForAdmin(claims, deleted)
+        if (stopped) return stopped
         let upstream: Response
         try {
           upstream = await fetch(target, {
@@ -1665,6 +1702,10 @@ export function createWorkflowEndpointHandlers(
             status: upstream.status,
             body: { error: `Upstream returned ${upstream.status}` },
           }
+        }
+        for (const artifact of listDeclaredArtifacts(recipe)) {
+          const { url } = resolveArtifactBackend(recipe, recipeName, sandboxNamespace, artifact)
+          if (url === backend.url) deleted.push(artifact.name)
         }
       }
 
@@ -1751,6 +1792,8 @@ export function createWorkflowEndpointHandlers(
         admin: claims.sub,
       })
 
+      const stopped = await stopForAdmin(claims, [])
+      if (stopped) return stopped
       let upstream: Response
       try {
         upstream = await fetch(target, {

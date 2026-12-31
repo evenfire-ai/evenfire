@@ -10,6 +10,12 @@ export interface AuthenticatedRequest {
     runId?: string
     artifactName?: string
     scopes: string[]
+    /**
+     * The token itself, when control-api has signed it for an administrator whom it
+     * can check again (AdminProofCheck). Nothing else needs it, and it must not get
+     * into a log.
+     */
+    adminDelegation?: string
   }
 }
 
@@ -94,6 +100,8 @@ export async function verifyIncomingToken(
   const runId = (payload as JWTPayload & { runId?: string }).runId
   const artifactName = (payload as JWTPayload & { artifactName?: string }).artifactName
   const scopes = (payload as JWTPayload & { scopes?: string[] }).scopes ?? []
+  // Only control-api can read what the proof says. One it cannot read is refused there.
+  const hasAdminProof = expectedIssuer === CONTROL_API_ISSUER && payload.adminProof !== undefined
 
   if (!sub) throw new Error('JWT missing required claim: sub')
   if (!aud) throw new Error('JWT missing required claim: aud')
@@ -109,6 +117,7 @@ export async function verifyIncomingToken(
     ...(typeof runId === 'string' ? { runId } : {}),
     ...(typeof artifactName === 'string' ? { artifactName } : {}),
     scopes,
+    ...(hasAdminProof ? { adminDelegation: token } : {}),
   }
 }
 
