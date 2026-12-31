@@ -1,7 +1,7 @@
-import { type Request, type RequestHandler, Router } from 'express'
+import { type ErrorRequestHandler, type Request, type RequestHandler, Router } from 'express'
 import bcrypt from 'bcryptjs'
 import { ipKeyGenerator } from 'express-rate-limit'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
@@ -58,7 +58,10 @@ import {
   confirmOwnEmailChange,
 } from '../../services/identity/accountEmail.js'
 import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
-import type { AuthorityState } from '../../services/identity/authorityMode.js'
+import {
+  type AuthorityState,
+  LegacyAdminAuthorityError,
+} from '../../services/identity/authorityMode.js'
 import { currentAuthority } from '../../services/identity/currentAuthority.js'
 import { findMemberAdministrator } from '../../services/identity/memberAdministrator.js'
 import { setupInitialAdminWithDesktopWorkspace } from '../../services/initialAdminSetupService.js'
@@ -81,6 +84,37 @@ const ADMIN_PASSWORD_MAX_LENGTH = 256
 const DESKTOP_ACCESS_ALREADY_ACCEPTED_REASON = 'desktop_invitation_already_accepted'
 
 const logger = rootLogger.child({ module: 'admin-auth' })
+
+/**
+ * The sign-out while nobody can verify which accounts administer the installation. The
+ * session cannot be ended on the server then, but the person wants to leave this browser,
+ * so the cookie goes all the same.
+ */
+const signOutUnverified: ErrorRequestHandler = (error, req, res, next) => {
+  if (
+    res.headersSent ||
+    !(error instanceof LegacyAdminAuthorityError) ||
+    error.code !== 'authority_unverifiable'
+  ) {
+    next(error)
+    return
+  }
+  const correlationId = req.correlationId ?? randomUUID()
+  logger.warn(
+    { event: 'admin_sign_out_unverified', correlationId },
+    'the session of an administrator was ended in the browser only'
+  )
+  clearHttpOnlySessionCookie(req, res, CONTROL_UI_ADMIN_SESSION_COOKIE)
+  res.setHeader('Cache-Control', 'no-store')
+  res.status(error.status).json({
+    error: error.code,
+    message:
+      'You are signed out in this browser. The session was not ended on the server, because ' +
+      'control-api cannot verify who administers this installation. It opens nothing while ' +
+      'that lasts, and afterwards it stays valid until it expires.',
+    correlationId,
+  })
+}
 
 function remoteAddressOf(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown'
@@ -870,7 +904,8 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
       else await writeAsAdmin(req, () => revokeAdminTokenJti(jti, exp))
       clearHttpOnlySessionCookie(req, res, CONTROL_UI_ADMIN_SESSION_COOKIE)
       res.status(200).json({ ok: true })
-    })
+    }),
+    signOutUnverified
   )
 
   return router

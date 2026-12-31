@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express, { type Express, type Request } from 'express'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Pool, type PoolClient } from 'pg'
@@ -121,6 +121,8 @@ describeRealPostgres('the proof of a canonical administrator on real PostgreSQL'
     floors = await mkdtemp(join(tmpdir(), 'admin-proof-floor-'))
     await writeFile(join(floors, 'identityAuthority'), 'canonical')
     await writeFile(join(floors, 'deploymentId'), DEPLOYMENT)
+    await mkdir(join(floors, 'damaged'))
+    await writeFile(join(floors, 'damaged', 'identityAuthority'), '')
 
     app = express()
     app.get('/guarded', requireAuthForControlUI, (req, res) => {
@@ -740,6 +742,36 @@ describeRealPostgres('the proof of a canonical administrator on real PostgreSQL'
     expect((await logout(admin.token)).status).toBe(401)
     expect((await guarded(other.token)).status).toBe(200)
   })
+
+  it.each(['unified', 'old'] as const)(
+    'a sign-out that cannot be verified ends the session in the browser and says so: %s accounts',
+    async accounts => {
+      if (accounts === 'old') await legacyMode()
+      const token =
+        accounts === 'old' ? await legacyAdministrator(randomUUID()) : (await administrator()).token
+      const cleared = `${CONTROL_UI_ADMIN_SESSION_COOKIE}=;`
+      const { identityFloorDir } = config
+      config.identityFloorDir = join(floors, 'damaged')
+      const response = await logout(token)
+      expect(response.status).toBe(503)
+      expect(response.body).toEqual({
+        error: 'authority_unverifiable',
+        message: expect.stringMatching(/signed out in this browser.*not ended on the server/i),
+        correlationId: expect.any(String),
+      })
+      expect(String(response.headers['set-cookie'])).toContain(cleared)
+
+      // What the answer says is true: the session is good again afterwards. No other
+      // request loses its cookie for this.
+      const refused = await guarded(token)
+      expect(refused.status).toBe(503)
+      expect(refused.headers['set-cookie']).toBeUndefined()
+      config.identityFloorDir = identityFloorDir
+      expect((await guarded(token)).status).toBe(200)
+      expect((await logout(token)).status).toBe(200)
+      expect((await guarded(token)).status).toBe(401)
+    }
+  )
 
   it('logout between the guard and the write writes nothing', async () => {
     const admin = await administrator()
