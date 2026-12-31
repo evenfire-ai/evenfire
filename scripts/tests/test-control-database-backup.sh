@@ -17,12 +17,13 @@ TMP="$(mktemp -d)"
 TMP="$(cd -P -- "$TMP" && pwd -P)"
 SRC="control-db-backup-test-$$-$RANDOM"
 TENANT_SRC="$SRC-tenant"
+TARGET="$SRC-restored"
 BIN="$TMP/bin"
 mkdir -p "$BIN"
 
 cleanup() {
   local log name
-  "$REAL_DOCKER" rm -f -v "$SRC" "$TENANT_SRC" >/dev/null 2>&1 || true
+  "$REAL_DOCKER" rm -f -v "$SRC" "$TENANT_SRC" "$TARGET" >/dev/null 2>&1 || true
   # A failing script under test may leave its container: remove those too.
   for log in "$TMP"/*.docker; do
     [ -f "$log" ] || continue
@@ -291,7 +292,7 @@ pass 'the restore guide keeps the old volume from every start and after every st
 mkdir "$TMP/model-bin"
 cat >"$TMP/model-bin/kubectl" <<'STUB'
 #!/usr/bin/env python3
-import json, os, re, subprocess, sys
+import json, os, re, sys
 
 model = os.environ["CLUSTER_MODEL"]
 state = json.load(open(model))
@@ -393,6 +394,14 @@ def running(name):
 
 
 
+if verb == "exec":
+    if not running(args[2].split("/")[1]) or "GUIDE_PG" not in os.environ:
+        done(code=1, error="error: unable to upgrade connection: no pod")
+    settle()
+    json.dump(state, open(model, "w"))
+    sys.stdout.flush()
+    docker = os.environ["REAL_DOCKER"]
+    os.execv(docker, [docker, "exec", "-i", os.environ["GUIDE_PG"]] + args[4:])
 if verb == "scale":
     for target in args[2:]:
         state["replicas"][target.split("/")[1]] = int(what.split("=")[1])
@@ -528,14 +537,14 @@ paste() { # <block> [<placeholder>=<value>...]
       . ./shell
       . ./block
       rc=$?
-      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV)="; declare -f pg || true; } >shell
+      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|ROLES_RESTORED|DB_RESTORED|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV)="; declare -f pg || true; } >shell
       exit $rc'
   ) >"$TMP/out" 2>&1
 }
 model() { # <ruby expression over s>
   ruby -rjson -e 's = JSON.parse(File.read(ENV["CLUSTER_MODEL"])); puts eval(ARGV[0])' "$1"
 }
-says() { grep -q "$1" "$TMP/out" || fail "$2"; }
+shows() { grep -q "$1" "$TMP/out" || fail "$2"; }
 set_model() { # <ruby statement over s>
   ruby -rjson -e 's = JSON.parse(File.read(ENV["CLUSTER_MODEL"])); eval(ARGV[0]); File.write(ENV["CLUSTER_MODEL"], s.to_json)' "$1"
 }
@@ -554,12 +563,12 @@ new_volume() { # step 2 on a new cluster
   [ "$(model 's["claim"]["spec"]["volumeName"]')" = pv-new-2 ] || fail "$1: Postgres is not on a new volume"
 }
 new_volume back
-paste "$VOLUMES_BLOCK" && says 'pv-old .*Released' 'the list does not show the old volume'
+paste "$VOLUMES_BLOCK" && shows 'pv-old .*Released' 'the list does not show the old volume'
 paste "$GO_BACK_NAME_BLOCK" "<name of the old volume>=pv-old"
-paste "$GO_BACK_SIZE_BLOCK" && says "^Size: '5Gi'" 'the size of the first claim is not read'
-paste "$GO_BACK_CLAIM_BLOCK" && says '^OK: pv-old' 'no claim was written for the old volume'
-paste "$GO_BACK_STOP_BLOCK" && says '^OK' 'the new claim was not deleted'
-paste "$GO_BACK_START_BLOCK" && says '^OK: Postgres runs on pv-old' 'Postgres does not run on the old volume'
+paste "$GO_BACK_SIZE_BLOCK" && shows "^Size: '5Gi'" 'the size of the first claim is not read'
+paste "$GO_BACK_CLAIM_BLOCK" && shows '^OK: pv-old' 'no claim was written for the old volume'
+paste "$GO_BACK_STOP_BLOCK" && shows '^OK' 'the new claim was not deleted'
+paste "$GO_BACK_START_BLOCK" && shows '^OK: Postgres runs on pv-old' 'Postgres does not run on the old volume'
 [ "$(model 's["volumes"].keys.sort.join(" ")')" = 'pv-new-2 pv-old' ] || fail 'going back lost a volume'
 [ "$(model 's["claim"]["spec"]["resources"]["requests"]["storage"]')" = 5Gi ] ||
   fail 'the claim of the old volume does not ask for the size of the first claim'
@@ -571,7 +580,7 @@ rm "$WORK_DIR/control-postgres-claim.json"
 paste "$GO_BACK_NAME_BLOCK" "<name of the old volume>=pv-old"
 paste "$GO_BACK_SIZE_BLOCK" || true # the next block says what is missing
 ! paste "$GO_BACK_CLAIM_BLOCK" || fail 'a claim without a size was accepted'
-says 'GO_BACK_SIZE: set it first' 'the missing size is not named'
+shows 'GO_BACK_SIZE: set it first' 'the missing size is not named'
 [ ! -e "$WORK_DIR/control-postgres-old-claim.json" ] || fail 'a claim without a size was written'
 pass 'the way back gives the old volume a claim with the size of the first one'
 
@@ -596,21 +605,21 @@ OVERLAY_BLOCK="$(guide_block "apply -k '<your-overlay>'")"
 new_cluster walk
 : >"$WORK_DIR/shell"
 ! paste "$STOP_SERVICES_BLOCK" || fail 'the services were stopped without a target'
-says 'KCTX: set it as in step 1' 'a new terminal is not told to set the target'
+shows 'KCTX: set it as in step 1' 'a new terminal is not told to set the target'
 [ "$(model 's["calls"].size')" = 0 ] || fail 'a block without a target reached the cluster'
 paste "$TARGET_BLOCK" '<kube-context>=fixture-context' "<backup directory>=$TMP/good" || fail 'the target cannot be set'
-paste "$COUNTS_BLOCK" && says '^workflow-recipes 1' 'the replica counts are not shown'
+paste "$COUNTS_BLOCK" && shows '^workflow-recipes 1' 'the replica counts are not shown'
 MODEL_POD_STAYS=host-context-controller paste "$STOP_SERVICES_BLOCK" || true # the line below judges it
-says '^STOP' 'a host-context-controller that stays is not reported'
+shows '^STOP' 'a host-context-controller that stays is not reported'
 [ "$(model 's["replicas"]["control-api"]')" = 1 ] || fail 'control-api was stopped while the host-context-controller runs'
-paste "$STOP_SERVICES_BLOCK" && says '^OK: the services are at 0' 'the services are not stopped'
+paste "$STOP_SERVICES_BLOCK" && shows '^OK: the services are at 0' 'the services are not stopped'
 paste "$STOP_GFS_BLOCK" || fail 'the GFS controllers cannot be stopped'
 [ "$(model 's["replicas"].select { |_, n| n > 0 }.keys')" = control-postgres ] || fail 'step 1 leaves a service running'
 
 # The claim is gone before step 2 could save it.
 set_model 's["claim"] = nil; s["volumes"]["pv-old"]["status"]["phase"] = "Released"
   s["volumes"]["pv-old"]["spec"]["persistentVolumeReclaimPolicy"] = "Retain"'
-paste "$OVERLAY_BLOCK" '<your-overlay>=overlay' && says 'successfully rolled out' 'Postgres does not run from the overlay'
+paste "$OVERLAY_BLOCK" '<your-overlay>=overlay' && shows 'successfully rolled out' 'Postgres does not run from the overlay'
 [ "$(model 's["volumes"].keys.join(" ")')" = 'pv-old pv-new-1' ] || fail 'the overlay did not give Postgres a new volume'
 [ "$(model 's["replicas"].select { |_, n| n > 0 }.keys')" = control-postgres ] || fail 'the overlay started a service'
 pass 'step 1 of the restore guide stops the services in order, and a claim that is gone is replaced'
@@ -624,13 +633,13 @@ new_cluster same-place
 set_model 's["place"] = "disk-of-pv-old"'
 paste "$KEEP_BLOCK" && paste "$STOP_BLOCK" && paste "$DELETE_BLOCK" || fail 'step 2 failed'
 paste "$PLACE_BLOCK" || true # the lines below judge it
-says 'SAME PLACE as pv-old' 'the old directory is not recognized'
-says '^STOP' 'the old directory under a new name is accepted'
+shows 'SAME PLACE as pv-old' 'the old directory is not recognized'
+shows '^STOP' 'the old directory under a new name is accepted'
 
 delete_refused() { # <what the block says> <case>
   paste "$DELETE_VOLUME_BLOCK" || true # the lines below judge it
-  says "$1" "$2: the refusal does not say why"
-  says '^STOP: nothing was changed' "$2: the volume was not kept"
+  shows "$1" "$2: the refusal does not say why"
+  shows '^STOP: nothing was changed' "$2: the volume was not kept"
   [ "$(model 's["volumes"].size')" = 2 ] || fail "$2: a volume was deleted"
 }
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
@@ -641,19 +650,19 @@ new_volume delete
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
 set_model 's["volumes"]["pv-new-2"]["metadata"]["labels"] = { "clerum.io/seen-empty" => "yes" }'
 delete_refused 'Own place: $' 'a terminal without the place check'
-paste "$PLACE_BLOCK" && says '^OK: volume pv-new-2 has its own place' 'a volume of its own is not accepted'
+paste "$PLACE_BLOCK" && shows '^OK: volume pv-new-2 has its own place' 'a volume of its own is not accepted'
 set_model 's["volumes"]["pv-new-2"]["metadata"].delete("labels")'
 delete_refused 'never seen empty: pv-new-2' 'a new volume that was never seen empty'
 set_model 's["volumes"]["pv-new-2"]["metadata"]["labels"] = { "clerum.io/seen-empty" => "yes" }'
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-new-2'
 delete_refused 'not a Released volume of this claim' 'the volume in use'
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
-MODEL_KEEPS_DISK=yes paste "$DELETE_VOLUME_BLOCK" && says 'Its disk: .*disk-of-pv-old' 'the disk of the volume is not shown'
+MODEL_KEEPS_DISK=yes paste "$DELETE_VOLUME_BLOCK" && shows 'Its disk: .*disk-of-pv-old' 'the disk of the volume is not shown'
 paste "$DELETE_FAILED_BLOCK" || fail 'a volume whose disk stayed cannot be deleted'
 [ "$(model 's["volumes"].keys')" = pv-new-2 ] || fail 'the wrong volume was deleted'
 new_volume not-failed
 paste "$DELETE_NAME_BLOCK" '<name of the volume to delete>=pv-old'
-paste "$DELETE_FAILED_BLOCK" && says "^STOP: nothing deleted: 'Released'" 'a volume that did not fail was deleted'
+paste "$DELETE_FAILED_BLOCK" && shows "^STOP: nothing deleted: 'Released'" 'a volume that did not fail was deleted'
 [ "$(model 's["volumes"].size')" = 2 ] || fail 'a volume that did not fail was deleted'
 pass 'the guide deletes only a released volume that is certainly another one'
 
@@ -671,7 +680,7 @@ set_model 's["replicas"]["control-api"] = 0'
 paste "$MIGRATE_BLOCK" '<your-overlay>=overlay' || fail 'step 4 does not run the migration script'
 ! SCRIPT_FAILS=1 paste "$START_API_BLOCK" "'<count>'=1" || fail 'a failure of the roles script is hidden'
 [ "$(model 's["replicas"]["control-api"]')" = 0 ] || fail 'control-api was started without the role passwords'
-paste "$START_API_BLOCK" "'<count>'=1" && says 'successfully rolled out' 'step 5 does not start control-api'
+paste "$START_API_BLOCK" "'<count>'=1" && shows 'successfully rolled out' 'step 5 does not start control-api'
 [ "$(cat "$WORK_DIR/scripts.log")" = 'run-control-api-db-migration fixture-context fixture-context --overlay overlay
 provision-control-api-runtime-roles fixture-context fixture-context 
 provision-control-api-runtime-roles fixture-context fixture-context ' ] ||
@@ -993,8 +1002,10 @@ wait_for_source() { # <name> <superuser> <database>
 }
 start_source "$SRC" fixture_admin profiles
 start_source "$TENANT_SRC" postgres tenant_profiles
+start_source "$TARGET" fixture_admin profiles
 wait_for_source "$SRC" fixture_admin profiles
 wait_for_source "$TENANT_SRC" postgres tenant_profiles
+wait_for_source "$TARGET" fixture_admin profiles
 "$REAL_DOCKER" exec -i "$TENANT_SRC" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d tenant_profiles -f - <<'SQL'
 CREATE TABLE schema_migrations (version text PRIMARY KEY);
 INSERT INTO schema_migrations VALUES ('0001_control_api_baseline');
@@ -1103,6 +1114,139 @@ pass 'the manifest describes the backup and no password is written or printed'
 ! backup "$GOOD" || fail 'an existing backup was overwritten'
 grep -qx users_rows=3 "$GOOD/manifest.txt" || fail 'the existing backup changed'
 pass 'an existing backup is not overwritten'
+
+# ── step 3 of the restore guide, into a real and empty Postgres ────────────
+export GUIDE_PG="$TARGET"
+target_sql() { # SQL on the restored database
+  "$REAL_DOCKER" exec "$TARGET" psql -XAtq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -c "$1"
+}
+ROLES_BLOCK="$(guide_block 'roles-complete')"
+DATABASE_BLOCK="$(guide_block 'restore-complete')"
+COMPARE_BLOCK="$(guide_block 'the database matches the manifest')"
+LOOK_BLOCK="$(guide_block 'AS newest_migration')"
+
+# A backup whose rows break a constraint when they are loaded: the function of the
+# constraint reads a table that is still empty then.
+cp -Rp "$GOOD" "$TMP/unrestorable"
+"$REAL_DOCKER" exec -i "$TENANT_SRC" sh -c 'createuser -U postgres -s fixture_admin && createdb -U fixture_admin profiles &&
+  psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -f - >/dev/null && pg_dump -Fc -U fixture_admin profiles &&
+  dropdb -U postgres profiles && dropuser -U postgres fixture_admin' >"$TMP/unrestorable/database.dump" <<SQL
+CREATE TABLE known (address text);
+CREATE FUNCTION is_known(text) RETURNS boolean LANGUAGE sql AS 'SELECT EXISTS (SELECT 1 FROM public.known WHERE address = \$1)';
+INSERT INTO known VALUES ('member1@example.com');
+CREATE TABLE accounts (email text CHECK (is_known(email)), password_hash text);
+INSERT INTO accounts VALUES ('member1@example.com', '${HASH_VALUE}');
+SQL
+
+new_volume restore
+mkdir -p "$WORK_DIR/deploy/scripts/lib"
+cp "$ROOT/deploy/scripts/lib/control-db-backup.sh" "$WORK_DIR/deploy/scripts/lib/"
+use_backup() { # <dir>
+  paste "$TARGET_BLOCK" '<kube-context>=fixture-context' "<backup directory>=$1" || fail 'the backup cannot be selected'
+}
+use_backup "$TMP/unrestorable"
+paste "$PG_FUNCTION" || fail 'pg cannot be defined'
+paste "$PLACE_BLOCK" && shows '^OK' 'the new volume has no place of its own'
+
+empty_database="$(target_sql 'SELECT oid FROM pg_database WHERE datname = current_database()')"
+paste "$DATABASE_BLOCK" || true # the lines below judge it
+shows '^STOP: the database is NOT restored' 'the database was restored before the roles'
+[ "$(target_sql 'SELECT oid FROM pg_database WHERE datname = current_database()')" = "$empty_database" ] ||
+  fail 'the database was dropped before the roles were restored'
+# A role that cannot be created, and a roles file that ends before its last line.
+for line in 'CREATE ROLE fixture_role IN ROLE fixture_missing;' '\q'; do
+  printf '%s\n' "$line" >"$TMP/unrestorable/roles.sql"
+  paste "$ROLES_BLOCK" || true # the line below judges it
+  shows '^STOP: roles NOT restored' "a roles file is accepted that has: $line"
+  [[ "$line" == '\q' ]] || shows 'role "fixture_missing" does not exist' 'the error of the roles is not shown'
+done
+cp -p "$GOOD/roles.sql" "$TMP/unrestorable/roles.sql"
+paste "$ROLES_BLOCK" && shows '^OK: roles restored' 'the roles were not restored'
+[ "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]["clerum.io/seen-empty"]')" = yes ] ||
+  fail 'the empty volume was not labeled'
+[ "$(target_sql "SELECT count(*) FROM pg_roles WHERE rolname LIKE '%runtime' OR rolname LIKE 'gfs_controller%'")" = 5 ] ||
+  fail 'a role is missing after step 3'
+
+paste "$DATABASE_BLOCK" || true # the lines below judge it
+shows '^STOP: the database is NOT restored' 'a restore that failed is reported as complete'
+shows 'violates check constraint' 'the restore failed for another reason than the constraint'
+
+use_backup "$GOOD"
+paste "$DATABASE_BLOCK" && shows '^OK: the database is restored' 'a second try with a good backup failed'
+sed 's/^users_rows=.*/users_rows=4/' "$GOOD/manifest.txt" >"$TMP/unrestorable/manifest.txt"
+use_backup "$TMP/unrestorable"
+paste "$COMPARE_BLOCK" || true # the line below judges it
+shows '^STOP: they differ' 'a database with other row counts is accepted'
+use_backup "$GOOD"
+paste "$COMPARE_BLOCK" && shows '^OK: the database matches' 'the restored database is not accepted'
+paste "$LOOK_BLOCK" && shows '0002_workflow_runs_audit_recipe_triggered_at_index *| *3' 'the restored data is not shown'
+
+paste "$DATABASE_BLOCK" || true # the lines below judge it
+shows '^STOP: the database is NOT restored' 'a database that was compared can be dropped again'
+set_model 's["volumes"]["pv-new-2"]["metadata"].delete("labels")'
+paste "$ROLES_BLOCK" || true # the lines below judge it
+shows '^STOP: roles NOT restored. Volume pv-new-2, tables: 3' 'a volume with tables is taken for an empty one'
+[ -z "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]')" ] || fail 'a volume with tables is labeled as seen empty'
+[ "$(target_sql 'SELECT count(*) FROM users')" = 3 ] || fail 'the restored database was changed by a second paste'
+pass 'step 3 of the restore guide restores a backup and never drops a finished restore'
+
+# ── the first blocks of the guide ──────────────────────────────────────────
+mkdir "$TMP/guide-backup"
+block="$(guide_block 'BACKUP=/path/outside/any/git/checkout')"
+block="${block//\/path\/outside\/any\/git\/checkout/$TMP/guide-backup}"
+tenant_block="$(guide_block '--namespace control-plane-<slug>')"
+(
+  cd "$ROOT"
+  POD_NAMESPACE=control-plane DOCKER_LOG="$TMP/guide-backup.docker" "$BASH" -c "${block//<kube-context>/fixture-context}"
+) >"$TMP/out" 2>&1 || fail 'the first block of the guide failed'
+shows 'Verified: the backup' 'the first block of the guide did not verify its backup'
+tenant_block="${tenant_block//<slug>/fixture}"
+(
+  cd "$ROOT"
+  SRC="$TENANT_SRC" POD_NAMESPACE=control-plane-fixture BACKUP="$TMP/guide-tenant" DOCKER_LOG="$TMP/guide-tenant.docker" \
+    "$BASH" -c "${tenant_block//<kube-context>/fixture-context}"
+) >"$TMP/out" 2>&1 || fail 'the tenant block of the guide failed'
+[ -s "$TMP/guide-tenant/manifest.txt" ] || fail 'the tenant block of the guide wrote no backup'
+
+# Every block has a test above, so a new one needs one too.
+unused="$(ruby -e '
+  used = File.readlines(ARGV[1]).map(&:to_i)
+  File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m).each_with_index do |(_, body), index|
+    puts body.strip.lines.first(2).join unless used.include?(index)
+  end
+' "$GUIDE" "$TMP/used-blocks")"
+[ -z "$unused" ] || fail "no test runs these blocks of the guide: $unused"
+pass 'every block of the guide is run by a test'
+
+# ── one moment for the facts and the dump ──────────────────────────────────
+# A writer commits after the snapshot was exported and before the facts are read:
+# it holds the table of the first fact until the backup waits for it.
+before="$("$REAL_DOCKER" exec "$SRC" psql -XAtq -U fixture_admin -d profiles -c 'SELECT count(*) FROM users')"
+"$REAL_DOCKER" exec -i "$SRC" psql -Xq -v ON_ERROR_STOP=1 -U fixture_admin -d profiles -f - >"$TMP/writer.out" 2>&1 <<'SQL' &
+SET statement_timeout = '60s';
+BEGIN;
+LOCK TABLE schema_migrations;
+INSERT INTO users (email, password_hash) VALUES ('between@example.com', 'synthetic-between');
+DO $$ BEGIN
+  WHILE NOT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'schema_migrations'::regclass AND NOT granted) LOOP
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END $$;
+COMMIT;
+SQL
+writer=$!
+for _ in $(seq 1 100); do
+  [ "$("$REAL_DOCKER" exec "$SRC" psql -XAtq -U fixture_admin -d profiles -c \
+    "SELECT count(*) FROM pg_locks WHERE relation = 'schema_migrations'::regclass AND mode = 'AccessExclusiveLock' AND granted")" = 0 ] || break
+  sleep 0.1
+done
+backup "$TMP/one-moment" || fail 'a backup beside a writer failed'
+wait "$writer" || { cp "$TMP/writer.out" "$TMP/out"; fail 'the writer did not commit during the backup'; }
+in_dump="$("$REAL_DOCKER" exec -i "$SRC" pg_restore --data-only -t users -f - <"$TMP/one-moment/database.dump" | grep -c '@example.com')"
+[ "$in_dump" = "$before" ] || fail "the dump has $in_dump users, and there were $before at its snapshot"
+grep -qx "users_rows=$before" "$TMP/one-moment/manifest.txt" ||
+  fail "the manifest describes another moment than the dump: $(grep users_rows "$TMP/one-moment/manifest.txt"), dump: $in_dump"
+pass 'the manifest and the dump describe one moment'
 
 # ── a backup that hangs or is stopped ──────────────────────────────────────
 src_sql() { # SQL on the source
