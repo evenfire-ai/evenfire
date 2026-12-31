@@ -398,6 +398,8 @@ look_at_database() {
   LOOK_STATUS="$(value_of "$ANSWER" status)"
   LOOK_RECEIPT="$(value_of "$ANSWER" receiptId)"
   case "$LOOK_STATUS" in not_activated | activated | installed) return 0 ;; esac
+  # The last line repeats the options, but not an id that is wrong.
+  [ "$LOOK_DEPLOYMENT" = "$id" ] || WHERE_NEXT="${WHERE_NEXT/ --deployment $id/ --deployment <id>}"
   die 5 "the database does not fit together ($LOOK_STATUS)." \
     "Missing: $(value_of "$ANSWER" missing)" "Unexpected: $(value_of "$ANSWER" unexpected)" \
     "Its deployment is ${LOOK_DEPLOYMENT:-not named}, and the question was about ${id:-no certain one}." \

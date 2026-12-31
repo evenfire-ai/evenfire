@@ -481,13 +481,14 @@ not_said 'the old volume without an id' 'prepare-reopen'
 changed_nothing 'the old volume without an id'
 INPUT='' run "${OLD[@]}" --deployment d-2
 nothing_started 5 'the old volume with a wrong id' 'Its deployment is d-1, and the question was about d-2' \
-  'Run this again when the reason above is gone: .*--command start --old-database --deployment d-2$'
+  'Run this again when the reason above is gone: .*--command start --old-database --deployment <id>$'
 changed_nothing 'the old volume with a wrong id'
 INPUT='' run --command status
 expect 5 'status on the old volume' 'Nothing was changed' 'nothing was restored: .*--command start --old-database --deployment <id>$'
 changed_nothing 'status on the old volume'
 fault fail 'replace -f -'; INPUT='' run "${OLD[@]}" --deployment d-1
-nothing_started 5 'a release floor that cannot be written for the old volume' 'the release floor could not be written'
+nothing_started 5 'a release floor that cannot be written for the old volume' 'the release floor could not be written' \
+  'Run this again when the reason above is gone: .*--command start --old-database --deployment d-1$'
 changed_nothing 'a release floor that cannot be written for the old volume'
 INPUT='' run "${OLD[@]}" --deployment d-1
 expect 0 'the old volume with its id' 'Writing what is missing' 'The release floor says the same now' 'started again as they were'
