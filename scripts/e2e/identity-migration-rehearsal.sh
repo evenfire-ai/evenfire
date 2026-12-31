@@ -57,6 +57,7 @@ usage() {
 Usage:
   identity-migration-rehearsal.sh run    --profile <name> --work-dir <directory>
     [--old-release vX.Y.Z] [--from <step>] [--keep]
+    [--saved-images <file>]
     [--min-free-disk-gib <n>] [--min-docker-memory-gib <n>]
   identity-migration-rehearsal.sh delete --profile <name> --work-dir <directory>
 
@@ -83,6 +84,10 @@ Options:
                          exist yet, except with --from and for "delete".
   --old-release <tag>    Default: the newest release tag of this checkout. Its
                          images have to be published.
+  --saved-images <file>  Only with step 1, for a slow connection: an absolute path
+                         of an archive of "docker save" with images of the old
+                         release. The setup downloads what is not in it, and the
+                         images are checked in the same way.
   --from <step>          Go on from this step after it stopped. Step 1 cannot be
                          continued: delete the cluster and start again with
                          another --work-dir. After step 8 has begun, only step
@@ -160,7 +165,7 @@ now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # ── Arguments and work directory ───────────────────────────────────────────────
 
 parse_arguments() {
-  COMMAND='' PROFILE='' WORK='' OLD_RELEASE='' FROM=1 KEEP=no
+  COMMAND='' PROFILE='' WORK='' OLD_RELEASE='' SAVED_IMAGES='' FROM=1 KEEP=no
   MIN_DISK_GIB=30 MIN_MEMORY_GIB=9
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -169,12 +174,13 @@ parse_arguments() {
         exit 0
         ;;
       --keep) KEEP=yes ;;
-      --profile | --work-dir | --old-release | --from | --min-free-disk-gib | --min-docker-memory-gib)
+      --profile | --work-dir | --old-release | --saved-images | --from | --min-free-disk-gib | --min-docker-memory-gib)
         [ "$#" -ge 2 ] && [ -n "$2" ] || wrong_usage "$1 needs a value."
         case "$1" in
           --profile) PROFILE="$2" ;;
           --work-dir) WORK="$2" ;;
           --old-release) OLD_RELEASE="$2" ;;
+          --saved-images) SAVED_IMAGES="$2" ;;
           --from) FROM="$2" ;;
           --min-free-disk-gib) MIN_DISK_GIB="$2" ;;
           --min-docker-memory-gib) MIN_MEMORY_GIB="$2" ;;
@@ -200,6 +206,11 @@ parse_arguments() {
   [ -z "$OLD_RELEASE" ] || [[ "$OLD_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
     wrong_usage '--old-release has to be a release tag, vX.Y.Z.'
   [[ "$FROM" =~ ^[1-9]$ ]] && [ "$FROM" -le "$STEP_COUNT" ] || wrong_usage "--from has to be a step from 1 to $STEP_COUNT."
+  if [ -n "$SAVED_IMAGES" ]; then
+    [ "$FROM" = 1 ] || wrong_usage '--saved-images is only for step 1.'
+    [[ "$SAVED_IMAGES" = /* && -f "$SAVED_IMAGES" && -r "$SAVED_IMAGES" ]] ||
+      wrong_usage '--saved-images has to be the absolute path of a file.'
+  fi
   [[ "$MIN_DISK_GIB" =~ ^[0-9]{1,6}$ && "$MIN_MEMORY_GIB" =~ ^[0-9]{1,6}$ ]] ||
     wrong_usage 'A limit has to be a number of GiB.'
 }
@@ -1224,12 +1235,16 @@ take_backup() {
 }
 verify_backup() { "$REPO_ROOT/deploy/scripts/verify-backup-control-postgres.sh" --backup-dir "$BACKUP"; }
 
+# The node of Minikube is a container of Docker with the name of the profile. It has its
+# own Docker, which finds the images here when the setup asks for them.
+load_saved_images() { docker exec -i "$PROFILE" docker load -q <"$SAVED_IMAGES"; }
 make_installation() {
   CLUSTER_EXISTS=no
   check 'the checkout has no records of another cluster' checkout_has_no_records
   check 'the profile belongs to this checkout and branch, and neither Minikube nor Docker has it yet' name_is_free
   check 'the cluster was created by this run and carries its marker' create_cluster
   check 'Docker has enough free disk space for the run' docker_has_space
+  [ -z "$SAVED_IMAGES" ] || check 'the saved images are in the cluster' change load-saved-images load_saved_images
   check 'the network plugin of the cluster has its images and is ready' wait_for 1200 network_is_ready
   make_credentials
   check 'the old release installs with its own migration script' change install-old-release install_old_release

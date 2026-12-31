@@ -224,6 +224,10 @@ case "$*" in
     [ ! -e "$S/docker-broken" ] || exit 1
     cat "$S/docker-names"
     ;;
+  'exec -i @PROFILE@ docker load -q')
+    echo "docker load $(cat)" >>"$S/calls"
+    [ ! -e "$S/load-fails" ] || exit 1
+    ;;
   *)
     echo "docker $*" >>"$S/../unknown"
     exit 1
@@ -623,7 +627,7 @@ exit "$?"
 FAKE
 
 for program in "$TMP"/bin/*; do
-  sed -e "s#@STATE@#$S#" -e "s#@REPO@#$REPO#" -e "s#@LOOPBACK@#$LOOPBACK#" "$program" >"$TMP/program"
+  sed -e "s#@STATE@#$S#" -e "s#@PROFILE@#$PROFILE#" -e "s#@REPO@#$REPO#" -e "s#@LOOPBACK@#$LOOPBACK#" "$program" >"$TMP/program"
   cat "$TMP/program" >"$program"
 done
 chmod +x "$TMP"/bin/*
@@ -747,6 +751,13 @@ rehearse run --profile "$PROFILE" --work-dir "$WORK" --from 9
 expect_status 2 'a step that does not exist'
 rehearse run --profile "$PROFILE" --work-dir "$WORK" --old-release latest
 expect_status 2 'an old release that is no release tag'
+echo saved-images >"$TMP/images.tar"
+for file in images.tar "$TMP/there-is-no-such-file" "$TMP"; do
+  rehearse run --profile "$PROFILE" --work-dir "$WORK" --saved-images "$file"
+  expect_status 2 "saved images in $file"
+done
+rehearse run --profile "$PROFILE" --work-dir "$WORK" --saved-images "$TMP/images.tar" --from 2
+expect_status 2 'saved images after step 1'
 [ ! -e "$WORK" ] || fail 'wrong usage made the work directory'
 expect_no_change 'wrong usage'
 pass 'wrong usage and the names of shared profiles are refused'
@@ -990,7 +1001,7 @@ fails() { # <step> <check> <what>
   expect_text "$LOG" "STOPPED in step $1 of 8. The steps after it did not run." "$3"
 }
 
-whole() { start "$TMP/patient.sh" run --profile "$PROFILE" --work-dir "$WORK" --keep --min-free-disk-gib 0; }
+whole() { start "$TMP/patient.sh" run --profile "$PROFILE" --work-dir "$WORK" --keep --min-free-disk-gib 0 "$@"; }
 fresh_state
 docker_disk unknown
 # Docker set to 10 GiB has a little less.
@@ -1016,6 +1027,23 @@ expect_status 1 'a network that does not get ready'
 expect_text "$LOG" 'FAILED       the network plugin of the cluster has its images and is ready' 'a network that does not get ready'
 expect_no_text "$S/calls" minikube-setup 'a network that does not get ready'
 pass 'the disk and the memory that Docker really has are what counts, and the setup waits for the network'
+
+# After the cluster has its marker, and before anything is downloaded.
+fresh_state
+touch "$S/load-fails"
+whole --saved-images "$TMP/images.tar"
+expect_status 1 'saved images that cannot be loaded'
+expect_text "$LOG" 'FAILED       the saved images are in the cluster' 'saved images that cannot be loaded'
+expect_text "$S/calls" 'docker load saved-images' 'saved images that cannot be loaded'
+expect_no_text "$S/calls" minikube-setup 'saved images that cannot be loaded'
+expect_no_text "$LOG" "$TMP" 'saved images that cannot be loaded'
+fresh_state
+touch "$S/setup-keeps-old-image"
+whole --saved-images "$TMP/images.tar"
+[ "$(grep -nE 'docker load|minikube-setup' "$S/calls" | sed -n 1p | grep -c 'docker load')" = 1 ] ||
+  fail 'the saved images are not loaded before the setup'
+expect_text "$LOG" 'PASSED       every published image that runs has the digest from the start of this log' 'saved images'
+pass 'saved images are loaded into the cluster of the run before the setup, and are checked like downloaded ones'
 
 after_step_1
 real_from 2

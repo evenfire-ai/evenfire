@@ -37,6 +37,7 @@ usage() {
 Usage:
   unified-identity-cutover.sh run    --profile <name> --work-dir <directory>
     [--old-release vX.Y.Z] [--from <step>] [--keep]
+    [--saved-images <file>]
     [--min-free-disk-gib <n>] [--min-docker-memory-gib <n>]
   unified-identity-cutover.sh delete --profile <name> --work-dir <directory>
 
@@ -65,6 +66,10 @@ Options:
                          exist yet, except with --from and for "delete".
   --old-release <tag>    Default: the newest release tag of this checkout. Its
                          images have to be published.
+  --saved-images <file>  Only with step 1, for a slow connection: an absolute path
+                         of an archive of "docker save" with images of the old
+                         release. The setup downloads what is not in it, and the
+                         images are checked in the same way.
   --from <step>          Go on from this step after it stopped. Step 1 cannot be
                          continued: delete the cluster and start again with
                          another --work-dir. The commit has to be the same, except
