@@ -72,15 +72,22 @@ function PageContent() {
     }
   }, [authState.isLoggedIn, searchParams, username])
 
+  // From a refusal that says so until control-api has answered which form is right.
+  const formIsWrong = useRef(false)
+  useEffect(() => {
+    formIsWrong.current = false
+  }, [answered])
+
   /** For when the form is no longer right. It goes when nobody answers which one is. */
   function readModeAgain() {
+    formIsWrong.current = true
     setLastKnown(null)
     reload()
   }
 
   /** For when nothing says that the form is wrong. It stays when nobody answers. */
   function makeSureOfMode() {
-    setLastKnown(capabilities)
+    if (!formIsWrong.current) setLastKnown(capabilities)
     reload()
   }
 

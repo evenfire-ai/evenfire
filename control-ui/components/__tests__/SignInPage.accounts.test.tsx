@@ -244,6 +244,23 @@ describe('the sign-in page', () => {
     expect(document.querySelector('form')).toBeNull()
   })
 
+  it('does not bring such a form back when a wrong password follows before the answer', async () => {
+    replies[LOGIN] = [
+      answer(503, { error: 'authority_unverifiable', correlationId: 'fixture' }),
+      UNAUTHORIZED,
+    ]
+    open(LEGACY, new Promise<Answer>(() => {}), 'lost')
+    await signIn('Username or email', 'operator')
+    await waitFor(() => expect(bodies(CAPABILITIES)).toHaveLength(2))
+    await screen.findByText('Evenfire could not verify who administers it. Try again.')
+    press('Sign in')
+    await waitFor(() => expect(bodies(CAPABILITIES)).toHaveLength(3))
+    expect(
+      await screen.findByText(/no answer from Evenfire about how to sign in/)
+    ).toBeInTheDocument()
+    expect(document.querySelector('form')).toBeNull()
+  })
+
   it.each(['operator', 'admin@example.test'])(
     'shows the new form when %s is refused after the switch',
     async login => {
