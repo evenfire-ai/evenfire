@@ -176,6 +176,20 @@ for (const [file, contextVariable, expressions] of callers) {
   })
 }
 
+test('the connector helper says when KUBECTL_CONTEXT names another cluster than it uses', () => {
+  const warningFor = env => {
+    const { status, stderr } = load('tests/e2e/integration/mcpCredentialRotation.helpers.ts', env)
+    assert.equal(status, 0, stderr)
+    return stderr.trim()
+  }
+  assert.equal(
+    warningFor({ KUBECTL_CONTEXT: foreign }),
+    `[e2e] The connector tests use the cluster "clerum-test", not "${foreign}": KUBECONTEXT chooses it, and KUBECTL_CONTEXT does not count here.`
+  )
+  assert.equal(warningFor({ KUBECTL_CONTEXT: 'clerum-test' }), '')
+  assert.equal(warningFor({}), '')
+})
+
 // So that a new file cannot ask a cluster that nobody checked.
 // The program by itself, or a command line that starts with it.
 const CALLS_KUBECTL = /['"`]kubectl['"`]|(?:exec|spawn)\w*\(\s*['"`]kubectl\s/

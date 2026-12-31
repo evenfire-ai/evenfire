@@ -58,6 +58,13 @@ function requireSafeName(envName: string, value: string): string {
 
 // The same cluster as the RPC tokens and the Host status of mcp-host/tool-discovery.test.ts.
 const KUBE_CONTEXT = requireSafeName('KUBECONTEXT', kubeContext())
+// These tests read KUBECTL_CONTEXT before.
+const { KUBECTL_CONTEXT } = process.env
+if (KUBECTL_CONTEXT && KUBECTL_CONTEXT !== KUBE_CONTEXT) {
+  console.warn(
+    `[e2e] The connector tests use the cluster "${KUBE_CONTEXT}", not ${JSON.stringify(KUBECTL_CONTEXT)}: KUBECONTEXT chooses it, and KUBECTL_CONTEXT does not count here.`
+  )
+}
 export const MCP_SERVERS_NAMESPACE = requireSafeName(
   'TEST_MCP_SERVERS_NAMESPACE',
   process.env.TEST_MCP_SERVERS_NAMESPACE ?? 'mcp-server'
