@@ -417,6 +417,7 @@ export class GfsDesktopOperatorJourney {
     return { controlAdminId: me.id }
   }
 
+  /** Only for the old accounts: docs/testing/e2e-guide.md names this suite as not covered. */
   readOperatorLink(): OperatorLinkRow | null {
     const row = firstDataLine(
       runControlPostgresSql(`

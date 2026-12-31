@@ -292,6 +292,18 @@ Existing mcp-host E2E (requires minikube):
 cd tests/e2e && npx vitest run
 ```
 
+## With unified accounts
+
+The tests ask control-api first which accounts the installation has. With
+[unified accounts](../deploy/unified-accounts.md) they sign in with `ADMIN_EMAIL` instead of
+the username.
+
+Not covered:
+
+- The Desktop suite `npm run test:e2e:gfs-operator` (`gfs-desktop-operator-parity`) works with
+  the old accounts only. It looks for the operator link of an administrator in the table of
+  those accounts, so with unified accounts it finds none and fails.
+
 ## Troubleshooting
 
 Common test-related issues:
