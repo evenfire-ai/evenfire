@@ -74,8 +74,6 @@
     {"path":"control-api/src/gfs/externalAuthority.ts","symbol":"assertMemberLinkHeld","reads":["gfs_desktop_operator_links","users"],"writes":[],"kind":"authority","emailLookup":false,"step":"14"},
     {"path":"control-api/src/gfs/externalAuthority.ts","symbol":"memberLinkAuthority","reads":["gfs_desktop_operator_links.canonical_admin_user_id","users.admin_authority_generation"],"writes":[],"kind":"authority","emailLookup":false,"step":"14"},
     {"path":"control-api/src/gfs/externalGfsRead.ts","symbol":"mintExternalGfsReadToken","reads":["gfs_desktop_operator_links.control_admin_id"],"writes":["file token"],"kind":"credential","emailLookup":false,"step":"14"},
-    {"path":"control-api/src/gfs/subjects.ts","symbol":"isOperatorId","reads":["control_admin_users.id","control_admin_users.status"],"writes":[],"kind":"authority","emailLookup":false,"step":"14"},
-    {"path":"control-api/src/gfs/subjects.ts","symbol":"resolveSubjectMembers","reads":["control_admin_users.id","control_admin_users.status"],"writes":[],"kind":"authority","emailLookup":false,"step":"14"},
     {"path":"control-api/src/http/runningTransfer.ts","symbol":"watchAdminTransfer","reads":["administrator session"],"writes":[],"kind":"authority","emailLookup":false,"step":"13"},
     {"path":"control-api/src/middleware/controlUIAuth.ts","symbol":"requireAuthForControlUI","reads":["administrator session"],"writes":[],"kind":"authority","emailLookup":false,"step":"3"},
     {"path":"control-api/src/middleware/controlUIAuth.ts","symbol":"extractControlUiSessionToken","reads":["administrator session"],"writes":[],"kind":"authority","emailLookup":false,"step":"3"},

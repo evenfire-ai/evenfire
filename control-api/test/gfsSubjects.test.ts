@@ -2,9 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   type Principal,
   type SubjectsDb,
-  isOperatorId,
   resolvePrincipalSubjects,
-  resolveSubjectMembers,
   subjectKey,
 } from '../src/gfs/subjects.js'
 
@@ -69,35 +67,5 @@ describe('resolvePrincipalSubjects', () => {
     const u: Principal = { type: 'user', id: 'u1' }
     const h: Principal = { type: 'host', id: 'h1' }
     expect(u.type === 'user' && h.type === 'host').toBe(true)
-  })
-})
-
-describe('resolveSubjectMembers', () => {
-  it('expands a team to its active member user ids', async () => {
-    const { db } = mockDb(text =>
-      text.includes('FROM team_members') ? [{ user_id: 'a' }, { user_id: 'b' }] : []
-    )
-    expect(await resolveSubjectMembers(db, { type: 'team', id: 't1' })).toEqual(['a', 'b'])
-  })
-
-  it('expands operator to all active admin ids', async () => {
-    const { db } = mockDb(text => (text.includes('control_admin_users') ? [{ id: 'admin1' }] : []))
-    expect(await resolveSubjectMembers(db, { type: 'operator' })).toEqual(['admin1'])
-  })
-
-  it('expands user to itself and host/context to nothing', async () => {
-    const { db } = mockDb(() => [])
-    expect(await resolveSubjectMembers(db, { type: 'user', id: 'u1' })).toEqual(['u1'])
-    expect(await resolveSubjectMembers(db, { type: 'host', id: 'h1' })).toEqual([])
-    expect(await resolveSubjectMembers(db, { type: 'context', id: 'c1' })).toEqual([])
-  })
-})
-
-describe('isOperatorId', () => {
-  it('is true when an active control admin row exists, false otherwise', async () => {
-    const present = mockDb(() => [{ '?column?': 1 }])
-    expect(await isOperatorId(present.db, 'admin1')).toBe(true)
-    const absent = mockDb(() => [])
-    expect(await isOperatorId(absent.db, 'nope')).toBe(false)
   })
 })
