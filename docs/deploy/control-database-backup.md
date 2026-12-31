@@ -11,8 +11,10 @@ to a backup equals access to all accounts.**
 
 - `kubectl` with access to `exec` into `deployment/control-postgres`.
 - Docker on the machine that verifies the backup, with free disk for a second
-  copy of the database. The check runs `postgres:16-alpine`, so the server must
-  be Postgres 16.
+  copy of the database. The check runs the `postgres:16-alpine` that Docker has
+  locally, so the server must be Postgres 16. The script pulls it only when there is
+  none. A local image that is older than the server can fail on a good backup: the
+  error then says so and names the `docker pull` that helps.
 - For a [real restore](#restore-for-real) also `ruby`, `python3`, `openssl` and
   [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
   with read access to your image registry, and the right to scale the Deployments

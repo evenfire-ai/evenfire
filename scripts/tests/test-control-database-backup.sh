@@ -1271,7 +1271,7 @@ SELECT 'role_setting=' || array_to_string(setconfig, ',') FROM pg_db_role_settin
 SQL
 
 case_dir success
-for name in count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted; do
+for name in count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted newer-tools newer-dump; do
   case_dir "$name"
 done
 set_manifest "$TMP/count" users_rows 4
@@ -1286,9 +1286,17 @@ set_manifest "$TMP/empty-roles" roles_sha256 "$(digest "$TMP/empty-roles/roles.s
 printf 'CREATE ROLE control_api_runtime;\n' >>"$TMP/bad-roles/roles.sql"
 set_manifest "$TMP/bad-roles" roles_sha256 "$(digest "$TMP/bad-roles/roles.sql")"
 set_manifest "$TMP/version" server_version 15.8
+# From a newer minor release than the local image: a command in the roles file that
+# its psql does not know, and a dump that its pg_restore cannot read.
+printf '\\fixture_command_of_a_newer_release\n' >>"$TMP/newer-tools/roles.sql"
+set_manifest "$TMP/newer-tools" roles_sha256 "$(digest "$TMP/newer-tools/roles.sql")"
+set_manifest "$TMP/newer-tools" server_version 16.999
+cp "$TMP/truncated-resealed/database.dump" "$TMP/newer-dump/database.dump"
+set_manifest "$TMP/newer-dump" dump_sha256 "$(digest "$TMP/newer-dump/database.dump")"
+set_manifest "$TMP/newer-dump" server_version 16.999
 
 # Containers start in parallel.
-names='success tenant count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted'
+names='success tenant count truncated truncated-resealed no-roles empty-roles bad-roles version interrupted newer-tools newer-dump'
 for name in $names; do
   (
     status=0
@@ -1344,6 +1352,17 @@ says no-roles 'roles.sql is missing'
 says empty-roles 'restore of the database failed'
 says bad-roles 'role "control_api_runtime" already exists'
 says version 'major version 15'
+says newer-tools 'invalid command'
+for name in newer-tools newer-dump; do
+  says "$name" 'the backup is from Postgres 16.999'
+  says "$name" 'docker pull postgres:16-alpine'
+done
+for name in truncated-resealed empty-roles bad-roles; do
+  cp "$TMP/$name.out" "$TMP/out"
+  ! grep -q 'docker pull' "$TMP/out" || fail "$name: an older image is blamed although it is not older"
+done
+! grep -q '^pull' "$TMP"/*.docker || fail 'the verification pulled an image'
+pass 'a local image that is older than the backup is named when the restore fails'
 pass 'a truncated dump fails verification'
 pass 'a count mismatch fails and names the table'
 pass 'a backup without the roles file fails verification'
@@ -1353,7 +1372,7 @@ for name in truncated no-roles; do
 done
 says tenant 'Verified'
 pass 'a tenant deployment is backed up and verified'
-for name in success tenant count truncated-resealed empty-roles bad-roles version interrupted; do
+for name in success tenant count truncated-resealed empty-roles bad-roles version interrupted newer-tools newer-dump; do
   assert_removed "$name"
 done
 [ "$(cat "$TMP/interrupted.status")" = 143 ] || fail 'the interrupted run did not report the signal'

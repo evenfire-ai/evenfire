@@ -86,6 +86,14 @@ query() { # <database>, SQL on stdin
 local_version="$(echo 'SHOW server_version;' | query postgres)"
 [ "${server_version%%.*}" = "${local_version%%.*}" ] ||
   die "the backup is from Postgres major version ${server_version%%.*} and $IMAGE is major version ${local_version%%.*}; they must match"
+# The tools of an older minor release can fail on what the newer ones wrote. That
+# says nothing about the backup, so a failed restore names it.
+older_image=''
+local_minor="${local_version#*.}" server_minor="${server_version#*.}"
+if [[ "${local_minor%% *}:${server_minor%% *}" =~ ^[0-9]+:[0-9]+$ ]] &&
+  [ "${local_minor%% *}" -lt "${server_minor%% *}" ]; then
+  older_image=". The backup is not necessarily bad: the backup is from Postgres ${server_version%% *} and the local $IMAGE is ${local_version%% *}. Run 'docker pull $IMAGE', then verify again"
+fi
 
 # The roles file creates the superuser the container already has. That one error
 # is expected; any other stops the verification.
@@ -93,7 +101,7 @@ docker exec -i "$NAME" psql -XAtq -v VERBOSITY=terse -U "$superuser" -d postgres
   <"$BACKUP_DIR/$ROLES_FILE" >/dev/null 2>"$WORK/roles.err" || die 'restore of the roles failed to run'
 unexpected="$(sed 's/^psql:<stdin>:[0-9]*: //' "$WORK/roles.err" |
   awk -v expected="ERROR:  role \"$superuser\" already exists" '$0 != expected && !/^(NOTICE|WARNING):/')"
-[ -z "$unexpected" ] || die "restore of the roles failed: $unexpected"
+[ -z "$unexpected" ] || die "restore of the roles failed: $unexpected$older_image"
 
 # A restore error can quote rows, so it goes to a file beside the backup, which
 # already holds them, and not to the terminal.
@@ -101,7 +109,7 @@ restore_log="$BACKUP_DIR/restore-error.log"
 rm -f "$restore_log"
 if ! docker exec -i "$NAME" pg_restore --create --exit-on-error -U "$superuser" -d postgres \
   <"$BACKUP_DIR/$DUMP_FILE" >"$restore_log" 2>&1; then
-  die "restore of the database failed; the error is in $restore_log, which may quote account data"
+  die "restore of the database failed; the error is in $restore_log, which may quote account data$older_image"
 fi
 rm -f "$restore_log"
 
