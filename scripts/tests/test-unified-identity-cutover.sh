@@ -865,7 +865,7 @@ wrong="$(REPO="$REPO" "$BASH" "$TMP/answers.sh" "$TMP/answered" </dev/null 2>"$T
 owner_text() { # <variable of the rehearsal>
   (source "$REPO/scripts/e2e/unified-identity-cutover.sh" && printf '%s' "${!1}")
 }
-for name in LAST_QUESTION DELETE_RECIPE_HOSTS TOO_EARLY NO_ADMINISTRATOR; do
+for name in LAST_QUESTION TOO_EARLY NO_ADMINISTRATOR; do
   text="$(owner_text "$name")" && [ -n "$text" ] || fail "the rehearsal has no $name"
   grep -qF -- "$text" "$ROOT"/deploy/scripts/lib/control-api-owner-*.sh "$ROOT/deploy/scripts/run-control-api-owner-command.sh" ||
     fail "the owner command does not say $name any more: $text"
@@ -878,6 +878,20 @@ done
 ) >"$TMP/came-back" || fail 'the owner command cannot say what came back'
 grep -qE -- "$(owner_text RECIPES_CAME_BACK)" "$TMP/came-back" ||
   fail 'the owner command names a service that came back in other words'
+# It puts the namespace of the recipes into the advice after a long stop. That is a setting
+# of workflow-recipes, and this is its value in the cluster of the rehearsal.
+(
+  source "$ROOT/deploy/scripts/lib/control-api-owner-pod.sh"
+  source "$ROOT/deploy/scripts/lib/control-api-owner-services.sh"
+  source "$ROOT/deploy/scripts/lib/control-api-owner-switch.sh"
+  CONTEXT=any
+  note() { printf '%s\n' "$*"; }
+  services_stopped_long() { :; }
+  services_runs_place() { echo sandbox-recipes; }
+  tell_long_stop
+) >"$TMP/long-stop" || fail 'the owner command cannot say what to do after a long stop'
+grep -qF -- "$(owner_text DELETE_RECIPE_HOSTS)" "$TMP/long-stop" ||
+  fail 'the owner command says in other words how the pods of recipes are deleted'
 pass 'a check says yes to its own reason only, and knows the words of the owner command'
 
 # ── Stopping the rehearsal ──────────────────────────────────────────────────
