@@ -420,7 +420,7 @@ on the agent's channels tab. The page has two lists. Each shows at most 200 rows
 and says when there are more.
 
 **Linked people** are the people whose account is linked, with how and since when.
-Open a person to see or revoke their linked accounts.
+Open a person to see or revoke their social channels.
 
 - For Slack and Teams, the list has the people who linked their account in this
   channel or who, with an account linked in another channel, used the agent here.
@@ -459,7 +459,7 @@ There is no "deactivate" for members. The options are:
   the member was the only person on some teams, you can tick **Delete empty
   teams too**. The account is hard-deleted, or kept as a retired record if it was
   ever linked to a control admin, if the person ever signed in through OIDC, or
-  if OIDC member sign-in is on. Its linked accounts are disabled either way. A
+  if OIDC member sign-in is on. Its social channels are disabled either way. A
   hard delete also deletes the person's
   [exclusions](#agent-access-through-external-channels): if you invite them
   again, exclude them again.
