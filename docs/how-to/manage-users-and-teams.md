@@ -213,6 +213,10 @@ person. After a promotion the dialog asks whether to
 | **Demote**             | Ends the access to the Control UI at once, the EvenDrive operator link and the open admin invitations they sent. They stay a member, with their password, teams and agents          |
 | **Remove**             | Ends the whole account, as **Delete member** does: see [Removing people and teams](#removing-people-and-teams)                                                                       |
 
+The API keys for the plugin registry belong to the organization, not to a person, so they
+stay valid after **Demote** and **Remove**. Look through them then, and revoke those that
+are no longer needed.
+
 You cannot demote or remove yourself, and the last administrator who can sign in cannot
 be demoted or removed. If somebody else changed the person in the meantime, nothing is
 done: the confirmation shows what changed and asks again. If somebody else has removed
