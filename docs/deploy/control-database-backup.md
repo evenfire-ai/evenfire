@@ -20,7 +20,11 @@ to a backup equals access to all accounts.**
 - For a [real restore](#restore-for-real) also `ruby`, `python3`, `openssl` and
   [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
   with read access to your image registry, and the right to scale the Deployments
-  and to change persistent volumes and their claims.
+  and to change persistent volumes and their claims. The script that stops and starts
+  the services also has to list Deployments and pods in all namespaces, and to read
+  the Deployment `rpc-proxy` and its ConfigMap in the namespace `rpc-proxy`. Look
+  before you begin whether you may do all of this: the script notices some of it only
+  when everything is stopped.
 
 ## Take a backup and verify it
 
