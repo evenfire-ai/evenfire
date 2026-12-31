@@ -108,6 +108,8 @@ describe('admin communicationchannels — provider transition validation (#312)'
     expect(res.body).toEqual({
       error:
         'credentials["slack-bot-token"] is required to enable the slack provider on this CommunicationChannel',
+      code: 'channel_credential_required',
+      params: { key: 'slack-bot-token' },
     })
     // The transition check read the referenced Secret before refusing.
     expect(gatewayMock.getSecret).toHaveBeenCalledWith('cc-jose-tg-credentials', 'channels')
@@ -157,7 +159,7 @@ describe('admin communicationchannels — provider transition validation (#312)'
   })
 
   it('POST declaring email with a numeric (non-string) credential value → 400 from validation, not a 500', async () => {
-    // providerTransitionError runs before validateCommunicationChannelCredentials
+    // providerTransitionIssue runs before validateCommunicationChannelCredentials
     // and reads the raw, untrusted body. A bare `credentials?.[key]?.trim()` call
     // throws on a non-string value ("... .trim is not a function"), turning this
     // into an unhandled 500 instead of the ordinary validation 400.

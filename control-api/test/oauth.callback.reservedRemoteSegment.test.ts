@@ -21,6 +21,7 @@ import {
   getEntryVersion,
   reportInstall,
 } from '../src/services/registryClient.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -245,6 +246,7 @@ async function deliverState(lane: Lane, serverName: string, segment: string) {
   const db = { query: vi.fn().mockResolvedValue({ rows: [{ id: 'grant-1' }], rowCount: 1 }) }
   const deps: CallbackDeps = {
     db: db as unknown as CallbackDeps['db'],
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader: { read: vi.fn(async () => null) },
     secretReader,
     mcpServerReader,
@@ -399,6 +401,7 @@ describe('handleOAuthCallback — recipe clients are outside the reservation (RP
       },
       {
         db: db as unknown as CallbackDeps['db'],
+        runInTransaction: transactionOfActiveAccount(db),
         recipeReader,
         secretReader,
         fetchFn: fetchFn as unknown as typeof fetch,

@@ -39,6 +39,7 @@ import {
   IconX,
 } from '@components/icons'
 import { Button, Field, TextInput } from '@components/ui'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
 import {
   AuthExpiredError,
   apiGet,
@@ -362,10 +363,10 @@ function isTransientEntityChangeRefetchError(error: unknown): boolean {
   if (typeof status === 'number') {
     return status === 408 || status === 425 || status === 429 || status >= 500
   }
-  if (error instanceof TypeError) return true
+  // `fetch` reports a network failure as a TypeError; only the wording depends on the browser.
   return (
-    error instanceof Error &&
-    /network|fetch|timeout|timed out|socket|connection/i.test(error.message)
+    error instanceof TypeError ||
+    (error as { code?: unknown } | null)?.code === REQUEST_TIMED_OUT_CODE
   )
 }
 

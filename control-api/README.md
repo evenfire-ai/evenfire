@@ -143,7 +143,7 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `GET /api/v1/admin/auth/me`
 - `POST /api/v1/admin/auth/logout`
 - `GET /api/v1/admin/users`
-- `DELETE /api/v1/admin/users/:userId` — retires the user; requires a `reason` in the body and an `Idempotency-Key` header. A user with operator-link or OIDC-link history, and every user removed while OIDC member sign-in is on, is kept as a `retired` row. Otherwise the user row is hard-deleted (profiles, personal context/agent links, and their `team_members` rows CASCADE), and user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. Teams are retained even if this leaves them with zero members. **Destructive and irreversible** for that user id.
+- `DELETE /api/v1/admin/users/:userId` — retires the user; requires a `reason` in the body and an `Idempotency-Key` header. In the same transaction it ends the user's team memberships, direct Host access, Context membership, workflow grants, GFS grants and shares, personal connector grants, approval requests addressed to them, Desktop sign-in codes and sessions, and revokes the draft and pending `member_invitation` and `password_reset` invitations to their address. Each revocation writes its usual audit row and permission event. A user with operator-link or OIDC-link history, and every user removed while OIDC member sign-in is on, is kept as a `retired` row. Otherwise the user row is hard-deleted (the profile and the `team_members` rows CASCADE), its accepted `member_invitation` invitations are revoked, and user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. Teams are retained even if this leaves them with zero members. **Destructive and irreversible** for that user id.
 - `GET /api/v1/admin/teams`
 - `POST /api/v1/admin/teams` — creates a team shell without assigning initial members
 - `DELETE /api/v1/admin/teams/:teamId` — hard-deletes an empty team (invitations, inactive memberships, team context/agent links CASCADE). Active members block deletion (`409 team_not_empty`); a team referenced by workflow audit history is kept (`409 team_has_audit_history`). **Destructive and irreversible** for that team id.
@@ -163,6 +163,11 @@ Resource/namespace controls:
 - `CONTROL_API_COMMUNICATION_CHANNELS_NAMESPACE` (default `channels`)
 - `CONTROL_API_MCP_SERVERS_NAMESPACE` (default `mcp-server`)
 - `CONTROL_API_SECRETS_NAMESPACE` (default `mcp-host`)
+
+Database:
+
+- `CONTROL_API_PG_CONNECTION_STRING`: the Postgres login that control-api serves with.
+- `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` (default unset): `true` refuses to start when that login is a superuser, owns `public.users`, or has the rights of its owner. Unset logs one warning. workflow-recipes reads the same variable for its own login. See [Serve with the restricted logins](../docs/deploy/production.md#serve-with-the-restricted-logins).
 
 Auth settings:
 

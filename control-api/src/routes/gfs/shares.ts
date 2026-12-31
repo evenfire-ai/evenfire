@@ -1,6 +1,7 @@
 import type { Request, Response, Router } from 'express'
 import { config } from '../../config.js'
 import { pool, withTransaction } from '../../db.js'
+import { auditMutation } from '../../gfs/grantAudit.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
@@ -15,7 +16,6 @@ import {
   assertMayGrant,
   assertMayGrantBatch,
   assertMutationSubjectTransport,
-  auditMutation,
   callerAuditFields,
   driveOf,
   heldPermissions,

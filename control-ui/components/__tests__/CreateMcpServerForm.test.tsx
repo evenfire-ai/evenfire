@@ -489,8 +489,13 @@ describe('CreateMcpServerForm — envSecret guardrails', () => {
   })
 
   it('rolls back the created Secret when createMcpServer rejects', async () => {
+    const refusal =
+      'Image "ghcr.io/acme/search:1" is not permitted by the plugin image allowlist (host_not_allowed).'
     ;(api.createMcpServer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-      new Error('422 Unprocessable - {"message":"Connector create failed"}')
+      api.formatApiError(
+        new Response(null, { status: 422, statusText: 'Unprocessable Entity' }),
+        JSON.stringify({ errors: [{ field: 'spec.image', message: refusal }] })
+      )
     )
 
     render(<CreateMcpServerForm onCancel={vi.fn()} onCreated={vi.fn()} />)
@@ -528,10 +533,9 @@ describe('CreateMcpServerForm — envSecret guardrails', () => {
       resourceVersion: '1',
     })
 
-    // JSON API errors surface their server message after rollback.
-    await waitFor(() => {
-      expect(screen.getByText('Connector create failed')).toBeInTheDocument()
-    })
+    expect(await screen.findByText(/^422 Unprocessable Entity - .*spec\.image/)).toHaveTextContent(
+      'is not permitted by the plugin image allowlist'
+    )
   })
 
   it('rolls back a repaired Secret with CAS when createMcpSecret rejects', async () => {

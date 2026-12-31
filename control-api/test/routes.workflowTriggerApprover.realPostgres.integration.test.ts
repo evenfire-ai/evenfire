@@ -2,8 +2,9 @@
  * Who is asked to approve a workflow trigger, against a real Postgres and a real gateway, through
  * the routes that create the approval: the external trigger of a user, where the server picks the
  * approver, and the request of an mcp-host, which names one on behalf of a user. Sessions and
- * mcp-host tokens come from the production issuers; memberships, grants, allowlists, decisions and
- * the retirement are written by the production writers.
+ * mcp-host tokens come from the production issuers; memberships, grants, allowlists and decisions
+ * are written by the production writers. A retired user keeps their rows, as one whom an earlier
+ * release retired does.
  *
  *   CONTROL_API_REAL_PG_ADMIN_URL=postgres://<user>:<pass>@<host>:5432 npm test -- \
  *     test/routes.workflowTriggerApprover.realPostgres.integration.test.ts
@@ -16,12 +17,11 @@ import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
-import { initDb } from '../src/db.js'
+import { initDb, withTransaction } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { WORKFLOW_ACCESS_SQL } from '../src/services/access/workflowAccess.js'
 import { addMemberToTeam, softDeleteMember } from '../src/services/directory/membership.js'
 import { createTeam } from '../src/services/directory/teams.js'
-import { retireDesktopUserInTransaction } from '../src/services/directory/users.js'
 import {
   setTeamWorkflowGrants,
   setWorkflowGrants,
@@ -34,6 +34,7 @@ import {
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
 import { issueV1Session } from './fixtures/teamUnionUser.js'
+import { retireAsEarlierRelease } from './helpers/hostAccessRows.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
@@ -540,16 +541,8 @@ describeRealPostgres('Approver of a workflow trigger (real Postgres)', () => {
     const NOT_CANDIDATE = refused(403, 'Target not authorized to trigger this recipe')
     const PENDING = { status: 200, body: { status: 'pending' } }
 
-    async function retire(user: User) {
-      await retireDesktopUserInTransaction(db(), {
-        actor: { kind: 'control_admin', controlAdminId: operator },
-        userId: user.userId,
-        reason: 'approver real-pg',
-        idempotencyKey: `retire-${user.userId}`,
-        requestId: null,
-        retainWithoutLinkHistory: true,
-      })
-    }
+    const retire = (user: User) =>
+      withTransaction(tx => retireAsEarlierRelease(tx, user.userId, operator))
 
     describe.each([
       ['with a run intent', true],

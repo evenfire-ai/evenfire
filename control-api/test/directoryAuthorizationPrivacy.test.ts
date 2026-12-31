@@ -48,6 +48,16 @@ const TEAM_SECRET = '00000000-0000-4000-8000-000000000099'
 const ACCEPTANCE_USER_LOCK =
   'SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE'
 const MANAGER_USER_LOCK = 'SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE'
+// The statements of lockMemberAccessWriters (memberAccessEnd.ts).
+const REMOVAL_EARLY_LOCKS = [
+  'FROM oauth_grants',
+  'FROM workflow_approval_requests',
+  'DELETE FROM oidc_desktop_sign_in_codes',
+  'FROM user_workflow_triggers',
+  'FROM user_agents',
+  'pg_advisory_xact_lock',
+  'LOCK TABLE user_agents',
+]
 
 type AcceptanceInvitationFixture = {
   id: string
@@ -1513,6 +1523,8 @@ describe('directory privacy and atomic authorization', () => {
       if (sql.includes('FROM users') && sql.includes('ANY($1::uuid[])')) {
         return { rows: [{ id: manager }, { id: target }], rowCount: 2 }
       }
+      // The locks taken before the principal pair; this target has no such row.
+      if (REMOVAL_EARLY_LOCKS.some(text => sql.includes(text))) return { rows: [], rowCount: 0 }
       if (sql.includes('INSERT INTO desktop_user_retirement_operations')) {
         return { rows: [{ id: operationId }], rowCount: 1 }
       }
@@ -1571,6 +1583,14 @@ describe('directory privacy and atomic authorization', () => {
     const pairLock = statements.findIndex(({ sql }) => sql.includes('ANY($1::uuid[]) ORDER BY id'))
     expect(pairLock).toBeGreaterThanOrEqual(0)
     expect(pairLock).toBeLessThan(statements.indexOf(membershipLocks[0]!))
+    // The locks that other writers hold while they wait for a `users` row come
+    // before that pair lock, for the target in lower case.
+    const earlyLocks = REMOVAL_EARLY_LOCKS.map(text =>
+      statements.findIndex(({ sql }) => sql.includes(text))
+    )
+    expect(earlyLocks).not.toContain(-1)
+    expect(Math.max(...earlyLocks)).toBeLessThan(pairLock)
+    expect(statements[earlyLocks[0]!]!.values).toEqual([target])
 
     // Witness for the forbidden decision: with control of both teams, the
     // upper-case manager id matches the lower-case rows and retirement

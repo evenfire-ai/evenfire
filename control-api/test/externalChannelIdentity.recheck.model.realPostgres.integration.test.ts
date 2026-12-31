@@ -877,8 +877,14 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
         `SELECT status FROM workflow_approval_requests WHERE id = $1`,
         [approvalRequestId]
       )
-      const decided = stored.rows[0]!.status !== 'pending'
-      if (decided !== result.ok) fail(op, 'the answer and the stored decision differ', result)
+      const { status } = stored.rows[0]!
+      // A removal of the person cancels their open requests.
+      const removed = !this.state.users.some(user => user.id === target && user.active)
+      const expected = result.ok ? 'approved' : removed ? 'cancelled' : 'pending'
+      if (status !== expected) {
+        fail(op, 'the answer and the stored decision differ', { result, status, expected })
+      }
+      if (status === 'cancelled') count('request cancelled by a retire')
       return result.ok
         ? { ok: true, label: `${spec.kind} accepted`, userId: target }
         : { ok: false, label: `${spec.kind} ${result.status} ${result.error}` }
@@ -1914,6 +1920,7 @@ describeRealPostgres('Daily check of email links, reference model (real PostgreS
     'command adminRemoval',
     'command unlinkIdentity',
     'command retire',
+    'request cancelled by a retire',
     'command changeMemberEmail',
     'command setSlackAnswer',
     'command setSlackAuth',

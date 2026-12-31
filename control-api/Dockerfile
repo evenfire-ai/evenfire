@@ -59,6 +59,9 @@ ENV NODE_ENV=production
 ENV EVENFIRE_SOURCE_REVISION=$EVENFIRE_SOURCE_REVISION
 ENV EVENFIRE_IMAGE_REVISION=$EVENFIRE_SOURCE_REVISION
 ENV EVENFIRE_SERVICE_VERSION=$EVENFIRE_SERVICE_VERSION
+# What this release can do, by name. The same names are in
+# deploy/scripts/control-api-release-capabilities.json.
+LABEL ai.evenfire.capabilities="runtime-role-login"
 EXPOSE 8090
 USER app
 WORKDIR /app/control-api
