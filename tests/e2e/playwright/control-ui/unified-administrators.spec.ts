@@ -11,6 +11,10 @@
  *    does not say whether that is there. Set E2E_NO_MAIL=1 where it is not. Without that the
  *    test runs, and fails when the invitation cannot be sent.
  *
+ * Both need CONTROL_UI_URL with localhost, or https. The default of the suite is 127.0.0.1,
+ * because its stored session belongs to that host. The browser sends the Secure cookie of an
+ * administrator there too, but the requests that a test makes itself get it only on localhost.
+ *
  * A cluster of scripts/e2e/unified-identity-cutover.sh cannot send mail. After its last step,
  * when it was started with --keep, this runs the first test there. WORK is its --work-dir and
  * PROFILE its --profile. Each port-forward needs a terminal of its own.
@@ -25,7 +29,8 @@
  *   TEST_ADMIN_PASSWORD="$(cat "$WORK/private/secrets/password")" \
  *   E2E_PROMOTED_EMAIL="$(cat "$WORK/private/secrets/member-email")" \
  *   E2E_PROMOTED_PASSWORD="$(cat "$WORK/private/secrets/password")" \
- *   E2E_NO_MAIL=1 npx playwright test --project=control-ui unified-administrators
+ *   CONTROL_UI_URL=http://localhost:3000 E2E_NO_MAIL=1 \
+ *     npx playwright test --project=control-ui unified-administrators
  */
 import { type Browser, type Page, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
@@ -122,11 +127,24 @@ function skipWhen(condition: boolean, reason: string) {
   })
 }
 
+/** Playwright's rule for a Secure cookie in the requests of a test (isLocalHostname). */
+function requireHostWithSession() {
+  const { baseURL = '' } = test.info().project.use
+  const { protocol, hostname, port } = new URL(baseURL)
+  if (protocol === 'https:' || /(^|\.)localhost$/.test(hostname)) return
+  throw new Error(
+    `CONTROL_UI_URL is ${baseURL}. There this test could not use the session that it gets, and ` +
+      `could not take back what it changes. Set CONTROL_UI_URL=http://localhost:${port || 80}`
+  )
+}
+
 test.describe('Control UI — administrators with unified accounts', () => {
   skipWhen(
     !ADMINISTRATOR.email || !ADMINISTRATOR.password || !MEMBER.email || !MEMBER.password,
     'needs ADMIN_EMAIL, TEST_ADMIN_PASSWORD, E2E_PROMOTED_EMAIL and E2E_PROMOTED_PASSWORD'
   )
+
+  test.beforeEach(requireHostWithSession)
 
   test('an administrator promotes and demotes', async ({ page, browser }) => {
     // Four sign-ins, with 13 seconds before each of them.
