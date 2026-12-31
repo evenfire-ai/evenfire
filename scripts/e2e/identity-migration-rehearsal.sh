@@ -21,8 +21,9 @@ MARKER=identity-migration-rehearsal
 PUBLISHED=ghcr.io/evenfire-ai
 MIGRATION_JOB=control-api-db-migrate
 # What the setup keeps in the checkout about its cluster: which images it has,
-# and how far a recovery of the database writers came.
+# its private signing keys, and how far a recovery of the database writers came.
 IMAGE_RECORD=deploy/minikube/.image-manifest.json
+SIGNING_KEYS=deploy/minikube/secrets/jwt-signing-keys.yaml
 RECOVERY_RECORDS=.local-notes/infra/runs/writer-recovery
 # What Minikube itself takes with the image of its node and those of Kubernetes.
 # A guess until the first run, like the limits.
@@ -662,11 +663,11 @@ name_is_free() {
   minikube_has_no_profile && docker_has_nothing
 }
 
-# Records that are there already belong to another cluster. The setup would
-# overwrite the first and take the second for its own.
+# Files that are there already belong to another cluster. The setup would
+# overwrite the first two and take the last for its own.
 checkout_has_no_records() {
   local file has_none=yes
-  for file in "$REPO_ROOT/$IMAGE_RECORD" "$REPO_ROOT/$RECOVERY_RECORDS/$PROFILE.json"; do
+  for file in "$REPO_ROOT/$IMAGE_RECORD" "$REPO_ROOT/$SIGNING_KEYS" "$REPO_ROOT/$RECOVERY_RECORDS/$PROFILE.json"; do
     [ -e "$file" ] || continue
     has_none=no
     tell "This file belongs to another cluster of this checkout: $file"
@@ -702,14 +703,15 @@ delete_cluster() {
   require_own_cluster
   say 'This will be deleted:'
   say "  the Minikube profile $(shown profile "$PROFILE") with its container, its volume and its network, created by this run at $(shown time "$(recall created_at)")"
-  say '  what the setup recorded in this checkout about that cluster: its images and the state of a recovery'
+  say '  what the setup left in this checkout about that cluster: its images, its signing keys and the state of a recovery'
   say '  the folder private of the work directory, with the passwords, the backup and the output of the commands'
   say 'Nothing else is deleted. Images that the build left in the cache of Docker stay there.'
   change delete-cluster branch_profile delete CONFIRM_DELETE="$PROFILE" || refuse 'the cluster could not be deleted.'
   minikube_has_no_profile || refuse 'Minikube does not say that the cluster is gone.'
   # The setup wrote them for this cluster: checkout_has_no_records made sure that
   # there were none before.
-  rm -f -- "${REPO_ROOT:?}/${IMAGE_RECORD:?}" "${REPO_ROOT:?}/${RECOVERY_RECORDS:?}/${PROFILE:?}.json"
+  rm -f -- "${REPO_ROOT:?}/${IMAGE_RECORD:?}" "${REPO_ROOT:?}/${SIGNING_KEYS:?}" \
+    "${REPO_ROOT:?}/${RECOVERY_RECORDS:?}/${PROFILE:?}.json"
   say 'Deleted.'
 }
 
@@ -718,20 +720,21 @@ delete_cluster() {
 cluster_is_gone() { minikube_has_no_profile && docker_has_nothing; }
 
 # This checkout can have had another cluster since then, so its record of the
-# images goes only if it names the profile of this run. The one of a recovery has
-# that name in its own.
+# images goes only if it names the profile of this run. The signing keys name none,
+# so they go with that record only. The one of a recovery has the name in its own.
 delete_records_of_gone_cluster() {
-  local record="${REPO_ROOT:?}/${IMAGE_RECORD:?}"
+  local record="${REPO_ROOT:?}/${IMAGE_RECORD:?}" keys="${REPO_ROOT:?}/${SIGNING_KEYS:?}"
   say 'There is no cluster of this run any more. This will be deleted:'
-  say '  what the setup recorded in this checkout about that cluster: its images and the state of a recovery'
+  say '  what the setup left in this checkout about that cluster: its images, its signing keys and the state of a recovery'
   say '  the folder private of the work directory, with the passwords, the backup and the output of the commands'
   if [ -e "$record" ]; then
     if jq -e --arg profile "$PROFILE" '.profile == $profile' "$record" >/dev/null 2>&1; then
-      rm -f -- "$record"
+      rm -f -- "$record" "$keys"
     else
       tell "This record is not of the cluster of this run, so it stays: $record"
     fi
   fi
+  [ ! -e "$keys" ] || tell "These signing keys can be of another cluster, so they stay. Delete them if it is gone: $keys"
   rm -f -- "${REPO_ROOT:?}/${RECOVERY_RECORDS:?}/${PROFILE:?}.json" "${PRIVATE:?}/own-image-record"
 }
 

@@ -41,11 +41,12 @@ cp "$ROOT/deploy/scripts/identity-migration-client.sh" "$REPO/deploy/scripts/"
 IMAGES='control-api external-rest-api gfs-controller host-context-controller workflow-recipes'
 for name in $IMAGES; do printf '  - name: clerum/%s\n    newName: ghcr.io/evenfire-ai/%s\n' "$name" "$name"; done \
   >"$REPO/deploy/components/ghcr-images/kustomization.yaml"
-printf 'deploy/minikube/.image-manifest.json\n.local-notes/\nnode_modules/\n' >"$REPO/.gitignore"
+printf 'deploy/minikube/\n.local-notes/\nnode_modules/\n' >"$REPO/.gitignore"
 # The setup hashes a password with it.
 mkdir -p "$REPO/control-api/node_modules/bcryptjs"
 touch "$REPO/control-api/node_modules/bcryptjs/index.js"
 RECOVERY="$REPO/.local-notes/infra/runs/writer-recovery"
+KEYS="$REPO/deploy/minikube/secrets/jwt-signing-keys.yaml"
 
 # The scripts that the rehearsal starts. All of them are this one program.
 cat >"$TMP/bin/fake-script" <<'FAKE'
@@ -629,7 +630,7 @@ docker_disk() { # <free KiB>
 fresh_state() {
   local name number=1
   rm -rf -- "${S:?}" "${WORK:?}"
-  rm -f -- "$REPO/deploy/minikube/.image-manifest.json"
+  rm -f -- "$REPO/deploy/minikube/.image-manifest.json" "$KEYS"
   rm -rf -- "${REPO:?}/.local-notes"
   mkdir -p "$S/digests" "$S/running" "$S/images" "$S/revisions" "$S/db" "$S/hooks" "$S/replicas"
   : >"$S/calls"
@@ -832,9 +833,9 @@ not_free 'an answer of Minikube that cannot be read'
 fresh_state
 printf 'other\n%s\n' "$PROFILE" >"$S/docker-names"
 not_free 'a volume that exists'
-for file in "$REPO/deploy/minikube/.image-manifest.json" "$RECOVERY/$PROFILE.json"; do
+for file in "$REPO/deploy/minikube/.image-manifest.json" "$KEYS" "$RECOVERY/$PROFILE.json"; do
   fresh_state
-  mkdir -p "$RECOVERY"
+  mkdir -p "$RECOVERY" "${KEYS%/*}"
   echo '{}' >"$file"
   run
   expect_status 1 "a record of another cluster: ${file##*/}"
@@ -1326,13 +1327,15 @@ delete
 expect_status 1 'a cluster that is still there'
 expect_no_text "$LOG" 'Deleted.' 'a cluster that is still there'
 rm "$S/delete-does-nothing"
-mkdir -p "$RECOVERY"
+mkdir -p "$RECOVERY" "${KEYS%/*}"
+echo keys >"$KEYS"
 echo '{}' >"$RECOVERY/$PROFILE.json"
 echo '{}' >"$RECOVERY/shared.json"
 delete
 expect_status 0 'deleting a cluster that was kept'
 [ ! -e "$S/profile" ] && [ ! -e "$WORK/private" ] || fail 'the cluster that was kept is still there'
 [ ! -e "$RECOVERY/$PROFILE.json" ] || fail 'the state of a recovery of a deleted cluster is still there'
+[ ! -e "$KEYS" ] || fail 'the signing keys of a deleted cluster are still there'
 [ -e "$RECOVERY/shared.json" ] || fail 'the state of a recovery of another cluster was deleted'
 # A run that was killed during an offer, and a log that has to be withheld.
 fresh_state
@@ -1379,7 +1382,8 @@ pass 'a cluster that does not answer is not touched, and the way out is named'
 gone() {
   fresh_state
   short --keep
-  mkdir -p "$RECOVERY"
+  mkdir -p "$RECOVERY" "${KEYS%/*}"
+  echo keys >"$KEYS"
   echo '{}' >"$RECOVERY/$PROFILE.json"
   echo '{}' >"$RECOVERY/shared.json"
   printf '{"profile":"%s"}\n' "${1:-$PROFILE}" >"$RECORD"
@@ -1394,7 +1398,7 @@ unclear() { # <what>
   expect_status 1 "$1"
   expect_text "$TMP/out" 'Nothing more was done.' "$1"
   expect_no_change "$1"
-  [ -d "$WORK/private" ] && [ -e "$RECORD" ] && [ -e "$RECOVERY/$PROFILE.json" ] || fail "$1: something was deleted"
+  [ -d "$WORK/private" ] && [ -e "$RECORD" ] && [ -e "$KEYS" ] && [ -e "$RECOVERY/$PROFILE.json" ] || fail "$1: something was deleted"
 }
 gone
 touch "$S/minikube-broken"
@@ -1416,7 +1420,7 @@ delete
 expect_status 0 'deleting what is left of a cluster that is gone'
 expect_no_change 'deleting what is left of a cluster that is gone'
 expect_text "$LOG" 'There is no cluster of this run any more.' 'deleting what is left of a cluster that is gone'
-for file in "$WORK/private" "$WORK/kubeconfig" "$RECORD" "$RECOVERY/$PROFILE.json"; do
+for file in "$WORK/private" "$WORK/kubeconfig" "$RECORD" "$KEYS" "$RECOVERY/$PROFILE.json"; do
   [ ! -e "$file" ] || fail "this is left of a cluster that is gone: ${file##*/}"
 done
 [ -e "$RECOVERY/shared.json" ] || fail 'the state of a recovery of another cluster was deleted'
@@ -1432,6 +1436,8 @@ expect_status 1 'deleting what is left, with a log that has to be withheld'
 delete
 expect_status 0 'deleting what is left, with a record of another cluster'
 cmp -s "$RECORD" "$TMP/record" || fail 'the image record of another cluster was changed'
+[ -e "$KEYS" ] || fail 'the signing keys of another cluster were deleted'
+expect_text "$TMP/err" "so they stay. Delete them if it is gone: $KEYS" 'the signing keys of another cluster'
 rm "$RECORD"
 pass 'what a stopped "delete" left behind goes only when the cluster is provably gone'
 mkdir "$TMP/not-a-work-directory"
