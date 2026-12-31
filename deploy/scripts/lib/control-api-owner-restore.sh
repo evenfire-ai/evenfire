@@ -110,12 +110,15 @@ run_stop() {
   owner_pod_clear_name "$CONTEXT" || exit 1
   services_read_note "$CONTEXT" || exit 1
   if [ -z "$NOTE_COMMAND" ]; then
-    counts="$(services_to_stop "$CONTEXT")" || exit 1
-    counts="$(counts_before "$counts")" || exit $?
+    services_to_stop "$CONTEXT" || exit 1
+    counts="$(counts_before "$SERVICES_COUNTS")" || exit $?
     # shellcheck disable=SC2086 # One service for each argument.
     services_write_note "$CONTEXT" restore $counts || die 1 "the note about the services could not be written, see above."
     services_read_note "$CONTEXT" || exit 1
-  elif [ "$NOTE_COMMAND" = activate ]; then
+  else
+    services_look_for_others "$CONTEXT" || die 1 "the services could not be read, see above."
+  fi
+  if [ "$NOTE_COMMAND" = activate ]; then
     # Only the backup leads back from a switch, so there has to be a way from here.
     note "A switch to unified accounts has stopped services and is not finished."
     note "To finish it, run activate again. To give it up before the switch is written: $(again start)"
@@ -145,6 +148,7 @@ restore_is_stopped() {
   services_read_note "$CONTEXT" || exit 1
   [ "$NOTE_COMMAND" = restore ] && [ -n "$NOTE_STOPPED_AT" ] ||
     die 1 "the services are not stopped for a restore." "Do that first: $(again stop)"
+  services_look_for_others "$CONTEXT" || die 1 "the services could not be read, see above."
   left="$(services_patiently services_running "$CONTEXT" "${SERVICES_APPS[@]}")" || die 1 "the pods could not be read, see above."
   [ -z "$left" ] || die 1 "these pods run again: $(printf '%s' "$left" | tr '\n' ' ')" \
     "They can write into the restored database, and give out new access. Stop them again: $(again stop)"

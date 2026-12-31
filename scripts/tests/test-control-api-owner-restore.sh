@@ -125,7 +125,23 @@ for kind in $FILES_CERTAIN; do
   reset_cluster; files_are "$kind"; INPUT='' run --command stop
   expect 0 "a file system ($kind)" 'Everything that uses the database is stopped'
   [ -z "$(counts | tr -d ' 0')" ] || fail "a file system ($kind): the services run as $(counts)"
+  others_run "a file system ($kind)"
+  case "$kind" in
+    other | other-map | only-other)
+      expect 0 "a file system ($kind)" 'in the namespace files-b belongs to another installation: .* of control-plane-b uses it. It is left alone'
+      [[ "$(note_value services)" != *files-b* ]] || fail "a file system ($kind): the note names it"
+      ;;
+    *) not_said "a file system ($kind)" 'another installation' ;;
+  esac
 done
+# The whole way of a restore beside another installation. Its file system runs all the time.
+reset_cluster; files_are other; INPUT='' run --command stop
+INPUT='' run "${REOPEN[@]}"
+expect 0 'a restore beside another installation' 'All sessions have ended'
+stopped_since 200; INPUT="$ALL_YES" run --command start
+expect 0 'a start beside another installation' 'started again as they were'
+[ "$(counts)/$(note_is)" = "$SERVES/" ] || fail "a start beside another installation: the services run as $(counts)"
+others_run 'a start beside another installation'
 for kind in $FILES_UNCERTAIN refused; do
   reset_cluster; files_are "$kind"; before="$(counts)"
   [ "$kind" != refused ] || fault fail 'get deployments --all-namespaces'
@@ -134,6 +150,7 @@ for kind in $FILES_UNCERTAIN refused; do
     expect 1 'a search that is refused' 'services could not be read' 'auth can-i list deployments --all-namespaces$'
   else
     expect 1 "a file system ($kind)" "$(files_refusal "$kind")"
+    files_advice "a file system ($kind)" "$kind"
   fi
   expect 1 "a file system ($kind)" 'Nothing was stopped by this run'
   never_called "a file system ($kind)" 'scale|create'
@@ -145,6 +162,75 @@ INPUT='' run "${REOPEN[@]}"
 expect 1 'a file system that comes after the stop' 'these pods run again: late/gfsc-reader-1'
 INPUT='' run --command stop
 expect 1 'a second stop below a file system' 'these pods still run' 'late/gfsc-reader-1' 'did not all stop'
+# A pod whose owner is not certain blocks, also one without a Deployment.
+pod_in() { cluster 'c["pods"] << { "metadata" => { "namespace" => "'"$1"'", "name" => "left", "labels" => { "app" => "gfs-controller" } }, "status" => { "phase" => "Running" } }'; }
+for kind in other other-unread; do
+  for place in files old files-b; do
+    [ "$kind/$place" != other/files-b ] || continue
+    reset_cluster; files_are "$kind"; pod_in "$place"; INPUT='' run --command stop
+    expect 1 "a pod without a Deployment ($kind, $place)" 'these pods still run' "$place/left\$" 'did not all stop'
+    not_said "a pod without a Deployment ($kind, $place)" 'files-b/gfsc'
+  done
+done
+reset_cluster; files_are other; pod_in files-b; INPUT='' run --command stop
+expect 0 'a pod of another installation without a Deployment'
+# Nothing says whose it is as long as our own setting cannot be read.
+reset_cluster; files_are only-other; cluster 'c["forbidden"] = ["x"]'; before="$(counts)"; INPUT='' run --command stop
+expect 1 'only another file system, and our setting cannot be read' '  control-plane/host-context-controller: the ConfigMap x could not be read' 'Nothing was stopped'
+[ "$(counts)/$(note_is)" = "$before/" ] || fail 'only another file system, and our setting cannot be read: something was stopped'
+# One answer that is lost is asked for again, and does not make another one ours.
+reset_cluster; files_are other-map; fault fail '=control-plane-b get configmap x'; INPUT='' run --command stop
+expect 0 'an answer about a setting that is lost' 'It is left alone'
+# A variable of the person's own shell says nothing about it.
+stopped_cluster; cluster 'c["deployments"]["files/gfsc-reader"]["replicas"] = 1'
+FILES_OTHERS=files INPUT='' run "${REOPEN[@]}"
+expect 1 'a variable with the name of ours' 'these pods run again: files/gfsc-reader-1'
+# Without a file system the setting does not matter.
+reset_cluster; files_are none; cluster 'c["deployments"].delete("control-plane/host-context-controller")'; INPUT='' run --command stop
+expect 0 'no file system and no host-context-controller'
+reset_cluster; cluster 'c["deployments"].delete("control-plane/host-context-controller")'; INPUT='' run --command stop
+expect 1 'a file system and no host-context-controller' '  control-plane/host-context-controller: there is no such Deployment' 'Nothing was stopped'
+
+# The setting as Kubernetes gives it to the container: a later entry wins, and `env` wins
+# over `envFrom`. Each line: the namespace, or the reason why nobody knows it, `env`,
+# `envFrom`. The ConfigMap `yes` has the setting with the value files, and `no` with another.
+KEY='"name" => "CONTEXT_MAPPER_GFS_NAMESPACE"'
+map() { printf '{ "configMapRef" => { "name" => "%s" } }' "$1"; }
+key_of() { printf '{ %s, "valueFrom" => { "configMapKeyRef" => { "name" => "%s", "key" => "%s"%s } } }' "$KEY" "$1" "$2" "${3:-}"; }
+OPTIONAL=', "optional" => true'
+while IFS='|' read -r wanted env from; do
+  reset_cluster
+  cluster 'box = c["deployments"]["control-plane/host-context-controller"]["object"]["spec"]["template"]["spec"]["containers"][0]
+    key = "CONTEXT_MAPPER_GFS_NAMESPACE"
+    c["maps"].merge!("yes" => { "data" => { key => "files" } }, "no" => { "data" => { key => "elsewhere" } }, "empty" => {},
+      "part" => { "data" => { "GFS_NAMESPACE" => "files" } }, "line" => { "data" => { key => "files\n" } })
+    box["env"] = box["env"].reject { |one| one["name"] == key } + ['"$env"']
+    box["envFrom"] = ['"$from"']'
+  INPUT='' run --command stop
+  case "$wanted" in
+    files) expect 0 "a setting: $env|$from" ;;
+    *) expect 1 "a setting: $env|$from" "$wanted" 'Nothing was stopped' ;;
+  esac
+done <<LINES
+files|{ $KEY, "value" => "elsewhere" }, { $KEY, "value" => "files" }|
+files|{ $KEY, "value" => "files" }|$(map no)
+files||$(map no), $(map yes)
+uses elsewhere||$(map yes), $(map no)
+files||{ "prefix" => "CONTEXT_MAPPER_", "configMapRef" => { "name" => "part" } }
+files|{ $KEY, "value" => "files" }|{ "secretRef" => { "name" => "s" } }
+files||{ "prefix" => "OTHER_", "secretRef" => { "name" => "s" } }, $(map yes)
+files||$(map yes), { "configMapRef" => { "name" => "gone"$OPTIONAL } }, $(map empty)
+files|$(key_of gone y "$OPTIONAL"), $(key_of empty y "$OPTIONAL")|$(map yes)
+uses gfs|{ $KEY }|$(map yes)
+uses gfs||$(map empty)
+the ConfigMap gone is missing||$(map yes), $(map gone)
+the ConfigMap gone is missing|$(key_of gone y)|
+the ConfigMap empty has no y|$(key_of empty y)|
+it may come from a Secret|| $(map yes), { "secretRef" => { "name" => "s" } }
+it may come from a Secret|{ $KEY, "valueFrom" => { "secretKeyRef" => { "name" => "s", "key" => "k" } } }|
+is not the name of a namespace|{ $KEY, "value" => "\$(PLACE)" }|
+is not the name of a namespace||$(map line)
+LINES
 pass 'stop takes over what somebody else has stopped, and loses no count'
 
 # ---- prepare-reopen ----

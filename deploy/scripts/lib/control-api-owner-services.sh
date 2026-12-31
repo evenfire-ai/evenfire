@@ -47,7 +47,7 @@ services_setting() {
 # services_counts <context>: prints <namespace>/<deployment>=<replicas> for everything
 # that is installed, in the order in which it stops. host-context-controller comes first,
 # because it starts the controllers of the Global File System again. Those are looked for
-# in all namespaces: an installation can have a namespace of its own for them.
+# in all namespaces, without those of other installations.
 services_counts() {
   local context="$1" service count all
   for service in host-context-controller control-api trace-maintenance-worker workflow-recipes; do
@@ -58,59 +58,169 @@ services_counts() {
   all="$(kubectl --context="$context" get deployments --all-namespaces \
     -o 'jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}={.spec.replicas}{"\n"}{end}')" || return 1
   for service in gfsc-writer gfsc-reader; do
-    grep "/$service=" <<<"$all" || true
+    { grep "/$service=" <<<"$all" || true; } | services_without_others
   done
 }
 
-# services_to_stop <context>: prints the same before something stops. The database shows no
-# service that has no connection at the moment. So one that this script does not stop would
-# go on writing below a switch or a restore, and nobody would see it. When it is not certain
-# which controllers of the Global File System belong to this installation, it is refused.
+# FILES_OTHERS has the namespaces of the Global File Systems that certainly belong to other
+# installations of this cluster. As long as nobody has looked, everything counts as ours.
+unset FILES_OTHERS
+services_is_of_others() { # <namespace>
+  case " ${FILES_OTHERS:-} " in *" $1 "*) ;; *) return 1 ;; esac
+}
+
+# Leaves these out of what services_counts prints.
+services_without_others() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in */gfsc-*) ! services_is_of_others "${line%%/*}" || continue ;; esac
+    printf '%s\n' "$line"
+  done
+}
+
+# services_files_users <context>: one line for every host-context-controller of the cluster:
+# its namespace, and the namespace that it uses for its Global File System. That is how the
+# cluster says to whom one belongs. When it cannot be read there is a "?" and the reason.
+services_files_users() {
+  local context="$1" controllers maps='' place name map
+  controllers="$(kubectl --context="$context" get deployments --all-namespaces \
+    --field-selector=metadata.name=host-context-controller -o json)" || return 1
+  while read -r place name; do
+    [ -n "$name" ] || continue
+    map="$(services_patiently services_kubectl "$context" "$place" get configmap "$name" --ignore-not-found -o json </dev/null)" || map=false
+    maps="$maps$(printf ',["%s/%s",%s]' "$place" "$name" "${map:-null}")"
+  done <<<"$(printf '[%s]' "$controllers" | services_files_settings maps)"
+  printf '[%s%s]' "$controllers" "$maps" | services_files_settings values
+}
+
+# services_files_settings maps|values: reads [<host-context-controllers>, [<ConfigMap>, <what
+# is in it, null, or false when it could not be read>], ...]. Prints the ConfigMaps that can
+# decide, or the values as Kubernetes gives them to the container: a later entry wins, `env`
+# wins over `envFrom`, and what is optional can be missing. An empty one means gfs, as in
+# host-context-controller.
+services_files_settings() {
+  ruby -rjson -e '
+    key = "CONTEXT_MAPPER_GFS_NAMESPACE"
+    controllers, *maps = JSON.parse(STDIN.read)
+    maps = maps.to_h
+    places = controllers.fetch("items").map do |controller|
+      place = controller.dig("metadata", "namespace")
+      box = controller.dig("spec", "template", "spec", "containers").find { |one| one["name"] == "host-context-controller" } || {}
+      # A plain value, or a ConfigMap, the name in it, and whether it has to be there.
+      sources = (box["envFrom"] || []).select { |one| key.start_with?(one["prefix"].to_s) }
+        .map { |one| [one["configMapRef"], key.delete_prefix(one["prefix"].to_s), false] }
+      sources += (box["env"] || []).select { |one| one["name"] == key }.map do |one|
+        from = one["valueFrom"] or next one["value"].to_s
+        [from["configMapKeyRef"], from.dig("configMapKeyRef", "key"), true]
+      end
+      sources = sources.drop(sources.rindex { |one| one.is_a?(String) }.to_i)
+      if ARGV[0] == "maps"
+        sources.each { |map, _| puts "#{place} #{map["name"]}" if map.is_a?(Hash) }
+        next
+      end
+      value, unknown = "", nil
+      sources.each do |map, name, needed|
+        (value, unknown = map, nil; next) if map.is_a?(String)
+        (unknown = "it may come from a Secret or a place that this script does not read"; next) unless map
+        what = "the ConfigMap #{map["name"]}"
+        object = maps["#{place}/#{map["name"]}"]
+        if object == false then unknown = "#{what} could not be read, see above"
+        elsif object.nil? then unknown = "#{what} is missing" unless map["optional"]
+        elsif (object["data"] || {}).key?(name) then value, unknown = object["data"][name], nil
+        elsif needed && !map["optional"] then unknown = "#{what} has no #{name}"
+        end
+      end
+      value = "gfs" if value.empty?
+      unknown ||= "#{value.inspect} is not the name of a namespace" unless value.match?(/\A[a-z0-9]([a-z0-9-]*[a-z0-9])?\z/)
+      puts "#{place} #{unknown ? "? #{unknown}" : value}"
+      place
+    end
+    puts "control-plane ? there is no such Deployment" unless ARGV[0] == "maps" || places.include?("control-plane")
+  ' "$1"
+}
+
+# services_know_others <what services_files_users has printed>: sets FILES_OTHERS. A
+# namespace that our own controller uses too is not in it, and there is none in it when
+# nobody knows which one that is.
+services_know_others() {
+  FILES_OTHERS="$(awk '
+    $1 == "control-plane" { ours = $2; next }
+    $2 != "?" { named[$2] = 1 }
+    END { if (ours != "?") for (one in named) if (one != ours) printf "%s ", one }
+  ' <<<"$1")"
+  FILES_OTHERS="${FILES_OTHERS% }"
+}
+
+# services_look_for_others <context>: the same for whoever has not called services_to_stop.
+services_look_for_others() {
+  local users unknown
+  [ -z "${FILES_OTHERS+known}" ] || return 0
+  users="$(services_patiently services_files_users "$1")" || return 1
+  services_know_others "$users"
+  unknown="$(services_files_unknown "$users")"
+  [ -z "$unknown" ] || {
+    owner_pod_note "WARNING: this script cannot read which namespace these use for their Global File System."
+    owner_pod_note "So one that belongs to another installation can count as one of this installation:"
+    services_note_lines "$unknown"
+  }
+}
+
+services_files_unknown() { sed -n 's|^\([^ ]*\) ? |\1/host-context-controller: |p' <<<"$1"; }
+services_note_lines() {
+  local line
+  while IFS= read -r line; do owner_pod_note "  $line"; done <<<"$1"
+}
+
+# services_to_stop <context>: sets SERVICES_COUNTS to the same as services_counts, before
+# something stops. The database shows no service that has no connection at the moment. So
+# one that this script does not stop would go on writing below a switch or a restore, and
+# nobody would see it. When it is not certain to whom a Global File System belongs, it is
+# refused.
 services_to_stop() {
-  local context="$1" counts places setting
-  counts="$(services_counts "$context")" || {
+  local context="$1" users all place wrong=''
+  FILES_OTHERS=''
+  users="$(services_files_users "$context")" && all="$(services_counts "$context")" || {
     owner_pod_note "ERROR: the services could not be read, see above. They are looked for in all namespaces."
     owner_pod_note "If you may not do that, somebody else has to run this. This has to answer yes:"
     owner_pod_note "  kubectl --context $(owner_pod_quoted "$context") auth can-i list deployments --all-namespaces"
     return 1
   }
-  places="$(sed -n 's|/gfsc-.*||p' <<<"$counts" | sort -u)"
-  case "$places" in
-    '') ;;
-    *$'\n'*)
-      owner_pod_note "ERROR: there are Deployments gfsc-writer or gfsc-reader in more than one namespace: ${places//$'\n'/ }"
-      owner_pod_note "An installation has one Global File System, so nobody knows which of them use this database."
-      owner_pod_note "Find out what the others are. When nothing needs them, delete these Deployments, and run the same command again."
-      return 1
-      ;;
-    *)
-      setting="$(services_files_setting "$context")" || return 1
-      if [ -n "$setting" ] && [ "$setting" != "$places" ]; then
-        owner_pod_note "ERROR: the Deployments gfsc-writer and gfsc-reader are in the namespace $places, and host-context-controller uses $setting."
-        owner_pod_note "Its setting is CONTEXT_MAPPER_GFS_NAMESPACE, and without it the namespace is gfs. Correct the setting, or"
-        owner_pod_note "delete these Deployments when nothing needs them. Then run the same command again."
-        return 1
-      fi
-      ;;
-  esac
-  printf '%s\n' "$counts"
+  services_know_others "$users"
+  for place in $(sed -n 's|/gfsc-.*||p' <<<"$all" | sort -u); do
+    services_files_are_clear "$place" "$users" || wrong=yes
+  done
+  [ -z "$wrong" ] || return 1
+  # shellcheck disable=SC2034 # The commands read it.
+  SERVICES_COUNTS="$(services_without_others <<<"$all")"
 }
 
-# Prints the namespace that host-context-controller uses for the Global File System, or
-# nothing when that is not a plain value in its Deployment.
-services_files_setting() { # <context>
-  local controller
-  controller="$(owner_pod_kubectl "$1" get deployment host-context-controller -o json)" || {
-    owner_pod_note "ERROR: the Deployment host-context-controller could not be read, see above."
-    return 1
-  }
-  printf '%s' "$controller" | ruby -rjson -e '
-    containers = JSON.parse(STDIN.read).dig("spec", "template", "spec", "containers")
-    container = containers.find { |one| one["name"] == "host-context-controller" } || {}
-    setting = (container["env"] || []).find { |one| one["name"] == "CONTEXT_MAPPER_GFS_NAMESPACE" }
-    exit if setting ? setting["valueFrom"] : (container["envFrom"] || []).any?
-    print setting.to_h["value"].to_s.empty? ? "gfs" : setting["value"]
-  '
+# services_files_are_clear <namespace of a Global File System> <what services_files_users
+# has printed>: says what is not clear, and what to do.
+services_files_are_clear() {
+  local place="$1" users="$2" ours others unknown
+  ours="$(sed -n 's/^control-plane //p' <<<"$users")"
+  others="$(awk -v place="$place" '$1 != "control-plane" && $2 == place { printf "%s%s", and, $1; and = " and " }' <<<"$users")"
+  unknown="$(services_files_unknown "$users")"
+  if services_is_of_others "$place"; then
+    owner_pod_note "The Global File System in the namespace $place belongs to another installation: the host-context-controller of $others uses it. It is left alone."
+    return 0
+  fi
+  if [ "$ours" = "$place" ]; then
+    [ -n "$others" ] || return 0
+    owner_pod_note "ERROR: gfsc-writer or gfsc-reader is in the namespace $place, and more than one host-context-controller uses it: in control-plane and $others."
+    owner_pod_note "So nobody knows whose it is. Every installation needs a namespace of its own for this. Correct"
+    owner_pod_note "CONTEXT_MAPPER_GFS_NAMESPACE where $place is wrong, and run the same command again."
+  elif [ -n "$unknown" ]; then
+    owner_pod_note "ERROR: gfsc-writer or gfsc-reader is in the namespace $place, and nobody knows whose it is. This script cannot read which namespace these use:"
+    services_note_lines "$unknown"
+    owner_pod_note "Such a Deployment needs CONTEXT_MAPPER_GFS_NAMESPACE as a plain value, or somebody has to run this who"
+    owner_pod_note "may read it. Then run the same command again."
+  else
+    owner_pod_note "ERROR: gfsc-writer or gfsc-reader is in the namespace $place, and host-context-controller uses $ours. No other one uses $place."
+    owner_pod_note "The setting is CONTEXT_MAPPER_GFS_NAMESPACE, and without it the namespace is gfs. Correct it, or"
+    owner_pod_note "delete these Deployments when nothing needs them. Then run the same command again."
+  fi
+  return 1
 }
 
 # Sets NOTE_COMMAND (activate, restore, or empty when there is no note), NOTE_SERVICES,
@@ -194,20 +304,22 @@ services_delete_note() { # <context>
 # services_running <context> <app> ...: prints the pods of these services that have not
 # ended. A pod that is being deleted still counts: its process can write until the end.
 # The pod of this run has the label of control-api too. It does not count, but one of
-# another run does. Those of the Global File System count in every namespace.
+# another run does. Those of the Global File System count in every namespace, but not those
+# that certainly belong to another installation.
 services_running() {
   local context="$1" pods controllers
   shift
   pods="$(services_kubectl "$context" control-plane get pods -o json)" || return 1
   controllers="$(kubectl --context="$context" get pods --all-namespaces -l app=gfs-controller -o json)" || return 1
   printf '[%s,%s]' "$pods" "$controllers" | ruby -rjson -e '
-    own, *apps = ARGV
+    own, others, *apps = ARGV
     pods = JSON.parse(STDIN.read).flat_map { |list| list.fetch("items") }
     puts pods.select { |pod| apps.include?(pod.dig("metadata", "labels", "app")) }
+      .reject { |pod| pod.dig("metadata", "labels", "app") == "gfs-controller" && others.split.include?(pod.dig("metadata", "namespace")) }
       .reject { |pod| pod.dig("metadata", "labels", "clerum.io/owner-command-run") == own }
       .reject { |pod| %w[Succeeded Failed].include?(pod.dig("status", "phase")) }
       .map { |pod| pod["metadata"].values_at("namespace", "name").join("/") }
-  ' "$OWNER_POD_RUN" "$@"
+  ' "$OWNER_POD_RUN" "${FILES_OTHERS:-}" "$@"
 }
 
 SERVICES_APPS=(control-api trace-maintenance-worker workflow-recipes gfs-controller host-context-controller)

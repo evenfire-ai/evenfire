@@ -275,8 +275,10 @@ for kind in $FILES_CERTAIN; do
   reset_cluster; files_are "$kind"; before="$(counts)"; switch
   expect 0 "a file system ($kind)" 'Step 10 of 10'
   [ "$(database)/$(counts)/$(note_is)" = "canonical/$before/" ] || fail "a file system ($kind): the services run as $(counts)"
-  [ "$(grep -Ec 'scale deployment/gfsc-(writer|reader) --replicas=0$' "$STATE/calls.log")" = "$([ "$kind" = none ] && echo 0 || echo 2)" ] ||
+  case "$kind" in none | only-other) wanted=0 ;; *) wanted=2 ;; esac
+  [ "$(grep -Ec 'scale deployment/gfsc-(writer|reader) --replicas=0$' "$STATE/calls.log")" = "$wanted" ] ||
     fail "a file system ($kind): its controllers were not stopped"
+  others_run "a file system ($kind)"
 done
 refused_before_a_stop() { # <what> <pattern> ...
   expect 1 "$@" 'What is true now: This run has switched nothing. The services run as before'
@@ -288,6 +290,7 @@ for kind in $FILES_UNCERTAIN; do
   reset_cluster; files_are "$kind"; before="$(counts)"; switch
   refused_before_a_stop "a file system ($kind)" "$(files_refusal "$kind")"
   not_said "a file system ($kind)" 'Step 2 of'
+  files_advice "a file system ($kind)" "$kind"
   switch "$WORD"$'\n' --dry-run
   expect 1 "a rehearsal with a file system ($kind)" "$(files_refusal "$kind")"
 done
@@ -296,7 +299,7 @@ refused_before_a_stop 'a search that is refused' 'services could not be read' 'a
 # Somebody makes a second one while the person answers, and later while everything is stopped.
 SECOND='c["deployments"]["late/gfsc-reader"] = c["deployments"]["files/gfsc-reader"].merge("replicas" => 1)'
 reset_cluster; before="$(counts) 1"; printf '%s' "$SECOND" >"$STATE/after-channels"; switch
-refused_before_a_stop 'a second file system before the stop' 'in more than one namespace: files late$' 'Step 5 of'
+refused_before_a_stop 'a second file system before the stop' 'in the namespace late, and host-context-controller uses files\. No other one uses late' 'Step 5 of'
 reset_cluster; printf '%s' "$SECOND" >"$STATE/after-trial"; switch
 expect 1 'a second file system before the switch' 'late/gfsc-reader has 1 replicas' 'not everything is stopped any more'
 never_called 'a second file system before the switch' 'evidence -$'
@@ -591,7 +594,8 @@ never_called 'only control-api runs' 'scale'
 # Whether somebody wants it so is for the person to say. The switch has ended well.
 reset_cluster; switch
 expect 0 'a service that did not run before' '^These have 0 replicas: control-plane/trace-maintenance-worker$'
-cluster 'c["deployments"]["control-plane/trace-maintenance-worker"]["replicas"] = 1'; switch ''
+files_are other # One of the other installation has 0 replicas, and that is not for this person.
+cluster 'c["deployments"]["control-plane/trace-maintenance-worker"]["replicas"] = 1; c["deployments"]["files-b/gfsc-reader"]["replicas"] = 0'; switch ''
 expect 0 'every service runs' 'Now do this'
 not_said 'every service runs' 'have 0 replicas'
 reset_cluster; printf 'c["noSearch"] = true' >"$STATE/after-start"; switch

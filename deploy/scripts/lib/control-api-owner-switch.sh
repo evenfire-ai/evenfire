@@ -409,11 +409,11 @@ check_while_serving() { # <deployment id>
 # ---- steps 5 to 9 ----
 
 stop_for_switch() {
-  local counts service
+  local service
   NOTE_SERVICES=''
   # Once more, because step 1 can be long ago.
-  counts="$(services_to_stop "$CONTEXT")" || exit 1
-  for service in $counts; do NOTE_SERVICES="$NOTE_SERVICES $service"; done
+  services_to_stop "$CONTEXT" || exit 1
+  for service in $SERVICES_COUNTS; do NOTE_SERVICES="$NOTE_SERVICES $service"; done
   NOTE_SERVICES="${NOTE_SERVICES# }"
   # shellcheck disable=SC2086 # One service for each argument.
   services_write_note "$CONTEXT" activate $NOTE_SERVICES ||
@@ -605,7 +605,7 @@ control_api_runs() {
 read_not_running() {
   local counts
   NOT_RUNNING=()
-  if ! counts="$(services_patiently services_counts "$CONTEXT")"; then
+  if ! services_look_for_others "$CONTEXT" || ! counts="$(services_patiently services_counts "$CONTEXT")"; then
     NOT_RUNNING=('The services could not be read. Look whether one has 0 replicas that ran before the switch:'
       "  kubectl --context $(owner_pod_quoted "$CONTEXT") get deployments --all-namespaces")
     return 0
@@ -680,7 +680,7 @@ rehearse_connected() {
   [ -z "$NOTE_COMMAND" ] || die 1 "an earlier switch was interrupted, and its services are still stopped." \
     "Start them first: $(again start)"
   here "$WHERE_BEFORE" 'Repair what the lines above name, and run this rehearsal again. Do not disconnect the plugin registry before that.'
-  services_to_stop "$CONTEXT" >/dev/null || exit 1
+  services_to_stop "$CONTEXT" || exit 1
   read_images || exit 1
   step 2 'ask the release floor whether it takes this release.'
   raise_floor --dry-run
@@ -746,7 +746,7 @@ run_activate() {
     start_services || exit 1
   fi
   here "$WHERE_BEFORE" "$WHERE_BEFORE_NEXT"
-  services_to_stop "$CONTEXT" >/dev/null || exit 1
+  services_to_stop "$CONTEXT" || exit 1
   read_images || exit 1
 
   step 2 'ask the release floor whether it takes this release.'

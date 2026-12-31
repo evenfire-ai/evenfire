@@ -128,28 +128,64 @@ cluster() {
 }
 # Where the controllers of the file system are, and what host-context-controller says about
 # it. With the first ones it is certain what has to stop, and with the others it is not.
-FILES_CERTAIN='plain valueFrom envFrom default none'
-FILES_UNCERTAIN='two elsewhere not-default'
+# From `other` on there is a second installation, whose file system is in files-b.
+FILES_CERTAIN='plain valueFrom envFrom default none other other-map only-other other-unread'
+FILES_UNCERTAIN='two elsewhere not-default unread both theirs-unread unread-both'
 files_are() { # <one of these>
   cluster 'one = c["deployments"]
+    key = "CONTEXT_MAPPER_GFS_NAMESPACE"
+    second = lambda do |from|
+      other = JSON.parse(JSON.generate(one["control-plane/host-context-controller"])).merge("other" => true)
+      other["object"]["spec"]["template"]["spec"]["containers"][0].merge!({ "env" => [] }.merge(from))
+      one["control-plane-b/host-context-controller"] = other
+    end
+    files_b = -> { %w[writer reader].each { |name| one["files-b/gfsc-#{name}"] = one["files/gfsc-#{name}"].merge("other" => true) } }
+    named = ->(place) { { "env" => [{ "name" => key, "value" => place }] } }
+    from_map = { "envFrom" => [{ "configMapRef" => { "name" => "x" } }] }
     box = one["control-plane/host-context-controller"]["object"]["spec"]["template"]["spec"]["containers"][0]
     setting = box["env"].find { |env| env["name"] == "CONTEXT_MAPPER_GFS_NAMESPACE" }
     case "'"$1"'"
-    when "valueFrom" then setting.delete("value"); setting["valueFrom"] = { "configMapKeyRef" => { "name" => "x", "key" => "y" } }
-    when "envFrom" then box["env"].delete(setting); box["envFrom"] = [{ "configMapRef" => { "name" => "x" } }]
+    when "valueFrom" then setting.delete("value"); setting["valueFrom"] = { "configMapKeyRef" => { "name" => "x", "key" => "y" } }; c["maps"]["x"] = { "data" => { "y" => "files" } }
+    when "envFrom" then box["env"].delete(setting); box.merge!(from_map); c["maps"]["x"] = { "data" => { key => "files" } }
     when "default" then box["env"].delete(setting); %w[writer reader].each { |name| one["gfs/gfsc-#{name}"] = one.delete("files/gfsc-#{name}") }
     when "none" then %w[writer reader].each { |name| one.delete("files/gfsc-#{name}") }
     when "two" then one["old/gfsc-reader"] = one["files/gfsc-reader"]
     when "elsewhere" then setting["value"] = "elsewhere"
     when "not-default" then box["env"].delete(setting)
+    when "unread" then box["env"].delete(setting); box.merge!(from_map); c["forbidden"] = ["x"]
+    when "other" then second.(named.("files-b")); files_b.()
+    when "other-map" then second.(from_map); files_b.(); c["maps"]["control-plane-b/x"] = { "data" => { key => "files-b" } }
+    when "only-other"
+      second.(named.("files-b")); files_b.(); %w[writer reader].each { |name| one.delete("files/gfsc-#{name}") }
+      box["env"].delete(setting); box.merge!(from_map); c["maps"]["x"] = { "data" => { key => "files" } }
+    when "other-unread" then second.(from_map); c["forbidden"] = ["control-plane-b/x"]
+    when "both" then second.(named.("files"))
+    when "theirs-unread" then second.(from_map); files_b.(); c["forbidden"] = ["control-plane-b/x"]
+    when "unread-both" then second.(named.("files")); box["env"].delete(setting); box.merge!(from_map); c["forbidden"] = ["x"]
     end'
 }
 files_refusal() { # <one of these>: what the script says
   case "$1" in
-    two) echo 'in more than one namespace: files old$' ;;
+    two) echo 'in the namespace old, and host-context-controller uses files\. No other one uses old' ;;
     elsewhere) echo 'in the namespace files, and host-context-controller uses elsewhere' ;;
-    *) echo 'in the namespace files, and host-context-controller uses gfs' ;;
+    not-default) echo 'in the namespace files, and host-context-controller uses gfs' ;;
+    both) echo 'in the namespace files, and more than one host-context-controller uses it: in control-plane and control-plane-b\.' ;;
+    theirs-unread) echo '  control-plane-b/host-context-controller: the ConfigMap x could not be read' ;;
+    *) echo '  control-plane/host-context-controller: the ConfigMap x could not be read' ;;
   esac
+}
+# Only what nobody needs may go, and the file system of somebody else is not that.
+files_advice() { # <what> <one of these>
+  case "$2" in
+    two | elsewhere | not-default) expect 1 "$1" 'delete these Deployments' ;;
+    *) not_said "$1" 'delete these' ;;
+  esac
+}
+# What the second installation has, where there is one, runs as before.
+others_run() { # <what>
+  never_called "$1" 'namespace=(files-b|control-plane-b) (scale|patch|delete|create)'
+  [ -z "$(cluster 'print c["deployments"].select { |_, one| one["other"] && one["replicas"].zero? }.keys.join(" ")')" ] ||
+    fail "$1: the other installation was stopped"
 }
 fault() { # <kind> <number of the call, or its text> [signal]
   case "$2" in
@@ -224,5 +260,5 @@ never_called() { # <what> <pattern>
 floor_data() { cluster 'print c["maps"]["control-api-release-floor"]["data"].reject { |k, _| k == "requiredCapabilities" }.values.join(" ")'; }
 floor_entries() { cluster 'print c["maps"]["control-api-release-floor"]["data"]["requiredCapabilities"]'; }
 note_is() { cluster 'print c["maps"].dig("control-api-owner-command-state", "data", "command")'; }
-counts() { cluster 'print c["deployments"].values.map { |one| one["replicas"] }.join(" ")'; }
+counts() { cluster 'print c["deployments"].values.reject { |one| one["other"] }.map { |one| one["replicas"] }.join(" ")'; }
 database() { cluster 'print c["db"]["mode"]'; }

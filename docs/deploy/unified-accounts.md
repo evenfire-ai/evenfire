@@ -68,6 +68,11 @@ This can take days, and people work as always. Do it in this order.
    missing, set it to the image of this release and roll it out now. The script reads only a
    plain `value` in the Deployment, not one that comes from a ConfigMap or a Secret.
 
+   If the cluster has a second installation, the script leaves the Global File System of
+   that one alone. The setting `CONTEXT_MAPPER_GFS_NAMESPACE` of each
+   host-context-controller says to whom one belongs, and when that is not clear, the script
+   refuses before it stops anything.
+
 2. **Your computer** needs `kubectl`, `ruby`, `curl` and `jq`, and
    [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane) with read
    access to your image registry. If that wants a sign-in, `crane auth login <host>` does

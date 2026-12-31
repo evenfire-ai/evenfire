@@ -153,7 +153,8 @@ end
 
 run_program = lambda do |program, arguments|
   value = ->(name) { (at = arguments.index(name)) && arguments[at + 1] }
-  serving = deployments.keys.select { |key| pods_of.call(key).any? }
+  # Those of another installation use another database.
+  serving = deployments.keys.select { |key| pods_of.call(key).any? && !deployments[key]["other"] }
   # The library of the services closes a connection that nobody uses, so a service can run
   # and have none. The database does not know that one, and only the script can stop it.
   connected = serving.reject { |key| deployments[key]["idle"] }
@@ -288,7 +289,12 @@ when /\Aexec -i #{OWNER} -c owner-command -- sh -c /m
 when /\Aget configmap control-api-release-floor --ignore-not-found -o jsonpath=\{\.data\.(deploymentId|requiredCapabilities)\}\z/
   print maps.dig("control-api-release-floor", "data", $1).to_s
 when /\Aget configmap (\S+) (--ignore-not-found -o json|-o json --ignore-not-found)\z/
-  answer.call(maps[$1]) if maps[$1]
+  name = namespace == "control-plane-b" ? "#{namespace}/#{$1}" : $1
+  if $cluster["forbidden"].to_a.include?(name)
+    warn "Error from server (Forbidden): configmaps \"#{$1}\" is forbidden"
+    exit 1
+  end
+  answer.call(maps[name]) if maps[name]
 when /\Apatch configmap (\S+) --type=merge -p (.*)\z/
   name = $1
   maps[name]["data"].merge!(JSON.parse($2)["data"])
@@ -306,6 +312,11 @@ when 'get deployments -o jsonpath={range .items[*]}{.metadata.namespace}/{.metad
   unexpected("a search in one namespace") unless namespace == :all
   lost if $cluster["noSearch"]
   puts "control-plane/control-ui=1", "rpc-proxy/rpc-proxy=1", deployments.map { |key, one| "#{key}=#{one["replicas"]}" }
+when "get deployments --field-selector metadata.name=host-context-controller -o json"
+  unexpected("a search in one namespace") unless namespace == :all
+  lost if $cluster["noSearch"]
+  answer.call({ "items" => deployments.select { |key, _| key.end_with?("/host-context-controller") }.map { |key, one|
+    { "metadata" => { "namespace" => key.split("/")[0], "name" => "host-context-controller" } }.merge(one["object"]) } })
 when /\Aget deployment (\S+) -o json\z/
   one = deployments["#{namespace}/#{$1}"] or exit 1
   one["object"]["spec"]["replicas"] = one["replicas"]
