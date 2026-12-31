@@ -528,14 +528,15 @@ volume](#go-back-to-the-old-volume).
    names and run the block again. After `STOP` without an error, a Secret is not `ready`:
    an earlier run of the script was interrupted, for example in a restore before this
    one, and nothing was changed. Give both roles the password that their Secret has
-   instead. The script then goes on from there:
+   instead. The `SET` in this block keeps the passwords out of the server log when a
+   statement fails. The script then goes on from there:
 
    ```bash
    {
      : "${KCTX:?}" "${NS:?}"
      (
        . deploy/scripts/lib/gfs-dsn-probe.sh
-       SQL='SET log_min_error_statement = panic;' # keeps a failed statement out of the server log
+       SQL='SET log_min_error_statement = panic;'
        for role in gfs_controller:gfs-controller-db gfs_controller_reader:gfs-controller-reader-db; do
          PASSWORD=$(kubectl --context "$KCTX" -n gfs get secret "${role#*:}" -o jsonpath='{.data.connection-string}' | base64 -d | gfs_dsn_password) ||
            { echo "No valid connection string in ${role#*:}"; exit 1; }

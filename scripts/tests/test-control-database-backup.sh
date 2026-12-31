@@ -153,6 +153,12 @@ too_long="$(ruby -e '
   end
 ' "$GUIDE")"
 [ -z "$too_long" ] || fail "blocks of the guide that a terminal can cut off: $too_long"
+# An interactive zsh, the default on macOS, takes a # behind a command as a word.
+# An assignment before it is lost, and the block goes on without it.
+commented="$(ruby -e '
+  File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m) { |_, body| puts body.lines.grep(/\S[ \t]+#[ \t]/) }
+' "$GUIDE")"
+[ -z "$commented" ] || fail "comments behind a command in blocks of the guide: $commented"
 
 mkdir "$TMP/cluster-bin"
 cat >"$TMP/cluster-bin/kubectl" <<'STUB'
