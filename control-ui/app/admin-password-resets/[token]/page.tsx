@@ -1,5 +1,6 @@
 import Image from 'next/image'
 import { CONTROL_ROUTES } from '@constants/routes'
+import type { ApiRequestError } from '@lib/api.types'
 import { createControlAdminPasswordResetCsrfToken } from '@lib/controlAdminCsrf'
 import { validateControlAdminPasswordResetServer } from '@lib/controlAdminPublicServerApi'
 
@@ -17,6 +18,8 @@ export default async function ControlAdminPasswordResetPage({
   const token = String(rawToken || '')
   let email = ''
   let error = String(query.error || '')
+  // The text sends the reader to the sign-in page then, so the page leads there.
+  let isClosed = false
 
   if (!token && !error) {
     error = 'Password reset token is missing.'
@@ -25,6 +28,7 @@ export default async function ControlAdminPasswordResetPage({
       const response = await validateControlAdminPasswordResetServer(token)
       email = response.email
     } catch (validateError) {
+      isClosed = (validateError as Partial<ApiRequestError>).code === 'legacy_accounts_closed'
       if (!error) {
         error =
           validateError instanceof Error ? validateError.message : 'Failed to open password reset'
@@ -59,6 +63,14 @@ export default async function ControlAdminPasswordResetPage({
           <p className="cu-code-hint">Choose a new password for your Control UI admin account.</p>
 
           {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
+          {isClosed ? (
+            <a
+              className="cu-btn cu-btn--primary cu-btn--block cu-login-submit"
+              href={CONTROL_ROUTES.login}
+            >
+              Go to sign in
+            </a>
+          ) : null}
           {!error && email ? (
             <form method="post" action={CONTROL_ROUTES.adminPasswordResets.formAction(token)}>
               <input type="hidden" name="email" value={email} />

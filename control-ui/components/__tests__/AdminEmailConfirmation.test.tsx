@@ -100,22 +100,35 @@ describe('the link that confirms a new address', () => {
   })
 })
 
-it('an old link to reset a password says after the switch what to do instead', async () => {
-  // LegacyAdminAuthorityError of control-api/src/services/identity/authorityMode.ts
-  const { status, body } = refused(503, 'legacy_accounts_closed')
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async () => Response.json(body, { status }))
-  )
-  render(
-    await ControlAdminPasswordResetPage({
-      params: Promise.resolve({ token: TOKEN }),
-      searchParams: Promise.resolve({}),
-    })
-  )
-  expect(
-    screen.getByText(
-      'This link is no longer used. Choose "Forgot my password" on the sign-in page.'
+describe('the link that resets a password', () => {
+  async function openReset({ status, body }: ReturnType<typeof refused>) {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(body, { status }))
     )
-  ).toBeInTheDocument()
+    render(
+      await ControlAdminPasswordResetPage({
+        params: Promise.resolve({ token: TOKEN }),
+        searchParams: Promise.resolve({}),
+      })
+    )
+  }
+
+  it('says after the switch what to do instead, and leads there', async () => {
+    // LegacyAdminAuthorityError of control-api/src/services/identity/authorityMode.ts
+    await openReset(refused(503, 'legacy_accounts_closed'))
+    expect(
+      screen.getByText(
+        'This link is no longer used. Choose "Forgot my password" on the sign-in page.'
+      )
+    ).toBeInTheDocument()
+    expect(wayOn()).toHaveTextContent('Go to sign in')
+    expect(wayOn()).toHaveAttribute('href', '/')
+  })
+
+  it('has no such way when it is only invalid, as before', async () => {
+    await openReset(refused(400, 'invalid_password_reset'))
+    expect(screen.getByText('This password reset link is invalid or expired.')).toBeInTheDocument()
+    expect(screen.queryByRole('link')).toBeNull()
+  })
 })
