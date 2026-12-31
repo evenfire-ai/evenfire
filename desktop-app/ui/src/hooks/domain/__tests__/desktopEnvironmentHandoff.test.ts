@@ -10,7 +10,7 @@ import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
 } from '../../../../../src/types'
-import { testSessionToken } from '../../../../../testSupport/sessionTokens'
+import { sessionUuid, testSessionToken } from '../../../../../testSupport/sessionTokens'
 import { createDesktopEnvironmentSetupHandler } from '../desktopEnvironmentHandoff'
 
 const targetEnvironment = {
@@ -60,7 +60,7 @@ async function initializeNativeProducer(): Promise<void> {
     passwordLogin: vi.fn().mockResolvedValue({
       token: testSessionToken('synthetic-handoff-session', { userId: 'handoff-user' }),
       me: {
-        id: 'handoff-user',
+        id: sessionUuid('handoff-user'),
         email: 'handoff@example.test',
         name: 'Handoff User',
         picture: null,
@@ -985,7 +985,7 @@ describe('Desktop environment handoff concurrency', () => {
         const loginResultValue = {
           token: testSessionToken('synthetic-new-session', { userId: 'new-handoff-user' }),
           me: {
-            id: 'new-handoff-user',
+            id: sessionUuid('new-handoff-user'),
             email: 'new-handoff@example.test',
             name: 'New Handoff User',
             picture: null,
@@ -1371,7 +1371,7 @@ describe('Desktop environment REST endpoint matching', () => {
     const loginResultValue = {
       token: testSessionToken('synthetic-post-logout-login', { userId: 'post-logout-user' }),
       me: {
-        id: 'post-logout-user',
+        id: sessionUuid('post-logout-user'),
         email: 'post-logout@example.test',
         name: 'Post Logout User',
         picture: null,

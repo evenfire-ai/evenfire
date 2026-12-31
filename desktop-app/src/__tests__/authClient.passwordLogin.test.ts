@@ -27,6 +27,17 @@ describe('AuthClient.passwordLogin errors', () => {
     vi.unstubAllGlobals()
   })
 
+  it('asks for a session that can be renewed, and does not ask again for less', async () => {
+    const fetchMock = stubLoginResponse(426, JSON.stringify({ error: 'upgrade_required' }))
+
+    const error = await loginApiError()
+
+    expect(error.message).toMatch(/ httpStatus=426$/)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit]
+    expect(new Headers(init.headers).get('x-evenfire-session-contract')).toBe('v2')
+  })
+
   it('carries the status and the wait of a rate-limited login at the end of the message', async () => {
     const body = JSON.stringify({ error: 'rate_limited', retryAfterSeconds: 17 })
     const fetchMock = stubLoginResponse(429, body, { 'retry-after': '17' })

@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import type { AppService } from '../../../../../src/appService'
 import type { DesktopRuntimeConfigState } from '../../../../../src/types'
-import { testSessionToken } from '../../../../../testSupport/sessionTokens'
+import { sessionUuid, testSessionToken } from '../../../../../testSupport/sessionTokens'
 import { useAuthController } from '../useAuthController'
 import { wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
 
@@ -323,7 +323,7 @@ describe('Desktop environment handoff', () => {
     vi.spyOn(AuthClient.prototype, 'passwordLogin').mockResolvedValue({
       token: testSessionToken('synthetic-new-session', { userId: 'new-user' }),
       me: {
-        id: 'new-user',
+        id: sessionUuid('new-user'),
         email: 'new@example.test',
         name: 'New',
         picture: null,
@@ -342,7 +342,7 @@ describe('Desktop environment handoff', () => {
     })
     mocks.loadSession.mockClear()
     await act(async () => confirmDesktopEnvironmentSetupForTest?.())
-    expect(nativeAppService!.getCachedUserId()).toBe('new-user')
+    expect(nativeAppService!.getCachedUserId()).toBe(sessionUuid('new-user'))
     expect(mocks.loadSession).not.toHaveBeenCalled()
     expect(screen.getByTestId('pending-environment')).toHaveTextContent('none')
     expect(mocks.setStatus.mock.calls.filter(([, tone]) => tone === 'success')).toEqual([])
@@ -608,7 +608,7 @@ describe('Desktop environment handoff', () => {
     finishLogin({
       token: testSessionToken('synthetic-session-during-refresh', { userId: 'refresh-race-user' }),
       me: {
-        id: 'refresh-race-user',
+        id: sessionUuid('refresh-race-user'),
         email: 'refresh-race@example.test',
         name: 'Refresh Race User',
         picture: null,
@@ -1485,7 +1485,7 @@ describe('Desktop environment handoff', () => {
       passwordLogin: vi.fn().mockResolvedValue({
         token: testSessionToken('synthetic-session-user-a'),
         me: {
-          id: 'user-a',
+          id: sessionUuid('user-a'),
           email: 'user-a@example.test',
           name: 'User A',
           picture: null,

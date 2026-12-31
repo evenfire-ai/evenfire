@@ -76,6 +76,11 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
   const openExternal = vi.fn(async (_url: string) => undefined)
   vi.doMock('electron', () => ({
     shell: { openExternal },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (token: string) => Buffer.from(`encrypted:${token}`),
+      decryptString: (encrypted: Buffer) => encrypted.toString().replace(/^encrypted:/, ''),
+    },
     app: {
       getPath: vi.fn((name: string) =>
         name === 'appData' ? path.dirname(userDataDir) : userDataDir

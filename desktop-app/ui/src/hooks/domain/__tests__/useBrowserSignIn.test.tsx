@@ -17,6 +17,7 @@ import {
   START_REJECTION_REREAD_CODES,
 } from '@constants/browserSignIn'
 import { ipcErrorCode } from '@lib/ipcErrorCode'
+import { SIGN_IN_UNSUPPORTED_SERVER, SIGN_IN_UPGRADE_REQUIRED } from '@lib/signInFailure'
 import {
   BROWSER_SIGN_IN_DEADLINE_MS,
   BrowserSignInAttempts,
@@ -573,6 +574,18 @@ const OUTCOME_ROWS: readonly OutcomeRow[] = [
     tone: 'error',
   },
   {
+    name: 'failed(upgrade_required)',
+    end: endWith({ outcome: 'failed', reason: 'upgrade_required' }),
+    message: SIGN_IN_UPGRADE_REQUIRED,
+    tone: 'error',
+  },
+  {
+    name: 'failed(unsupported_server)',
+    end: endWith({ outcome: 'failed', reason: 'unsupported_server' }),
+    message: SIGN_IN_UNSUPPORTED_SERVER,
+    tone: 'error',
+  },
+  {
     name: 'failed(environment_changed)',
     end: endWith({ outcome: 'failed', reason: 'environment_changed' }),
     message: GENERIC_FAILURE,
@@ -758,7 +771,9 @@ const endArb: fc.Arbitrary<BrowserSignInEnd> = fc.oneof(
       'different_environment',
       'unavailable',
       'no_longer_available',
-      'environment_changed'
+      'environment_changed',
+      'upgrade_required',
+      'unsupported_server'
     )
     .map((reason): BrowserSignInEnd => ({ outcome: 'failed', reason }))
 )

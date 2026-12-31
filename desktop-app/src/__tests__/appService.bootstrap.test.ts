@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -106,7 +106,7 @@ describe('AppService invitation configuration lookup', () => {
       passwordLogin: vi.fn().mockResolvedValue({
         token: testSessionToken('session-token', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'user@example.com',
           name: null,
           picture: null,
@@ -142,7 +142,7 @@ describe('AppService invitation configuration lookup', () => {
     // The env-scoped chat store must be bound after a password login, or every
     // chat:* IPC throws "Not authenticated" until something else re-binds.
     expect(bindChatStoreForUser).toHaveBeenCalledWith(
-      'user-1',
+      sessionUuid('user-1'),
       resolveEnvKey('https://api.example.com', 'https://rpc.example.com'),
       { legacyEnvKeys: [getActiveLegacyRestOnlyEnvKey()], teamId: 'team-1' }
     )
@@ -237,7 +237,7 @@ describe('AppService invitation configuration lookup', () => {
       passwordLogin: vi.fn().mockResolvedValue({
         token: testSessionToken('session-token', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'user@example.com',
           name: null,
           picture: null,
@@ -277,7 +277,7 @@ describe('AppService invitation configuration lookup', () => {
     vi.resetModules()
 
     let now = 1_000
-    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now)
     const { AppService } = await import('../appService.js')
     const getSessionToken = vi
       .fn()
@@ -295,15 +295,18 @@ describe('AppService invitation configuration lookup', () => {
     }
 
     service.authClient = {
-      getMe: vi.fn().mockRejectedValueOnce(new Error('fetch failed')).mockResolvedValue({
-        id: 'user-1',
-        email: 'user@example.com',
-        name: null,
-        picture: null,
-        teamId: null,
-        teamName: null,
-        role: null,
-      }),
+      getMe: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('fetch failed'))
+        .mockResolvedValue({
+          id: sessionUuid('user-1'),
+          email: 'user@example.com',
+          name: null,
+          picture: null,
+          teamId: null,
+          teamName: null,
+          role: null,
+        }),
     } as never
     service.tokenStore = {
       getSessionToken,
@@ -335,7 +338,7 @@ describe('AppService invitation configuration lookup', () => {
       now += 5_001
       await expect(service.getSessionState()).resolves.toMatchObject({
         authenticated: true,
-        me: { id: 'user-1' },
+        me: { id: sessionUuid('user-1') },
       })
       expect(getSessionToken).toHaveBeenCalledTimes(2)
       expect(service.authClient.getMe).toHaveBeenCalledTimes(2)
@@ -408,7 +411,7 @@ describe('AppService invitation configuration lookup', () => {
       gfsDispatchBlocked: boolean
     }
     const me = {
-      id: 'user-1',
+      id: sessionUuid('user-1'),
       email: 'user@example.com',
       name: null,
       picture: null,
@@ -435,7 +438,7 @@ describe('AppService invitation configuration lookup', () => {
     service.updateDesktopGfsUploadState = vi.fn().mockResolvedValue(undefined)
 
     await service.passwordLogin('user@example.com', 'fake-password')
-    expect(service.getCachedUserId()).toBe('user-1')
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-1'))
 
     await expect(service.logout()).rejects.toThrow(/keychain unavailable/)
     expect(service.tokenStore.clearSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
@@ -453,7 +456,7 @@ describe('AppService invitation configuration lookup', () => {
         configuredRpcOrigin: new URL(config.rpcProxyBaseUrl).origin,
       },
     })
-    expect(service.getCachedUserId()).toBe('user-1')
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-1'))
     expect(getSessionToken).not.toHaveBeenCalled()
     expect(getMe).not.toHaveBeenCalled()
     expect(service.gfsDispatchBlocked).toBe(false)
@@ -490,7 +493,7 @@ describe('AppService invitation configuration lookup', () => {
     ])
     chatStoreBinding.__setChatStoreBaseDirForTests(path.dirname(configPath))
     const me = {
-      id: 'user-1',
+      id: sessionUuid('user-1'),
       email: 'user@example.com',
       name: null,
       picture: null,
@@ -583,7 +586,7 @@ describe('AppService invitation configuration lookup', () => {
 
     const logoutGeneration = await service.logout()
     service.savedSessionRestoreAttemptedEnvKey = getActiveEnvKey()
-    service.savedSessionRestoreAttemptedAtMs = 0
+    service.savedSessionRestoreAttemptedAtMs = -Infinity
 
     await expect(service.getSessionState()).resolves.toEqual({
       sessionRenewal: 'ok',
@@ -630,6 +633,7 @@ describe('AppService invitation configuration lookup', () => {
     }
 
     service.authClient = {
+      renewSession: vi.fn().mockResolvedValue({ status: 401 }),
       getMe: vi.fn().mockRejectedValue(
         new ApiError(
           '401 Unauthorized: invalid_session',
@@ -704,7 +708,8 @@ describe('AppService invitation configuration lookup', () => {
       initialize: () => Promise<unknown>
     }
 
-    service.authClient = { getMe } as never
+    const renewSession = vi.fn().mockResolvedValue({ status: 401 })
+    service.authClient = { getMe, renewSession } as never
     service.tokenStore = {
       getSessionToken: vi
         .fn()

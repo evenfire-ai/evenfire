@@ -1,7 +1,7 @@
 import { readSessionCredential } from '../../src/session/sessionCredential.js'
 import { claimsOf } from './fakeSessionServer.js'
 import { RESTORE_RETRY_MS, type SessionWorld, type WorldFault } from './sessionWorld.js'
-import { CORE_TIMER, type Installed, type RenewalEpisode, type SimDesktop } from './simDesktop.js'
+import { CORE_TIMER, type Installed, type ModelDesktop, type RenewalEpisode } from './simDesktop.js'
 import { BURST_MAX, type RequestRecord, type Route } from './simNetwork.js'
 
 /**
@@ -100,7 +100,7 @@ const renewed = (e: RenewalEpisode | undefined) => e?.endedAt !== undefined && e
 export class SessionOracle {
   readonly excuses: ExcuseRecord[] = []
 
-  constructor(readonly world: SessionWorld) {}
+  constructor(readonly world: SessionWorld<ModelDesktop>) {}
 
   private get log(): RequestRecord[] {
     return this.world.network.log
@@ -404,7 +404,7 @@ export class SessionOracle {
   // ─── What the app sees of the core ─────────────────────────────────────────
 
   /** The core refuses to send although there is a session. */
-  isSuspended(desktop: SimDesktop = this.world.desktop): boolean {
+  isSuspended(desktop: ModelDesktop = this.world.desktop): boolean {
     const { core } = desktop
     let sends = false
     // The request is called in this very step, or not at all.
@@ -429,14 +429,33 @@ export class SessionOracle {
       ...this.renewalViolations(),
       ...this.diskViolations(),
     ]
-    const ends = new Map<string, number>()
-    for (const { sid } of this.world.processes.flatMap(p => p.ended))
-      ends.set(sid, (ends.get(sid) ?? 0) + 1)
-    for (const [sid, count] of ends)
-      if (count > 1 && !this.isExcused(sid)) out.push(`ended ${count} times: ${this.name(sid)}`)
+    out.push(...this.repeatedEnds())
+    const { shownUser, core, queueDepth } = this.world.desktop
+    if (shownUser !== undefined && queueDepth === 0)
+      if (shownUser !== (core.credential?.userId ?? null))
+        out.push('the app shows another user than the one of its token')
     const deadlock = this.world.deadlock(this.world.desktop, true)
     if (deadlock) out.push(deadlock)
     return out
+  }
+
+  /** A session ends once, unless a start took it up again: the app had quit before the disk forgot. */
+  private repeatedEnds(): string[] {
+    const ends = this.world.processes.flatMap(p => p.ended)
+    const installed = this.world.processes.flatMap(p => p.installed)
+    return ends
+      .filter((end, i) => {
+        const before = lastOf(ends.slice(0, i), e => e.sid === end.sid)
+        if (!before || this.isExcused(end.sid)) return false
+        return !installed.some(
+          x =>
+            x.sid === end.sid &&
+            x.via === 'restore' &&
+            x.order > before.order &&
+            x.order < end.order
+        )
+      })
+      .map(({ sid }) => `ended again: ${this.name(sid)}`)
   }
 
   private reuseViolations(): string[] {
@@ -505,7 +524,7 @@ export class SessionOracle {
    * token. Null when it may be either: the client's clock went past the end of the token and came
    * back, or has only just gone.
    */
-  private expectedSuspension(desktop: SimDesktop): boolean | null {
+  private expectedSuspension(desktop: ModelDesktop): boolean | null {
     const { world } = this
     const jti = desktop.core.credential?.jti
     const token = lastOf(desktop.installed, i => i.jti === jti)
@@ -537,7 +556,7 @@ export class SessionOracle {
     return this.awakeBetween(since, now) > DEADLINE_TICK_MS + RENEWAL_FLOOR_MS ? true : null
   }
 
-  private expectedState(desktop: SimDesktop): string {
+  private expectedState(desktop: ModelDesktop): string {
     const sid = desktop.core.credential?.sid
     if (!sid) return 'ok'
     const own = desktop.episodes.filter(e => e.sid === sid && e.endedAt !== undefined)
@@ -550,7 +569,7 @@ export class SessionOracle {
    * A renewal failed with the token certainly expired: until one works, nobody presents it. A
    * restore that installs it again has asked `/me` first.
    */
-  private sentWhileSuspended(desktop: SimDesktop): string[] {
+  private sentWhileSuspended(desktop: ModelDesktop): string[] {
     const { episodes, installed, process } = desktop
     return episodes.flatMap((e, i) => {
       const token = installed.find(x => x.jti === e.jti)
@@ -671,7 +690,7 @@ export class SessionOracle {
   }
 
   /** Somebody refused that very token before its renewal. */
-  private wasRefused(desktop: SimDesktop, e: RenewalEpisode): boolean {
+  private wasRefused(desktop: ModelDesktop, e: RenewalEpisode): boolean {
     return (
       e.trigger === 'refusal' &&
       this.log.some(
@@ -705,20 +724,20 @@ export class SessionOracle {
     return renewal ? this.awakeBetween(renewal.answeredAt!, until.at) : Infinity
   }
 
-  private keychainKept(desktop: SimDesktop, jti: string): boolean {
+  private keychainKept(desktop: ModelDesktop, jti: string): boolean {
     const sid = desktop.episodes.find(e => e.jti === jti)!.sid
     return this.excuses.some(e => e.excuse === 'keychainKeptToken' && e.sid === sid)
   }
 
   /** Renewed less than 30 s after the renewal that brought that very token. */
-  private underFloor(desktop: SimDesktop, e: RenewalEpisode): boolean {
+  private underFloor(desktop: ModelDesktop, e: RenewalEpisode): boolean {
     const { token, order } = this.log.find(l => l.tag === e.attempts[0])!
     const until = { at: e.startedAt, order }
     return this.sinceRenewal(desktop.process.id, token, until) < RENEWAL_FLOOR_MS - 1
   }
 
   private renewedTooSoon(
-    desktop: SimDesktop,
+    desktop: ModelDesktop,
     before: RenewalEpisode | undefined,
     e: RenewalEpisode
   ): string | null {
@@ -740,7 +759,7 @@ export class SessionOracle {
    * The first renewal of a token leaves at its deadline, plus the longest deferral. The time asleep
    * does not count, nor the time that the renewer spent waiting for the queue or saving a token.
    */
-  private renewedLate(desktop: SimDesktop, e: RenewalEpisode): string | null {
+  private renewedLate(desktop: ModelDesktop, e: RenewalEpisode): string | null {
     // A restore renews a token that nobody was using until then. A process that ended before its
     // renewal did not say which one it was.
     if (e.trigger === 'restore' || e.trigger === undefined) return null
@@ -766,7 +785,7 @@ export class SessionOracle {
   }
 
   /** The server answered with the token it had just issued, which the client's clock sees old. */
-  private sameTokenWithClockAhead(desktop: SimDesktop, e: RenewalEpisode): boolean {
+  private sameTokenWithClockAhead(desktop: ModelDesktop, e: RenewalEpisode): boolean {
     const own = desktop.installed.find(i => i.jti === e.jti)
     if (!own || e.startedAt >= renewAt(own) || e.startedAtClientClock < renewAt(own)) return false
     return desktop.installed.some(
@@ -886,7 +905,7 @@ export class SessionOracle {
    * `me` is the question that a failed renewal of that token left, still without an answer at
    * `order`: whoever is refused meanwhile joins that check. The question of a recheck opens none.
    */
-  private closesCheckDuring(desktop: SimDesktop, me: RequestRecord, order: number): boolean {
+  private closesCheckDuring(desktop: ModelDesktop, me: RequestRecord, order: number): boolean {
     return (
       me.route === 'me' &&
       me.order < order &&
@@ -896,7 +915,7 @@ export class SessionOracle {
   }
 
   /** Whether an earlier failure kept the session from renewing at `at`. */
-  private wasWaiting(desktop: SimDesktop, sid: string, at: number): boolean {
+  private wasWaiting(desktop: ModelDesktop, sid: string, at: number): boolean {
     let step = FIRST_STEP_MS
     let wait: { since: number; ms: number } | null = null
     for (const e of desktop.episodes) {

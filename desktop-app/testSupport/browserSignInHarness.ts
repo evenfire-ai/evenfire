@@ -305,7 +305,7 @@ export const harnessDriverUsers = Object.freeze({
 })
 
 /**
- * The edge's recorded `signed-in` answer with a session token of the user it signs in. The
+ * The edge's recorded `signed-in` answer, with a session of the kind that Desktop asks for. The
  * recording masks the token, so its own value is not one the edge could answer.
  */
 export function signedInRedeemRecord(): EdgeContractRecord {
@@ -315,7 +315,12 @@ export function signedInRedeemRecord(): EdgeContractRecord {
     recorded => {
       const body = recorded as { me: { id: string; email: string } }
       const { id: userId, email } = body.me
-      return { ...body, token: testSessionToken('browser', { userId, email }) }
+      return {
+        ...body,
+        token: testSessionToken('browser', { userId, email }),
+        // Such a session names no team, whichever kind the recording was made with.
+        me: { ...body.me, teamId: null, teamName: null, role: null },
+      }
     }
   )
 }

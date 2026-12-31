@@ -170,24 +170,12 @@ export type GfsWatchBinding = { userId: string; session: string }
 export function bindingOf(token: string | null | undefined): GfsWatchBinding | null {
   const claims = decodeJwtPayload(token)
   if (claims === null) return null
-  if (claims.typ !== 'user_session') return v1BindingOf(claims)
   const userId = normUid(claims.sub)
   const sid = normUid(claims.sid)
   const sv = positiveGeneration(claims.sv)
-  if (claims.ver !== 2 || userId === null || sid === null || sv === null) return null
+  if (claims.typ !== 'user_session' || claims.ver !== 2) return null
+  if (userId === null || sid === null || sv === null) return null
   return { userId, session: `${sid}:${sv}` }
-}
-
-/**
- * A V1 token names no session, so its authorization generation stands for one.
- * The team is left out: a team switch of the same user keeps the stream. This
- * is all the watch knows about V1; it goes when sign-in stops issuing it.
- */
-function v1BindingOf(claims: Record<string, unknown>): GfsWatchBinding | null {
-  const userId = normUid(claims.userId)
-  const authGeneration = positiveGeneration(claims.authGeneration)
-  if (userId === null || authGeneration === null) return null
-  return { userId, session: `v1:${authGeneration}` }
 }
 
 /** Field comparison: every hop restores a new token object with the same claims. */

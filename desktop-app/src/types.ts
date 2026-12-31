@@ -750,6 +750,8 @@ export type BrowserSignInFailureReason =
   | 'unavailable'
   | 'no_longer_available'
   | 'environment_changed'
+  | 'upgrade_required'
+  | 'unsupported_server'
 
 /** The one end state an attempt reaches. A refusal carries a reason from PR 2's closed set. */
 export type BrowserSignInEnd =

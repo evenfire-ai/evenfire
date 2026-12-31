@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { DEFAULT_TOAST_DURATION_MS } from '@constants/toasts'
 import { ipcErrorCode } from '@lib/ipcErrorCode'
 import { desktopQueryClient } from '@lib/queryClient'
-import { classifySignInFailure } from '@lib/signInFailure'
+import {
+  SIGN_IN_UNSUPPORTED_SERVER,
+  SIGN_IN_UPGRADE_REQUIRED,
+  classifySignInFailure,
+} from '@lib/signInFailure'
 import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   DependencyHealth,
@@ -296,7 +300,7 @@ export function useAuthController({
       await onSessionNeedsLoad({ preserveNav: true })
     } catch (error) {
       const failure = classifySignInFailure(error instanceof Error ? error.message : String(error))
-      // A 401 or a 429 means the backend answered, so no switch to another backend is
+      // Each of these four means the backend answered, so no switch to another backend is
       // offered.
       if (failure.kind === 'invalid_credentials') {
         setStatus('Email or password is incorrect.', 'error', undefined, {
@@ -306,6 +310,14 @@ export function useAuthController({
       }
       if (failure.kind === 'rate_limited') {
         setStatus(rateLimitedLoginMessage(failure.retryAfterSeconds), 'error')
+        return
+      }
+      if (failure.kind === 'upgrade_required') {
+        setStatus(SIGN_IN_UPGRADE_REQUIRED, 'error')
+        return
+      }
+      if (failure.kind === 'unsupported_server') {
+        setStatus(SIGN_IN_UNSUPPORTED_SERVER, 'error')
         return
       }
       setStatus(

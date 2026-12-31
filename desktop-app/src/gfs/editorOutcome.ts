@@ -135,7 +135,6 @@ export function classifyEditorReadFailure(
 ): EditorReadFailure {
   if (error instanceof SessionUnconfirmedError) return 'retryable'
   if (error instanceof ApiError) {
-    if (error.status === 401) return 'session_expired'
     if (error.status === 429 || (error.status >= 500 && error.status <= 599)) return 'retryable'
     let body: unknown
     try {

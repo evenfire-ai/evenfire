@@ -57,13 +57,20 @@ export type SessionCoreDeps = {
   /** The comparison that decides, on an environment change, whether the session is cleared. */
   sameEnvironment: (a: SessionEnvironment, b: SessionEnvironment) => boolean
   /**
-   * Both answer with any HTTP status, and reject only when there was no answer. Nothing here limits
-   * how long `requestMe` takes.
+   * Both answer with any HTTP status, and reject only when there was no answer. `requestMe` needs a
+   * limit of its own: here only a caller that holds the commit queue gives it a `signal`.
    */
   requestRenewal: (token: string, restBaseUrl: string, signal: AbortSignal) => Promise<RenewalReply>
-  requestMe: (token: string, restBaseUrl: string) => Promise<{ status: number }>
-  /** Saves a renewed token. The renewal does not end before it settles. */
-  persist: (credential: SessionCredential) => Promise<void>
+  requestMe: (
+    token: string,
+    restBaseUrl: string,
+    signal?: AbortSignal
+  ) => Promise<{ status: number }>
+  /**
+   * Saves a renewed token for the environment of its session, whichever one is active. The renewal
+   * does not end before it settles.
+   */
+  persist: (credential: SessionCredential, environment: SessionEnvironment) => Promise<void>
   /** Ends the session in the app, `clear` included. Runs with the commit queue held. */
   endSession: (credential: SessionCredential) => Promise<void>
   /** The session has another token. Nothing else about it changed. */
@@ -127,6 +134,8 @@ const RENEWAL_FLOOR_MS = 30_000
 const DEADLINE_TICK_MS = 5 * 60_000
 /** With the wall clock an hour ahead every token looks expired: the request goes with the last. */
 const MAX_GATE_TURNS = 3
+/** The longest that a restore keeps the commit queue, and a sign-in behind it, for `/me`. */
+const ME_IN_COMMIT_MS = 5_000
 /** The answers of `/me` that say the session is over. The rest say nothing about it. */
 const ME_SESSION_OVER = new Set([401, 403, 410])
 
@@ -399,7 +408,8 @@ export class SessionCore {
 
   // ─── Expiry ────────────────────────────────────────────────────────────────
 
-  private isLocallyExpired(credential: SessionCredential): boolean {
+  /** Whether it has to be renewed before it is used, a saved one included. */
+  isLocallyExpired(credential: SessionCredential): boolean {
     return this.deps.clock.now() >= credential.expiresAtMs - USE_MARGIN_MS
   }
 
@@ -524,7 +534,7 @@ export class SessionCore {
     const result = await this.requestSuccessor(credential, environment, trigger, overLargeBody)
     if (this.current !== credential) return 'superseded'
     if (result.kind === 'renewed') {
-      await this.installSuccessor(result.credential)
+      await this.installSuccessor(result.credential, environment)
       return 'renewed'
     }
     this.armNextTry(credential)
@@ -600,19 +610,25 @@ export class SessionCore {
     return result
   }
 
-  private async installSuccessor(credential: SessionCredential): Promise<void> {
+  private async installSuccessor(
+    credential: SessionCredential,
+    environment: SessionEnvironment
+  ): Promise<void> {
     this.current = credential
     this.suspended = false
     this.notify(() => this.deps.onRenewed(credential))
     this.publishState()
     // Requests wait for this: a token that is used and not saved ends the session if the app quits.
-    await this.persist(credential)
+    await this.persist(credential, environment)
     if (this.current === credential) this.armDeadline(credential)
   }
 
-  private async persist(credential: SessionCredential): Promise<void> {
+  private async persist(
+    credential: SessionCredential,
+    environment: SessionEnvironment
+  ): Promise<void> {
     try {
-      await this.deps.persist(credential)
+      await this.deps.persist(credential, environment)
     } catch (error) {
       // The session goes on in memory with the only token the server accepts.
       this.failed('persistFailed', error)
@@ -697,15 +713,33 @@ export class SessionCore {
 
   private async meAnswer(
     { token }: SessionCredential,
-    { restBaseUrl }: SessionEnvironment
+    { restBaseUrl }: SessionEnvironment,
+    signal?: AbortSignal
   ): Promise<'alive' | 'over' | 'inconclusive'> {
     try {
-      const { status } = await this.deps.requestMe(token, restBaseUrl)
+      const { status } = await this.deps.requestMe(token, restBaseUrl, signal)
       if (status === 200) return 'alive'
       return ME_SESSION_OVER.has(status) ? 'over' : 'inconclusive'
     } catch (error) {
       this.failed('checkFailed', error)
       return 'inconclusive'
+    }
+  }
+
+  /** `meAnswer` for a caller that holds the commit queue: it stops waiting before long. */
+  private async meAnswerInCommit(
+    credential: SessionCredential,
+    environment: SessionEnvironment
+  ): Promise<'alive' | 'over' | 'inconclusive'> {
+    const { clock } = this.deps
+    const limit = new AbortController()
+    const timer = clock.setTimeout(() => limit.abort(), ME_IN_COMMIT_MS)
+    try {
+      return await orAborted(this.meAnswer(credential, environment, limit.signal), limit.signal)
+    } catch {
+      return 'inconclusive'
+    } finally {
+      clock.clearTimeout(timer)
     }
   }
 
@@ -781,7 +815,8 @@ export class SessionCore {
    * Renews a saved token that is not installed and that expired or that `/me` refused. It does not
    * wait for an earlier failure and sends one renewal at most. A renewed token is already saved;
    * the caller installs it. `ended` means that the server ended the session: the caller forgets
-   * the saved token. Call with the commit queue held.
+   * the saved token. Call with the commit queue held: a sign-in waits for the renewal, some 15 s at
+   * most, and for `/me`, 5 s at most. Without an answer by then, nothing is concluded.
    */
   async recoverInCommit(
     credential: SessionCredential,
@@ -790,11 +825,11 @@ export class SessionCore {
   ): Promise<SessionRecovery> {
     const result = await this.requestSuccessor(credential, environment, 'restore')
     if (result.kind === 'renewed') {
-      await this.persist(result.credential)
+      await this.persist(result.credential, environment)
       return { kind: 'renewed', token: result.credential.token }
     }
     if (result.kind !== 'refused') return { kind: 'inconclusive' }
-    const over = refusedByMe || (await this.meAnswer(credential, environment)) === 'over'
+    const over = refusedByMe || (await this.meAnswerInCommit(credential, environment)) === 'over'
     return { kind: over ? 'ended' : 'inconclusive' }
   }
 }

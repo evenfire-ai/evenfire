@@ -4,7 +4,7 @@ import { type IncomingMessage, type Server, createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { testSessionMe, testTeamSwitchResult } from '../../testSupport/authTestFixtures.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { resolvedDirectory } from '../../ui/src/gfs/__fixtures__/gfsProducerFixtures.js'
 import { AppService } from '../appService.js'
 import { AuthClient } from '../authClient.js'
@@ -246,7 +246,7 @@ describe('AppService.resolveGfsUriForNavigation (S-10)', () => {
 
     // Liveness witness: the switch committed, and the user is the same one.
     expect(service.sessionToken).toBe(tokenFor('team-b'))
-    expect(service.me).toMatchObject({ id: 'user-a', teamId: 'team-b' })
+    expect(service.me).toMatchObject({ id: sessionUuid('user-a'), teamId: 'team-b' })
     expect(result).toEqual({ status: 'superseded' })
     expect(requests).toHaveLength(1)
   })
@@ -260,7 +260,7 @@ describe('AppService.resolveGfsUriForNavigation (S-10)', () => {
 
     const result = await service.resolveGfsUriForNavigation(URI)
 
-    expect(service.me).toMatchObject({ id: 'user-a', teamId: 'team-b' })
+    expect(service.me).toMatchObject({ id: sessionUuid('user-a'), teamId: 'team-b' })
     expect(result).toEqual({ status: 'superseded' })
     expect(requests).toHaveLength(1)
   })

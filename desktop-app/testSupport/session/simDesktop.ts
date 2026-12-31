@@ -115,7 +115,7 @@ export class SimDesktop {
   readonly episodes: RenewalEpisode[] = []
   readonly installed: Installed[] = []
   /** Sessions this process ended or found ended, and when. */
-  readonly ended: { sid: string; at: number; by: 'server' | 'user' }[] = []
+  readonly ended: { sid: string; at: number; order: number; by: 'server' | 'user' }[] = []
   /** Renewals that each restore sent. */
   readonly restoreRenewals: number[] = []
   /** The sections of the core that ended, each with its wait for the queue. */
@@ -168,8 +168,8 @@ export class SimDesktop {
       sameEnvironment: (a, b) => a.envKey === b.envKey && a.restBaseUrl === b.restBaseUrl,
       requestRenewal: (token, restBaseUrl, signal) =>
         this.requestRenewal(token, restBaseUrl, signal),
-      requestMe: (token, restBaseUrl) =>
-        this.askMe(this.inRestore ? 'me-restore' : 'me', token, restBaseUrl),
+      requestMe: (token, restBaseUrl, signal) =>
+        this.askMe(this.inRestore ? 'me-restore' : 'me', token, restBaseUrl, signal),
       persist: ({ token }) => this.store.save(this.process, this.environment.active, token),
       endSession: credential => this.endSession(credential),
       onRenewed: credential => this.onRenewed(credential),
@@ -273,9 +273,15 @@ export class SimDesktop {
   }
 
   /** The client gives up a request without an answer after a minute. */
-  private async askMe(kind: string, token: string, restBaseUrl: string): Promise<SimReply> {
+  private async askMe(
+    kind: string,
+    token: string,
+    restBaseUrl: string,
+    callerSignal?: AbortSignal
+  ): Promise<SimReply> {
     const abort = new AbortController()
     const { signal } = abort
+    callerSignal?.addEventListener('abort', () => abort.abort(), { once: true })
     const timer = this.setTimer(() => abort.abort(), ME_TIMEOUT_MS, 'meTimeout')
     try {
       const request = { route: 'me', kind, token, restBaseUrl, signal } as const
@@ -342,7 +348,7 @@ export class SimDesktop {
   }
 
   private noteEnded(sid: string, by: 'server' | 'user'): void {
-    this.ended.push({ sid, at: this.clock.serverNow(), by })
+    this.ended.push({ sid, at: this.clock.serverNow(), order: this.network.nextOrder(), by })
   }
 
   private forgetSession(): void {
@@ -903,6 +909,38 @@ export class SimDesktop {
       'recheck'
     )
   }
+}
+
+/** What the world does to a desktop and what the oracle reads of it. */
+export type ModelDesktop = Pick<
+  SimDesktop,
+  | 'process'
+  | 'core'
+  | 'states'
+  | 'episodes'
+  | 'installed'
+  | 'ended'
+  | 'restoreRenewals'
+  | 'coreSections'
+  | 'queueDepth'
+  | 'queueHeldSince'
+  | 'queueIdle'
+  | 'renewing'
+  | 'kill'
+  | 'login'
+  | 'logout'
+  | 'switchEnvironment'
+  | 'wake'
+  | 'loseStreams'
+  | 'send'
+> & {
+  /** `onRequest` hears of each request that this call sends. */
+  restore(onRequest: () => void): ReturnType<SimDesktop['restore']>
+  /** Whose session the app shows, in a desktop that keeps it apart from the token. */
+  readonly shownUser?: string | null
+  loginFaults: { uploadsDoNotStop: boolean }
+  readonly notifications: { wanted: boolean; open: { token: string } | null }
+  readonly watch: { wanted: boolean; open: { token: string } | null }
 }
 
 function idleStream(): LongLived {

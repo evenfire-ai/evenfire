@@ -70,6 +70,12 @@ function urlAt(restBaseUrl: string, path: string): string {
   return `${restBaseUrl.replace(/\/+$/, '')}${path}`
 }
 
+/**
+ * Asks a sign-in for a session that can be renewed. A server that cannot give one answers 426, and
+ * the app does not fall back to the old kind.
+ */
+const SESSION_CONTRACT_HEADER = { 'x-evenfire-session-contract': 'v2' } as const
+
 /** Ceiling for the body of a session renewal: a token takes about 1 KB. */
 const SESSION_RENEWAL_MAX_BODY_BYTES = 64 * 1024
 
@@ -325,7 +331,8 @@ async function readErrorBody(response: Response): Promise<string> {
 }
 
 /** The sign-in markers, wherever a response body printed them. */
-const UNVETTED_SIGN_IN_MARKERS = /(?:^|\s)(?:httpStatus|retryAfterSeconds|signInTransport)=\S*/g
+const UNVETTED_SIGN_IN_MARKERS =
+  /(?:^|\s)(?:httpStatus|retryAfterSeconds|signInTransport|signInSession)=\S*/g
 
 function vettedRetryAfterSeconds(value: string | undefined): number | null {
   if (!value || !/^[1-9]\d*$/.test(value)) return null
@@ -443,6 +450,7 @@ export class AuthClient {
     try {
       return await requestJson<LoginResult>('POST', url('/api/v1/auth/password-login'), {
         body: { email, password },
+        headers: SESSION_CONTRACT_HEADER,
       })
     } catch (error) {
       throw markedPasswordLoginFailure(error)
@@ -495,7 +503,10 @@ export class AuthClient {
       const answer = await requestJson<unknown>(
         'POST',
         urlAt(restBaseUrl, '/api/v1/oidc/desktop-sign-in/redeem'),
-        { body: { code: body.code, codeVerifier: body.codeVerifier } }
+        {
+          body: { code: body.code, codeVerifier: body.codeVerifier },
+          headers: SESSION_CONTRACT_HEADER,
+        }
       )
       return { status: 200, body: answer }
     } catch (error) {
@@ -509,10 +520,12 @@ export class AuthClient {
 
   async getMe(
     sessionToken: string,
-    restBaseUrl: string = config.externalRestApiBaseUrl
+    restBaseUrl: string = config.externalRestApiBaseUrl,
+    signal?: AbortSignal
   ): Promise<SessionMe> {
     return requestJson<SessionMe>('GET', urlAt(restBaseUrl, '/api/v1/me'), {
       token: sessionToken,
+      signal,
     })
   }
 

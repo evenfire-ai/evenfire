@@ -102,6 +102,12 @@ async function sessionTeamId(page: Page): Promise<string | null> {
   })
 }
 
+async function isSignedIn(page: Page): Promise<boolean> {
+  return page.evaluate(
+    async () => (await (window as any).clerum.auth.getSessionState()).authenticated === true
+  )
+}
+
 async function workflowsList(page: Page): Promise<{ ok: boolean; message: string }> {
   return page.evaluate(async () => {
     try {
@@ -134,7 +140,7 @@ test('a user without a team enters and sees no team notice anywhere', async () =
   try {
     const { app, page } = await launchAndLogin(SECOND_EMAIL)
     try {
-      expect(await sessionTeamId(page), 'witness: the session really has no team').toBeNull()
+      expect(await sessionTeamId(page), 'the session names no team').toBeNull()
       expect((await workflowsList(page)).ok, 'the session works without a team').toBe(true)
       await expectNoTeamNoticeInSections(page)
     } finally {
@@ -146,9 +152,11 @@ test('a user without a team enters and sees no team notice anywhere', async () =
 })
 
 test('a team member enters and sees no team notice anywhere', async () => {
+  snapshotMemberships(SECOND_EMAIL)
   const { app, page } = await launchAndLogin(SECOND_EMAIL)
   try {
-    expect(await sessionTeamId(page), 'witness: the session has its team').toBeTruthy()
+    expect(await sessionTeamId(page), 'the session names no team').toBeNull()
+    expect((await workflowsList(page)).ok, 'the session works').toBe(true)
     await expectNoTeamNoticeInSections(page)
   } finally {
     await app.close()
@@ -213,8 +221,10 @@ test('an outage keeps the Desktop session, and a real session end returns to sig
   const { app, page } = await launchAndLogin(E2E_EMAIL)
   try {
     const signInForm = page.locator('#email-input')
-    const teamId = await sessionTeamId(page)
-    expect(teamId, 'witness: the session has its team').toBeTruthy()
+    // The session names no team, so the one to switch to comes from the user's memberships.
+    const [membership] = snapshotMemberships(E2E_EMAIL) as { team_id: string }[]
+    const teamId = membership!.team_id
+    expect(await sessionTeamId(page), 'the session names no team').toBeNull()
     expect((await workflowsList(page)).ok, 'witness: the call works before the outage').toBe(true)
 
     const replicas = kubectl(['get', 'deployment/control-api', '-o', 'jsonpath={.spec.replicas}'])
@@ -281,7 +291,7 @@ test('an outage keeps the Desktop session, and a real session end returns to sig
 
     await workflowsList(page)
     await expect(signInForm, 'Desktop returns to sign-in').toBeVisible()
-    expect(await sessionTeamId(page), 'no team remains in the session').toBeNull()
+    expect(await isSignedIn(page), 'main holds no session').toBe(false)
 
     // A rate-limited sign-in explains the wait and does not blame the password.
     await spendSourceAttempts()

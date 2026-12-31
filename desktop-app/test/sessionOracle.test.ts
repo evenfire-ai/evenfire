@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
+import { FifoScheduler } from '../testSupport/session/fifoScheduler.js'
 import {
   advance,
   advanceTo,
@@ -419,5 +420,22 @@ describe('the model', () => {
     expect([...excuses]).toEqual(expect.arrayContaining(common))
     // Most runs are judged with nothing to excuse them.
     expect(excused / runs).toBeLessThan(0.4)
+  })
+})
+
+describe('the scheduler of the scenarios', () => {
+  it('says that it waits for a step that nobody asks for, and does not hang', async () => {
+    const scheduler = new FifoScheduler()
+    const waiting = async () => {
+      while (scheduler.count() === 0) await scheduler.waitNext(1)
+    }
+    await expect(waiting()).rejects.toThrow('waiting for a step that nobody asks for')
+  })
+
+  it('lets what it waits for arrive', async () => {
+    const scheduler = new FifoScheduler()
+    setImmediate(() => void scheduler.schedule(Promise.resolve(), 'late'))
+    while (scheduler.count() === 0) await scheduler.waitNext(1)
+    expect(scheduler.labels()).toEqual(['late'])
   })
 })

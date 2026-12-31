@@ -10,7 +10,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../testSupport/appService.nativeCommitTestHarness'
-import { testSessionToken } from '../../../testSupport/sessionTokens'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 
 const frames: Array<{ callback: FrameRequestCallback; stack: string }> = []
 let shortcutCommand: ((commandId: string, source: string) => void) | null = null
@@ -374,7 +374,7 @@ describe('PR1087 App-root native visibility owners', () => {
       passwordLogin: vi.fn().mockResolvedValue({
         token: testSessionToken('synthetic-session-a', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'test@clerum.io',
           name: 'Test User',
           picture: null,

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { testLoginResult, testSessionMe } from '../../testSupport/authTestFixtures.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 // AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
 // are placeholders, so the real request would go out to the network: no server has published one.
@@ -199,8 +199,11 @@ describe('RPC discovery lifecycle through native producers', () => {
     expect(config.config.rpcProxyBaseUrl).toBe(rpc)
     expect(await store.getSessionToken(nextKey)).toBe(testSessionToken('synthetic-session-a'))
     me.resolve(testSessionMe({ id: 'restore-user' }))
-    await expect(restore).resolves.toMatchObject({ authenticated: true, me: { id: 'user-a' } })
-    expect(service.getCachedUserId()).toBe('user-a')
+    await expect(restore).resolves.toMatchObject({
+      authenticated: true,
+      me: { id: sessionUuid('user-a') },
+    })
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
   })
 
   it('persists pending discovery only in failed password login cleanup', async () => {
@@ -311,7 +314,7 @@ describe('RPC discovery lifecycle through native producers', () => {
       expect(config.getActiveEnvKey()).toBe(key)
       expect(service.getSessionGeneration()).toBe(activeGeneration)
       expect(await store.getSessionToken(key)).toBe(testSessionToken('synthetic-session-a'))
-      expect(service.getCachedUserId()).toBe('user-a')
+      expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
       // The real transport provider must now supply the recovered endpoint.
       rpcHealth.mockRestore()
       const fetch = vi

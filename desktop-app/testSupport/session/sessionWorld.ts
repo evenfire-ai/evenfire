@@ -1,9 +1,9 @@
 import { readSessionCredential } from '../../src/session/sessionCredential.js'
 import type { SessionServerFaults } from './fakeSessionServer.js'
 import { SimClock } from './simClock.js'
-import { SimDesktop } from './simDesktop.js'
+import { type ModelDesktop, SimDesktop } from './simDesktop.js'
 import { SimNetwork, type StepScheduler } from './simNetwork.js'
-import { SimTokenStore } from './simTokenStore.js'
+import { type ModelStore, SimTokenStore } from './simTokenStore.js'
 
 /** The delay of the app between two restores that failed. */
 export const RESTORE_RETRY_MS = 5_000
@@ -13,20 +13,48 @@ const MAX_TURNS_IN_ONE_INSTANT = 5_000
 
 export type WorldFault = 'policy' | 'minimumVersion'
 
-const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+/** Lets everything that waits for no step and no timer go on. */
+const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve))
+
+type EnvironmentState = { active: 0 | 1; saved: 0 | 1 }
+
+/** The desktop under test, with its keychain. The simulated one unless a test brings another. */
+export type WorldApp<Desktop extends ModelDesktop = ModelDesktop> = {
+  environment: EnvironmentState
+  store: ModelStore
+  start(processId: number): Desktop
+  flush(): Promise<void>
+  /**
+   * The app decides whether a question comes too soon after a restore that failed: every one gets to
+   * it, and only those that send something count. Otherwise the world holds them back.
+   */
+  pacesRestores?: boolean
+}
+
+export type CreateApp<Desktop extends ModelDesktop> = (
+  clock: SimClock,
+  network: SimNetwork
+) => WorldApp<Desktop>
+
+function simulatedApp(clock: SimClock, network: SimNetwork): WorldApp<SimDesktop> {
+  const environment: EnvironmentState = { active: 0, saved: 0 }
+  const store = new SimTokenStore(clock, network)
+  const start = (id: number) => new SimDesktop(id, clock, network, store, environment)
+  return { environment, store, start, flush: nextTurn }
+}
 
 /**
  * One desktop, its two servers, the network, the keychain and the clocks, and everything that can
  * happen to them. It records what the oracle needs and judges nothing.
  */
-export class SessionWorld {
+export class SessionWorld<Desktop extends ModelDesktop = SimDesktop> {
   readonly clock = new SimClock()
   readonly network: SimNetwork
-  readonly store: SimTokenStore
-  readonly environment: { active: 0 | 1; saved: 0 | 1 } = { active: 0, saved: 0 }
-  desktop: SimDesktop
+  readonly store: ModelStore
+  readonly environment: EnvironmentState
+  desktop: Desktop
   /** Every process of the app, the running one last. */
-  readonly processes: SimDesktop[] = []
+  readonly processes: Desktop[] = []
   readonly trace: string[] = []
   /** The reference: the session that the desktop must hold, from what the user did. */
   expectedSid: string | null = null
@@ -44,29 +72,32 @@ export class SessionWorld {
   readonly processEnds: { process: number; at: number; order: number }[] = []
   /** Seen at an instant that a later rest would hide. */
   readonly violations: string[] = []
-  private restoring: SimDesktop | null = null
+  private readonly app: WorldApp<Desktop>
+  private restoring: Desktop | null = null
   private readonly start: number
 
   constructor(
     readonly scheduler: StepScheduler,
-    options: { maxLatencyMs?: number } = {}
+    options: { maxLatencyMs?: number; createApp?: CreateApp<Desktop> } = {}
   ) {
     this.network = new SimNetwork(this.clock, scheduler, options.maxLatencyMs)
-    this.store = new SimTokenStore(this.clock, this.network)
+    const createApp = options.createApp ?? (simulatedApp as unknown as CreateApp<Desktop>)
+    this.app = createApp(this.clock, this.network)
+    this.store = this.app.store
+    this.environment = this.app.environment
     this.start = this.clock.serverNow()
     this.desktop = this.startProcess()
   }
 
-  private startProcess(): SimDesktop {
-    const desktop = new SimDesktop(
-      this.processes.length + 1,
-      this.clock,
-      this.network,
-      this.store,
-      this.environment
-    )
+  private startProcess(): Desktop {
+    const desktop = this.app.start(this.processes.length + 1)
     this.processes.push(desktop)
     return desktop
+  }
+
+  /** Lets the app finish what needs neither a step nor a timer. */
+  flush(): Promise<void> {
+    return this.app.flush()
   }
 
   note(line: string): void {
@@ -117,6 +148,7 @@ export class SessionWorld {
   /** The window asks for the session: without one, the app tries to restore it. */
   askForSession(): void {
     const { desktop } = this
+    if (this.app.pacesRestores) return this.restore()
     if (desktop.core.credential || this.restoring === desktop) return
     const last = this.restores.at(-1)
     const recent =
@@ -129,12 +161,16 @@ export class SessionWorld {
   private restore(): void {
     const { desktop } = this
     this.restoring = desktop
-    this.restores.push({
+    const restore = {
       process: desktop.process.id,
       env: this.environment.active,
       at: this.clock.monoNow(),
-    })
-    void desktop.restore().then(outcome => {
+    }
+    const count = () => {
+      if (!this.restores.includes(restore)) this.restores.push(restore)
+    }
+    if (!this.app.pacesRestores) count()
+    void desktop.restore(count).then(outcome => {
       if (this.restoring === desktop) this.restoring = null
       this.note(`restore: ${outcome}`)
       if (outcome === 'restored' && desktop.process.alive)
@@ -152,7 +188,7 @@ export class SessionWorld {
       if (mine.length > 0) {
         this.store.answerNow()
         await this.scheduler.waitFor(Promise.allSettled(mine))
-        await flush()
+        await this.app.flush()
       }
     }
     // Killing the app is the way out of a deadlock: it does not erase it.
@@ -196,7 +232,7 @@ export class SessionWorld {
     this.asleep = true
     this.network.dropConnections()
     this.desktop.loseStreams()
-    await flush()
+    await this.app.flush()
     const from = this.clock.serverNow()
     this.sleeps.push({ from, to: from + ms })
     this.clock.sleep(ms)
@@ -238,7 +274,7 @@ export class SessionWorld {
       const at = this.clock.monoNow()
       if (at !== still.at) still = { at, turns: 0 }
       if (still.turns > MAX_TURNS_IN_ONE_INSTANT) throw new Error('timers that never let time pass')
-      await flush()
+      await this.app.flush()
       const timer = this.clock.nextTimerAt() ?? Infinity
       let step: { p: Promise<unknown>; at: number } = { p: Promise.resolve(), at: Infinity }
       for (const [p, at] of this.network.bounded) if (at < step.at) step = { p, at }
@@ -249,7 +285,7 @@ export class SessionWorld {
       } else this.clock.fireNextDue(target)
     }
     this.clock.moveTo(target)
-    await flush()
+    await this.app.flush()
   }
 
   /** Until the client's clock is `offsetMs` past `at`. */
@@ -261,10 +297,10 @@ export class SessionWorld {
   /** Rest: every step is done and no timer is due. */
   async settle(): Promise<void> {
     for (let round = 0; round < 10_000; round += 1) {
-      await flush()
+      await this.app.flush()
       if (this.scheduler.count() > 0) await this.scheduler.waitIdle()
       else if (!this.clock.fireNextDue(this.clock.monoNow())) {
-        await flush()
+        await this.app.flush()
         if (this.scheduler.count() === 0) return
       }
     }
@@ -285,7 +321,7 @@ export class SessionWorld {
    * pending; otherwise it has held the queue longer than any section lasts while what is pending
    * belongs to others.
    */
-  deadlock(desktop: SimDesktop, atRest: boolean): string | null {
+  deadlock(desktop: ModelDesktop, atRest: boolean): string | null {
     const since = desktop.queueHeldSince
     if (since === null || !desktop.process.alive) return null
     const endsBySelf = ['uploadLag', 'meTimeout', 'cut', 'retry', 'keychain', 'section']

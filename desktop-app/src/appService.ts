@@ -124,6 +124,11 @@ import {
   SessionUnavailableError,
   type SessionVerdict,
 } from './session/sessionCore.js'
+import {
+  type SessionCredential,
+  isProfileOf,
+  readSessionCredential,
+} from './session/sessionCredential.js'
 import type { SessionClock } from './session/sessionRenewal.js'
 import { mapHideBatchResponse, prepareHideBatch } from './sessionCatalogHideBatch.js'
 import { SESSION_UNCONFIRMED_REASON, SessionUnconfirmedError } from './sessionUnconfirmed.js'
@@ -736,9 +741,7 @@ function normalizeDesktopUploadBaseUrl(value: string): string {
 
 /** Whose session an operation started in. */
 type SessionOwner = {
-  /** Null while the principal of a session is still unknown. */
-  userId: string | null
-  sessionGeneration: number
+  userId: string
   environment: SessionEnvironment
 }
 
@@ -749,11 +752,10 @@ type SessionRequestOptions = SessionSendOptions & {
 }
 
 /**
- * True when `/me` answered 401, 403 or 410. For a V1 session it means that it has ended, whatever
- * the body: an earlier edge answers a bare `401 {"error":"Unauthorized"}` instead of its
- * `invalid_session` envelope. Any other failure (an outage, a 5xx) is no verdict on the session.
+ * True when `/me` answered 401, 403 or 410. The token may just have expired: only the session core
+ * can tell whether the session is over. Any other failure (an outage, a 5xx) says nothing about it.
  */
-function isSessionEndedByMe(error: unknown): boolean {
+function isTokenRefusedByMe(error: unknown): boolean {
   return (
     error instanceof ApiError &&
     (error.status === 401 || error.status === 403 || error.status === 410)
@@ -765,7 +767,7 @@ function isSessionEndedByMe(error: unknown): boolean {
  * the transport's own as its cause.
  */
 function isTokenRefusal(error: unknown, { asksMe }: SessionRequestOptions): boolean {
-  if (asksMe && isSessionEndedByMe(error)) return true
+  if (asksMe && isTokenRefusedByMe(error)) return true
   return refusedWith401(error)
 }
 
@@ -779,6 +781,27 @@ function refusedWith401(error: unknown): boolean {
 /** What the caller gets for a refused token while nothing says that the session is over. */
 const unconfirmedRefusal = (error: unknown): unknown =>
   refusedWith401(error) ? new SessionUnconfirmedError() : error
+
+/**
+ * A server without this kind of session ignores what the sign-in asked for. The sign-in screen
+ * knows the error by its last word, because only the message crosses IPC.
+ */
+class UnsupportedSessionError extends Error {
+  constructor() {
+    super('The server issued a session that this app cannot use signInSession=unsupported')
+    this.name = 'UnsupportedSessionError'
+  }
+}
+
+/** The whole answer of a sign-in, or an error. Nothing of it is used before all of it is good. */
+function readSignInAnswer(answer: LoginResult): LoginResult {
+  const { token, me } = (answer ?? {}) as Partial<LoginResult>
+  const credential = readSessionCredential(token)
+  if (!credential && typeof token === 'string' && token) throw new UnsupportedSessionError()
+  if (!credential || !isProfileOf(credential, me))
+    throw new Error('The server answered the sign-in with no usable session')
+  return { token: credential.token, me }
+}
 
 const OTHER_ENVIRONMENT_MESSAGE =
   'stale_auth_epoch: the active environment is not the one of the session'
@@ -1210,9 +1233,9 @@ export class AppService {
   private readonly browserSignInLinksAvailable: boolean
   private readonly browserSignIn: BrowserSignInAttempts
   private readonly rpcTokenManager = new RpcTokenManager(this.authClient)
-  // Owns the token of a V2 session and decides when that session is over. It holds nothing while
-  // the session is a V1 one, which is neither renewed nor asked for through it.
+  // Owns the session token and decides when the session is over.
   private readonly sessionCore: SessionCore
+  private readonly sessionClock: SessionClock
   // Read through `sessionToken`; written only by its setter and by a renewal.
   private sessionTokenValue: string | null = null
   private sessionEnvironment: SessionEnvironment | null = null
@@ -1229,9 +1252,6 @@ export class AppService {
   private savedSessionRestoreAttemptedEnvKey: string | null = null
   private savedSessionRestoreAttemptedAtMs = 0
   private interactiveLoginAttempts = 0
-  // A session that /me rejected while a login was in progress. It is ended
-  // when the last login settles, unless that login replaced it.
-  private sessionRejectedDuringLogin: string | null = null
   private nativeAuthEnvironmentCommitQueue: Promise<void> = Promise.resolve()
   private gfsAuthEpoch = 0
   private gfsDispatchBlocked = true
@@ -1337,23 +1357,24 @@ export class AppService {
         clearTimer: clearTimeout,
       },
     })
+    this.sessionClock = options.sessionClock ?? realSessionClock
     this.sessionCore = new SessionCore({
-      clock: options.sessionClock ?? realSessionClock,
+      clock: this.sessionClock,
       runInCommit: operation => this.withNativeAuthEnvironmentCommit(operation),
       activeEnvironment: activeSessionEnvironment,
       sameEnvironment: sameSessionEnvironment,
       requestRenewal: (token, restBaseUrl, signal) =>
         this.authClient.renewSession(token, restBaseUrl, signal),
-      requestMe: async (token, restBaseUrl) => {
+      requestMe: async (token, restBaseUrl, signal) => {
         try {
-          await this.authClient.getMe(token, restBaseUrl)
+          await this.authClient.getMe(token, restBaseUrl, signal)
           return { status: 200 }
         } catch (error) {
           if (error instanceof ApiError) return { status: error.status }
           throw error
         }
       },
-      persist: ({ token }) => this.tokenStore.setSessionToken(token, this.sessionEnvKey()),
+      persist: ({ token }, { envKey }) => this.tokenStore.setSessionToken(token, envKey),
       endSession: () => this.endRejectedSession(),
       onRenewed: ({ token }) => this.publishSessionToken(token),
       onRenewalState: state => this.onSessionRenewalChanged?.(state),
@@ -1363,18 +1384,10 @@ export class AppService {
       ...options.gfsWatch,
       baseUrl: () => config.externalRestApiBaseUrl,
       sendWithSession: (request, { signal }) =>
-        this.sessionCore.credential
-          ? this.sessionCore.send(({ token }) => request(token), { signal })
-          : this.sendWithSession(request),
+        this.sessionCore.send(({ token }) => request(token), { signal }),
       readHopDepth: () => this.gfsTransientTeamHopDepth,
-      onRefused: token =>
-        this.sessionCore.credential
-          ? this.sessionCore.onRefused(token).then(watchVerdict)
-          : this.confirmCommittedSessionWithMe(),
-      checkSession: () =>
-        this.sessionCore.credential
-          ? this.sessionCore.checkSession().then(watchVerdict)
-          : this.confirmCommittedSessionWithMe(),
+      onRefused: token => this.sessionCore.onRefused(token).then(watchVerdict),
+      checkSession: () => this.sessionCore.checkSession().then(watchVerdict),
     })
   }
 
@@ -1388,13 +1401,14 @@ export class AppService {
    * the change here for the same reason.
    */
   private set sessionToken(value: string | null) {
-    this.sessionEnvironment = value === null ? null : activeSessionEnvironment()
+    const environment = activeSessionEnvironment()
     // A team switch may answer with the token in use, and that is not a new session.
-    if (value === this.sessionTokenValue) return
-    const isV2 =
-      value !== null && this.sessionCore.install(value, activeSessionEnvironment()) !== null
-    if (!isV2) this.sessionCore.clear()
-    this.publishSessionToken(value)
+    const isNew = value !== this.sessionTokenValue
+    if (isNew && value === null) this.sessionCore.clear()
+    if (isNew && value !== null && !this.sessionCore.install(value, environment))
+      throw new UnsupportedSessionError()
+    this.sessionEnvironment = value === null ? null : environment
+    if (isNew) this.publishSessionToken(value)
   }
 
   /** The GFS watch may open its stream at once, so it is told last. */
@@ -1808,25 +1822,9 @@ export class AppService {
 
       let context = session
       if (!context.teamId) {
-        let me: SessionMe
-        let presentedToken = ''
-        try {
-          me = await this.sendWithSession(
-            token => {
-              presentedToken = token
-              return this.authClient.getMe(token)
-            },
-            owner,
-            { asksMe: true }
-          )
-        } catch (error) {
-          if (isSessionEndedByMe(error)) {
-            await this.withNativeAuthEnvironmentCommit(() =>
-              this.endSessionRejectedByMe(presentedToken)
-            )
-          }
-          throw error
-        }
+        const me = await this.sendWithSession(token => this.authClient.getMe(token), owner, {
+          asksMe: true,
+        })
         context = await this.withNativeAuthEnvironmentCommit(async () => {
           this.assertSessionGeneration(session.sessionGeneration)
           if (this.sessionToken !== session.sessionToken) {
@@ -2569,25 +2567,6 @@ export class AppService {
     }
   }
 
-  /**
-   * Ends a V1 session that `/me` declared ended (`isSessionEndedByMe`).
-   * A token that is no longer the committed one belongs to a session that was
-   * already replaced, so it is left alone. So is a V2 session: `/me` also refuses
-   * its token for having expired, and only the session core can tell.
-   */
-  private async endSessionRejectedByMe(rejectedToken: string): Promise<void> {
-    if (this.sessionToken !== rejectedToken || this.sessionCore.credential) return
-    // A login in progress has reserved the next session generation and replaces
-    // this session itself (installAuthenticatedLogin fences its GFS uploads).
-    // Ending it here would advance the generation and cancel that login, so the
-    // rejection is kept until the last login settles.
-    if (this.interactiveLoginAttempts > 0) {
-      this.sessionRejectedDuringLogin = rejectedToken
-      return
-    }
-    await this.endRejectedSession()
-  }
-
   /** Ends the session because of the server. Caller must hold the native auth/environment commit owner. */
   private async endRejectedSession(): Promise<void> {
     const identity =
@@ -2598,45 +2577,6 @@ export class AppService {
       console.warn('[AppService] Failed to fence GFS uploads for a rejected session:', fenceError)
     }
     await this.endCommittedSession()
-  }
-
-  /**
-   * Called inside the commit owner when the last interactive login settles.
-   * Ends a session that `/me` rejected during the login if it is still the
-   * committed one; a login that installed a new session leaves nothing to end.
-   */
-  private async endSessionRejectedDuringLogin(): Promise<void> {
-    const rejectedToken = this.sessionRejectedDuringLogin
-    this.sessionRejectedDuringLogin = null
-    if (rejectedToken) await this.endSessionRejectedByMe(rejectedToken)
-  }
-
-  /**
-   * Asks `/me` whether the committed V1 session is still valid after another call
-   * answered 401. A 401, 403 or 410 from `/me` ends the session (any 401 body:
-   * see `isSessionEndedByMe`); any other failure gives no verdict and leaves it
-   * in place. `ended` is answered only once the session is gone from this app.
-   */
-  private async confirmCommittedSessionWithMe(): Promise<GfsWatchSessionVerdict> {
-    if (!this.sessionToken) return 'ended'
-    let presentedToken = ''
-    try {
-      await this.sendWithSession(token => {
-        presentedToken = token
-        return this.authClient.getMe(token)
-      })
-      return 'alive'
-    } catch (error) {
-      if (!isSessionEndedByMe(error)) {
-        console.warn('[AppService] Session check returned no verdict:', error)
-        return 'inconclusive'
-      }
-      return this.withNativeAuthEnvironmentCommit(async () => {
-        await this.endSessionRejectedByMe(presentedToken)
-        // Still there: a login in progress decides, or another token replaced the rejected one.
-        return this.sessionToken === null ? 'ended' : 'inconclusive'
-      })
-    }
   }
 
   /** Retires the sandbox-ui work of a session that is being cleared or replaced. */
@@ -2780,99 +2720,124 @@ export class AppService {
     }
   }
 
+  /**
+   * The saved session of `envKey`, if this version can use it. A token of the kind the app had
+   * before is forgotten: it cannot be renewed, so the user signs in again. Caller must hold the
+   * commit owner: the read may move a token from an older slot.
+   */
+  private async readSavedSession(
+    envKey: string,
+    legacyEnvKeys: string[]
+  ): Promise<SessionCredential | null> {
+    try {
+      const token = await this.tokenStore.getSessionToken(envKey, { legacyEnvKeys })
+      if (!token) return null
+      const saved = readSessionCredential(token)
+      if (!saved) await this.tokenStore.clearSessionToken(envKey, { legacyEnvKeys })
+      return saved
+    } catch (error) {
+      const reason = error instanceof Error ? error.name : typeof error
+      console.warn('[AppService] The saved session could not be read:', reason)
+      return null
+    }
+  }
+
   private async restoreSavedSessionOnce(options: { runLaunchMaintenance?: boolean } = {}) {
+    const currentSession = (): SessionState => ({
+      authenticated: Boolean(this.sessionToken && this.me),
+      me: this.me,
+      sessionGeneration: this.sessionGeneration,
+      ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
+    })
     const reservation = await this.withNativeAuthEnvironmentCommit(async () => {
       this.restoreSavedSessionReservationStarted = true
       if (this.interactiveLoginAttempts > 0) return null
       hydrateDesktopRuntimeConfig()
-      const environment = this.captureAuthEnvironmentBinding()
+      const binding = this.captureAuthEnvironmentBinding()
       const legacyEnvKeys = getActiveLegacyEnvKeys()
-      this.savedSessionRestoreAttemptedEnvKey = environment.environmentKey
-      this.savedSessionRestoreAttemptedAtMs = Date.now()
-      let token: string | null = null
-      let tokenReadFailed = false
-      try {
-        // getSessionToken can migrate a legacy token into a new durable slot,
-        // so keep the native owner until its read/migration has settled.
-        token = await this.tokenStore.getSessionToken(environment.environmentKey, {
-          legacyEnvKeys,
-        })
-      } catch {
-        tokenReadFailed = true
-      }
+      this.savedSessionRestoreAttemptedEnvKey = binding.environmentKey
+      this.savedSessionRestoreAttemptedAtMs = this.sessionClock.monotonic()
       return {
         sessionGeneration: this.sessionGeneration,
-        environment,
+        binding,
+        environment: activeSessionEnvironment(),
         legacyEnvKeys,
-        token,
-        tokenReadFailed,
+        saved: await this.readSavedSession(binding.environmentKey, legacyEnvKeys),
       }
     })
-    if (!reservation) {
-      return this.withNativeAuthEnvironmentCommit(async () => ({
-        authenticated: Boolean(this.sessionToken && this.me),
-        me: this.me,
-        sessionGeneration: this.sessionGeneration,
-        ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
-      }))
-    }
+    if (!reservation) return this.withNativeAuthEnvironmentCommit(async () => currentSession())
+    const { binding, environment, legacyEnvKeys, saved } = reservation
 
     const ownsRestore = () =>
       this.sessionGeneration === reservation.sessionGeneration &&
       this.interactiveLoginAttempts === 0 &&
       (() => {
         try {
-          this.assertAuthEnvironmentBinding(reservation.environment)
+          this.assertAuthEnvironmentBinding(binding)
           return true
         } catch {
           return false
         }
       })()
-    const currentSession = () => ({
-      authenticated: Boolean(this.sessionToken && this.me),
-      me: this.me,
-      sessionGeneration: this.sessionGeneration,
-      ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
-    })
-
-    if (reservation.tokenReadFailed) {
-      return this.withNativeAuthEnvironmentCommit(async () => {
+    const signedOut = () =>
+      this.withNativeAuthEnvironmentCommit(async () => {
         if (!ownsRestore()) return currentSession()
         if (this.sessionToken !== null || this.me !== null) this.clearAuthenticatedSessionState()
-        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
+        return currentSession()
       })
+    if (!saved) return signedOut()
+
+    // Sent with the owner held and awaited without it, so that a sign-in does not wait for this
+    // answer. It does wait for a renewal below, with its own `/me`: `recoverInCommit` bounds both.
+    const askMe = async (token: string): Promise<SessionMe | 'refused' | 'unknown'> => {
+      const sent = await this.withNativeAuthEnvironmentCommit(async () =>
+        ownsRestore() ? { answer: this.authClient.getMe(token) } : null
+      )
+      try {
+        return sent ? await sent.answer : 'unknown'
+      } catch (error) {
+        return isTokenRefusedByMe(error) ? 'refused' : 'unknown'
+      }
     }
 
-    const token = reservation.token
-    if (!token) {
-      return this.withNativeAuthEnvironmentCommit(async () => {
-        if (!ownsRestore()) return currentSession()
-        if (this.sessionToken !== null || this.me !== null) this.clearAuthenticatedSessionState()
-        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
+    let token = saved.token
+    let me = this.sessionCore.isLocallyExpired(saved) ? 'expired' : await askMe(token)
+    if (me === 'expired' || me === 'refused') {
+      const refusedByMe = me === 'refused'
+      // The check and the renewal in one turn of the owner. Whoever took the session over since the
+      // read has written its own token, or removed this one, and neither may be undone.
+      const recovery = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (!ownsRestore()) return null
+        const result = await this.sessionCore.recoverInCommit(saved, environment, refusedByMe)
+        if (result.kind === 'ended')
+          await this.tokenStore.clearSessionToken(environment.envKey, { legacyEnvKeys })
+        return result
       })
+      // Without an answer about the session the saved token stays for the next attempt.
+      if (recovery?.kind !== 'renewed') return signedOut()
+      token = recovery.token
+      me = await askMe(token)
     }
-
-    let getMeRequest: ReturnType<AuthClient['getMe']> | undefined
-    const requestStarted = await this.withNativeAuthEnvironmentCommit(async () => {
-      if (!ownsRestore()) return false
-      getMeRequest = this.authClient.getMe(token)
-      return true
-    })
-    if (!requestStarted || !getMeRequest) {
-      return this.withNativeAuthEnvironmentCommit(async () => currentSession())
+    if (typeof me === 'string') return signedOut()
+    if (!isProfileOf(saved, me)) {
+      // The server neither refused the token nor renewed it, so this is no verdict on the session,
+      // and the token stays for the next attempt.
+      console.warn('[AppService] `/me` did not answer with the user of the saved session')
+      return signedOut()
     }
+    const restoredMe = me
 
     try {
-      const restoredMe = await getMeRequest
       const session = await this.withNativeAuthEnvironmentCommit(async () => {
         if (!ownsRestore()) return currentSession()
-        this.sessionToken = token
-        const environmentKey = reservation.environment.environmentKey
+        const { environmentKey } = binding
         await bindChatStoreForUser(restoredMe.id, environmentKey, {
-          legacyEnvKeys: reservation.legacyEnvKeys,
+          legacyEnvKeys,
           teamId: restoredMe.teamId,
         })
+        // The principal first: the GFS watch opens its stream as soon as the token is installed.
         this.me = restoredMe
+        this.sessionToken = token
         this.savedSessionRestoreAttemptedEnvKey = environmentKey
         this.accessCatalog = null
         this.teamDirectoryCache = null
@@ -2884,23 +2849,17 @@ export class AppService {
           ownerId: restoredMe.id,
           teamId: restoredMe.teamId ? String(restoredMe.teamId).trim() : null,
           environmentKey,
-          baseUrl: normalizeDesktopUploadBaseUrl(reservation.environment.restBaseUrl),
+          baseUrl: normalizeDesktopUploadBaseUrl(binding.restBaseUrl),
         }
         this.activateGfsAuthScope(restoredGfsIdentity)
-        await this.migrateLegacyDesktopGfsUploadScopes(
-          restoredGfsIdentity,
-          reservation.legacyEnvKeys
-        ).catch(() => undefined)
+        await this.migrateLegacyDesktopGfsUploadScopes(restoredGfsIdentity, legacyEnvKeys).catch(
+          () => undefined
+        )
         // A successful restore publishes a new auth owner. Invalidate pending
         // setup and other work prepared against the signed-out generation only
         // after the restored session and its GFS scope are coherent.
         this.sessionGeneration += 1
-        return {
-          authenticated: true,
-          me: restoredMe,
-          sessionGeneration: this.sessionGeneration,
-          ...this.editorSessionFields(),
-        }
+        return currentSession()
       })
       if (session.authenticated && options.runLaunchMaintenance) {
         // Launch-time sandbox-ui partition GC is best-effort and must not delay
@@ -2908,20 +2867,8 @@ export class AppService {
         void this.runSandboxUiPartitionGcSafely()
       }
       return session
-    } catch (error) {
-      return this.withNativeAuthEnvironmentCommit(async () => {
-        if (!ownsRestore()) return currentSession()
-        if (this.sessionToken !== null || this.me !== null) this.clearAuthenticatedSessionState()
-        // A 401, 403 or 410 from `/me` ended the session and removes the saved token;
-        // any other restore failure signs this process out and keeps the token for
-        // the next start.
-        if (isSessionEndedByMe(error)) {
-          await this.tokenStore.clearSessionToken(getActiveEnvKey(), {
-            legacyEnvKeys: getActiveLegacyEnvKeys(),
-          })
-        }
-        return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
-      })
+    } catch {
+      return signedOut()
     }
   }
 
@@ -2973,10 +2920,12 @@ export class AppService {
   }
 
   private async installAuthenticatedLogin(
-    result: { token: string; me: SessionMe },
+    answer: LoginResult,
     expectedSessionGeneration: number
   ): Promise<SessionState> {
     this.assertSessionGeneration(expectedSessionGeneration)
+    // Before anything of the outgoing session is touched.
+    const result = readSignInAnswer(answer)
     const releaseWake = this.beginWakeAuthTransition()
     try {
       const previousUserId = this.sessionToken ? this.me?.id : undefined
@@ -3292,7 +3241,7 @@ export class AppService {
   /**
    * The settle step of an interactive login (D11). Its caller runs it inside an owner op, once
    * per registered attempt. The last attempt to settle while signed out commits a pending
-   * discovery, and the last to settle ends a session that `/me` rejected while logins ran.
+   * discovery, and the session core ends a session that was found over while logins ran.
    */
   private async settleInteractiveLoginAttempt(): Promise<void> {
     this.interactiveLoginAttempts = Math.max(0, this.interactiveLoginAttempts - 1)
@@ -3304,7 +3253,6 @@ export class AppService {
       // login's own result or error.
       await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
     }
-    if (this.interactiveLoginAttempts === 0) await this.endSessionRejectedDuringLogin()
   }
 
   private async openProfileDesktopSetup(email: string): Promise<{
@@ -3718,7 +3666,12 @@ export class AppService {
         } catch (error) {
           // X1: the attempt ends `failed` whatever the install left behind. The error goes on,
           // after the settle step below, to the chain's last catch, which logs its class.
-          this.browserSignIn.end(attemptId, { outcome: 'failed' })
+          this.browserSignIn.end(
+            attemptId,
+            error instanceof UnsupportedSessionError
+              ? { outcome: 'failed', reason: 'unsupported_server' }
+              : { outcome: 'failed' }
+          )
           throw error
         }
         this.browserSignIn.end(attemptId, { outcome: 'signed_in' })
@@ -5084,22 +5037,18 @@ export class AppService {
   }
 
   private sessionOwner(): SessionOwner {
-    if (!this.sessionEnvironment) throw new Error('Not authenticated')
-    return {
-      userId: this.sessionCore.credential?.userId ?? this.me?.id ?? null,
-      sessionGeneration: this.sessionGeneration,
-      environment: this.sessionEnvironment,
-    }
+    const { credential } = this.sessionCore
+    if (!credential || !this.sessionEnvironment) throw new Error('Not authenticated')
+    return { userId: credential.userId, environment: this.sessionEnvironment }
   }
 
+  /** The user, and neither the token nor the generation: the requests of a user outlive both. */
   private isSessionOwner(owner: SessionOwner): boolean {
     const current = this.sessionOwner()
-    if (!sameSessionEnvironment(owner.environment, current.environment)) return false
-    // The generation stands for the principal only while it is unknown: it also moves when the same
-    // user signs in again or changes team, and that user's requests may go on.
-    return owner.userId === null
-      ? owner.sessionGeneration === current.sessionGeneration
-      : owner.userId === current.userId
+    return (
+      sameSessionEnvironment(owner.environment, current.environment) &&
+      owner.userId === current.userId
+    )
   }
 
   private assertSessionOwner(owner: SessionOwner): void {
@@ -5128,7 +5077,6 @@ export class AppService {
     owner: SessionOwner = this.sessionOwner(),
     options: SessionRequestOptions = {}
   ): Promise<T> {
-    if (!this.sessionCore.credential) return this.sendV1(request, owner)
     this.assertSessionOwner(owner)
     const { bodyBytes, signal } = options
     const sent = { token: null as string | null }
@@ -5138,7 +5086,7 @@ export class AppService {
           sent.token = token
           return request(token)
         },
-        { userId: owner.userId ?? undefined, bodyBytes, signal }
+        { userId: owner.userId, bodyBytes, signal }
       )
     } catch (error) {
       if (sent.token === null || !isTokenRefusal(error, options)) throw notSentError(error)
@@ -5183,7 +5131,6 @@ export class AppService {
     owner: SessionOwner = this.sessionOwner(),
     options: SessionRequestOptions = {}
   ): Promise<T> {
-    if (!this.sessionCore.credential) return this.sendV1(request, owner)
     this.assertSessionOwner(owner)
     const sent = { token: null as string | null }
     return this.sessionCore
@@ -5192,26 +5139,13 @@ export class AppService {
           sent.token = token
           return request(token)
         },
-        { userId: owner.userId ?? undefined, bodyBytes: options.bodyBytes }
+        { userId: owner.userId, bodyBytes: options.bodyBytes }
       )
       .catch(error => {
         if (sent.token === null || !isTokenRefusal(error, options)) throw notSentError(error)
         void this.sessionCore.onRefused(sent.token)
         throw unconfirmedRefusal(error)
       })
-  }
-
-  /** A V1 token is not renewed, so its requests wait for nothing. */
-  private sendV1<T>(request: (sessionToken: string) => Promise<T>, owner: SessionOwner) {
-    const token = this.sessionToken
-    if (!token || !this.sessionEnvironment) throw new Error('Not authenticated')
-    // On an environment change the active URL moves first and the session is cleared after a wait
-    // for the disk. In between, the session's token has no server to go to.
-    if (!sameSessionEnvironment(this.sessionEnvironment, activeSessionEnvironment())) {
-      throw new Error(OTHER_ENVIRONMENT_MESSAGE)
-    }
-    this.assertSessionOwner(owner)
-    return request(token)
   }
 
   /** The machine woke up, and the token may have expired meanwhile. */
@@ -5235,7 +5169,8 @@ export class AppService {
       // selection gets a fresh attempt because its service/env key is new.
       if (
         this.savedSessionRestoreAttemptedEnvKey === getActiveEnvKey() &&
-        Date.now() - this.savedSessionRestoreAttemptedAtMs < SAVED_SESSION_RESTORE_RETRY_DELAY_MS
+        this.sessionClock.monotonic() - this.savedSessionRestoreAttemptedAtMs <
+          SAVED_SESSION_RESTORE_RETRY_DELAY_MS
       ) {
         return answer({
           authenticated: false,
@@ -5563,23 +5498,13 @@ export class AppService {
       if (sessionChanged())
         throw new Error('stale_auth_epoch: the session changed during the workflow listing')
     }
-    // A rejected workflow call (401) leaves the listing incomplete. If the session
-    // that started the listing is still the current one, /me decides whether it
-    // ended. The error is rethrown either way, so no list is returned. Callers keep
-    // their own handling of every other error.
-    const rethrowAfterSessionCheck = async (error: unknown): Promise<never> => {
-      if (!sessionChanged() && error instanceof ApiError && error.status === 401) {
-        await this.confirmCommittedSessionWithMe()
-      }
-      throw error
-    }
     // Without a team list, only the session's current team is listed.
     const listWithoutTeams = async () => {
       assertSameSession()
       this.workflowTeamByKey.clear()
       const result = await retryTransientOnce(() =>
         send(token => this.authClient.listWorkflows(token))
-      ).catch(rethrowAfterSessionCheck)
+      )
       assertSameSession()
       return result
     }
@@ -5629,7 +5554,7 @@ export class AppService {
           error instanceof SessionUnconfirmedError ||
           (error instanceof ApiError && error.status === 401)
         ) {
-          await rethrowAfterSessionCheck(error)
+          throw error
         }
         console.warn(`[AppService] Failed loading workflows for team ${teamId}:`, error)
       }
@@ -6926,13 +6851,10 @@ export class AppService {
             )
           } catch (error) {
             serverRetryAfterMs = retryAfterDelayMs(error)
-            // F4: a 401 on token re-issue (the 300s RPC token expired mid-stream)
-            // clears the cache so the NEXT attempt re-mints a fresh token, then
-            // falls through to retry. A single transient 401 must NOT collapse a
-            // live stream — only a persistent 401 (genuinely revoked session) still
-            // terminates, bounded by MAX_RECONNECT_ATTEMPTS below. The structured
-            // task-error path above keeps its own `giveUp` for truly non-retryable
-            // failures.
+            // rpc-proxy refused the RPC token, so the next attempt asks for a new one.
+            // A refusal of the session token, on issuing it, is not a 401 here while the
+            // session goes on. Either way one refusal must not end a live stream: only
+            // MAX_RECONNECT_ATTEMPTS failures in a row do.
             if (error instanceof ApiError && error.status === 401) {
               this.rpcTokenManager.clear()
             }

@@ -5,7 +5,7 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testLoginResult, testSessionMe } from '../../testSupport/authTestFixtures.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { AppService } from '../appService.js'
 import { FakeParentWindow } from './__fixtures__/sandboxUiElectronFakes.js'
 
@@ -145,7 +145,7 @@ describe('AppService runtime config discovery ownership', () => {
     expect(vi.mocked(bindChatStoreForUser)).toHaveBeenCalledTimes(activeBindingCount)
     expect(app.getChatDeletionFenceAuthority().authorityScope.environmentKey).toBe(restOnlyEnvKey)
     expect(service.getSessionGeneration()).toBe(generation)
-    expect(service.getCachedUserId()).toBe('user-a')
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
     expect(app.gfsScopeIdentity?.environmentKey).toBe(restOnlyEnvKey)
 
     // Opening an app reaches rpc-proxy twice: main mints the session, then the
@@ -204,7 +204,7 @@ describe('AppService runtime config discovery ownership', () => {
       rpcConfiguredEnvKey
     )
     expect(bindChatStoreForUser).toHaveBeenLastCalledWith(
-      'user-a',
+      sessionUuid('user-a'),
       rpcConfiguredEnvKey,
       expect.objectContaining({ legacyEnvKeys: [restOnlyEnvKey] })
     )
@@ -279,12 +279,12 @@ describe('AppService runtime config discovery ownership', () => {
     })
     expect(service.tokenStore.setSessionToken).not.toHaveBeenCalled()
     expect(bindChatStoreForUser).toHaveBeenLastCalledWith(
-      'user-a',
+      sessionUuid('user-a'),
       restOnlyEnvKey,
       expect.objectContaining({ legacyEnvKeys: [] })
     )
     expect(app.gfsScopeIdentity?.environmentKey).toBe(restOnlyEnvKey)
-    expect(service.getCachedUserId()).toBe('user-a')
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
     expect(app.getEffectiveRpcProxyBaseUrl()).toBe('https://rpc-discovered.example.test')
 
     await expect(app.getDependenciesHealth()).resolves.toMatchObject({

@@ -71,7 +71,7 @@ import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
 import { SESSION_UNCONFIRMED_TEXT, SessionUnconfirmedError } from '../../../src/sessionUnconfirmed'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
-import { testSessionToken } from '../../../testSupport/sessionTokens'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './__fixtures__/sandboxUiMainFake'
@@ -986,7 +986,7 @@ describe('App deep-link orchestration', () => {
 
   function installSameIdentityLoginFixture() {
     const userA: NonNullable<AppController['me']> = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'a@example.test',
       name: 'User A',
       picture: null,
@@ -5688,7 +5688,7 @@ describe('App deep-link orchestration', () => {
     'R6-M4 rejects an old published Move owner while main replacement publication is held (%s)',
     async surface => {
       const userA: NonNullable<AppController['me']> = {
-        id: 'user-a',
+        id: sessionUuid('user-a'),
         email: 'a@example.test',
         name: 'User A',
         picture: null,
@@ -5937,7 +5937,7 @@ describe('App deep-link orchestration', () => {
     })
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(3))
     const generation = service.getSessionGeneration()
-    const scope = getController().runtimeConfigState!.envKey + ':user-a:team-a'
+    const scope = getController().runtimeConfigState!.envKey + `:${userA.id}:team-a`
     const key = desktopQueryKeys.gfsAffordances(scope, 'c'.repeat(32), 'main', generation)
     queryClient.setQueryData(key, { held: ['read'] })
     const remove = vi.spyOn(queryClient, 'removeQueries')
@@ -6070,7 +6070,7 @@ describe('App deep-link orchestration', () => {
           await replacementPublication
         })
         expect(getController().sessionGeneration).toBe(generationNext)
-        const scope = getController().runtimeConfigState!.envKey + ':user-a:team-a'
+        const scope = getController().runtimeConfigState!.envKey + `:${userA.id}:team-a`
         const currentPermissionKey = desktopQueryKeys.gfsAffordances(
           scope,
           parentId,

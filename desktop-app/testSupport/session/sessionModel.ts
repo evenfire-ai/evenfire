@@ -6,8 +6,8 @@ import {
   SessionOracle,
   renewAt,
 } from './sessionOracle.js'
-import { SessionWorld } from './sessionWorld.js'
-import { PART_BYTES } from './simDesktop.js'
+import { type CreateApp, SessionWorld } from './sessionWorld.js'
+import { type ModelDesktop, PART_BYTES, type SimDesktop } from './simDesktop.js'
 import type { Route, StepScheduler } from './simNetwork.js'
 
 /**
@@ -16,11 +16,15 @@ import type { Route, StepScheduler } from './simNetwork.js'
  */
 
 type Model = Record<string, never>
-type Command = fc.AsyncCommand<Model, SessionWorld>
+/** `D` is what the command needs of the desktop. */
+export type Command<D extends ModelDesktop = ModelDesktop> = fc.AsyncCommand<Model, SessionWorld<D>>
 
 const MIN = 60_000
 
-export const command = (name: string, run: (world: SessionWorld) => unknown): Command => ({
+export const command = <D extends ModelDesktop = ModelDesktop>(
+  name: string,
+  run: (world: SessionWorld<D>) => unknown
+): Command<D> => ({
   check: () => true,
   run: async (_model, world) => {
     world.note(name)
@@ -32,8 +36,10 @@ export const command = (name: string, run: (world: SessionWorld) => unknown): Co
 /** Judges the world at rest, there and then. */
 export const rest = command('rest', async world => {
   await world.settle()
-  const violations = new SessionOracle(world).atRest()
-  if (violations.length > 0) throw new Error(`at rest:\n  ${violations.join('\n  ')}`)
+  const oracle = new SessionOracle(world)
+  const violations = oracle.atRest()
+  if (violations.length > 0)
+    throw new Error(`at rest:\n  ${violations.join('\n  ')}\n  ${oracle.describe()}`)
 })
 
 export const advance = (ms: number) => command(`advance ${ms / 1000} s`, w => w.advance(ms))
@@ -76,7 +82,7 @@ export const refusingRoutes = (...routes: Route[]) =>
  * refused meanwhile. A watch that stopped earlier may ask too, and its answer comes first.
  */
 export const slowCheck = (ms: number, recheck: boolean) =>
-  command(
+  command<SimDesktop>(
     `a refusal whose check takes ${ms / 1000} s${recheck ? ', and a recheck' : ''}`,
     async w => {
       w.network.slowNext = { route: 'me', ms }
@@ -94,9 +100,12 @@ export const step = (n: number) =>
     for (let i = 0; i < n && w.scheduler.count() > 0; i += 1) await w.scheduler.waitNext(1)
   })
 
-const oneOf = <T>(values: T[], toCommand: (value: T) => Command): fc.Arbitrary<Command> =>
+type SimCommand = Command<SimDesktop>
+const simCommand = command<SimDesktop>
+
+const oneOf = <T>(values: T[], toCommand: (value: T) => SimCommand): fc.Arbitrary<SimCommand> =>
   fc.constantFrom(...values).map(toCommand)
-const always = (c: Command) => fc.constant(c)
+const always = (c: SimCommand) => fc.constant(c)
 
 export type ModelOptions = {
   /** Lost requests, faults of the server and the keychain, restarts and jumps of the clock. */
@@ -105,7 +114,7 @@ export type ModelOptions = {
   uploads: boolean
 }
 
-export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<Command>[] {
+export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<SimCommand>[] {
   // Most of what can go wrong is around a renewal, so these come up more often.
   const nearRenewal = fc
     .record({
@@ -125,18 +134,18 @@ export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<Comm
     ...Array<typeof bodies>(3).fill(bodies),
     fc.integer({ min: 1, max: 6 }).map(step),
     always(request),
-    always(command('two steps', w => void w.desktop.twoSteps())),
-    always(command('notifications', w => w.desktop.startNotifications())),
-    always(command('watch', w => w.desktop.startWatch())),
-    always(command('watch PUT', w => void w.desktop.watchPut())),
+    always(simCommand('two steps', w => void w.desktop.twoSteps())),
+    always(simCommand('notifications', w => w.desktop.startNotifications())),
+    always(simCommand('watch', w => w.desktop.startWatch())),
+    always(simCommand('watch PUT', w => void w.desktop.watchPut())),
     oneOf([30 * MIN, 120 * MIN], sleep),
     always(wake),
-    always(command('ask for the session', w => w.askForSession())),
+    always(simCommand('ask for the session', w => w.askForSession())),
     always(rest),
     oneOf(['u1', 'u2'], signIn),
-    always(command('sign out', w => w.logout())),
+    always(simCommand('sign out', w => w.logout())),
     oneOf([false, true], fails =>
-      command(`environment change${fails ? ' that fails' : ''}`, w => w.switchEnvironment(fails))
+      simCommand(`environment change${fails ? ' that fails' : ''}`, w => w.switchEnvironment(fails))
     ),
   ]
   const withUploads = [
@@ -147,24 +156,25 @@ export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<Comm
         lagMs: fc.constantFrom(0, 6_000, 30_000),
       })
       .map(({ parts, rate, lagMs }) =>
-        command(`upload of ${parts} parts at ${rate / 1000} KB/s, ${lagMs / 1000} s to stop`, w =>
-          w.desktop.startUpload('part', parts, rate, lagMs)
+        simCommand(
+          `upload of ${parts} parts at ${rate / 1000} KB/s, ${lagMs / 1000} s to stop`,
+          w => w.desktop.startUpload('part', parts, rate, lagMs)
         )
       ),
     oneOf([0, 6_000, 30_000], lagMs =>
-      command(`legacy upload, ${lagMs / 1000} s to stop`, w =>
+      simCommand(`legacy upload, ${lagMs / 1000} s to stop`, w =>
         w.desktop.startUpload('legacy', 1, 560_000, lagMs)
       )
     ),
-    always(command('cancel upload', w => w.desktop.cancelUpload())),
+    always(simCommand('cancel upload', w => w.desktop.cancelUpload())),
     oneOf([undefined, 3_000, 8_000], cut =>
-      command(
+      simCommand(
         `request holding the queue${cut ? `, cut at ${cut / 1000} s` : ''}`,
         w => void w.desktop.sendHoldingQueue(cut)
       )
     ),
     oneOf([3_000, 15_000, 40_000], cutAfterMs =>
-      command(`request cut at ${cutAfterMs / 1000} s`, w => void w.desktop.send({ cutAfterMs }))
+      simCommand(`request cut at ${cutAfterMs / 1000} s`, w => void w.desktop.send({ cutAfterMs }))
     ),
     fc
       .record({
@@ -172,21 +182,23 @@ export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<Comm
         rate: fc.constantFrom(560_000, 60_000, 20_000),
       })
       .map(({ bytes, rate }) =>
-        command(
+        simCommand(
           `editor save of ${Math.round(bytes / 1024)} KiB at ${rate / 1000} KB/s`,
           w => void w.desktop.editorSave(bytes, rate)
         )
       ),
   ]
-  const onOff = (toCommand: (on: boolean) => Command) => oneOf([true, false], toCommand)
+  const onOff = (toCommand: (on: boolean) => SimCommand) => oneOf([true, false], toCommand)
   const withFaults = [
     always(endElsewhere),
-    onOff(on => command(`network ${on ? 'down' : 'up'}`, w => (w.network.down = on))),
-    onOff(on => command(`control-api ${on ? 'down' : 'up'}`, w => w.fault({ controlApiDown: on }))),
+    onOff(on => simCommand(`network ${on ? 'down' : 'up'}`, w => (w.network.down = on))),
+    onOff(on =>
+      simCommand(`control-api ${on ? 'down' : 'up'}`, w => w.fault({ controlApiDown: on }))
+    ),
     oneOf([35_000, 50_000, 70_000], ms => slowCheck(ms, false)),
     oneOf([35_000, 50_000], ms => slowCheck(ms, true)),
-    always(command('recheck', w => w.desktop.recheck())),
-    always(command('recheck', w => w.desktop.recheck())),
+    always(simCommand('recheck', w => w.desktop.recheck())),
+    always(simCommand('recheck', w => w.desktop.recheck())),
     onOff(credentialRefused),
     onOff(minimumVersion),
     onOff(databaseDown),
@@ -213,24 +225,24 @@ export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<Comm
     oneOf([-30_000, 8_000, 30_000, -10 * MIN], skew),
     oneOf([50, 55, 70, 120, -50, -70, -120], m => skew(m * MIN)),
     oneOf([0, 2_000, 45_000], ms =>
-      command(`keychain takes ${ms / 1000} s`, w => (w.store.slowMs = ms))
+      simCommand(`keychain takes ${ms / 1000} s`, w => (w.store.slowMs = ms))
     ),
     fc
       .record({ save: fc.boolean(), read: fc.boolean(), remove: fc.boolean() })
       .map(failing =>
-        command(`keychain fails ${JSON.stringify(failing)}`, w =>
+        simCommand(`keychain fails ${JSON.stringify(failing)}`, w =>
           Object.assign(w.store.failing, failing)
         )
       ),
     always(
-      command('sleep 70 min and wake without network', async w => {
+      simCommand('sleep 70 min and wake without network', async w => {
         await w.sleep(70 * MIN)
         w.network.down = true
         w.wake()
       })
     ),
     onOff(on =>
-      command(`uploads ${on ? 'do not stop' : 'stop'} at a sign-in`, w => {
+      simCommand(`uploads ${on ? 'do not stop' : 'stop'} at a sign-in`, w => {
         w.desktop.loginFaults.uploadsDoNotStop = on
       })
     ),
@@ -247,7 +259,7 @@ export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<Comm
  * window asks for the session and the user makes a request, which is when a session that ended
  * elsewhere is learnt.
  */
-export async function finalViolations(world: SessionWorld): Promise<string[]> {
+export async function finalViolations(world: SessionWorld<ModelDesktop>): Promise<string[]> {
   world.network.down = false
   world.network.stallNext = null
   world.network.refuseNext = null
@@ -287,7 +299,7 @@ export async function finalViolations(world: SessionWorld): Promise<string[]> {
 }
 
 /** A large body of the current token withholds the refusals and puts off the renewal. */
-async function untilNoLargeBody(world: SessionWorld): Promise<void> {
+async function untilNoLargeBody(world: SessionWorld<ModelDesktop>): Promise<void> {
   const { token } = world
   const credential = world.desktop.core.credential
   if (!token || !credential) return
@@ -301,7 +313,7 @@ async function untilNoLargeBody(world: SessionWorld): Promise<void> {
 }
 
 /** Each may be waiting for its next heartbeat or its next attempt. */
-async function untilStreamsAreBack(world: SessionWorld): Promise<void> {
+async function untilStreamsAreBack(world: SessionWorld<ModelDesktop>): Promise<void> {
   const back = () => {
     const { notifications, watch } = world.desktop
     const { open } = notifications
@@ -313,18 +325,30 @@ async function untilStreamsAreBack(world: SessionWorld): Promise<void> {
   for (let i = 0; i < 90 && !back(); i += 1) await world.run(2_000)
 }
 
-export type ScenarioResult = { world: SessionWorld; violations: string[] }
+export type ScenarioResult<D extends ModelDesktop = SimDesktop> = {
+  world: SessionWorld<D>
+  violations: string[]
+}
 
 /** Signs in, runs `commands` and judges. A `rest` that finds a violation ends the run there. */
-export async function runCommands(
+export async function runCommands<D extends ModelDesktop = SimDesktop>(
   scheduler: StepScheduler,
-  commands: Iterable<Command>
-): Promise<ScenarioResult> {
-  const world = new SessionWorld(scheduler)
+  commands: Iterable<Command<D>>,
+  createApp?: CreateApp<D>
+): Promise<ScenarioResult<D>> {
+  const world = new SessionWorld<D>(scheduler, { createApp })
   world.login('u1')
   await world.settle()
   await fc.asyncModelRun(() => ({ model: {}, real: world }), commands)
   return { world, violations: await finalViolations(world) }
+}
+
+/** The message of a run that broke something, with what happened in it. */
+export function failureOf({ world, violations }: ScenarioResult<ModelDesktop>): Error | null {
+  if (violations.length === 0) return null
+  const oracle = new SessionOracle(world)
+  oracle.atRest()
+  return new Error(`${violations.join('\n  ')}\n  ${oracle.describe()}`)
 }
 
 export function sessionProperty(options: ModelOptions, onRun?: (result: ScenarioResult) => void) {
@@ -332,13 +356,10 @@ export function sessionProperty(options: ModelOptions, onRun?: (result: Scenario
     fc.scheduler(),
     fc.commands(commandsOf(options), { maxCommands: 60, size: 'max' }),
     async (scheduler, commands) => {
-      const result = await runCommands(scheduler as unknown as StepScheduler, commands)
+      const result = await runCommands<SimDesktop>(scheduler as unknown as StepScheduler, commands)
       onRun?.(result)
-      if (result.violations.length > 0) {
-        const oracle = new SessionOracle(result.world)
-        oracle.atRest()
-        throw new Error(`${result.violations.join('\n  ')}\n  ${oracle.describe()}`)
-      }
+      const failure = failureOf(result)
+      if (failure) throw failure
     }
   )
 }

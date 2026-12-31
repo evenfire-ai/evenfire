@@ -1,6 +1,12 @@
 import type { SimClock } from './simClock.js'
 import type { SimNetwork, SimProcess } from './simNetwork.js'
 
+/** What the world and the oracle read of a store. */
+export type ModelStore = Pick<
+  SimTokenStore,
+  'slots' | 'operations' | 'failing' | 'slowMs' | 'pending' | 'waitsForKeychain' | 'answerNow'
+>
+
 export type StoreOperation = {
   kind: 'save' | 'clear'
   env: number

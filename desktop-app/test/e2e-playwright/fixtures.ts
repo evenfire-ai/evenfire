@@ -9,9 +9,12 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { resolveEnvKey } from '../../src/config'
 import { E2E_DESKTOP_PASSWORD, awaitPasswordPace, seedPasswordForEmail } from './workflowUi'
 
 const E2E_EMAIL = process.env.E2E_DEV_LOGIN_EMAIL || 'test@clerum.io'
+const EXTERNAL_REST_API_BASE_URL = process.env.EXTERNAL_REST_API_BASE_URL || 'http://127.0.0.1:8091'
+const RPC_PROXY_BASE_URL = process.env.RPC_PROXY_BASE_URL || 'http://127.0.0.1:8094'
 
 type Fixtures = {
   electronApp: ElectronApplication
@@ -26,9 +29,8 @@ async function launchIsolatedElectron(): Promise<ElectronApplication> {
       args: [`--user-data-dir=${userDataDir}`, path.resolve(__dirname, '../../dist/main.js')],
       env: {
         ...process.env,
-        EXTERNAL_REST_API_BASE_URL:
-          process.env.EXTERNAL_REST_API_BASE_URL || 'http://127.0.0.1:8091',
-        RPC_PROXY_BASE_URL: process.env.RPC_PROXY_BASE_URL || 'http://127.0.0.1:8094',
+        EXTERNAL_REST_API_BASE_URL,
+        RPC_PROXY_BASE_URL,
         CLERUM_DESKTOP_CONFIG_PATH:
           process.env.CLERUM_DESKTOP_CONFIG_PATH ||
           path.join(userDataDir, 'e2e-runtime-config.json'),
@@ -108,26 +110,31 @@ export async function wipeChatsDir(): Promise<void> {
   }
 }
 
+/**
+ * Forgets what an earlier run saved for the environment under test, so that the app starts at the
+ * sign-in screen. The sessions of other environments belong to whoever uses this machine.
+ */
 export function clearStoredSession(): void {
-  try {
-    execFileSync('security', ['delete-generic-password', '-s', 'Evenfire', '-a', 'session-token'], {
-      stdio: 'ignore',
-    })
-  } catch {
-    /* no stored session — OK */
+  const envKeys = [
+    resolveEnvKey(EXTERNAL_REST_API_BASE_URL, RPC_PROXY_BASE_URL),
+    resolveEnvKey(EXTERNAL_REST_API_BASE_URL),
+  ]
+  for (const account of ['session-token', ...envKeys.map(key => `session-token::${key}`)]) {
+    try {
+      execFileSync('security', ['delete-generic-password', '-s', 'Evenfire', '-a', account], {
+        stdio: 'ignore',
+      })
+    } catch {
+      /* no stored session — OK */
+    }
   }
-  const sessionFile = path.join(os.homedir(), '.evenfire', 'session-token.json')
-  try {
-    fs.unlinkSync(sessionFile)
-  } catch {
-    /* not present — OK */
-  }
-  const sessionEncFile = path.join(os.homedir(), '.clerum-desktop', 'session-token.enc')
-  try {
-    fs.unlinkSync(sessionEncFile)
-  } catch {
-    /* not present — OK */
-  }
+  // `TokenStore` keeps its files here only when Electron is not ready; otherwise, in the user data
+  // directory, which every launch creates anew.
+  const base = path.join(os.homedir(), '.evenfire')
+  for (const name of ['session-token', ...envKeys.map(key => `session-token-${key}`)])
+    for (const extension of ['json', 'enc'])
+      fs.rmSync(path.join(base, `${name}.${extension}`), { force: true })
+  fs.rmSync(path.join(os.homedir(), '.clerum-desktop', 'session-token.enc'), { force: true })
 }
 
 export async function launchFreshElectron(): Promise<ElectronApplication> {

@@ -4,7 +4,7 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testLoginResult } from '../../testSupport/authTestFixtures.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(cleanupNativeCommitTestHarness)
 
@@ -21,7 +21,7 @@ describe('AppService logout recovery ownership', () => {
 
     await expect(service.logout()).rejects.toThrow('keychain unavailable')
 
-    expect(service.getCachedUserId()).toBe('user-a')
+    expect(service.getCachedUserId()).toBe(sessionUuid('user-a'))
     expect(service.sessionToken).toBe(testSessionToken('synthetic-session-a'))
     await expect(service.listGfsUploadSessions()).resolves.toEqual([])
   })

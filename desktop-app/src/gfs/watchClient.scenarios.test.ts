@@ -1,13 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { FakeWatchServer, type PutRec } from '../../testSupport/gfsWatch/fakeWatchServer.js'
 import { MeasuredSessions } from '../../testSupport/gfsWatch/measuredSessions.js'
-import {
-  TEAM_1,
-  USER_A,
-  USER_B,
-  key,
-  signV1SessionToken,
-} from '../../testSupport/gfsWatch/sessionTokens.js'
+import { TEAM_1, USER_A, USER_B, key } from '../../testSupport/gfsWatch/sessionTokens.js'
 import type { VirtualTimer } from '../../testSupport/gfsWatch/virtualClock.js'
 import { WatchHarness } from '../../testSupport/gfsWatch/watchHarness.js'
 import { config } from '../config.js'
@@ -1738,22 +1732,6 @@ describe('a renewed session and a refused token', () => {
       }
     }
     h = await new WatchHarness().start()
-  })
-
-  it('a V1 token still opens the watch, and a team exchange keeps its stream', async () => {
-    h = await new WatchHarness().start()
-    const v1 = (teamId: string | null) =>
-      signV1SessionToken({ userId: USER_A, authGeneration: 1, teamId })
-    await h.publish(v1(null))
-    await h.subscribe([A])
-    const exchanged = v1(TEAM_1)
-    await h.publish(exchanged)
-    expect(gets()).toHaveLength(1)
-    await h.subscribe([A, B])
-    expect(puts().at(-1)!.token).toBe(exchanged)
-    await h.publish(signV1SessionToken({ userId: USER_A, authGeneration: 2 }))
-    expect(gets()).toHaveLength(2)
-    expect(gets()[1]!.keys).toEqual([A, B])
   })
 })
 

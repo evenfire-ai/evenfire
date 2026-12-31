@@ -4,7 +4,7 @@ import {
   createNativeCommitTestHarness,
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { bindChatStoreForUser } from '../chatStoreBinding.js'
 import type { SessionMe } from '../types.js'
 
@@ -43,7 +43,7 @@ describe('AppService setup and saved-session ownership', () => {
   it('lets a pending password login win over a background saved-session restore', async () => {
     const { service } = await createNativeCommitTestHarness()
     const restoredUser = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,
@@ -53,7 +53,7 @@ describe('AppService setup and saved-session ownership', () => {
     }
     const loginResponse = deferred<{ token: string; me: SessionMe }>()
     const loginUser = {
-      id: 'user-b',
+      id: sessionUuid('user-b'),
       email: 'user-b@example.test',
       name: 'User B',
       picture: null,
@@ -97,7 +97,7 @@ describe('AppService setup and saved-session ownership', () => {
     expect(app.sessionToken).toBe(
       testSessionToken('synthetic-login-session-b', { userId: 'user-b' })
     )
-    expect(app.me).toMatchObject({ id: 'user-b' })
+    expect(app.me).toMatchObject({ id: sessionUuid('user-b') })
   })
 
   it('keeps a restored session when its saved-session commit beats pending setup', async () => {
@@ -105,7 +105,7 @@ describe('AppService setup and saved-session ownership', () => {
     const setupActivation = deferred<SetupActivation>()
     const setupStarted = deferred<void>()
     const user = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,
@@ -152,9 +152,9 @@ describe('AppService setup and saved-session ownership', () => {
     expect(runtimeConfig.config.externalRestApiBaseUrl).toBe(restA)
     expect(app.getSessionGeneration()).toBe(restoredGeneration)
     expect(app.sessionToken).toBe(testSessionToken('synthetic-session-a'))
-    expect(app.me).toMatchObject({ id: 'user-a', teamId: 'team-a' })
+    expect(app.me).toMatchObject({ id: sessionUuid('user-a'), teamId: 'team-a' })
     expect(app.gfsScopeIdentity).toMatchObject({
-      ownerId: 'user-a',
+      ownerId: sessionUuid('user-a'),
       teamId: 'team-a',
       baseUrl: restA,
     })
@@ -165,7 +165,7 @@ describe('AppService setup and saved-session ownership', () => {
     const setupActivation = deferred<SetupActivation>()
     const setupStarted = deferred<void>()
     const user = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,
@@ -223,7 +223,7 @@ describe('AppService setup and saved-session ownership', () => {
   it('does not relabel a restored identity with a queued logout generation', async () => {
     const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
     const restoredUser = {
-      id: 'user-a',
+      id: sessionUuid('user-a'),
       email: 'user-a@example.test',
       name: 'User A',
       picture: null,

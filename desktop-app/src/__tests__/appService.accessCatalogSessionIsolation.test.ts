@@ -9,7 +9,7 @@ import {
   testSessionMe,
   testTeamSwitchResult,
 } from '../../testSupport/authTestFixtures.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 
 afterEach(async () => {
   vi.useRealTimers()
@@ -441,7 +441,7 @@ describe('access catalog: the session is replaced during a build', () => {
         ),
     })
     await app.passwordLogin('user-b@example.test', 'synthetic-password')
-    expect(app.me?.id).toBe('user-b') // witness: the other user is signed in
+    expect(app.me?.id).toBe(sessionUuid('user-b')) // witness: the other user is signed in
     gate.resolve()
     expect(await pending).toEqual({ rejected: expect.stringContaining('stale_auth_epoch') })
     // One build, with the first user's token; no request was made for the other user.

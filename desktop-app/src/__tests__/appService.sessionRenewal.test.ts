@@ -49,6 +49,28 @@ const catalogRoutes: AppSessionOptions['routes'] = {
   'GET /api/v1/me/agents': () => ({ status: 200, body: { agentNames: ['agent-a'] } }),
 }
 
+const RPC_TOKEN = 'POST /api/v1/rpc/token'
+const cacheRoutes: AppSessionOptions['routes'] = {
+  'GET /api/v1/me/teams/directory': () => ({
+    status: 200,
+    body: { currentTeamId: '', items: [] },
+  }),
+  [RPC_TOKEN]: body => ({
+    status: 200,
+    body: {
+      token: 'rpc',
+      accessScope: 'user',
+      teamId: null,
+      hostRefs: [],
+      ...(body as { scopes: string[]; hostRefs: string[] }),
+      expiresInSeconds: 300,
+    },
+  }),
+}
+/** What every call to an agent does first. */
+const issueRpcToken = ({ internals }: AppSession) =>
+  internals.issueRpcTokenForHostRefs(['host:activity:read'], ['agent-a'])
+
 async function signedIn(options?: AppSessionOptions): Promise<AppSession> {
   const session = await createAppSession(options)
   await session.signIn()
@@ -70,9 +92,14 @@ async function expectNotBlocked(session: AppSession) {
 
 describe('a renewal nobody asked for', () => {
   it('changes the token and nothing else', async () => {
-    const session = await signedIn({ routes: catalogRoutes })
+    const session = await signedIn({ routes: { ...catalogRoutes, ...cacheRoutes } })
     const { app, internals, server } = session
-    await app.getAccessCatalog()
+    const published = await app.getAccessCatalog()
+    const directory = await app.getInitialTeamsDirectory()
+    const agents = session.hold('GET /api/v1/me/agents')
+    const catalog = app.getAccessCatalog()
+    await agents.reached
+    await issueRpcToken(session)
     const before = {
       generation: app.getSessionGeneration(),
       gfsAuthEpoch: internals.gfsAuthEpoch,
@@ -83,10 +110,11 @@ describe('a renewal nobody asked for', () => {
     }
     const old = internals.sessionToken!
     session.tokenStore.setSessionToken.mockClear()
-    const agents = session.hold('GET /api/v1/me/agents')
-    const catalog = app.getAccessCatalog()
-    await agents.reached
     await session.advance(RENEWAL_AT_MS)
+    expect(internals.accessCatalog).toBe(published)
+    expect(internals.teamDirectoryCache).toBe(directory)
+    await issueRpcToken(session)
+    expect(session.count(RPC_TOKEN)).toBe(1)
     agents.release()
 
     // A listing that the renewal crossed is still published.
@@ -865,6 +893,32 @@ describe('a sign-in over a session that ended', () => {
     expect(session.app.getCachedUserId()).toBe(sessionUuid('user-b'))
   })
 
+  it('is not ended again after a logout, which also cancels the sign-in', async () => {
+    const session = await refusedDuringSignIn()
+    await session.app.logout()
+    session.login.release()
+    expect(await session.signingIn).toMatch(/stale_session_generation/)
+    await session.settle()
+    expect(session.tokenStore.clearSessionToken).toHaveBeenCalledTimes(1)
+    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.internals.sessionToken).toBeNull()
+  })
+
+  it('stays while another sign-in is on its way', async () => {
+    const session = await refusedDuringSignIn()
+    const second = session.hold('POST /api/v1/auth/password-login')
+    const alsoSigningIn = outcomeOf(session.signIn('user-b'))
+    await second.reached
+    session.login.release('network')
+    await session.signingIn
+    await session.settle()
+    expect(session.sessionCleared).not.toHaveBeenCalled()
+
+    second.release('network')
+    await alsoSigningIn
+    await vi.waitFor(() => expect(session.sessionCleared).toHaveBeenCalledTimes(1))
+  })
+
   it('lets it end when it fails', async () => {
     const session = await refusedDuringSignIn()
     session.login.release('network')
@@ -1098,60 +1152,20 @@ describe('the file watch', () => {
   })
 })
 
-describe('a V1 session', () => {
-  it('is never renewed, waits for nothing and reports nothing', async () => {
-    const session = await signedIn({ version: 'V1' })
-    session.app.onWake()
-    await session.advance(3 * HOUR)
-    session.clock.sleep(24 * HOUR)
-    session.app.onWake()
-
-    expect(await listFiles(session.app)).toBeTypeOf('object')
-    expect(session.renewals()).toBe(0)
-    expect(session.clock.pendingTimers()).toEqual([])
-    expect(session.renewalStates).toEqual([])
-    expect((await session.app.getSessionState()).sessionRenewal).toBe('ok')
-  })
-
-  it('passes a refusal on as it came and asks nobody', async () => {
-    const session = await signedIn({ version: 'V1' })
-    session.server.faults.refusingRoutes = new Set([FILES])
-    const from = session.requests().length
-    expect(await outcomeOf(listFiles(session.app))).toMatch(/401/)
-    expect(session.requests().slice(from)).toHaveLength(1)
-    expect(session.internals.sessionToken).not.toBeNull()
-  })
-
-  it('ends when the lookup of a team hop is refused', async () => {
-    const session = await signedIn({ version: 'V1' })
-    session.internals.workflowTeamByKey.set('recipes/daily', TEAM.id)
-    session.endV1Sessions()
-    expect(await outcomeOf(readDaily(session.app))).toMatch(/^401/)
-    expect(session.count(ME)).toBe(1)
-    expect(session.renewals()).toBe(0)
-    expect(session.sessionCleared).toHaveBeenCalledTimes(1)
-  })
-
-  it('ends when a refused list of workflows asks about it', async () => {
-    const session = await signedIn({ version: 'V1' })
-    session.endV1Sessions()
-    expect(await outcomeOf(session.app.listWorkflows())).toMatch(/^401/)
-    expect(session.renewals()).toBe(0)
-    expect(session.sessionCleared).toHaveBeenCalledTimes(1)
-  })
-
-  it('decides an approval ahead of a logout asked for right after', async () => {
-    const session = await signedIn({ version: 'V1' })
-    const deciding = outcomeOf(session.app.decideWorkflowApproval(APPROVAL, 'approve'))
-    const leaving = session.app.logout()
-    expect(await deciding).toBeTypeOf('object')
-    await leaving
-  })
-
-  it('gives way to a V2 one, which is renewed', async () => {
-    const session = await signedIn({ version: 'V1' })
-    session.internals.sessionToken = session.server.issue('user-a')
-    await session.advance(RENEWAL_AT_MS)
-    expect(session.renewals()).toBe(1)
-  })
+it('decides an approval ahead of a logout asked for right after', async () => {
+  const session = await signedIn()
+  const token = session.internals.sessionToken
+  const route = `POST /api/v1/workflow-approvals/${APPROVAL}/decide`
+  const decision = session.hold(route)
+  const deciding = outcomeOf(session.app.decideWorkflowApproval(APPROVAL, 'approve'))
+  const leaving = session.app.logout()
+  await session.settle()
+  expect(session.count(route)).toBe(1)
+  // The logout waits for its answer.
+  expect(session.internals.sessionToken).toBe(token)
+  decision.release()
+  expect(await deciding).toBeTypeOf('object')
+  await leaving
+  expect(session.requests().at(-1)).toMatchObject({ route, token, status: 200 })
+  expect(session.internals.sessionToken).toBeNull()
 })

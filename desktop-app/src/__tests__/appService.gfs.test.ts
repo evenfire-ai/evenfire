@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService, legacyEncodedFile, migrateDesktopGfsUploadState } from '../appService.js'
 import { config, getActiveEnvKey } from '../config.js'
 import { DesktopUploadCapabilityError, normalizeUploadProductMaxBytes } from '../gfs/upload.js'
@@ -896,7 +896,7 @@ describe('AppService GFS upload security scope', () => {
       const service = authenticatedUploadService(join(root, 'gfs-upload-sessions.json'))
       const scope = scopedUploadRecord('92929292-9292-4292-8292-929292929292').scope
       const nextMe = {
-        id: 'user-b',
+        id: sessionUuid('user-b'),
         email: 'b@example.test',
         name: null,
         picture: null,

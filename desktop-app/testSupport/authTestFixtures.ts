@@ -1,16 +1,17 @@
 import type { LoginResult, SessionMe } from '../src/types.js'
-import { testSessionToken } from './sessionTokens.js'
+import { sessionUuid, testSessionToken } from './sessionTokens.js'
 
-export function testSessionMe(overrides: Partial<SessionMe> = {}): SessionMe {
+/** Its `id` is the user that `testSessionToken` puts in the token of the same `userId`. */
+export function testSessionMe({ id = 'user-a', ...rest }: Partial<SessionMe> = {}): SessionMe {
   return {
-    id: 'user-a',
+    id: sessionUuid(id),
     email: 'user-a@example.test',
     name: 'User A',
     picture: null,
     teamId: 'team-a',
     teamName: 'Team A',
     role: 'member',
-    ...overrides,
+    ...rest,
   }
 }
 

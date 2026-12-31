@@ -54,7 +54,7 @@ import {
 } from '../../../testSupport/appService.nativeCommitTestHarness'
 import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'
 import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
-import { testSessionToken } from '../../../testSupport/sessionTokens'
+import { sessionUuid, testSessionToken } from '../../../testSupport/sessionTokens'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import {
   type ChromiumFocusShim,
@@ -282,7 +282,7 @@ function installBridge(
 }
 
 const SIGNED_IN_USER = {
-  id: 'user-1',
+  id: sessionUuid('user-1'),
   email: 'test@clerum.io',
   name: 'Test User',
   picture: null,

@@ -14,7 +14,6 @@ import { testSessionToken } from '../sessionTokens.js'
 import { currentTest } from './currentTest.js'
 import { FakeOwner } from './fakeOwner.js'
 import { FakeWatchServer } from './fakeWatchServer.js'
-import { signV1SessionToken } from './sessionTokens.js'
 import { VirtualClock, seededRandom } from './virtualClock.js'
 import { settle, wireLedger } from './wireLedger.js'
 
@@ -29,18 +28,6 @@ type Mock = ReturnType<typeof vi.fn>
 const tokenDigest = (token: string | null): string | null =>
   token === null ? null : createHash('sha256').update(token).digest('hex').slice(0, 16)
 
-/**
- * The session tokens a suite runs with. Sign-in still issues V1 ones; when it stops, dropping
- * `V1` here and its branches in `sessionTokenFor`, `successorOf` and `meOf` leaves only V2.
- */
-export const SESSION_TOKEN_VERSIONS = ['V1', 'V2'] as const
-let tokenVersion: (typeof SESSION_TOKEN_VERSIONS)[number] = 'V2'
-
-/** Which tokens `sessionTokenFor` makes from now on. */
-export function useSessionTokens(version: typeof tokenVersion): void {
-  tokenVersion = version
-}
-
 /** The team each token was issued for; the claims of a V2 token name none. */
 const teamOfToken = new Map<string, string | null>()
 
@@ -54,10 +41,7 @@ export function sessionTokenFor(
   teamId: string | null = null,
   { sid = randomUUID(), sv = 1 }: { sid?: string; sv?: number } = {}
 ): string {
-  const token =
-    tokenVersion === 'V1'
-      ? signV1SessionToken({ userId, teamId, authGeneration: sv })
-      : testSessionToken('watch', { userId, sid, sv, jti: randomUUID() })
+  const token = testSessionToken('watch', { userId, sid, sv, jti: randomUUID() })
   teamOfToken.set(token, teamId)
   return token
 }
@@ -65,8 +49,6 @@ export function sessionTokenFor(
 /** Another token of the session `token` belongs to, as a renewal or a team exchange issues it. */
 export function successorOf(token: string, teamId = teamOfToken.get(token) ?? null): string {
   const claims = decodeJwtPayload(token)
-  if (tokenVersion === 'V1')
-    return sessionTokenFor(String(claims?.userId), teamId, { sv: Number(claims?.authGeneration) })
   return sessionTokenFor(String(claims?.sub), teamId, {
     sid: String(claims?.sid),
     sv: Number(claims?.sv),
@@ -80,8 +62,7 @@ export function successorOf(token: string, teamId = teamOfToken.get(token) ?? nu
  */
 export function meOf(token: string, fallbackUserId = 'opaque-user'): SessionMe {
   const claims = decodeJwtPayload(token)
-  const user = tokenVersion === 'V1' ? claims?.userId : claims?.sub
-  const id = typeof user === 'string' ? user : fallbackUserId
+  const id = typeof claims?.sub === 'string' ? claims.sub : fallbackUserId
   const teamId = teamOfToken.get(token) ?? null
   return {
     id,

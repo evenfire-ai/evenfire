@@ -11,7 +11,7 @@ import {
   stubProfileOriginFetch,
 } from '../../testSupport/profileOriginAppService.js'
 import { desktopEnvironmentBody, jsonResponse } from '../../testSupport/profileOriginTestEnv.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { SessionMe } from '../types.js'
 
 const REST_A = 'https://api.alpha.example.test'
@@ -26,7 +26,7 @@ const ORIGIN = {
 }
 const GFS_URI = 'gfs://main/0123456789abcdef0123456789abcdef'
 const USER: SessionMe = {
-  id: 'user-1',
+  id: sessionUuid('user-1'),
   email: 'user@example.test',
   name: 'User One',
   picture: null,

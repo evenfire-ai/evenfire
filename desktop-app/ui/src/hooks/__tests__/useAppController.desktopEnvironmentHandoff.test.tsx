@@ -12,7 +12,7 @@ import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../../testSupport/appService.nativeCommitTestHarness'
-import { testSessionToken } from '../../../../testSupport/sessionTokens'
+import { sessionUuid, testSessionToken } from '../../../../testSupport/sessionTokens'
 import {
   type AppControllerDesktopEnvironmentHandoffProducer,
   installAppControllerClerum,
@@ -50,7 +50,7 @@ describe('useAppController desktop environment handoff', () => {
       passwordLogin: vi.fn().mockResolvedValue({
         token: testSessionToken('synthetic-session-a', { userId: 'user-1' }),
         me: {
-          id: 'user-1',
+          id: sessionUuid('user-1'),
           email: 'test@clerum.io',
           name: 'Test User',
           picture: null,
@@ -126,7 +126,7 @@ describe('useAppController desktop environment handoff', () => {
     app: ReturnType<typeof renderAppController>,
     preserved: ReturnType<typeof seedSamePrincipalWorkspace>
   ) {
-    expect(app.result.current.me?.id).toBe('user-1')
+    expect(app.result.current.me?.id).toBe(sessionUuid('user-1'))
     expect(app.result.current.workspaceTabs).toEqual(preserved.workspace)
     expect(activeWorkspaceTab(app.result.current.workspaceTabs)?.id).toBe(preserved.activeTabId)
     expect(app.result.current.navItem).toBe(DESKTOP_ROUTES.files)

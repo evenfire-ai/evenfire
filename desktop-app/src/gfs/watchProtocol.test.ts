@@ -1,12 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import * as server from '../../../control-api/src/services/gfsWatch/keys.js'
-import {
-  TEAM_1,
-  USER_A,
-  USER_B,
-  signV1SessionToken,
-} from '../../testSupport/gfsWatch/sessionTokens.js'
+import { TEAM_1, USER_A, USER_B } from '../../testSupport/gfsWatch/sessionTokens.js'
 import { sessionUuid, signJwt, testSessionToken } from '../../testSupport/sessionTokens.js'
 import {
   MAX_DRIVES,
@@ -146,14 +141,6 @@ describe('watch protocol helpers', () => {
     const claims = decodeJwtPayload(token('first', 's1'))!
     expect(bindingOf(signJwt({ ...claims, ver: 3 }))).toBeNull()
     expect(bindingOf(signJwt({ ...claims, sid: undefined }))).toBeNull()
-  })
-
-  it('bindingOf takes the user and authorization generation of a V1 token, never its team', () => {
-    const v1 = (authGeneration: number, teamId: string | null, userId = USER_A) =>
-      bindingOf(signV1SessionToken({ userId, authGeneration, teamId }))
-    expect(v1(3, null, USER_A.toUpperCase())).toEqual({ userId: USER_A, session: 'v1:3' })
-    expect(v1(3, TEAM_1)).toEqual(v1(3, null))
-    expect(bindingChanged(v1(3, null), v1(4, null))).toBe(true)
   })
 
   it('bindingOf gives no binding to anything else', () => {

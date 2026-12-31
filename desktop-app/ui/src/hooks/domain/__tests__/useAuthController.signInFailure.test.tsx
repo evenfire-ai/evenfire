@@ -91,6 +91,38 @@ describe('useAuthController password login failures', () => {
     expect(auth.diagnoseLoginBackend).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    [
+      'the environment does not accept this version',
+      '426 Upgrade Required: upgrade_required httpStatus=426',
+      /doesn't accept this version of Evenfire\. Update Evenfire/,
+    ],
+    [
+      'the server issues sessions of the old kind',
+      'The server issued a session that this app cannot use signInSession=unsupported',
+      /server is too old for this version/,
+    ],
+  ])(
+    'says that %s, and blames neither the password nor the backend',
+    async (_what, text, shown) => {
+      const { hook, setStatus } = await mountAuthController()
+      auth.passwordLogin.mockRejectedValueOnce(
+        new Error(`Error invoking remote method 'auth:passwordLogin': Error: ${text}`)
+      )
+      act(() => {
+        hook.result.current.setEmail('user@example.com')
+        hook.result.current.setPassword('secret')
+      })
+      await act(async () => {
+        await hook.result.current.handlePasswordLogin()
+      })
+
+      expect(errorTexts(setStatus)).toEqual([expect.stringMatching(shown)])
+      expect(auth.passwordLogin).toHaveBeenCalledTimes(1)
+      expect(auth.diagnoseLoginBackend).not.toHaveBeenCalled()
+    }
+  )
+
   it('does not read a session-load failure after a good password as a wrong password', async () => {
     const { hook, setStatus, onSessionNeedsLoad } = await mountAuthController()
     auth.passwordLogin.mockResolvedValueOnce({ authenticated: true, me: null })

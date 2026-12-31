@@ -4,9 +4,8 @@ import type { GfsWatchClientDeps } from '../../src/gfs/watchClient.js'
 import type { SessionRenewalState } from '../../src/types.js'
 import { createNativeCommitTestHarness } from '../appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../authTestFixtures.js'
-import { signV1SessionToken } from '../gfsWatch/sessionTokens.js'
-import { sessionUuid } from '../sessionTokens.js'
-import { FakeSessionServer, type Reply, claimsOf } from './fakeSessionServer.js'
+import { sessionUuid, signJwt } from '../sessionTokens.js'
+import { FakeSessionServer, claimsOf } from './fakeSessionServer.js'
 import { SimClock, type TimerId } from './simClock.js'
 
 /**
@@ -35,6 +34,9 @@ export type AppSessionInternals = {
   sandboxUiSessionEpoch: number
   workflowTeamByKey: Map<string, string>
   applyRuntimeEnvironmentChange(operation: () => Promise<void>): Promise<number>
+  accessCatalog: unknown
+  teamDirectoryCache: unknown
+  issueRpcTokenForHostRefs(scopes: string[], hostRefs: string[]): Promise<unknown>
   readDesktopGfsUploadState(): Promise<unknown>
   withNativeAuthEnvironmentCommit<T>(operation: () => Promise<T>): Promise<T>
 }
@@ -46,19 +48,30 @@ export const TOKEN_LIFE_MS = 60 * 60_000 + 5_000
 /** When main renews a token that is in use. */
 export const RENEWAL_AT_MS = 54 * 60_000
 
+/** A token of the kind that names no session, as control-api signed them before. */
+export const oldKindOfToken = (userName: string): string => {
+  const iat = Math.floor(Date.now() / 1000)
+  return signJwt({
+    userId: sessionUuid(userName),
+    email: `${userName}@example.test`,
+    teamId: null,
+    role: 'member',
+    authGeneration: 1,
+    iat,
+    exp: iat + 30 * 24 * 3_600,
+    aud: 'evenfire-external',
+    iss: 'evenfire-control-api',
+    jti: sessionUuid(`old ${userName}`),
+  })
+}
+
 export type AppSessionOptions = {
   /** Session-authenticated routes only this test needs, keyed by `METHOD /path`. */
   routes?: Record<string, (body: unknown) => Answer>
-  /** `V1`: the server issues V1 sessions, as it does until sign-in asks for the others. */
-  version?: 'V1' | 'V2'
   watchFetch?: GfsWatchClientDeps['fetch']
 }
 
-export async function createAppSession({
-  routes = {},
-  version = 'V2',
-  watchFetch,
-}: AppSessionOptions = {}) {
+export async function createAppSession({ routes = {}, watchFetch }: AppSessionOptions = {}) {
   const clock = new SimClock(Date.now())
   const server = new FakeSessionServer(() => clock.serverNow())
   const requests: SentRequest[] = []
@@ -66,7 +79,6 @@ export async function createAppSession({
   const renewalStates: SessionRenewalState[] = []
   const overrides = new Map<string, Answer>()
   const sessionCleared = vi.fn()
-  const v1 = new Map<string, { userName: string; ended: boolean }>()
   let offline = false
 
   const sessionClock = {
@@ -91,42 +103,38 @@ export async function createAppSession({
 
   const meOf = (userId: string) =>
     testSessionMe({ id: userId, teamId: null, teamName: null, role: null })
-  const v1Reply = (token: string): Reply => {
-    const session = v1.get(token)
-    const status = session && !session.ended ? 200 : 401
-    const id = session ? sessionUuid(session.userName) : ''
-    return { status, body: status === 200 ? { id } : { error: 'Unauthorized' }, headers: {} }
-  }
-  const login = (userName: string): Answer => {
-    if (version === 'V2') {
-      const { status, body } = server.login(userName)
-      const { token } = body as { token?: string }
-      return { status, body: token ? { token, me: meOf(sessionUuid(userName)) } : body }
-    }
-    const token = signV1SessionToken({ userId: sessionUuid(userName), authGeneration: 1 })
-    v1.set(token, { userName, ended: false })
-    return { status: 200, body: { token, me: meOf(sessionUuid(userName)) } }
+  /** Without the contract in the request the server signs in with a session of the old kind. */
+  const login = (userName: string, contract: string | null): Answer => {
+    if (contract !== 'v2')
+      return {
+        status: 200,
+        body: { token: oldKindOfToken(userName), me: meOf(sessionUuid(userName)) },
+      }
+    const { status, body } = server.login(userName)
+    const { token } = body as { token?: string }
+    return { status, body: token ? { token, me: meOf(sessionUuid(userName)) } : body }
   }
 
-  const answer = (route: string, token: string, body: unknown): Answer => {
+  const answer = (route: string, token: string, body: unknown, headers: Headers): Answer => {
     const override = overrides.get(route)
     if (override) return override
-    if (route === 'POST /api/v1/auth/password-login')
-      return login(String((body as { email: string }).email).split('@')[0]!)
+    if (route === LOGIN)
+      return login(
+        String((body as { email: string }).email).split('@')[0]!,
+        headers.get('x-evenfire-session-contract')
+      )
     if (route === 'GET /api/v1/desktop/environment') return { status: 503 }
-    const isV1 = v1.has(token)
-    if (route === 'POST /api/v1/auth/session/renew')
-      return isV1 ? { status: 401 } : server.renew(token)
+    if (route === RENEW) return server.renew(token)
     if (route === 'GET /api/v1/me') {
-      const reply = isV1 ? v1Reply(token) : server.me(token)
+      const reply = server.me(token)
       return reply.status === 200
         ? { status: 200, body: meOf((reply.body as { id: string }).id) }
         : reply
     }
-    const reply = isV1 ? v1Reply(token) : server.protectedRoute(token, route)
+    const reply = server.protectedRoute(token, route)
     if (reply.status !== 200) return reply
     if (server.faults.refusingRoutes.has(route)) return { status: 401, body: { error: 'other' } }
-    // The exchange of a V2 session answers with the token it was asked with.
+    // The exchange answers with the token it was asked with.
     if (route === 'POST /api/v1/me/switch-team')
       return { status: 200, body: { token, team: { ...TEAM, role: 'member' } } }
     if (route === 'GET /api/v1/me/gfs/resources')
@@ -146,7 +154,7 @@ export async function createAppSession({
     const body: unknown = typeof init.body === 'string' ? JSON.parse(init.body) : null
     if (init.body && typeof init.body !== 'string') await new Response(init.body).arrayBuffer()
     // Judged when it arrives, whatever its answer waits for.
-    const reply = answer(route, token, body)
+    const reply = answer(route, token, body, new Headers(init.headers))
     const index = holds.findIndex(hold => hold.route === route)
     if (index >= 0) {
       const [hold] = holds.splice(index, 1)
@@ -190,10 +198,11 @@ export async function createAppSession({
     overrides,
     requests: sessionRequests,
     count: (route: string, from = 0) => routesOf(from).filter(sent => sent === route).length,
+    /** Sign-ins carry no token, so `requests` leaves them out. */
+    logins: () => requests.filter(({ route }) => route === LOGIN).length,
     renewals: () => routesOf().filter(route => route === RENEW).length,
     signIn: (userName = 'user-a') => app.passwordLogin(`${userName}@example.test`, 'synthetic'),
     sid: () => claimsOf(internals.sessionToken!).sid,
-    endV1Sessions: () => v1.forEach(session => (session.ended = true)),
     setOffline: (next: boolean) => (offline = next),
     /** Time passes with the app open. */
     async advance(ms: number) {
@@ -226,6 +235,7 @@ export type AppSession = Awaited<ReturnType<typeof createAppSession>>
 
 export const RENEW = 'POST /api/v1/auth/session/renew'
 export const ME = 'GET /api/v1/me'
+const LOGIN = 'POST /api/v1/auth/password-login'
 
 /** The message a promise rejects with, or what it resolves to. */
 export const outcomeOf = (operation: Promise<unknown>): Promise<unknown> =>

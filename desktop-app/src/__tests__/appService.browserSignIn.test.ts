@@ -24,6 +24,8 @@ import {
   edgeResponse,
   readEdgeRecord,
 } from '../../testSupport/edgeContractRecords.js'
+import { oldKindOfToken } from '../../testSupport/session/appServiceSession.js'
+import { sessionUuid } from '../../testSupport/sessionTokens.js'
 import { AuthClient } from '../authClient.js'
 import {
   BROWSER_SIGN_IN_DEADLINE_MS,
@@ -785,7 +787,7 @@ describe('the generation hook and the test seams', () => {
     expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: true })
   })
 
-  it("shows the restore commit's half-written session at the chat-store bind", async () => {
+  it('has nothing of the restored session until the chat store is bound', async () => {
     const harness = await createBrowserSignInHarness({ keptToken: true })
     const { service } = harness
     const generation = service.getSessionGeneration()
@@ -793,8 +795,7 @@ describe('the generation hook and the test seams', () => {
 
     const restore = service.getSessionState()
     await until(harness, () => bind.reached, "the restore's chat-store bind")
-    // The token is set and the principal is not yet: the half-state `getCachedUserId` hides.
-    expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: false })
+    expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     expect(service.getCachedUserId()).toBeNull()
     expect(service.getSessionGeneration()).toBe(generation)
     expect(harness.bumpLog).toEqual([])
@@ -1604,6 +1605,17 @@ function signedInWithoutMeId(): EdgeContractRecord {
   })
 }
 
+/** The answer that Desktop installs, with something else in it. */
+function signedInWith(
+  label: string,
+  { token, me }: { token?: string; me?: Record<string, unknown> }
+): EdgeContractRecord {
+  return deriveEdgeRecord(REDEEM_SIGNED_IN, label, () => {
+    const good = signedInRedeemRecord().body as { token: string; me: Record<string, unknown> }
+    return { ...good, token: token ?? good.token, me: { ...good.me, ...me } }
+  })
+}
+
 /** A code link from PR 2's builder, as the Profile UI sends it. */
 function codeLink(state: string, environment: string): string {
   return buildDesktopLoginCodeLink({ state, code: recordedCode(), environment })
@@ -1659,6 +1671,7 @@ const REDEEM_RECORDS: ReadonlyArray<RedeemRecordRow> = [
   }),
   recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem upgrade-required', {
     outcome: 'failed',
+    reason: 'upgrade_required',
   }),
   recordedRedeemRow('POST /api/v1/oidc/desktop-sign-in/redeem issuance-unavailable', {
     outcome: 'failed',
@@ -1674,6 +1687,17 @@ const REDEEM_RECORDS: ReadonlyArray<RedeemRecordRow> = [
     outcome: 'failed',
   }),
   { label: SIGNED_IN_WITHOUT_ME_ID, record: signedInWithoutMeId, end: { outcome: 'failed' } },
+  {
+    label: 'signed-in-as-another-user',
+    record: () => signedInWith('signed-in-as-another-user', { me: { id: sessionUuid('user-z') } }),
+    end: { outcome: 'failed' },
+  },
+  {
+    label: 'signed-in-with-a-token-of-the-old-kind',
+    record: () =>
+      signedInWith('signed-in-with-a-token-of-the-old-kind', { token: oldKindOfToken('user-a') }),
+    end: { outcome: 'failed', reason: 'unsupported_server' },
+  },
 ]
 
 describe('browser sign-in link acceptance, redeem and install', () => {
@@ -1772,9 +1796,9 @@ describe('browser sign-in link acceptance, redeem and install', () => {
 
     const restore = service.getSessionState()
     await until(harness, () => bind.reached, "the restore's chat-store bind")
-    // The restore commit (`restoreSavedSessionOnce`) holds the owner with the session token set
-    // and its generation advance, which follows the chat-store bind, still ahead.
-    expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: false })
+    // The restore commit (`restoreSavedSessionOnce`) holds the owner with its session and
+    // its generation advance, which follow the chat-store bind, still ahead.
+    expect(service.getSessionPresence()).toEqual({ hasToken: false, hasMe: false })
     expect(service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))).toBe(true)
     await harness.drain({ owner: false })
     bind.release()
@@ -1832,6 +1856,22 @@ describe('browser sign-in link acceptance, redeem and install', () => {
         signedIn ? [redeemedSessionToken()] : []
       )
       expect(service.getSessionPresence()).toEqual({ hasToken: signedIn, hasMe: signedIn })
+    }
+  )
+
+  it.each(REDEEM_RECORDS.filter(({ label }) => /^signed-in-/.test(label)).map(r => [r.label, r]))(
+    'leaves the saved session on the disk after %s',
+    async (_label, row) => {
+      const harness = await createBrowserSignInHarness({ linksAvailable: true, keptToken: true })
+      const { service, envs } = harness
+      const saved = new Map(harness.storedSessionTokens())
+      expect(saved.size).toBe(1)
+      harness.routes[REDEEM_ROUTE] = () => edgeResponse((row as RedeemRecordRow).record())
+      const { attemptId, state } = await startAttempt(harness)
+      service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))
+      await harness.drain()
+      expect(endStatesOf(harness, attemptId)).toEqual(['failed'])
+      expect(new Map(harness.storedSessionTokens())).toEqual(saved)
     }
   )
 
@@ -2250,6 +2290,7 @@ describe('browser sign-in link acceptance, redeem and install', () => {
       expect(answer).toStrictEqual({ status: 200, body: record.body })
       expect(seen).toHaveLength(1)
       expect(seen[0]?.['content-type']).toBe('application/json')
+      expect(seen[0]?.['x-evenfire-session-contract']).toBe('v2')
       expect(seen[0]).not.toHaveProperty('origin')
       expect(seen[0]).not.toHaveProperty('sec-fetch-site')
     } finally {

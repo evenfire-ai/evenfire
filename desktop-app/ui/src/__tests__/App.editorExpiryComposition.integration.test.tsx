@@ -12,7 +12,7 @@ import { openPreviewTab } from '@lib/workspaceTabs'
 import { App } from '@/App'
 import { cleanupNativeCommitTestHarness } from '../../../testSupport/appService.nativeCommitTestHarness.js'
 import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
-import { testV1SessionToken } from '../../../testSupport/gfsWatch/sessionTokens.js'
+import { testSessionToken } from '../../../testSupport/sessionTokens.js'
 
 const capture = vi.hoisted(() => ({
   current: null as null | ReturnType<typeof import('@hooks/useAppController').useAppController>,
@@ -45,9 +45,8 @@ it('keeps a close hold through ordinary File View expiry from Main, IPC and prel
   const rightId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
   // Main, its registered IPC handlers, the real preload bridge and GFS producer
   // responses; only the GFS storage rows are controlled.
-  // The 401 below ends a V1 session by itself; a V2 one would be renewed.
   const composition = await createEditorProducerComposition({
-    sessionToken: testV1SessionToken('fixture-token'),
+    sessionToken: testSessionToken('fixture-token'),
     resourceId: leftId,
     name: 'left.md',
     text: 'private-left',
@@ -210,7 +209,9 @@ it('keeps a close hold through ordinary File View expiry from Main, IPC and prel
   )
   await waitFor(() => expect(deliver).toBeTypeOf('function'))
   const fetcher = vi.fn(async (url: string | URL | Request) => {
-    const response = new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })
+    const response = new Response(JSON.stringify({ error: 'desktop_user_retired' }), {
+      status: 403,
+    })
     Object.defineProperty(response, 'url', { value: String(url) })
     return response
   })

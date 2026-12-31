@@ -3,7 +3,7 @@ import { app, shell } from 'electron'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { __setChatStoreBaseDirForTests, unbindChatStore } from '../chatStoreBinding.js'
 import { wireMainWindowRendererReadiness } from '../mainWindowReadiness.js'
@@ -278,7 +278,7 @@ describe('AppService sandbox-ui effective RPC endpoint', () => {
     authMocks.passwordLogin.mockResolvedValue({
       token: testSessionToken('fake-session-token'),
       me: {
-        id: 'user-a',
+        id: sessionUuid('user-a'),
         email: 'user-a@example.test',
         name: 'User A',
         picture: null,
@@ -734,7 +734,7 @@ describe('AppService sandbox-ui embed across a session clear', () => {
     const authClient = (service as unknown as { authClient: Record<string, unknown> }).authClient
     authClient.passwordLogin = vi.fn().mockResolvedValue({
       token: testSessionToken('fake-session-token-b', { userId: 'user-b' }),
-      me: { id: 'user-b', teamId: 'team-b' },
+      me: { id: sessionUuid('user-b'), email: 'user-b@example.test', teamId: 'team-b' },
     })
     await service.passwordLogin('user-b@example.test', 'synthetic-password')
     answerMint(mintOk('first-app'))
@@ -882,7 +882,7 @@ describe('AppService sandbox-ui embed across a login that replaces a live sessio
     const authClient = (service as unknown as { authClient: Record<string, unknown> }).authClient
     authClient.passwordLogin = vi.fn().mockResolvedValue({
       token,
-      me: { id: userId, teamId: `team-${userId}` },
+      me: { id: sessionUuid(userId), email: `${userId}@example.test`, teamId: `team-${userId}` },
     })
     await service.passwordLogin(`${userId}@example.test`, 'synthetic-password')
   }

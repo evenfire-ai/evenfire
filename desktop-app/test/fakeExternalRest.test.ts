@@ -8,6 +8,7 @@ import {
   createFakeExternalRest,
   isApprovalsListing,
 } from '../testSupport/fakeExternalRest.js'
+import { sessionUuid } from '../testSupport/sessionTokens.js'
 import { approvalRequestedEvent, pendingApproval } from '../testSupport/workflowApprovalFixtures.js'
 
 const TEAM = { id: '11111111-1111-4111-8111-111111111111', name: 'home' }
@@ -19,7 +20,7 @@ const APPROVAL = pendingApproval({
 const OTHER_TEAM = { id: '22222222-2222-4222-8222-222222222222', name: 'other' }
 
 const principal = (name: string): FakePrincipal => ({
-  id: `user-${name}`,
+  id: sessionUuid(`user-${name}`),
   email: `${name}@example.test`,
   homeTeam: TEAM,
   teams: [TEAM],
