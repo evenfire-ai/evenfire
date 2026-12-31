@@ -95,7 +95,12 @@ floor_fits() { [ "$(cat "$S/floor")" = "$(sed 's/legacy//' "$S/mode")" ]; }
 case "$command" in
   status) [ ! -e "$S/status-differs" ] && floor_fits || exit 5 ;;
   recover) [ "$(cat "$S/mode")" = canonical ] && : >"$S/shut-out" || exit 1 ;;
-  stop) echo restore >"$S/note"; rm -f "$S/reopened" "$S/stopped-at" "$S"/replicas-* ;;
+  stop)
+    # The real one renews the time only when something still ran, or when there is none.
+    if [ "$(cat "$S/note" 2>/dev/null)" != restore ] || grep -q 1 "$S"/replicas-* 2>/dev/null; then rm -f "$S/stopped-at"; fi
+    echo restore >"$S/note"
+    rm -f "$S/reopened" "$S"/replicas-*
+    ;;
   prepare-reopen) [ -e "$S/note" ] || exit 1; touch "$S/reopened" ;;
   prepare-reactivation) : >"$S/floor" ;;
   start)
@@ -243,6 +248,7 @@ case "$*" in
     [ ! -e "$S/not-ready-${name%% *}" ]
     ;;
   *' scale --replicas=1 deployment/workflow-recipes') echo 1 >"$S/replicas-workflow-recipes" ;;
+  *' patch configmap control-api-owner-command-state '*'"stoppedAt":null'*) rm -f "$S/stopped-at" ;;
   *' patch configmap control-api-owner-command-state '*) touch "$S/stopped-at" ;;
   *' exec -i deployment/control-postgres '*)
     [ "$(cat)" = 'SELECT mode FROM identity_authority' ] && cat "$S/mode"
@@ -682,11 +688,21 @@ done
 # The restore was stopped after the release floor said the old accounts again.
 after_step 5 legacy
 echo restore >"$S/note"
+touch "$S/stopped-at"
 run --from 6
 expect_status 0 'step 6 again after the release floor was changed'
 expect_text "$LOG" 'the release floor says the old accounts already' 'step 6 again after the release floor was changed'
 expect_no_text "$S/calls" start_control_api_by_hand 'step 6 again after the release floor was changed'
 expect_text "$S/calls" 'load_backup before-switch' 'step 6 again after the release floor was changed'
+# Nothing runs any more when a restore is repeated, and then the stop keeps its time. That
+# is from the first try, or set back, and the wait would be over.
+after_step 7 canonical
+echo restore >"$S/note"
+touch "$S/stopped-at"
+printf 'lost_file=file-2\nkept_file=file-1\n' >>"$WORK/state"
+run --from 8
+expect_status 0 'step 8 again after a restore that was not finished'
+expect_text "$LOG" 'goes on with the backup of the first try' 'step 8 again after a restore that was not finished'
 # The script that gives the file system its logins was stopped in the middle.
 for step in 6 8; do
   after_step $((step - 1)) canonical

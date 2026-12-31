@@ -533,9 +533,17 @@ require_file_logins() {
   refuse 'the Secrets of the file system do not say that its logins are ready, or could not be read.'
 }
 
+# A restore that is repeated has stopped everything already, and then the command keeps the
+# time of the stop. That is from the first try, or set back below, and nothing would wait.
+forget_stop_time() {
+  services_are_noted || return 0
+  kc -n control-plane patch configmap "$SERVICES_NOTE" --type merge -p '{"data":{"stoppedAt":null}}'
+}
+
 # The steps 1 to 4 of "Restore for real" in docs/deploy/control-database-backup.md.
 restore() { # <name of the backup>
   BACKUP="$PRIVATE/$1"
+  change forget-stop-time forget_stop_time || refuse 'the time of an earlier stop cannot be removed.'
   check 'the script stops everything that uses the database' owner_ends_with 0 stop
   check 'the database gets an empty volume' change replace-volume replace_volume
   check 'the backup is loaded into it' change load-backup load_backup
