@@ -19,6 +19,7 @@ import {
   SLACK_CHANNEL_TOP_LEVEL_MESSAGE,
   SLACK_DM_THREADED_REPLY,
   TEAMS_CHANNEL_THREAD,
+  TEAMS_CHANNEL_TOP_LEVEL_MESSAGE,
   TEAMS_PERSONAL_CHAT_REPLY,
 } from './fixtures/channelReaderReplyThreadPayloads'
 
@@ -179,6 +180,33 @@ describe('caller context reply thread (X110)', () => {
       providerChannelId: 'personal-conversation-1',
       providerWorkspaceId: 'tenant-1',
       providerThreadId: 'chat-reply-1',
+      communicationChannelRef: 'channels/teams-cc',
+    })
+  })
+
+  it.each([
+    [
+      'a Teams channel post answered at the top level binds no thread',
+      TEAMS_CHANNEL_TOP_LEVEL_MESSAGE,
+      '19:channel-1@thread.tacv2',
+      { serviceUrl: 'https://smba.trafficmanager.net/amer/' },
+    ],
+    [
+      'a Teams channel message inside a thread binds it',
+      TEAMS_CHANNEL_THREAD,
+      '19:channel-1@thread.tacv2;messageid=root-post-1',
+      { providerThreadId: 'root-post-1' },
+    ],
+  ])('%s', async (_label, body, conversationId, rest) => {
+    vi.stubGlobal('fetch', fetchMock)
+    const workflowTrigger = await triggerWorkflowTrigger(await callerContext(asIncoming(body)))
+
+    expect(workflowTrigger.conversationId).toBe(conversationId)
+    expect(workflowTrigger.providerBinding).toEqual({
+      medium: 'teams',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerWorkspaceId: 'tenant-1',
+      ...rest,
       communicationChannelRef: 'channels/teams-cc',
     })
   })

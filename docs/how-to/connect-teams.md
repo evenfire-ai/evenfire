@@ -332,9 +332,10 @@ When the bot cannot find out whether the code was accepted, it says so:
 If the bot cannot recognize or find a link for your account, it tells you that
 it cannot accept messages from that account and points you to **Connect Teams**.
 In a channel or a group chat only you see that notice, in the thread or chat
-where you wrote; in a 1:1 chat it is a normal message. If your account is linked
-but you have no access to the bot in that conversation, the notice says to ask
-your admin for access, and it is private in the same way.
+where you wrote, or at the top level of the channel when the bot answers your
+post there; in a 1:1 chat it is a normal message. If your account is linked but
+you have no access to the bot in that conversation, the notice says to ask your
+admin for access, and it is private in the same way.
 
 When your message addresses the bot (a 1:1 chat, a message that names the bot,
 or a button press), you get up to five of these notices in any 60 minutes in
@@ -401,7 +402,8 @@ the email nor a code links them again until an administrator
 ## Talk to the agent
 
 Message the bot in a 1:1 chat, or mention it in a channel or a group chat. In a
-channel the reply arrives in a thread. Tool progress appears as the agent works, and a failed tool renders as a short sentence rather than a raw
+channel the reply arrives in a thread, unless you change
+[where the bot answers](#where-the-bot-answers). Tool progress appears as the agent works, and a failed tool renders as a short sentence rather than a raw
 error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
 The full error goes to the logs, not to chat.
@@ -454,6 +456,33 @@ quote.
 Replies without a mention, and quotes in a group chat, reach the bot only after
 you add the permissions of the next section. Without them Teams delivers only
 1:1 messages, messages that mention the bot, and button presses.
+
+### Where the bot answers
+
+**Reply location** in the Teams settings of the channel in the Control UI, or
+`spec.teamsSettings.replyInThreads` in the resource, decides where the bot
+answers a new post in a Teams channel. It applies to every Teams channel that is
+connected through the same CommunicationChannel.
+
+| Reply location                   | Answer to a new post                       | Conversation                                                      |
+| -------------------------------- | ------------------------------------------ | ----------------------------------------------------------------- |
+| In threads (`true`, or no value) | In the thread of the post                  | Each thread is its own conversation                               |
+| In the conversation (`false`)    | A new post at the top level of the channel | The new posts of one person in one channel share one conversation |
+
+- A message inside a thread is always answered in that thread, and the thread
+  keeps its own conversation. That includes a reply in the thread of a post the
+  bot wrote.
+- 1:1 chats and group chats are not affected.
+- A change applies to the messages that arrive after it. A run that has already
+  started finishes where it began.
+- With "In the conversation", the messages of one person wait for each other: a
+  new post is handled after the run of that person's earlier post in the channel
+  ends. A post that waits more than 30 minutes, for example behind an approval
+  nobody decides, does not get its answer.
+
+A long answer is sent in several messages, each one after the previous one was
+accepted. If one of them cannot be sent, the ones already sent stay, and the bot
+ends with `⚠️ The rest of this message could not be sent.`
 
 ### Let the bot receive messages that do not mention it
 

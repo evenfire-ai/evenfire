@@ -274,6 +274,7 @@ describe('communication channel edit helpers', () => {
         teamsAppName: '',
         teamsAppId: '',
         teamsTenantId: '',
+        teamsReplyInThreads: true,
         teamsReplyOnlyWhenMentioned: false,
         telegram: [],
         telegramBotHandle: '',
@@ -298,6 +299,30 @@ describe('communication channel edit helpers', () => {
     })
   })
 
+  it.each([
+    [undefined, true],
+    [true, true],
+    [false, false],
+  ])('reads a Teams reply setting of %s as %s and saves it', (stored, value) => {
+    const draft = createCommunicationChannelDraft(
+      channel({
+        spec: {
+          hostRef: 'chatllm',
+          teamsSettings: {
+            appName: 'evenfire',
+            ...(stored === undefined ? {} : { replyInThreads: stored }),
+          },
+        },
+      })
+    )
+
+    expect(draft.teamsReplyInThreads).toBe(value)
+    expect(buildCommunicationChannelSpec(draft, ACCESS).teamsSettings).toEqual({
+      appName: 'evenfire',
+      replyInThreads: value,
+    })
+  })
+
   it('does not save providers that only have default boolean settings', () => {
     const spec = buildCommunicationChannelSpec(
       {
@@ -313,6 +338,7 @@ describe('communication channel edit helpers', () => {
         teamsAppName: '',
         teamsAppId: '',
         teamsTenantId: '',
+        teamsReplyInThreads: true,
         teamsReplyOnlyWhenMentioned: true,
         telegram: [],
         telegramBotHandle: '',

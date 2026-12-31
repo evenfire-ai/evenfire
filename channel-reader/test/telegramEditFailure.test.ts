@@ -477,6 +477,24 @@ describe('telegram runs whose status edits fail', () => {
     expect(textLines(logs, DELIVERED_LOG)).toBe(1)
   })
 
+  it('progress above the limit is still cut to one message', async () => {
+    const run = await telegramRun()
+    run.stream.options.onProgress(
+      Array.from({ length: 200 }, (_, i) => ({
+        ...STEP,
+        toolCallId: `call-${i}`,
+        intentSummary: `step ${i}`,
+      }))
+    )
+    await settle()
+
+    expect(run.bot.api.editMessageText).toHaveBeenCalledTimes(1)
+    const text = String(run.bot.api.editMessageText.mock.calls[0]?.[2])
+    expect(text).toHaveLength(4096)
+    expect(text.endsWith('...')).toBe(true)
+    expect(run.bot.api.sendMessage).toHaveBeenCalledTimes(1)
+  })
+
   /** The read count rises on each of the next `times` poll intervals. */
   async function expectReadsRising(host: { reads: number }, times = 3): Promise<void> {
     for (let i = 0; i < times; i += 1) {

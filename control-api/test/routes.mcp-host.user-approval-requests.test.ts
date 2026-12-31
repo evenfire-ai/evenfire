@@ -3063,7 +3063,7 @@ describe('User Approval Request Routes', () => {
         userId: 'user-1',
         providerChannelId: 'conversation-1',
       })
-      // The stored thread reply choice of an existing entry is kept.
+      // The place of the bot's answers is a setting of the channel, not of the association.
       expect(associationCalls[0]?.[2]).not.toHaveProperty('replyInThreads')
     })
 

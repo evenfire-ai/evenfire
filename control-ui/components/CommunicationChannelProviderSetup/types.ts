@@ -6,6 +6,7 @@ export type ProviderDraft = Pick<
   CommunicationChannelDraftState,
   | 'slackBotHandle'
   | 'slackReplyInThreads'
+  | 'teamsReplyInThreads'
   | 'slackReadableExternalBots'
   | 'teamsAppName'
   | 'teamsAppId'
@@ -40,6 +41,13 @@ export type ProviderPanelProps = {
   provider: CommunicationChannelProvider
   replyInThreads?: boolean
   description?: string
+}
+export type ReplyLocationFieldProps = {
+  disabled: boolean
+  help: string
+  onReplyInThreadsChange: (replyInThreads: boolean) => void
+  provider: 'slack' | 'teams'
+  replyInThreads: boolean
 }
 export type RequestUrlFieldProps = {
   provider: 'Slack' | 'Teams'

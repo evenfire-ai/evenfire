@@ -86,6 +86,55 @@
         }
       },
       "sameSession": true
+    },
+    {
+      "label": "two top-level posts of one Teams sender in a channel answered at the top level",
+      "a": {
+        "sender": "teams-user-1",
+        "channelType": "teams",
+        "channelId": "19:channel-1@thread.tacv2",
+        "providerTarget": {
+          "hostRef": "ns/host-a",
+          "communicationChannelNamespace": "channels",
+          "communicationChannelName": "cc-a"
+        }
+      },
+      "b": {
+        "sender": "teams-user-1",
+        "channelType": "teams",
+        "channelId": "19:channel-1@thread.tacv2",
+        "providerTarget": {
+          "hostRef": "ns/host-a",
+          "communicationChannelNamespace": "channels",
+          "communicationChannelName": "cc-a"
+        }
+      },
+      "sameSession": true
+    },
+    {
+      "label": "same Teams sender, a post answered at the top level of a channel and one in a thread of it",
+      "a": {
+        "sender": "teams-user-1",
+        "channelType": "teams",
+        "channelId": "19:channel-1@thread.tacv2",
+        "providerTarget": {
+          "hostRef": "ns/host-a",
+          "communicationChannelNamespace": "channels",
+          "communicationChannelName": "cc-a"
+        }
+      },
+      "b": {
+        "sender": "teams-user-1",
+        "channelType": "teams",
+        "channelId": "19:channel-1@thread.tacv2;messageid=root-post-1",
+        "threadId": "root-post-1",
+        "providerTarget": {
+          "hostRef": "ns/host-a",
+          "communicationChannelNamespace": "channels",
+          "communicationChannelName": "cc-a"
+        }
+      },
+      "sameSession": false
     }
   ]
 }

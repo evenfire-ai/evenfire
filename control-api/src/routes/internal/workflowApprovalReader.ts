@@ -106,10 +106,11 @@ type CommunicationChannelResource = {
       replyOnlyWhenMentioned?: boolean
       workspaceId?: string
     }
-    teams?: Array<{ channelId?: string; tenantId?: string; replyInThreads?: boolean }>
+    teams?: Array<{ channelId?: string; tenantId?: string }>
     teamsSettings?: {
       appId?: string
       appName?: string
+      replyInThreads?: boolean
       replyOnlyWhenMentioned?: boolean
       tenantId?: string
     }
@@ -407,18 +408,11 @@ function teamsThreadRootId(conversationId: string): string | null {
 }
 
 /**
- * Whether the channel's setting sends replies for `conversationId` to a thread.
- * Same rule as channel-reader: only a group of this channel and tenant with
- * `replyInThreads: false` turns threads off; no matching group means threaded.
+ * Whether a top-level post in a Teams channel is answered in its thread. Same rule
+ * as channel-reader: only `teamsSettings.replyInThreads: false` turns threads off.
  */
-function teamsConversationRepliesInThreads(
-  resolved: ResolvedTeamsTarget,
-  conversationId: string
-): boolean {
-  const group = (resolved.channel.spec?.teams ?? []).find(
-    item => item.channelId === conversationId && item.tenantId === resolved.tenantId
-  )
-  return group?.replyInThreads !== false
+function teamsConversationRepliesInThreads(resolved: ResolvedTeamsTarget): boolean {
+  return resolved.channel.spec?.teamsSettings?.replyInThreads !== false
 }
 
 const log = rootLogger.child({ module: 'workflow-approval-reader-routes' })
@@ -1022,10 +1016,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
    * Posts a new plain-text message for a workflow approval decision notice.
    * `sourceMessageId` is the message the notice answers: the pressed card, or the
    * typed message itself. Inside a thread, where it is not the root of
-   * `threadConversationId`, the notice stays in that thread. Otherwise the
-   * channel's Teams reply-in-threads setting for `conversationId` decides, also
-   * when the field is missing. The activity is built from `text` and `replyToId`
-   * only.
+   * `threadConversationId`, the notice stays in that thread. Otherwise the Teams
+   * reply-in-threads setting of the CommunicationChannel decides, also when
+   * `sourceMessageId` is missing. A `threadConversationId` that names no root is a
+   * chat, which the setting does not affect. The activity is built from `text` and
+   * `replyToId` only.
    */
   router.post(
     '/internal/workflow-approval-reader/teams-targets/:targetId/send-message',
@@ -1067,7 +1062,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           sourceMessageId !== '' && threadRootId !== null && threadRootId !== sourceMessageId
         const threaded =
           replyToId !== '' &&
-          (teamsConversationRepliesInThreads(resolved, conversationId) || insideThread)
+          (threadRootId === null || insideThread || teamsConversationRepliesInThreads(resolved))
         const conversationsRoot = `${serviceBase}/v3/conversations`
         const url = threaded
           ? `${conversationsRoot}/${encodeURIComponent(

@@ -38,6 +38,7 @@ import type {
   CommandBlockProps,
   ProviderDraft,
   ProviderPanelProps,
+  ReplyLocationFieldProps,
   RequestUrlFieldProps,
 } from './types'
 
@@ -433,6 +434,15 @@ export function CommunicationChannelProviderSetup({
               <code>ChannelMessage.Read.Group</code>. Add them only after every Evenfire service is
               upgraded.
             </p>
+            <ReplyLocationField
+              provider="teams"
+              help="In threads: a new message in a channel is answered in its thread, and each thread is its own conversation. In the conversation: the answer is a new message at the top level of the channel, and the top-level messages one person writes there share one conversation. A message inside a thread is always answered in that thread. Chats are not affected."
+              disabled={saving}
+              replyInThreads={draft.teamsReplyInThreads}
+              onReplyInThreadsChange={teamsReplyInThreads =>
+                setDraft(current => ({ ...current, teamsReplyInThreads }))
+              }
+            />
             <Field
               description={`Display name for the bot, up to ${TEAMS_APP_NAME_MAX_LENGTH} characters. Spaces and capitals are fine.`}
               htmlFor="teams-app-name"
@@ -652,43 +662,57 @@ function ProviderPanel({
             mention the app. Approval commands need a mention of the app in every thread. A
             one-to-one direct message needs no mention.
           </p>
-          <Field
-            htmlFor="slack-reply-location"
-            label={
-              <>
-                Reply location{' '}
-                <span
-                  className="cu-help-tooltip"
-                  tabIndex={0}
-                  aria-label="When enabled, app responses are posted in a Slack thread and follow-up messages in that thread continue there. New top-level messages start a new thread."
-                  data-tooltip="When enabled, app responses are posted in a Slack thread and follow-up messages in that thread continue there. New top-level messages start a new thread."
-                >
-                  ?
-                </span>
-              </>
-            }
-          >
-            <SelectionDropdown
-              id="slack-reply-location"
-              ariaLabel="Slack reply location"
-              multiple={false}
-              searchable={false}
-              disabled={disabled}
-              placeholder="Select reply location"
-              value={[replyInThreads ? 'threads' : 'conversation']}
-              options={[
-                { value: 'threads', label: 'In threads' },
-                { value: 'conversation', label: 'In the conversation' },
-              ]}
-              onChange={next => {
-                if (next[0]) onReplyInThreadsChange?.(next[0] === 'threads')
-              }}
-            />
-          </Field>
+          <ReplyLocationField
+            provider="slack"
+            help="When enabled, app responses are posted in a Slack thread and follow-up messages in that thread continue there. New top-level messages start a new thread."
+            disabled={disabled}
+            replyInThreads={replyInThreads === true}
+            onReplyInThreadsChange={checked => onReplyInThreadsChange?.(checked)}
+          />
         </>
       ) : null}
       {children}
     </section>
+  )
+}
+
+function ReplyLocationField({
+  disabled,
+  help,
+  onReplyInThreadsChange,
+  provider,
+  replyInThreads,
+}: ReplyLocationFieldProps) {
+  const id = `${provider}-reply-location`
+  return (
+    <Field
+      htmlFor={id}
+      label={
+        <>
+          Reply location{' '}
+          <span className="cu-help-tooltip" tabIndex={0} aria-label={help} data-tooltip={help}>
+            ?
+          </span>
+        </>
+      }
+    >
+      <SelectionDropdown
+        id={id}
+        ariaLabel={`${provider === 'slack' ? 'Slack' : 'Teams'} reply location`}
+        multiple={false}
+        searchable={false}
+        disabled={disabled}
+        placeholder="Select reply location"
+        value={[replyInThreads ? 'threads' : 'conversation']}
+        options={[
+          { value: 'threads', label: 'In threads' },
+          { value: 'conversation', label: 'In the conversation' },
+        ]}
+        onChange={next => {
+          if (next[0]) onReplyInThreadsChange(next[0] === 'threads')
+        }}
+      />
+    </Field>
   )
 }
 

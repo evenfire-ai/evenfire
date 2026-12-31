@@ -11,6 +11,7 @@ import {
   SendMessageOptions,
 } from '../types'
 import { readBoundedResponseBytes } from './downloadStream'
+import { sendPieces, splitMarkdownMessage } from './textPieces'
 
 type BotToken = {
   accessToken: string
@@ -142,6 +143,13 @@ export type TeamsFileUploadInfo = {
   name?: string
   fileType?: string
 }
+
+/**
+ * The longest text this adapter puts in one message, in UTF-16 code units. Microsoft
+ * asks to keep a message within 80 KB and does not say whether it counts UTF-16 or
+ * UTF-8 bytes: this many units are 52,000 bytes in UTF-16 and at most 78,000 in UTF-8.
+ */
+export const TEAMS_MAX_TEXT_LENGTH = 26_000
 
 const BOT_CONNECTOR_SCOPE = 'https://api.botframework.com/.default'
 const MICROSOFT_REQUEST_TIMEOUT_MS = 15_000
@@ -513,6 +521,11 @@ export class TeamsAdapter implements ChannelAdapter {
     )
   }
 
+  fitsOneMessage(content: string): boolean {
+    return content.length <= TEAMS_MAX_TEXT_LENGTH
+  }
+
+  /** A text longer than TEAMS_MAX_TEXT_LENGTH goes out in pieces. A card is never split. */
   async sendMessage(
     channelId: string,
     content: string,
@@ -525,20 +538,21 @@ export class TeamsAdapter implements ChannelAdapter {
     const postedIds: Array<string | undefined> = []
     // Without a text or a card the attachments are the message: no blank one goes before them.
     if (content || card || documents.length === 0) {
-      const activity: Record<string, unknown> = card
-        ? {
-            type: 'message',
-            summary: content,
-            attachments: [card],
-          }
-        : {
-            type: 'message',
-            text: content || ' ',
-          }
-      if (replyToMessageId) {
-        activity.replyToId = replyToMessageId
-      }
-      postedIds.push(await this.postActivity(channelId, activity, replyToMessageId))
+      const post = (activity: Record<string, unknown>): Promise<string | undefined> =>
+        this.postActivity(
+          channelId,
+          { ...activity, ...(replyToMessageId ? { replyToId: replyToMessageId } : {}) },
+          replyToMessageId
+        )
+      postedIds.push(
+        card
+          ? await post({ type: 'message', summary: content, attachments: [card] })
+          : await sendPieces({
+              channelType: 'teams',
+              pieces: splitMarkdownMessage(content || ' ', TEAMS_MAX_TEXT_LENGTH),
+              post: text => post({ type: 'message', text }),
+            })
+      )
     }
 
     let unsupported = 0

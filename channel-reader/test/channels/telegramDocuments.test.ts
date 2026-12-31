@@ -84,14 +84,16 @@ describe('TelegramAdapter workflow documents', () => {
     expect(bot.api.sendMessage).toHaveBeenCalledWith(
       '111222',
       'Workflow result is ready',
-      expect.objectContaining({ reply_to_message_id: 42 })
+      expect.objectContaining({
+        reply_parameters: { message_id: 42, allow_sending_without_reply: true },
+      })
     )
     expect(bot.api.sendDocument).toHaveBeenCalledTimes(1)
     const [, inputFile, options] = bot.api.sendDocument.mock.calls[0]
     expect(inputFile).toMatchObject({ filename: 'due-diligence.pdf' })
     expect(options).toMatchObject({
       caption: 'due-diligence.pdf (19 bytes)',
-      reply_to_message_id: 42,
+      reply_parameters: { message_id: 42, allow_sending_without_reply: true },
     })
   })
 

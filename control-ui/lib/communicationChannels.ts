@@ -73,6 +73,8 @@ export type CommunicationChannelItem = {
       appId?: string
       tenantId?: string
       replyOnlyWhenMentioned?: boolean
+      /** Missing means true. */
+      replyInThreads?: boolean
     }
   }
 }

@@ -24,7 +24,7 @@ import {
   TelegramProviderChatType,
 } from '../types'
 import { readBoundedResponseBytes } from './downloadStream'
-import { sendTelegramMessage } from './telegramDelivery'
+import { TELEGRAM_MAX_LENGTH, sendTelegramMessage } from './telegramDelivery'
 import { buildTelegramOperationalMessage } from './telegramOperationalMessage'
 import { withTelegramBotIdentity } from './telegramProviderTarget'
 import {
@@ -37,7 +37,6 @@ import {
   telegramStartFailureMessage,
 } from './telegramVerification'
 
-const TELEGRAM_MAX_LENGTH = 4096
 const TELEGRAM_CALLBACK_DEBOUNCE_MS = 2_000
 const TELEGRAM_DEFAULT_API_ROOT = 'https://api.telegram.org'
 const TELEGRAM_GET_FILE_MAX_BYTES = 20 * 1024 * 1024 // 20 MiB Telegram Bot API limit
@@ -1303,6 +1302,10 @@ export class TelegramAdapter implements ChannelAdapter {
         retryable: true,
       }
     }
+  }
+
+  fitsOneMessage(content: string): boolean {
+    return content.length <= TELEGRAM_MAX_LENGTH
   }
 
   async sendMessage(

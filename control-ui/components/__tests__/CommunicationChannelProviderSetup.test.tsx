@@ -55,6 +55,7 @@ const BASE_DRAFT: ProviderDraft = {
   teamsAppName: '',
   teamsAppId: '',
   teamsTenantId: '',
+  teamsReplyInThreads: true,
   telegramBotHandle: '@support_bot',
   telegramReplyOnlyWhenMentioned: true,
 }
@@ -62,9 +63,11 @@ const BASE_DRAFT: ProviderDraft = {
 function Harness({
   provider,
   initialDraft,
+  saving = false,
 }: {
   provider: CommunicationChannelProvider
   initialDraft: ProviderDraft
+  saving?: boolean
 }) {
   const [draft, setDraft] = useState(initialDraft)
   return (
@@ -74,16 +77,20 @@ function Harness({
       draft={draft}
       onChange={setDraft}
       onProviderChange={() => undefined}
-      saving={false}
+      saving={saving}
       credentials={null}
     />
   )
 }
 
-function renderSetup(provider: CommunicationChannelProvider, initialDraft: ProviderDraft) {
-  render(
+function renderSetup(
+  provider: CommunicationChannelProvider,
+  initialDraft: ProviderDraft,
+  saving = false
+) {
+  return render(
     <ToastProvider>
-      <Harness provider={provider} initialDraft={initialDraft} />
+      <Harness provider={provider} initialDraft={initialDraft} saving={saving} />
     </ToastProvider>
   )
 }
@@ -138,6 +145,18 @@ describe('CommunicationChannelProviderSetup Slack mention rule', () => {
 
     const rule = screen.getByTestId('teams-mention-rule')
     expect(rule).toHaveTextContent(TEAMS_MENTION_RULE_CLAUSES.join(' '))
+  })
+
+  it.each([
+    ['slack', 'Slack reply location'],
+    ['teams', 'Teams reply location'],
+  ] as const)('locks the %s reply location while a save is in flight', (provider, name) => {
+    const { unmount } = renderSetup(provider, BASE_DRAFT)
+    expect(screen.getByRole('button', { name })).toBeEnabled()
+    unmount()
+
+    renderSetup(provider, BASE_DRAFT, true)
+    expect(screen.getByRole('button', { name })).toBeDisabled()
   })
 
   it('offers no reply behavior for Teams', () => {

@@ -408,7 +408,7 @@ interface ChannelAdapter {
 
 | Adapter      | Library               | Connect                                       | Fetch Strategy                                                                         | Send Strategy                                               |
 | ------------ | --------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| **Telegram** | grammY                | Bot polling via `bot.start()`                 | Buffer incoming messages in `pendingMessages[]`, drain on fetch                        | `bot.api.sendMessage()` with optional `reply_to_message_id` |
+| **Telegram** | grammY                | Bot polling via `bot.start()`                 | Buffer incoming messages in `pendingMessages[]`, drain on fetch                        | `bot.api.sendMessage()` with optional `reply_parameters` |
 | **Email**    | ImapFlow + Nodemailer | IMAP connection (port 993) + SMTP transporter | Lock mailbox, search `unseen`, fetch envelope+source, parse text body                  | `transporter.sendMail()` with threading references          |
 | **Slack**    | @slack/web-api        | `auth.test()` to verify token                 | None: `fetchMessages` returns `[]`; messages arrive through `handleSlackHandoff`       | `chat.postMessage()` with optional `thread_ts`              |
 
