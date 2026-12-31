@@ -20,10 +20,13 @@ OWNER_SCRIPT="$REPO_ROOT/$MIGRATION_FILE"
 # What the owner command leaves in the cluster while it works.
 OWNER_POD=control-api-owner-command
 SERVICES_NOTE=control-api-owner-command-state
-# The texts of the switch that this script reads, to know where it is. It reads one more,
-# in start_service_before_last_answer.
+# What this script looks for in the output of the owner command, to know where it is and
+# why it refused. The test of this script fails when the command says it in other words.
 STEP_LINE='s/^\[owner-command\] Step \([0-9][0-9]*\) of .*/\1/p'
 LAST_QUESTION='type the name of the context'
+TOO_EARLY='it is too early.'
+NO_ADMINISTRATOR='with these services no administrator could sign in.'
+RECIPES_CAME_BACK='workflow-recipes has [1-9][0-9]* replicas'
 # After a long stop the command shows this one with its context, to be run by a person.
 DELETE_RECIPE_HOSTS='-n sandbox-recipes delete pod -l clerum.io/component=workflow-mcp-host'
 WORKFLOW=unified-identity-cutover
@@ -579,10 +582,12 @@ print((now - datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"))')\"}}"
 }
 
 nothing_was_started() { replicas_are control-plane control-api 0 && replicas_are gfs gfsc-writer 0; }
-start_is_refused() { owner_ends_with "$1" start && nothing_was_started; }
+start_is_refused() { # <exit code> <reason>
+  owner_ends_with "$1" start && grep -F -- "$2" "$LAST_OUTPUT" >/dev/null && nothing_was_started
+}
 
 wait_time_is_kept() {
-  check 'the services do not start while access from before the restore can still be valid' start_is_refused 1
+  check 'the services do not start while access from before the restore can still be valid' start_is_refused 1 "$TOO_EARLY"
   change pretend-time pretend_that_time_has_passed || refuse 'the time of the stop cannot be changed.'
 }
 
@@ -785,7 +790,7 @@ step_6() {
     check 'it lets no administrator in, because the release floor says unified accounts' wait_for 300 administration_is_closed
     check 'the script stops it again' owner_ends_with 0 stop
     reopen
-    check 'the services do not start while the release floor and the database differ' start_is_refused 5
+    check 'the services do not start while the release floor and the database differ' start_is_refused 5 "$NO_ADMINISTRATOR"
   fi
   check 'the script takes back what the release floor says' owner_ends_with 0 prepare-reactivation
   check 'the database and the release floor say the old accounts' installation_has legacy
@@ -814,7 +819,7 @@ start_service_before_last_answer() {
   change disturb kc -n control-plane scale --replicas=1 deployment/workflow-recipes || return 1
   give_last_answer && apart_ends_with 1500 1 || return 1
   # Every reason to give up has this exit code. So this looks for the one that is named.
-  sed -n "/$LAST_QUESTION/,\$p" "$APART_LOG" | grep -E 'workflow-recipes has [1-9][0-9]* replicas' >/dev/null
+  sed -n "/$LAST_QUESTION/,\$p" "$APART_LOG" | grep -E "$RECIPES_CAME_BACK" >/dev/null
 }
 # The second one while the switch is written, where it must not count, and once more
 # when the services start.

@@ -116,9 +116,12 @@ case "$command" in
       exit 0
     fi
     [ -e "$S/reopened" ] || exit 1
-    [ -e "$S/stopped-at" ] || [ -e "$S/does-not-wait" ] || exit 1
+    if [ ! -e "$S/stopped-at" ] && [ ! -e "$S/does-not-wait" ]; then
+      [ -e "$S/fails-otherwise" ] || note 'ERROR: it is too early. control-api may start later. Nothing was started.'
+      exit 1
+    fi
     asks yes 'Are the ways in closed?' || exit 1
-    floor_fits || exit 5
+    floor_fits || { note 'ERROR: nothing was started: with these services no administrator could sign in.'; exit 5; }
     echo 1 >"$S/replicas-gfsc-writer"
     asks yes 'Is step 6 done?' && asks yes 'Can you sign in?' || exit 1
     starts_services
@@ -686,6 +689,7 @@ fails 5 canonical is_refused 'the migration script refuses the old release'
 fails 5 canonical +old-administrators-work 'it lets no old administrator in'
 fails 6 canonical administration_is_closed 'it lets no administrator in'
 fails 6 canonical +does-not-wait 'the services do not start while access from before the restore'
+fails 6 canonical +fails-otherwise 'the services do not start while access from before the restore'
 fails 6 canonical give_file_logins_back 'the services start again'
 fails 7 legacy +does-not-look-again 'the same command goes on, and refuses to switch'
 fails 7 legacy +evidence-is-old 'the same command goes on, and refuses to switch'
@@ -792,6 +796,27 @@ expect_text "$TMP/out" 'ran with another commit' 'going on with another product'
 git_repo reset -q --hard "$before"
 pass 'a run goes on from the step that stopped, also with a repaired rehearsal'
 
+# ── The words of the owner command ──────────────────────────────────────────
+
+# What the rehearsal looks for in the output of the owner command is what that says.
+owner_text() { # <variable of the rehearsal>
+  (source "$REPO/scripts/e2e/unified-identity-cutover.sh" && printf '%s' "${!1}")
+}
+for name in LAST_QUESTION DELETE_RECIPE_HOSTS TOO_EARLY NO_ADMINISTRATOR; do
+  text="$(owner_text "$name")" && [ -n "$text" ] || fail "the rehearsal has no $name"
+  grep -qF -- "$text" "$ROOT"/deploy/scripts/lib/control-api-owner-*.sh "$ROOT/deploy/scripts/run-control-api-owner-command.sh" ||
+    fail "the owner command does not say $name any more: $text"
+done
+(
+  source "$ROOT/deploy/scripts/lib/control-api-owner-services.sh"
+  services_counts() { printf 'control-plane/control-api=0\ncontrol-plane/workflow-recipes=1\n'; }
+  services_running() { :; }
+  services_came_back any
+) >"$TMP/came-back" || fail 'the owner command cannot say what came back'
+grep -qE -- "$(owner_text RECIPES_CAME_BACK)" "$TMP/came-back" ||
+  fail 'the owner command names a service that came back in other words'
+pass 'the rehearsal knows the words of the owner command'
+
 # ── Stopping the rehearsal ──────────────────────────────────────────────────
 
 # The signal comes from the stand-in, so that it comes at a certain time.
@@ -866,6 +891,7 @@ browser_signs_in control-ui chromium
 browser_signs_in profile-ui chromium
 restart_every_pod
 administration_is_closed
+start_is_refused 1 early
 start_control_api_by_hand
 run_control_api_of clerum/control-api:test
 no_old_administrator
