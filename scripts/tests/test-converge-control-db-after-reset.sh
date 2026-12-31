@@ -16,6 +16,10 @@ case "$*" in
     [ -s "$FAKE_STATE" ] && cut -d'|' -f1 "$FAKE_STATE"
     ;;
   *'get configmap control-db-reset-state'*) [ -s "$FAKE_STATE" ] && cat "$FAKE_STATE" ;;
+  *'get configmap control-api-release-floor --ignore-not-found -o jsonpath={.data.deploymentId}')
+    [ "${FAIL_FLOOR:-false}" != true ] || exit 1
+    printf '%s' "${FAKE_DEPLOYMENT:-}"
+    ;;
   *'get pvc control-postgres-data'*) printf '%s' "${FAKE_PVC_UID:-replacement-uid}" ;;
   *'patch configmap control-db-reset-state'*)
     [ "${FAIL_CAS:-false}" != true ] || exit 1
@@ -72,6 +76,7 @@ printf 'bash %s\n' "$*" >>"$FAKE_LOG"
 case "$*" in
   *sync-auth-key.sh*) [ "${FAIL_AUTH_SYNC:-false}" != true ] ;;
   *reconcile-gfs-deploy-credentials.sh*) [ "${FAIL_RECONCILE:-false}" != true ] ;;
+  *check-control-api-release-floor.sh*) [ "${FAIL_RECEIPT:-false}" != true ] ;;
   *scripts/minikube/verify-gfs.sh*) [ "${FAIL_VERIFY:-false}" != true ] ;;
   *) exit 0 ;;
 esac
@@ -223,5 +228,50 @@ if run_converge env FAKE_PVC_UID=substituted-uid >/dev/null 2>&1; then
 fi
 grep -q 'scale deployment/workflow-recipes deployment/trace-maintenance-worker --replicas=0' "$LOG" \
   || { printf 'FAIL: UID ambiguity did not keep DB workers fail-closed\n' >&2; exit 1; }
+
+# The release floor outlives the database. When it names a deployment with unified
+# accounts, the new database gets them again, with the same id. The receipt of the first
+# setup belonged to the old database: with it the migration takes the new one for a lost
+# one, and refuses it.
+deployment=''
+converge_unified() { : >"$LOG"; run_converge env FAKE_DEPLOYMENT="$deployment" "$@" >"$TMP/unified.out" 2>&1; }
+line_of() { grep -n -- "$1" "$LOG" | head -1 | cut -d: -f1; }
+
+init_state
+converge_unified || { printf 'FAIL: a reset without unified accounts failed\n' >&2; exit 1; }
+grep -q 'run-control-api-db-migration.sh --overlay fake-overlay --job-name control-api-db-migrate-reset$' "$LOG" \
+  || { printf 'FAIL: a reset without unified accounts migrated with other options\n' >&2; exit 1; }
+! grep -q 'check-control-api-release-floor.sh' "$LOG" \
+  || { printf 'FAIL: a reset without unified accounts changed the release floor\n' >&2; exit 1; }
+
+deployment=fixture-1
+init_state
+converge_unified || { cat "$TMP/unified.out" >&2; printf 'FAIL: a reset with unified accounts failed\n' >&2; exit 1; }
+grep -q 'run-control-api-db-migration.sh .*--fresh-install fixture-1$' "$LOG" \
+  || { printf 'FAIL: the new database does not get the unified accounts of the deployment\n' >&2; exit 1; }
+receipt="$(line_of 'check-control-api-release-floor.sh --context test-context --namespace control-plane --identity-keys remove-receipt --deployment fixture-1$')"
+bound="$(line_of 'patch configmap control-db-reset-state')"
+migration="$(line_of 'run-control-api-db-migration.sh')"
+[[ -n "$receipt" && "$receipt" -lt "$bound" && "$bound" -lt "$migration" ]] \
+  || { printf 'FAIL: the receipt of the old database is not removed before the new one is bound\n' >&2; exit 1; }
+
+# The replacement may have a first setup of its own by now, so its receipt stays.
+init_state replacement-bound replacement-uid
+converge_unified || { printf 'FAIL: a retry with unified accounts failed\n' >&2; exit 1; }
+grep -q 'run-control-api-db-migration.sh .*--fresh-install fixture-1$' "$LOG" \
+  || { printf 'FAIL: the retry does not name the deployment\n' >&2; exit 1; }
+! grep -q 'check-control-api-release-floor.sh' "$LOG" \
+  || { printf 'FAIL: the retry removed a receipt\n' >&2; exit 1; }
+
+for failure in FAIL_RECEIPT FAIL_FLOOR; do
+  init_state
+  if converge_unified "$failure=true"; then
+    printf 'FAIL: %s was reported as success\n' "$failure" >&2; exit 1
+  fi
+  ! grep -q 'run-control-api-db-migration.sh' "$LOG" \
+    || { printf 'FAIL: %s did not stop the migration\n' "$failure" >&2; exit 1; }
+  grep -q '|original-deleted|' "$TMP/state" \
+    || { printf 'FAIL: after %s a retry would not start again\n' "$failure" >&2; exit 1; }
+done
 
 printf 'PASS: post-reset convergence isolates DB-dependent controllers and preserves replica counts\n'

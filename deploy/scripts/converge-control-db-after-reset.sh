@@ -169,10 +169,26 @@ trap fail_closed EXIT
 read_reset_state || fail "reset recovery state is missing"
 observed_uid="$(current_pvc_uid)" || fail "cannot inspect replacement PVC"
 [ -n "$observed_uid" ] || fail "replacement PVC is missing"
+
+# The release floor outlives the database. When it names a deployment with unified
+# accounts, the new database gets them again, with the same id. Without the id the
+# migration refuses, because an empty database looks like a lost one to it.
+DEPLOYMENT="$(kc -n "$NAMESPACE" get configmap control-api-release-floor --ignore-not-found \
+  -o 'jsonpath={.data.deploymentId}')" || fail "cannot read the release floor"
+MIGRATION_ARGS=(--overlay "$OVERLAY" --job-name "$JOB_NAME")
+[ -z "$DEPLOYMENT" ] || MIGRATION_ARGS+=(--fresh-install "$DEPLOYMENT")
+
 case "$STATE_PHASE" in
   original-deleted)
     [ "$ORIGINAL_PVC_UID" = none ] || [ "$observed_uid" != "$ORIGINAL_PVC_UID" ] \
       || fail "authorized original PVC still occupies the claim name"
+    # The receipt of the first setup belonged to the old database. This comes before the
+    # replacement is bound, because a bound one may have a first setup of its own.
+    if [ -n "$DEPLOYMENT" ]; then
+      bash "$ROOT/deploy/scripts/check-control-api-release-floor.sh" --context "$CONTEXT" \
+        --namespace "$NAMESPACE" --identity-keys remove-receipt --deployment "$DEPLOYMENT" >&2 \
+        || fail "cannot remove the receipt of the old database from the release floor"
+    fi
     cas_phase original-deleted replacement-bound unbound "$observed_uid"
     ;;
   replacement-bound|converged)
@@ -246,8 +262,7 @@ fi
 
 env CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
   CONTROL_API_IMAGE_LABEL_SOURCE="${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" \
-  bash "$ROOT/deploy/scripts/run-control-api-db-migration.sh" \
-  --overlay "$OVERLAY" --job-name "$JOB_NAME"
+  bash "$ROOT/deploy/scripts/run-control-api-db-migration.sh" "${MIGRATION_ARGS[@]}"
 env CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
   bash "$ROOT/deploy/scripts/provision-control-api-runtime-roles.sh"
 
