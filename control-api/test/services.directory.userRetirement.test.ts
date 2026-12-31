@@ -187,8 +187,10 @@ describe('retireDesktopUser', () => {
     ])
 
     const db = expect.objectContaining({ query: mocks.txQuery })
-    expect(mocks.lockMemberAccessWriters).toHaveBeenCalledWith(db, USER_ID)
-    expect(mocks.endMemberRequestsInTransaction).toHaveBeenCalledWith(db, USER_ID)
+    // The client for the locks runs its statements in the same transaction.
+    const locks = expect.objectContaining({ query: expect.any(Function) })
+    expect(mocks.lockMemberAccessWriters).toHaveBeenCalledWith(locks, USER_ID)
+    expect(mocks.endMemberRequestsInTransaction).toHaveBeenCalledWith(locks, USER_ID)
     expect(mocks.endMemberGrantsInTransaction).toHaveBeenCalledWith(db, {
       userId: USER_ID,
       actor: { kind: 'control_admin', controlAdminId: ADMIN_ID },
@@ -198,7 +200,7 @@ describe('retireDesktopUser', () => {
     expect(mocks.revokeAllUserSessions).toHaveBeenCalledWith(
       USER_ID,
       'member_removed',
-      db,
+      locks,
       undefined,
       2
     )
@@ -215,6 +217,16 @@ describe('retireDesktopUser', () => {
       orderOf(mocks.revokeAllUserSessions),
       orderOf(mocks.txQuery, 9), // the completion
     ])
+    const statements = mocks.txQuery.mock.calls.length
+    for (const client of [
+      mocks.lockMemberAccessWriters.mock.calls[0]![0],
+      mocks.endMemberRequestsInTransaction.mock.calls[0]![0],
+      mocks.revokeAllUserSessions.mock.calls[0]![2],
+    ] as DbClient[]) {
+      await client.query('SELECT $1', ['fixture'])
+      expect(mocks.txQuery).toHaveBeenLastCalledWith('SELECT $1', ['fixture'])
+    }
+    expect(mocks.txQuery).toHaveBeenCalledTimes(statements + 3)
     expect(String(mocks.txQuery.mock.calls[9]?.[0])).toContain("outcome = 'retired'")
     expect(mocks.endAcceptedInvitationsInTransaction).not.toHaveBeenCalled()
   })

@@ -8,6 +8,7 @@ import {
   invitationForTeamsResponse,
 } from './directory/invitationStore.js'
 import { lockMemberAccessWriters } from './directory/memberAccessEnd.js'
+import { REPLACED_ADMIN_BUSY, removalError, removalLocks } from './directory/memberRemovalBusy.js'
 import { retireDesktopUserInTransaction } from './directory/users.js'
 import { gfsDesktopOperatorLinkService } from './gfsDesktopOperatorLinkService.js'
 import { currentAdministrativeRequestContext } from './tracing/adminOperationContext.js'
@@ -1071,15 +1072,20 @@ export async function completeControlAdminInvitation(input: {
 > {
   const email = normalizeEmail(input.email)
   const username = input.username.trim()
+  let replacesInviter = false
   return withTransaction(async db => {
     const invitation = await getPendingControlAdminInvitation(db, input.invitationId, email)
     if (!invitation) return { error: 'not_found' as const }
+    replacesInviter = invitation.replaceInviter
+    // A hand-over removes the inviter's member account, so its locks are those
+    // of a removal.
+    const locks = replacesInviter ? removalLocks(db) : db
 
     // Retirement locks the inviter before revoking their pending invitations.
     // Taking that same lock before the invitation serializes redemption against
     // retirement and keeps the lock order consistent for replacement handovers.
     if (invitation.invitedByAdminId) {
-      const inviterResult = await db.query(
+      const inviterResult = await locks.query(
         `SELECT status FROM control_admin_users WHERE id = $1::uuid FOR UPDATE`,
         [invitation.invitedByAdminId]
       )
@@ -1094,7 +1100,7 @@ export async function completeControlAdminInvitation(input: {
     // does not lock, and the accept UPDATE below has no status guard, so a revoke
     // that commits meanwhile (DELETE route, MCC resend/cancel, or a replace-inviter
     // acceptance revoking this inviter's other invitations) must win here.
-    const lockedInvitation = await db.query(
+    const lockedInvitation = await locks.query(
       `SELECT id
          FROM control_admin_invitations
         WHERE id = $1
@@ -1151,7 +1157,7 @@ export async function completeControlAdminInvitation(input: {
   }).catch((error: unknown) => {
     // Rolls back the new admin and the accepted invitation; nothing is retired.
     if (error instanceof ReplaceInviterRefused) return { error: error.reason }
-    throw error
+    throw replacesInviter ? removalError(error, REPLACED_ADMIN_BUSY) : error
   })
 }
 
@@ -1232,7 +1238,8 @@ async function replaceInviterInTransaction(
   db: DbClient,
   input: { invitationId: string; inviterAdminId: string; newAdmin: AdminUserRecord }
 ): Promise<ReplaceInviterRefusal | null> {
-  const inviterResult = await db.query(
+  const locks = removalLocks(db)
+  const inviterResult = await locks.query(
     `SELECT id::text AS id, email, status
        FROM control_admin_users
       WHERE id = $1
@@ -1258,8 +1265,8 @@ async function replaceInviterInTransaction(
   // Found once without a lock, for the locks that the retirement below needs
   // before the desktop user's row, and then again with it.
   const unlocked = await findInviterDesktopUser(db, inviter, { lock: false })
-  if (unlocked) await lockMemberAccessWriters(db, unlocked.id)
-  const inviterDesktop = await findInviterDesktopUser(db, inviter, { lock: true })
+  if (unlocked) await lockMemberAccessWriters(locks, unlocked.id)
+  const inviterDesktop = await findInviterDesktopUser(locks, inviter, { lock: true })
   const inviterDesktopUserId = inviterDesktop?.id ?? null
   const inviterDesktopEmail = inviterDesktop?.email ?? null
   // completeControlAdminInvitation always inserts the normalized invitation email.
@@ -1313,7 +1320,7 @@ async function replaceInviterInTransaction(
     if (hasRoles && !hasReceiver) return 'replace_inviter_receiver_missing'
 
     // (1a) The invitee already has a desktop user: raise its memberships.
-    await db.query(
+    await locks.query(
       `INSERT INTO team_members(team_id, user_id, role, status)
        SELECT source.team_id, target.id, source.role, 'active'
          FROM team_members source
@@ -1342,7 +1349,7 @@ async function replaceInviterInTransaction(
     // desktop user already holds, which acceptance would otherwise overwrite.
     // Materialize a legacy single-team invitation first so adding rows cannot
     // hide its fallback team (loadInvitationTeams, membership.ts:242-267).
-    await db.query(
+    await locks.query(
       `INSERT INTO invitation_teams(invitation_id, team_id, role)
        SELECT i.id, i.team_id, i.role
          FROM invitations i
@@ -1353,7 +1360,7 @@ async function replaceInviterInTransaction(
        ON CONFLICT (invitation_id, team_id) DO NOTHING`,
       [newAdminEmail]
     )
-    await db.query(
+    await locks.query(
       `INSERT INTO invitation_teams(invitation_id, team_id, role)
        SELECT i.id, source.team_id,
               CASE

@@ -634,8 +634,12 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
       const removing = start(removeTarget())
       const removalPid = (await blockedBy(savePid)).pid
       const outcomeOfRemoval = removing.then(
-        result => ({ result, code: undefined }),
-        (error: { code?: unknown }) => ({ result: undefined, code: error.code })
+        result => ({ result, code: undefined, sqlState: undefined }),
+        (error: { code?: unknown; cause?: { code?: unknown } }) => ({
+          result: undefined,
+          code: error.code,
+          sqlState: error.cause?.code,
+        })
       )
       return {
         manager: manager!,
@@ -684,7 +688,10 @@ describeRealPostgres('channel saves, grants, revokes and removals that overlap',
       const opened = await finish(crossed.opening)
       const removed = await finish(crossed.outcomeOfRemoval)
       const saveLost = opened.status === 500
-      expect([...errorCodes, removed.code].filter(code => code !== undefined)).toEqual(['40P01'])
+      expect([...errorCodes, removed.sqlState].filter(code => code !== undefined)).toEqual([
+        '40P01',
+      ])
+      expect(removed.code).toBe(saveLost ? undefined : 'removal_busy')
       expect(storedMode()).toBe(saveLost ? 'members' : 'workspace')
       const { rows } = await observer.query(`SELECT 1 FROM users WHERE id = $1`, [crossed.target])
       expect(rows).toHaveLength(saveLost ? 0 : 1)

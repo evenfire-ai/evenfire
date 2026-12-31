@@ -25,6 +25,7 @@ import {
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
 import { lockMemberAccessWriters } from './memberAccessEnd.js'
+import { removalError, removalLocks } from './memberRemovalBusy.js'
 import type { OpenChannelAgents, OpenChannelAgentsInput } from './newUserChannelGrants.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
@@ -1560,8 +1561,9 @@ export async function deleteManagedUserForUser(
         .filter(id => USER_LOCK_UUID_PATTERN.test(id))
         .map(id => id.toLowerCase())
       const targetId = normalizedTargetUserId.toLowerCase()
-      if (principalIds.includes(targetId)) await lockMemberAccessWriters(db, targetId)
-      await db.query(
+      const locks = removalLocks(db)
+      if (principalIds.includes(targetId)) await lockMemberAccessWriters(locks, targetId)
+      await locks.query(
         `SELECT id
            FROM users
           WHERE id = ANY($1::uuid[])
@@ -1632,7 +1634,7 @@ export async function deleteManagedUserForUser(
       if (error.code === 'idempotency_conflict') return { error: 'idempotency_conflict' as const }
       return { error: 'retirement_conflict' as const }
     }
-    throw error
+    throw removalError(error)
   }
 }
 

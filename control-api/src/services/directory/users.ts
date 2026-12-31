@@ -24,6 +24,7 @@ import {
   endMemberRequestsInTransaction,
   lockMemberAccessWriters,
 } from './memberAccessEnd.js'
+import { removalError, removalLocks } from './memberRemovalBusy.js'
 import {
   type NewUserChannelGrantsGateway,
   grantOpenChannelAgentsToNewUser,
@@ -525,6 +526,7 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
  * its durable operation row makes retries safe even after the user row is
  * gone. Every non-terminal failure throws so the transaction rolls back the
  * pending operation, governed events, link state, and user mutation together.
+ * One that cannot get its locks ends with a MemberRemovalBusyError.
  */
 export async function retireDesktopUser(
   actorInput: DesktopUserRetirementActor,
@@ -558,7 +560,8 @@ export async function retireDesktopUser(
     actor.kind === 'control_admin' ? 'actor_control_admin_id' : 'actor_desktop_user_id'
 
   const run = async (db: DbClient): Promise<RetireDesktopUserResult> => {
-    const claim = await db.query(
+    const locks = removalLocks(db)
+    const claim = await locks.query(
       `INSERT INTO desktop_user_retirement_operations(
          operation,
          actor_type,
@@ -596,7 +599,7 @@ export async function retireDesktopUser(
     )
 
     if ((claim.rowCount ?? 0) === 0) {
-      const existing = await db.query(
+      const existing = await locks.query(
         `SELECT id::text AS id,
                 request_fingerprint,
                 status,
@@ -634,8 +637,8 @@ export async function retireDesktopUser(
       )
     }
 
-    await lockMemberAccessWriters(db, targetUserId)
-    const userResult = await db.query(
+    await lockMemberAccessWriters(locks, targetUserId)
+    const userResult = await locks.query(
       `SELECT id::text AS id, lifecycle_state, lifecycle_version
          FROM users
         WHERE id = $1::uuid
@@ -655,7 +658,7 @@ export async function retireDesktopUser(
       )
     }
     const lifecycleVersion = requireLifecycleVersion(user.lifecycle_version)
-    await options.authorize?.(db)
+    await options.authorize?.(locks)
 
     const history = await db.query(
       `SELECT EXISTS(
@@ -678,13 +681,13 @@ export async function retireDesktopUser(
     // RESTRICT): the member is retained as a retired row, never purged.
     const hasLinkHistory = hasOperatorLinkHistory || historyRow?.has_oidc_link === true
 
-    await disableWorkflowApprovalMedium(db, targetUserId)
-    await endMemberRequestsInTransaction(db, targetUserId)
+    await disableWorkflowApprovalMedium(locks, targetUserId)
+    await endMemberRequestsInTransaction(locks, targetUserId)
 
     if (!hasLinkHistory && options.retainWithoutLinkHistory !== true && !memberSignInConfigured()) {
-      await endAcceptedInvitationsInTransaction(db, targetUserId)
+      await endAcceptedInvitationsInTransaction(locks, targetUserId)
       await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
-      const deleted = await db.query(
+      const deleted = await locks.query(
         `DELETE FROM users
           WHERE id = $1::uuid
             AND lifecycle_state = 'active'
@@ -750,7 +753,7 @@ export async function retireDesktopUser(
 
     await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
 
-    const transitioned = await db.query(
+    const transitioned = await locks.query(
       `UPDATE users
           SET lifecycle_state = 'retired',
               retired_at = NOW(),
@@ -788,7 +791,13 @@ export async function retireDesktopUser(
     )
     // With the version of the update above: the revocation checks it and does
     // not advance the lifecycle a second time.
-    await revokeAllUserSessions(targetUserId, 'member_removed', db, undefined, nextLifecycleVersion)
+    await revokeAllUserSessions(
+      targetUserId,
+      'member_removed',
+      locks,
+      undefined,
+      nextLifecycleVersion
+    )
     const completed = await db.query(
       `UPDATE desktop_user_retirement_operations
           SET status = 'completed',
@@ -814,7 +823,11 @@ export async function retireDesktopUser(
       replayed: false,
     }
   }
-  return options.db ? run(options.db) : withTransaction(run)
+  try {
+    return await (options.db ? run(options.db) : withTransaction(run))
+  } catch (error) {
+    throw removalError(error)
+  }
 }
 
 export type RetireDesktopUserInTransactionInput = {

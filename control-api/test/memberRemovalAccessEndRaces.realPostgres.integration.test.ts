@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
 import { initDb, pool, withTransaction } from '../src/db.js'
+import { getAccessTokenReactive } from '../src/oauth/reactiveTokenHelper.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import {
   completeControlAdminInvitation,
@@ -15,6 +16,7 @@ import {
 import { redeemDesktopSignInCode } from '../src/services/auth/oidcDesktopSignInRedeem.js'
 import { setAgentUsers, setUserAgents } from '../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
+import { MemberRemovalBusyError } from '../src/services/directory/memberRemovalBusy.js'
 import {
   acceptInvitationById,
   createPasswordSetupInvitationForUser,
@@ -40,7 +42,14 @@ import {
   type RemovalOutcome,
   createMemberAccessFixture,
 } from './helpers/memberAccessFixture.js'
-import { CONSENT_CLIENT, CONSENT_RECIPE, consentToRecipe } from './helpers/personalGrantConsent.js'
+import {
+  CONSENT_CLIENT,
+  CONSENT_RECIPE,
+  GRANT_KEY,
+  consentRecipe,
+  consentSecretReader,
+  consentToRecipe,
+} from './helpers/personalGrantConsent.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
@@ -288,62 +297,64 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
     expect(rows.sessions.filter(row => row.revoked_at === null)).toEqual([])
   }
 
+  /** `remove` sends the same request each time. */
+  type Removal = { member: FixtureUser; managerId?: string; remove: () => Promise<unknown> }
+  const removals: Record<string, (outcome: RemovalOutcome) => Promise<Removal>> = {
+    'an administrator': async outcome => {
+      const member = await fixture.seedMember('save-admin', outcome, await seedTeams())
+      const key = `race-${randomUUID()}`
+      return { member, remove: () => removeByAdministrator(member.id, key) }
+    },
+    'a team admin': async outcome => {
+      const { manager, member } = await seedManagedMember('save-managed', outcome)
+      return { member, managerId: manager.id, remove: () => removeByTeamAdmin(manager, member) }
+    },
+    'a hand-over by email': async () => {
+      const inviter = await fixture.seedControlAdmin('save-inviter')
+      const member = await fixture.seedMember('save-handover', 'deleted', await seedTeams())
+      await testPool.query(`UPDATE users SET email = $2 WHERE id = $1::uuid`, [
+        member.id,
+        inviter.email,
+      ])
+      return handOver({ ...member, email: inviter.email }, inviter.id)
+    },
+    'a hand-over by operator link': async () => {
+      const inviter = await fixture.seedControlAdmin('save-linked-inviter')
+      const member = await fixture.seedMember('save-linked', 'deleted', await seedTeams())
+      await testPool.query(
+        `INSERT INTO gfs_desktop_operator_links
+           (id, lineage_id, generation, user_id, control_admin_id, state, source, created_by,
+            row_version)
+         VALUES (gen_random_uuid(), gen_random_uuid(), 1, $1::uuid, $2::uuid,
+                 'active', 'initial_setup', $2::uuid, 1)`,
+        [member.id, inviter.id]
+      )
+      return handOver(member, inviter.id)
+    },
+  }
+
+  async function handOver(member: FixtureUser, inviterId: string): Promise<Removal> {
+    const clientEmail = `race-client-${randomUUID()}@fixture.test`
+    const invitation = await createControlAdminInvitation(clientEmail, inviterId, {
+      replaceInviter: true,
+    })
+    if ('error' in invitation) throw new Error(invitation.error)
+    await fixture.invite(clientEmail, { purpose: 'admin_desktop_access' })
+    return {
+      member,
+      remove: async () => {
+        const completed = await completeControlAdminInvitation({
+          email: clientEmail,
+          invitationId: invitation.id,
+          username: `race-client-${randomUUID().slice(0, 8)}`,
+          passwordHash: 'member-access-fixture-hash',
+        })
+        if ('error' in completed) throw new Error(completed.error)
+      },
+    }
+  }
+
   describe('a save of workflow grants that already waits for a row of its recipe', () => {
-    type Removal = { member: FixtureUser; remove: () => Promise<unknown> }
-    const removals: Record<string, (outcome: RemovalOutcome) => Promise<Removal>> = {
-      'an administrator': async outcome => {
-        const member = await fixture.seedMember('save-admin', outcome, await seedTeams())
-        return { member, remove: () => removeByAdministrator(member.id) }
-      },
-      'a team admin': async outcome => {
-        const { manager, member } = await seedManagedMember('save-managed', outcome)
-        return { member, remove: () => removeByTeamAdmin(manager, member) }
-      },
-      'a hand-over by email': async () => {
-        const inviter = await fixture.seedControlAdmin('save-inviter')
-        const member = await fixture.seedMember('save-handover', 'deleted', await seedTeams())
-        await testPool.query(`UPDATE users SET email = $2 WHERE id = $1::uuid`, [
-          member.id,
-          inviter.email,
-        ])
-        return handOver({ ...member, email: inviter.email }, inviter.id)
-      },
-      'a hand-over by operator link': async () => {
-        const inviter = await fixture.seedControlAdmin('save-linked-inviter')
-        const member = await fixture.seedMember('save-linked', 'deleted', await seedTeams())
-        await testPool.query(
-          `INSERT INTO gfs_desktop_operator_links
-             (id, lineage_id, generation, user_id, control_admin_id, state, source, created_by,
-              row_version)
-           VALUES (gen_random_uuid(), gen_random_uuid(), 1, $1::uuid, $2::uuid,
-                   'active', 'initial_setup', $2::uuid, 1)`,
-          [member.id, inviter.id]
-        )
-        return handOver(member, inviter.id)
-      },
-    }
-
-    async function handOver(member: FixtureUser, inviterId: string): Promise<Removal> {
-      const clientEmail = `race-client-${randomUUID()}@fixture.test`
-      const invitation = await createControlAdminInvitation(clientEmail, inviterId, {
-        replaceInviter: true,
-      })
-      if ('error' in invitation) throw new Error(invitation.error)
-      await fixture.invite(clientEmail, { purpose: 'admin_desktop_access' })
-      return {
-        member,
-        remove: async () => {
-          const completed = await completeControlAdminInvitation({
-            email: clientEmail,
-            invitationId: invitation.id,
-            username: `race-client-${randomUUID().slice(0, 8)}`,
-            passwordHash: 'member-access-fixture-hash',
-          })
-          if ('error' in completed) throw new Error(completed.error)
-        },
-      }
-    }
-
     it.each([
       ['an administrator', 'retired'],
       ['an administrator', 'deleted'],
@@ -375,6 +386,186 @@ describeRealPostgres('member removal against other writers on real PostgreSQL', 
       expect((await listWorkflowGrants(RECIPE_NAMESPACE, recipeName)).map(user => user.id)).toEqual(
         [other.id]
       )
+    })
+  })
+
+  describe('a removal that cannot get its locks', () => {
+    /** Runs `work` on a pool whose statements end after a second. */
+    async function withShortLimit<T>(work: () => Promise<T>): Promise<T> {
+      const shortPool = new Pool({
+        connectionString: databaseUrl(adminUrl!, database),
+        statement_timeout: 1_000,
+      })
+      connectSpy.mockImplementation((() => shortPool.connect()) as typeof pool.connect)
+      try {
+        return await work()
+      } finally {
+        connectSpy.mockImplementation((() => testPool.connect()) as typeof pool.connect)
+        await endPoolAndWaitForClients(shortPool)
+      }
+    }
+
+    function expectBusy(settled: Settled<unknown>, sqlState: string, caller: string): void {
+      expect(settled).toMatchObject({
+        status: 'rejected',
+        reason: { code: 'removal_busy', cause: { code: sqlState } },
+      })
+      const { reason } = settled as PromiseRejectedResult
+      expect(reason).toBeInstanceOf(MemberRemovalBusyError)
+      expect(reason.message).toMatch(/^Nothing was changed\..* Try again in a moment\.$/)
+      expect(reason.message).toContain(
+        caller === 'a hand-over by email' ? 'the administrator you replace' : 'this member'
+      )
+    }
+
+    const CALLERS = ['an administrator', 'a team admin', 'a hand-over by email'] as const
+
+    it.each(CALLERS)('changes nothing behind three refreshes, by %s', async caller => {
+      const { member, remove } = await removals[caller]('retired')
+      await consentToRecipe({ db: testPool, runInTransaction: withTransaction }, member.id, {
+        background: true,
+      })
+      await testPool.query(
+        `UPDATE oauth_grants SET access_token_expires_at = now() - INTERVAL '1 minute'
+          WHERE user_id = $1 AND oauth_client_id = $2`,
+        [member.id, CONSENT_CLIENT]
+      )
+      let answer!: () => void
+      const answered = new Promise<void>(resolve => (answer = resolve))
+      const provider = vi.fn(async () => {
+        await answered
+        return Response.json({ access_token: 'fixture-renewed-access-token', expires_in: 3600 })
+      })
+      const refresh = () =>
+        getAccessTokenReactive(
+          {
+            ...CONSENT_RECIPE,
+            grantKind: 'user',
+            userId: member.id,
+            oauthClientId: CONSENT_CLIENT,
+          },
+          {
+            db: testPool,
+            recipeReader: { read: async () => consentRecipe },
+            secretReader: consentSecretReader,
+            fetchFn: provider,
+            encryptionKey: GRANT_KEY,
+            runInTransaction: work => withTransaction(work, testPool),
+          }
+        )
+
+      const before = await fixture.snapshot(member)
+      const refreshes = [refresh()]
+      try {
+        await vi.waitFor(() => expect(provider).toHaveBeenCalled(), WAIT_TIMEOUT_MS)
+        refreshes.push(refresh(), refresh())
+        await waitForWaiters(2, 'the other refreshes to wait')
+
+        const [removed] = await withShortLimit(() => Promise.allSettled([remove()]))
+
+        expectBusy(removed, '57014', caller)
+        expect(await fixture.snapshot(member)).toEqual(before)
+      } finally {
+        answer()
+        await Promise.allSettled(refreshes)
+      }
+
+      expect(await Promise.all(refreshes)).toEqual(
+        Array(3).fill(expect.objectContaining({ kind: 'ok' }))
+      )
+      expect(provider).toHaveBeenCalledTimes(1)
+      // The same request again.
+      await remove()
+      await expectRemoved(member, 'retired')
+    })
+
+    it.each([
+      [
+        'a team admin',
+        // The claim of the same request.
+        (client: PoolClient, { member, managerId }: Removal) =>
+          client.query(
+            `INSERT INTO desktop_user_retirement_operations
+               (actor_type, actor_desktop_user_id, target_user_id, idempotency_key_hash,
+                request_fingerprint, reason)
+             VALUES ('platform_user', $1::uuid, $2::uuid, $3, $3, 'race fixture')`,
+            [managerId, member.id, createHash('sha256').update(`race-${member.id}`).digest('hex')]
+          ),
+      ],
+      [
+        'a hand-over by email',
+        // The teams that the new administrator gets.
+        (client: PoolClient, { member }: Removal) =>
+          client.query(
+            `SELECT 1 FROM teams
+              WHERE id IN (SELECT team_id FROM team_members WHERE user_id = $1::uuid)
+                FOR UPDATE`,
+            [member.id]
+          ),
+      ],
+    ] as const)(
+      'ends as busy when a new request to the member inverts the order of the locks, by %s',
+      async (caller, stop) => {
+        const removalOfMember = await removals[caller]('retired')
+        const { member, remove } = removalOfMember
+        const stopping = await testPool.connect()
+        const decision = await testPool.connect()
+        let removal: Promise<[Settled<unknown>]> | undefined
+        try {
+          // Stops the removal after it locked the account and before it takes its
+          // locks for the second time.
+          await stopping.query('BEGIN')
+          expect((await stop(stopping, removalOfMember)).rowCount).toBeGreaterThan(0)
+          removal = Promise.allSettled([remove()])
+          await waitForWaiters(1, 'the removal to stop under the account')
+          const request = await fixture.requestApproval(member.id, 'pending')
+
+          // The row locks of an approval decision, in its order. The removal has
+          // to be the one that PostgreSQL ends.
+          await decision.query('BEGIN')
+          await decision.query(`SET LOCAL deadlock_timeout = '60s'`)
+          await lockRow(decision, 'workflow_approval_requests', 'id = $1::uuid', [request])
+          const decided = decision.query(`SELECT id FROM users WHERE id = $1::uuid FOR SHARE`, [
+            member.id,
+          ])
+          await waitForWaiters(2, 'the decision to wait for the account')
+          await stopping.query('ROLLBACK')
+
+          expectBusy((await removal)[0], '40P01', caller)
+          expect((await decided).rowCount).toBe(1)
+          await decision.query('COMMIT')
+        } finally {
+          await stopping.query('ROLLBACK')
+          await removal
+          await decision.query('ROLLBACK')
+          stopping.release()
+          decision.release()
+        }
+
+        expect(await lifecycle(member.id)).toBe('active')
+        await remove()
+        await expectRemoved(member, 'retired')
+      }
+    )
+
+    it('is not what a statement without a lock of the removal ends with', async () => {
+      const { member, remove } = await removals['an administrator']('retired')
+      const holder = await testPool.connect()
+      try {
+        await holder.query('BEGIN')
+        // Stops the append of the permission events at the end of the removal.
+        await holder.query('LOCK TABLE governed_event_stream IN SHARE MODE')
+
+        const [removed] = await withShortLimit(() => Promise.allSettled([remove()]))
+
+        expect(removed).toMatchObject({ status: 'rejected', reason: { code: '57014' } })
+        expect((removed as PromiseRejectedResult).reason).not.toBeInstanceOf(MemberRemovalBusyError)
+      } finally {
+        await holder.query('ROLLBACK')
+        holder.release()
+      }
+      await remove()
+      await expectRemoved(member, 'retired')
     })
   })
 

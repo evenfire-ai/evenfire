@@ -392,6 +392,29 @@ describe('ProfileAdminHome — members invitations', () => {
     )
   })
 
+  it('shows why a member could not be removed right now', async () => {
+    const message =
+      'Nothing was changed. Someone else is changing this member, or one of their connectors is being renewed. Try again in a moment.'
+    vi.mocked(deleteAdminUser).mockRejectedValueOnce(
+      formatApiError(
+        new Response(null, { status: 503, statusText: 'Service Unavailable' }),
+        JSON.stringify({ error: 'removal_busy', message })
+      )
+    )
+    renderProfileAdminHome()
+
+    await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete member' }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Delete account' })).toBeEnabled()
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))
+
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(deleteAdminTeam).not.toHaveBeenCalled()
+  })
+
   async function openDeleteTeamDialog() {
     renderProfileAdminHome('teams')
     await screen.findByLabelText('Open team Marketing')

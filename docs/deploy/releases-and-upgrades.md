@@ -2132,8 +2132,13 @@ until they expire. You can cancel them under **Pending invitations** on the
 Members tab. Password reset invitations to an address without an account do
 nothing.
 
-**Rolling out.** control-api and control-ui change, in either order, and there is
-no migration. Until control-api is updated, a removal behaves as before.
+**When a removal cannot start.** A removal waits while somebody else changes the
+same member or while one of their connectors is being renewed. If it cannot go on,
+it answers `503` with the code `removal_busy` and `Retry-After`, and it changes
+nothing. Send the same request again.
+
+**Rolling out.** control-api, control-ui and profile-ui change, in any order, and
+there is no migration. Until control-api is updated, a removal behaves as before.
 
 ### Google ID token sign-in removed
 

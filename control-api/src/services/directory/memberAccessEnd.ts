@@ -11,6 +11,7 @@ import {
   type ControlApiPermissionChange,
   appendControlApiPermissionEventsInTransaction,
 } from '../tracing/controlApiPermissionEvents.js'
+import { removalLocks } from './memberRemovalBusy.js'
 import type { DesktopUserRetirementActor } from './users.js'
 import { workflowUserGrantsLockKey } from './workflowGrants.js'
 
@@ -263,8 +264,10 @@ export async function endMemberGrantsInTransaction(
   const operationId = randomUUID()
   const subject = { kind: 'user', id: userId } as const
   const changes: ControlApiPermissionChange[] = []
+  // For the member's rows. The audit rows and events go through `db`.
+  const locks = removalLocks(db)
 
-  const memberships = await db.query(
+  const memberships = await locks.query(
     `UPDATE team_members
         SET status = 'deleted',
             updated_at = NOW()
@@ -284,7 +287,7 @@ export async function endMemberGrantsInTransaction(
     })
   }
 
-  const agents = await db.query(
+  const agents = await locks.query(
     `DELETE FROM user_agents WHERE user_id = $1::uuid RETURNING agent_name`,
     [userId]
   )
@@ -297,7 +300,7 @@ export async function endMemberGrantsInTransaction(
     })
   }
 
-  const contexts = await db.query(
+  const contexts = await locks.query(
     `DELETE FROM user_contexts WHERE user_id = $1::uuid RETURNING context_id`,
     [userId]
   )
@@ -312,7 +315,7 @@ export async function endMemberGrantsInTransaction(
 
   // Every statement of a WITH query reads one snapshot, so `before_user_ids` is
   // each recipe's full grantee set as it was before this DELETE.
-  const workflowGrants = await db.query(
+  const workflowGrants = await locks.query(
     `WITH removed AS (
        DELETE FROM user_workflow_triggers
         WHERE user_id = $1::uuid
@@ -401,14 +404,14 @@ export async function endMemberGrantsInTransaction(
       })
     }
   }
-  const gfsGrants = await db.query(
+  const gfsGrants = await locks.query(
     `DELETE FROM gfs_grants
       WHERE subject_type = 'user' AND subject_id = $1
     RETURNING drive, resource_id::text AS resource_id, permissions`,
     [userId]
   )
   await recordGfsRevocations(gfsGrants.rows as DeletedGfsRow[], 'grant')
-  const gfsShares = await db.query(
+  const gfsShares = await locks.query(
     `DELETE FROM gfs_shares
       WHERE subject_type = 'user' AND subject_id = $1
     RETURNING drive, resource_id::text AS resource_id, permissions`,
@@ -416,7 +419,7 @@ export async function endMemberGrantsInTransaction(
   )
   await recordGfsRevocations(gfsShares.rows as DeletedGfsRow[], 'share')
 
-  for (const grant of await deleteUserOAuthGrantsForUser(db, userId)) {
+  for (const grant of await deleteUserOAuthGrantsForUser(locks, userId)) {
     changes.push({
       action: 'revoke',
       resourceClass: 'connector_access',
@@ -426,7 +429,7 @@ export async function endMemberGrantsInTransaction(
   }
 
   // Under the `users` row: the older codes, and one minted since the early step.
-  await db.query(`DELETE FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`, [userId])
+  await locks.query(`DELETE FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`, [userId])
 
   await appendControlApiPermissionEventsInTransaction(db, {
     operatorSub: actor.operatorSub,

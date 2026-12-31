@@ -1,8 +1,11 @@
 import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
+import {
+  COMPLETE_ADMIN_INVITATION_TIMEOUT_MS,
+  PUBLIC_TOKEN_TIMEOUT_MS,
+} from '@constants/requestTimeouts'
 import type { ApiRequestError } from './api.types'
 
 const CONTROL_API_INTERNAL_URL = process.env.CONTROL_API_INTERNAL_URL || 'http://127.0.0.1:8090'
-const PUBLIC_TOKEN_TIMEOUT_MS = 15_000
 
 function controlApiUrl(path: string): string {
   return `${CONTROL_API_INTERNAL_URL.replace(/\/$/, '')}${path}`
@@ -51,7 +54,11 @@ function errorText(status: number, detail: string, code: string | undefined): st
 // Blueprint for public signed-token pages: resolve token state on the server,
 // then render only the loaded client form/state. This avoids client effect
 // races and keeps token bootstrap out of browser storage.
-export async function postControlAdminPublicToken<T>(path: string, body: unknown): Promise<T> {
+export async function postControlAdminPublicToken<T>(
+  path: string,
+  body: unknown,
+  timeoutMs: number = PUBLIC_TOKEN_TIMEOUT_MS
+): Promise<T> {
   let res: Response
   try {
     res = await fetch(controlApiUrl(path), {
@@ -59,7 +66,7 @@ export async function postControlAdminPublicToken<T>(path: string, body: unknown
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       cache: 'no-store',
-      signal: AbortSignal.timeout(PUBLIC_TOKEN_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
@@ -115,7 +122,8 @@ export async function completeControlAdminInvitationServer(payload: {
 }): Promise<{ completed: true; desktopAccessCompleted?: boolean; login: { username: string } }> {
   return postControlAdminPublicToken(
     '/api/v1/admin/auth/control-admin-invitations/complete',
-    payload
+    payload,
+    COMPLETE_ADMIN_INVITATION_TIMEOUT_MS
   )
 }
 
