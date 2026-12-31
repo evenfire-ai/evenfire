@@ -21,6 +21,7 @@ import type {
   ProfileSettingsOpenOptions,
   SandboxUiDeepLinkEnvelope,
   SandboxUiReleasedEvent,
+  SessionRenewalState,
   UpdateNotificationPreferencesInput,
 } from './types.js'
 
@@ -263,6 +264,12 @@ const clerum = Object.freeze({
       const listener = () => callback()
       ipcRenderer.on('auth:sessionCleared', listener)
       return () => ipcRenderer.off('auth:sessionCleared', listener)
+    },
+    onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, state: SessionRenewalState) =>
+        callback(state)
+      ipcRenderer.on('auth:sessionRenewal', listener)
+      return () => ipcRenderer.off('auth:sessionRenewal', listener)
     },
     logout: () => ipcRenderer.invoke('auth:logout'),
   },

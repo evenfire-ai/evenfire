@@ -10,6 +10,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
 import { loadHostModels, resetHostModelSelectionStore } from '@lib/hostModelSelectionStore'
+import {
+  SESSION_UNCONFIRMED_TEXT,
+  SessionUnconfirmedError,
+} from '../../../../../src/sessionUnconfirmed'
 import type { HostModelsResult } from '../../../../../src/types'
 import type {
   ComposerImageAttachment,
@@ -120,6 +124,22 @@ async function sendAsync(result: ReturnType<typeof renderController>['result'], 
 }
 
 describe('STORY-38 — attachments survive message cancel', () => {
+  it('says in words that the session was not confirmed when the cancel is not sent', async () => {
+    const { result, spies } = await mountedControllerWithAttachments()
+    await sendAsync(result, 'task-unconfirmed')
+    clerum.rpc.cancelTask.mockRejectedValue(
+      new Error(`Error invoking remote method 'rpc:cancelTask': ${new SessionUnconfirmedError()}`)
+    )
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    await act(async () => {
+      await result.current.cancelTask('task-unconfirmed')
+    })
+    expect(spies.pushToast).toHaveBeenLastCalledWith(
+      `Failed to cancel task: ${SESSION_UNCONFIRMED_TEXT}`,
+      'error'
+    )
+  })
+
   it('returns the canceled message attachments to the composer with a Discard all toast', async () => {
     const { result, spies } = await mountedControllerWithAttachments()
     await sendAsync(result, 'task-cancel')

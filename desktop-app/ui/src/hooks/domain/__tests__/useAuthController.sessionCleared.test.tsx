@@ -12,6 +12,7 @@ const auth = {
   onDesktopEnvironmentSetup: vi.fn(),
   onExternalLogout: vi.fn(),
   onSessionCleared: vi.fn(),
+  onSessionRenewalChanged: vi.fn(),
   getLoginMethods: vi.fn(),
   getBrowserSignInState: vi.fn(),
   onBrowserSignInChanged: vi.fn(),
@@ -37,6 +38,7 @@ beforeEach(() => {
   })
   auth.getBrowserSignInState.mockResolvedValue({ attemptId: null, phase: 'idle' })
   auth.onBrowserSignInChanged.mockReturnValue(() => undefined)
+  auth.onSessionRenewalChanged.mockReturnValue(() => undefined)
   auth.onSessionCleared.mockReset()
   auth.onSessionCleared.mockImplementation((listener: Listener) => {
     sessionClearedListener = listener

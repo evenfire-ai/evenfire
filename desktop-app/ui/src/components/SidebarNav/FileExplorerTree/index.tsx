@@ -28,6 +28,7 @@ import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
 import { gfsRowActionAvailability } from '@lib/gfsRowActionAvailability'
 import { sanitizeAppTabTitle } from '@lib/sanitizeAppTabTitle'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { isGfsChildrenDenied, purgeDeniedGfsChildren } from '@/gfs/deniedChildren'
 import { useGfsDragAdjudication } from '@/gfs/dragAdjudication'
 import { ownsGfsDrop } from '@/gfs/dragOwnership'
@@ -62,7 +63,7 @@ const DOUBLE_CLICK_DELAY_MS = 250
 
 function errorMessage(error: unknown): string | null {
   if (!error) return null
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 // A GFS name is externally controlled (anyone who can write to a shared drive the
@@ -1246,7 +1247,7 @@ export function FileExplorerTree({
           await saveGfsFileToDisk(node.gfsUri, node.name)
           pushToast(`Downloaded ${displayName(node.name)}`, 'success')
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
+          const message = userErrorMessage(error)
           if (authorityFailure(message, 'operation')) return
           pushToast(message, 'error')
         } finally {

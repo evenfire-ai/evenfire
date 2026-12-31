@@ -25,6 +25,7 @@ import { isRateLimited, parseHttpStatus, parseRetryAfterSeconds } from '@lib/gfs
 import { ZipEntryNameAllocator, foldEntryName } from '../../../src/gfs/zipEntryName'
 import { escapeReservedWindowsDeviceName } from '../../../src/gfs/zipEntryPath'
 import { ZIP_MAX_ENTRIES, ZIP_MAX_TOTAL_BYTES } from '../../../src/gfs/zipLimits'
+import { userErrorMessage } from './userErrorMessage'
 
 /**
  * Client-side pacing for the walk, a deliberate conservative margin: the
@@ -210,7 +211,7 @@ function shortenForNotice(path: string): string {
 }
 
 function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /** The user stopped the walk — not a failure, and never a save. */

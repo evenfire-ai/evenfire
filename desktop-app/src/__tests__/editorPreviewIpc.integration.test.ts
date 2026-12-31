@@ -5,7 +5,7 @@ import {
   deferred,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { testV1SessionToken } from '../../testSupport/gfsWatch/sessionTokens.js'
 
 afterEach(async () => {
   vi.unstubAllGlobals()
@@ -19,7 +19,7 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
     me: ReturnType<typeof testSessionMe>
     sandboxUiSessionEpoch: number
   }
-  state.sessionToken = testSessionToken('fixture-token')
+  state.sessionToken = testV1SessionToken('fixture-token')
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
   let ipcEvent: unknown

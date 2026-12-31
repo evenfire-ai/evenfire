@@ -602,6 +602,7 @@ describe('tier 0 baseline', () => {
       )
     ).rejects.toThrow(/^auth_transition_in_progress$/)
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: generation,

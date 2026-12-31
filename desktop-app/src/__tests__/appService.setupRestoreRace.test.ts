@@ -32,6 +32,7 @@ describe('AppService setup and saved-session ownership', () => {
     }
 
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: 0,
@@ -77,6 +78,7 @@ describe('AppService setup and saved-session ownership', () => {
 
     const login = service.passwordLogin('user-b@example.test', 'synthetic-password-b')
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: 1,
@@ -208,6 +210,7 @@ describe('AppService setup and saved-session ownership', () => {
     restoredUser.resolve(user)
 
     await expect(restore).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: 2,
@@ -249,6 +252,7 @@ describe('AppService setup and saved-session ownership', () => {
     await logout
 
     expect(observed).toEqual({
+      sessionRenewal: 'ok',
       authenticated: true,
       me: restoredUser,
       sessionGeneration: 1,

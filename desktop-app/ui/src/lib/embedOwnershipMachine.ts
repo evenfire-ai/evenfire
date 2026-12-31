@@ -13,6 +13,7 @@ import type {
   EmbedOwnershipMachineDeps,
   EmbedSlotMeasurer,
 } from './embedOwnershipMachine.types'
+import { userErrorMessage } from './userErrorMessage'
 import { setAppTabSavedRoutePath, setAppTabTitle } from './workspaceTabs'
 
 /**
@@ -168,7 +169,7 @@ export function createEmbedOwnershipMachine(
       queue.unshift({
         type: 'openSettled',
         launchId: launch.launchId,
-        outcome: { failed: error instanceof Error ? error.message : String(error) },
+        outcome: { failed: userErrorMessage(error) },
       })
       return
     }
@@ -178,7 +179,7 @@ export function createEmbedOwnershipMachine(
         dispatch({
           type: 'openSettled',
           launchId: launch.launchId,
-          outcome: { failed: error instanceof Error ? error.message : String(error) },
+          outcome: { failed: userErrorMessage(error) },
         })
     )
   }

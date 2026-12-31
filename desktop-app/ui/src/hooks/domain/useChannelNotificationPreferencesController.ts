@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   UpdateNotificationPreferencesInput,
   UserNotificationPreferences,
@@ -17,7 +18,7 @@ const EMPTY_PREFERENCES: UserNotificationPreferences = {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function isNotificationPreferencesUnavailable(error: unknown): boolean {

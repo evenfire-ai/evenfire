@@ -4,8 +4,14 @@ import {
   isGfsNameConflict,
   nextAvailableGfsResourceName,
 } from '@clerum/gfs-interaction-policy'
-import { describeGfsReadError, parseHttpStatus, parseRetryAfterSeconds } from '@lib/gfsGrantErrors'
+import {
+  describeGfsReadError,
+  isSessionUnconfirmed,
+  parseHttpStatus,
+  parseRetryAfterSeconds,
+} from '@lib/gfsGrantErrors'
 import { sanitizeAppTabTitle } from '@lib/sanitizeAppTabTitle'
+import { SESSION_UNCONFIRMED_TEXT } from '../../../src/sessionUnconfirmed'
 
 /** Server truth from a commit-time resolve of the source. */
 export interface MoveCommitSourceSnapshot {
@@ -56,6 +62,8 @@ export type MoveCommitOutcome =
   | { status: 'target-unavailable'; message: string }
   | { status: 'rate-limited'; message: string; retryAfterSeconds?: number }
   | { status: 'unconfirmed'; message: string; retryPermissionCheck?: true }
+  /** The server moved nothing: it refused the session's token, or was not asked. */
+  | { status: 'not-moved'; message: string }
   | { status: 'session-lost' }
   /** The gesture that asked for this move is gone; nothing was dispatched. */
   | { status: 'gesture-lost' }
@@ -101,6 +109,8 @@ export interface MoveCommitDeps {
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
+
+const NOT_MOVED: MoveCommitOutcome = { status: 'not-moved', message: SESSION_UNCONFIRMED_TEXT }
 
 const CONFLICT_STOPPED_MESSAGE =
   'An item with this name already exists. Choose another folder, or use Move to change its name if you have rename access.'
@@ -163,6 +173,7 @@ export async function commitGfsMove(
   } catch (error) {
     if (!(await isSessionCurrent())) return { status: 'session-lost' }
     if (deps.isSessionAuthorityFailure(error)) return { status: 'session-lost' }
+    if (isSessionUnconfirmed(error)) return NOT_MOVED
     const status = parseHttpStatus(messageOf(error))
     if (status === 404) {
       return {
@@ -247,6 +258,8 @@ export async function commitGfsMove(
     }
     if (!(await isSessionCurrent())) return { status: 'session-lost' }
     if (deps.isSessionAuthorityFailure(error)) return { status: 'session-lost' }
+    // Not a lost answer: there is no outcome to verify.
+    if (isSessionUnconfirmed(error)) return NOT_MOVED
 
     const message = messageOf(error)
     const status = parseHttpStatus(message)

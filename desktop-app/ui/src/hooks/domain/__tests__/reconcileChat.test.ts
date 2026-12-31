@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
+import { SessionUnconfirmedError } from '../../../../../src/sessionUnconfirmed'
 import type { SessionMessagesResult } from '../../../../../src/types'
 import { type ReconcileChatDeps, createReconcileChat } from '../reconcileChat'
 import { createSessionFsmStore } from '../sessionFsm'
@@ -101,6 +102,19 @@ describe('reconcileChat — precedence branches', () => {
     await reconcile(chatKey, { reason: 'user_refresh' })
     expect(deps.revokeAccess).not.toHaveBeenCalled()
     expect(deps.fsm.getState(chatKey)).toBeDefined()
+  })
+
+  it('reads again when main could not send with a confirmed session, and hides nothing', async () => {
+    const overIpc = new Error(
+      `Error invoking remote method 'rpc:loadSessionMessages': ${new SessionUnconfirmedError()}`
+    )
+    const loadSessionMessages = vi.fn(async () => idleResp()).mockRejectedValueOnce(overIpc)
+    const deps = buildDeps({ loadSessionMessages })
+    await createReconcileChat(deps)(chatKey, { reason: 'stream_lost' })
+    expect(loadSessionMessages).toHaveBeenCalledTimes(2)
+    expect(deps.settleIdle).toHaveBeenCalledTimes(1)
+    expect(deps.revokeAccess).not.toHaveBeenCalled()
+    expect(deps.holdAccess).not.toHaveBeenCalled()
   })
 
   it.each([401, 403])('%i holds protected data pending renewed authority', async status => {

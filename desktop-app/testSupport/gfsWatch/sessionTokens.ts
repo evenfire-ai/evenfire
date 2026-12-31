@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { signJwt } from '../sessionTokens.js'
+import { sessionUuid, signJwt } from '../sessionTokens.js'
 
 /**
  * V1 external session tokens with the claim set of control-api's
@@ -34,6 +34,22 @@ export function signV1SessionToken(claims: V1Claims): string {
     iss: 'evenfire-control-api',
     jti: randomUUID(),
   })
+}
+
+// On the global object, so a label keeps its token across `vi.resetModules()`.
+const shared = globalThis as { __testV1SessionTokens?: Map<string, string> }
+const byLabel = (shared.__testV1SessionTokens ??= new Map())
+
+/**
+ * The V1 counterpart of `testSessionToken`, for the tests of what the app does with a session it
+ * cannot renew. Equal arguments return the same token.
+ */
+export function testV1SessionToken(label: string, { userId = 'user-a' } = {}): string {
+  const key = JSON.stringify([label, userId])
+  const token =
+    byLabel.get(key) ?? signV1SessionToken({ userId: sessionUuid(userId), authGeneration: 1 })
+  byLabel.set(key, token)
+  return token
 }
 
 export const USER_A = '6f1c2a3b-4d5e-4f60-8a7b-1c2d3e4f5a6b'

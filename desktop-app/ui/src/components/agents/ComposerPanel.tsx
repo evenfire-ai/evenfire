@@ -48,6 +48,7 @@ import {
   isGlobalFileReferenced,
   isGlobalFolderReferenced,
 } from '@lib/tabReferenceSuggestion'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { WorkflowRecipeListResult } from '../../../../src/types'
 import type {
   ComposerFileAttachment,
@@ -405,7 +406,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       })
       .catch(error => {
         if (cancelled) return
-        setPluginsError(error instanceof Error ? error.message : String(error))
+        setPluginsError(userErrorMessage(error))
         setPluginsLoaded(true)
       })
       .finally(() => {

@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react'
 import { Button, DataTable, EmptyState, Pill, StatusBanner } from '@components/Common'
 import { ConfirmDialog } from '@components/ConfirmDialog'
 import { IconWorkflows } from '@components/SidebarNav/icons'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { WorkflowRunArtifact, WorkflowRunListItem } from '../../../src/types'
 import { InputContractForm } from '../components/InputContractForm'
 import { useAuthContext } from '../contexts/AuthContext'
@@ -119,10 +120,7 @@ function WorkflowRow({
           toast: true,
         })
       } catch (error) {
-        setStatus(
-          `Download failed: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
+        setStatus(`Download failed: ${userErrorMessage(error)}`, 'error')
       } finally {
         setDownloadingKey(null)
       }
@@ -221,10 +219,7 @@ export function WorkflowsPage() {
         // and stop — never fall through to a contract-less trigger that would
         // skip the input modal. Matches handleTriggerWorkflow's feedback.
         setPendingTriggerKey(null)
-        setStatus(
-          `Trigger failed: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
+        setStatus(`Trigger failed: ${userErrorMessage(error)}`, 'error')
         return
       }
       if (hasContractInputs(contract)) {

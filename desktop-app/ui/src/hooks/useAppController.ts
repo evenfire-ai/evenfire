@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   AccessCatalog,
   PendingWorkflowApproval,
@@ -616,6 +617,7 @@ export function useAppController() {
     currentEnvironmentKey: auth.runtimeConfigState?.envKey ?? '',
     currentTeamName,
     isAuthenticated: auth.isAuthenticated,
+    sessionRenewal: auth.sessionRenewal,
     loadMenuData: postPaintDataReady,
     navItem: nav.navItem,
     pushToast,
@@ -1070,6 +1072,8 @@ export function useAppController() {
             auth.setDependencyHealth(null)
           })
         const sessionState = await window.clerum.auth.getSessionState()
+        // Before any other wait: a change that main reports after this answer is newer than it.
+        auth.setSessionRenewal(sessionState.sessionRenewal ?? 'ok')
         const authenticated = Boolean(sessionState.authenticated && sessionState.me)
         const nextSessionGeneration =
           Number.isSafeInteger(sessionState.sessionGeneration) &&
@@ -1218,6 +1222,7 @@ export function useAppController() {
       auth.setIsAuthenticated,
       auth.setMe,
       auth.setPassword,
+      auth.setSessionRenewal,
       auth.refreshDesktopReleaseStatus,
       authenticatedPrincipalIdentity,
       chat.resetChat,
@@ -1301,7 +1306,7 @@ export function useAppController() {
       } catch (error) {
         reflectSignedOutState()
         fullSetStatus(
-          `Signed out, but could not refresh the desktop session: ${error instanceof Error ? error.message : String(error)}`,
+          `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
           'warn'
         )
       }
@@ -1310,7 +1315,7 @@ export function useAppController() {
       if (logoutGeneration !== null) {
         reflectSignedOutState()
         fullSetStatus(
-          `Signed out, but could not refresh the desktop session: ${error instanceof Error ? error.message : String(error)}`,
+          `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
           'warn'
         )
         return logoutGeneration
@@ -1448,10 +1453,7 @@ export function useAppController() {
         void chat
           .switchToChat(agentName, targetChatId, {
             onCurrentError: error => {
-              fullSetStatus(
-                `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
-                'error'
-              )
+              fullSetStatus(`Could not open conversation: ${userErrorMessage(error)}`, 'error')
             },
           })
           .catch(() => undefined)
@@ -1521,10 +1523,7 @@ export function useAppController() {
         void chat
           .switchToChat(agentName, targetChatId, {
             onCurrentError: error => {
-              fullSetStatus(
-                `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
-                'error'
-              )
+              fullSetStatus(`Could not open conversation: ${userErrorMessage(error)}`, 'error')
             },
           })
           .catch(() => undefined)
@@ -1672,10 +1671,7 @@ export function useAppController() {
           try {
             await chat.switchToChat(targetAgent, targetChatId, {
               onCurrentError: error => {
-                fullSetStatus(
-                  `Could not open notification: ${error instanceof Error ? error.message : String(error)}`,
-                  'error'
-                )
+                fullSetStatus(`Could not open notification: ${userErrorMessage(error)}`, 'error')
               },
             })
           } catch {
@@ -1692,10 +1688,7 @@ export function useAppController() {
         nav.setSelectedAgent(targetAgent)
         nav.activateChatTab(targetAgent, targetChatId || null, undefined, true)
       } catch (error) {
-        fullSetStatus(
-          `Could not open notification: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
+        fullSetStatus(`Could not open notification: ${userErrorMessage(error)}`, 'error')
       }
     },
     [
@@ -1782,11 +1775,7 @@ export function useAppController() {
         void queryClient.invalidateQueries({
           queryKey: desktopQueryKeys.workflowRuns(target.namespace, target.name, 20),
         })
-        fullSetStatus(
-          'Could not refresh workflow results: ' +
-            (error instanceof Error ? error.message : String(error)),
-          'error'
-        )
+        fullSetStatus('Could not refresh workflow results: ' + userErrorMessage(error), 'error')
       }
     },
     [
@@ -1850,11 +1839,7 @@ export function useAppController() {
         void queryClient.invalidateQueries({
           queryKey: desktopQueryKeys.workflowDetail(target.recipeNamespace, target.recipeName),
         })
-        fullSetStatus(
-          'Could not open SDK notification: ' +
-            (error instanceof Error ? error.message : String(error)),
-          'error'
-        )
+        fullSetStatus('Could not open SDK notification: ' + userErrorMessage(error), 'error')
       }
     },
     [fullSetStatus, nav.handleNavSelect, queryClient]
@@ -1946,6 +1931,7 @@ export function useAppController() {
     showRuntimeConfigSelector: auth.showRuntimeConfigSelector,
     dependencyHealth: auth.dependencyHealth,
     hasDependencyOutage: auth.hasDependencyOutage,
+    sessionRenewal: auth.sessionRenewal,
     loginScreen: auth.loginScreen,
     browserSignIn: auth.browserSignIn,
     refreshLoginMethods: auth.refreshLoginMethods,

@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { RpcAgentConnectors, RpcConnector } from '../../../../src/types'
 import { connectorRowKey, isActionableConnector, isSharedConnector } from '../../lib/connectorRows'
 import { formatMcpServerDisplayName } from '../../lib/format'
@@ -13,7 +14,7 @@ export { isActionableConnector, isSharedConnector }
 const EMPTY_AGENTS: RpcAgentConnectors[] = []
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

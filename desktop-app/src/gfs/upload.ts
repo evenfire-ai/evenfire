@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { type Readable, Transform } from 'node:stream'
 import type { SessionSend } from '../httpClient.js'
+import { SessionUnconfirmedError } from '../sessionUnconfirmed.js'
 
 const GFS_UPLOAD_V2_DEFAULT_PRODUCT_MAX_BYTES = 200 * 1024 * 1024
 export const GFS_UPLOAD_V2_PROTOCOL_MAX_BYTES = 1024 * 1024 * 1024
@@ -303,7 +304,14 @@ function sendJson<T>(
   url: string,
   options: { body?: unknown; timeoutMs?: number; signal?: AbortSignal }
 ): Promise<T> {
-  return input.send(token => input.transport.requestJson<T>(method, url, { ...options, token }))
+  return input.send(
+    token => {
+      // `send` may have waited, and the scope may have ended meanwhile.
+      assertAuthEpoch(input)
+      return input.transport.requestJson<T>(method, url, { ...options, token })
+    },
+    { signal: options.signal }
+  )
 }
 
 function unwrap<T>(value: unknown): T {
@@ -329,6 +337,8 @@ function retryable(status: number): boolean {
 }
 
 function retryableError(error: unknown): boolean {
+  // The server refused the token or the request was not sent: neither is a network failure.
+  if (error instanceof SessionUnconfirmedError) return false
   if (error instanceof Error && error.name === 'AbortError') return false
   if (error instanceof Error && error.message.startsWith('source_changed:')) return false
   if (error instanceof Error && error.message.startsWith('resume_part_mismatch:')) return false
@@ -411,6 +421,7 @@ function retryAfterOf(error: unknown): number | undefined {
 }
 
 function ambiguousLifecycleError(error: unknown): boolean {
+  if (error instanceof SessionUnconfirmedError) return false
   const status =
     error && typeof error === 'object' && typeof (error as { status?: unknown }).status === 'number'
       ? Number((error as { status: number }).status)
@@ -795,47 +806,54 @@ async function putPart(
     await assertSourceIdentity(input)
     const checksum = await checksumPart(input.filePath, start, start + length - 1)
     await assertSourceIdentity(input)
-    const source = createReadStream(input.filePath, {
-      start,
-      end: start + length - 1,
-      highWaterMark: 1024 * 1024,
-    })
-    let loadedBytes = 0
-    const body = new Transform({
-      transform(chunk, _encoding, callback) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-        loadedBytes += buffer.length
-        onByteProgress?.(Math.min(length, loadedBytes))
-        callback(null, buffer)
-      },
-    })
-    source.pipe(body)
+    const sendPart = async (token: string): Promise<UploadPartResponse> => {
+      // `send` may have waited, and the scope may have ended meanwhile. The file is opened here
+      // for the same reason: a request that is never sent leaves nothing to close.
+      assertAuthEpoch(input)
+      const source = createReadStream(input.filePath, {
+        start,
+        end: start + length - 1,
+        highWaterMark: 1024 * 1024,
+      })
+      let loadedBytes = 0
+      const body = new Transform({
+        transform(chunk, _encoding, callback) {
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          loadedBytes += buffer.length
+          onByteProgress?.(Math.min(length, loadedBytes))
+          callback(null, buffer)
+        },
+      })
+      source.pipe(body)
+      const answer = await input.transport.requestPart(
+        joinUrl(
+          input.baseUrl,
+          uploadPath(
+            input.drive,
+            `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}/parts/${partNumber}`
+          )
+        ),
+        token,
+        {
+          'content-type': 'application/offset+octet-stream',
+          'upload-part-number': String(partNumber),
+          'upload-offset': String(start),
+          'upload-chunk-length': String(length),
+          'upload-checksum': `sha256 ${checksum.base64}`,
+          'content-length': String(length),
+        },
+        body,
+        GFS_UPLOAD_V2_PART_TIMEOUT_MS,
+        signal
+      )
+      // `send` finds out what a refused token means only from an error.
+      if (answer.status === 401) throw uploadPartError(answer.status, answer.text)
+      return answer
+    }
     let response: UploadPartResponse
     try {
       assertAuthEpoch(input)
-      response = await input.send(token =>
-        input.transport.requestPart(
-          joinUrl(
-            input.baseUrl,
-            uploadPath(
-              input.drive,
-              `/api/v1/me/gfs/uploads/${encodeURIComponent(session.uploadId)}/parts/${partNumber}`
-            )
-          ),
-          token,
-          {
-            'content-type': 'application/offset+octet-stream',
-            'upload-part-number': String(partNumber),
-            'upload-offset': String(start),
-            'upload-chunk-length': String(length),
-            'upload-checksum': `sha256 ${checksum.base64}`,
-            'content-length': String(length),
-          },
-          body,
-          GFS_UPLOAD_V2_PART_TIMEOUT_MS,
-          signal
-        )
-      )
+      response = await input.send(sendPart, { bodyBytes: length, signal })
     } catch (error) {
       if (signal?.aborted) throw signal.reason ?? error
       if (!retryableError(error)) throw error
@@ -901,7 +919,13 @@ async function runParts(
   committedParts: ReadonlySet<number> = new Set(),
   signal?: AbortSignal,
   shouldPause: () => boolean = () => false
-): Promise<{ paused: boolean; failed: number[]; retryableFailures: number }> {
+): Promise<{
+  paused: boolean
+  failed: number[]
+  retryableFailures: number
+  /** Why some part failed, when it was not for the part itself. */
+  unconfirmed?: SessionUnconfirmedError
+}> {
   const parts = Array.from({ length: session.partCount }, (_, partNumber) => ({
     partNumber,
     offsetBytes: partNumber * session.partBytes,
@@ -1025,7 +1049,8 @@ async function runParts(
     const retryParts = parts.filter(part => retryableFailed.has(part.partNumber))
     await execute(retryParts, fallbackConcurrency)
   }
-  return { paused: shouldPause(), failed: [...failed.keys()], retryableFailures }
+  const unconfirmed = [...failed.values()].find(error => error instanceof SessionUnconfirmedError)
+  return { paused: shouldPause(), failed: [...failed.keys()], retryableFailures, unconfirmed }
 }
 
 function uploadPartError(status: number, text: string): Error & { status: number } {
@@ -1416,6 +1441,7 @@ export class DesktopGfsUploadJob {
         { signal: this.abortController.signal }
       )
     } catch (error) {
+      if (error instanceof SessionUnconfirmedError) throw error
       const allowLegacyFallback = allowsLegacyCapabilityFallback(error)
       throw new DesktopUploadCapabilityError('GFS resumable upload capabilities are unavailable', {
         cause: error,
@@ -1581,7 +1607,7 @@ export class DesktopGfsUploadJob {
         return status.session
       }
       if (result.failed.length > 0)
-        throw new Error('One or more upload parts could not be committed.')
+        throw result.unconfirmed ?? new Error('One or more upload parts could not be committed.')
       await assertSourceIdentity(this.input)
       this.assertAuthEpoch()
       this.state = 'finalizing'

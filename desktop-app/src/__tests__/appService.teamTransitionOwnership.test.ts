@@ -134,6 +134,7 @@ describe('AppService deliberate team transition ownership', () => {
     getMeResponse.resolve(me)
 
     await expect(restore).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: true,
       me,
       sessionGeneration: 1,
@@ -258,6 +259,7 @@ describe('AppService deliberate team transition ownership', () => {
     })
     await save
     await expect(restore).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: true,
       me,
       sessionGeneration: 3,

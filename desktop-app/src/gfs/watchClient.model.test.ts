@@ -106,6 +106,20 @@ class System {
   private nextOwnerId = 1
   private opaque = 0
 
+  private check(): Promise<GfsWatchSessionVerdict> {
+    return new Promise((resolve, reject) => {
+      const { token } = this.ref
+      this.checks.push({
+        token,
+        at: this.clock.elapsed,
+        answered: false,
+        delivered: false,
+        resolve,
+        reject,
+      })
+    })
+  }
+
   constructor(
     readonly s: fc.Scheduler,
     seed: number
@@ -123,18 +137,8 @@ class System {
         if (this.ref.token === null) throw new Error('Not authenticated')
         return request(this.ref.token)
       },
-      checkSession: () =>
-        new Promise((resolve, reject) => {
-          const { token } = this.ref
-          this.checks.push({
-            token,
-            at: this.clock.elapsed,
-            answered: false,
-            delivered: false,
-            resolve,
-            reject,
-          })
-        }),
+      onRefused: () => this.check(),
+      checkSession: () => this.check(),
     })
     const network = this.net.fetch
     this.net.fetch = (input, init) => {

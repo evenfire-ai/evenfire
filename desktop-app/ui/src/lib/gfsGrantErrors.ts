@@ -9,6 +9,10 @@
  * it — but lose the IPC wrapper, which names our own process boundary and
  * means nothing to a user.
  */
+import {
+  SESSION_UNCONFIRMED_TEXT,
+  isSessionUnconfirmedMessage,
+} from '../../../src/sessionUnconfirmed'
 
 export interface GfsGrantErrorPresentation {
   /** Matched server error code, or null when the message is passed through. */
@@ -46,6 +50,20 @@ const IPC_WRAPPER_PREFIX = /^Error invoking remote method '[^']*':\s*(?:[A-Za-z]
 
 export function stripIpcWrapper(message: string): string {
   return message.replace(IPC_WRAPPER_PREFIX, '')
+}
+
+/**
+ * The request was refused or not sent because main has to renew the session, which goes on. It
+ * changed nothing on the server and says nothing about what the user may see.
+ */
+export function isSessionUnconfirmed(error: unknown): boolean {
+  return isSessionUnconfirmedMessage(stripIpcWrapper(rawMessage(error)))
+}
+
+const SESSION_UNCONFIRMED: GfsGrantErrorPresentation = {
+  code: null,
+  message: SESSION_UNCONFIRMED_TEXT,
+  severity: 'error',
 }
 
 /**
@@ -233,6 +251,7 @@ function describeRateLimited(raw: string, subject: string): GfsGrantErrorPresent
 export function describeGfsReadError(error: unknown): GfsGrantErrorPresentation {
   const raw = rawMessage(error)
 
+  if (isSessionUnconfirmed(raw)) return SESSION_UNCONFIRMED
   if (isRateLimited(raw)) return describeRateLimited(raw, 'file requests')
 
   return {
@@ -245,6 +264,7 @@ export function describeGfsReadError(error: unknown): GfsGrantErrorPresentation 
 export function describeGfsGrantError(error: unknown): GfsGrantErrorPresentation {
   const raw = rawMessage(error)
 
+  if (isSessionUnconfirmed(raw)) return SESSION_UNCONFIRMED
   if (isRateLimited(raw)) return describeRateLimited(raw, 'permission changes')
 
   for (const [code, message] of Object.entries(GFS_GRANT_ERROR_MESSAGES)) {

@@ -188,6 +188,7 @@ function installBridge(harness: BrowserSignInHarness) {
     }),
     onExternalLogout: vi.fn(() => () => undefined),
     onSessionCleared: vi.fn(() => () => undefined),
+    onSessionRenewalChanged: vi.fn(() => () => undefined),
   }
   window.clerum = { ...window.clerum, auth: { ...window.clerum?.auth, ...auth } } as never
 

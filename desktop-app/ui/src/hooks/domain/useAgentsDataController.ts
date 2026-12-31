@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog } from '../../../../src/types'
 import { desktopQueryKeys } from './queryKeys'
 
@@ -10,7 +11,7 @@ const EMPTY_AGENT_DISPLAY_BY_NAME: Record<string, string> = {}
 const EMPTY_MCP_SERVERS_BY_AGENT: Record<string, string[]> = {}
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 export function useAgentsDataController() {

@@ -105,6 +105,7 @@ async function main() {
     log,
     readHopDepth: () => 0,
     sendWithSession: request => request(sessionToken),
+    onRefused: async () => 'alive',
     checkSession: async () => 'alive',
   })
   registerGfsWatchIpcHandlers(client)

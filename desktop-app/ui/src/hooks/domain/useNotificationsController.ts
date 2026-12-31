@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NOTIFICATION_ALERT_SOUND_SRC } from '@constants/notifications'
+import { isSessionUnconfirmed } from '@lib/gfsGrantErrors'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   PendingWorkflowApproval,
   WorkflowApprovalDecisionResult,
@@ -389,10 +391,7 @@ export function useNotificationsController({
         setPendingApprovals(activeApprovals(Array.isArray(items) ? items : []))
       } catch (error) {
         if (!silent) {
-          setStatus(
-            `Failed loading pending approvals: ${error instanceof Error ? error.message : String(error)}`,
-            'error'
-          )
+          setStatus(`Failed loading pending approvals: ${userErrorMessage(error)}`, 'error')
         }
       } finally {
         if (showLoadingState) {
@@ -529,7 +528,8 @@ export function useNotificationsController({
         })
         return
       }
-      if (event.type === 'error') {
+      // The window already says, for as long as it lasts, that the session is not confirmed.
+      if (event.type === 'error' && !isSessionUnconfirmed(event.message)) {
         const message = `Notification stream degraded: ${event.message}`
         if (lastNotificationStreamErrorRef.current !== message) {
           lastNotificationStreamErrorRef.current = message
@@ -550,9 +550,7 @@ export function useNotificationsController({
       .catch(error => {
         if (disposed) return
         setPendingApprovalsLoading(false)
-        const message = `Notification stream unavailable: ${
-          error instanceof Error ? error.message : String(error)
-        }`
+        const message = `Notification stream unavailable: ${userErrorMessage(error)}`
         lastNotificationStreamErrorRef.current = message
         setStatus(message, 'error', undefined, { global: false, toast: true })
       })
@@ -600,10 +598,7 @@ export function useNotificationsController({
         )
         void handleRefreshPendingApprovals({ silent: true })
       } catch (error) {
-        setStatus(
-          `Approval action failed: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
+        setStatus(`Approval action failed: ${userErrorMessage(error)}`, 'error')
       } finally {
         setPendingApprovalActionId(null)
       }

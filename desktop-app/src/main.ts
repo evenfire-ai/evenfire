@@ -114,6 +114,11 @@ const appService = new AppService({
       mainWindow.webContents.send('auth:sessionCleared')
     }
   },
+  onSessionRenewalChanged: state => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('auth:sessionRenewal', state)
+    }
+  },
   // C-1: the snapshot crosses as the service built it. With no window nothing is sent; the
   // snapshot stays in the service, where auth:getBrowserSignInState returns it (D13).
   onBrowserSignInChanged: snapshot => {
@@ -213,7 +218,9 @@ function emitWindowControlsState(win: BrowserWindow): void {
  * app-wide (not per-window); `send` is a no-op when the webContents is gone.
  * The sandbox UI session loop gets the same tick: a cookie that expired during
  * sleep is re-minted now instead of whenever its timer catches up.
- * The browser sign-in deadline is checked first (D12): a sleep may have kept its
+ * The session is told first, and it only starts work: every other listener makes requests, and
+ * they must find the renewal of an expired token already on its way.
+ * The browser sign-in deadline is checked next (D12): a sleep may have kept its
  * timer from firing, and a throwing listener ahead of it would skip the check.
  */
 function wirePowerMonitor(): void {
@@ -222,6 +229,9 @@ function wirePowerMonitor(): void {
       mainWindow.webContents.send('system:resume')
     }
   }
+  const renewSession = () => appService.onWake()
+  powerMonitor.on('resume', renewSession)
+  powerMonitor.on('unlock-screen', renewSession)
   const checkBrowserSignInDeadline = () => appService.checkBrowserSignInDeadline()
   powerMonitor.on('resume', checkBrowserSignInDeadline)
   powerMonitor.on('unlock-screen', checkBrowserSignInDeadline)

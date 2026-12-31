@@ -1,3 +1,4 @@
+import { userErrorMessage } from '@lib/userErrorMessage'
 import {
   canonicalizeDesktopRestEndpoint,
   desktopRestEndpointOrigin,
@@ -313,7 +314,7 @@ export function createDesktopEnvironmentSetupHandler({
             await onSessionNeedsLoad({ preserveNav: true })
           } catch (error) {
             setStatus(
-              `Could not reload the current desktop session: ${error instanceof Error ? error.message : String(error)}`,
+              `Could not reload the current desktop session: ${userErrorMessage(error)}`,
               'error'
             )
             return
@@ -416,7 +417,7 @@ export function createDesktopEnvironmentSetupHandler({
         await onSessionNeedsLoad({ preserveNav: true })
       } catch (error) {
         setStatus(
-          `Could not load the selected desktop environment: ${error instanceof Error ? error.message : String(error)}`,
+          `Could not load the selected desktop environment: ${userErrorMessage(error)}`,
           'error'
         )
       }

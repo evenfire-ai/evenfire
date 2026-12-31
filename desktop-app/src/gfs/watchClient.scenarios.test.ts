@@ -663,6 +663,7 @@ describe('frames and stream end', () => {
       clock: new (await import('../../testSupport/gfsWatch/virtualClock.js')).VirtualClock(),
       readHopDepth: () => 0,
       sendWithSession: request => request('token'),
+      onRefused: async () => 'alive',
       checkSession: async () => 'alive',
       log: { warn: () => {}, error: () => {} },
     })
@@ -1492,6 +1493,26 @@ describe('a renewed session and a refused token', () => {
     check.answer('ended')
     await h.settle()
     expect(expired()).toHaveLength(1)
+  })
+
+  it('says which token a 401 refused, once, and only then', async () => {
+    await start({ keys: [A] })
+    recordChecks('inconclusive')
+    h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+    await h.settle()
+    await h.advance(60_000)
+    expect(h.verdicts).toBeGreaterThan(2)
+    expect(h.refusedTokens).toEqual([h.appToken])
+  })
+
+  it('does not call a token refused when the version of the app was', async () => {
+    await start({ keys: [A] })
+    h.server.getPolicy = () => ({ kind: 'error', status: 426, code: 'upgrade_required' })
+    h.server.eof()
+    await h.settle()
+    await h.advance(6_000)
+    expect(h.verdicts).toBeGreaterThan(0)
+    expect(h.refusedTokens).toEqual([])
   })
 
   it('a live session with the same token reopens the watch', async () => {

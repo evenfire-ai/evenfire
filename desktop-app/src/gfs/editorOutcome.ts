@@ -1,10 +1,12 @@
 import { ApiError } from '../httpClient.js'
+import { SESSION_UNCONFIRMED_REASON, SessionUnconfirmedError } from '../sessionUnconfirmed.js'
 import { EditorTextError } from './editorTextCodec.js'
 import { EditorContentError } from './editorTransport.js'
 
 export type EditorSaveTarget = { resourceId: string; drive: string; ifMatch: number; bytes: number }
 export type EditorSaveOutcome =
   | { kind: 'saved'; version: number; authorityTupleCurrent?: boolean }
+  | { kind: 'refused'; reason?: typeof SESSION_UNCONFIRMED_REASON }
   | {
       kind:
         | 'success_unverified'
@@ -13,7 +15,6 @@ export type EditorSaveOutcome =
         | 'not_found'
         | 'deleted'
         | 'unsupported_type'
-        | 'refused'
         | 'invalid'
         | 'too_large'
     }
@@ -33,6 +34,9 @@ export function classifyEditorSave(
   target: EditorSaveTarget,
   originalRouteVerified: boolean
 ): EditorSaveOutcome {
+  // The server refused the token, so it wrote nothing.
+  if (result.status === 'rejected' && result.reason instanceof SessionUnconfirmedError)
+    return { kind: 'refused', reason: SESSION_UNCONFIRMED_REASON }
   if (!originalRouteVerified) return { kind: 'unknown' }
   if (result.status === 'fulfilled') {
     const value =
@@ -129,6 +133,7 @@ export function classifyEditorReadFailure(
   error: unknown,
   route: 'resolve' | 'content'
 ): EditorReadFailure {
+  if (error instanceof SessionUnconfirmedError) return 'retryable'
   if (error instanceof ApiError) {
     if (error.status === 401) return 'session_expired'
     if (error.status === 429 || (error.status >= 500 && error.status <= 599)) return 'retryable'

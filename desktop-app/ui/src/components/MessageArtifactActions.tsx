@@ -7,6 +7,7 @@ import { MarkdownFailureBoundary } from '@components/MarkdownFailureBoundary'
 import { HTML_PREVIEW_ARTIFACT_MAX_BYTES } from '@constants/htmlPreview'
 import { type ArtifactPresentationOwner } from '@lib/artifactPresentation'
 import { extractArtifactNames } from '@lib/artifacts'
+import { userErrorMessage } from '@lib/userErrorMessage'
 
 type MessageArtifactActionsProps = {
   hostRef: string
@@ -265,7 +266,7 @@ function OwnedMessageArtifactActions({
       const buffer = await fetchArtifactBuffer(filename)
       triggerBrowserDownload(filename, buffer)
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error))
+      setActionError(userErrorMessage(error))
     } finally {
       setDownloadingFile(null)
     }
@@ -280,7 +281,7 @@ function OwnedMessageArtifactActions({
         triggerBrowserDownload(artifact.name, buffer)
       }
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error))
+      setActionError(userErrorMessage(error))
     } finally {
       setDownloadingAll(false)
     }
@@ -366,7 +367,7 @@ function OwnedMessageArtifactActions({
     } catch (error) {
       if (!stillCurrent()) return
       if (claim) presentationOwner?.hide(claim)
-      setActionError(error instanceof Error ? error.message : String(error))
+      setActionError(userErrorMessage(error))
       setPreviewOpenByFile(previous => ({ ...previous, [filename]: false }))
     } finally {
       setLoadingPreview(current => (current?.request === request ? null : current))

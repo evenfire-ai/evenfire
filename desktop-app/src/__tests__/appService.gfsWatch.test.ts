@@ -379,12 +379,15 @@ describe.each(SESSION_TOKEN_VERSIONS)(
   version => {
     beforeEach(() => useSessionTokens(version))
 
+    /** A V2 session is renewed before `/me` is asked, and a renewal that fails is tried again. */
+    const renewalGivesUp = () => (version === 'V2' ? h.advance(2_000) : undefined)
+
     it('T-CB64: a session_expired frame asks /me once; a 2xx keeps the session, tells nobody and reopens with the same keys', async () => {
       const { token } = await readyWithKeys()
       h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
       await h.settle()
       expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
-      expect(h.service.sessionToken).toBe(token)
+      expect(bindingOf(h.service.sessionToken)).toEqual(bindingOf(token))
       expect(h.onSessionCleared).not.toHaveBeenCalled()
       expect(h.owner().ofType('sessionExpired')).toEqual([])
       await h.advance(6_000)
@@ -459,6 +462,7 @@ describe.each(SESSION_TOKEN_VERSIONS)(
       }
       h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
       await h.settle()
+      await renewalGivesUp()
       expect(h.client.inspect().stop?.timer).not.toBeNull()
 
       endSession()
@@ -478,6 +482,7 @@ describe.each(SESSION_TOKEN_VERSIONS)(
       }
       h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
       await h.settle()
+      await renewalGivesUp()
       const { sessionToken } = h.service
       h.service.sessionToken = sessionToken
       await h.settle()
@@ -488,9 +493,12 @@ describe.each(SESSION_TOKEN_VERSIONS)(
     it('a login over a live session opens the watch as the user who signed in', async () => {
       await readyWithKeys()
       const askedAs: unknown[] = []
-      const door = h.service as unknown as { sendWithSession(...args: unknown[]): Promise<unknown> }
-      const send = door.sendWithSession.bind(h.service)
-      door.sendWithSession = (...args) => {
+      type Door = Record<string, (...args: unknown[]) => Promise<unknown>>
+      const internals = h.service as unknown as Door & { sessionCore: Door }
+      const [door, name] =
+        version === 'V1' ? [internals, 'sendWithSession'] : [internals.sessionCore, 'send']
+      const send = door[name]!.bind(door)
+      door[name] = (...args) => {
         askedAs.push(h.service.me?.id)
         return send(...args)
       }
@@ -521,14 +529,16 @@ describe.each(SESSION_TOKEN_VERSIONS)(
       expect(h.onSessionCleared).not.toHaveBeenCalled()
     })
 
-    it('T-CB64: each 401 of a reopening GET asks /me once', async () => {
+    it('T-CB64: each 401 of a reopening GET asks /me once, and not again right after a renewal', async () => {
       await readyWithKeys()
       h.server.getPolicy = () => ({ kind: 'error', status: 401, code: 'unauthorized' })
       h.server.frame({ type: 'stream.closing', reason: 'listener_lost' })
       await h.settle()
       await h.advance(6_000)
-      expect(h.server.gets.length).toBeGreaterThan(1)
-      expect(h.service.authClient.getMe).toHaveBeenCalledTimes(h.server.gets.length - 1)
+      expect(h.server.gets.length).toBeGreaterThan(2)
+      expect(h.service.authClient.getMe).toHaveBeenCalledTimes(
+        version === 'V1' ? h.server.gets.length - 1 : 1
+      )
       expect(h.owner().ofType('sessionExpired')).toEqual([])
     })
 

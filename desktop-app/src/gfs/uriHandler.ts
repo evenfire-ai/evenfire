@@ -509,18 +509,21 @@ export class GfsClient {
   ): Promise<{ resource: ResolvedGfsResource; bytes: ArrayBuffer }> {
     // resolveUri runs first and already surfaces its own verdict, so a 429 on the
     // resolve leg reaches the renderer with the resolve message, not this one.
-    const resource = await send(token => this.resolveUri(uri, token, opts?.signal))
+    const wait = { signal: opts?.signal }
+    const resource = await send(token => this.resolveUri(uri, token, opts?.signal), wait)
     try {
       // The unbounded call keeps the exact 2-arg `fetchBytes` signature so
       // existing callers stay byte-for-byte unchanged; any bound or
       // cancellable call passes the opts object.
       const bytes =
         opts?.maxBytes !== undefined || opts?.signal !== undefined
-          ? await send(token =>
-              this.transport.fetchBytes(this.proxyUrl(resource), token, {
-                maxBytes: opts?.maxBytes,
-                signal: opts?.signal,
-              })
+          ? await send(
+              token =>
+                this.transport.fetchBytes(this.proxyUrl(resource), token, {
+                  maxBytes: opts?.maxBytes,
+                  signal: opts?.signal,
+                }),
+              wait
             )
           : await send(token => this.transport.fetchBytes(this.proxyUrl(resource), token))
       return { resource, bytes }
@@ -545,19 +548,22 @@ export class GfsClient {
     opts: { maxBytes: number; signal?: AbortSignal },
     onChunk: (chunk: Uint8Array) => Promise<void>
   ): Promise<{ resource: ResolvedGfsResource; bytes: number }> {
-    const resource = await send(token => this.resolveUri(uri, token, opts.signal))
+    const wait = { signal: opts.signal }
+    const resource = await send(token => this.resolveUri(uri, token, opts.signal), wait)
     try {
       const fetchByteStream = this.transport.fetchByteStream?.bind(this.transport)
       if (fetchByteStream) {
-        const bytes = await send(token =>
-          fetchByteStream(this.proxyUrl(resource), token, opts, onChunk)
+        const bytes = await send(
+          token => fetchByteStream(this.proxyUrl(resource), token, opts, onChunk),
+          wait
         )
         return { resource, bytes }
       }
       // Fallback for a transport without a streaming fetch: the payload is
       // whole, but the ceiling is still enforced before it is handed over.
-      const buffer = await send(token =>
-        this.transport.fetchBytes(this.proxyUrl(resource), token, opts)
+      const buffer = await send(
+        token => this.transport.fetchBytes(this.proxyUrl(resource), token, opts),
+        wait
       )
       await onChunk(new Uint8Array(buffer))
       return { resource, bytes: buffer.byteLength }

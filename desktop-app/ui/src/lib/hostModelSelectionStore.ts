@@ -46,6 +46,7 @@ import {
   setPendingModelIntent,
   setPreChatModelIntent,
 } from './hostModelIntentStore'
+import { userErrorMessage } from './userErrorMessage'
 
 /** Token embedded in a rejection message when the model is outside the allowlist. */
 const MODEL_NOT_ALLOWED_TOKEN = 'model_not_allowed'
@@ -648,7 +649,7 @@ async function runSelectionWrites(
       return finish(true)
     } catch (error) {
       if (entry.scopeGeneration !== ownerScope) return false
-      const message = error instanceof Error ? error.message : String(error)
+      const message = userErrorMessage(error)
       if (entry.queuedModel && currentSeq !== entry.seq && message.includes('model_not_allowed')) {
         currentModel = entry.queuedModel
         currentSeq = entry.seq

@@ -324,6 +324,7 @@ describe('AppService invitation configuration lookup', () => {
       expect(clearSessionToken).not.toHaveBeenCalled()
 
       await expect(service.getSessionState()).resolves.toEqual({
+        sessionRenewal: 'ok',
         authenticated: false,
         me: null,
         sessionGeneration: 0,
@@ -370,6 +371,7 @@ describe('AppService invitation configuration lookup', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
       await expect(service.getSessionState()).resolves.toEqual({
+        sessionRenewal: 'ok',
         authenticated: false,
         me: null,
         sessionGeneration: 0,
@@ -440,6 +442,7 @@ describe('AppService invitation configuration lookup', () => {
       legacyEnvKeys: [getActiveLegacyRestOnlyEnvKey()],
     })
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: true,
       me,
       sessionGeneration: 3,
@@ -535,7 +538,10 @@ describe('AppService invitation configuration lookup', () => {
         configuredRpcOrigin: new URL(runtime.config.rpcProxyBaseUrl).origin,
       },
     }
-    await expect(Promise.all([first, second])).resolves.toEqual([expected, expected])
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      expected,
+      { ...expected, sessionRenewal: 'ok' },
+    ])
     expect(getSessionToken).toHaveBeenCalledTimes(1)
     expect(getMe).toHaveBeenCalledTimes(1)
   })
@@ -580,6 +586,7 @@ describe('AppService invitation configuration lookup', () => {
     service.savedSessionRestoreAttemptedAtMs = 0
 
     await expect(service.getSessionState()).resolves.toEqual({
+      sessionRenewal: 'ok',
       authenticated: false,
       me: null,
       sessionGeneration: logoutGeneration,

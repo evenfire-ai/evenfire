@@ -10,17 +10,21 @@
  * asked by.
  *
  * Invariants, checked once nothing is pending:
- * - list-one-request: a listing makes one request, and it is the listing itself.
+ * - list-one-request: a listing makes one request, and it is the listing itself. After a 401 main
+ *   also asks whether the session is over, which is not counted here. It makes none if it was
+ *   asked during a renewal and the session changed meanwhile, and then it rejects.
  * - decide-no-switch: a decision never calls `switch-team`.
  * - list-owner: a listing answered after the session's user changed rejects as
- *   `stale_auth_epoch`; with the same user, a backend error arrives as it is.
+ *   `stale_auth_epoch`; with the same user, a backend error arrives as it is, and a 401 as the
+ *   error that does not end the session.
  * - list-content: with the same user, an answered listing returns exactly the
  *   user's approvals, in the backend's order.
  * - decide-owner: a decision only leaves with a token of the user who asked for
  *   it, while that user is signed in, and it rejects if it did not leave.
  * - decide-sent: asked with the user signed in, a decision leaves once and
  *   resolves, whatever is asked afterwards. The exception is a logout, a login
- *   or a change of backend that was already on its way to the auth owner.
+ *   or a change of backend that was already on its way to the auth owner, or that got there while
+ *   the decision waited for a renewal of the session. It then rejects.
  *
  * Seed: APPROVALS_MODEL_SEED, runs: APPROVALS_MODEL_RUNS, replay of a failed
  * run: APPROVALS_MODEL_PATH. APPROVALS_MODEL_INVARIANTS limits the check to a
@@ -130,6 +134,8 @@ type Listing = {
   outcome: Outcome<string[]> | null
   /** A logout, a login or a change of backend was open at some point of its life. */
   sessionMoved: boolean
+  /** Asked while the session was being renewed. */
+  renewing: boolean
 }
 type Decision = {
   cause: string
@@ -143,6 +149,8 @@ type Decision = {
    */
   userSettled: boolean
   queueHeld: boolean
+  /** Asked while the session was being renewed. */
+  renewing: boolean
   outcome: Outcome<WorkflowApprovalDecisionResult> | null
 }
 /** A `listWorkflows`, stopped at its home team request or inside its hop. */
@@ -231,6 +239,7 @@ function startListing(real: Real, failWith: number | null = null) {
     userAtSettle: null,
     outcome: null,
     sessionMoved: sessionMoving(real),
+    renewing: isRenewing(real),
   }
   real.listings.push(listing)
   // Released at once: it only fixes the status. The scheduler still decides
@@ -338,6 +347,7 @@ class Decide extends Step {
       ownerFree: user !== null && ownerFree(real),
       userSettled: user !== null && !sessionMoving(real),
       queueHeld: real.workflows.some(atHomeRequest),
+      renewing: isRenewing(real),
       outcome: null,
     }
     real.decisions.push(decision)
@@ -518,17 +528,31 @@ const commandArb = fc.oneof(
 
 // ─── Checks at rest ──────────────────────────────────────────────────────────
 
+const isSessionCheck = ({ path }: { path: string }) =>
+  path === '/api/v1/auth/session/renew' || path === '/api/v1/me'
+
 const isStale = (error: Error) => /^stale_auth_epoch:/.test(error.message)
+const isRenewing = ({ app }: Real) =>
+  !(app as unknown as { sessionCore: { isReady: boolean } }).sessionCore.isReady
+const isNotSent = (error: Error) => isStale(error) || error.message === 'Not authenticated'
 
 function checkListing(real: Real, listing: Listing) {
   const { cause, user, outcome, failWith } = listing
-  const requests = real.rest.log.filter(request => request.cause === cause)
+  const requests = real.rest.log.filter(
+    request => request.cause === cause && !isSessionCheck(request)
+  )
   if (!outcome) throw new Error(`${cause} never settled`)
   const answer = outcome.ok ? `[${outcome.value.join()}]` : outcome.error.message
 
   if (user === null) {
     if (outcome.ok) report(real, 'list-owner', `${cause} with no session returned ${answer}`)
     if (requests.length > 0) report(real, 'list-one-request', `${cause} left with no session`)
+    return
+  }
+  if (requests.length === 0 && listing.renewing && !outcome.ok) {
+    real.seen.add('listing not sent after the session changed')
+    if (!isNotSent(outcome.error))
+      report(real, 'list-owner', `${cause} of ${user} got ${answer} and was not sent`)
     return
   }
   if (requests.length !== 1 || !isApprovalsListing(requests[0]!)) {
@@ -547,7 +571,12 @@ function checkListing(real: Real, listing: Listing) {
   }
   if (failWith !== null) {
     real.seen.add('listing failed under the same user')
-    if (outcome.ok || outcome.error.status !== failWith) {
+    const arrived =
+      !outcome.ok &&
+      (failWith === 401
+        ? outcome.error.message.startsWith('session_unconfirmed:')
+        : outcome.error.status === failWith)
+    if (!arrived) {
       report(real, 'list-owner', `${cause} of ${user} got ${answer} for a backend ${failWith}`)
     }
     return
@@ -578,6 +607,10 @@ function checkDecision(real: Real, decision: Decision) {
   if (!outcome.ok && isStale(outcome.error)) real.seen.add('decision rejected as stale')
 
   if (!decision.ownerFree && !decision.userSettled) return
+  if (decision.renewing && sent.length === 0 && !outcome.ok && isNotSent(outcome.error)) {
+    real.seen.add('decision overtaken during a renewal')
+    return
+  }
   real.seen.add(
     decision.ownerFree ? 'decision with the owner free' : 'decision waiting for the owner'
   )

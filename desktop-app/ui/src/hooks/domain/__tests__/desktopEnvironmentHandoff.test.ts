@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import {
+  SESSION_UNCONFIRMED_TEXT,
+  SessionUnconfirmedError,
+} from '../../../../../src/sessionUnconfirmed'
 import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
@@ -867,36 +871,42 @@ describe('Desktop environment handoff concurrency', () => {
     expect(setPendingDesktopEnvironmentSetup).toHaveBeenCalledWith(null)
   })
 
-  it('keeps a session reload error visible when handoff logout did not commit', async () => {
-    nativeProducer.tokenStore.clearSessionToken.mockRejectedValueOnce(
-      new Error('secure storage unavailable')
-    )
-    const onSessionNeedsLoad = vi.fn(async () => {
-      throw new Error('session read unavailable')
-    })
-    const { handler, setStatus } = createHandler(
-      () => ({
-        booting: false,
-        busy: false,
-        authTransitioning: false,
-        isAuthenticated: true,
-      }),
-      undefined,
-      vi.fn(logoutThroughNativeProducer),
-      onSessionNeedsLoad
-    )
+  it.each([
+    ['its own text', new Error('session read unavailable'), 'session read unavailable'],
+    ['no internal code', new SessionUnconfirmedError(), SESSION_UNCONFIRMED_TEXT],
+  ])(
+    'shows a failed session reload with %s when handoff logout did not commit',
+    async (_label, reloadError, shown) => {
+      nativeProducer.tokenStore.clearSessionToken.mockRejectedValueOnce(
+        new Error('secure storage unavailable')
+      )
+      const onSessionNeedsLoad = vi.fn(async () => {
+        throw reloadError
+      })
+      const { handler, setStatus } = createHandler(
+        () => ({
+          booting: false,
+          busy: false,
+          authTransitioning: false,
+          isAuthenticated: true,
+        }),
+        undefined,
+        vi.fn(logoutThroughNativeProducer),
+        onSessionNeedsLoad
+      )
 
-    await handler({
-      ...targetEnvironment,
-      externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
-    })
+      await handler({
+        ...targetEnvironment,
+        externalRestApiBaseUrl: `${targetEnvironment.externalRestApiBaseUrl}/api/v1`,
+      })
 
-    expect(onSessionNeedsLoad).toHaveBeenCalledWith({ preserveNav: true })
-    expect(setStatus).toHaveBeenLastCalledWith(
-      'Could not reload the current desktop session: session read unavailable',
-      'error'
-    )
-  })
+      expect(onSessionNeedsLoad).toHaveBeenCalledWith({ preserveNav: true })
+      expect(setStatus).toHaveBeenLastCalledWith(
+        `Could not reload the current desktop session: ${shown}`,
+        'error'
+      )
+    }
+  )
 
   it.each([
     {

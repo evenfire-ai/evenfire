@@ -15,6 +15,7 @@ import {
   isNetworkError,
 } from '@lib/format'
 import { createHostWakeStore } from '@lib/hostWakeStore'
+import { SessionUnconfirmedError } from '../../../../../src/sessionUnconfirmed'
 import type { SessionMessagesResult, WakeHostResult } from '../../../../../src/types'
 import {
   type ReconcileChatDeps,
@@ -107,6 +108,55 @@ afterEach(() => {
 })
 
 describe('reconcileChat — wake-aware branches (C4)', () => {
+  const unconfirmed = () =>
+    new Error(
+      `Error invoking remote method 'rpc:loadSessionMessages': ${new SessionUnconfirmedError()}`
+    )
+
+  it('a read refused for the session is read again at once, and wakes nobody', async () => {
+    let refuse = true
+    const t = setup({
+      load: async () => {
+        if (!refuse) return { agent: AGENT, chatId: 'chat-1', state: 'idle', turns: [] } as never
+        refuse = false
+        throw unconfirmed()
+      },
+    })
+    const result = await t.reconcile.detailed(KEY, {
+      reason: 'switch_to_chat',
+      wakeAware: true,
+      opening: opening(),
+    })
+    expect(result.settled).toBe(true)
+    expect(t.wakeHost).not.toHaveBeenCalled()
+    expect(t.reconcile.takeAwaitingSession()).toEqual([])
+    t.store.dispose()
+  })
+
+  it.each([true, false])(
+    'a chat that no confirmed session can read goes offline, wakes nobody and is handed over once (wake-aware: %s)',
+    async wakeAware => {
+      const t = setup({
+        load: async () => {
+          throw unconfirmed()
+        },
+      })
+      const token = opening()
+      const result = await t.reconcile.detailed(KEY, {
+        reason: 'switch_to_chat',
+        ...(wakeAware ? { wakeAware, opening: token } : {}),
+      })
+      expect(result.outcome).toBe('offline')
+      expect(t.fsm.getState(KEY)?.phase).toBe('offline')
+      expect(t.wakeHost).not.toHaveBeenCalled()
+      expect(t.getHostStatus).not.toHaveBeenCalled()
+      expect(t.spentOpenings.has(token)).toBe(false)
+      expect(t.reconcile.takeAwaitingSession()).toEqual([KEY])
+      expect(t.reconcile.takeAwaitingSession()).toEqual([])
+      t.store.dispose()
+    }
+  )
+
   it('a waking host + host_waking is not retried in-run and yields waking with WENT_OFFLINE', async () => {
     const t = setup({
       load: async () => {
@@ -270,6 +320,33 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     expect(result.settled).toBe(true)
     expect(t.store.hostWakePhase(AGENT)).toBe('idle')
     expect(t.fsm.getState(KEY)?.phase).not.toBe('offline')
+    t.store.dispose()
+  })
+
+  it('the read bought by a proof of life also waits for a session that is not confirmed', async () => {
+    let releaseWake!: () => void
+    let calls = 0
+    const t = setup({
+      load: async () => {
+        calls += 1
+        throw calls === 1 ? ipcHostWaking('rpc:loadSessionMessages', AGENT) : unconfirmed()
+      },
+      wakeHost: () =>
+        new Promise<WakeHostResult>(resolve => {
+          releaseWake = () => resolve({ status: 'wake-requested', ageMs: 50 })
+        }),
+    })
+    const pending = t.reconcile.detailed(KEY, {
+      reason: 'switch_to_chat',
+      wakeAware: true,
+      opening: opening(),
+    })
+    await vi.waitFor(() => expect(t.wakeHost).toHaveBeenCalledTimes(1))
+    t.advance(100)
+    t.store.noteHostAlive(AGENT, t.store.scopeGeneration())
+    releaseWake()
+    expect((await pending).outcome).toBe('offline')
+    expect(t.reconcile.takeAwaitingSession()).toEqual([KEY])
     t.store.dispose()
   })
 

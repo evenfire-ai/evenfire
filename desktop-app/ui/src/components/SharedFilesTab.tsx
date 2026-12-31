@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Button, EmptyState } from '@components/Common'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { useContextsDataController } from '../hooks/domain/useContextsDataController'
 import type {
   SharedFileDirEntry,
@@ -93,7 +94,7 @@ export function SharedFilesTab({ contextId }: Props) {
       try {
         await window.clerum.sharedFiles.download(contextId, selectedSfs, targetPath)
       } catch (e) {
-        setDownloadError(e instanceof Error ? e.message : 'Failed to download file.')
+        setDownloadError(e instanceof Error ? userErrorMessage(e) : 'Failed to download file.')
       } finally {
         setDownloadingPath(null)
       }

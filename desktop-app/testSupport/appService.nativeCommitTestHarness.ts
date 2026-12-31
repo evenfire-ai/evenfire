@@ -2,6 +2,7 @@ import { vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import type { AppServiceOptions } from '../src/appService.js'
 
 vi.mock('../src/chatStoreBinding.js', () => ({
   bindChatStoreForUser: vi.fn(),
@@ -45,6 +46,8 @@ export type NativeCommitTestHarnessOptions = {
   profileUiBaseUrl?: string
   restA?: string
   restB?: string
+  /** What the service is built with, besides its defaults. */
+  appService?: AppServiceOptions
 }
 
 const originalEnvironment = {
@@ -109,7 +112,7 @@ export async function createNativeCommitTestHarness(options: NativeCommitTestHar
   if (!optionA || !optionB) throw new Error('test runtime profiles were not created')
   await runtimeConfig.selectDesktopRuntimeConfigOption(optionA.id)
 
-  const service = new AppService() as unknown as NativeCommitTestService
+  const service = new AppService(options.appService) as unknown as NativeCommitTestService
   service.tokenStore = {
     clearSessionToken: vi.fn().mockResolvedValue(undefined),
     getSessionToken: vi.fn().mockResolvedValue(null),

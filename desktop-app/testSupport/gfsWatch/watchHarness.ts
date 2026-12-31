@@ -31,6 +31,8 @@ export class WatchHarness {
   hopDepth = 0
   /** Session checks the client asked for, and what the app answers to each. */
   verdicts = 0
+  /** The tokens the client said the server refused. */
+  refusedTokens: string[] = []
   verdict: GfsWatchSessionVerdict | (() => Promise<GfsWatchSessionVerdict>) = 'alive'
   /** What a request waits for before it gets the token. */
   tokenGate: Promise<void> | null = null
@@ -95,16 +97,22 @@ export class WatchHarness {
         return request(this.appToken)
       },
       readHopDepth: () => this.hopDepth,
-      checkSession: async () => {
-        this.verdicts += 1
-        const asked = this.appToken
-        const verdict = typeof this.verdict === 'function' ? await this.verdict() : this.verdict
-        // The app answers `ended` once it has ended the session it asked about.
-        if (verdict === 'ended' && this.appToken === asked) this.install(null)
-        return verdict
+      onRefused: token => {
+        this.refusedTokens.push(token)
+        return this.answerCheck()
       },
+      checkSession: () => this.answerCheck(),
     })
     return this
+  }
+
+  private async answerCheck(): Promise<GfsWatchSessionVerdict> {
+    this.verdicts += 1
+    const asked = this.appToken
+    const verdict = typeof this.verdict === 'function' ? await this.verdict() : this.verdict
+    // The app answers `ended` once it has ended the session it asked about.
+    if (verdict === 'ended' && this.appToken === asked) this.install(null)
+    return verdict
   }
 
   async stop(): Promise<void> {

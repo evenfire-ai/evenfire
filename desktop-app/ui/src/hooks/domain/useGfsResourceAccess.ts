@@ -5,6 +5,7 @@ import { gfsAuthorityQueryPolicy } from '@lib/gfsAuthorityQueryPolicy'
 import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 import { gfsSessionScope } from '@lib/gfsSessionAuthority'
 import type { GfsAccessState } from '@lib/gfsSessionAuthority.types'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   GfsGrantListItem,
   GfsInheritedAccessResult,
@@ -35,7 +36,7 @@ interface GfsTargetAuthority {
 }
 
 function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

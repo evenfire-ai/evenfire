@@ -121,6 +121,61 @@ describe('desktop GFS indexed uploader', () => {
     }
   })
 
+  it.each(['the first request', 'a part'])(
+    'does not send %s if the scope ended while it waited for a token',
+    async what => {
+      const root = await mkdtemp(join(tmpdir(), 'evenfire-gfs-upload-scope-'))
+      try {
+        const filePath = join(root, 'payload.bin')
+        await writeFile(filePath, 'part')
+        const session = {
+          uploadId: 'upload',
+          drive: 'main',
+          operation: 'create',
+          expectedBytes: 4,
+          partBytes: 4,
+          partCount: 1,
+          state: 'uploading',
+          contiguousBytes: 0,
+          committedBytes: 0,
+          committedPartCount: 0,
+          activePartCount: 0,
+          expiresAt: '2030-01-01T00:00:00.000Z',
+        }
+        const requestPart = vi.fn()
+        const requestJson = vi.fn(async (_method: string, url: string) =>
+          requestPath(url).endsWith('/capabilities')
+            ? enabledCapabilities()
+            : { ok: true, data: session }
+        )
+        const beforeEnd = what === 'a part' ? 2 : 0
+        let sends = 0
+        let ended = false
+        const job = new DesktopGfsUploadJob({
+          baseUrl: 'https://api.example',
+          send: async request => {
+            if (sends++ === beforeEnd) ended = true
+            return request('token')
+          },
+          filePath,
+          name: 'payload.bin',
+          drive: 'main',
+          operation: 'create',
+          parentRid: 'parent',
+          transport: { requestJson, requestPart } as never,
+          assertAuthEpoch: () => {
+            if (ended) throw new Error('stale_auth_epoch: the scope ended')
+          },
+        })
+        await expect(job.start()).rejects.toThrow()
+        expect(requestJson).toHaveBeenCalledTimes(beforeEnd)
+        expect(requestPart).not.toHaveBeenCalled()
+      } finally {
+        await rm(root, { recursive: true, force: true })
+      }
+    }
+  )
+
   it('enforces a lowered 100 MiB writer product limit before session creation', async () => {
     const root = await mkdtemp(join(tmpdir(), 'evenfire-gfs-upload-runtime-lower-'))
     try {

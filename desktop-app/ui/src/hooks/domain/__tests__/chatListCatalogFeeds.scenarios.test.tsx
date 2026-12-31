@@ -815,6 +815,7 @@ describe('scope and mount', () => {
           currentEnvironmentKey: 'env-test',
           currentTeamName: 'Team 1',
           isAuthenticated: true,
+          sessionRenewal: 'ok',
           loadMenuData: true,
           navItem: 'agents',
           pushToast: vi.fn(),

@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog } from '../../../../src/types'
 import { getSharedFilesDirectoryKey } from '../../lib/sharedFiles'
 import { desktopQueryKeys } from './queryKeys'
@@ -28,7 +29,7 @@ type SharedFilesQueryResult<TData> = {
 }
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function addUnique(values: string[], value: string): string[] {

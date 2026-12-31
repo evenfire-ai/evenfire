@@ -34,6 +34,7 @@ import { HTML_PREVIEW_INLINE_MAX_BYTES } from '@constants/htmlPreview'
 import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { useInlineRename } from '@hooks/useInlineRename'
 import { sessionPresentationKey } from '@lib/agentDisplayLabels'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
 import { ArtifactPresentationOwner } from '../../lib/artifactPresentation'
 import { extractArtifactNames } from '../../lib/artifacts'
@@ -791,7 +792,7 @@ export function ChatThread({
                     .catch(err => {
                       console.error('[connect] connectMcpServer failed', {
                         mcpServerName: si.mcpServerName,
-                        error: err instanceof Error ? err.message : String(err),
+                        error: userErrorMessage(err),
                       })
                     })
                 }

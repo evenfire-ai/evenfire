@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { HostRuntimeStatus } from '../../../../src/types'
 import { DESKTOP_ROUTES } from '../../constants/navigation'
 import type { NavItem } from '../../uiTypes'
@@ -49,14 +50,14 @@ export function useMcpServerController({
               return
             }
             if (event.type === 'error') {
-              setHostRuntimeError(event.message)
+              setHostRuntimeError(userErrorMessage(event.message))
               setHostRuntimeLoading(false)
             }
           }
         )
       } catch (error) {
         if (cancelled) return
-        setHostRuntimeError(error instanceof Error ? error.message : String(error))
+        setHostRuntimeError(userErrorMessage(error))
         setHostRuntimeLoading(false)
       }
     }

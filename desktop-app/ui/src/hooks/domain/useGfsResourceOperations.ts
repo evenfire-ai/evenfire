@@ -8,6 +8,7 @@ import {
   handleGfsAuthorityFailure,
   isGfsSessionGenerationConfirmed,
 } from '@lib/gfsSessionAuthority'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import {
   desktopQueryKeys,
   hasGfsSessionGeneration,
@@ -26,7 +27,7 @@ import type {
 const DRIVE = 'main'
 
 function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

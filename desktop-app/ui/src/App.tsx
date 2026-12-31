@@ -32,6 +32,7 @@ import { GfsImagePreview } from '@components/GfsImagePreview'
 import { PluginConsentModal } from '@components/PluginConsentModal'
 import type { PluginConsentRequest } from '@components/PluginConsentModal/types'
 import { RightRailShell } from '@components/RightRailShell'
+import { SessionRenewalNotice } from '@components/SessionRenewalNotice'
 import { SidebarNav } from '@components/SidebarNav'
 import type { CompactMenuCloseFocus } from '@components/SidebarNav/types'
 import { TitlebarActionsPortal, WindowTitleBar } from '@components/WindowTitleBar'
@@ -95,6 +96,7 @@ import {
   expireGfsPreviewTabs,
   markPluginGfsPreviewUnavailable,
 } from '@lib/gfsEntityChangeState'
+import { isSessionUnconfirmed } from '@lib/gfsGrantErrors'
 import { gfsResourceOpenTarget, resolveGfsPreview } from '@lib/gfsPreview'
 import type { GfsPreviewResource } from '@lib/gfsPreview'
 import { retireClosedGfsPreviewOwners } from '@lib/gfsPreviewRetryOwnership'
@@ -134,6 +136,7 @@ import {
 import { errorMessage, isTransientSandboxUiTeamContextError } from '@lib/sandboxUiTransientErrors'
 import { fileUrisOfWatchEvent, shownTabLocation } from '@lib/tabReferenceSuggestion'
 import type { FilesResolvedLocation } from '@lib/tabReferenceSuggestion.types'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import {
   activeWorkspaceTab,
   closeWorkspaceTab,
@@ -850,7 +853,7 @@ export function App() {
       onOwnerRefreshError: event =>
         setEmbedRefreshError({
           launchId: event.launchId,
-          message: event.message,
+          message: userErrorMessage(event.message),
         }),
       // The machine already drops recoveries of a launch that lost the embed;
       // matching the launch here keeps one from ever clearing another's error.
@@ -3185,7 +3188,8 @@ export function App() {
     const observer = new ResizeObserver(measure)
     observer.observe(strip)
     return () => observer.disconnect()
-  }, [chatDrawerVisible, drawerHasEmbed])
+    // The renewal notice sits above the strip and moves it without resizing it.
+  }, [chatDrawerVisible, drawerHasEmbed, vm.sessionRenewal])
 
   // Once the drawer becomes visible AND ready after a `chat.switcher` on a closed
   // drawer, the switcher is mounted and no longer `inert` — bump its focus request
@@ -3512,8 +3516,7 @@ export function App() {
           }
         } catch (rollbackError) {
           if (!stillOwnsLinkAndNavigation()) return 'superseded' as const
-          const message =
-            rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+          const message = userErrorMessage(rollbackError)
           originTeamRestored = vm.getCurrentTeamId() === context.originalTeamId
           retryable = originTeamRestored
           vm.pushToast(
@@ -4163,7 +4166,18 @@ export function App() {
           await cancelSupersededSandboxUiDeepLink(pending.link.id)
           return
         }
-        const message = err instanceof Error ? err.message : String(err)
+        const message = userErrorMessage(err)
+        if (isSessionUnconfirmed(err)) {
+          // Like a starting app: keep the target team, or every retry would switch teams again.
+          await deferSandboxUiDeepLinkAndRestoreOrigin(
+            pending,
+            message,
+            makeLaunchContext(),
+            'info',
+            false
+          )
+          return
+        }
         vm.pushToast(`Could not open app link: ${message}`, 'error')
         if (
           processingGeneration !== sandboxUiDeepLinkGenerationRef.current ||
@@ -4204,7 +4218,7 @@ export function App() {
         void cancelSupersededSandboxUiDeepLink(pending.link.id)
         return
       }
-      const message = error instanceof Error ? error.message : String(error)
+      const message = userErrorMessage(error)
       markSandboxUiDeepLinkRetryableFailure(
         pending.link.id,
         `App link processing stopped safely: ${message}. Confirm the active team, then retry.`
@@ -5594,6 +5608,7 @@ export function App() {
                                           />
                                         </TitlebarActionsPortal>
                                         <ToastStack items={vm.toasts} onDismiss={vm.dismissToast} />
+                                        <SessionRenewalNotice state={vm.sessionRenewal} />
                                         {sessionInvalidation && sessionInvalidationReadFailed ? (
                                           <div
                                             data-testid="sandbox-ui-session-revalidation-pending"

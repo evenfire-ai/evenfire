@@ -90,7 +90,27 @@ function isTransientNetworkError(error: unknown): boolean {
  * operation that makes several requests, or repeats one, calls it once per request and never keeps
  * the token: a token that a renewal replaced ends the whole session when it is presented late.
  */
-export type SessionSend = <T>(request: (sessionToken: string) => Promise<T>) => Promise<T>
+export type SessionSend = <T>(
+  request: (sessionToken: string) => Promise<T>,
+  options?: SessionSendOptions
+) => Promise<T>
+
+export type SessionSendOptions = {
+  /**
+   * Size of the request's body. A large one may still be on its way when the server checks the
+   * token, so main does not replace the token meanwhile.
+   */
+  bodyBytes?: number
+  /** Also ends the waits before and after the request: for a token, and for what a 401 means. */
+  signal?: AbortSignal
+}
+
+/** Room for the other fields of a JSON body whose size is that of one base64 field. */
+const JSON_FIELDS_BYTES = 1024
+
+/** `bodyBytes` of a JSON body that carries a file as `encodedData`. */
+export const encodedBodyBytes = (encodedData: string): number =>
+  encodedData.length + JSON_FIELDS_BYTES
 
 async function sleep(ms: number): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, ms))

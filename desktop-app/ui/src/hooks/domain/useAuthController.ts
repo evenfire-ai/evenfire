@@ -3,6 +3,7 @@ import { DEFAULT_TOAST_DURATION_MS } from '@constants/toasts'
 import { ipcErrorCode } from '@lib/ipcErrorCode'
 import { desktopQueryClient } from '@lib/queryClient'
 import { classifySignInFailure } from '@lib/signInFailure'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   DependencyHealth,
   DesktopReleaseStatus,
@@ -11,6 +12,7 @@ import type {
   DesktopRuntimeConfigState,
   LoginBackendHint,
   SessionMe,
+  SessionRenewalState,
 } from '../../../../src/types'
 import type { Tone } from '../../uiTypes'
 import {
@@ -92,6 +94,7 @@ export function useAuthController({
     setIsAuthenticatedState(next)
   }, [])
   const [me, setMe] = useState<SessionMe | null>(null)
+  const [sessionRenewal, setSessionRenewal] = useState<SessionRenewalState>('ok')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [desktopSetupAuthorizationToken, setDesktopSetupAuthorizationToken] = useState('')
@@ -228,10 +231,7 @@ export function useAuthController({
   useEffect(() => {
     refreshRuntimeConfigState().catch(() => undefined)
     onSessionNeedsLoad().catch(error => {
-      setStatus(
-        `Startup failed: ${error instanceof Error ? error.message : String(error)}`,
-        'error'
-      )
+      setStatus(`Startup failed: ${userErrorMessage(error)}`, 'error')
       setBooting(false)
     })
   }, [refreshRuntimeConfigState])
@@ -273,14 +273,14 @@ export function useAuthController({
       setStatus('Your session ended. Sign in again.', 'info')
       onSessionNeedsLoad().catch(error => {
         setStatus(
-          `Your session ended, but the desktop could not refresh it: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
+          `Your session ended, but the desktop could not refresh it: ${userErrorMessage(error)}`,
           'warn'
         )
       })
     })
   }, [onSessionNeedsLoad, setStatus])
+
+  useEffect(() => window.clerum.auth.onSessionRenewalChanged(setSessionRenewal), [])
 
   const handlePasswordLogin = async () => {
     // Before the `try`, whose `finally` would write `busy` and `authTransitioning` (FR-C1).
@@ -781,7 +781,7 @@ export function useAuthController({
           await onSessionNeedsLoad({ preserveNav: true })
         } catch (error) {
           setStatus(
-            `Could not load the selected desktop environment: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not load the selected desktop environment: ${userErrorMessage(error)}`,
             'error'
           )
         }
@@ -882,6 +882,7 @@ export function useAuthController({
     runtimeConfigMissing,
     showRuntimeConfigSelector,
     hasDependencyOutage,
+    sessionRenewal,
     loginScreen: loginMethods.model,
     browserSignIn: browserSignIn.view,
     refreshLoginMethods: loginMethods.refresh,
@@ -893,6 +894,7 @@ export function useAuthController({
     setStatusTone,
     setIsAuthenticated,
     setMe,
+    setSessionRenewal,
     setEmail,
     setPassword,
     setDesktopSetupAuthorizationToken,

@@ -91,6 +91,8 @@ export async function createEditorProducerComposition(options: {
   text: string
   version?: number
   restA?: string
+  /** By default, a V2 one. */
+  sessionToken?: string
   /** Further readable files in the same drive, each with its own storage row. */
   extraFiles?: Array<{ resourceId: string; name: string; text: string }>
 }) {
@@ -105,7 +107,7 @@ export async function createEditorProducerComposition(options: {
     getSessionState(): Promise<unknown>
     withNativeAuthEnvironmentCommit<T>(work: () => Promise<T>): Promise<T>
   }
-  state.sessionToken = testSessionToken('fixture-token')
+  state.sessionToken = options.sessionToken ?? testSessionToken('fixture-token')
   state.me = testSessionMe({ teamId: 'team-a' })
 
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()

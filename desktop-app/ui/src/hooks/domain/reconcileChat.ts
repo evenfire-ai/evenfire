@@ -1,4 +1,5 @@
 import { parseTaskKey } from '@contexts/AgentTaskTrackerContext'
+import { isSessionUnconfirmed } from '@lib/gfsGrantErrors'
 import { hostApprovalModeEpoch } from '@lib/hostApprovalModeStore'
 import {
   type HostWakePhase,
@@ -228,6 +229,11 @@ export interface ReconcileChat {
   detailed: (chatKey: string, args: ReconcileChatArgs) => Promise<ReconcileResult>
   /** Whether a reconcile is currently in flight for the chat (single-flight). */
   isInFlight: (chatKey: string) => boolean
+  /**
+   * The chats whose last read ended because main could not confirm the session,
+   * each one handed over once.
+   */
+  takeAwaitingSession: () => string[]
   /** Invalidate and detach the current run for one chat while leaving others alone. */
   supersede: (chatKey: string) => void
   /**
@@ -270,6 +276,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
   // still honoured (M6).
   const inFlightHint = new Map<string, string | undefined>()
   const chatGenerations = new Map<string, number>()
+  const awaitingSession = new Set<string>()
   const attempts = deps.networkRetryAttempts ?? DEFAULT_RETRY_ATTEMPTS
   const backoff = deps.networkRetryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
   const isHostAvailabilityError = deps.isHostAvailabilityError ?? (() => false)
@@ -303,7 +310,10 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
         // even a network error: it classifies the failure at once, asks its
         // opening's availability wake when the host reads idle, and its caller
         // schedules the retry (V15) while the banner covers the wait.
-        if (wakeAware || !isAvailabilityError(err) || attempt === attempts - 1) throw err
+        // An unconfirmed session is not about the host: main has just asked for
+        // another token, and the next read takes it.
+        const retryNow = isSessionUnconfirmed(err) || (!wakeAware && isAvailabilityError(err))
+        if (!retryNow || attempt === attempts - 1) throw err
       }
       if (!stillRelevant()) return undefined
       await delay(backoff[attempt] ?? backoff[backoff.length - 1] ?? 600)
@@ -333,6 +343,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     // Same anchor for the approval mode: taken before the fetch, not when the
     // branch runs, so a mode write that completes in between wins (R6-MJ2).
     const approvalReadEpoch = hostApprovalModeEpoch(agentRef, chatId)
+    awaitingSession.delete(chatKey)
     deps.fsm.dispatch(chatKey, { type: 'RECONCILE_STARTED' })
     let outcome: ReconcileOutcome = 'noop'
     let settled = false
@@ -386,6 +397,13 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       wentOffline()
       const phase = wake?.hostWakePhase(agentRef) ?? 'idle'
       return phase === 'waking' ? 'waking' : phase === 'failed' ? 'failed' : 'offline'
+    }
+
+    /** The host was not asked, so it is not woken. */
+    const offlineUntilSession = (): ReconcileOutcome => {
+      awaitingSession.add(chatKey)
+      wentOffline()
+      return 'offline'
     }
 
     const wakeBranch = async (err: unknown, w: ReconcileWakeDeps): Promise<ReconcileOutcome> => {
@@ -450,6 +468,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
         const access = classifyAccess(retryErr)
         if (access) return access
         if (!stillRelevant()) return 'stale_drop'
+        if (isSessionUnconfirmed(retryErr)) return offlineUntilSession()
         if (!deps.isHttp404(retryErr) && !isAvailabilityError(retryErr)) {
           logFailure(retryErr)
           wentOffline()
@@ -475,6 +494,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       const access = classifyAccess(err)
       if (access) return access
       if (!stillRelevant()) return 'stale_drop'
+      if (isSessionUnconfirmed(err)) return offlineUntilSession()
       const unreachable = deps.isHttp404(err) || isAvailabilityError(err)
       if (!wake) {
         if (unreachable) {
@@ -611,6 +631,11 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     detailed(chatKey, args).then(result => result.outcome)) as ReconcileChat
   reconcile.detailed = detailed
   reconcile.isInFlight = (chatKey: string) => inFlight.has(chatKey)
+  reconcile.takeAwaitingSession = () => {
+    const chatKeys = [...awaitingSession]
+    awaitingSession.clear()
+    return chatKeys
+  }
   reconcile.supersede = (chatKey: string) => {
     if (inFlight.has(chatKey)) {
       deps.fsm.dispatch(chatKey, { type: 'RECONCILE_FINISHED' })
@@ -624,6 +649,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     inFlight.clear()
     inFlightHint.clear()
     chatGenerations.clear()
+    awaitingSession.clear()
   }
   return reconcile
 }

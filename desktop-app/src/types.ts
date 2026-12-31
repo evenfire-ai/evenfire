@@ -734,7 +734,15 @@ export type SessionState = {
   /** The authenticated lifetime and service fence for editor work. */
   sandboxUiSessionEpoch?: number
   editorService?: EditorServiceBinding | null
+  /** Only `getSessionState` carries it. `auth:sessionRenewal` reports each change after that. */
+  sessionRenewal?: SessionRenewalState
 }
+
+/**
+ * Whether main can renew the session, a state and not a reason to sign out. `unrenewed`: its token
+ * expired and requests are not sent until a renewal works. `upgrade`: the server wants a newer app.
+ */
+export type SessionRenewalState = 'ok' | 'unrenewed' | 'upgrade'
 
 /** Why a browser sign-in ended as `failed`, when main knows. */
 export type BrowserSignInFailureReason =

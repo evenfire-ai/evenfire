@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { testV1SessionToken } from '../../testSupport/gfsWatch/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { ApiError } from '../httpClient.js'
 
@@ -56,7 +56,7 @@ function createService() {
   }
   const onSessionCleared = vi.fn()
   const service = new AppService({ tokenStore: tokenStore as never, onSessionCleared }) as any
-  service.sessionToken = testSessionToken('token-a')
+  service.sessionToken = testV1SessionToken('token-a')
   service.me = sessionMe('user-a', 'team-a')
   service.beginWakeAuthTransition = () => () => undefined
   service.bindCurrentChatStore = vi.fn().mockResolvedValue(undefined)
@@ -83,18 +83,18 @@ async function rejectOldSessionDuringReservedLogin() {
   await check
 
   // The rejection of the old token reached the close decision.
-  expect(service.authClient.getMe).toHaveBeenCalledWith(testSessionToken('token-a'))
+  expect(service.authClient.getMe).toHaveBeenCalledWith(testV1SessionToken('token-a'))
   expect(endRejected).toHaveBeenCalledTimes(1)
-  expect(endRejected).toHaveBeenCalledWith(testSessionToken('token-a'))
+  expect(endRejected).toHaveBeenCalledWith(testV1SessionToken('token-a'))
 
   resolveLogin({
-    token: testSessionToken('token-b', { userId: 'user-b' }),
+    token: testV1SessionToken('token-b', { userId: 'user-b' }),
     me: sessionMe('user-b', 'team-b'),
   })
   await expect(login).resolves.toMatchObject({ authenticated: true, me: { id: 'user-b' } })
-  expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
+  expect(service.sessionToken).toBe(testV1SessionToken('token-b', { userId: 'user-b' }))
   expect(tokenStore.setSessionToken).toHaveBeenCalledWith(
-    testSessionToken('token-b', { userId: 'user-b' }),
+    testV1SessionToken('token-b', { userId: 'user-b' }),
     expect.any(String)
   )
   expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
@@ -112,7 +112,7 @@ describe('AppService session rejected by /me while a login is in progress', () =
     service.authClient = {
       getMe: vi.fn(() => new Promise((_, reject) => (rejectMe = reject))),
       passwordLogin: vi.fn().mockResolvedValue({
-        token: testSessionToken('token-b', { userId: 'user-b' }),
+        token: testV1SessionToken('token-b', { userId: 'user-b' }),
         me: sessionMe('user-b', 'team-b'),
       }),
     }
@@ -122,8 +122,8 @@ describe('AppService session rejected by /me while a login is in progress', () =
     rejectMe(sessionEnded())
     await check
 
-    expect(service.authClient.getMe).toHaveBeenCalledWith(testSessionToken('token-a'))
-    expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
+    expect(service.authClient.getMe).toHaveBeenCalledWith(testV1SessionToken('token-a'))
+    expect(service.sessionToken).toBe(testV1SessionToken('token-b', { userId: 'user-b' }))
     expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
     expect(onSessionCleared).not.toHaveBeenCalled()
   })

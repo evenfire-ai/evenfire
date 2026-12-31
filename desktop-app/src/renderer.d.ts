@@ -70,6 +70,7 @@ import {
   SessionLifecycleState,
   SessionMessagesQuery,
   SessionMessagesResult,
+  SessionRenewalState,
   SessionState,
   SessionsListQuery,
   SessionsListResult,
@@ -145,6 +146,8 @@ declare global {
         openDesktopRelease: (releaseUrl: string) => Promise<{ opened: true }>
         onExternalLogout: (callback: () => void) => () => void
         onSessionCleared: (callback: () => void) => () => void
+        /** `auth:sessionRenewal`. The state at start-up comes with `getSessionState`. */
+        onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => () => void
         logout: () => Promise<{ ok: true; sessionGeneration: number }>
       }
       team: {

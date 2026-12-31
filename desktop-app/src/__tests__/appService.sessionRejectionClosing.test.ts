@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { testSessionToken } from '../../testSupport/sessionTokens.js'
+import { testV1SessionToken } from '../../testSupport/gfsWatch/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { getActiveEnvKey } from '../config.js'
 import { ApiError } from '../httpClient.js'
@@ -57,7 +57,7 @@ function createService() {
   }
   const onSessionCleared = vi.fn()
   const service = new AppService({ tokenStore: tokenStore as never, onSessionCleared }) as any
-  service.sessionToken = testSessionToken('token-a')
+  service.sessionToken = testV1SessionToken('token-a')
   service.me = sessionMe('user-a', 'team-a')
   service.beginWakeAuthTransition = () => () => undefined
   service.bindCurrentChatStore = vi.fn().mockResolvedValue(undefined)
@@ -101,11 +101,11 @@ async function rejectSessionDuringLogins(count: number) {
   await check
 
   // Liveness: the rejection of A reached the close decision.
-  expect(service.authClient.getMe).toHaveBeenCalledWith(testSessionToken('token-a'))
+  expect(service.authClient.getMe).toHaveBeenCalledWith(testV1SessionToken('token-a'))
   expect(endRejected).toHaveBeenCalledTimes(1)
-  expect(endRejected).toHaveBeenCalledWith(testSessionToken('token-a'))
+  expect(endRejected).toHaveBeenCalledWith(testV1SessionToken('token-a'))
   // Deferred: A is still committed while a login is reserved.
-  expect(service.sessionToken).toBe(testSessionToken('token-a'))
+  expect(service.sessionToken).toBe(testV1SessionToken('token-a'))
   expect(onSessionCleared).not.toHaveBeenCalled()
   return { ...built, endRejected, logins, settlers }
 }
@@ -137,7 +137,7 @@ describe('AppService session rejected by /me while a login is reserved (K4d-C01)
     expectSessionAEnded(service, tokenStore, onSessionCleared)
     // It was the kept rejection, evaluated again when the login settled.
     expect(endRejected).toHaveBeenCalledTimes(2)
-    expect(endRejected).toHaveBeenLastCalledWith(testSessionToken('token-a'))
+    expect(endRejected).toHaveBeenLastCalledWith(testV1SessionToken('token-a'))
     expect(service.interactiveLoginAttempts).toBe(0)
   })
 
@@ -146,18 +146,18 @@ describe('AppService session rejected by /me while a login is reserved (K4d-C01)
       await rejectSessionDuringLogins(1)
 
     settlers[0].resolve({
-      token: testSessionToken('token-b', { userId: 'user-b' }),
+      token: testV1SessionToken('token-b', { userId: 'user-b' }),
       me: sessionMe('user-b', 'team-b'),
     })
     await expect(logins[0]).resolves.toMatchObject({ authenticated: true, me: { id: 'user-b' } })
 
     // Liveness: the kept rejection was evaluated and found A replaced.
     expect(endRejected).toHaveBeenCalledTimes(2)
-    expect(endRejected).toHaveBeenLastCalledWith(testSessionToken('token-a'))
-    expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
+    expect(endRejected).toHaveBeenLastCalledWith(testV1SessionToken('token-a'))
+    expect(service.sessionToken).toBe(testV1SessionToken('token-b', { userId: 'user-b' }))
     expect(service.me).toMatchObject({ id: 'user-b' })
     expect(tokenStore.setSessionToken).toHaveBeenCalledWith(
-      testSessionToken('token-b', { userId: 'user-b' }),
+      testV1SessionToken('token-b', { userId: 'user-b' }),
       expect.any(String)
     )
     expect(tokenStore.clearSessionToken).not.toHaveBeenCalled()
@@ -175,14 +175,14 @@ describe('AppService session rejected by /me while a login is reserved (K4d-C01)
 
     // The logout advanced the generation, so the login can no longer install.
     settlers[0].resolve({
-      token: testSessionToken('token-b', { userId: 'user-b' }),
+      token: testV1SessionToken('token-b', { userId: 'user-b' }),
       me: sessionMe('user-b', 'team-b'),
     })
     await expect(logins[0]).rejects.toThrow('stale_session_generation')
 
     // Liveness: the kept rejection was evaluated after the logout.
     expect(endRejected).toHaveBeenCalledTimes(2)
-    expect(endRejected).toHaveBeenLastCalledWith(testSessionToken('token-a'))
+    expect(endRejected).toHaveBeenLastCalledWith(testV1SessionToken('token-a'))
     // Nothing was ended, cleared, fenced or announced a second time.
     expect(tokenStore.clearSessionToken).toHaveBeenCalledTimes(1)
     expect(service.suspendDesktopGfsUploadsForAuthBoundary).toHaveBeenCalledTimes(1)
@@ -199,13 +199,13 @@ describe('AppService session rejected by /me while a login is reserved (K4d-C01)
     await expect(logins[0]).rejects.toThrow('first login failed')
     // Liveness: the first login settled; the second still holds a reservation.
     expect(service.interactiveLoginAttempts).toBe(1)
-    expect(service.sessionToken).toBe(testSessionToken('token-a'))
+    expect(service.sessionToken).toBe(testV1SessionToken('token-a'))
     expect(onSessionCleared).not.toHaveBeenCalled()
 
     settlers[1].reject(new Error('second login failed'))
     await expect(logins[1]).rejects.toThrow('second login failed')
     expectSessionAEnded(service, tokenStore, onSessionCleared)
-    expect(endRejected).toHaveBeenLastCalledWith(testSessionToken('token-a'))
+    expect(endRejected).toHaveBeenLastCalledWith(testV1SessionToken('token-a'))
   })
 })
 
@@ -228,14 +228,14 @@ describe('AppService workflow listing fallback when the session is replaced (K4d
       listTeams: vi.fn(),
       listWorkflows: vi.fn(),
       passwordLogin: vi.fn().mockResolvedValue({
-        token: testSessionToken('token-b', { userId: 'user-b' }),
+        token: testV1SessionToken('token-b', { userId: 'user-b' }),
         me: sessionMe('user-b', 'team-c'),
       }),
     }
     // A login replaces A, and B's own listing publishes B's map.
     const replaceWithSessionB = async () => {
       await service.passwordLogin('user-a@example.test', 'synthetic-password')
-      expect(service.sessionToken).toBe(testSessionToken('token-b', { userId: 'user-b' }))
+      expect(service.sessionToken).toBe(testV1SessionToken('token-b', { userId: 'user-b' }))
       service.workflowTeamByKey.set('sandbox-recipes/b-own', 'team-c')
     }
     return { ...built, replaceWithSessionB }
@@ -252,7 +252,7 @@ describe('AppService workflow listing fallback when the session is replaced (K4d
       const listing = service.listWorkflows()
       listing.catch(() => undefined)
       await vi.waitFor(() => expect(service.authClient.listTeams).toHaveBeenCalledTimes(1))
-      expect(service.authClient.listTeams).toHaveBeenCalledWith(testSessionToken('token-a'))
+      expect(service.authClient.listTeams).toHaveBeenCalledWith(testV1SessionToken('token-a'))
 
       await replaceWithSessionB()
       settleTeams(outcome, teams)
@@ -280,7 +280,7 @@ describe('AppService workflow listing fallback when the session is replaced (K4d
       listing.catch(() => undefined)
       // Liveness: the fallback dispatched A's request.
       await vi.waitFor(() => expect(service.authClient.listWorkflows).toHaveBeenCalledTimes(1))
-      expect(service.authClient.listWorkflows).toHaveBeenCalledWith(testSessionToken('token-a'))
+      expect(service.authClient.listWorkflows).toHaveBeenCalledWith(testV1SessionToken('token-a'))
 
       await replaceWithSessionB()
       releaseA()
@@ -304,7 +304,7 @@ describe('AppService workflow listing fallback when the session is replaced (K4d
         items: [recipe('from-a')],
         count: 1,
       })
-      expect(service.authClient.listWorkflows).toHaveBeenCalledWith(testSessionToken('token-a'))
+      expect(service.authClient.listWorkflows).toHaveBeenCalledWith(testV1SessionToken('token-a'))
       expect(service.workflowTeamByKey.size).toBe(0)
     }
   )

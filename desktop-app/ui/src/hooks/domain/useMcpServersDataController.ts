@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { AccessCatalog } from '../../../../src/types'
 import type { ContextMcpServerDetail, ScopedMcpServer } from '../../uiTypes'
 import { hasOwnKey, normalizeGlobalMcpServerList } from './helpers'
@@ -19,7 +20,7 @@ type UseMcpServersDataControllerParams = {
 }
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function hostRefsFromCatalog(catalog: AccessCatalog | null | undefined): string[] {

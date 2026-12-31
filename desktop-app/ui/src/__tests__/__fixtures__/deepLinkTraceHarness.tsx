@@ -434,6 +434,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,

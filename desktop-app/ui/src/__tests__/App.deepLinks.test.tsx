@@ -69,6 +69,7 @@ import {
 } from '../../../src/gfsResourceDeepLinkQueue'
 import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../src/sandboxUiDeepLinks'
+import { SESSION_UNCONFIRMED_TEXT, SessionUnconfirmedError } from '../../../src/sessionUnconfirmed'
 import type { DeepLinkAcknowledgmentAuthority } from '../../../src/types'
 import { testSessionToken } from '../../../testSupport/sessionTokens'
 import { installAppControllerClerum } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
@@ -670,6 +671,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,
@@ -7912,6 +7914,89 @@ describe('App deep-link orchestration', () => {
     })
     expect(liveTeamId).toBe('team-c')
     expect(ensureTeamContext).toHaveBeenCalledTimes(2)
+    expect(acknowledgeDeepLink).not.toHaveBeenCalled()
+  })
+
+  it('keeps an app link while the session is not confirmed, and opens it later', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    currentController = makeController({ initialExperienceLoading: false })
+    const apps = [
+      { appRef: 'ns/app', title: 'Linked App', defaultPath: '/', ready: true, phase: 'active' },
+    ]
+    listApps.mockRejectedValue(
+      new Error(
+        `Error invoking remote method 'sandboxUi:listApps': ${new SessionUnconfirmedError()}`
+      )
+    )
+    renderApp(<App />)
+    await waitFor(() => expect(emitDeepLink).not.toBeNull())
+    act(() => {
+      emitDeepLink?.({ id: 1, appRef: 'ns/app' })
+    })
+    await confirmPendingAppLink()
+    await waitFor(() =>
+      expect(currentController.pushToast).toHaveBeenCalledWith(SESSION_UNCONFIRMED_TEXT, 'info')
+    )
+    expect(acknowledgeDeepLink).not.toHaveBeenCalled()
+
+    listApps.mockResolvedValue({ apps })
+    await act(async () => {
+      vi.advanceTimersByTime(1_000)
+      await Promise.resolve()
+    })
+    await waitForAppOpen()
+    await waitFor(() => expect(acknowledgeDeepLink).toHaveBeenCalledWith(1))
+  })
+
+  it('switches teams once for a link that waits for the session, and back when it gives up', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let liveTeamId = 'team-a'
+    const ensureTeamContext = vi.fn(async ({ teamId }: { teamId?: string }) => {
+      if (!teamId || teamId === liveTeamId) return false
+      liveTeamId = teamId
+      return true
+    })
+    currentController = makeController({
+      initialExperienceLoading: false,
+      handleEnsureTeamContext: ensureTeamContext,
+      getCurrentTeamId: () => liveTeamId,
+    })
+    listApps.mockRejectedValue(
+      new Error(
+        `Error invoking remote method 'sandboxUi:listApps': ${new SessionUnconfirmedError()}`
+      )
+    )
+    renderApp(<App />)
+    await waitFor(() => expect(emitDeepLink).not.toBeNull())
+    act(() => {
+      emitDeepLink?.({ id: 1, appRef: 'ns/app', teamId: 'team-b' })
+    })
+    await confirmPendingAppLink()
+    const toasts = () => vi.mocked(currentController.pushToast).mock.calls
+    await waitFor(() => expect(toasts()).toEqual([[SESSION_UNCONFIRMED_TEXT, 'info']]))
+    const teams = () => ensureTeamContext.mock.calls.map(([target]) => target.teamId)
+
+    for (
+      let retry = 1;
+      retry <= sandboxUiDeepLinkState.MAX_SANDBOX_UI_DEEP_LINK_RETRY_ATTEMPTS;
+      retry += 1
+    ) {
+      expect(teams()).toEqual(['team-b'])
+      expect(liveTeamId).toBe('team-b')
+      await act(async () => {
+        vi.advanceTimersByTime(30_000)
+        await Promise.resolve()
+      })
+      await waitFor(() => expect(toasts()).toHaveLength(retry + 1))
+    }
+
+    await waitFor(() => expect(liveTeamId).toBe('team-a'))
+    expect(teams()).toEqual(['team-b', 'team-a'])
+    expect(toasts().at(-1)).toEqual([
+      `Could not open app link: ${SESSION_UNCONFIRMED_TEXT}`,
+      'error',
+    ])
+    expect(confirmDialogHarness.props?.title).toBe('App link could not be opened')
     expect(acknowledgeDeepLink).not.toHaveBeenCalled()
   })
 

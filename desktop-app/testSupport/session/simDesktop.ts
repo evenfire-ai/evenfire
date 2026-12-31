@@ -3,7 +3,6 @@ import {
   SessionCore,
   type SessionCoreEvent,
   type SessionEnvironment,
-  type SessionRenewalState,
   SessionUnavailableError,
   type SessionVerdict,
   type SessionWaitOptions,
@@ -12,6 +11,7 @@ import {
   type SessionCredential,
   readSessionCredential,
 } from '../../src/session/sessionCredential.js'
+import type { SessionRenewalState } from '../../src/types.js'
 import type { SimClock, TimerId } from './simClock.js'
 import {
   ConnectionLost,

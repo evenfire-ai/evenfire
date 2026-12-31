@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useRef } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type {
   TeamDirectoryEntry,
   TeamDirectoryResult,
@@ -13,7 +14,7 @@ const EMPTY_MEMBERS: TeamMember[] = []
 const EMPTY_DIRECTORY: Record<string, TeamDirectoryEntry> = {}
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 function buildTeamDirectoryMap(directory: TeamDirectoryResult | undefined) {

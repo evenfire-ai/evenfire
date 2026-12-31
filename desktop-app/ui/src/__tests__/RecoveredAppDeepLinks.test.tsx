@@ -984,6 +984,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     agentLastActiveByAgent: {},
     dependencyHealth: null,
     hasDependencyOutage: false,
+    sessionRenewal: 'ok',
     desktopEnvironmentSetupComplete: false,
     pendingDesktopEnvironmentSetup: null,
     desktopReleaseStatus: null,
@@ -1115,7 +1116,8 @@ describe('App deep-link orchestration', () => {
     // Witness: the authenticated shell rendered, so the absence below means something.
     expect(document.querySelector('.login-shell, #email-input')).toBeNull()
     expect(document.body.textContent?.length).toBeGreaterThan(0)
-    expect(screen.queryByRole('status')).toBeNull()
+    // The session renewal notice keeps its region mounted, and empty while it has nothing to say.
+    for (const region of screen.queryAllByRole('status')) expect(region.textContent).toBe('')
     expect(screen.queryByText(/no active team/i)).toBeNull()
   })
 

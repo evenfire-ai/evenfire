@@ -1,3 +1,6 @@
+import { isSessionUnconfirmed } from './gfsGrantErrors'
+import { userErrorMessage } from './userErrorMessage'
+
 const TRANSIENT_TEAM_CONTEXT_ERROR_CODES = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
@@ -10,7 +13,7 @@ const TRANSIENT_TEAM_CONTEXT_ERROR_CODES = new Set([
 ])
 
 export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error || 'Unknown error')
+  return userErrorMessage(error || 'Unknown error')
 }
 
 function errorCode(error: unknown): string {
@@ -20,6 +23,8 @@ function errorCode(error: unknown): string {
 }
 
 export function isTransientSandboxUiTeamContextError(error: unknown): boolean {
+  // Main could not confirm the session, which goes on: the same request can go out later.
+  if (isSessionUnconfirmed(error)) return true
   const message = errorMessage(error).toLowerCase()
   if (
     /\b(400|401|403|404)\b/.test(message) ||

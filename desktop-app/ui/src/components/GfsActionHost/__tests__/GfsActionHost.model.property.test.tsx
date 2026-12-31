@@ -149,10 +149,8 @@ let myAgents: unknown[] = []
 
 /** What `agents.listMine` resolves to, through AppService's real listing. */
 async function myAgentsListing() {
-  const service = Object.create(AppService.prototype) as AppService
+  const service = new AppService()
   Object.assign(service, {
-    // Installing the token tells the watch, which this service was built without.
-    gfsWatch: { onSession: () => undefined },
     sessionToken: testSessionToken('fixture-session-token'),
     authClient: {
       getMyAgents: async () => ({
@@ -178,11 +176,9 @@ async function uploadReceipt(
   name: string,
   created: ReturnType<typeof childView>
 ) {
-  const service = Object.create(AppService.prototype) as AppService
+  const service = new AppService()
   const identity = { ownerId: 'user-a', teamId: 'team-a', envKey: '' }
   Object.assign(service, {
-    // Installing the token tells the watch, which this service was built without.
-    gfsWatch: { onSession: () => undefined },
     sessionToken: testSessionToken('fixture-session-token'),
     me: { id: 'user-a' },
     gfsDispatchBlocked: false,

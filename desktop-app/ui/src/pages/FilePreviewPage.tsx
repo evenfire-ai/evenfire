@@ -15,12 +15,13 @@ import { useGfsBrowserController } from '@hooks/domain/useGfsBrowserController'
 import { filePreviewActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
 import { copyGfsDeepLink } from '@lib/gfsResourceClipboard'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import { MAX_EDITOR_BYTES, isEditorSupportedName } from '../../../src/gfs/editorPolicy'
 import type { FilePreviewPageProps } from './FilePreviewPage.types'
 import { useFilePreviewResourceActions } from './useFilePreviewResourceActions'
 
 function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 /**

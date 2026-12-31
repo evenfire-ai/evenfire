@@ -69,6 +69,7 @@ const harness = vi.hoisted(() => {
     logout: vi.fn(async () => 7),
     acceptDesktopLoginLink: vi.fn((_rawUrl: string): boolean => false),
     checkBrowserSignInDeadline: vi.fn((): void => undefined),
+    onWake: vi.fn((): void => undefined),
     nativeSet: vi.fn(),
     nativeGet: vi.fn(),
     nativeDelete: vi.fn(),
@@ -185,6 +186,7 @@ vi.mock('../appService.js', () => ({
     getSessionGeneration = () => 0
     acceptDesktopLoginLink = harness.acceptDesktopLoginLink
     checkBrowserSignInDeadline = harness.checkBrowserSignInDeadline
+    onWake = harness.onWake
   },
 }))
 vi.mock('../config.js', () => ({
@@ -335,6 +337,7 @@ describe('main.ts browser sign-in wiring', () => {
     harness.logout.mockReset().mockResolvedValue(7)
     harness.acceptDesktopLoginLink.mockReset().mockReturnValue(false)
     harness.checkBrowserSignInDeadline.mockReset()
+    harness.onWake.mockReset()
     harness.nativeSet.mockReset().mockResolvedValue(undefined)
     harness.nativeGet.mockReset().mockResolvedValue(null)
     harness.nativeDelete.mockReset().mockResolvedValue(true)
@@ -451,6 +454,22 @@ describe('main.ts browser sign-in wiring', () => {
     for (const listener of unlockScreen) listener()
     expect(window.webContents.send.mock.calls).toEqual([['system:resume'], ['system:resume']])
     expect(harness.checkBrowserSignInDeadline).toHaveBeenCalledTimes(2)
+  })
+
+  it('wakes the session before anything else that a power event starts', async () => {
+    await startMain()
+    const { send } = mainWindow().webContents
+    const { notifySandboxUiHostResumed } = await import('../sandboxUiSessionRefresh.js')
+    const others = [send, harness.checkBrowserSignInDeadline, vi.mocked(notifySandboxUiHostResumed)]
+    for (const event of ['resume', 'unlock-screen']) {
+      harness.onWake.mockClear()
+      others.forEach(other => other.mockClear())
+      emitPowerEvent(event)
+      const [wokeAt] = harness.onWake.mock.invocationCallOrder
+      expect(harness.onWake, event).toHaveBeenCalledTimes(1)
+      for (const other of others)
+        expect(other.mock.invocationCallOrder[0], event).toBeGreaterThan(wokeAt!)
+    }
   })
 
   it.each([

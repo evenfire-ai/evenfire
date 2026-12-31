@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { WorkflowRunArtifact } from '../../../src/types'
 
 type WorkflowRunArtifactActionsProps = {
@@ -17,7 +18,7 @@ type RunArtifacts = {
 }
 
 function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return userErrorMessage(error)
 }
 
 export function WorkflowRunArtifactActions({ workflow }: WorkflowRunArtifactActionsProps) {

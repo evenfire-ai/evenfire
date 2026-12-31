@@ -13,6 +13,7 @@ const auth = {
   onDesktopEnvironmentSetup: vi.fn(),
   onExternalLogout: vi.fn(),
   onSessionCleared: vi.fn(),
+  onSessionRenewalChanged: vi.fn(),
   passwordLogin: vi.fn(),
   startDesktopSetup: vi.fn(),
   diagnoseLoginBackend: vi.fn(),
@@ -31,6 +32,7 @@ beforeEach(() => {
   auth.onDesktopEnvironmentSetup.mockReturnValue(() => undefined)
   auth.onExternalLogout.mockReturnValue(() => undefined)
   auth.onSessionCleared.mockReturnValue(() => undefined)
+  auth.onSessionRenewalChanged.mockReturnValue(() => undefined)
   auth.getLoginMethods.mockResolvedValue({
     model: { kind: 'methods', provider: null, password: true },
     generation: 0,

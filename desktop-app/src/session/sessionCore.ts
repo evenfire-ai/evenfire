@@ -1,3 +1,4 @@
+import type { SessionRenewalState } from '../types.js'
 import { type SessionCredential, readSessionCredential } from './sessionCredential.js'
 import {
   RenewalHold,
@@ -22,9 +23,6 @@ import {
  */
 
 export type SessionEnvironment = { envKey: string; restBaseUrl: string }
-
-/** `unrenewed`: the token expired and no renewal has worked. `upgrade`: this app is too old. */
-export type SessionRenewalState = 'ok' | 'unrenewed' | 'upgrade'
 
 /**
  * What came out of asking whether a refused token means that the session is over. `ended` is
@@ -298,6 +296,15 @@ export class SessionCore {
    */
   send<T>(request: SessionRequest<T>, options: SessionWaitOptions = {}): Promise<T> {
     return this.whenReady(options, credential => this.dispatch(credential, request, options))
+  }
+
+  /**
+   * Whether `ready` has nothing to wait for. A flow that keeps its place in the commit queue asks
+   * first: even a wait that ends at once lets others in ahead of it.
+   */
+  get isReady(): boolean {
+    const { current } = this
+    return current !== null && !this.renewal && !this.suspended && !this.isLocallyExpired(current)
   }
 
   /**

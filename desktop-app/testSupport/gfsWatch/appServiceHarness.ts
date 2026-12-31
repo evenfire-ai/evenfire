@@ -7,7 +7,8 @@ import { AppService } from '../../src/appService.js'
 import { config, saveDesktopRuntimeConfig } from '../../src/config.js'
 import type { GfsWatchLogger } from '../../src/gfs/watchClient.js'
 import { decodeJwtPayload } from '../../src/gfs/watchProtocol.js'
-import { requestJson } from '../../src/httpClient.js'
+import { ApiError, requestJson } from '../../src/httpClient.js'
+import type { RenewalReply } from '../../src/session/sessionRenewal.js'
 import type { SessionMe } from '../../src/types.js'
 import { testSessionToken } from '../sessionTokens.js'
 import { currentTest } from './currentTest.js'
@@ -127,6 +128,16 @@ export class AppServiceWatchHarness {
   private configDirectory: string | null = null
   /** Answer of `/me` per token; defaults to the token's claims. */
   meAnswer: (token: string) => Promise<SessionMe> = async token => meOf(token)
+  /** The renewal of a V2 session. The server that answers `/me` answers it, so they fail together. */
+  renewAnswer: (token: string) => Promise<RenewalReply> = async token => {
+    try {
+      await this.meAnswer(token)
+      return { status: 200, token: successorOf(token) }
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error
+      return { status: [403, 410].includes(error.status) ? 401 : error.status }
+    }
+  }
 
   async start(): Promise<this> {
     await this.server.start()
@@ -151,6 +162,12 @@ export class AppServiceWatchHarness {
     this.service = new AppService({
       tokenStore: tokenStore as never,
       onSessionCleared: this.onSessionCleared,
+      sessionClock: {
+        now: () => Date.now() + this.clock.elapsed,
+        monotonic: () => this.clock.elapsed,
+        setTimeout: (fn, ms) => this.clock.setTimeout(fn, ms),
+        clearTimeout: handle => this.clock.clearTimeout(handle),
+      },
       // The real fetch, explicitly: the suite-wide default is an inert one. Both
       // transports are tagged so `settle()` sees their requests on the wire.
       gfsWatch: {
@@ -167,6 +184,7 @@ export class AppServiceWatchHarness {
       getDesktopEnvironment: vi.fn().mockRejectedValue(new Error('no discovery in tests')),
       passwordLogin: vi.fn(),
       getMe: vi.fn((token: string) => this.meAnswer(token)),
+      renewSession: vi.fn((token: string) => this.renewAnswer(token)),
       // The team exchange answers with a token of the same session.
       switchTeam: vi.fn(async (token: string, teamId: string) => ({
         token: successorOf(token, teamId),

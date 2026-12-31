@@ -80,10 +80,12 @@ import {
 } from '@lib/hostModelSelectionStore'
 import { createRetainedSendStore } from '@lib/retainedSendStore'
 import { countGlobalFolderReferences } from '@lib/tabReferenceSuggestion'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import {
   mergeAuthoritativeServerMessages,
   messageServerTurnNumber,
 } from '../../../../src/chatMessageMerge'
+import type { SessionRenewalState } from '../../../../src/types'
 import type {
   ChatMessageAttachment,
   HostActivityEvent,
@@ -439,6 +441,8 @@ interface UseAgentChatControllerParams {
   currentEnvironmentKey: string
   currentTeamName: string
   isAuthenticated: boolean
+  /** Whether main can renew the session. */
+  sessionRenewal: SessionRenewalState
   loadMenuData: boolean
   navItem: NavItem
   pushToast: (msg: string, tone: Tone, options?: PushToastOptions) => void
@@ -523,6 +527,7 @@ export function useAgentChatController({
   currentEnvironmentKey,
   currentTeamName,
   isAuthenticated,
+  sessionRenewal,
   loadMenuData,
   navItem,
   pushToast,
@@ -1420,6 +1425,17 @@ export function useAgentChatController({
     return () => window.removeEventListener('online', handleOnline)
   }, [fsm, dispatchSession])
 
+  // A chat that could not be read because the session was not confirmed is read when the session is
+  // renewed, and not while the state stays `ok`: a server that refuses the read again would
+  // otherwise be asked without end. `dispatchSession` keeps its identity, so only that change runs this.
+  useEffect(() => {
+    if (sessionRenewal !== 'ok') return
+    for (const chatKey of reconcileChatRef.current!.takeAwaitingSession()) {
+      if (fsm.getState(chatKey)?.phase !== 'offline') continue
+      dispatchSession(chatKey, { type: 'BACK_ONLINE' })
+    }
+  }, [sessionRenewal, fsm, dispatchSession])
+
   useEffect(() => {
     setActiveChatVisibility({
       activeChatId,
@@ -1979,10 +1995,7 @@ export function useAgentChatController({
       autoSelectedChatIdRef.current = null
       await switchToChat(selectedAgent, chatId, {
         onCurrentError: error => {
-          pushToast(
-            `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
-            'error'
-          )
+          pushToast(`Could not open conversation: ${userErrorMessage(error)}`, 'error')
         },
       }).catch(() => undefined)
     },
@@ -2180,7 +2193,7 @@ export function useAgentChatController({
         selectionIntentRevision,
         error =>
           liveDepsRef.current.pushToast(
-            `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
+            `Could not open conversation: ${userErrorMessage(error)}`,
             'error'
           ),
         () => !cancelled
@@ -2462,7 +2475,9 @@ export function useAgentChatController({
                 ...previous,
                 status: typed.type === 'closed' ? 'reconnecting' : 'error',
                 errorMessage:
-                  typed.type === 'error' ? typed.message : 'Stream disconnected, reconnecting.',
+                  typed.type === 'error'
+                    ? userErrorMessage(typed.message)
+                    : 'Stream disconnected, reconnecting.',
               }))
             }
           }
@@ -4034,7 +4049,7 @@ export function useAgentChatController({
             releaseSendSetup()
             return
           }
-          const message = error instanceof Error ? error.message : String(error)
+          const message = userErrorMessage(error)
           pushToast(`Could not create a chat session: ${message}`, 'error')
           releaseSendSetup()
           return
@@ -4785,7 +4800,7 @@ export function useAgentChatController({
         activityHandedToTask = true
       } catch (error) {
         releaseApprovalModeFirstSend()
-        const message = error instanceof Error ? error.message : String(error)
+        const message = userErrorMessage(error)
         if (
           isAuthorizationError(error) &&
           sendAuthScopeIsCurrent() &&
@@ -5276,7 +5291,7 @@ export function useAgentChatController({
         restoreComposerAttachmentsAfterCancel(taskId, hostRef)
         releaseRetainedSendsForTask(taskId)
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
+        const message = userErrorMessage(err)
         if (message.includes('404') || message.toLowerCase().includes('task not found')) {
           markCancelled('Task already finished or is no longer active.')
           // The task is gone upstream, so it can no longer produce a terminal
@@ -5329,10 +5344,7 @@ export function useAgentChatController({
         }
         void switchToChat(agentName, chatId!, {
           onCurrentError: error => {
-            pushToast(
-              `Could not open conversation: ${error instanceof Error ? error.message : String(error)}`,
-              'error'
-            )
+            pushToast(`Could not open conversation: ${userErrorMessage(error)}`, 'error')
           },
         }).catch(() => undefined)
         return

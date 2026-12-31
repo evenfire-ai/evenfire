@@ -163,6 +163,29 @@ describe('sending a request', () => {
   })
 })
 
+describe('whether a flow has to wait for its token', () => {
+  it('is a no only while the token can be sent as it is', async () => {
+    const s = await signedIn()
+    expect(s.core.isReady).toBe(true)
+    await s.toDeadline()
+    expect(s.core.isReady).toBe(false)
+    await s.world.settle()
+    expect(s.core.isReady).toBe(true)
+    await s.world.sleep(70 * MIN)
+    expect(s.core.isReady).toBe(false)
+    s.core.clear()
+    expect(s.core.isReady).toBe(false)
+  })
+
+  it('is a yes while a session that stopped being renewed looks fresh again', async () => {
+    const s = await signedIn()
+    s.world.fault({ databaseDown: true })
+    await s.world.advanceTo(s.credential.expiresAtMs, 10_000)
+    s.world.clock.clientSkewMs = -30 * MIN
+    expect(s.core.isReady).toBe(false)
+  })
+})
+
 describe('a request with a large body', () => {
   it('is counted in the step that sends it: a renewal asked for right then finds it', async () => {
     const s = await signedIn()
@@ -334,6 +357,7 @@ describe('sending with the commit queue held', () => {
     s.world.fault({ databaseDown: true })
     await s.world.advanceTo(s.credential.expiresAtMs, 10_000)
     await s.world.settle()
+    expect(s.core.isReady).toBe(false)
     await expect(s.core.sendInCommit(sendable)).rejects.toMatchObject({ reason: 'suspended' })
   })
 })

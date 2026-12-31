@@ -211,6 +211,7 @@ function AgentChatHarness() {
     currentEnvironmentKey: 'env-test',
     currentTeamName: 'Team One',
     isAuthenticated,
+    sessionRenewal: 'ok',
     loadMenuData: true,
     navItem: 'chat',
     onHostAccessRevoked: hostAuthority.onHostAccessRevoked,

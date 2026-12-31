@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   onDesktopSetupToken: vi.fn(),
   onExternalLogout: vi.fn(),
   onSessionCleared: vi.fn(),
+  onSessionRenewalChanged: vi.fn(),
   onSessionEnded: vi.fn(),
   saveRuntimeConfig: vi.fn(),
   selectRuntimeConfig: vi.fn(),
@@ -216,6 +217,7 @@ beforeEach(async () => {
   })
   mocks.onExternalLogout.mockReturnValue(() => undefined)
   mocks.onSessionCleared.mockReturnValue(() => undefined)
+  mocks.onSessionRenewalChanged.mockReturnValue(() => undefined)
   mocks.getLoginMethods.mockResolvedValue({
     model: { kind: 'methods', provider: null, password: true },
     generation: 0,
@@ -242,6 +244,7 @@ beforeEach(async () => {
       completeDesktopSetup: mocks.completeDesktopSetup,
       onExternalLogout: mocks.onExternalLogout,
       onSessionCleared: mocks.onSessionCleared,
+      onSessionRenewalChanged: mocks.onSessionRenewalChanged,
       getLoginMethods: mocks.getLoginMethods,
       getBrowserSignInState: mocks.getBrowserSignInState,
       onBrowserSignInChanged: mocks.onBrowserSignInChanged,

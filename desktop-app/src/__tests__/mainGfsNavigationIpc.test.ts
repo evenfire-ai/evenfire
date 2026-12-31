@@ -25,6 +25,7 @@ const harness = vi.hoisted(() => {
     sessionGeneration: 0,
     invalidateSandboxUiSession: null as null | (() => void),
     sessionCleared: null as null | (() => void),
+    sessionRenewalChanged: null as null | ((state: string) => void),
     parseSandboxUiDeepLink: vi.fn(() => null),
     parseGfsResourceDeepLink: vi.fn(),
     registeredLogout: null as null | (() => Promise<unknown>),
@@ -120,9 +121,11 @@ vi.mock('../appService.js', () => ({
     constructor(options?: {
       onSandboxUiSessionInvalidated?: () => void
       onSessionCleared?: () => void
+      onSessionRenewalChanged?: (state: string) => void
     }) {
       harness.invalidateSandboxUiSession = options?.onSandboxUiSessionInvalidated ?? null
       harness.sessionCleared = options?.onSessionCleared ?? null
+      harness.sessionRenewalChanged = options?.onSessionRenewalChanged ?? null
     }
     initialize = harness.initialize
     logout = harness.logout
@@ -389,6 +392,16 @@ describe('main.ts GFS navigation-generation composition', () => {
       ([channel]) => channel === 'auth:sessionCleared'
     )
     expect(notices).toEqual([['auth:sessionCleared']])
+  })
+
+  it('tells the main window each change of the session renewal, and nothing about the token', () => {
+    const ownContents = harness.windows[0]?.webContents
+    if (!ownContents) throw new Error('main.ts did not create the owning BrowserWindow')
+    ownContents.send.mockClear()
+
+    harness.sessionRenewalChanged?.('unrenewed')
+
+    expect(ownContents.send.mock.calls).toEqual([['auth:sessionRenewal', 'unrenewed']])
   })
 
   it('lets invalid App and resource protocol links reach main without any window or renderer effect', () => {

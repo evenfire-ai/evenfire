@@ -7,6 +7,7 @@ import { EditorDocumentOwner } from '@lib/editor/documentOwner'
 import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
 import { EditorPresentationMount } from '@lib/editor/presentationMount'
 import type { EditorEntry } from '@lib/editor/registry.types'
+import type { EditorSaveResult } from '../../../../src/gfs/editorOutcome'
 import type { EditorReadResult } from '../../../../src/gfs/editorOutcome.js'
 import { cleanupNativeCommitTestHarness } from '../../../../testSupport/appService.nativeCommitTestHarness.js'
 import { createEditorProducerComposition } from '../../../../testSupport/editorProducerComposition.js'
@@ -22,7 +23,7 @@ vi.mock('@lib/editor/markdownCommands', () => ({
 
 afterEach(cleanup)
 
-async function mountConflictPage() {
+async function mountConflictPage(answer: EditorSaveResult = { kind: 'conflict' }) {
   const owner = new EditorDocumentOwner()
   owner.publish(
     {
@@ -139,24 +140,26 @@ async function mountConflictPage() {
       eligibilityRevision,
       canAttribute: () => true,
       attributionRevision: () => 0,
-      send: async () => ({ kind: 'conflict' }),
+      send: async () => answer,
     })
     await Promise.resolve()
     await Promise.resolve()
   })
-  expect(reader.saveResult()).toEqual({ kind: 'conflict' })
-  await act(async () => {
-    reader.startReload()
-    await Promise.resolve()
-    await Promise.resolve()
-    await Promise.resolve()
-  })
-  await waitFor(() =>
-    expect(reader.conflictObservation()).toEqual({
-      text: 'server version 2',
-      version: 2,
+  expect(reader.saveResult()).toEqual(answer)
+  if (answer.kind === 'conflict') {
+    await act(async () => {
+      reader.startReload()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
     })
-  )
+    await waitFor(() =>
+      expect(reader.conflictObservation()).toEqual({
+        text: 'server version 2',
+        version: 2,
+      })
+    )
+  }
   return {
     owner,
     reader,
@@ -176,6 +179,30 @@ async function mountConflictPage() {
     },
   }
 }
+
+it.each<[string, EditorSaveResult, RegExp]>([
+  [
+    'was refused for an unconfirmed session',
+    { kind: 'refused', reason: 'session_unconfirmed' },
+    /could not confirm your session.*draft is still available.*Try saving again/,
+  ],
+  [
+    'was not sent for one',
+    { kind: 'no_launch', reason: 'session_unconfirmed' },
+    /could not confirm your session.*draft is still available.*Try saving again/,
+  ],
+  ['was denied', { kind: 'refused' }, /^The server denied this Save\. Your draft/],
+  ['could not start', { kind: 'no_launch' }, /^Save could not be started\.$/],
+])('says why a save %s, and keeps the draft', async (_why, answer, message) => {
+  const page = await mountConflictPage(answer)
+  try {
+    expect(await screen.findByText(message)).toBeTruthy()
+    const input = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+    expect(input.value).toBe('local draft')
+  } finally {
+    page.dispose()
+  }
+})
 
 it('keeps the receiptless 412 modal visible and waits for explicit Fetch before reading', async () => {
   const resourceId = 'dddddddd-dddd-dddd-dddd-dddddddddddd'

@@ -27,11 +27,9 @@ export function appServiceAffordanceProducer(
     },
     fetchBytes: async () => new ArrayBuffer(0),
   }
-  const service = Object.create(AppService.prototype) as AppService
+  const service = new AppService()
   Object.assign(service, {
     gfsClient: new GfsClient(transport),
-    // Installing the token tells the watch, which this service was built without.
-    gfsWatch: { onSession: () => undefined },
     sessionToken: testSessionToken('fixture-session-token'),
   })
   return (resourceId: string, drive = 'main') => service.gfsAffordances(resourceId, drive)

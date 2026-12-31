@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import {
+  SESSION_UNCONFIRMED_TEXT,
+  SessionUnconfirmedError,
+} from '../../../../../src/sessionUnconfirmed'
 import type {
   PendingWorkflowApproval,
   WorkflowNotificationStreamEvent,
@@ -59,12 +63,41 @@ function renderController(listPending: () => Promise<PendingWorkflowApproval[]>)
       await waitFor(() => expect(emit).not.toBeNull())
       act(() => emit!(notificationSnapshotEvent(items)))
     },
+    streamError: async (message: string) => {
+      await waitFor(() => expect(emit).not.toBeNull())
+      act(() => emit!({ type: 'error', message }))
+    },
   }
 }
 
 afterEach(() => {
   cleanup()
   delete (window as { clerum?: unknown }).clerum
+})
+
+describe('a session that main has not confirmed', () => {
+  const { message } = new SessionUnconfirmedError()
+
+  it('is not announced by the stream, whose other errors are', async () => {
+    const controller = renderController(vi.fn(async () => []))
+    await controller.streamError(message)
+    expect(controller.setStatus).not.toHaveBeenCalled()
+    await controller.streamError('stream closed')
+    expect(controller.setStatus.mock.calls[0]![0]).toBe(
+      'Notification stream degraded: stream closed'
+    )
+  })
+
+  it('is told in words, not with a code, when the user asks for the approvals', async () => {
+    const overIpc = new Error(
+      `Error invoking remote method 'approvals:listPending': SessionUnconfirmedError: ${message}`
+    )
+    const controller = renderController(vi.fn().mockRejectedValue(overIpc))
+    await act(() => controller.refresh({ silent: false }))
+    expect(controller.setStatus.mock.calls.at(-1)![0]).toBe(
+      `Failed loading pending approvals: ${SESSION_UNCONFIRMED_TEXT}`
+    )
+  })
 })
 
 describe('denying a pending approval', () => {

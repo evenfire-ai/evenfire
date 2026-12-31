@@ -1,6 +1,8 @@
 import type { LoginMethodsHttpAnswer, RedeemHttpAnswer } from './browserSignInModel.js'
 import { config } from './config.js'
+import { parseRetryAfterMs } from './gfs/watchProtocol.js'
 import { ApiError, requestJson } from './httpClient.js'
+import type { RenewalReply } from './session/sessionRenewal.js'
 import {
   CatalogHideItem,
   CatalogSessionsQuery,
@@ -66,6 +68,19 @@ async function readTextWithinLimit(response: Response, maxBytes: number): Promis
 /** `path` on an explicit REST URL, the one a read or an attempt was bound to. */
 function urlAt(restBaseUrl: string, path: string): string {
   return `${restBaseUrl.replace(/\/+$/, '')}${path}`
+}
+
+/** Ceiling for the body of a session renewal: a token takes about 1 KB. */
+const SESSION_RENEWAL_MAX_BODY_BYTES = 64 * 1024
+
+function tokenIn(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body)
+    return isRecord(parsed) && typeof parsed.token === 'string' ? parsed.token : undefined
+  } catch {
+    // The caller takes a 200 without a token for a failed renewal.
+    return undefined
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -492,10 +507,37 @@ export class AuthClient {
     }
   }
 
-  async getMe(sessionToken: string): Promise<SessionMe> {
-    return requestJson<SessionMe>('GET', url('/api/v1/me'), {
+  async getMe(
+    sessionToken: string,
+    restBaseUrl: string = config.externalRestApiBaseUrl
+  ): Promise<SessionMe> {
+    return requestJson<SessionMe>('GET', urlAt(restBaseUrl, '/api/v1/me'), {
       token: sessionToken,
     })
+  }
+
+  /**
+   * Asks for the token that replaces `sessionToken`. Answers with any HTTP status, and rejects when
+   * there was no whole answer: the server may have replaced the token then.
+   */
+  async renewSession(
+    sessionToken: string,
+    restBaseUrl: string,
+    signal: AbortSignal
+  ): Promise<RenewalReply> {
+    const response = await fetch(urlAt(restBaseUrl, '/api/v1/auth/session/renew'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${sessionToken}` },
+      // A followed redirect would carry the session token to another place.
+      redirect: 'error',
+      signal,
+    })
+    const text = await readTextWithinLimit(response, SESSION_RENEWAL_MAX_BODY_BYTES)
+    return {
+      status: response.status,
+      token: response.status === 200 ? tokenIn(text) : undefined,
+      retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after'), Date.now()),
+    }
   }
 
   async listTeams(sessionToken: string): Promise<{ currentTeamId: string; items: TeamSummary[] }> {

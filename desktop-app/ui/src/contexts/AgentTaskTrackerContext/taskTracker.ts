@@ -6,6 +6,7 @@ import {
   isAuthorizationError,
   isConfirmedHostAccessRevoked,
 } from '@lib/format'
+import { userErrorMessage } from '@lib/userErrorMessage'
 import type { ProgressStep } from '@/uiTypes'
 import type {
   ChatMessageAttachment,
@@ -40,7 +41,7 @@ const WATCHDOG_IDLE_MS = 30_000
 const MAX_REJOIN_ATTEMPTS = 3
 
 function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  return userErrorMessage(err)
 }
 
 /**
@@ -761,7 +762,7 @@ export class TaskTracker implements AgentTaskTracker {
           s.terminalResult = {
             kind: 'error',
             source: 'stream',
-            message: event.message || 'Progress stream error',
+            message: userErrorMessage(event.message || 'Progress stream error'),
           }
         })
         await this.fireTerminal(key)

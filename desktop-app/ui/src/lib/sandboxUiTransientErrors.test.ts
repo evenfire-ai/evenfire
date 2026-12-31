@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
+import { SESSION_UNCONFIRMED_TEXT, SessionUnconfirmedError } from '../../../src/sessionUnconfirmed'
 import { errorMessage, isTransientSandboxUiTeamContextError } from './sandboxUiTransientErrors'
 
 // Literal copy of the classifier as it lived inside App.tsx before the
@@ -144,6 +145,14 @@ const CASES: ReadonlyArray<readonly [string, unknown]> = [
 ]
 
 describe('sandboxUiTransientErrors', () => {
+  it('takes a session that is not confirmed for a passing failure, told in words', () => {
+    const error = new Error(
+      `Error invoking remote method 'team:switch': ${new SessionUnconfirmedError()}`
+    )
+    expect(isTransientSandboxUiTeamContextError(error)).toBe(true)
+    expect(errorMessage(error)).toBe(SESSION_UNCONFIRMED_TEXT)
+  })
+
   it.each(CASES)('classifies %s exactly as the previous App classifier', (_label, error) => {
     expect(isTransientSandboxUiTeamContextError(error)).toBe(
       oldIsTransientSandboxUiTeamContextError(error)
