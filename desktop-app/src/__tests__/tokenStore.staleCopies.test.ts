@@ -333,6 +333,18 @@ describe('TokenStore: a clear says whether a token is left', () => {
     expect(await store().getSessionToken(ENV)).toBe('token-global')
   })
 
+  it.each([
+    ['the global slot', () => plainFile()],
+    ['an earlier slot', () => plainFile(ALIAS)],
+  ])('when a file of %s can be neither removed nor emptied', async (_slot, oldFile) => {
+    await fs.writeFile(oldFile(), plainContent('token-ancient'))
+    files.removable = false
+    files.writable = false
+    expect(await store().clearSessionToken(ENV, { legacyEnvKeys: [ALIAS] })).toEqual(LEFT)
+    resetFaults()
+    expect(await store().getSessionToken(ENV, { legacyEnvKeys: [ALIAS] })).toBe('token-ancient')
+  })
+
   it('when nobody can look at its file', async () => {
     await saveToFile('token-old', ENV, true)
     files.removable = false
