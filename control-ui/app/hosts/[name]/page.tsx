@@ -57,6 +57,7 @@ import {
   buildContextUpdatePayload,
   contextMutationError,
   isContextVersionUnavailable,
+  unknownMcpServerNames,
 } from '../../../lib/contextMutation'
 import {
   type GrokSubscriptionConnectionView,
@@ -829,6 +830,9 @@ export default function HostDetailsPage() {
       return true
     } catch (e) {
       setError(agentConnectorMutationError(e))
+      // The picker was filled from a list read earlier; reload it so a connector that
+      // no longer exists stops being offered.
+      if (unknownMcpServerNames(e) !== null) void loadConnectorCatalog(true)
       return false
     } finally {
       endBusy()

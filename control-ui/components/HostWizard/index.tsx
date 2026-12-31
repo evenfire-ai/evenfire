@@ -29,6 +29,7 @@ import {
   listCodexSubscriptionConnections,
 } from '@/lib/codexSubscription'
 import { isDisabledCapabilityError } from '@/lib/codexSubscriptionFeature'
+import { contextMcpServerRejection, unknownMcpServerNames } from '@/lib/contextMutation'
 import {
   type GrokSubscriptionConnectionView,
   isAssignableGrokGrant,
@@ -321,17 +322,25 @@ export function HostWizard({
   const [selectedTeamIds, setSelectedTeamIds] = useState<string[]>([])
   const [accessTab, setAccessTab] = useState<'members' | 'teams'>('members')
 
+  // Connectors control-api reported as gone, tied to the list they were picked from:
+  // the list is a snapshot that still shows them, but a newly loaded list is current
+  // again and may hold a connector recreated under the same name.
+  const [vanishedMcp, setVanishedMcp] = useState<{
+    list: HostWizardProps['mcpServers']
+    names: string[]
+  }>({ list: mcpServers, names: [] })
   const availableMcp = useMemo(
     () =>
       mcpServers
         .map(m => {
           const name = m.metadata?.name
-          if (!name) return null
+          if (!name || (vanishedMcp.list === mcpServers && vanishedMcp.names.includes(name)))
+            return null
           return { name, meta: mcpConnectorMeta(m.spec) }
         })
         .filter((v): v is { name: string; meta: string } => Boolean(v))
         .sort((left, right) => left.name.localeCompare(right.name)),
-    [mcpServers]
+    [mcpServers, vanishedMcp]
   )
 
   const secretOptions = useMemo(
@@ -916,13 +925,28 @@ export function HostWizard({
       // grant refused because of the agent's channels: only the grant calls
       // answer that, so the agent exists and the text says where to go on.
       if (mountedRef.current) {
+        const unknownConnectors = unknownMcpServerNames(e)
+        if (unknownConnectors && unknownConnectors.length > 0) {
+          // Drop the vanished connectors so a retry does not hit the same refusal.
+          setSelectedMcp(current => current.filter(name => !unknownConnectors.includes(name)))
+          setVanishedMcp(current => ({
+            list: mcpServers,
+            names:
+              current.list === mcpServers
+                ? [...new Set([...current.names, ...unknownConnectors])]
+                : unknownConnectors,
+          }))
+        }
         const channelFailure = channelFailureOfAgentGrant(e)
         if (channelFailure) {
           setError(
             `The agent was created, but not everyone you selected has access: ${channelFailure}. Give access in the agent's Access tab.`
           )
         } else {
-          setError(e instanceof Error ? e.message : 'Failed to create agent resources')
+          setError(
+            contextMcpServerRejection(e) ??
+              (e instanceof Error ? e.message : 'Failed to create agent resources')
+          )
         }
       }
     } finally {

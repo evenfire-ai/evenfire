@@ -135,6 +135,107 @@ export const CONNECTOR_PRESENTATION: Record<
     icon: '/connector-icons/wikipedia.svg',
     darkIcon: '/connector-icons/wikipedia-on-dark.svg',
   },
+  // Remote OAuth connectors of scripts/registry/remote-oauth-catalog.json. A service that
+  // also has a connector with a stored key says so in its name, to tell the two apart.
+  '@evenfire/asana-remote': {
+    name: 'Asana',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/atlassian-remote': {
+    name: 'Atlassian (Remote OAuth)',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/canva-remote': {
+    name: 'Canva',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/clickup-remote': { name: 'ClickUp', icon: '/connector-icons/clickup.svg' },
+  '@evenfire/datadog-eu-remote': {
+    name: 'Datadog (EU)',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/datadog-us-remote': {
+    name: 'Datadog (US)',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/facebook-ads-remote': {
+    name: 'Facebook Ads',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/figma-remote': { name: 'Figma (Remote OAuth)', icon: '/connector-icons/figma.svg' },
+  '@evenfire/github-remote': {
+    name: 'GitHub (Remote OAuth)',
+    icon: '/connector-icons/github.svg',
+    darkIcon: '/connector-icons/github-on-dark.svg',
+  },
+  '@evenfire/gmail-remote': {
+    name: 'Gmail',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/google-calendar-remote': {
+    name: 'Google Calendar',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/google-drive-remote': {
+    name: 'Google Drive',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/hubspot-remote': {
+    name: 'HubSpot (Remote OAuth)',
+    icon: '/connector-icons/hubspot.svg',
+    darkIcon: '/connector-icons/hubspot-on-dark.svg',
+  },
+  '@evenfire/linear-remote': {
+    name: 'Linear (Remote OAuth)',
+    icon: '/connector-icons/linear.svg',
+    darkIcon: '/connector-icons/linear-on-dark.svg',
+  },
+  '@evenfire/miro-remote': {
+    name: 'Miro',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/monday-remote': {
+    name: 'monday.com',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/notion-remote': {
+    name: 'Notion (Remote OAuth)',
+    icon: '/connector-icons/notion.svg',
+    darkIcon: '/connector-icons/notion-on-dark.svg',
+  },
+  '@evenfire/paypal-remote': { name: 'PayPal (Remote OAuth)', icon: '/connector-icons/paypal.svg' },
+  '@evenfire/sentry-remote': {
+    name: 'Sentry (Remote OAuth)',
+    icon: '/connector-icons/sentry.svg',
+    darkIcon: '/connector-icons/sentry-on-dark.svg',
+  },
+  '@evenfire/slack-remote': {
+    name: 'Slack',
+    icon: '/connector-icons/modelcontextprotocol.svg',
+    darkIcon: '/connector-icons/modelcontextprotocol-on-dark.svg',
+  },
+  '@evenfire/stripe-remote': {
+    name: 'Stripe (Remote OAuth)',
+    icon: '/connector-icons/stripe.svg',
+    darkIcon: '/connector-icons/stripe-on-dark.svg',
+  },
+  '@evenfire/vercel-remote': {
+    name: 'Vercel',
+    icon: '/connector-icons/vercel.svg',
+    darkIcon: '/connector-icons/vercel-on-dark.svg',
+  },
+  '@evenfire/workiq-remote': { name: 'Work IQ', icon: '/connector-icons/microsoft.svg' },
 }
 
 // Observed legacy first-party catalog IDs. These aliases affect presentation only;
