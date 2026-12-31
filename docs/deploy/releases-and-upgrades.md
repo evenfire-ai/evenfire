@@ -2102,10 +2102,10 @@ Because of the first two, the order matters:
    running it again deletes them from `rpc-proxy-secrets`. Do not rotate keys
    with it during the rollback window, or set both values again afterwards. Do
    not use it to install an earlier release.
-6. On minikube, the overlay drops the three variables it set
-   (`RPC_PROXY_HCC_BASE_URL`, `RPC_PROXY_DESKTOP_COOKIE_SECRET` and
-   `RPC_PROXY_DESKTOP_API_TOKEN`) together with the image
-   change. To go back, apply the earlier overlay too.
+6. On minikube, the overlay drops `RPC_PROXY_DESKTOP_API_TOKEN`. It keeps
+   `RPC_PROXY_HCC_BASE_URL` and `RPC_PROXY_DESKTOP_COOKIE_SECRET` with unused
+   values, because the published images it can pull do not start without them.
+   To go back to the desktop view, apply the earlier overlay too.
 
 Keep the `desktop-api-token` key of `inter-service-tokens`. An installation may
 connect it to `CONTEXT_MAPPER_DESKTOP_API_TOKEN` of host-context-controller.
