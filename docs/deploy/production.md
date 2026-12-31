@@ -1457,7 +1457,7 @@ With [unified accounts](releases-and-upgrades.md#unified-account-schema) whoever
 the installation can make a member an administrator again, and give them a new password
 in the same step. It needs access to the cluster, but no administrator, no provider and
 no email. It creates no account: the address has to belong to an active member. Without
-unified accounts it refuses with `legacy_accounts` and changes nothing.
+unified accounts it changes nothing, and says `the release floor names no deployment`.
 
 **Is this the reason?** `--command status` says whether the database and the release floor
 agree. If they do not, no administrator can sign in, and this command does not help:
@@ -1497,15 +1497,16 @@ protects you. Its last lines say what is true and what to do next.
 broke, run the same command again. It is right in both cases, and brings the member to the
 state that you want.
 
-| Reason                       | What to do                                                                                                         |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `deployment_mismatch`        | **Stop: this is the database of another installation.** Do not try another id. Find out which database it is       |
-| `user_not_found`             | No member has this address. Check how it is written                                                                |
-| `user_retired`               | The member was removed. Take another one                                                                           |
-| `setup_pending`              | There was no first administrator yet: do the [first setup](#first-setup-with-unified-accounts)                     |
-| `legacy_accounts`            | This installation has no unified accounts                                                                          |
-| `authority_unverifiable`     | The record of the accounts in the database is missing or damaged. Restore the [backup](control-database-backup.md) |
-| `account_rules_not_in_force` | The migrations are not complete. Run them again                                                                    |
+| Reason                                  | What to do                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `deployment_mismatch`                   | **Stop: this is the database of another installation.** Do not try another id. Find out which database it is       |
+| `user_not_found`                        | No member has this address. Check how it is written                                                                |
+| `user_retired`                          | The member was removed. Take another one                                                                           |
+| `setup_pending`                         | There was no first administrator yet: do the [first setup](#first-setup-with-unified-accounts)                     |
+| `the release floor names no deployment` | This installation has no unified accounts, or a switch was interrupted. `--command status` says which              |
+| `legacy_accounts`                       | The database has no unified accounts, although the release floor names a deployment. `--command status` says more  |
+| `authority_unverifiable`                | The record of the accounts in the database is missing or damaged. Restore the [backup](control-database-backup.md) |
+| `account_rules_not_in_force`            | The migrations are not complete. Run them again                                                                    |
 
 **The command cannot see that the database was restored.** The id is the one of the
 installation, so a restored backup of the same installation passes the comparison. What

@@ -2159,6 +2159,13 @@ ruby -ryaml -rjson -e '
 ' "$BASE_MANIFEST" "$JOB_FILE" 2>"$TMP/stderr" || fail "the Job of the guide does not see the release floor: $(cat "$TMP/stderr")"
 pass "the_job_of_the_guide_for_an_external_database_sees_the_release_floor"
 
+# Whoever has no unified accounts looks for the message of the recovery in the guide.
+message='the release floor names no deployment'
+grep -qF "$message" "$ROOT/deploy/scripts/lib/control-api-owner-recovery.sh" \
+  || fail "the recovery does not say '$message' any more, and the guide does"
+grep -qF "| \`$message\` " "$ROOT/docs/deploy/production.md" || fail "the table of the guide has no '$message'"
+pass "the_guide_names_what_the_recovery_says_without_unified_accounts"
+
 # ---- how long the migration script lets the guard wait for the database ----
 
 guard_wait() { sed -n 's/^kubectl rollout status deployment\/control-postgres .*--timeout=//p' \
