@@ -174,6 +174,21 @@ export async function lockInvitationUserForPasswordSetup(
 }
 
 /**
+ * SQL condition: `invitation` (an `invitations` alias) is an accepted one and
+ * `account` (a `users` alias) is the account that accepted it. The address does
+ * not count. Every acceptance records its account, and the deletion of the
+ * account empties the column, so an accepted invitation that names no account
+ * belongs to nobody. It tells that an account without a password can still be
+ * sent a password setup.
+ */
+export function acceptedInvitationOfAccountSql(invitation: string, account: string): string {
+  return `(
+    ${invitation}.status = 'accepted'
+    AND ${invitation}.accepted_user_id = ${account}.id
+  )`
+}
+
+/**
  * Returns the invitation user for `email`, locked for the rest of the
  * caller's transaction, and makes sure it has a profile row.
  *

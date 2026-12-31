@@ -10,6 +10,7 @@ import {
 import { deriveOAuthEncryptionKey } from '../src/oauth/encryption.js'
 import { resolveServerOAuthSubject } from '../src/oauth/mcpServerOAuthSpec.js'
 import { mintMcpState } from './fixtures/mcpOAuthState.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 
 /**
  * C4/DEC-17 — the REMOTE auth-code exchange goes through the IP-pinned
@@ -136,6 +137,7 @@ describe('handleOAuthCallback — remote exchange is IP-pinned (DEC-17, T3)', ()
 
     const deps: CallbackDeps = {
       db: db as unknown as CallbackDeps['db'],
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader: { read: vi.fn(async () => null) },
       mcpServerReader: remoteReader(),
       userServerAccessReader: vi.fn(async () => true),
@@ -205,6 +207,7 @@ describe('baked mcp exchange stays on fetchFn (byte-identical, T5c)', () => {
 
     const deps: CallbackDeps = {
       db: db as unknown as CallbackDeps['db'],
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader: { read: vi.fn(async () => null) },
       mcpServerReader: { read: vi.fn(async () => subject) },
       userServerAccessReader: vi.fn(async () => true),

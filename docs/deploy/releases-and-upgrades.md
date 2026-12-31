@@ -2100,6 +2100,48 @@ If you roll control-api back after the migration, the stored messages stay in
 the database, and the expired ones are deleted only when this release runs
 again.
 
+### Removing a member ends their grants and sessions
+
+From this release, removing a member ends the following in one transaction: team
+memberships, direct agent access, Context membership, workflow grants, file
+grants and shares, personal connector grants, approval requests addressed to
+them, Desktop sign-in codes, sessions, and the draft and pending member and
+password reset invitations to their address. This holds when an administrator or
+a team admin removes the member, and when a new administrator replaces the one
+who invited them. When an account is hard-deleted, the invitations that it
+accepted end with it: a member invitation, and the member access of an
+administrator invitation. An accepted invitation belongs only to the account
+that accepted it. The steps that an administrator does by hand after a removal
+are in
+[Manage users and teams](../how-to/manage-users-and-teams.md#after-you-delete-a-member).
+
+**Members removed before.** Their old rows stay, and the upgrade changes none of
+them. The rows give no access: every check refuses an account that is retired or
+that no longer exists, and an accepted invitation without an account gives
+nothing. These rows need no clean-up. Reports that read the tables directly can
+still show them.
+
+**Old accepted invitations.** An invitation that was accepted before the database
+recorded the account of an acceptance (migration
+`0004_invitation_and_user_password_columns`) names no account either. It no
+longer restores a missing team membership at the sign-in, and **Resend invite**
+is not offered for it. Add the person to the team instead. **Forgot password**
+sets a password.
+
+**Open invitations from before.** Open member invitations to the address of a
+member who was hard-deleted, or to a former address of a member, stay valid
+until they expire. You can cancel them under **Pending invitations** on the
+Members tab. Password reset invitations to an address without an account do
+nothing.
+
+**When a removal cannot start.** A removal waits while somebody else changes the
+same member or while one of their connectors is being renewed. If it cannot go on,
+it answers `503` with the code `removal_busy` and `Retry-After`, and it changes
+nothing. Send the same request again.
+
+**Rolling out.** control-api, control-ui and profile-ui change, in any order, and
+there is no migration. Until control-api is updated, a removal behaves as before.
+
 ### Google ID token sign-in removed
 
 `POST /api/v1/auth/google` of external-rest-api no longer exists. Evenfire no
