@@ -170,7 +170,7 @@ test.describe('Control UI — administrators with unified accounts', () => {
     // Before: the member is signed in nowhere, and the page does not say why.
     const before = await signInElsewhere(browser, MEMBER)
     expect(before.status).toBe(401)
-    await expect(before.page.getByRole('alert')).toHaveText(NO_ADMINISTRATOR)
+    await expect(before.page.locator(CUI_AUTH.ERROR_MESSAGE)).toHaveText(NO_ADMINISTRATOR)
 
     // Promote the member. They sign in with the password that they have already.
     await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
