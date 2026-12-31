@@ -62,6 +62,7 @@ import {
   HostMessageAttachment,
   HostMessageRequest,
   HostStatusStreamEvent,
+  type LogoutResult,
   TaskProgressStreamEvent,
   type UpdateNotificationPreferencesInput,
   WorkflowNotificationStreamEvent,
@@ -832,7 +833,7 @@ function sanitizeDesktopNotificationActions(
 
 export function registerIpcHandlers(
   service: AppService,
-  logout: () => Promise<number>,
+  logout: () => Promise<LogoutResult>,
   getMainWindow: () => BrowserWindow | null = () => null
 ): void {
   const streamOwnerCleanupRegistered = new Set<number>()
@@ -1036,8 +1037,8 @@ export function registerIpcHandlers(
   })
   ipcMain.handle('auth:logout', async event => {
     assertTrustedSender(event)
-    const sessionGeneration = await logout()
-    return { ok: true, sessionGeneration }
+    const { sessionGeneration, savedTokenLeft } = await logout()
+    return { ok: true, sessionGeneration, savedTokenLeft }
   })
 
   ipcMain.handle('notifications:isSupported', async event => {

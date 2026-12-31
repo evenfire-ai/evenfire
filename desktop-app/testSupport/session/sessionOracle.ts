@@ -1,7 +1,13 @@
 import { readSessionCredential } from '../../src/session/sessionCredential.js'
 import { claimsOf } from './fakeSessionServer.js'
 import { RESTORE_RETRY_MS, type SessionWorld, type WorldFault } from './sessionWorld.js'
-import { CORE_TIMER, type Installed, type ModelDesktop, type RenewalEpisode } from './simDesktop.js'
+import {
+  CORE_TIMER,
+  type Installed,
+  type Logout,
+  type ModelDesktop,
+  type RenewalEpisode,
+} from './simDesktop.js'
 import { BURST_MAX, type RequestRecord, type Route } from './simNetwork.js'
 
 /**
@@ -15,6 +21,7 @@ const RENEW_MARGIN_MS = 6 * 60_000
 export const MAX_DEFERRAL_MS = 5 * 60_000
 const RENEW_TIMEOUT_MS = 4_000
 const RENEWAL_FLOOR_MS = 30_000
+const REVOCATION_TIMEOUT_MS = 4_000
 const DEADLINE_TICK_MS = 5 * 60_000
 const FIRST_STEP_MS = 30_000
 const MAX_STEP_MS = 5 * 60_000
@@ -438,6 +445,10 @@ export class SessionOracle {
       ...this.requestViolations(),
       ...this.renewalViolations(),
       ...this.diskViolations(),
+      ...this.world.processes.flatMap(desktop => [
+        ...this.logoutViolations(desktop),
+        ...this.signInViolations(desktop),
+      ]),
     ]
     out.push(...this.repeatedEnds())
     const { shownUser, core, queueDepth } = this.world.desktop
@@ -446,6 +457,72 @@ export class SessionOracle {
         out.push('the app shows another user than the one of its token')
     const deadlock = this.world.deadlock(this.world.desktop, true)
     if (deadlock) out.push(deadlock)
+    return out
+  }
+
+  private askedToEnd({ process }: ModelDesktop): RequestRecord[] {
+    return this.log.filter(l => l.route === 'logout' && l.process === process.id)
+  }
+
+  /**
+   * A logout tells the server once, with the token that it has and as soon as the disk is empty,
+   * and does not wait long for the answer. Only a request that got lost or an error of the server
+   * excuses a session that is alive after it.
+   */
+  private logoutViolations(desktop: ModelDesktop): string[] {
+    const { logouts, process } = desktop
+    if (!logouts) return []
+    const out: string[] = []
+    const asked = this.askedToEnd(desktop)
+    const during = (l: RequestRecord, { order, endedOrder = Infinity }: Logout) =>
+      order !== undefined && l.order > order && l.order < endedOrder
+    for (const logout of logouts) {
+      const { sid, clearedAt, endedOrder } = logout
+      if (!sid) continue
+      const sent = this.log.filter(l => l.process === process.id && during(l, logout))
+      if (sent.some(l => l.route === 'renew')) out.push('a logout renewed the token')
+      if (sent.some(l => l.tag.startsWith('part#'))) out.push('a part left after the logout')
+      const own = asked.filter(l => l.sid === sid && during(l, logout))
+      if (own.length > 1) out.push('a logout asked the server twice')
+      const [request] = own
+      if (!request) {
+        if (endedOrder !== undefined) out.push('a logout did not tell the server')
+        continue
+      }
+      if (request.status === 200 && this.world.serverAlive(sid))
+        out.push(`${this.name(sid)} outlived its logout`)
+      if (clearedAt === undefined || clearedAt > request.dispatchedAt)
+        out.push('a logout told the server before the disk was empty')
+      else if (this.awakeBetween(clearedAt, request.dispatchedAt) > 0)
+        out.push('a logout told the server long after the disk was empty')
+      const until = request.endedAt ?? (process.alive ? this.world.clock.serverNow() : 0)
+      if (this.awakeBetween(request.dispatchedAt, until) > REVOCATION_TIMEOUT_MS)
+        out.push('a logout waited too long for the server')
+    }
+    for (const l of asked)
+      if (desktop.installed.some(i => i.sid === l.sid) && !logouts.some(x => during(l, x)))
+        out.push(`${l.tag} ended a session that the user had not left`)
+    return out
+  }
+
+  /** The session of a sign-in that the app did not take is ended, and its token goes nowhere else. */
+  private signInViolations(desktop: ModelDesktop): string[] {
+    const out: string[] = []
+    const asked = this.askedToEnd(desktop)
+    for (const { tag, settled } of desktop.signIns ?? []) {
+      const { issued, answeredAt } = this.log.find(l => l.tag === tag) ?? {}
+      if (!settled || !issued || answeredAt === undefined) continue
+      const { sid } = claimsOf(issued)
+      if (desktop.installed.some(i => i.sid === sid)) continue
+      const own = asked.filter(l => l.sid === sid)
+      if (own.length !== 1)
+        out.push(`the server was asked ${own.length} times to end an unused session`)
+      else if (own[0]!.status === 200 && this.world.serverAlive(sid))
+        out.push(`${this.name(sid)} was never used and is alive`)
+      const elsewhere = this.world.processes.some(p => p.installed.some(i => i.sid === sid))
+      if (elsewhere || this.world.store.operations.some(o => o.token === issued))
+        out.push('the token of a sign-in that the app did not take was kept')
+    }
     return out
   }
 
@@ -876,7 +953,8 @@ export class SessionOracle {
       .filter(r => !r.allowed.includes(r.read))
       .map(() => 'the app started with an older token than the last one saved')
     const token = this.world.token
-    const last = lastOf(store.operations, o => o.env === environment.active)
+    // One that a crash cut short changed nothing.
+    const last = lastOf(store.operations, o => o.env === environment.active && o.done)
     // Something is still being written, or the keychain refused the last save.
     if (!token || desktop.queueDepth > 0 || store.waitsForKeychain) return out
     if (last?.kept || store.slots[environment.active] === token) return out

@@ -5,6 +5,7 @@ import {
   GfsResourceDeepLinkQueue,
   createLogoutWithGfsResourceDeepLinkClear,
 } from '../gfsResourceDeepLinkQueue.js'
+import type { LogoutResult } from '../types.js'
 
 type Handler = (event: unknown, payload: unknown) => Promise<unknown>
 
@@ -27,7 +28,7 @@ vi.mock('electron', () => ({
 vi.mock('../appService.js', () => ({ AppService: class {} }))
 
 const queue = new GfsResourceDeepLinkQueue()
-const service = { logout: vi.fn(async () => 7) }
+const service = { logout: vi.fn(async () => ({ sessionGeneration: 7, savedTokenLeft: false })) }
 const logoutWithQueueCleanup = createLogoutWithGfsResourceDeepLinkClear(queue, () =>
   service.logout()
 )
@@ -62,7 +63,7 @@ describe('auth:logout GFS deep-link queue cleanup', () => {
     const result = await handler('auth:logout')(trusted, undefined)
 
     expect(service.logout).toHaveBeenCalledOnce()
-    expect(result).toEqual({ ok: true, sessionGeneration: 7 })
+    expect(result).toEqual({ ok: true, sessionGeneration: 7, savedTokenLeft: false })
     expect(queue.list()).toEqual([])
     const userBLink = queue.enqueue(producedTarget('gfs://main/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'))
     expect(userBLink.id).toBeGreaterThan(userALink.id)
@@ -84,8 +85,8 @@ describe('auth:logout GFS deep-link queue cleanup', () => {
     let finishLogout!: () => void
     service.logout.mockImplementationOnce(
       () =>
-        new Promise<number>(resolve => {
-          finishLogout = () => resolve(8)
+        new Promise<LogoutResult>(resolve => {
+          finishLogout = () => resolve({ sessionGeneration: 8, savedTokenLeft: true })
         })
     )
     queue.enqueue(producedTarget('gfs://main/dddddddddddddddddddddddddddddddd'))
@@ -97,7 +98,11 @@ describe('auth:logout GFS deep-link queue cleanup', () => {
     expect(queue.list()).toEqual([duringLogout])
 
     finishLogout()
-    await expect(logoutOperation).resolves.toEqual({ ok: true, sessionGeneration: 8 })
+    await expect(logoutOperation).resolves.toEqual({
+      ok: true,
+      sessionGeneration: 8,
+      savedTokenLeft: true,
+    })
     expect(queue.list()).toEqual([])
     expect(service.logout).toHaveBeenCalledOnce()
 

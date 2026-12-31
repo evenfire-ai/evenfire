@@ -73,7 +73,7 @@ describe('AppService deliberate team transition ownership', () => {
 
     sent.release()
     await expect(mutation).resolves.toEqual({ ok: true })
-    await expect(logout).resolves.toBeTypeOf('number')
+    await expect(logout).resolves.toMatchObject({ savedTokenLeft: false })
     expect(settled).toEqual(['mutation', 'logout'])
     expect(app.sessionToken).toBeNull()
     expect(rest.log.filter(isApprovalDecision)).toEqual([
@@ -467,7 +467,7 @@ describe('AppService deliberate team transition ownership', () => {
 
     const healthRequest = app.getDependenciesHealth()
     await discoveryStarted.promise
-    await expect(service.logout()).resolves.toBeTypeOf('number')
+    await expect(service.logout()).resolves.toMatchObject({ savedTokenLeft: false })
     discovery.resolve({
       externalRestApiBaseUrl: restA,
       rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
@@ -510,7 +510,7 @@ describe('AppService deliberate team transition ownership', () => {
     })
     await requestStarted.promise
 
-    await expect(service.logout()).resolves.toBeTypeOf('number')
+    await expect(service.logout()).resolves.toMatchObject({ savedTokenLeft: false })
     request.resolve('old-session-result')
 
     await expect(operation).rejects.toThrow(/stale_(auth_epoch|session_generation)/)
@@ -566,7 +566,7 @@ describe('AppService deliberate team transition ownership', () => {
     meResponse.resolve(testSessionMe())
 
     await expect(contextRequest).rejects.toThrow(/stale_(auth_epoch|session_generation)/)
-    await expect(logout).resolves.toBeTypeOf('number')
+    await expect(logout).resolves.toMatchObject({ savedTokenLeft: false })
     expect(logoutWasResponsive).toBe(true)
     expect(operation).not.toHaveBeenCalled()
     expect(app.sessionToken).toBeNull()

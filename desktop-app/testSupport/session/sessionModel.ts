@@ -56,7 +56,7 @@ export const sleep = (ms: number) => command(`sleep ${ms / MIN} min`, w => w.sle
 export const wake = command('wake', w => w.wake())
 export const request = command('request', w => void w.desktop.send())
 export const skew = (ms: number) => command(`clock ${ms / 1000} s`, w => w.skew(ms))
-export const stall = (route: 'renew' | 'login' | 'me', leg: 'request' | 'response') =>
+export const stall = (route: 'renew' | 'login' | 'me' | 'logout', leg: 'request' | 'response') =>
   command(`the next ${route} hangs (${leg})`, w => (w.network.stallNext = { route, leg }))
 export const body = (bodyBytes: number, bytesPerSecond: number) =>
   command(

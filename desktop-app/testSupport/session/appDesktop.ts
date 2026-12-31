@@ -19,7 +19,14 @@ import { testSessionMe } from '../authTestFixtures.js'
 import { claimsOf } from './fakeSessionServer.js'
 import type { WorldApp } from './sessionWorld.js'
 import type { SimClock, TimerId } from './simClock.js'
-import { CORE_TIMER, type Installed, type ModelDesktop, type RenewalEpisode } from './simDesktop.js'
+import {
+  CORE_TIMER,
+  type Installed,
+  type Logout,
+  type ModelDesktop,
+  type RenewalEpisode,
+  type SignIn,
+} from './simDesktop.js'
 import {
   ConnectionLost,
   type Route,
@@ -68,6 +75,7 @@ type Internals = {
   workflowTeamByKey: Map<string, string>
   applyRuntimeEnvironmentChange(...args: unknown[]): Promise<number>
   withNativeAuthEnvironmentCommit<T>(operation: () => Promise<T>): Promise<T>
+  updateDesktopGfsUploadState(update: unknown): Promise<void>
   sendWithSession<T>(
     request: (token: string) => Promise<T>,
     owner?: unknown,
@@ -78,7 +86,13 @@ type Internals = {
 type ModelRequest = { kind?: string; bodyBytes?: number; bytesPerSecond?: number }
 
 /** Which desktop the running code belongs to, and whether its session core asked for it. */
-type Context = { desktop: AppDesktop; byCore?: boolean; restoring?: { onRequest(): void } }
+type Context = {
+  desktop: AppDesktop
+  byCore?: boolean
+  restoring?: { onRequest(): void }
+  signIn?: SignIn
+  logout?: Logout
+}
 const running = new AsyncLocalStorage<Context>()
 
 /** Everything of one test file that the model shares: the modules, the profiles and the files. */
@@ -239,6 +253,7 @@ class AppWorld implements WorldApp<AppDesktop> {
     return this.store.call(running.getStore()!.desktop.process, () => {
       if (this.store.failing[call]) {
         if (call === 'remove') this.store.removalsRefused += 1
+        if (call === 'read') this.store.readsRefused += 1
         throw new Error(`the keychain refused to ${call} ${account}`)
       }
       return change()
@@ -273,6 +288,7 @@ export class AppStore implements ModelStore {
   readonly failing = { save: false, read: false, remove: false }
   slowMs = 0
   removalsRefused = 0
+  readsRefused = 0
   readonly violations: string[] = []
   readonly pending = new Map<Promise<unknown>, SimProcess>()
   private readonly owners = new Map<StoreOperation, SimProcess>()
@@ -327,21 +343,24 @@ export class AppStore implements ModelStore {
       call.then(settled, settled)
       return call
     }
-    const change = async (
+    const change = async <T>(
       kind: 'save' | 'clear',
       envKey: string,
       token: string | null,
-      run: () => Promise<void>
-    ) => {
+      run: () => Promise<T>
+    ): Promise<T> => {
       const env = this.app.model.envKeys.indexOf(envKey) as 0 | 1
       const operation: StoreOperation = { kind, env, token, done: false, kept: null }
       this.operations.push(operation)
       this.owners.set(operation, process)
       const { removalsRefused } = this
+      const logout = kind === 'clear' ? running.getStore()?.logout : undefined
+      if (logout) logout.clear = operation
       try {
-        await track(run())
+        return await track(run())
       } finally {
         operation.done = true
+        if (logout) logout.clearedAt = this.app.clock.serverNow()
         const saved = this.app.savedToken(env, true)
         if (saved !== null && saved !== token) {
           operation.kept = saved
@@ -357,8 +376,18 @@ export class AppStore implements ModelStore {
       },
       setSessionToken: (token: string, envKey: string) =>
         change('save', envKey, token, () => real.setSessionToken(token, envKey)),
-      clearSessionToken: (envKey: string, options?: object) =>
-        change('clear', envKey, null, () => real.clearSessionToken(envKey, options)),
+      clearSessionToken: async (envKey: string, options?: object) => {
+        const { readsRefused } = this
+        const cleared = await change('clear', envKey, null, () =>
+          real.clearSessionToken(envKey, options)
+        )
+        const env = this.app.model.envKeys.indexOf(envKey) as 0 | 1
+        const left = this.app.savedToken(env, true) !== null
+        // A keychain that refuses to be read does not tell what it holds.
+        if (cleared.tokenLeft !== left && this.readsRefused === readsRefused)
+          this.violations.push(`a clear said that a token was ${left ? 'not ' : ''}left`)
+        return cleared
+      },
     } as unknown as TokenStore
   }
 }
@@ -379,10 +408,14 @@ export class AppDesktop implements ModelDesktop {
   readonly queueIdle: ModelDesktop['queueIdle'] = []
   /** What no server is to blame for: a team hop that failed half way ends the session by itself. */
   readonly endedByHop: string[] = []
+  readonly logouts: Logout[] = []
+  readonly signIns: SignIn[] = []
   readonly violations: string[] = []
   queueDepth = 0
   queueHeldSince: number | null = null
   loginFaults = { uploadsDoNotStop: false }
+  /** What the uploads take to stop at a sign-in or a logout. */
+  uploadsStopInMs = 0
   uploading: Promise<unknown> | null = null
   /** How often the window was told that its session ended. */
   timesTold = 0
@@ -422,6 +455,7 @@ export class AppDesktop implements ModelDesktop {
     this.observeQueue()
     this.observeEnvironment()
     this.observeCore()
+    this.observeUploads()
   }
 
   private clockWith(label: string) {
@@ -459,11 +493,23 @@ export class AppDesktop implements ModelDesktop {
     const { clock, network } = this.world
     const commit = this.internals.withNativeAuthEnvironmentCommit.bind(this.app)
     this.internals.withNativeAuthEnvironmentCommit = operation => {
+      const logout = running.getStore()?.logout
       if (this.queueDepth === 0) this.queueIdle.at(-1)!.to = clock.monoNow()
       this.queueDepth += 1
       const section = commit(() => {
         this.queueHeldSince = clock.monoNow()
-        return operation()
+        if (!logout) return operation()
+        logout.order = network.nextOrder()
+        logout.sid = this.core.credential?.sid
+        logout.readsRefused = this.world.store.readsRefused
+        const turn = operation()
+        // Before the next turn, which may be of a start that reads the disk.
+        const ended = () => {
+          logout.endedOrder = network.nextOrder()
+          this.userActs.done += 1
+        }
+        turn.then(ended, ended)
+        return turn
       })
       const done = () => {
         this.queueDepth -= 1
@@ -473,6 +519,21 @@ export class AppDesktop implements ModelDesktop {
       }
       section.then(done, done)
       return section
+    }
+  }
+
+  /** The note of the uploads that a sign-in or a logout suspends may not get to the disk. */
+  private observeUploads(): void {
+    const update = this.internals.updateDesktopGfsUploadState.bind(this.app)
+    this.internals.updateDesktopGfsUploadState = async change => {
+      const context = running.getStore()
+      if (context?.signIn || context?.logout) {
+        const ms = this.uploadsStopInMs
+        if (ms > 0) await new Promise<void>(resolve => this.timer(resolve, ms, 'uploadLag'))
+        if (this.loginFaults.uploadsDoNotStop)
+          throw new Error('the state of the uploads could not be written')
+      }
+      return update(change)
     }
   }
 
@@ -568,7 +629,8 @@ export class AppDesktop implements ModelDesktop {
   /** The user left the session of `env`: no start may bring it back. */
   private expectForgotten(env: 0 | 1): void {
     const { store } = this.world
-    const last = store.operations.filter(operation => operation.env === env).at(-1)
+    // The next logout may have begun by now.
+    const last = store.operations.filter(({ env: of, done }) => of === env && done).at(-1)
     if (this.world.savedToken(env, true) !== null && !last?.kept)
       this.violations.push('the disk kept a session that the user left')
   }
@@ -646,7 +708,11 @@ export class AppDesktop implements ModelDesktop {
 
   // ─── The network ───────────────────────────────────────────────────────────
 
-  async answer(url: URL, init: RequestInit, { byCore, restoring }: Context): Promise<Response> {
+  async answer(
+    url: URL,
+    init: RequestInit,
+    { byCore, restoring, signIn }: Context
+  ): Promise<Response> {
     const { model, network } = this.world
     const method = init.method ?? 'GET'
     const name = `${method} ${url.pathname}`
@@ -681,6 +747,7 @@ export class AppDesktop implements ModelDesktop {
       signal: init.signal ?? undefined,
     })
     if (route === 'renew') this.openEpisode!.attempts.push(network.log[sent]!.tag)
+    if (route === 'login' && signIn) signIn.tag = network.log[sent]!.tag
     // The body is a file that nobody else would close.
     if (init.body && typeof init.body !== 'string')
       void new Response(init.body).arrayBuffer().catch(() => undefined)
@@ -837,20 +904,37 @@ export class AppDesktop implements ModelDesktop {
   }
 
   async login(userName: string): Promise<'installed' | 'aborted' | 'failed'> {
+    const signIn: SignIn = { settled: false }
+    this.signIns.push(signIn)
     try {
-      const { sessionGeneration } = await this.run(() =>
+      const { sessionGeneration } = await running.run({ desktop: this, signIn }, () =>
         this.app.passwordLogin(`${userName}@example.test`, 'synthetic')
       )
       return sessionGeneration === this.app.getSessionGeneration() ? 'installed' : 'aborted'
     } catch {
       return 'failed'
+    } finally {
+      signIn.settled = true
     }
   }
 
   async logout(): Promise<void> {
     const { active } = this.world.environment
-    await this.run(() => this.app.logout())
-    this.userActs.done += 1
+    const logout: Logout = {}
+    this.logouts.push(logout)
+    try {
+      const { savedTokenLeft } = await running.run({ desktop: this, logout }, () =>
+        this.app.logout()
+      )
+      const couldRead = this.world.store.readsRefused === logout.readsRefused
+      if (!logout.clear) this.violations.push('a logout did not look at the disk')
+      else if (logout.clear.kept !== null && !savedTokenLeft && couldRead)
+        this.violations.push('a logout left the saved token and did not say so')
+    } catch (error) {
+      this.violations.push(`a logout failed: ${String(error)}`)
+    }
+    if (logout.sid && !this.ended.some(({ sid }) => sid === logout.sid))
+      this.violations.push('a logout did not end the session of the app')
     if (this.world.environment.active === active) this.expectForgotten(active)
   }
 
@@ -978,6 +1062,7 @@ function routeOf(name: string, init: RequestInit): { route: Route; userName?: st
     return { route: 'login', userName: email.split('@')[0] }
   }
   if (name === 'POST /api/v1/auth/session/renew') return { route: 'renew' }
+  if (name === 'POST /api/v1/auth/logout') return { route: 'logout' }
   if (name === 'GET /api/v1/me') return { route: 'me' }
   if (name === 'GET /api/v1/notifications/stream') return { route: 'notifications' }
   if (name.endsWith('/gfs/watch'))

@@ -807,7 +807,7 @@ describe('editor receipt authority', () => {
   })
 
   it.each(['upload-state', 'token-clear'] as const)(
-    'fences an old Save and permits a fresh one after logout fails at %s',
+    'fences an old Save, and a fresh one after a logout that fails at %s',
     async fault => {
       const { service, probe, workspace } = await setup()
       const internals = service as unknown as {
@@ -855,27 +855,18 @@ describe('editor receipt authority', () => {
       }
       const gate = deferred<void>()
       const held = probe.withNativeAuthEnvironmentCommit(() => gate.promise)
-      const logout = service.logout().then(
-        () => 'unexpected-success',
-        error => (error as Error).message
-      )
+      const logout = service.logout()
       const stale = service.saveEditorFile(input, () => true)
       gate.resolve()
       await held
-      expect(await logout).toBe(
-        fault === 'upload-state' ? 'fixture-write-failure' : 'fixture-clear-failure'
-      )
+      expect(await logout).toMatchObject({ savedTokenLeft: fault === 'token-clear' })
       await expect(stale).resolves.toEqual({ kind: 'no_launch' })
-      expect(fetcher).not.toHaveBeenCalled()
       await expect(
         service.saveEditorFile({ ...input, requestId: 'fresh-request' }, () => true)
-      ).resolves.toEqual({ kind: 'saved', version: 1, authorityTupleCurrent: true })
-      expect(fetcher).toHaveBeenCalledOnce()
-      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({
-        headers: expect.objectContaining({
-          authorization: `Bearer ${testSessionToken('fixture-token')}`,
-        }),
-      })
+      ).resolves.toEqual({ kind: 'no_launch' })
+      expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        '/api/v1/auth/logout',
+      ])
     }
   )
 

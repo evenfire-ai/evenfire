@@ -8,6 +8,7 @@ import type {
   DesktopRuntimeConfigHandoffSelection,
   DesktopRuntimeConfigState,
   LoginMethodsModel,
+  LogoutResult,
 } from '../../../../../../src/types'
 import { LOGIN_SCREEN_ROWS } from '../../../../../../testSupport/edgeContractRecords'
 import { useAppController } from '../../../useAppController'
@@ -140,7 +141,7 @@ export interface AppControllerClerumOptions {
       optionId: string,
       expectedGeneration: number
     ) => Promise<DesktopRuntimeConfigHandoffSelection>
-    logout: () => Promise<number>
+    logout: () => Promise<LogoutResult>
   }
 }
 
@@ -260,9 +261,9 @@ export function extendMockClerumForAppController(
       throw new Error('Desktop environment handoff tests require the native auth producer')
     }
     try {
-      const generation = await handoffProducer.logout()
+      const result = await handoffProducer.logout()
       authenticated = false
-      return { ok: true as const, sessionGeneration: generation }
+      return { ok: true as const, ...result }
     } catch (error) {
       throw wrapLikeElectronIpc(
         'auth:logout',

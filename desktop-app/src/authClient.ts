@@ -553,6 +553,22 @@ export class AuthClient {
     }
   }
 
+  /**
+   * Asks the server to end the session of `sessionToken`, which may have expired. Answers with any
+   * HTTP status, and a 200 does not mean that there was a session to end.
+   */
+  async logoutAt(sessionToken: string, restBaseUrl: string, signal: AbortSignal): Promise<number> {
+    const response = await fetch(urlAt(restBaseUrl, '/api/v1/auth/logout'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${sessionToken}` },
+      // A followed redirect would carry the session token to another place.
+      redirect: 'error',
+      signal,
+    })
+    void response.body?.cancel().catch(() => undefined)
+    return response.status
+  }
+
   async listTeams(sessionToken: string): Promise<{ currentTeamId: string; items: TeamSummary[] }> {
     return requestJson<{ currentTeamId: string; items: TeamSummary[] }>(
       'GET',

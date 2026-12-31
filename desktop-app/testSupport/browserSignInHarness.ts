@@ -660,6 +660,7 @@ export async function createBrowserSignInHarness(
         externalRestApiBaseUrl: new URL(request.url).origin,
         rpcProxyBaseUrl: DISCOVERED_RPC_BASE_URL,
       }),
+    'POST /api/v1/auth/logout': () => json(200, { ok: true, sessionPresented: true }),
     'GET /health': () => json(200, { status: 'ok' }),
     // The hub's answer, as `appService.setupRestoreRace.test.ts` builds it.
     'POST /api/v1/invitations-flow/desktop-setup/complete': request =>
@@ -864,6 +865,7 @@ export async function createBrowserSignInHarness(
     clearSessionToken: (envKey: string, clearOptions: { legacyEnvKeys?: readonly string[] } = {}) =>
       deliver('tokenStore.clearSessionToken', () => {
         for (const key of [envKey, ...(clearOptions.legacyEnvKeys ?? [])]) savedTokens.delete(key)
+        return { tokenLeft: false }
       }),
   }
 

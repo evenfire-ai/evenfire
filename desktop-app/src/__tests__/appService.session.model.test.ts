@@ -118,6 +118,38 @@ const overtakenStart = (name: string, act: AppCommand) =>
     await act.run({}, world)
   })
 
+/** The answer of a sign-in is on its way, and the user does something else. */
+const overtakenSignIn = (name: string, act: AppCommand) =>
+  appCommand(`sign in u2, and ${name} before it is answered`, async world => {
+    await world.settle()
+    world.network.slowNext = { route: 'login', ms: 3_000 }
+    world.login('u2')
+    await world.advance(500)
+    await act.run({}, world)
+  })
+
+/** The app ends while the logout is on its way, some steps after the click. */
+const cutLogout = (quit: boolean, steps: number) =>
+  appCommand(`sign out, and ${quit ? 'quit' : 'crash'} ${steps} steps later`, async world => {
+    await world.settle()
+    world.logout()
+    await step(steps).run({}, world)
+    await world.flush()
+    await world.restart(quit)
+  })
+
+const logoutWithUpload = appCommand('sign out in the middle of an upload', async world => {
+  world.desktop.upload()
+  await world.advance(2_000)
+  world.logout()
+})
+
+const unansweredLogout = appCommand('sign out, and nobody answers', async world => {
+  world.network.stallNext = { route: 'logout', leg: 'response' }
+  world.logout()
+  await world.advance(10_000)
+})
+
 /** Nobody can use it, and the window has asked for the session since. */
 function keepsOldToken({ store, environment, token }: SessionWorld<AppDesktop>): boolean {
   const saved = store.slots[environment.active]
@@ -168,6 +200,18 @@ function commandsOfApp(faults: boolean): fc.Arbitrary<AppCommand>[] {
         .record({ ms: fc.constantFrom(0, 58 * MIN, 9 * 60 * MIN), settled: fc.boolean() })
         .map(({ ms, settled }) => startAfter(ms, settled))
     ),
+    oneOf(
+      [
+        overtakenSignIn('a logout', signOut),
+        overtakenSignIn('another sign-in', signIn('u1')),
+        overtakenSignIn('another environment', changeEnvironment),
+      ],
+      c => c
+    ),
+    fc
+      .record({ quit: fc.boolean(), steps: fc.integer({ min: 0, max: 5 }) })
+      .map(({ quit, steps }) => cutLogout(quit, steps)),
+    always(logoutWithUpload),
     always(startWithOldToken),
     oneOf([30 * MIN, 120 * MIN], sleep),
     always(wake),
@@ -197,6 +241,15 @@ function commandsOfApp(faults: boolean): fc.Arbitrary<AppCommand>[] {
       .map(({ route, leg }) => stall(route, leg)),
     oneOf([[], [], ['protected' as const], ['notifications' as const, 'watchOpen' as const]], r =>
       refusingRoutes(...r)
+    ),
+    always(unansweredLogout),
+    oneOf([0, 30_000], ms =>
+      appCommand(`uploads stop in ${ms / 1000} s`, w => (w.desktop.uploadsStopInMs = ms))
+    ),
+    onOff(on =>
+      appCommand(`uploads ${on ? 'do not stop' : 'stop'} at a sign-in or a logout`, w => {
+        w.desktop.loginFaults.uploadsDoNotStop = on
+      })
     ),
     oneOf([-10 * MIN, 30_000, 70 * MIN, -70 * MIN], skew),
     oneOf([0, 2_000, 45_000], ms =>

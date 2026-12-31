@@ -277,6 +277,100 @@ describe('TokenStore: a save never leaves an older token readable', () => {
   })
 })
 
+describe('TokenStore: a clear says whether a token is left', () => {
+  const LEFT = { tokenLeft: true }
+  const GONE = { tokenLeft: false }
+  const refusesToRemove = () => {
+    failKeychain('delete')
+    failKeychain('set')
+  }
+
+  it('when the keychain keeps it, and not when it was overwritten', async () => {
+    await store().setSessionToken('token-old', ENV)
+    failKeychain('delete')
+    expect(await store().clearSessionToken(ENV)).toEqual(GONE)
+
+    resetFaults()
+    await store().setSessionToken('token-old', ENV)
+    refusesToRemove()
+    expect(await store().clearSessionToken(ENV)).toEqual(LEFT)
+    resetFaults()
+    expect(await store().getSessionToken(ENV)).toBe('token-old')
+  })
+
+  it('also in the slots of earlier versions', async () => {
+    system.entries.set(slot(ALIAS), 'token-alias')
+    refusesToRemove()
+    expect(await store().clearSessionToken(ENV)).toEqual(GONE)
+    expect(await store().clearSessionToken(ENV, { legacyEnvKeys: [ALIAS] })).toEqual(LEFT)
+  })
+
+  it('when a keychain that held it cannot be read either', async () => {
+    await store().setSessionToken('token-old', ENV)
+    refusesToRemove()
+    failKeychain('get')
+    expect(await store().clearSessionToken(ENV)).toEqual(LEFT)
+  })
+
+  it.each([
+    ['the global slot', () => plainFile()],
+    ['an earlier slot', () => plainFile(ALIAS)],
+  ])('also with an old file in %s', async (_slot, oldFile) => {
+    await store().setSessionToken('token-live', ENV)
+    await fs.writeFile(oldFile(), plainContent('token-ancient'))
+    refusesToRemove()
+    failKeychain('get')
+    expect(await store().clearSessionToken(ENV, { legacyEnvKeys: [ALIAS] })).toEqual(LEFT)
+    resetFaults()
+    expect(await store().getSessionToken(ENV)).toBe('token-live')
+  })
+
+  it('when the keychain keeps the one of the global slot', async () => {
+    system.entries.set(GLOBAL_SLOT, 'token-global')
+    refusesToRemove()
+    expect(await store().clearSessionToken(ENV)).toEqual(LEFT)
+    resetFaults()
+    expect(await store().getSessionToken(ENV)).toBe('token-global')
+  })
+
+  it('when nobody can look at its file', async () => {
+    await saveToFile('token-old', ENV, true)
+    files.removable = false
+    files.writable = false
+    vi.spyOn(fs, 'stat').mockRejectedValue(ioError('EACCES'))
+    expect(await store().clearSessionToken(ENV)).toEqual(LEFT)
+  })
+
+  it('when the directory of the files cannot be reached', async () => {
+    await saveToFile('token-old', ENV, true)
+    const unreachable = vi.spyOn(fs, 'mkdir').mockRejectedValue(ioError('EACCES'))
+    expect(await store().clearSessionToken(ENV)).toEqual(LEFT)
+    unreachable.mockRestore()
+    expect(await store().getSessionToken(ENV)).toBe('token-old')
+  })
+
+  it('not on a machine without a keychain service, whose token was in a file', async () => {
+    refusesToRemove()
+    failKeychain('get')
+    await store().setSessionToken('token-old', ENV)
+    expect(await store().clearSessionToken(ENV)).toEqual(GONE)
+    resetFaults()
+    expect(await store().getSessionToken(ENV)).toBeNull()
+  })
+
+  it('when its file can be neither removed nor emptied, and not when it was emptied', async () => {
+    await saveToFile('token-old', ENV, true)
+    files.removable = false
+    expect(await store().clearSessionToken(ENV)).toEqual(GONE)
+
+    files.removable = true
+    await saveToFile('token-old', ENV, true)
+    files.removable = false
+    files.writable = false
+    expect(await store().clearSessionToken(ENV)).toEqual(LEFT)
+  })
+})
+
 describe('TokenStore: a clear that fails does not bring the session back', () => {
   it('retries a refused keychain delete once and leaves no entry', async () => {
     await store().setSessionToken('token-old', ENV)

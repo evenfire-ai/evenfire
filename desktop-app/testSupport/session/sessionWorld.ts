@@ -181,6 +181,7 @@ export class SessionWorld<Desktop extends ModelDesktop = SimDesktop> {
   /** The app ends and starts again. A quit waits for the writes to the keychain; a crash, not. */
   async restart(quit: boolean): Promise<void> {
     const old = this.desktop
+    const asked = this.network.nextOrder()
     if (quit) {
       const mine = [...this.store.pending]
         .filter(([, p]) => p === old.process)
@@ -205,6 +206,10 @@ export class SessionWorld<Desktop extends ModelDesktop = SimDesktop> {
     const saved = this.store.slots[env]
     const { sid = null, jti = '' } = (saved && readSessionCredential(saved)) || {}
     this.expectedSid = sid && this.serverAlive(sid) ? sid : null
+    if (sid && this.leftInTheMiddle(old, sid, quit, asked))
+      this.violations.push(
+        'the app ended in the middle of a logout, and the disk still had its token'
+      )
     if (this.expectedSid && this.network.issuerOf(sid!).rows.get(sid!)!.currentJti !== jti)
       this.startsBehind.push({ sid: sid!, jti, at: this.clock.serverNow() })
     this.startReads.push({
@@ -213,6 +218,22 @@ export class SessionWorld<Desktop extends ModelDesktop = SimDesktop> {
     })
     this.desktop = this.startProcess()
     this.restore()
+  }
+
+  /**
+   * A crash may cut the removal half way, and a keychain may refuse it. Nothing else excuses it. A
+   * logout that got its turn once the app was quitting came too late.
+   */
+  private leftInTheMiddle(
+    { logouts = [] }: Desktop,
+    sid: string,
+    quit: boolean,
+    asked: number
+  ): boolean {
+    const logout = logouts.find(l => l.sid === sid && l.endedOrder === undefined)
+    if (!logout || logout.order! > asked) return false
+    const { clear } = logout
+    return !clear || (clear.kept === null && (clear.done || quit))
   }
 
   /** What the store may answer: the last token saved or nothing, or what a refusal kept. */

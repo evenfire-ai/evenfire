@@ -27,6 +27,7 @@ export type Route =
   | 'notifications'
   | 'watchOpen'
   | 'watchPut'
+  | 'logout'
 
 /** One request as the network saw it. Instants are the server's; `order` breaks their ties. */
 export type RequestRecord = {
@@ -166,6 +167,7 @@ export class SimNetwork {
     if (request.route === 'login') return server.login(request.userName!)
     if (request.route === 'renew') return server.renew(token, record.tag)
     if (request.route === 'me') return server.me(token, record.tag)
+    if (request.route === 'logout') return server.logout(token, record.tag)
     if (request.route === 'watchOpen')
       return this.refuses('watchOpen', server.openWatch(token!, record.tag))
     const answer = server.protectedRoute(token, record.tag)

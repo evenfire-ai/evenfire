@@ -22,7 +22,7 @@ import {
   type SimRequest,
   restBaseUrlOf,
 } from './simNetwork.js'
-import type { SimTokenStore } from './simTokenStore.js'
+import type { SimTokenStore, StoreOperation } from './simTokenStore.js'
 
 export const PART_BYTES = 2 * 1024 * 1024
 export const LEGACY_UPLOAD_BYTES = 8 * 1024 * 1024
@@ -78,6 +78,22 @@ type Upload = {
   done: Promise<void>
   control: Promise<void> | null
 }
+
+/** A logout, from the click on. Only a desktop that tells the server of them records them. */
+export type Logout = {
+  /** When it got its turn in the commit queue, and what it found there. */
+  order?: number
+  sid?: string
+  endedOrder?: number
+  /** Reads that the keychain had refused by then. */
+  readsRefused?: number
+  /** Its removal of the saved token, and when that ended. */
+  clear?: StoreOperation
+  clearedAt?: number
+}
+
+/** A sign-in: its request, and whether the app has finished with the answer. */
+export type SignIn = { tag?: string; settled: boolean }
 
 export type SendOutcome = 'ok' | 'refused' | 'failed' | 'lost' | SessionUnavailableError['reason']
 
@@ -938,6 +954,8 @@ export type ModelDesktop = Pick<
 > & {
   /** `onRequest` hears of each request that this call sends. */
   restore(onRequest: () => void): ReturnType<SimDesktop['restore']>
+  readonly logouts?: Logout[]
+  readonly signIns?: SignIn[]
   /** Whose session the app shows, in a desktop that keeps it apart from the token. */
   readonly shownUser?: string | null
   loginFaults: { uploadsDoNotStop: boolean }

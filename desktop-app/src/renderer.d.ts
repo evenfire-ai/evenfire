@@ -57,6 +57,7 @@ import {
   HostStatusStreamEvent,
   LoginBackendHint,
   LoginMethodsAnswer,
+  LogoutResult,
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
@@ -148,7 +149,7 @@ declare global {
         onSessionCleared: (callback: () => void) => () => void
         /** `auth:sessionRenewal`. The state at start-up comes with `getSessionState`. */
         onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => () => void
-        logout: () => Promise<{ ok: true; sessionGeneration: number }>
+        logout: () => Promise<{ ok: true } & LogoutResult>
       }
       team: {
         directory: () => Promise<TeamDirectoryResult>

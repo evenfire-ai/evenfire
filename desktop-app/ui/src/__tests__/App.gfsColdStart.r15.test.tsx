@@ -1907,7 +1907,7 @@ describe('Spec 110 r15 cold GFS readiness replay', () => {
     await waitFor(() => expect(fixture.getController().booting).toBe(false))
 
     const service = fixture.main.service as unknown as {
-      logout: () => Promise<number>
+      logout: () => Promise<unknown>
       updateDesktopGfsUploadState: () => Promise<void>
     }
     // Keep this renderer test away from the unrelated persisted upload-state

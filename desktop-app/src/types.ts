@@ -784,6 +784,13 @@ export type BrowserSignInStartResult = { attemptId: number }
 
 export type PasswordLoginResult = SessionState
 
+/** The session is over in the app whenever a logout answers. */
+export type LogoutResult = {
+  sessionGeneration: number
+  /** The saved token could not be removed from this computer, and the app may sign in with it. */
+  savedTokenLeft: boolean
+}
+
 /**
  * Actionable diagnosis returned after a login failure when the app is pointed at
  * a backend that isn't answering but a local Evenfire (minikube) IS reachable.

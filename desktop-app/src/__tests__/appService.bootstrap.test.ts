@@ -385,13 +385,15 @@ describe('AppService invitation configuration lookup', () => {
     expect(getMe).not.toHaveBeenCalled()
   })
 
-  it('preserves the session when clearing the saved token fails', async () => {
+  it('ends the session when clearing the saved token fails, and says that the token is left', async () => {
     process.env.EXTERNAL_REST_API_BASE_URL = 'https://api.example.com'
     process.env.RPC_PROXY_BASE_URL = 'https://rpc.example.com'
     vi.resetModules()
 
-    const [{ AppService }, { config, getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] =
-      await Promise.all([import('../appService.js'), import('../config.js')])
+    const [{ AppService }, { getActiveEnvKey, getActiveLegacyRestOnlyEnvKey }] = await Promise.all([
+      import('../appService.js'),
+      import('../config.js'),
+    ])
     const service = new AppService() as unknown as {
       authClient: {
         getMe: ReturnType<typeof vi.fn>
@@ -405,8 +407,7 @@ describe('AppService invitation configuration lookup', () => {
       rpcTokenManager: { clear: ReturnType<typeof vi.fn> }
       updateDesktopGfsUploadState: ReturnType<typeof vi.fn>
       passwordLogin: (email: string, password: string) => Promise<unknown>
-      logout: () => Promise<void>
-      getSessionState: () => Promise<unknown>
+      logout: () => Promise<unknown>
       getCachedUserId: () => string | null
       gfsDispatchBlocked: boolean
     }
@@ -440,26 +441,12 @@ describe('AppService invitation configuration lookup', () => {
     await service.passwordLogin('user@example.com', 'fake-password')
     expect(service.getCachedUserId()).toBe(sessionUuid('user-1'))
 
-    await expect(service.logout()).rejects.toThrow(/keychain unavailable/)
+    await expect(service.logout()).resolves.toEqual({ sessionGeneration: 4, savedTokenLeft: true })
     expect(service.tokenStore.clearSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
       legacyEnvKeys: [getActiveLegacyRestOnlyEnvKey()],
     })
-    await expect(service.getSessionState()).resolves.toEqual({
-      sessionRenewal: 'ok',
-      authenticated: true,
-      me,
-      sessionGeneration: 3,
-      sandboxUiSessionEpoch: 0,
-      editorService: {
-        environmentKey: getActiveEnvKey(),
-        restRouteBase: config.externalRestApiBaseUrl.replace(/\/+$/, ''),
-        configuredRpcOrigin: new URL(config.rpcProxyBaseUrl).origin,
-      },
-    })
-    expect(service.getCachedUserId()).toBe(sessionUuid('user-1'))
-    expect(getSessionToken).not.toHaveBeenCalled()
-    expect(getMe).not.toHaveBeenCalled()
-    expect(service.gfsDispatchBlocked).toBe(false)
+    expect(service.getCachedUserId()).toBeNull()
+    expect(service.gfsDispatchBlocked).toBe(true)
   })
 
   it('shares one saved-session restore across concurrent session-state requests', async () => {
@@ -571,7 +558,7 @@ describe('AppService invitation configuration lookup', () => {
     const service = new AppService() as unknown as {
       getSessionGeneration: () => number
       getSessionState: () => Promise<unknown>
-      logout: () => Promise<number>
+      logout: () => Promise<{ sessionGeneration: number }>
       savedSessionRestoreAttemptedEnvKey: string
       savedSessionRestoreAttemptedAtMs: number
       tokenStore: {
@@ -580,11 +567,11 @@ describe('AppService invitation configuration lookup', () => {
       }
     }
     service.tokenStore = {
-      clearSessionToken: vi.fn().mockResolvedValue(undefined),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
       getSessionToken: vi.fn().mockResolvedValue(null),
     } as never
 
-    const logoutGeneration = await service.logout()
+    const { sessionGeneration: logoutGeneration } = await service.logout()
     service.savedSessionRestoreAttemptedEnvKey = getActiveEnvKey()
     service.savedSessionRestoreAttemptedAtMs = -Infinity
 

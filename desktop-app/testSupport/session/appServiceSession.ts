@@ -74,6 +74,8 @@ export type AppSessionOptions = {
 export async function createAppSession({ routes = {}, watchFetch }: AppSessionOptions = {}) {
   const clock = new SimClock(Date.now())
   const server = new FakeSessionServer(() => clock.serverNow())
+  /** The one of the second environment. */
+  const serverB = new FakeSessionServer(() => clock.serverNow(), { prefix: 'b-' })
   const requests: SentRequest[] = []
   const holds: Hold[] = []
   const renewalStates: SessionRenewalState[] = []
@@ -104,7 +106,7 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
   const meOf = (userId: string) =>
     testSessionMe({ id: userId, teamId: null, teamName: null, role: null })
   /** Without the contract in the request the server signs in with a session of the old kind. */
-  const login = (userName: string, contract: string | null): Answer => {
+  const login = (server: FakeSessionServer, userName: string, contract: string | null): Answer => {
     if (contract !== 'v2')
       return {
         status: 200,
@@ -115,16 +117,24 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
     return { status, body: token ? { token, me: meOf(sessionUuid(userName)) } : body }
   }
 
-  const answer = (route: string, token: string, body: unknown, headers: Headers): Answer => {
+  const answer = (
+    server: FakeSessionServer,
+    route: string,
+    token: string,
+    body: unknown,
+    headers: Headers
+  ): Answer => {
     const override = overrides.get(route)
     if (override) return override
     if (route === LOGIN)
       return login(
+        server,
         String((body as { email: string }).email).split('@')[0]!,
         headers.get('x-evenfire-session-contract')
       )
     if (route === 'GET /api/v1/desktop/environment') return { status: 503 }
     if (route === RENEW) return server.renew(token)
+    if (route === LOGOUT) return server.logout(token)
     if (route === 'GET /api/v1/me') {
       const reply = server.me(token)
       return reply.status === 200
@@ -154,7 +164,8 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
     const body: unknown = typeof init.body === 'string' ? JSON.parse(init.body) : null
     if (init.body && typeof init.body !== 'string') await new Response(init.body).arrayBuffer()
     // Judged when it arrives, whatever its answer waits for.
-    const reply = answer(route, token, body, new Headers(init.headers))
+    const issuer = url.origin === new URL(harness.restB).origin ? serverB : server
+    const reply = answer(issuer, route, token, body, new Headers(init.headers))
     const index = holds.findIndex(hold => hold.route === route)
     if (index >= 0) {
       const [hold] = holds.splice(index, 1)
@@ -190,7 +201,9 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
     internals,
     tokenStore,
     clock,
+    sessionClock,
     server,
+    serverB,
     renewalStates,
     sessionCleared,
     settle,
@@ -203,6 +216,9 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
     renewals: () => routesOf().filter(route => route === RENEW).length,
     signIn: (userName = 'user-a') => app.passwordLogin(`${userName}@example.test`, 'synthetic'),
     sid: () => claimsOf(internals.sessionToken!).sid,
+    /** The sessions of both servers, in the order in which they began, and how each one ended. */
+    ends: () =>
+      [server, serverB].flatMap(({ rows }) => [...rows.values()].map(row => row.revocationReason)),
     setOffline: (next: boolean) => (offline = next),
     /** Time passes with the app open. */
     async advance(ms: number) {
@@ -235,7 +251,8 @@ export type AppSession = Awaited<ReturnType<typeof createAppSession>>
 
 export const RENEW = 'POST /api/v1/auth/session/renew'
 export const ME = 'GET /api/v1/me'
-const LOGIN = 'POST /api/v1/auth/password-login'
+export const LOGOUT = 'POST /api/v1/auth/logout'
+export const LOGIN = 'POST /api/v1/auth/password-login'
 
 /** The message a promise rejects with, or what it resolves to. */
 export const outcomeOf = (operation: Promise<unknown>): Promise<unknown> =>

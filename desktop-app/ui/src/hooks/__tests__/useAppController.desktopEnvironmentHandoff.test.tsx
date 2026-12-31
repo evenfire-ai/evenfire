@@ -23,6 +23,12 @@ import { desktopQueryKeys } from '../domain/queryKeys'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
+/** Longer than any other notice: it says what to do. */
+const tokenNotice = (environment: string) => ({
+  text: `Signed out, but some local cleanup failed: the saved sign-in could not be removed, so Evenfire may sign you in again on this computer. To check, reopen it while online and in ${environment}. If it signs you in, log out again.`,
+  durationMs: 10_000,
+})
+
 describe('useAppController desktop environment handoff', () => {
   let unmount: (() => void) | null = null
 
@@ -212,15 +218,50 @@ describe('useAppController desktop environment handoff', () => {
     )
   })
 
-  it('keeps the signed-in session and reports the native logout failure', async () => {
-    const { app, handle, handoff, native } = await openSwitchConfirmation()
-    const preserved = seedSamePrincipalWorkspace(app)
-    const tokenStore = native.service as unknown as {
-      tokenStore: { clearSessionToken: ReturnType<typeof vi.fn> }
-    }
-    tokenStore.tokenStore.clearSessionToken.mockRejectedValueOnce(
+  it('signs out and goes on when the saved token stays, and the notice outlives the rest', async () => {
+    const { app, handle, handoff, native, targetOptionId } = await openSwitchConfirmation()
+    native.service.tokenStore.clearSessionToken.mockRejectedValueOnce(
       new Error('secure storage unavailable')
     )
+    handle.setSessionStateError(new Error('session read unavailable'))
+
+    await act(async () => app.result.current.handleConfirmDesktopEnvironmentSwitchConfirmation())
+    await act(async () => handoff)
+
+    expect(app.result.current.isAuthenticated).toBe(false)
+    expect(app.result.current.runtimeConfigState?.activeOptionId).toBe(targetOptionId)
+    expect(app.result.current.toasts).toMatchObject([
+      tokenNotice('Environment A'),
+      { text: expect.stringMatching(/^Environment selected/) },
+      { text: expect.stringMatching(/^Could not load the selected desktop environment/) },
+    ])
+  })
+
+  it('does not load the session again after a logout that left the saved token', async () => {
+    const { app, handle, handoff, native } = await openSwitchConfirmation()
+    native.service.tokenStore.clearSessionToken.mockRejectedValueOnce(
+      new Error('secure storage unavailable')
+    )
+    await act(async () => app.result.current.handleCancelDesktopEnvironmentSwitchConfirmation())
+    await act(async () => handoff)
+    handle.getSessionState.mockClear()
+
+    // The notice of the token goes before any other.
+    vi.spyOn(app.queryClient, 'clear').mockImplementationOnce(() => {
+      throw new Error('cache unavailable')
+    })
+    await act(async () => app.result.current.handleLogout())
+
+    expect(app.result.current.isAuthenticated).toBe(false)
+    expect(handle.getSessionState).not.toHaveBeenCalled()
+    // After the one of the switch that was cancelled.
+    expect(app.result.current.toasts.at(-1)).toMatchObject(tokenNotice('this same environment'))
+  })
+
+  it('keeps the signed-in session and says so when main does not answer the logout', async () => {
+    const { app, handle, handoff, native } = await openSwitchConfirmation()
+    const preserved = seedSamePrincipalWorkspace(app)
+    vi.spyOn(native.service, 'logout').mockRejectedValueOnce(new Error('reply was never sent'))
 
     await act(async () => app.result.current.handleConfirmDesktopEnvironmentSwitchConfirmation())
     await act(async () => handoff)
@@ -230,7 +271,7 @@ describe('useAppController desktop environment handoff', () => {
     expect(app.result.current.isAuthenticated).toBe(true)
     expectSamePrincipalWorkspace(app, preserved)
     expect(app.result.current.statusText).toContain(
-      "Logout failed: Error invoking remote method 'auth:logout': Error: secure storage unavailable"
+      "Logout failed: Error invoking remote method 'auth:logout': Error: reply was never sent"
     )
   })
 })

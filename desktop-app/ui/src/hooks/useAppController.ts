@@ -1247,111 +1247,132 @@ export function useAppController() {
   loadSessionRef.current = loadSession
 
   // ─── Cross-domain: handleLogout ───
-  const logoutAndGetSessionGeneration = useCallback(async (): Promise<number | null> => {
-    let logoutGeneration: number | null = null
-    const reflectSignedOutState = () => {
-      auth.setIsAuthenticated(false)
-      auth.setMe(null)
-      auth.setPassword('')
-    }
-    try {
-      auth.setBusy(true)
-      const logoutResult = await window.clerum.auth.logout()
-      logoutGeneration = logoutResult.sessionGeneration
-      const cleanupErrors: unknown[] = []
-      const attemptCleanup = async (cleanup: () => unknown | Promise<unknown>) => {
-        try {
-          await cleanup()
-        } catch (error) {
-          cleanupErrors.push(error)
-        }
+  /** `leftEnvironment`: what to call the environment of the session once the logout is over. */
+  const logoutAndGetSessionGeneration = useCallback(
+    async (leftEnvironment: string): Promise<number | null> => {
+      let logoutGeneration: number | null = null
+      const reflectSignedOutState = () => {
+        auth.setIsAuthenticated(false)
+        auth.setMe(null)
+        auth.setPassword('')
       }
-
-      await attemptCleanup(() => chat.stopAllActivityStreams())
-      catalogRefreshPromiseRef.current = null
-      await attemptCleanup(() => agentsData.reset())
-      await attemptCleanup(() => contextsData.reset())
-      await attemptCleanup(() => mcpServersData.reset())
-      await attemptCleanup(() => connectorsData.reset())
-      await attemptCleanup(() => teamsData.reset())
-      await attemptCleanup(() => resetWorkflowsData())
-      await attemptCleanup(() => queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot }))
-      // Drop ALL cached queries on confirmed logout: the singleton
-      // desktopQueryClient uses staleTime:Infinity, so any env-scoped data left
-      // in cache would otherwise bleed into the next login (possibly a different
-      // environment, since the env is chosen pre-login).
-      await attemptCleanup(() => queryClient.clear())
-      activeAuthenticatedSessionIdentityRef.current = null
-      authenticatedSessionIdentityRef.current = null
-      sessionGenerationRef.current = null
-      setPublishedSessionGeneration(null)
-      retireEditorWorkspace()
-      await attemptCleanup(() => nav.resetSessionNavigation())
-      await attemptCleanup(() => auth.setDesktopReleaseStatus(null))
-      await attemptCleanup(() => setPostPaintDataReady(false))
-      await attemptCleanup(() => reflectSignedOutState())
-      await attemptCleanup(() => chat.resetChat())
-      await attemptCleanup(() => notif.resetNotifications())
-      if (cleanupErrors.length > 0) {
-        const error = cleanupErrors[0]
-        fullSetStatus(
-          `Signed out, but some local cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-          'warn'
-        )
-        return logoutGeneration
-      }
-      fullSetStatus('Logged out.', 'success')
       try {
-        await loadSession()
-      } catch (error) {
-        reflectSignedOutState()
-        fullSetStatus(
-          `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
-          'warn'
+        auth.setBusy(true)
+        const logoutResult = await window.clerum.auth.logout()
+        logoutGeneration = logoutResult.sessionGeneration
+        const cleanupErrors: unknown[] = []
+        const attemptCleanup = async (cleanup: () => unknown | Promise<unknown>) => {
+          try {
+            await cleanup()
+          } catch (error) {
+            cleanupErrors.push(error)
+          }
+        }
+        // First, so that it is the one shown. With any of them the session is not loaded again
+        // below, which here would sign the user in with the token that stayed.
+        if (logoutResult.savedTokenLeft) {
+          cleanupErrors.push(
+            new Error(
+              `the saved sign-in could not be removed, so Evenfire may sign you in again on this computer. To check, reopen it while online and in ${leftEnvironment}. If it signs you in, log out again.`
+            )
+          )
+        }
+
+        await attemptCleanup(() => chat.stopAllActivityStreams())
+        catalogRefreshPromiseRef.current = null
+        await attemptCleanup(() => agentsData.reset())
+        await attemptCleanup(() => contextsData.reset())
+        await attemptCleanup(() => mcpServersData.reset())
+        await attemptCleanup(() => connectorsData.reset())
+        await attemptCleanup(() => teamsData.reset())
+        await attemptCleanup(() => resetWorkflowsData())
+        await attemptCleanup(() =>
+          queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
         )
-      }
-      return logoutGeneration
-    } catch (error) {
-      if (logoutGeneration !== null) {
-        reflectSignedOutState()
-        fullSetStatus(
-          `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
-          'warn'
-        )
+        // Drop ALL cached queries on confirmed logout: the singleton
+        // desktopQueryClient uses staleTime:Infinity, so any env-scoped data left
+        // in cache would otherwise bleed into the next login (possibly a different
+        // environment, since the env is chosen pre-login).
+        await attemptCleanup(() => queryClient.clear())
+        activeAuthenticatedSessionIdentityRef.current = null
+        authenticatedSessionIdentityRef.current = null
+        sessionGenerationRef.current = null
+        setPublishedSessionGeneration(null)
+        retireEditorWorkspace()
+        await attemptCleanup(() => nav.resetSessionNavigation())
+        await attemptCleanup(() => auth.setDesktopReleaseStatus(null))
+        await attemptCleanup(() => setPostPaintDataReady(false))
+        await attemptCleanup(() => reflectSignedOutState())
+        await attemptCleanup(() => chat.resetChat())
+        await attemptCleanup(() => notif.resetNotifications())
+        if (cleanupErrors.length > 0) {
+          const error = cleanupErrors[0]
+          fullSetStatus(
+            `Signed out, but some local cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+            'warn',
+            undefined,
+            // Time to read what to do about it.
+            logoutResult.savedTokenLeft ? { toastDurationMs: 10_000 } : undefined
+          )
+          return logoutGeneration
+        }
+        fullSetStatus('Logged out.', 'success')
+        try {
+          await loadSession()
+        } catch (error) {
+          reflectSignedOutState()
+          fullSetStatus(
+            `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
+            'warn'
+          )
+        }
         return logoutGeneration
+      } catch (error) {
+        if (logoutGeneration !== null) {
+          reflectSignedOutState()
+          fullSetStatus(
+            `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
+            'warn'
+          )
+          return logoutGeneration
+        }
+        fullSetStatus(
+          `Logout failed: ${error instanceof Error ? error.message : String(error)}`,
+          'error'
+        )
+        return null
+      } finally {
+        auth.setBusy(false)
       }
-      fullSetStatus(
-        `Logout failed: ${error instanceof Error ? error.message : String(error)}`,
-        'error'
-      )
-      return null
-    } finally {
-      auth.setBusy(false)
-    }
-  }, [
-    agentsData.reset,
-    auth.setBusy,
-    auth.setIsAuthenticated,
-    auth.setMe,
-    auth.setPassword,
-    chat.resetChat,
-    chat.stopAllActivityStreams,
-    connectorsData.reset,
-    contextsData.reset,
-    fullSetStatus,
-    loadSession,
-    mcpServersData.reset,
-    nav.resetSessionNavigation,
-    notif.resetNotifications,
-    queryClient,
-    resetWorkflowsData,
-    retireEditorWorkspace,
-    teamsData.reset,
-  ])
+    },
+    [
+      agentsData.reset,
+      auth.setBusy,
+      auth.setIsAuthenticated,
+      auth.setMe,
+      auth.setPassword,
+      chat.resetChat,
+      chat.stopAllActivityStreams,
+      connectorsData.reset,
+      contextsData.reset,
+      fullSetStatus,
+      loadSession,
+      mcpServersData.reset,
+      nav.resetSessionNavigation,
+      notif.resetNotifications,
+      queryClient,
+      resetWorkflowsData,
+      retireEditorWorkspace,
+      teamsData.reset,
+    ]
+  )
   const handleLogout = useCallback(async (): Promise<void> => {
-    await logoutAndGetSessionGeneration()
+    await logoutAndGetSessionGeneration('this same environment')
   }, [logoutAndGetSessionGeneration])
-  logoutForEnvironmentMismatchRef.current = logoutAndGetSessionGeneration
+  logoutForEnvironmentMismatchRef.current = () =>
+    logoutAndGetSessionGeneration(
+      auth.runtimeConfigState?.currentConfig?.appName?.trim() || 'the environment you left'
+    )
 
   // ─── Cross-domain: handleOpenAgentWorkspace ───
   const openAgentWorkspace = useCallback(

@@ -56,25 +56,35 @@ function validRetryAfter(ms: number | undefined): number | undefined {
     : undefined
 }
 
-type Attempt = RenewalReply | 'timeout' | 'network'
+type NoAnswer = 'timeout' | 'network'
+type Attempt = RenewalReply | NoAnswer
 
-function attemptOnce(clock: SessionClock, request: RenewalRequest): Promise<Attempt> {
+/** What `request` answers, and nothing later than `ms`. Never rejects. */
+export function answerWithin<T>(
+  clock: SessionClock,
+  ms: number,
+  request: (signal: AbortSignal) => Promise<T>
+): Promise<T | NoAnswer> {
   return new Promise(resolve => {
     const abort = new AbortController()
     const timer = clock.setTimeout(() => {
       resolve('timeout')
       abort.abort()
-    }, RENEW_TIMEOUT_MS)
-    const settle = (attempt: Attempt) => {
+    }, ms)
+    const settle = (answer: T | NoAnswer) => {
       clock.clearTimeout(timer)
-      resolve(attempt)
+      resolve(answer)
     }
     // The error itself is dropped: whatever it was, no answer came, and the caller reports that.
-    void (async () => request(abort.signal))().then(
-      reply => settle({ ...reply, retryAfterMs: validRetryAfter(reply.retryAfterMs) }),
-      () => settle('network')
-    )
+    void (async () => request(abort.signal))().then(settle, () => settle('network'))
   })
+}
+
+async function attemptOnce(clock: SessionClock, request: RenewalRequest): Promise<Attempt> {
+  const attempt = await answerWithin(clock, RENEW_TIMEOUT_MS, request)
+  return typeof attempt === 'string'
+    ? attempt
+    : { ...attempt, retryAfterMs: validRetryAfter(attempt.retryAfterMs) }
 }
 
 function resultOf(attempt: Attempt, renewed: SessionCredential, answered: boolean): RenewalResult {

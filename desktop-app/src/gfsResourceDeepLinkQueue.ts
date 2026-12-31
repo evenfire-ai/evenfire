@@ -3,6 +3,7 @@ import type {
   GfsResourceDeepLinkTarget,
 } from '@clerum/desktop-app-links'
 import { normalizeGfsResourceUri } from '@clerum/desktop-app-links'
+import type { LogoutResult } from './types.js'
 
 export class GfsUserNavigationGeneration {
   private value = 0
@@ -66,8 +67,8 @@ export class GfsResourceDeepLinkQueue {
 
 export function createLogoutWithGfsResourceDeepLinkClear(
   queue: GfsResourceDeepLinkQueue,
-  logout: () => Promise<number>
-): () => Promise<number> {
+  logout: () => Promise<LogoutResult>
+): () => Promise<LogoutResult> {
   return async () => {
     queue.clear()
     try {

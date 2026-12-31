@@ -215,7 +215,7 @@ describe('AppService RPC discovery restore boundary', () => {
       }
       tokenStore: TokenStore
       passwordLogin: (email: string, password: string) => Promise<unknown>
-      logout: () => Promise<number>
+      logout: () => Promise<unknown>
       gfsScopeIdentity: {
         ownerId: string
         teamId: string | null

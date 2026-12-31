@@ -598,7 +598,7 @@ describe('AppService profile UI link authority', () => {
       me: { id: string; email: string }
       sessionGeneration: number
       suspendDesktopGfsUploadsForAuthBoundary: () => Promise<void>
-      logout: () => Promise<number>
+      logout: () => Promise<unknown>
       createGfsResourceDeepLink: (uri: string) => Promise<{ url: string }>
     }
     service.me = { id: 'user-1', email: 'user@tenant.example' }

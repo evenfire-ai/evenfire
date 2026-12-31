@@ -137,7 +137,7 @@ export class AppServiceWatchHarness {
     }
     const tokenStore = {
       setSessionToken: vi.fn().mockResolvedValue(undefined),
-      clearSessionToken: vi.fn().mockResolvedValue(undefined),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
       getSessionToken: vi.fn().mockResolvedValue(null),
     }
     this.service = new AppService({

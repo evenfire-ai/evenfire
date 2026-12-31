@@ -13,6 +13,7 @@ import {
 import {
   type AppSession,
   type AppSessionOptions,
+  LOGOUT,
   ME,
   OTHER_TEAM,
   RENEW,
@@ -29,6 +30,7 @@ import type { EditorWorkspaceFence } from '../gfs/editorAuthority.js'
 import { SESSION_UNCONFIRMED_TEXT } from '../sessionUnconfirmed.js'
 
 const UNCONFIRMED = `session_unconfirmed: ${SESSION_UNCONFIRMED_TEXT}`
+const SIGNED_OUT = { sessionGeneration: expect.any(Number), savedTokenLeft: false }
 const HOUR = 60 * 60_000
 const RID = 'b'.repeat(32)
 const RESOURCE_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -456,7 +458,7 @@ describe('the session changes while a request waits for its token', () => {
   it('is not sent after a logout', async () => {
     const { outcome, sent } = await changedWhileWaiting(({ app }) => app.logout())
     expect(outcome).toBe('Not authenticated')
-    expect(sent).toEqual([])
+    expect(sent).toMatchObject([{ route: LOGOUT }])
   })
 
   it.each(['user-b', 'user-a'])('is not sent in the new session of %s', async userName => {
@@ -613,7 +615,7 @@ describe('an upload that the end of the session suspends', () => {
     const running = outcomeOf(session.app.createGfsFileFromPath(RID, 'a.txt', filePath))
     await me.reached
 
-    expect(await settledOutcome(session, session.app.logout())).toBeTypeOf('number')
+    expect(await settledOutcome(session, session.app.logout())).toEqual(SIGNED_OUT)
     expect(await settledOutcome(session, running)).not.toBe('blocked')
     me.release()
   })
@@ -631,9 +633,9 @@ describe('an upload that the end of the session suspends', () => {
     await session.settle()
     commits.release()
 
-    expect(await settledOutcome(session, leaving)).toBeTypeOf('number')
+    expect(await settledOutcome(session, leaving)).toEqual(SIGNED_OUT)
     expect(await settledOutcome(session, session.running)).not.toBe('blocked')
-    expect(session.requests().slice(from)).toEqual([])
+    expect(session.requests().slice(from)).toMatchObject([{ route: LOGOUT }])
   })
 
   it('keeps the token until a large part arrives', async () => {
@@ -1175,7 +1177,10 @@ it('decides an approval ahead of a logout asked for right after', async () => {
   decision.release()
   expect(await deciding).toBeTypeOf('object')
   await leaving
-  expect(session.requests().at(-1)).toMatchObject({ route, token, status: 200 })
+  expect(session.requests().slice(-2)).toMatchObject([
+    { route, token, status: 200 },
+    { route: LOGOUT, token, status: 200 },
+  ])
   expect(session.internals.sessionToken).toBeNull()
 })
 

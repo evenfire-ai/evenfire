@@ -208,7 +208,7 @@ beforeEach(async () => {
   mocks.loadSession.mockImplementation(async () => setBootingForTest?.(false))
   mocks.logoutForEnvironmentMismatch.mockImplementation(async () => {
     setAuthenticatedForTest?.(false)
-    mismatchLogoutGeneration = await nativeAppService!.logout()
+    mismatchLogoutGeneration = (await nativeAppService!.logout()).sessionGeneration
     return mismatchLogoutGeneration
   })
   mocks.onDesktopSetupToken.mockImplementation(listener => {

@@ -129,7 +129,7 @@ import {
   isProfileOf,
   readSessionCredential,
 } from './session/sessionCredential.js'
-import type { SessionClock } from './session/sessionRenewal.js'
+import { type SessionClock, answerWithin } from './session/sessionRenewal.js'
 import { mapHideBatchResponse, prepareHideBatch } from './sessionCatalogHideBatch.js'
 import { SESSION_UNCONFIRMED_REASON, SessionUnconfirmedError } from './sessionUnconfirmed.js'
 import {
@@ -169,6 +169,7 @@ import {
   LoginBackendHint,
   LoginMethodsAnswer,
   LoginResult,
+  LogoutResult,
   PasswordLoginResult,
   PendingWorkflowApproval,
   ProfileSettingsOpenOptions,
@@ -839,6 +840,9 @@ const realSessionClock: SessionClock = {
   },
   clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
+
+/** A logout waits this long for the server at most, with the commit queue held. */
+const REVOCATION_TIMEOUT_MS = 4_000
 
 function reportSessionCoreEvent(event: SessionCoreEvent): void {
   if (event.type === 'renewal' && event.outcome === 'renewed' && !event.overLargeBody) return
@@ -2582,7 +2586,11 @@ export class AppService {
   /** Retires the sandbox-ui work of a session that is being cleared or replaced. */
   private invalidateSandboxUiSession(): void {
     this.sandboxUiSessionEpoch += 1
-    this.onSandboxUiSessionInvalidated?.()
+    try {
+      this.onSandboxUiSessionInvalidated?.()
+    } catch (error) {
+      console.warn('[AppService] Could not tell the window to drop the apps of a session:', error)
+    }
     // The embed and its refresh loop run on the outgoing session. Queued rather
     // than awaited: callers must not wait on a pending open's mint; the serial
     // queue still tears down whatever that open mounts.
@@ -2994,12 +3002,44 @@ export class AppService {
     if (!loginRequest) throw new Error('password login request was not dispatched')
     const result = await loginRequest
     return this.withNativeAuthEnvironmentCommit(async () => {
-      this.assertSessionGeneration(expectedSessionGeneration)
-      this.assertAuthEnvironmentBinding(binding)
-      const session = await this.installAuthenticatedLogin(result, expectedSessionGeneration)
-      this.refreshActiveProfileOrigin()
-      return session
+      try {
+        this.assertSessionGeneration(expectedSessionGeneration)
+        this.assertAuthEnvironmentBinding(binding)
+        const session = await this.installAuthenticatedLogin(result, expectedSessionGeneration)
+        this.refreshActiveProfileOrigin()
+        return session
+      } finally {
+        this.revokeUnlessInstalled(result, binding.restBaseUrl)
+      }
     })
+  }
+
+  /**
+   * The end of a sign-in that the server answered with a session. If the app did not take it,
+   * nobody else has its token, so the server is asked to end it: the server where that sign-in
+   * began, whichever environment is active by now. Nobody waits for the answer. Once it is
+   * installed the session is the app's, also if the sign-in failed after that. Call with the commit
+   * owner held, before anybody else can change the session.
+   */
+  private revokeUnlessInstalled(answer: LoginResult, restBaseUrl: string): void {
+    let token: string
+    try {
+      token = readSignInAnswer(answer).token
+    } catch {
+      return // It named no session that this app can trust.
+    }
+    // By session and not by token: any token of the one in use would end it.
+    if (readSessionCredential(token)?.sid === this.sessionCore.credential?.sid) return
+    void this.revokeOnServer(token, restBaseUrl)
+  }
+
+  /** Asks once, and never rejects. The token may have expired: the server ends its session too. */
+  private async revokeOnServer(token: string, restBaseUrl: string): Promise<void> {
+    const answer = await answerWithin(this.sessionClock, REVOCATION_TIMEOUT_MS, signal =>
+      this.authClient.logoutAt(token, restBaseUrl, signal)
+    )
+    if (answer !== 200)
+      console.warn('[AppService] The server may not have ended a session:', answer)
   }
 
   async getDependenciesHealth(): Promise<DependencyHealth> {
@@ -3642,7 +3682,7 @@ export class AppService {
       const answer = await dispatch.redeem
       // The redeem 200 is the one arm with a body; its status alone overlaps the other HTTP arm.
       const session = 'body' in answer ? AppService.readRedeemedSession(answer.body) : null
-      await this.withNativeAuthEnvironmentCommit(async () => {
+      const install = async () => {
         const attempt = this.browserSignIn.current()
         if (attempt === null || attempt.id !== attemptId || attempt.phase !== 'redeeming') return
         // A generation advance during the redeem (D2), or a binding change (D7): the answer is
@@ -3675,6 +3715,13 @@ export class AppService {
           throw error
         }
         this.browserSignIn.end(attemptId, { outcome: 'signed_in' })
+      }
+      await this.withNativeAuthEnvironmentCommit(async () => {
+        try {
+          await install()
+        } finally {
+          if (session) this.revokeUnlessInstalled(session, dispatch.restBaseUrl)
+        }
       })
     } finally {
       if (login.counted) {
@@ -3696,7 +3743,7 @@ export class AppService {
     attemptId: number,
     link: DesktopLoginLink,
     login: { counted: boolean }
-  ): { redeem: Promise<RedeemHttpAnswer> } | null {
+  ): { redeem: Promise<RedeemHttpAnswer>; restBaseUrl: string } | null {
     const attempt = this.browserSignIn.matchWaiting(link.state)
     if (attempt === null || attempt.id !== attemptId) return null
     const found = this.isBrowserSignInAttemptCurrent(attempt)
@@ -3722,11 +3769,13 @@ export class AppService {
         this.interactiveLoginAttempts += 1
         login.counted = true
         this.sessionCore.loginStarted()
+        const { restBaseUrl } = attempt.binding
         return {
-          redeem: this.authClient.redeemDesktopSignInAt(attempt.binding.restBaseUrl, {
+          redeem: this.authClient.redeemDesktopSignInAt(restBaseUrl, {
             code: link.code,
             codeVerifier: attempt.verifier,
           }),
+          restBaseUrl,
         }
       default: {
         // R-7: a new link kind in PR 2's type fails to compile here. At run time the parser
@@ -4027,35 +4076,56 @@ export class AppService {
     return { opened: true }
   }
 
-  async logout(): Promise<number> {
+  /**
+   * Ends the session here and on the server. Whatever fails on the way, the app ends signed out:
+   * a user who asked to leave must not stay in because of the keychain, an upload or the network.
+   */
+  async logout(): Promise<LogoutResult> {
     return this.withNativeAuthEnvironmentCommit(async () => {
       this.sessionGeneration += 1
-      const logoutGeneration = this.sessionGeneration
-      const logoutToken = this.sessionToken
-      const logoutMe = this.me
+      const token = this.sessionToken
+      const environment = this.sessionEnvironment
       const releaseWake = this.beginWakeAuthTransition()
       try {
-        const envKey = getActiveEnvKey()
-        const legacyEnvKeys = getActiveLegacyEnvKeys()
-        await this.suspendDesktopGfsUploadsForAuthBoundary()
-        this.assertSessionGeneration(logoutGeneration)
-        try {
-          await this.tokenStore.clearSessionToken(envKey, { legacyEnvKeys })
-          this.assertSessionGeneration(logoutGeneration)
-        } catch (error) {
-          if (logoutToken && logoutMe) this.activateGfsAuthScope()
-          throw error
-        }
+        // Both begin in this very step: no part of an upload leaves after the logout, and a quit
+        // from here on finds the removal under way and waits for it.
+        const uploadsStopped = this.suspendDesktopGfsUploadsForAuthBoundary().catch(error => {
+          console.warn('[AppService] Failed to suspend GFS uploads at a logout:', error)
+        })
+        const savedTokenLeft = await this.forgetSavedSession()
+        // Only now that the disk is empty: if the app ends here, no start brings the session back.
+        // The token goes as it is. It cannot be renewed meanwhile, because a renewal needs the queue.
+        if (token !== null && environment) await this.revokeOnServer(token, environment.restBaseUrl)
+        // Without a limit and with the queue held: ending later, it would take the uploads of the
+        // next session off the registry.
+        await uploadsStopped
         this.clearAuthenticatedSessionState()
         await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
         // Grants survive logout (they are keyed by userId), but every cached SDK
         // result must not: the next user of this machine gets nothing of this one's.
-        tryGetPluginSdkRuntime()?.notifySessionChanged(false)
-        return this.sessionGeneration
+        try {
+          tryGetPluginSdkRuntime()?.notifySessionChanged(false)
+        } catch (error) {
+          console.warn('[AppService] Could not tell the plugins of a logout:', error)
+        }
+        return { sessionGeneration: this.sessionGeneration, savedTokenLeft }
       } finally {
         releaseWake()
       }
     })
+  }
+
+  /** Removes the saved token of the active environment. Answers whether it may still be there. */
+  private async forgetSavedSession(): Promise<boolean> {
+    try {
+      const { tokenLeft } = await this.tokenStore.clearSessionToken(getActiveEnvKey(), {
+        legacyEnvKeys: getActiveLegacyEnvKeys(),
+      })
+      return tokenLeft
+    } catch (error) {
+      console.warn('[AppService] Failed to remove the saved session at a logout:', error)
+      return true
+    }
   }
 
   /** Resolve a gfs:// URI to its current resource via the API (no local mirror). */

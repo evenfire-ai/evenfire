@@ -125,20 +125,22 @@ async function readKeychainToken(keytar: KeytarModule, account: string): Promise
 /**
  * Best effort, never rejects: a keychain that refuses the delete, its retry and
  * the overwrite leaves nothing else to try, and the caller still has files to clean.
+ * Answers false in that case.
  */
-async function discardKeychainToken(keytar: KeytarModule, account: string): Promise<void> {
+async function discardKeychainToken(keytar: KeytarModule, account: string): Promise<boolean> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       await keytar.deletePassword(SERVICE, account)
-      return
+      return true
     } catch {
       // Retried once, then overwritten below.
     }
   }
   try {
     await keytar.setPassword(SERVICE, account, CLEARED_ENTRY)
+    return true
   } catch {
-    // The entry stays as it was.
+    return false // The entry stays as it was.
   }
 }
 
@@ -245,6 +247,15 @@ async function emptyTokenFile(filePath: string): Promise<void> {
   }
 }
 
+/** Whether there is something in the file, or no way to know. */
+async function mayHoldToken(filePath: string): Promise<boolean> {
+  try {
+    return (await fs.stat(filePath)).size > 0
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+}
+
 function canUseEncryption(): boolean {
   return Boolean(app?.isReady()) && safeStorage.isEncryptionAvailable()
 }
@@ -257,7 +268,7 @@ type SlotKey = string | null
  * token. It is never `empty`: whatever replaces an empty slot would destroy it.
  */
 type SlotRead =
-  | { state: 'found'; token: string; discardSource: () => Promise<void> }
+  | { state: 'found'; token: string; discardSource: () => Promise<unknown> }
   | { state: 'empty' }
   | { state: 'unknown' }
 
@@ -296,9 +307,19 @@ export class TokenStore {
     try {
       files = await this.tokenFiles(slot)
     } catch {
-      return // The storage directory is unreachable, so no read can use the files either.
+      return // Nothing can be removed now.
     }
     await Promise.all([discardTokenFile(files.encrypted), discardTokenFile(files.plain)])
+  }
+
+  /** Also when nobody can look: the storage directory may be back at a later start. */
+  private async filesMayHoldToken(slot: SlotKey): Promise<boolean> {
+    try {
+      const { encrypted, plain } = await this.tokenFiles(slot)
+      return (await mayHoldToken(encrypted)) || (await mayHoldToken(plain))
+    } catch {
+      return true
+    }
   }
 
   /**
@@ -458,15 +479,19 @@ export class TokenStore {
     await discardTokenFile(files.encrypted)
   }
 
+  /**
+   * `tokenLeft`: a token may still be stored, and then a later start would use it. A keychain or a
+   * file that refuses does not reject, and does not count when nothing is left in it.
+   */
   async clearSessionToken(
     envKey: string,
     options: { legacyEnvKeys?: readonly string[]; clearLegacyGlobalSlot?: boolean } = {}
-  ): Promise<void> {
+  ): Promise<{ tokenLeft: boolean }> {
     const admission = admitTokenStoreOperation(this.isolatedUserDataPath !== undefined)
     if (admission === null) return this.clearSessionTokenInternal(envKey, options)
     const release = typeof admission === 'function' ? admission : await admission
     try {
-      await this.clearSessionTokenInternal(envKey, options)
+      return await this.clearSessionTokenInternal(envKey, options)
     } finally {
       release()
     }
@@ -475,7 +500,7 @@ export class TokenStore {
   private async clearSessionTokenInternal(
     envKey: string,
     options: { legacyEnvKeys?: readonly string[]; clearLegacyGlobalSlot?: boolean }
-  ): Promise<void> {
+  ): Promise<{ tokenLeft: boolean }> {
     assertEnvKey(envKey)
     if (this.isolatedUserDataPath !== undefined) await this.verifiedStorageBase()
     const legacyEnvKeys = Array.from(
@@ -488,22 +513,36 @@ export class TokenStore {
     for (const legacyEnvKey of legacyEnvKeys) assertEnvKey(legacyEnvKey)
     const scopedEnvKeys = [envKey, ...legacyEnvKeys]
     const keytar = this.isolatedUserDataPath === undefined ? await loadKeytar() : null
+    // The legacy global slot goes too, so it can't be migrated into another environment later.
+    const clearsGlobalSlot = options.clearLegacyGlobalSlot !== false
+    const refused: { keytar: KeytarModule; account: string }[] = []
     if (keytar) {
-      for (const scopedEnvKey of scopedEnvKeys) {
-        await discardKeychainToken(keytar, accountFor(scopedEnvKey))
-      }
-      if (options.clearLegacyGlobalSlot !== false) {
-        // Best-effort cleanup of the legacy global slot so it can't be migrated
-        // into another environment later.
-        await discardKeychainToken(keytar, LEGACY_ACCOUNT)
+      const accounts = scopedEnvKeys.map(accountFor)
+      if (clearsGlobalSlot) accounts.push(LEGACY_ACCOUNT)
+      for (const account of accounts) {
+        if (!(await discardKeychainToken(keytar, account))) refused.push({ keytar, account })
       }
     }
     // Always clean up file-based storage regardless of keychain result,
     // since prior versions may have written both stores.
     const slots: SlotKey[] = [...scopedEnvKeys]
-    if (this.isolatedUserDataPath === undefined && options.clearLegacyGlobalSlot !== false) {
-      slots.push(null)
-    }
+    if (this.isolatedUserDataPath === undefined && clearsGlobalSlot) slots.push(null)
+    // Only of this slot, where the session in use is saved: a file of an older one says nothing
+    // about where its token is.
+    const wasInFile = refused.length > 0 && (await this.filesMayHoldToken(envKey))
     await Promise.all(slots.map(slot => this.discardTokenFiles(slot)))
+    for (const slot of slots) {
+      if (await this.filesMayHoldToken(slot)) return { tokenLeft: true }
+    }
+    for (const entry of refused) {
+      // A machine without a keychain service refuses everything and keeps its token in a file: a
+      // keychain that cannot be read either is not taken to hold another one.
+      const left = await readKeychainToken(entry.keytar, entry.account).then(
+        Boolean,
+        () => !wasInFile
+      )
+      if (left) return { tokenLeft: true }
+    }
+    return { tokenLeft: false }
   }
 }
