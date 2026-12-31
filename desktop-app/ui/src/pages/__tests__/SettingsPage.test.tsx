@@ -105,6 +105,25 @@ describe('SettingsPage', () => {
     expect(vi.mocked(window.clerum.auth.getDesktopReleaseStatus)).toHaveBeenCalledTimes(1)
   })
 
+  it('labels an exempted local build below the minimum desktop version', async () => {
+    vi.mocked(window.clerum.auth.getDesktopReleaseStatus).mockResolvedValue({
+      checked: true,
+      currentVersion: '0.1.249',
+      latestVersion: '0.1.250',
+      minimumVersion: '0.1.250',
+      updateRequired: false,
+      reason: 'local_build_not_enforced',
+      releaseUrl: 'https://github.com/your-org/evenfire/releases/tag/desktop-app-0.1.250',
+    })
+    const user = userEvent.setup()
+    renderSettingsPage()
+
+    await user.click(screen.getByRole('tab', { name: 'Information' }))
+
+    const row = (await screen.findByText('Update required')).parentElement!
+    expect(await within(row).findByText('Not enforced (local build)')).toBeTruthy()
+  })
+
   it('renders the read-only Shortcuts tab from the authoritative registry', async () => {
     const user = userEvent.setup()
     renderSettingsPage()

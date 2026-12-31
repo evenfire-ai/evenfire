@@ -1015,7 +1015,9 @@ export function SettingsPage({
                       {endpointDiagnostics.releaseStatus
                         ? endpointDiagnostics.releaseStatus.updateRequired
                           ? 'Yes'
-                          : 'No'
+                          : endpointDiagnostics.releaseStatus.reason === 'local_build_not_enforced'
+                            ? 'Not enforced (local build)'
+                            : 'No'
                         : endpointDiagnostics.loading
                           ? 'Checking...'
                           : 'Not checked'}
