@@ -23,8 +23,9 @@ data:
   # CONTROL_API_INTERNAL_TOKENS / CONTROL_API_INTERNAL_SERVICE_TOKENS removed —
   # projected from the `control-api-internal-tokens` Secret (populated by
   # `apply-inter-service-tokens.sh`). See secrets-canary.yaml in base.
-  # member-registration-service runs as an extracted sibling in the `registration`
-  # namespace (deployed locally via scripts/minikube/deploy-evenfire-member-registration.sh).
+  # member-registration-service is not part of this repository and minikube setup
+  # does not deploy it, so invitation calls to this in-cluster address fail there
+  # (docs/deploy/minikube.md). An operator-run instance goes in `registration`.
   # control-api authenticates with a per-tenant HMAC JWT — the dev-default
   # kid/tenant/secret seeded into the sibling postgres tenant_credentials table.
   CONTROL_API_MEMBER_REGISTRATION_SERVICE_BASE_URL: 'http://member-registration-service.registration.svc.cluster.local:8092/api/v1'
@@ -109,13 +110,7 @@ data:
   # deployment (managed = MCC-provisioned, not in this repo). Registry auth
   # turns on by itself once the connect flow completes and this deployment
   # holds machine credentials: there is no flag to set and no restart needed.
-  # To run your OWN in-cluster registry instead, set CLERUM_REGISTRY_URL to
-  # http://registry-api.registry.svc.cluster.local:8085. That URL is already
-  # built into the allowlist, so no CLERUM_REGISTRY_URL_ALLOWLIST entry is
-  # needed for it; the setting is only for any OTHER registry URL. The
-  # allowlist applies to any explicitly self-hosted deployment with a registry
-  # URL configured, regardless of whether auth is active, and control-api
-  # refuses to start if the configured URL is not allowlisted.
+  # control-api refuses to start if this URL is not allowlisted.
   #
   # This key is the SINGLE definition of the registry URL for the whole
   # control plane: workflow-recipes projects it via configMapKeyRef in the BASE
@@ -123,7 +118,7 @@ data:
   # keeping a second copy, so this overlay only supplies the value. Both
   # services must agree, because WRC decides which images are ours — and
   # therefore get the platform pull credential — by comparing the image host
-  # against this URL's host. Change it here and WRC follows.
+  # against this URL's host.
   CLERUM_REGISTRY_URL: 'https://registry.evenfire.ai'
   REGISTRY_CONNECTION_MODE: 'self-hosted'
   # The Publisher UI (Sidebar entry + /publisher route) defaults ON for every

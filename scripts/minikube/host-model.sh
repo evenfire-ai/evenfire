@@ -22,7 +22,7 @@
 #
 # A fresh database has no hand-seeded allowlist: its rows come only from
 # control-api's catalog sync (models.dev). So setup first waits for that sync,
-# then classifies the Host model, and full-setup's step 10 adds or enables it
+# then classifies the Host model, and full-setup's step 8 adds or enables it
 # through the admin API when the catalog did not (scripts/e2e/llm-model-ensure.sh).
 # The hard proof runs after that step.
 #
@@ -210,7 +210,7 @@ assert_host_model_allowed() {
 #
 # A vendored-only run keeps the wait going: a retry may still reach models.dev
 # before the deadline. Neither vendored nor none stops setup; each warns, and
-# step 10 provisions the Host model through the admin API instead.
+# step 8 provisions the Host model through the admin API instead.
 #
 # CLERUM_CATALOG_WAIT_SECONDS bounds the wait (default 180; 0 probes once);
 # CLERUM_CATALOG_WAIT_INTERVAL_SECONDS is the gap between probes (default 5).

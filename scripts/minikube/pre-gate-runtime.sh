@@ -171,16 +171,15 @@ gate_needs_registry() {
 
 ensure_evenfire_registry() {
   if ! gate_needs_registry; then
-    log "Skipping evenfire-registry before ${GATE_NAME}; this gate does not require the sibling service"
     return 0
   fi
   log "Ensuring evenfire-registry and minikube registry egress policies before ${GATE_NAME}"
   (
     cd "${PROJECT_DIR}"
     if ${KC} -n registry get deployment registry-api >/dev/null 2>&1; then
-      MINIKUBE_PROFILE="${PROFILE}" SKIP_BUILD=1 make minikube-deploy-evenfire-registry
+      MINIKUBE_PROFILE="${PROFILE}" SKIP_BUILD=1 bash scripts/minikube/deploy-evenfire-registry.sh
     else
-      MINIKUBE_PROFILE="${PROFILE}" make minikube-deploy-evenfire-registry
+      MINIKUBE_PROFILE="${PROFILE}" bash scripts/minikube/deploy-evenfire-registry.sh
     fi
   )
 }

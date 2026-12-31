@@ -12,11 +12,8 @@ and use registry SSO from your Control UI.
 - `REGISTRY_CONNECTION_MODE=self-hosted` on `control-api`. The default is
   `managed`, and the connect flow only runs in self-hosted mode — a managed
   deployment is connected automatically, so the panel has nothing to configure.
-- `CLERUM_REGISTRY_URL` set, with outbound HTTPS to the registry.
-- `CLERUM_REGISTRY_URL` must be in the allowlist. `https://registry.evenfire.ai`
-  and `http://registry-api.registry.svc.cluster.local:8085` are built in; add
-  any other registry URL via `CLERUM_REGISTRY_URL_ALLOWLIST`. control-api
-  refuses to start if the configured URL is not allowlisted.
+- `CLERUM_REGISTRY_URL=https://registry.evenfire.ai`, with outbound HTTPS to it.
+  control-api refuses to start if the URL is not one it allows.
 - You are an **admin** in your Control UI.
 
 ## Connect
@@ -99,11 +96,6 @@ programmatic publishing) needs registry authentication active. In self-hosted,
 connecting is sufficient: authentication turns on automatically the moment
 this deployment holds machine credentials, which is as soon as the connect
 flow above completes. There is no flag to set and no restart.
-
-The registry URL allowlist still applies regardless of authentication: any
-explicitly self-hosted deployment with a registry URL configured must have
-that URL in the allowlist. `registry.evenfire.ai` is allowed by default; add
-others via `CLERUM_REGISTRY_URL_ALLOWLIST`.
 
 ## If something goes wrong
 

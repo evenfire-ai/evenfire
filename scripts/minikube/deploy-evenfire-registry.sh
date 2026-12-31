@@ -3,8 +3,9 @@
 # Deploy evenfire-registry into a Clerum minikube profile.
 # ======================================================================
 #
-# evenfire-registry lives in a sibling repo (not this monorepo). Registry-backed
-# local gates need it reachable at http://registry-api.registry.svc.cluster.local:8085
+# Internal to the maintainers' registry-backed E2E gates (pre-gate-runtime.sh).
+# minikube setup never runs it: clusters use https://registry.evenfire.ai. The
+# server lives in a sibling repo (not this monorepo). Registry-backed gates need it reachable at http://registry-api.registry.svc.cluster.local:8085
 # so control-api and workflow-recipes can resolve it.
 #
 # This script:

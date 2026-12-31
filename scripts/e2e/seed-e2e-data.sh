@@ -81,7 +81,7 @@ DEV_NAME_2="${E2E_DEV_LOGIN_NAME_2:-Test User 2}"
 # third-party-authn-third-party-mcphost.figure-d.test.ts, and
 # sdk-client-notification/evenfireSandboxUiCrossUserDelivery.test.ts all
 # depend on it. But the minimal profile must not seed anything named test*
-# (see scripts/minikube/full-setup.sh Step 10), so every consumer of this
+# (see scripts/minikube/full-setup.sh Step 8), so every consumer of this
 # user below (team, bindings, desktop login, SDK grants, summary line) is
 # gated on this flag instead.
 #

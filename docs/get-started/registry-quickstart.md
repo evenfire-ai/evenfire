@@ -41,16 +41,13 @@ kubectl -n control-plane get configmap control-api-config \
 
 **On a real cluster**, set these on `control-api`:
 
-| Setting                         | Value                                                                  |
-| ------------------------------- | ---------------------------------------------------------------------- |
-| `REGISTRY_CONNECTION_MODE`      | `self-hosted`. The default is `managed`, which has nothing to connect. |
-| `CLERUM_REGISTRY_URL`           | `https://registry.evenfire.ai`                                         |
-| `CLERUM_REGISTRY_URL_ALLOWLIST` | Only needed for a registry URL that is not built in (comma-separated). |
+| Setting                    | Value                                                                  |
+| -------------------------- | ---------------------------------------------------------------------- |
+| `REGISTRY_CONNECTION_MODE` | `self-hosted`. The default is `managed`, which has nothing to connect. |
+| `CLERUM_REGISTRY_URL`      | `https://registry.evenfire.ai`                                         |
 
-`https://registry.evenfire.ai` and the in-cluster
-`http://registry-api.registry.svc.cluster.local:8085` are allowlisted by
-default. **`control-api` refuses to start** if `CLERUM_REGISTRY_URL` is set to
-something outside the allowlist, so add the URL before you deploy it.
+**`control-api` refuses to start** if `CLERUM_REGISTRY_URL` is set to a URL it
+does not allow, so use exactly the value above.
 
 ## 2. Connect
 
@@ -261,7 +258,7 @@ Field-by-field reference and the update/delete routes are in
 
 | Symptom                                               | Cause and fix                                                                                                                                                                                                                                                                                                                      |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `control-api` will not start, complains about the URL | `CLERUM_REGISTRY_URL` is not in the allowlist. Add it to `CLERUM_REGISTRY_URL_ALLOWLIST` (see step 1).                                                                                                                                                                                                                             |
+| `control-api` will not start, complains about the URL | `CLERUM_REGISTRY_URL` is not an allowed URL. Set it to `https://registry.evenfire.ai` (see step 1).                                                                                                                                                                                                                                |
 | No Connect panel, no banner                           | The deployment is in `managed` mode. Managed deployments are connected for you and have nothing to configure.                                                                                                                                                                                                                      |
 | `org_name_taken` on registration                      | Another deployment holds that organization name. Pick a different one and register again. Nothing was saved.                                                                                                                                                                                                                       |
 | `org_blocklisted` on registration                     | The name is reserved. Pick a different one.                                                                                                                                                                                                                                                                                        |
