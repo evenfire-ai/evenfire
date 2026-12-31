@@ -52,6 +52,7 @@ describe('Upload v2 capability fallback classification', () => {
     ['invalid request', Object.assign(new Error('invalid'), { status: 422 }), false],
     ['writer failure', Object.assign(new Error('failed'), { status: 500 }), false],
     ['unknown failure', new Error('unexpected'), false],
+    ['failure that only mentions the network', new Error('network error'), false],
   ])('classifies %s for bounded legacy fallback', (_label, error, expected) => {
     expect(allowsLegacyCapabilityFallback(error)).toBe(expected)
   })
@@ -832,6 +833,138 @@ describe('GfsUploadJob', () => {
     expect(createCalls).toBe(2)
   })
 
+  describe('completion whose answer was lost', () => {
+    const receipt = {
+      uploadId: '23232323-2323-4232-8232-232323232323',
+      drive: 'main',
+      expectedBytes: 1,
+      partBytes: 1,
+      partCount: 1,
+      state: 'uploading',
+      contiguousBytes: 1,
+      committedBytes: 1,
+      committedPartCount: 1,
+      activePartCount: 0,
+    }
+
+    async function completeWithLostAnswer(status: () => Response) {
+      const file = new File([new Uint8Array([7])], 'lost-completion.bin')
+      let completeCalls = 0
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const method = init?.method ?? 'GET'
+          const url = String(input)
+          if (url.endsWith('/capabilities'))
+            return new Response(JSON.stringify({ upload: { resumableV2: { enabled: true } } }))
+          if (method === 'POST' && url.endsWith('/uploads'))
+            return new Response(JSON.stringify({ ok: true, data: receipt }), { status: 201 })
+          if (method === 'HEAD') return new Response(null, { status: 204 })
+          if (url.includes('/status')) return status()
+          if (url.endsWith('/complete')) {
+            completeCalls += 1
+            return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
+          }
+          throw new Error(`unexpected ${method} ${url}`)
+        })
+      )
+      const error: unknown = await new GfsUploadJob({
+        file,
+        name: file.name,
+        target: { operation: 'create', parentRid: 'parent-lost-completion' },
+      })
+        .start()
+        .catch(caught => caught)
+      return { completeCalls, error }
+    }
+
+    const statusOf = (session: Partial<typeof receipt>) => () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          data: { session: { ...receipt, ...session }, parts: [], nextCursor: null },
+        })
+      )
+
+    it.each([
+      ['upload_completion_outcome_unknown', { state: 'finalizing' }],
+      ['upload_state_not_reconcilable', { state: 'failed' }],
+      ['upload_status_changed', { partBytes: 2 }],
+    ])('stops with %s instead of sending the completion again', async (code, session) => {
+      const { completeCalls, error } = await completeWithLostAnswer(statusOf(session))
+      expect(error).toMatchObject({ code })
+      expect(completeCalls).toBe(1)
+    })
+
+    it('would keep retrying if the writer ever answered with a code named like a client one', async () => {
+      const { completeCalls, error } = await completeWithLostAnswer(
+        () => new Response('{"error":"upload_part_mismatch"}', { status: 409 })
+      )
+      expect(error).toMatchObject({ status: 503 })
+      expect(completeCalls).toBe(3)
+    })
+  })
+
+  it.each([
+    ['resume', 'POST', (job: GfsUploadJob) => job.resume()],
+    ['cancel', 'DELETE', (job: GfsUploadJob) => job.cancel()],
+  ])(
+    'stops a %s whose answer was lost when the session can no longer reach that state',
+    async (action, method, run) => {
+      const uploadId = '25252525-2525-4252-8252-252525252525'
+      const file = new File([new Uint8Array([8])], `lost-${action}.bin`)
+      let state = 'paused'
+      let mutations = 0
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          if (url.endsWith('/capabilities'))
+            return new Response(JSON.stringify({ upload: { resumableV2: { enabled: true } } }))
+          if (init?.method === 'HEAD') return new Response(null, { status: 204 })
+          if (url.includes('/status'))
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                data: {
+                  session: {
+                    uploadId,
+                    drive: 'main',
+                    expectedBytes: 1,
+                    partBytes: 1,
+                    partCount: 1,
+                    state,
+                    contiguousBytes: 0,
+                    committedBytes: 0,
+                    committedPartCount: 0,
+                    activePartCount: 0,
+                  },
+                  parts: [],
+                  nextCursor: null,
+                },
+              })
+            )
+          if (init?.method === method) {
+            mutations += 1
+            state = 'failed'
+            return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
+          }
+          throw new Error(`unexpected ${init?.method} ${url}`)
+        })
+      )
+      const job = new GfsUploadJob({
+        file,
+        name: file.name,
+        target: { operation: 'create', parentRid: 'parent-lost-mutation' },
+        resumeUploadId: uploadId,
+      })
+      await expect(job.start()).resolves.toMatchObject({ state: 'paused' })
+
+      await expect(run(job)).rejects.toThrow(`cannot reconcile ${action} upload in failed`)
+      expect(mutations).toBe(1)
+    }
+  )
+
   it('retries an XHR part 429 using the server Retry-After header', async () => {
     const file = new File([new Uint8Array([22])], 'part-retry-after.bin')
     const session = {
@@ -1525,6 +1658,81 @@ describe('GfsUploadJob', () => {
     expect(result.state).toBe('completed')
     expect(completeCalls).toBe(1)
     expect(FakeXhr.requests).toHaveLength(7)
+  })
+
+  const statusWithParts =
+    (change: Partial<GfsUploadStatus['parts'][number]>) => (session: object) =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          data: {
+            session: { ...session, state: 'uploading' },
+            parts: [0, 1, 2, 3].map(partNumber => ({
+              partNumber,
+              offsetBytes: partNumber,
+              lengthBytes: 1,
+              sha256: '0'.repeat(64),
+              ...change,
+            })),
+            nextCursor: null,
+          },
+        })
+      )
+
+  it.each([
+    ['its outcome is unknown', () => new Response('{"error":"invalid_request"}', { status: 400 })],
+    ['the writer holds other bytes for it (source_changed)', statusWithParts({})],
+    [
+      'the writer reports another geometry (upload_part_mismatch)',
+      statusWithParts({ lengthBytes: 2 }),
+    ],
+  ])('does not send a part again in the reduced pass when %s', async (_case, statusResponse) => {
+    const file = new File([new Uint8Array([1, 2, 3, 4])], 'unknown-parts.bin')
+    const session = {
+      uploadId: '24242424-2424-4242-8242-242424242424',
+      drive: 'main',
+      expectedBytes: 4,
+      partBytes: 1,
+      partCount: 4,
+      state: 'initiated',
+      contiguousBytes: 0,
+      committedBytes: 0,
+      committedPartCount: 0,
+      activePartCount: 0,
+    }
+    FakeXhr.statuses = [503, 503, 503, 503]
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('/capabilities'))
+          return new Response(
+            JSON.stringify({
+              upload: {
+                resumableV2: {
+                  enabled: true,
+                  maxConcurrentPartsPerSession: 4,
+                  fallbackConcurrency: 2,
+                },
+              },
+            })
+          )
+        if (init?.method === 'POST' && url.endsWith('/uploads'))
+          return new Response(JSON.stringify({ ok: true, data: session }), { status: 201 })
+        if (init?.method === 'HEAD') return new Response(null, { status: 204 })
+        if (url.includes('/status')) return statusResponse(session)
+        throw new Error(`unexpected ${init?.method} ${url}`)
+      })
+    )
+
+    await expect(
+      new GfsUploadJob({
+        file,
+        name: file.name,
+        target: { operation: 'create', parentRid: 'parent-unknown-parts' },
+      }).start()
+    ).rejects.toThrow('One or more upload parts could not be committed.')
+    expect(FakeXhr.requests).toHaveLength(4)
   })
 
   it('does not retry a non-retryable conflict', async () => {

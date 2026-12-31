@@ -53,7 +53,12 @@ import {
   listCodexSubscriptionConnections,
 } from '../../../lib/codexSubscription'
 import { isDisabledCapabilityError } from '../../../lib/codexSubscriptionFeature'
-import { buildContextUpdatePayload, contextMutationError } from '../../../lib/contextMutation'
+import {
+  buildContextUpdatePayload,
+  contextMutationError,
+  isContextVersionUnavailable,
+  unknownMcpServerNames,
+} from '../../../lib/contextMutation'
 import {
   type GrokSubscriptionConnectionView,
   isAssignableGrokGrant,
@@ -136,7 +141,7 @@ function agentConnectorMutationError(error: unknown): string {
   if ((error as { status?: unknown } | null)?.status === 409) {
     return 'This agent’s connectors changed since they were loaded. Reload the agent and try again.'
   }
-  if (error instanceof Error && /required version is unavailable/i.test(error.message)) {
+  if (isContextVersionUnavailable(error)) {
     return 'This agent’s connector settings are missing a server version. Reload the agent and try again.'
   }
   return contextMutationError(error, 'Failed to update connectors for this agent.')
@@ -825,6 +830,9 @@ export default function HostDetailsPage() {
       return true
     } catch (e) {
       setError(agentConnectorMutationError(e))
+      // The picker was filled from a list read earlier; reload it so a connector that
+      // no longer exists stops being offered.
+      if (unknownMcpServerNames(e) !== null) void loadConnectorCatalog(true)
       return false
     } finally {
       endBusy()

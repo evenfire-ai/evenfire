@@ -205,19 +205,25 @@ export const loginClose =
     return [{ st: { ...st, s: { ...s, [sid]: fresh } }, local, reply: { status: 200 } }]
   }
 
-export const revokeAllStep: Step['run'] = underUserLock((st, local) => {
-  if (st.user === 'deleted') return [{ st, local, reply: { status: 200 } }]
+const revokeEvery = (st: MState, reason: string): MState => {
   let next = st
   for (const [sid, s] of Object.entries(st.s)) {
-    if (!s.revoked) next = revoke(next, sid, 'security_event')
+    if (!s.revoked) next = revoke(next, sid, reason)
   }
-  return [{ st: next, local, reply: { status: 200 } }]
+  return next
+}
+
+export const revokeAllStep: Step['run'] = underUserLock((st, local) => {
+  if (st.user === 'deleted') return [{ st, local, reply: { status: 200 } }]
+  return [{ st: revokeEvery(st, 'security_event'), local, reply: { status: 200 } }]
 })
 
 export const retireStep = (keepRow: boolean): Step['run'] =>
   underUserLock((st, local) => [
     {
-      st: keepRow ? { ...st, user: 'retired' } : { ...st, user: 'deleted', s: {} },
+      st: keepRow
+        ? { ...revokeEvery(st, 'member_removed'), user: 'retired' }
+        : { ...st, user: 'deleted', s: {} },
       local,
       reply: { status: 200 },
     },

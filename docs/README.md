@@ -91,6 +91,7 @@ say so. [Design records](#design-records) are point-in-time and not maintained.
 | [Host PVC layout upgrade](deploy/host-pvc-layout-upgrade.md)                     | Upgrading stateless Hosts from v0.10.x / v0.11.x                 |
 | [LLM catalog seed retirement](deploy/llm-catalog-seed-retirement-upgrade.md)     | `0135_llm_retire_seeded_catalog`: seeds handed over, prices kept |
 | **Runbooks**                                                                     |                                                                  |
+| [Control database backup and restore](deploy/control-database-backup.md)         | Back up `control-postgres`, prove the backup, restore it         |
 | [GFS permission store](deploy/gfs-permission-store.md)                           | `gfs_controller` DB credential: provisioning, rotation, recovery |
 | [Password work ownership recovery](how-to/password-work-ownership-recovery.md)   | Recover the bcrypt work-bounding singleton                       |
 | [MCP secret rollback permits](how-to/control-api-mcp-secret-rollback-permits.md) | Short-lived permits for the legacy MCP secret rollback path      |

@@ -115,6 +115,8 @@ export interface OperatorConfig {
   // Optional only for unit tests that exercise pure reconciler logic without
   // a live Postgres pool. Production and E2E use the DB-backed run pipeline.
   db?: DbConfig
+  /** Refuse to serve when the database login has owner rights; otherwise only warn. */
+  requireRestrictedDbRole: boolean
 }
 
 export const DEFAULT_MAX_WORKFLOW_STEPS = 100
@@ -157,6 +159,14 @@ function getEnvBool(key: string, defaultValue: boolean): boolean {
   const value = process.env[key]
   if (!value) return defaultValue
   return value.toLowerCase() === 'true' || value === '1'
+}
+
+/** For a security setting: a typo stops the start instead of meaning false. */
+function getEnvStrictBool(key: string): boolean {
+  const value = process.env[key]
+  if (value === undefined || value === '' || value === 'false') return false
+  if (value === 'true') return true
+  throw new Error(`${key} must be 'true' or 'false' (got '${value}')`)
 }
 
 function getEnvInt(key: string, defaultValue: number): number {
@@ -444,5 +454,6 @@ export function loadConfig(): OperatorConfig {
       // Fallback poll for runs (in case a NOTIFY is missed across reconnects).
       runPollMs: getEnvInt('WRC_RUN_POLL_MS', 30_000),
     },
+    requireRestrictedDbRole: getEnvStrictBool('CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE'),
   }
 }

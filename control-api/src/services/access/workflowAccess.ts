@@ -125,8 +125,9 @@ export type ApprovalTarget = { userId: string } | { teamId: string }
 
 /**
  * Who may approve a trigger of `userId`, whose access to the recipe is `access`,
- * in order of preference. The user approves their own triggers only through a
- * direct grant.
+ * in order of preference. The user is a candidate only through a direct grant.
+ * This does not separate duties: when a team approves, any of its active members
+ * may decide, and that includes the user who asked.
  */
 export function approvalCandidates(userId: string, access: WorkflowAccess): ApprovalTarget[] {
   return [...(access.direct ? [{ userId }] : []), ...access.approvalTeams]

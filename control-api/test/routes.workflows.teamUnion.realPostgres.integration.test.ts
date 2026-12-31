@@ -15,12 +15,11 @@ import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import type { DbClient } from '../src/db.js'
-import { initDb } from '../src/db.js'
+import { initDb, withTransaction } from '../src/db.js'
 import {
   WORKFLOWS_OF_USER_SQL,
   WORKFLOW_ACCESS_SQL,
 } from '../src/services/access/workflowAccess.js'
-import { retireDesktopUserInTransaction } from '../src/services/directory/users.js'
 import { seedControlAdmin } from './fixtures/contextAllowlist.js'
 import {
   type TeamUnionUser,
@@ -30,6 +29,7 @@ import {
   issueV2Session,
   seedTeamUnionUser,
 } from './fixtures/teamUnionUser.js'
+import { retireAsEarlierRelease } from './helpers/hostAccessRows.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { TemporaryKubernetesApi } from './helpers/temporaryKubernetesApi.js'
 import { gatewayTo } from './helpers/temporaryKubernetesGateway.js'
@@ -321,17 +321,11 @@ describeRealPostgres('Workflow recipes of every team of the user (real Postgres)
       )
     })
 
-    // Their runtime token outlives the retirement, and so do their grants.
+    // Their runtime token outlives the retirement, and so do the grants of a user whom an
+    // earlier release retired.
     async function seedRetiredUser(): Promise<TeamUnionUser> {
       const user = await seedUser()
-      await retireDesktopUserInTransaction(db(), {
-        actor: { kind: 'control_admin', controlAdminId: operator },
-        userId: user.userId,
-        reason: 'workflow union real-pg',
-        idempotencyKey: `retire-${user.userId}`,
-        requestId: null,
-        retainWithoutLinkHistory: true,
-      })
+      await withTransaction(tx => retireAsEarlierRelease(tx, user.userId, operator))
       const { rows } = await dbPool.query(
         `SELECT (SELECT count(*)::int FROM user_workflow_triggers WHERE user_id = $1) AS direct,
                 (SELECT count(*)::int FROM team_members

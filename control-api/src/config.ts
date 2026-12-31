@@ -50,6 +50,8 @@ type Config = {
   sandboxUiNamespace: string
   secretsNamespace: string
   pgConnectionString: string
+  /** Refuse to serve when the database login has owner rights; otherwise only warn. */
+  requireRestrictedDbRole: boolean
   internalTokens: string[]
   internalServiceTokens: Record<string, string>
   internalControlJwtWrcHmacSecret: string
@@ -875,6 +877,7 @@ export const config: Config = {
   pgConnectionString:
     process.env.CONTROL_API_PG_CONNECTION_STRING ||
     'postgres://postgres:postgres@control-postgres.control-plane.svc.cluster.local:5432/profiles',
+  requireRestrictedDbRole: failClosedBooleanFromEnv('CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE'),
   internalTokens: parseInternalTokens(
     process.env.CONTROL_API_INTERNAL_TOKENS || 'dev-external-rest-api-token,dev-rpc-proxy-token'
   ),

@@ -179,13 +179,8 @@ export async function setInvitationPasswordForUser(
       }
       await revokeAllUserSessions(user.id, 'password_changed', db, undefined, lifecycleVersion)
 
-      if (!invitation.accepted_user_id) {
-        await db.query(`UPDATE invitations SET accepted_user_id = $2 WHERE id = $1`, [
-          invitation.id,
-          user.id,
-        ])
-      }
-
+      // An account that did not accept the invitation sets its own password as
+      // well. The invitation does not become its own by that.
       const response = await loadInvitationPasswordResponse(db, invitation.id, user, passwordHash)
       if (!response) return { error: 'not_found' as const }
       return {
