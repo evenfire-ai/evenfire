@@ -1727,13 +1727,34 @@ describeRealPostgres('what administrators do with the Registry', () => {
         expect(keysIn(await copies())).not.toEqual(keysIn(before))
       })
 
-      it('stays as it is while the Registry cannot say whose key it has', async () => {
+      // Only a 401 says that the key has ended. The other two can come from something in front
+      // of the Registry.
+      it.each([500, 403, 429])('stays as it is after a %i about whose key it has', async status => {
         await installedBefore()
         await connectedSince('1 hour')
         const before = await withoutMark()
         await watched()
-        registry.answersOnce.set(KEY_IS_ASKED, [500, { error: 'internal' }])
+        registry.answersOnce.set(KEY_IS_ASKED, [status, { error: 'internal' }])
         expect(await pass()).toBe(false)
+        expect(sent()).toEqual([])
+        expect(await copies()).toEqual(before)
+      })
+
+      it('stays as it is when the Registry does not say in 5 seconds whose key it has', async () => {
+        await installedBefore()
+        await connectedSince('1 hour')
+        const before = await withoutMark()
+        await watched()
+        let answer = () => {}
+        const held = new Promise<void>(resolve => (answer = resolve))
+        after = { step: KEY_IS_ASKED, act: () => held }
+        const later = new Promise(resolve => setTimeout(resolve, 9_000, 'still waiting').unref())
+        try {
+          expect(await Promise.race([pass(), later])).toBe(false)
+        } finally {
+          answer()
+        }
+        expect(after).toBeUndefined()
         expect(sent()).toEqual([])
         expect(await copies()).toEqual(before)
       })
