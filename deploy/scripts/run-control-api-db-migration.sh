@@ -42,8 +42,9 @@ Options:
   --fresh-install <deploymentId>
                Install with unified accounts: no bootstrap administrator is
                created, and first setup creates the first account. The id is
-               yours to choose and stays: pass the same one on every later
-               run. Refused with
+               yours to choose and stays: if a later run gives the option
+               again, it has to be the same one. An upgrade does not need it.
+               Refused with
                  fresh_install_not_empty  the database or the release floor
                                           belongs to another installation
                  authority_unverifiable   this deployment was set up before,

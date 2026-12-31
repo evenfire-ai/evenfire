@@ -1345,7 +1345,8 @@ The images of control-api, gfs-controller and workflow-recipes need the capabili
    such as the Ingress.
 
 2. In step 5 there, choose an id for this deployment, from letters, digits, dots,
-   dashes and underscores. Keep it: every later run of the script needs the same one.
+   dashes and underscores. Keep it. If you give the option again, it has to be the same
+   id. An upgrade does not need the option.
 
    ```bash
    CONTEXT="${KCTX:?}" ALLOWED_CONTEXTS="${KCTX:?}" \
