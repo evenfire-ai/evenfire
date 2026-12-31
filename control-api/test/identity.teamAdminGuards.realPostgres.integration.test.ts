@@ -97,6 +97,8 @@ const NEW_HASH = /UPDATE users\s+SET password_hash/
 const NEW_ROLE = /UPDATE team_members\s+SET role/
 const RETIRES = /UPDATE users[\s\S]+lifecycle_state = 'retired'/
 const STORES_AN_INVITATION = /INSERT INTO invitations\(/
+/** The question whether the database has recorded old accounts. */
+const RECORDED_MODE = 'SELECT mode FROM identity_authority'
 /** The question whether whoever sends the request still is an administrator. */
 const ASKS_AGAIN = /admin_authority_generation[\s\S]+control_admin_revoked_tokens/
 
@@ -1121,7 +1123,7 @@ describeRealPostgres('a team administrator and an administrator', () => {
       }
     })
 
-    it('with old accounts says nothing and asks for nothing more', async () => {
+    it('with old accounts says nothing, and asks only for the record', async () => {
       await d.use('old')
       const by = await teamAdmin()
       const who = await person({ administrator: true })
@@ -1144,8 +1146,8 @@ describeRealPostgres('a team administrator and an administrator', () => {
       })
       const profile = d.statements.findIndex(text => text.includes('LEFT JOIN profiles'))
       expect(profile).toBeGreaterThanOrEqual(0)
-      // The one statement for the profile is the last of the request.
-      expect(d.statements.slice(profile + 1)).toEqual([])
+      // Only the record tells a deployment with old accounts from one that has lost its floor.
+      expect(d.statements.slice(profile + 1)).toEqual([RECORDED_MODE])
       expect(d.statements.join()).not.toContain('is_administrator')
     })
 
@@ -1181,7 +1183,19 @@ describeRealPostgres('a team administrator and an administrator', () => {
     const reset = await askForReset(who.email)
     const session = await d.desktopSession(who.id, who.email)
     expect((await firstPassword(session, who, reset)).status).toBe(200)
-    // Nor does anybody ask for it.
+    // Nor does anybody ask for it. They ask for the record instead.
+    expect(d.statements.filter(text => text.includes('is_administrator'))).toEqual([])
+    expect(d.statements).toContain(RECORDED_MODE)
+  })
+
+  it('with old accounts a team admin removes somebody with the mark as before', async () => {
+    await d.use('old')
+    const by = await teamAdmin()
+    const who = await person({ administrator: true })
+    await join(by.team, who.id)
+    d.statements.length = 0
+    expect((await removeAccount(by, who.id)).status).toBe(200)
+    expect(await d.rowsOf('users', 'id = $1', [who.id])).toEqual([])
     expect(d.statements.filter(text => text.includes('is_administrator'))).toEqual([])
   })
 
@@ -1195,5 +1209,55 @@ describeRealPostgres('a team administrator and an administrator', () => {
     expect((await accept(links[1])).body).toHaveProperty('token')
     const session = await d.desktopSession(who.id, who.email)
     expect(await firstPassword(session, who, links[0])).toEqual(IS_ADMINISTRATOR)
+  })
+
+  /** The record still says unified accounts. The ConfigMap was set back or deleted. */
+  describe('while the release floor has lost its keys after the switch', () => {
+    it('an invitation gives an administrator no session and no first password', async () => {
+      const by = await teamAdmin()
+      const who = await person({ administrator: true })
+      const member = await person()
+      const links = [await invite(by, who.email), await invite(by, member.email)] as const
+      d.mountFloor('absent')
+
+      const accepted = await accept(links[0])
+      expect(accepted).toMatchObject({ status: 200, body: { signInRequired: true } })
+      expect(accepted.body).not.toHaveProperty('token')
+      expect(await sessionsOf(who.id)).toEqual([])
+      const session = await d.desktopSession(who.id, who.email)
+      expect(await firstPassword(session, who, links[0])).toEqual(IS_ADMINISTRATOR)
+      expect((await accountOf(who.id)).password_hash).toBeNull()
+
+      const asMember = await accept(links[1])
+      expect(asMember.body).toHaveProperty('token')
+      expect((await firstPassword(asMember.body.token as string, member, links[1])).status).toBe(
+        200
+      )
+    })
+
+    it('a team admin cannot remove an administrator, not even the last one', async () => {
+      const by = await teamAdmin()
+      const who = await person({ administrator: true })
+      const member = await person()
+      for (const { id } of [who, member]) await join(by.team, id)
+      await d.db.query('UPDATE users SET is_administrator = false WHERE id <> $1', [who.id])
+      const before = await accountOf(who.id)
+      d.mountFloor('absent')
+
+      expect(await removeAccount(by, who.id)).toEqual(IS_ADMINISTRATOR)
+      expect(await accountOf(who.id)).toEqual(before)
+      expect(await rolesOf(who.id)).toEqual({ [by.team]: 'member' })
+      expect((await removeAccount(by, member.id)).status).toBe(200)
+    })
+
+    it('protects an administrator as well when the record is lost', async () => {
+      const by = await teamAdmin()
+      const who = await person({ administrator: true })
+      await join(by.team, who.id)
+      d.mountFloor('absent')
+      await d.db.query('DELETE FROM identity_authority')
+      expect(await removeAccount(by, who.id)).toEqual(IS_ADMINISTRATOR)
+      expect(await d.person(who.id)).toMatchObject({ state: 'active' })
+    })
   })
 })

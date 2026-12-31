@@ -1626,10 +1626,10 @@ type ManagedRetirementRefusal =
 /** Why the manager may not remove the person, or null. The ids are lower-case UUID text. */
 async function managedRetirementRefusal(
   db: Pick<DbClient, 'query'>,
-  people: { managerId: string; targetId: string; unifiedAccounts: boolean },
+  people: { managerId: string; targetId: string },
   { lock }: { lock: boolean }
 ): Promise<ManagedRetirementRefusal | null> {
-  const { managerId, targetId, unifiedAccounts } = people
+  const { managerId, targetId } = people
   // Global lock order for team_members rows: (team_id, user_id).
   // The member writers lock one team's rows ORDER BY user_id, so
   // the manager's and the target's rows across every team of the
@@ -1668,10 +1668,7 @@ async function managedRetirementRefusal(
   }
   // Only an administrator removes one. Asked last, so that nobody learns about
   // a person outside of their teams.
-  if (unifiedAccounts && (await readPerson(db, targetId))?.isAdministrator) {
-    return 'target_is_administrator'
-  }
-  return null
+  return (await isProtectedAdministrator(db, targetId)) ? 'target_is_administrator' : null
 }
 
 /**
@@ -1711,18 +1708,18 @@ export async function deleteManagedUserForUser(
 
   // With unified accounts, writes of an administrator take the advisory locks of the
   // people first, and a removal has to as well. The release floor of the pod chooses the
-  // order, so that nothing is asked while old accounts administer. In the moment between
-  // the switch and the arrival of the floor the old order can still run. The person then
-  // stays as retired all the same (rowMayBeDeleted), and a lost deadlock is answered as
-  // busy. Only the refusal of an administrator, the kind in the grant audit and the end
-  // of an administrator invitation to the person are missing, and nobody meets that: the
-  // switch opens traffic when every pod has read the floor. An unreadable floor does not say that old accounts administer.
+  // order, and nothing else. Without its keys the old order also runs after the switch:
+  // until the floor arrives in the pod, and for as long as the keys are lost later. An
+  // administrator is refused then too (isProtectedAdministrator), the person stays as
+  // retired (rowMayBeDeleted), and a lost deadlock is answered as busy. Only the kind in
+  // the grant audit and the end of an administrator invitation to the person are missing.
+  // An unreadable floor does not say that old accounts administer.
   const floor = await cachedIdentityFloor()
   const unifiedAccounts = floor === 'unreadable' || floor.authority !== null
 
   const managerId = normalizedManagerUserId.toLowerCase()
   const targetId = normalizedTargetUserId.toLowerCase()
-  const people = { managerId, targetId, unifiedAccounts }
+  const people = { managerId, targetId }
 
   try {
     // The locks of the person also stop what they save for others as an administrator. So

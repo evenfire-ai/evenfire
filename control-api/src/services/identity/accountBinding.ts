@@ -70,6 +70,17 @@ export async function hasOldAccounts(): Promise<boolean> {
 }
 
 /**
+ * Whether old accounts administer for certain: the release floor has no keys, and the
+ * database has recorded them. A floor that was lost after the switch has no keys either,
+ * so whoever could give an account away, or remove it, asks this and not hasOldAccounts.
+ */
+export async function oldAccountsAreRecorded(db: Pick<DbClient, 'query'>): Promise<boolean> {
+  if (!(await hasOldAccounts())) return false
+  const recorded = await db.query('SELECT mode FROM identity_authority')
+  return (recorded.rows[0] as { mode?: unknown } | undefined)?.mode === 'legacy'
+}
+
+/**
  * Whether accounts are unified, so that an address belongs to one of them by its
  * binding key. False while that cannot be verified: what members do then goes on as
  * it was. The release floor alone says that there are old accounts, so a deployment

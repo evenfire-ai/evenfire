@@ -1,5 +1,5 @@
 import type { DbClient } from '../../db.js'
-import { hasOldAccounts } from '../identity/accountBinding.js'
+import { oldAccountsAreRecorded } from '../identity/accountBinding.js'
 import { readPerson } from '../identity/designationRules.js'
 
 /**
@@ -13,13 +13,14 @@ import { readPerson } from '../identity/designationRules.js'
  * Whoever accepts an invitation or sets a first password holds the lock on the row of the
  * person until it has written, so a promotion comes before the question or after the write.
  *
- * A release floor that cannot be read does not say that old accounts administer, so an
- * administrator stays protected then.
+ * Only a release floor without keys and a record of old accounts together say that old
+ * accounts administer. So an administrator stays protected while the floor cannot be read,
+ * and when it was lost after the switch.
  */
 export async function isProtectedAdministrator(
   db: Pick<DbClient, 'query'>,
   userId: string
 ): Promise<boolean> {
-  if (await hasOldAccounts()) return false
+  if (await oldAccountsAreRecorded(db)) return false
   return (await readPerson(db, userId))?.isAdministrator === true
 }

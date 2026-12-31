@@ -25,10 +25,18 @@ const mocks = vi.hoisted(() => ({
   withTransaction: vi.fn(),
   appendEvents: vi.fn().mockResolvedValue(undefined),
   registerInvitation: vi.fn(),
+  /** The database has recorded old accounts. The tests here do not count that question. */
+  asRecorded: (sql: string) =>
+    sql === 'SELECT mode FROM identity_authority'
+      ? { rows: [{ mode: 'legacy' }], rowCount: 1 }
+      : null,
 }))
 
 vi.mock('../src/db.js', () => ({
-  pool: { query: mocks.query },
+  pool: {
+    query: async (...args: [string, unknown[]?]) =>
+      mocks.asRecorded(args[0]) ?? mocks.query(...args),
+  },
   withTransaction: mocks.withTransaction,
 }))
 vi.mock('../src/services/tracing/controlApiPermissionEvents.js', () => ({
@@ -212,7 +220,7 @@ async function queryWithDatabaseClock(sql: string, values?: unknown[]) {
   if (sql.includes('clock_timestamp()')) {
     return { rows: [{ db_now: new Date('2026-09-01T12:00:00.000Z') }], rowCount: 1 }
   }
-  return mocks.query(sql, values)
+  return mocks.asRecorded(sql) ?? mocks.query(sql, values)
 }
 
 async function queryWithPasswordWorkLease(sql: string, values?: unknown[]) {
