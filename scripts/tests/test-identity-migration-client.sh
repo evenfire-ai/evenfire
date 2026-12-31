@@ -200,7 +200,9 @@ run() {
   CODE=0
   case "${OUTPUT:-file}" in
     file) start "$@" >"$TMP/out" || CODE=$? ;;
-    closed) start "$@" >&- || CODE=$? ;;
+    closed) CLOSED='>&-' start "$@" >"$TMP/out" || CODE=$? ;;
+    # The same for a client that its first line starts, as the guide does it.
+    closed-directly) DIRECTLY=yes CLOSED='>&-' start "$@" >"$TMP/out" || CODE=$? ;;
     # Nobody reads it, once with the signal that says so and once without.
     unread) { start "$@" || CODE=$?; printf '%s' "$CODE" >"$TMP/code"; } | true ;;
     ignored) { trap '' PIPE; start "$@" || CODE=$?; printf '%s' "$CODE" >"$TMP/code"; } | true ;;
@@ -211,10 +213,15 @@ run() {
   [ ! -e "$TMP/code" ] || CODE="$(cat "$TMP/code")"
   rm -f "$TMP/code"
 }
+# CLOSED names a descriptor that the client does not get. A shell closes it after env,
+# because the env of Ubuntu 26.04 opens /dev/null for one that is closed.
 start() {
+  local by=("$BASH" ${SHELL_FLAGS:+"$SHELL_FLAGS"})
+  [ -z "${DIRECTLY:-}" ] || by=()
+  [ -z "${CLOSED:-}" ] || by=("$BASH" -c "exec \"\$@\" $CLOSED" bash ${by[@]+"${by[@]}"})
   printf '%s\n' "${INPUT-$SIGN_IN}" |
     env PATH="$TMP/bin:$PATH" TMPDIR="$LEFT" HOME="$LEFT" ${ENVIRONMENT[@]+"${ENVIRONMENT[@]}"} \
-      "$BASH" ${SHELL_FLAGS:+"$SHELL_FLAGS"} "$CLIENT" "$@" 2>"${ERRORS:-$TMP/err}"
+      ${by[@]+"${by[@]}"} "$CLIENT" "$@" 2>"${ERRORS:-$TMP/err}"
 }
 client() { run --base-url "$BASE" --login fixture-admin "$@"; }
 answers() { printf '%s' "$1" >"$STATE/answers"; }
@@ -668,7 +675,7 @@ expect_code 0 'an answer that is read'
   fail 'the answer was printed before the session had ended'
 # Large enough to fill a pipe, and with lines that curl would take for its own.
 lines="$(jq -cn '{status: "RECORDED", lines: [range(9000) | "url = /elsewhere"]} | tojson')"
-for output in closed unread ignored; do
+for output in closed closed-directly unread ignored; do
   answers "[[200,$lines]]"
   OUTPUT="$output" client classify
   expect_code 4 "a recorded answer that is $output"

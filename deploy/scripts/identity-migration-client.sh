@@ -1,6 +1,9 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Calls the identity migration routes of Control API as an administrator.
 # See --help, and docs/deploy/identity-migration.md for what to do with them.
+#
+# Not started through env: the one of Ubuntu 26.04 opens /dev/null in the place of a
+# closed standard output, and an answer that nobody can see would count as printed.
 #
 # This file is self-contained: it needs bash 3.2 or later, curl and jq, and can
 # be copied alone to whoever runs it.
