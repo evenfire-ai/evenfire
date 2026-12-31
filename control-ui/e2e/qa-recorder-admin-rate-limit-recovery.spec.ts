@@ -6,6 +6,7 @@ import {
   expect,
   test,
 } from '@playwright/test'
+import { adminLogin, sendWithPlaywright } from '../../tests/e2e/helpers/adminLogin'
 import { CONTROL_ROUTES } from '../app/constants/routes'
 import {
   CONTROL_API_URL,
@@ -346,10 +347,15 @@ async function withOwnedAgent(
     // The journey signs out and back in, so a failure between the two leaves the
     // browser session logged out. Cleanup authenticates on its own.
     if (resources.length > 0) {
-      const { status } = await directApi(page.request, 'POST', '/api/v1/admin/auth/login', {
-        ...adminCredentials(),
-      })
-      if (status !== 200) failures.push(new Error(`Cleanup login failed: HTTP ${status}`))
+      try {
+        await adminLogin({
+          baseUrl: CONTROL_API_URL,
+          ...adminCredentials(),
+          send: sendWithPlaywright(page.request),
+        })
+      } catch (error) {
+        failures.push(new Error(`Cleanup login failed: ${(error as Error).message}`))
+      }
     }
     for (const path of failures.length > 0 ? [] : resources) {
       try {

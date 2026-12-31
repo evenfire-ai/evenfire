@@ -8,9 +8,14 @@
  *
  * The test uses API calls only for fixture setup, cleanup, and business-signal
  * assertions. It does not grant or revoke workflow access through API shortcuts.
+ *
+ * Needs the kubectl context in KUBECONTEXT, for the cleanup in the database. The context and the
+ * two addresses have to be local ones: see tests/e2e/README.md, "Which systems a run may change".
  */
 import { type Page, expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { adminLogin, adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
+import { requireLocalAddress, requireSafeKubeContext } from '../../tests/e2e/helpers/safeTarget'
 
 const BASE_API = process.env.CONTROL_API_URL || 'http://localhost:8090'
 const BASE_UI = process.env.CONTROL_UI_URL || 'http://localhost:3000'
@@ -131,7 +136,7 @@ function runControlPostgresSql(sql: string): void {
 }
 
 async function api<T>(
-  token: string,
+  cookie: string,
   method: string,
   path: string,
   body?: unknown
@@ -139,7 +144,7 @@ async function api<T>(
   const response = await fetch(`${BASE_API}${path}`, {
     method,
     headers: {
-      Authorization: `Bearer ${token}`,
+      Cookie: cookie,
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -154,33 +159,27 @@ async function api<T>(
   return { status: response.status, data, text }
 }
 
-async function loginApiToken(): Promise<string> {
-  const response = await fetch(`${BASE_API}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+async function loginApiSession(): Promise<string> {
+  const { cookie } = await adminLogin({
+    baseUrl: BASE_API,
+    username: ADMIN_USER,
+    password: ADMIN_PASS,
   })
-  const text = await response.text()
-  if (!response.ok) {
-    throw new Error(`admin API login failed: HTTP ${response.status} ${text}`)
-  }
-  const data = JSON.parse(text) as { token?: string }
-  if (!data.token) throw new Error('admin API login returned no token')
-  return data.token
+  return cookie
 }
 
 async function loginControlUi(page: Page): Promise<void> {
   await page.goto(BASE_UI)
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible({ timeout: 15_000 })
   const inputs = page.locator('input')
-  await inputs.nth(0).fill(ADMIN_USER)
+  await inputs.nth(0).fill(await adminSignInNameOn(page, ADMIN_USER))
   await inputs.nth(1).fill(ADMIN_PASS)
   await page.getByRole('button', { name: 'Sign in' }).last().click()
   await expect(page.getByText('Workflow Recipes')).toBeVisible({ timeout: 20_000 })
 }
 
-async function requireUser(token: string): Promise<AdminUser> {
-  const result = await api<{ items?: AdminUser[] }>(token, 'GET', '/api/v1/admin/users')
+async function requireUser(cookie: string): Promise<AdminUser> {
+  const result = await api<{ items?: AdminUser[] }>(cookie, 'GET', '/api/v1/admin/users')
   expect(result.status, result.text).toBe(200)
   const user = result.data.items?.find(item => item.email) ?? result.data.items?.[0]
   if (!user?.id || !user.email) {
@@ -189,16 +188,16 @@ async function requireUser(token: string): Promise<AdminUser> {
   return user
 }
 
-async function createTeam(token: string, name: string): Promise<Team> {
-  const result = await api<Team>(token, 'POST', '/api/v1/admin/teams', { name })
+async function createTeam(cookie: string, name: string): Promise<Team> {
+  const result = await api<Team>(cookie, 'POST', '/api/v1/admin/teams', { name })
   expect([200, 201], result.text).toContain(result.status)
   expect(result.data.id, result.text).toMatch(/^[0-9a-f-]{36}$/i)
   expect(result.data.name).toBe(name)
   return result.data
 }
 
-async function createRecipe(token: string, name: string): Promise<void> {
-  const result = await api<WorkflowRecipeResource>(token, 'POST', '/api/v1/admin/recipes', {
+async function createRecipe(cookie: string, name: string): Promise<void> {
+  const result = await api<WorkflowRecipeResource>(cookie, 'POST', '/api/v1/admin/recipes', {
     metadata: { name, namespace: RECIPE_NS },
     spec: {
       agent: { provider: 'zai', model: 'glm-4.7' },
@@ -217,9 +216,9 @@ async function createRecipe(token: string, name: string): Promise<void> {
   expect(result.data.metadata?.name).toBe(name)
 }
 
-async function deleteRecipe(token: string, name: string): Promise<void> {
+async function deleteRecipe(cookie: string, name: string): Promise<void> {
   const result = await api<Record<string, unknown>>(
-    token,
+    cookie,
     'DELETE',
     `/api/v1/admin/recipes/${encodeURIComponent(name)}`
   )
@@ -228,8 +227,8 @@ async function deleteRecipe(token: string, name: string): Promise<void> {
   }
 }
 
-async function deleteTeam(token: string, teamId: string): Promise<ApiResult<DeleteResult>> {
-  return api<DeleteResult>(token, 'DELETE', `/api/v1/admin/teams/${encodeURIComponent(teamId)}`)
+async function deleteTeam(cookie: string, teamId: string): Promise<ApiResult<DeleteResult>> {
+  return api<DeleteResult>(cookie, 'DELETE', `/api/v1/admin/teams/${encodeURIComponent(teamId)}`)
 }
 
 function cleanupWorkflowAccessTeamRows(recipeName: string, teamId: string): void {
@@ -259,8 +258,12 @@ function cleanupWorkflowAccessTeamRows(recipeName: string, teamId: string): void
   `)
 }
 
-async function deleteFixtureTeam(token: string, recipeName: string, teamId: string): Promise<void> {
-  const first = await deleteTeam(token, teamId)
+async function deleteFixtureTeam(
+  cookie: string,
+  recipeName: string,
+  teamId: string
+): Promise<void> {
+  const first = await deleteTeam(cookie, teamId)
   if ([200, 404].includes(first.status)) return
 
   if (first.status !== 409 || first.data.error !== 'team_has_audit_history') {
@@ -270,15 +273,15 @@ async function deleteFixtureTeam(token: string, recipeName: string, teamId: stri
   // Product deletion must retain real audit history. This E2E owns the fixture
   // recipe/team ids, so cleanup removes only those test audit rows before retry.
   cleanupWorkflowAccessTeamRows(recipeName, teamId)
-  const second = await deleteTeam(token, teamId)
+  const second = await deleteTeam(cookie, teamId)
   if (![200, 404].includes(second.status)) {
     throw new Error(`team cleanup after audit cleanup failed: HTTP ${second.status} ${second.text}`)
   }
 }
 
-async function listUserGrantIds(token: string, recipeName: string): Promise<string[]> {
+async function listUserGrantIds(cookie: string, recipeName: string): Promise<string[]> {
   const result = await api<{ items?: AdminUser[] }>(
-    token,
+    cookie,
     'GET',
     `/api/v1/admin/workflows/${encodeURIComponent(RECIPE_NS)}/${encodeURIComponent(recipeName)}/grants`
   )
@@ -286,9 +289,9 @@ async function listUserGrantIds(token: string, recipeName: string): Promise<stri
   return (result.data.items ?? []).map(item => item.id)
 }
 
-async function listTeamGrantIds(token: string, recipeName: string): Promise<string[]> {
+async function listTeamGrantIds(cookie: string, recipeName: string): Promise<string[]> {
   const result = await api<{ items?: Team[] }>(
-    token,
+    cookie,
     'GET',
     `/api/v1/admin/workflows/${encodeURIComponent(RECIPE_NS)}/${encodeURIComponent(recipeName)}/team-grants`
   )
@@ -296,9 +299,9 @@ async function listTeamGrantIds(token: string, recipeName: string): Promise<stri
   return (result.data.items ?? []).map(item => item.id)
 }
 
-async function listApprovalTargetTeamIds(token: string, recipeName: string): Promise<string[]> {
+async function listApprovalTargetTeamIds(cookie: string, recipeName: string): Promise<string[]> {
   const result = await api<{ items?: Array<Team & { createdAt?: string }> }>(
-    token,
+    cookie,
     'GET',
     `/api/v1/admin/workflow-recipes/${encodeURIComponent(RECIPE_NS)}/${encodeURIComponent(recipeName)}/allowed-teams`
   )
@@ -330,20 +333,27 @@ async function openRecipeEditorFromList(page: Page, recipeName: string): Promise
   await expect(page.getByTestId('workflow-access-panel')).toBeVisible({ timeout: 20_000 })
 }
 
+// In a hook, not while the file loads: Playwright runs nothing at all when one file does not load.
+test.beforeAll(() => {
+  requireSafeKubeContext(kubectlContext())
+  requireLocalAddress('CONTROL_API_URL', BASE_API)
+  requireLocalAddress('CONTROL_UI_URL', BASE_UI)
+})
+
 test('Control UI operator manages workflow access contracts without implicit coupling', async ({
   page,
 }) => {
   test.setTimeout(180_000)
 
-  const token = await loginApiToken()
+  const cookie = await loginApiSession()
   const recipeName = uniqueName('e2e-access-ui')
-  const triggerTeam = await createTeam(token, `${recipeName}-trigger-team`)
-  const approvalTeam = await createTeam(token, `${recipeName}-approval-team`)
-  const user = await requireUser(token)
+  const triggerTeam = await createTeam(cookie, `${recipeName}-trigger-team`)
+  const approvalTeam = await createTeam(cookie, `${recipeName}-approval-team`)
+  const user = await requireUser(cookie)
 
   try {
-    await deleteRecipe(token, recipeName)
-    await createRecipe(token, recipeName)
+    await deleteRecipe(cookie, recipeName)
+    await createRecipe(cookie, recipeName)
     await loginControlUi(page)
     await openRecipeEditorFromList(page, recipeName)
 
@@ -361,7 +371,7 @@ test('Control UI operator manages workflow access contracts without implicit cou
         triggerUsers.getByRole('button', { name: `Revoke user trigger access: ${user.email}` })
       ).toBeVisible()
       await expect
-        .poll(() => listUserGrantIds(token, recipeName), {
+        .poll(() => listUserGrantIds(cookie, recipeName), {
           timeout: 20_000,
           message: 'user trigger grant must persist through admin API',
         })
@@ -380,7 +390,7 @@ test('Control UI operator manages workflow access contracts without implicit cou
         })
       ).toBeVisible()
       await expect
-        .poll(() => listTeamGrantIds(token, recipeName), {
+        .poll(() => listTeamGrantIds(cookie, recipeName), {
           timeout: 20_000,
           message: 'team trigger grant must persist through admin API',
         })
@@ -399,13 +409,13 @@ test('Control UI operator manages workflow access contracts without implicit cou
         })
       ).toBeVisible()
       await expect
-        .poll(() => listApprovalTargetTeamIds(token, recipeName), {
+        .poll(() => listApprovalTargetTeamIds(cookie, recipeName), {
           timeout: 20_000,
           message: 'approval target team must persist through admin API',
         })
         .toContain(approvalTeam.id)
       await expect
-        .poll(() => listTeamGrantIds(token, recipeName), {
+        .poll(() => listTeamGrantIds(cookie, recipeName), {
           timeout: 20_000,
           message: 'approval target team must not become a trigger team grant',
         })
@@ -443,7 +453,7 @@ test('Control UI operator manages workflow access contracts without implicit cou
         })
       ).not.toBeVisible()
       await expect
-        .poll(() => listTeamGrantIds(token, recipeName), {
+        .poll(() => listTeamGrantIds(cookie, recipeName), {
           timeout: 20_000,
           message: 'team trigger grant must be revoked through admin API',
         })
@@ -460,7 +470,7 @@ test('Control UI operator manages workflow access contracts without implicit cou
         })
       ).not.toBeVisible()
       await expect
-        .poll(() => listApprovalTargetTeamIds(token, recipeName), {
+        .poll(() => listApprovalTargetTeamIds(cookie, recipeName), {
           timeout: 20_000,
           message: 'approval target team must be revoked through admin API',
         })
@@ -468,13 +478,13 @@ test('Control UI operator manages workflow access contracts without implicit cou
     })
   } finally {
     const cleanupErrors: string[] = []
-    await deleteRecipe(token, recipeName).catch(error =>
+    await deleteRecipe(cookie, recipeName).catch(error =>
       cleanupErrors.push(`recipe: ${errorMessage(error)}`)
     )
-    await deleteFixtureTeam(token, recipeName, triggerTeam.id).catch(error =>
+    await deleteFixtureTeam(cookie, recipeName, triggerTeam.id).catch(error =>
       cleanupErrors.push(`trigger team: ${errorMessage(error)}`)
     )
-    await deleteFixtureTeam(token, recipeName, approvalTeam.id).catch(error =>
+    await deleteFixtureTeam(cookie, recipeName, approvalTeam.id).catch(error =>
       cleanupErrors.push(`approval team: ${errorMessage(error)}`)
     )
     if (cleanupErrors.length > 0) {

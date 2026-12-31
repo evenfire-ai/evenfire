@@ -224,7 +224,7 @@ test.describe('optional QA recorder: Control UI SharedFileSystem folders', () =>
       url => url.pathname === '/' && url.searchParams.get('next') === '/agent-files/new'
     )
     await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible()
-    await expect(page.getByLabel('Username or email')).toBeVisible()
+    await expect(page.locator('#cu-login-user')).toBeVisible()
     await expect(
       page.getByRole('heading', {
         name: 'Create SharedFileSystem',

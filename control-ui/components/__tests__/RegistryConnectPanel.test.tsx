@@ -344,6 +344,23 @@ describe('RegistryConnectPanel', () => {
     expect(await screen.findByText(matcher)).toBeInTheDocument()
   })
 
+  // The registry keeps the name of an organization when its installation disconnects.
+  it('says what to do about a taken name to somebody who connects again', async () => {
+    vi.mocked(api.getRegistryConnection).mockResolvedValue({ state: 'disconnected' })
+    vi.mocked(api.requestRegistryConnection).mockRejectedValue(
+      Object.assign(new Error('x'), { code: 'org_name_taken' })
+    )
+    render(<RegistryConnectPanel />)
+    await userEvent.type(await screen.findByLabelText(/organization/i), 'acme')
+    await userEvent.type(screen.getByLabelText(/email/i), 'a@x.io')
+    await userEvent.click(screen.getByRole('button', { name: /request registration/i }))
+    const message = await screen.findByText(/already taken/i)
+    expect(message).toHaveTextContent(/if you used it before/i)
+    expect(message).toHaveTextContent(/choose a different name/i)
+    expect(message).toHaveTextContent(/ask the people who run the registry/i)
+    expect(message).toHaveTextContent(/5 per day/i)
+  })
+
   // control-api now sends a non-empty deployment_info, so these become reachable.
   // They share the generic fallback copy — the bar here is just "doesn't crash or
   // render blank".

@@ -28,6 +28,7 @@
 //   CONTROL_UI_URL=http://127.0.0.1:<port> \
 //   CONTROL_API_URL=http://127.0.0.1:<port> \
 //     npm run e2e:gfs-drag-and-drop
+// With unified accounts ADMIN_EMAIL=<address> takes the place of E2E_ADMIN_USER.
 //
 // Exit codes: 0 = every requested journey ran and passed. 1 = the gate
 // refused to run, or the journey result was not a clean pass.
@@ -142,8 +143,11 @@ export function collectGateProblems(env) {
     )
   }
 
-  if (!firstConfiguredValue(env, ADMIN_USER_KEYS)) {
-    problems.push(`No admin username configured. Set one of: ${ADMIN_USER_KEYS.join(', ')}.`)
+  // Which of the two signs in, the journeys ask control-api.
+  if (!firstConfiguredValue(env, [...ADMIN_USER_KEYS, 'ADMIN_EMAIL'])) {
+    problems.push(
+      `No admin username configured. Set one of: ${ADMIN_USER_KEYS.join(', ')}; or ADMIN_EMAIL with unified accounts.`
+    )
   }
 
   if (!firstConfiguredValue(env, ADMIN_PASSWORD_KEYS)) {

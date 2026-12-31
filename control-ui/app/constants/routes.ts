@@ -26,6 +26,8 @@ export function isControlRouteSection(pathname: string, basePath: string): boole
 export const CONTROL_ROUTES = {
   login: '/',
   loginWith: (query?: ControlRouteQuery) => withQuery('/', query),
+  /** Starts the sign-in through the identity provider. Takes a form that is posted. */
+  oidcSignInStart: '/api/oidc/start',
   agents: {
     root: '/agents',
     new: '/agents/new',
@@ -185,6 +187,8 @@ export const CONTROL_ROUTES = {
     setupComplete: (query?: ControlRouteQuery) =>
       withQuery('/admin-invitations/setup-complete', query),
   },
+  /** Where the link in the mail to somebody who became an administrator leads. */
+  controlAdminOnboarding: '/control-admin-onboarding/sign-in',
   adminPasswordResets: {
     detail: (token: string, query?: ControlRouteQuery) =>
       withQuery(`/admin-password-resets/${segment(token)}`, query),

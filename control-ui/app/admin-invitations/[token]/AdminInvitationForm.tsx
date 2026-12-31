@@ -5,9 +5,11 @@ import { useRouter } from 'next/navigation'
 import { IconInfoCircle } from '@components/icons'
 import { CheckboxField } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { FORM_CHANGED } from '@lib/administratorInvitationErrors'
 import { completeControlAdminInvitation } from '@lib/api'
 import { invitationFieldName, invitationRefusal } from '@lib/controlAdminInvitationErrors'
 import type { InvitationFieldName } from '@lib/controlAdminInvitationErrors.types'
+import { saysIdentityCapabilitiesChanged } from '@lib/identityCapabilities'
 import { deriveUsernameFromEmail } from '@lib/string'
 
 type DesktopAccessTeam = {
@@ -137,7 +139,10 @@ export function AdminInvitationForm({
       const searchParams = new URLSearchParams({ login: response.login.username })
       router.push(CONTROL_ROUTES.adminInvitations.setupComplete(Object.fromEntries(searchParams)))
     } catch (submitError) {
-      setSubmitError(submitError)
+      // The page then shows the form of the accounts that there are now.
+      if (saysIdentityCapabilitiesChanged(submitError)) {
+        router.push(CONTROL_ROUTES.adminInvitations.detail(token, { error: FORM_CHANGED }))
+      } else setSubmitError(submitError)
     } finally {
       setSaving(false)
     }

@@ -14,10 +14,16 @@
  * Prerequisites:
  *   - target Kubernetes context in KUBECONTEXT/CONTEXT
  *   - port-forward: control-ui via CONTROL_UI_URL, control-api via CONTROL_API_URL
- *   - Admin credentials: admin / changeme123!
+ *   - Admin credentials: admin / changeme123! (with unified accounts ADMIN_EMAIL instead of admin)
  */
 import { expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import {
+  ADMIN_SESSION_COOKIE,
+  adminLogin,
+  adminSignInNameOn,
+} from '../../tests/e2e/helpers/adminLogin'
+import { requireLocalAddress, requireSafeKubeContext } from '../../tests/e2e/helpers/safeTarget'
 
 const RECIPE_NAME = 'e2e-artifact-flow'
 function requiredUrlEnv(...names: string[]): string {
@@ -41,11 +47,9 @@ const BASE_UI = requiredUrlEnv('CONTROL_UI_URL', 'CONTROL_UI_BASE_URL')
 const RECIPE_NAMESPACE = 'sandbox-recipes'
 const DEDICATED_OUTPUT_PVC = `${RECIPE_NAME}-workflow-output`
 const DEDICATED_OUTPUT_SUBPATH = `workflow-output/${RECIPE_NAME}`
-const KUBE_CONTEXT = requiredTextEnv('KUBECONTEXT', 'CONTEXT')
-const ALLOWED_KUBE_CONTEXTS = (process.env.E2E_ALLOWED_CONTEXTS ?? KUBE_CONTEXT)
-  .split(',')
-  .map(context => context.trim())
-  .filter(Boolean)
+const KUBE_CONTEXT = requireSafeKubeContext(requiredTextEnv('KUBECONTEXT', 'CONTEXT'))
+requireLocalAddress('CONTROL_API_URL', BASE_API)
+requireLocalAddress('CONTROL_UI_URL', BASE_UI)
 
 const RECIPE_SPEC = {
   apiVersion: 'clerum.io/v1alpha1',
@@ -111,38 +115,11 @@ type WorkflowRunDto = {
 type WorkflowRunListDto = {
   items?: WorkflowRunDto[]
 }
-type AdminLoginResponse = {
-  token?: string
-}
 type KubePodList = {
   items?: KubePod[]
 }
 
-let kubeContextChecked = false
-
-function kubeContextMatches(pattern: string, context: string): boolean {
-  if (pattern === context) return true
-  if (!pattern.includes('*')) return false
-  const escaped = pattern
-    .split('*')
-    .map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('.*')
-  return new RegExp(`^${escaped}$`).test(context)
-}
-
-function requireSafeKubeContext() {
-  if (kubeContextChecked) return
-  if (!ALLOWED_KUBE_CONTEXTS.some(pattern => kubeContextMatches(pattern, KUBE_CONTEXT))) {
-    throw new Error(
-      `Refusing to run Control UI artifact E2E against context "${KUBE_CONTEXT}". ` +
-        `Allowed contexts: ${ALLOWED_KUBE_CONTEXTS.join(', ')}.`
-    )
-  }
-  kubeContextChecked = true
-}
-
 function kubectl(args: string[]): string {
-  requireSafeKubeContext()
   return execFileSync('kubectl', ['--context', KUBE_CONTEXT, ...args], {
     encoding: 'utf8',
     timeout: 30_000,
@@ -240,17 +217,17 @@ async function expectDedicatedOutputRuntime(childName: string, runId: string) {
   )
 }
 
-async function apiDelete(token: string, path: string): Promise<number> {
+async function apiDelete(cookie: string, path: string): Promise<number> {
   const resp = await fetch(`${BASE_API}${path}`, {
     method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Cookie: cookie },
   })
   return resp.status
 }
 
-async function apiGetJson<T>(token: string, path: string): Promise<T> {
+async function apiGetJson<T>(cookie: string, path: string): Promise<T> {
   const resp = await fetch(`${BASE_API}${path}`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Cookie: cookie },
   })
   if (!resp.ok) {
     const body = await resp.text().catch(() => '')
@@ -260,7 +237,7 @@ async function apiGetJson<T>(token: string, path: string): Promise<T> {
 }
 
 async function waitForArtifactStatus(
-  token: string,
+  cookie: string,
   runId: string,
   artifactName: string,
   expectedStatus: number
@@ -269,7 +246,7 @@ async function waitForArtifactStatus(
     .poll(
       async () => {
         const resp = await fetch(`${BASE_API}${runArtifactDownloadPath(runId, artifactName)}`, {
-          headers: { Authorization: `Bearer ${token}` },
+          headers: { Cookie: cookie },
         })
         return resp.status
       },
@@ -286,7 +263,7 @@ async function login(page: import('@playwright/test').Page): Promise<string> {
   await page.goto(BASE_UI)
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible({ timeout: 10_000 })
   const inputs = page.locator('input')
-  await inputs.nth(0).fill('admin')
+  await inputs.nth(0).fill(await adminSignInNameOn(page, 'admin'))
   await inputs.nth(1).fill('changeme123!')
   const loginResponsePromise = page.waitForResponse(
     resp => resp.url().includes('/api/v1/admin/auth/login') && resp.request().method() === 'POST',
@@ -295,12 +272,12 @@ async function login(page: import('@playwright/test').Page): Promise<string> {
   await page.getByRole('button', { name: 'Sign in' }).click()
   const loginResponse = await loginResponsePromise
   expect(loginResponse.status()).toBeLessThan(300)
-  const loginBody = (await loginResponse.json()) as AdminLoginResponse
-  expect(loginBody.token, 'admin login should return a token').toBeTruthy()
+  const session = (await page.context().cookies()).find(({ name }) => name === ADMIN_SESSION_COOKIE)
+  expect(session?.value, 'admin login should set the session cookie').toBeTruthy()
   await expect(page.getByRole('button', { name: 'Workflow Recipes' })).toBeVisible({
     timeout: 15_000,
   })
-  return loginBody.token!
+  return `${ADMIN_SESSION_COOKIE}=${session!.value}`
 }
 
 async function gotoWorkflowRecipes(page: import('@playwright/test').Page) {
@@ -310,10 +287,10 @@ async function gotoWorkflowRecipes(page: import('@playwright/test').Page) {
   })
 }
 
-async function cleanupRecipe(token: string) {
+async function cleanupRecipe(cookie: string) {
   // Best-effort cleanup — ignore errors
   try {
-    await apiDelete(token, `/api/v1/admin/recipes/${RECIPE_NAME}`)
+    await apiDelete(cookie, `/api/v1/admin/recipes/${RECIPE_NAME}`)
   } catch {
     /* ok */
   }
@@ -360,9 +337,9 @@ async function deployRecipeViaUI(page: import('@playwright/test').Page) {
   })
 }
 
-async function listRunIds(token: string): Promise<string[]> {
+async function listRunIds(cookie: string): Promise<string[]> {
   const data = await apiGetJson<WorkflowRunListDto>(
-    token,
+    cookie,
     `/api/v1/admin/workflows/${RECIPE_NAMESPACE}/${RECIPE_NAME}/runs?limit=20`
   )
   return (data.items ?? []).map(item => item.id)
@@ -370,9 +347,9 @@ async function listRunIds(token: string): Promise<string[]> {
 
 async function triggerWorkflowRunViaUI(
   page: import('@playwright/test').Page,
-  token: string
+  cookie: string
 ): Promise<string> {
-  const previousRunIds = await listRunIds(token)
+  const previousRunIds = await listRunIds(cookie)
 
   await page.getByRole('link', { name: `Open ${RECIPE_NAME}` }).click()
   await expect(page.getByRole('heading', { name: RECIPE_NAME })).toBeVisible({ timeout: 30_000 })
@@ -390,7 +367,7 @@ async function triggerWorkflowRunViaUI(
   await expect
     .poll(
       async () => {
-        const runIds = await listRunIds(token)
+        const runIds = await listRunIds(cookie)
         runId = runIds.find(id => !previousRunIds.includes(id)) ?? ''
         return runId || null
       },
@@ -414,14 +391,14 @@ async function openRunStatusView(page: import('@playwright/test').Page, runId: s
 }
 
 async function waitForRunExecutionRef(
-  token: string,
+  cookie: string,
   runId: string
 ): Promise<{ namespace: string; name: string }> {
   await expect
     .poll(
       async () => {
         const data = await apiGetJson<WorkflowRunListDto>(
-          token,
+          cookie,
           `/api/v1/admin/workflows/${RECIPE_NAMESPACE}/${RECIPE_NAME}/runs?limit=10`
         )
         const run = data.items?.find(item => item.id === runId)
@@ -436,7 +413,7 @@ async function waitForRunExecutionRef(
     .not.toBeNull()
 
   const data = await apiGetJson<WorkflowRunListDto>(
-    token,
+    cookie,
     `/api/v1/admin/workflows/${RECIPE_NAMESPACE}/${RECIPE_NAME}/runs?limit=10`
   )
   const run = data.items?.find(item => item.id === runId)
@@ -444,7 +421,7 @@ async function waitForRunExecutionRef(
   return run!.executionRef!
 }
 
-async function waitForWorkflowCompletion(token: string, runId: string): Promise<void> {
+async function waitForWorkflowCompletion(cookie: string, runId: string): Promise<void> {
   // Poll the canonical run list so artifact checks are tied to the run that
   // actually produced them, not to a recipe-scoped legacy status snapshot.
   const maxWait = 360_000 // 6 min — GKE image pull + LLM latency
@@ -453,7 +430,7 @@ async function waitForWorkflowCompletion(token: string, runId: string): Promise<
   while (Date.now() - start < maxWait) {
     try {
       const data = await apiGetJson<WorkflowRunListDto>(
-        token,
+        cookie,
         `/api/v1/admin/workflows/${RECIPE_NAMESPACE}/${RECIPE_NAME}/runs?limit=5`
       )
       const run = data.items?.find(item => item.id === runId)
@@ -482,21 +459,21 @@ test.describe('Artifact Full Flow E2E', () => {
   let artifactRunId = ''
 
   test('1. cleanup + deploy workflow + wait for PDF generation', async ({ page }) => {
-    const token = await login(page)
-    await cleanupRecipe(token)
+    const cookie = await login(page)
+    await cleanupRecipe(cookie)
 
     await deployRecipeViaUI(page)
     await expectDedicatedOutputPvc()
-    artifactRunId = await triggerWorkflowRunViaUI(page, token)
-    const child = await waitForRunExecutionRef(token, artifactRunId)
+    artifactRunId = await triggerWorkflowRunViaUI(page, cookie)
+    const child = await waitForRunExecutionRef(cookie, artifactRunId)
     await expectDedicatedOutputRuntime(child.name, artifactRunId)
-    await waitForWorkflowCompletion(token, artifactRunId)
+    await waitForWorkflowCompletion(cookie, artifactRunId)
     await openRunStatusView(page, artifactRunId)
 
     // Verify artifact exists via API
     const resp = await fetch(
       `${BASE_API}${runArtifactDownloadPath(artifactRunId, 'e2e-test-report.pdf')}`,
-      { headers: { Authorization: `Bearer ${token}` } }
+      { headers: { Cookie: cookie } }
     )
     expect(resp.status).toBe(200)
     expect(resp.headers.get('content-type')).toContain('pdf')
@@ -520,7 +497,7 @@ test.describe('Artifact Full Flow E2E', () => {
   })
 
   test('3. delete single artifact via X button', async ({ page }) => {
-    const token = await login(page)
+    const cookie = await login(page)
     await openRunStatusView(page, artifactRunId)
 
     await expect(page.locator('text=Output Artifacts')).toBeVisible({ timeout: 30_000 })
@@ -540,7 +517,7 @@ test.describe('Artifact Full Flow E2E', () => {
     const deleteResponse = await deleteRequestPromise
     expect(deleteResponse.status()).toBeLessThan(300)
 
-    await waitForArtifactStatus(token, artifactRunId, 'e2e-test-report.pdf', 404)
+    await waitForArtifactStatus(cookie, artifactRunId, 'e2e-test-report.pdf', 404)
 
     console.log('  [PASS] Per-file delete works, API confirms 404')
   })
@@ -559,26 +536,26 @@ test.describe('Artifact Full Flow E2E', () => {
   })
 
   test('5. re-deploy + bulk delete via Clear All', async ({ page }) => {
-    const token = await login(page)
+    const cookie = await login(page)
 
     // Delete old recipe via API
-    await cleanupRecipe(token)
+    await cleanupRecipe(cookie)
 
     // Navigate fresh to clear any overlay
     await gotoWorkflowRecipes(page)
 
     await deployRecipeViaUI(page)
-    artifactRunId = await triggerWorkflowRunViaUI(page, token)
-    const child = await waitForRunExecutionRef(token, artifactRunId)
+    artifactRunId = await triggerWorkflowRunViaUI(page, cookie)
+    const child = await waitForRunExecutionRef(cookie, artifactRunId)
     await expectDedicatedOutputRuntime(child.name, artifactRunId)
 
     // Wait for workflow to complete via API polling.
-    await waitForWorkflowCompletion(token, artifactRunId)
+    await waitForWorkflowCompletion(cookie, artifactRunId)
 
     // Verify artifact exists first
     const checkResp = await fetch(
       `${BASE_API}${runArtifactDownloadPath(artifactRunId, 'e2e-test-report.pdf')}`,
-      { headers: { Authorization: `Bearer ${token}` } }
+      { headers: { Cookie: cookie } }
     )
     expect(checkResp.status).toBe(200)
 
@@ -596,20 +573,19 @@ test.describe('Artifact Full Flow E2E', () => {
     await expect(confirmBtn).toBeVisible({ timeout: 5_000 })
     await confirmBtn.click()
 
-    await waitForArtifactStatus(token, artifactRunId, 'e2e-test-report.pdf', 404)
+    await waitForArtifactStatus(cookie, artifactRunId, 'e2e-test-report.pdf', 404)
 
     console.log('  [PASS] Bulk delete via Clear All works')
   })
 
   test.afterAll(async () => {
     try {
-      const resp = await fetch(`${BASE_API}/api/v1/admin/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: 'admin', password: 'changeme123!' }),
+      const { cookie } = await adminLogin({
+        baseUrl: BASE_API,
+        username: 'admin',
+        password: 'changeme123!',
       })
-      const data = (await resp.json()) as { token: string }
-      await apiDelete(data.token, `/api/v1/admin/recipes/${RECIPE_NAME}`)
+      await apiDelete(cookie, `/api/v1/admin/recipes/${RECIPE_NAME}`)
       await waitForWorkflowPodsGone()
       kubectl([
         'delete',

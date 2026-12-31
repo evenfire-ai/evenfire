@@ -9,6 +9,7 @@ import { getGovernedAdministrativeEventDetail } from '@lib/governedTrace'
 import type { GovernedAdministrativeEventDetail } from '@lib/governedTrace'
 import { ReleasedTraceFacts } from '../ReleasedTraceFacts'
 import { displayTraceValue as display, formatTraceLabel, formatTraceTimestamp } from '../formatters'
+import { formatPrincipalKind, isAdministratorKind, isMemberKind } from '../principals'
 import type { AdministrativeEventDetailProps } from './types'
 
 function HumanIdentity({
@@ -18,7 +19,13 @@ function HumanIdentity({
   emptyLabel: string
   identity: GovernedAdministrativeEventDetail['operatorHuman']
 }) {
-  const label = identity.displayName || identity.subject || emptyLabel
+  // Whoever ran a command in the deployment has no account, but was no system either.
+  const label =
+    identity.displayName ||
+    identity.subject ||
+    (identity.principalKind === 'system' || identity.principalKind === 'unresolved'
+      ? emptyLabel
+      : formatPrincipalKind(identity.principalKind))
   const statusLabel =
     identity.status === 'verified'
       ? 'Verified at ingestion'
@@ -29,17 +36,9 @@ function HumanIdentity({
           : identity.status === 'system'
             ? 'System initiated'
             : 'No authoritative identity recorded'
-  const principalLabel =
-    identity.principalKind === 'control_admin'
-      ? 'Control UI administrator'
-      : identity.principalKind === 'platform_user'
-        ? 'Platform user'
-        : identity.principalKind === 'system'
-          ? 'System principal'
-          : 'Unresolved principal'
   return (
     <span className="cu-trace-identity-value">
-      {identity.principalKind === 'platform_user' && identity.userId ? (
+      {isMemberKind(identity.principalKind) && identity.userId ? (
         <Link className="cu-trace-link" href={CONTROL_ROUTES.usersAndTeams.user(identity.userId)}>
           {display(label)}
         </Link>
@@ -47,7 +46,7 @@ function HumanIdentity({
         display(label)
       )}
       <span>Status: {statusLabel}</span>
-      <span>Principal: {principalLabel}</span>
+      <span>Principal: {formatPrincipalKind(identity.principalKind)}</span>
       {identity.subject && identity.subject !== label ? (
         <span>Subject: {identity.subject}</span>
       ) : null}
@@ -93,7 +92,7 @@ export function AdministrativeEventDetail({ eventId }: AdministrativeEventDetail
 
   const localControlUiAction =
     detail?.evidenceProducer.sourceKind === 'control_api_local' &&
-    detail.operatorHuman.principalKind === 'control_admin'
+    isAdministratorKind(detail.operatorHuman.principalKind)
   const targetClass =
     typeof detail?.safeFields.resource_class === 'string' ? detail.safeFields.resource_class : null
   const permissionStatus =

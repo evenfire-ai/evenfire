@@ -15,6 +15,7 @@ import { RowActionsMenu } from '@components/RowActionsMenu'
 import { useToast } from '@components/Toast'
 import { IconAlertTriangle } from '@components/icons'
 import { CONTROL_ROUTES } from '@constants/routes'
+import { describeOldAccountError } from '@lib/administratorErrors'
 import {
   type ControlAdminInvitationItem,
   type ControlAdminListItem,
@@ -24,6 +25,7 @@ import {
   reactivateControlAdminGfsOperatorLink,
   revokeControlAdminGfsOperatorLink,
 } from '@lib/api'
+import { saysIdentityCapabilitiesChanged } from '@lib/identityCapabilities'
 import type { ControlAdminsPanelProps } from './types'
 
 function formatDate(value: string | null | undefined): string {
@@ -49,6 +51,7 @@ export function ControlAdminsPanel({
   searchInput = '',
   refreshKey = 0,
   onLoadingChange,
+  onModeChanged,
 }: ControlAdminsPanelProps) {
   const router = useRouter()
   const { authState } = useAuth()
@@ -225,7 +228,8 @@ export function ControlAdminsPanel({
       setAdmins(current => current.filter(item => item.id !== admin.id))
       showToast('Admin deleted.', { tone: 'success' })
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : 'Failed to delete admin')
+      if (saysIdentityCapabilitiesChanged(deleteError)) onModeChanged?.()
+      setError(describeOldAccountError(deleteError, 'Failed to delete admin'))
     } finally {
       setDeletingAdminId(null)
     }

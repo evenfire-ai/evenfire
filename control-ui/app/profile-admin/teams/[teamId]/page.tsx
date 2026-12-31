@@ -23,6 +23,7 @@ import {
   effectiveAgentNamesForAccess,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
+import { useAdministratorIds } from '@lib/hooks/useAdministratorIds'
 import { describeRetiredMemberInvitationError } from '@lib/invitationError'
 import { InviteMemberDialog } from '../../../../components/InviteMemberDialog'
 import { IconUsers } from '../../../../components/Sidebar/icons'
@@ -146,6 +147,7 @@ export default function TeamDetailsPage() {
   const teamId = decodeURIComponent(params.teamId || '')
   const isNew = teamId === 'new'
   const { confirm, confirmDialog } = useConfirmDialog()
+  const administratorIds = useAdministratorIds()
 
   const [activeTab, setActiveTab] = useState<TeamTab>(() => parseTeamTab(params.tab))
   const [busy, setBusy] = useState(false)
@@ -361,9 +363,10 @@ export default function TeamDetailsPage() {
     if (isNew || selectedUserIdsToAdd.length === 0) return
     setAddingMember(true)
     setAddMemberError('')
+    const roleOf = (userId: string) => (administratorIds.has(userId) ? 'member' : selectedRoleToAdd)
     try {
       await Promise.all(
-        selectedUserIdsToAdd.map(userId => addAdminTeamMember(teamId, userId, selectedRoleToAdd))
+        selectedUserIdsToAdd.map(userId => addAdminTeamMember(teamId, userId, roleOf(userId)))
       )
       await loadTeamData(teamId)
       const addedUserIds = selectedUserIdsToAdd
@@ -372,8 +375,10 @@ export default function TeamDetailsPage() {
       setShowAddMember(false)
       showToast(
         addedUserIds.length === 1
-          ? `${addedUser?.displayName || addedUser?.name || addedUserIds[0]} added to team as ${formatTeamRole(selectedRoleToAdd)}.`
-          : `${addedUserIds.length} members added to team as ${formatTeamRole(selectedRoleToAdd)}.`,
+          ? `${addedUser?.displayName || addedUser?.name || addedUserIds[0]} added to team as ${formatTeamRole(roleOf(addedUserIds[0]))}.`
+          : addedUserIds.every(userId => roleOf(userId) === selectedRoleToAdd)
+            ? `${addedUserIds.length} members added to team as ${formatTeamRole(selectedRoleToAdd)}.`
+            : `${addedUserIds.length} members added to team.`,
         { tone: 'success' }
       )
     } catch (e) {
@@ -896,6 +901,7 @@ export default function TeamDetailsPage() {
                           <tbody>
                             {members.map(member => {
                               const permissions = permissionsForTeamRole(member.role)
+                              const administers = administratorIds.has(member.id)
                               return (
                                 <tr key={member.id}>
                                   <td>
@@ -915,37 +921,49 @@ export default function TeamDetailsPage() {
                                       {formatTeamRole(member.role)}
                                     </span>
                                   </td>
-                                  <td className="cu-permission-cell">
-                                    <input
-                                      type="checkbox"
-                                      checked={permissions.canInviteMembers}
-                                      readOnly
-                                      disabled
-                                      aria-label={`${member.email} can invite members`}
-                                    />
-                                  </td>
-                                  <td className="cu-permission-cell">
-                                    <input
-                                      type="checkbox"
-                                      checked={permissions.canDeleteMembers}
-                                      readOnly
-                                      disabled
-                                      aria-label={`${member.email} can delete members`}
-                                    />
-                                  </td>
+                                  {administers ? (
+                                    <td className="cu-permission-cell" colSpan={2}>
+                                      Administrator
+                                    </td>
+                                  ) : (
+                                    <>
+                                      <td className="cu-permission-cell">
+                                        <input
+                                          type="checkbox"
+                                          checked={permissions.canInviteMembers}
+                                          readOnly
+                                          disabled
+                                          aria-label={`${member.email} can invite members`}
+                                        />
+                                      </td>
+                                      <td className="cu-permission-cell">
+                                        <input
+                                          type="checkbox"
+                                          checked={permissions.canDeleteMembers}
+                                          readOnly
+                                          disabled
+                                          aria-label={`${member.email} can delete members`}
+                                        />
+                                      </td>
+                                    </>
+                                  )}
                                   <td>
                                     <RowActionMenu
                                       ariaLabel={`Actions for ${member.email}`}
                                       actions={[
-                                        {
-                                          key: 'edit-role',
-                                          label: 'Edit role',
-                                          disabled: busy,
-                                          onSelect: () => {
-                                            setRoleEditMember(member)
-                                            setRoleEditDraft(member.role)
-                                          },
-                                        },
+                                        ...(administers
+                                          ? []
+                                          : [
+                                              {
+                                                key: 'edit-role',
+                                                label: 'Edit role',
+                                                disabled: busy,
+                                                onSelect: () => {
+                                                  setRoleEditMember(member)
+                                                  setRoleEditDraft(member.role)
+                                                },
+                                              },
+                                            ]),
                                         {
                                           key: 'remove',
                                           label: 'Remove member',
@@ -1199,19 +1217,28 @@ export default function TeamDetailsPage() {
                 disabled={addingMember}
               />
             </div>
-            <div className="cu-field">
-              <label htmlFor="team-member-role">Role</label>
-              <select
-                id="team-member-role"
-                value={selectedRoleToAdd}
-                onChange={e => setSelectedRoleToAdd(e.target.value as Role)}
-                disabled={addingMember}
-              >
-                <option value="member">Participant</option>
-                <option value="inviter">Inviter</option>
-                <option value="admin">Leader</option>
-              </select>
-            </div>
+            {selectedUserIdsToAdd.some(userId => administratorIds.has(userId)) ? (
+              <p className="cu-muted-note--compact">
+                Administrators manage every team whatever their role, so they are added without one
+                to choose.
+              </p>
+            ) : null}
+            {selectedUserIdsToAdd.length > 0 &&
+            selectedUserIdsToAdd.every(userId => administratorIds.has(userId)) ? null : (
+              <div className="cu-field">
+                <label htmlFor="team-member-role">Role</label>
+                <select
+                  id="team-member-role"
+                  value={selectedRoleToAdd}
+                  onChange={e => setSelectedRoleToAdd(e.target.value as Role)}
+                  disabled={addingMember}
+                >
+                  <option value="member">Participant</option>
+                  <option value="inviter">Inviter</option>
+                  <option value="admin">Leader</option>
+                </select>
+              </div>
+            )}
           </>
         ) : (
           <InviteMemberDialog

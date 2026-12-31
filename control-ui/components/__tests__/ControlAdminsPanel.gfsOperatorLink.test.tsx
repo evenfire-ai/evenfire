@@ -204,6 +204,37 @@ describe('ControlAdminsPanel GFS operator link lifecycle', () => {
     expect(deleteControlAdmin).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['unified_accounts', /^Nothing was changed\..*work differently since this page was loaded/, 1],
+    ['internal', /^409 Conflict - internal$/, 0],
+  ])('says why an admin was not deleted: %s', async (code, text, modeRead) => {
+    vi.mocked(getControlAdmins).mockResolvedValueOnce({
+      admins: [
+        {
+          id: 'admin-2',
+          username: 'other',
+          email: 'other@example.com',
+          memberId: null,
+          status: 'active',
+          lastLoginAt: null,
+          createdAt: '2026-08-10T11:00:00.000Z',
+        },
+      ],
+      invitations: [],
+    })
+    vi.mocked(deleteControlAdmin).mockRejectedValueOnce(
+      Object.assign(new Error(`409 Conflict - ${code}`), { status: 409, code })
+    )
+    const onModeChanged = vi.fn()
+    render(<ControlAdminsPanel onModeChanged={onModeChanged} />)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Actions for other (other@example.com)' })
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: /Delete admin/ }))
+    expect(await screen.findByText(text)).toBeInTheDocument()
+    expect(onModeChanged).toHaveBeenCalledTimes(modeRead)
+  })
+
   it('creates a member from an admin without a matching member', async () => {
     vi.mocked(getControlAdmins).mockResolvedValueOnce({
       admins: [

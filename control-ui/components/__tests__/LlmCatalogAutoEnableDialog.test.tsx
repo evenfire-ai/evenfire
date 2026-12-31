@@ -114,6 +114,24 @@ describe('LlmCatalogAutoEnableDialog', () => {
     expect(custom).toHaveTextContent(changedBy(groqCustomOn))
   })
 
+  // withEditorNames in control-api/src/routes/admin/llmProviderCatalogPolicy.ts.
+  it.each([
+    ['canonical_admin:user-1', 'Ada', 'Ada (administrator)'],
+    ['canonical_admin:user-1', null, 'user-1 (administrator)'],
+    ['admin-1', 'root', 'root (earlier admin account)'],
+    ['somebody', null, 'somebody'],
+  ])('names who changed a policy: %s, %s', async (updated_by, updated_by_name, text) => {
+    vi.mocked(api.getLlmProviderCatalogPolicies).mockResolvedValue([
+      { ...groqCustomOn, updated_by, updated_by_name },
+    ])
+    render(<LlmCatalogAutoEnableDialog open onDismiss={vi.fn()} />)
+    await waitFor(() => expect(checkbox('Groq')).toBeInTheDocument())
+    expect(rowOf('Groq')).toHaveTextContent(
+      `${text} · ${new Date(groqCustomOn.updated_at as string).toLocaleString()}`
+    )
+    expect(rowOf('Groq')).not.toHaveTextContent('canonical_admin')
+  })
+
   it('PUTs the flipped value and shows the state the server confirmed', async () => {
     vi.mocked(api.getLlmProviderCatalogPolicies).mockResolvedValue([
       catalogPolicyCase('groq.default'),

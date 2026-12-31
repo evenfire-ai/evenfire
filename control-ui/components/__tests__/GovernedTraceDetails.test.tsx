@@ -4,6 +4,7 @@ import {
   getGovernedAdministrativeEventDetail,
   getGovernedInfrastructureEventDetail,
 } from '@lib/governedTrace'
+import type { GovernedAdministrativeEventDetail } from '@lib/governedTrace'
 import { AdministrativeEventDetail } from '../GovernedTraceSurface/AdministrativeEventDetail'
 import { InfrastructureEventDetail } from '../GovernedTraceSurface/InfrastructureEventDetail'
 
@@ -19,6 +20,77 @@ afterEach(() => {
   cleanup()
   vi.clearAllMocks()
 })
+
+const LOCAL_ADMIN_EVENT = {
+  eventId: 'admin-event-2',
+  occurredAt: '2026-07-14T11:00:00.000Z',
+  ingestedAt: '2026-07-14T11:00:01.000Z',
+  action: 'permission_grant',
+  outcome: 'committed',
+  operatorHuman: {
+    status: 'verified',
+    principalKind: 'control_admin',
+    principalId: 'admin-1',
+    subject: 'admin-1',
+    userId: null,
+    displayName: 'Control Operator',
+    identityIssuer: 'control-api',
+  },
+  delegatedActor: { subject: null },
+  evidenceProducer: {
+    sourceKind: 'control_api_local',
+    sourceService: 'control-api',
+    serviceSub: 'control-api',
+  },
+  authorization: {
+    resourceAud: 'control-ui',
+    effectiveScopes: [] as string[],
+    tokenExchangeId: null,
+    decision: 'allow',
+    decisionActorSub: 'admin-1',
+    approvalRequestId: null,
+    operationId: 'operation-2',
+    requestId: null,
+    relatedRunId: null,
+  },
+  context: {
+    environment: 'minikube',
+    namespace: 'sandbox-recipes',
+    deploymentRef: null,
+    teamId: null,
+    teamDisplayName: null,
+  },
+  provenance: {
+    sourceAuditRef: 'audit-2',
+    sourceAdapterKind: null,
+    sourceAdapterVersion: null,
+    codeDigest: null,
+    configDigest: null,
+    policyDigest: null,
+    authorizationRef: null,
+    effectRef: null,
+    preStateDigest: null,
+    postStateDigest: null,
+    payloadSha256: 'f'.repeat(64),
+  },
+  targetResource: { type: 'permission', ref: 'workflow_recipe:test/example' },
+  targetHuman: {
+    status: 'unavailable',
+    principalKind: 'system',
+    principalId: null,
+    subject: null,
+    userId: null,
+    displayName: null,
+    identityIssuer: null,
+  },
+  safeFields: {
+    resource_class: 'gfs_folder_grant',
+    status: 'grant_configured',
+    detail_ref: 'gfs_permissions/read.write',
+    target_principal_kind: 'host',
+    target_principal_ref: 'host:1st:mcp-host/chatllm',
+  },
+} satisfies GovernedAdministrativeEventDetail
 
 describe('governed event details', () => {
   it('renders the complete released administrative attribution and RFC 8693 axes', async () => {
@@ -191,76 +263,7 @@ describe('governed event details', () => {
   })
 
   it('renders a new local Control UI event with verified admin authority and no false gaps', async () => {
-    mockGetAdministrativeDetail.mockResolvedValue({
-      eventId: 'admin-event-2',
-      occurredAt: '2026-07-14T11:00:00.000Z',
-      ingestedAt: '2026-07-14T11:00:01.000Z',
-      action: 'permission_grant',
-      outcome: 'committed',
-      operatorHuman: {
-        status: 'verified',
-        principalKind: 'control_admin',
-        principalId: 'admin-1',
-        subject: 'admin-1',
-        userId: null,
-        displayName: 'Control Operator',
-        identityIssuer: 'control-api',
-      },
-      delegatedActor: { subject: null },
-      evidenceProducer: {
-        sourceKind: 'control_api_local',
-        sourceService: 'control-api',
-        serviceSub: 'control-api',
-      },
-      authorization: {
-        resourceAud: 'control-ui',
-        effectiveScopes: [],
-        tokenExchangeId: null,
-        decision: 'allow',
-        decisionActorSub: 'admin-1',
-        approvalRequestId: null,
-        operationId: 'operation-2',
-        requestId: null,
-        relatedRunId: null,
-      },
-      context: {
-        environment: 'minikube',
-        namespace: 'sandbox-recipes',
-        deploymentRef: null,
-        teamId: null,
-        teamDisplayName: null,
-      },
-      provenance: {
-        sourceAuditRef: 'audit-2',
-        sourceAdapterKind: null,
-        sourceAdapterVersion: null,
-        codeDigest: null,
-        configDigest: null,
-        policyDigest: null,
-        authorizationRef: null,
-        effectRef: null,
-        preStateDigest: null,
-        postStateDigest: null,
-        payloadSha256: 'f'.repeat(64),
-      },
-      targetResource: { type: 'permission', ref: 'workflow_recipe:test/example' },
-      targetHuman: {
-        status: 'unavailable',
-        principalKind: 'system',
-        principalId: null,
-        subject: null,
-        userId: null,
-        displayName: null,
-        identityIssuer: null,
-      },
-      safeFields: {
-        resource_class: 'gfs_folder_grant',
-        status: 'grant_configured',
-        detail_ref: 'gfs_permissions/read.write',
-        target_principal_kind: 'host',
-        target_principal_ref: 'host:1st:mcp-host/chatllm',
-      },
-    })
+    mockGetAdministrativeDetail.mockResolvedValue(LOCAL_ADMIN_EVENT)
 
     render(<AdministrativeEventDetail eventId="admin-event-2" />)
 
@@ -276,5 +279,47 @@ describe('governed event details', () => {
     expect(screen.getByText(/Target Host:/)).toBeInTheDocument()
     expect(screen.getAllByText('host:1st:mcp-host/chatllm')).toHaveLength(2)
     expect(document.body.textContent).not.toContain('Not recorded by legacy producer')
+  })
+  // operatorHuman in control-api/src/services/tracing/governedEventDetailService.ts.
+  it('shows an administrator with a member account by name and kind, with a link', async () => {
+    mockGetAdministrativeDetail.mockResolvedValue({
+      ...LOCAL_ADMIN_EVENT,
+      operatorHuman: {
+        ...LOCAL_ADMIN_EVENT.operatorHuman,
+        principalKind: 'canonical_admin',
+        principalId: 'user-1',
+        subject: 'user-1',
+        userId: 'user-1',
+        displayName: 'Ada',
+      },
+    })
+    render(<AdministrativeEventDetail eventId="admin-event-2" />)
+    expect(await screen.findByRole('link', { name: 'Ada' })).toHaveAttribute(
+      'href',
+      '/users-and-teams/users/user-1'
+    )
+    expect(screen.getByText('Principal: Administrator with a member account')).toBeInTheDocument()
+    expect(screen.getByText('Not delegated (local Control UI action)')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['deployment_operator', 'Deployment operator', 'Principal: Deployment operator'],
+    ['kind_of_a_later_version', 'kind_of_a_later_version', 'Principal: kind_of_a_later_version'],
+  ])('shows a principal without an account: %s', async (kind, name, principal) => {
+    mockGetAdministrativeDetail.mockResolvedValue({
+      ...LOCAL_ADMIN_EVENT,
+      operatorHuman: {
+        status: 'unavailable',
+        principalKind: kind as 'deployment_operator',
+        principalId: null,
+        subject: null,
+        userId: null,
+        displayName: null,
+        identityIssuer: null,
+      },
+    })
+    render(<AdministrativeEventDetail eventId="admin-event-2" />)
+    expect(await screen.findByText(principal)).toBeInTheDocument()
+    expect(screen.getByText(name)).toBeInTheDocument()
   })
 })

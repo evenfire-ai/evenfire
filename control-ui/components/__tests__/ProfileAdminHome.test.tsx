@@ -35,6 +35,15 @@ vi.mock('../../lib/api', async () => {
   }
 })
 
+vi.mock('@lib/hooks/useIdentityCapabilities', () => ({
+  useIdentityCapabilities: () => ({
+    capabilities: { identityMode: 'legacy', setup: 'done' },
+    failed: false,
+    loading: false,
+    reload: () => {},
+  }),
+}))
+
 vi.mock('../ControlAdminsPanel', () => ({
   ControlAdminsPanel: ({ searchInput }: { searchInput?: string }) => (
     <div>Control admins panel {searchInput}</div>
@@ -396,13 +405,29 @@ describe('ProfileAdminHome — members invitations', () => {
     )
   })
 
-  it('shows why a member could not be removed right now', async () => {
-    const message =
-      'Nothing was changed. Someone else is changing this member, or one of their connectors is being renewed. Try again in a moment.'
+  it.each([
+    {
+      accounts: 'old accounts',
+      body: {
+        error: 'removal_busy',
+        message:
+          'Nothing was changed. Someone else is changing this member, or one of their connectors is being renewed. Try again in a moment.',
+      },
+      message:
+        'Nothing was changed. Someone else is changing this member, or one of their connectors is being renewed. Try again in a moment.',
+    },
+    {
+      accounts: 'unified accounts',
+      body: { error: 'identity_busy' },
+      message:
+        'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.',
+    },
+  ])('shows why a member could not be removed right now, with $accounts', async busy => {
+    const { body, message } = busy
     vi.mocked(deleteAdminUser).mockRejectedValueOnce(
       formatApiError(
         new Response(null, { status: 503, statusText: 'Service Unavailable' }),
-        JSON.stringify({ error: 'removal_busy', message })
+        JSON.stringify(body)
       )
     )
     renderProfileAdminHome()

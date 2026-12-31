@@ -26,6 +26,7 @@
  *   - Port-forwards: control-ui :3000, control-api :8090
  */
 import { type Page, expect, test } from '@playwright/test'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 // ── Config ──────────────────────────────────────────────────────────────
 const BASE_API = process.env.CONTROL_API_URL || 'http://localhost:8090'
@@ -116,7 +117,7 @@ async function login(page: Page) {
   await page.goto('/')
   await page.waitForSelector('text=Sign in', { timeout: 10_000 })
   const inputs = page.locator('input')
-  await inputs.nth(0).fill(ADMIN_USER)
+  await inputs.nth(0).fill(await adminSignInNameOn(page, ADMIN_USER))
   await inputs.nth(1).fill(ADMIN_PASS)
   await page.locator('button:has-text("Sign in")').last().click()
   await page.waitForSelector('text=Marketplace', { timeout: 15_000 })

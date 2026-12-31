@@ -44,6 +44,8 @@ export type LlmProviderCatalogPolicy = {
    */
   updated_at: string | null
   updated_by: string | null
+  /** The name of whoever that is. Only an administrator with a member account gets it. */
+  updated_by_name?: string | null
 }
 
 /**

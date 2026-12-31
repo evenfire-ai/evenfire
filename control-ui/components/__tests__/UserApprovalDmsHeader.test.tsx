@@ -64,6 +64,15 @@ vi.mock('@components/Toast', () => ({
   useToast: () => ({ showToast: mocks.showToast }),
 }))
 
+vi.mock('@lib/hooks/useIdentityCapabilities', () => ({
+  useIdentityCapabilities: () => ({
+    capabilities: { identityMode: 'legacy', setup: 'done' },
+    failed: false,
+    loading: false,
+    reload: () => {},
+  }),
+}))
+
 vi.mock('../../lib/api', async importOriginal => {
   const actual = await importOriginal<typeof import('../../lib/api')>()
   return {

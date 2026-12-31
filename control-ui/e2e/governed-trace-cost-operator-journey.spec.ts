@@ -4,6 +4,7 @@ import {
   cleanupGovernedTraceCostUiFixture,
   seedGovernedTraceCostUiFixture,
 } from '../../tests/e2e/governedTraceCostUiFixtures'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 const BASE_UI = process.env.CONTROL_UI_URL || 'http://localhost:3000'
 const ADMIN_USER = process.env.ADMIN_USER || 'admin'
@@ -12,7 +13,7 @@ const ADMIN_PASS = process.env.ADMIN_PASS || 'changeme123!'
 async function loginControlUi(page: Page): Promise<void> {
   await page.goto(BASE_UI)
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible({ timeout: 15_000 })
-  await page.getByLabel('Username or email').fill(ADMIN_USER)
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USER))
   await page.getByLabel('Password').fill(ADMIN_PASS)
   await page.getByRole('button', { name: 'Sign in' }).last().click()
   await expect(page.getByRole('navigation', { name: 'Main sections' })).toBeVisible({

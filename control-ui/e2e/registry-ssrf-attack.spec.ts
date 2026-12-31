@@ -20,13 +20,14 @@
  *   - minikube cluster clerum-test running
  *   - port-forwards on :3000 (control-ui) and :8090 (control-api)
  *   - registry-api Service in namespace `registry` (port 8085)
- *   - Admin credentials: admin / changeme123!
+ *   - Admin credentials: admin / changeme123! (with unified accounts ADMIN_EMAIL instead of admin)
  *
  * This test spawns its own port-forward to the registry service on :8085.
  */
 import { type Page, expect, test } from '@playwright/test'
 import { type ChildProcess, spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 const BASE_API = process.env.CONTROL_API_URL || 'http://localhost:8090'
 const REGISTRY_BASE = process.env.REGISTRY_URL || 'http://localhost:8085'
@@ -69,7 +70,7 @@ async function login(page: Page) {
   await page.goto('/')
   await page.waitForSelector('text=Sign in', { timeout: 10_000 })
   const inputs = page.locator('input')
-  await inputs.nth(0).fill(ADMIN_USER)
+  await inputs.nth(0).fill(await adminSignInNameOn(page, ADMIN_USER))
   await inputs.nth(1).fill(ADMIN_PASS)
   await page.locator('button:has-text("Sign in")').last().click()
   await page.waitForSelector('text=Marketplace', { timeout: 15_000 })

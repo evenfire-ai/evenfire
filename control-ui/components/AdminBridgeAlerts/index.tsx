@@ -51,8 +51,11 @@ export function AdminBridgeAlerts() {
   const { confirm, confirmDialog } = useConfirmDialog()
   const [alert, setAlert] = useState<AdminBridgeAlertState | null>(null)
 
+  // With unified accounts an administrator is a member with an address, so nothing is missing.
+  const hasUnifiedAccount = authState.name !== undefined
+
   const load = useCallback(async () => {
-    if (!authState.isLoggedIn || authState.isLoading || !authState.id) {
+    if (!authState.isLoggedIn || authState.isLoading || !authState.id || hasUnifiedAccount) {
       setAlert(null)
       return
     }
@@ -67,7 +70,7 @@ export function AdminBridgeAlerts() {
     } catch {
       setAlert(null)
     }
-  }, [authState.id, authState.isLoading, authState.isLoggedIn])
+  }, [authState.id, authState.isLoading, authState.isLoggedIn, hasUnifiedAccount])
 
   useEffect(() => {
     void load()

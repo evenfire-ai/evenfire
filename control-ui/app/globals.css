@@ -4895,6 +4895,12 @@ td.cu-registry-description {
   gap: var(--cu-space-3);
 }
 
+.cu-banner__actions {
+  display: flex;
+  flex: none;
+  gap: var(--cu-space-2);
+}
+
 .cu-banner__dismiss {
   display: inline-flex;
   align-items: center;

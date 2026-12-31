@@ -18,6 +18,7 @@
  *        - http://localhost:3000 → control-ui svc (example-dev)
  *        - http://localhost:8090 → control-api svc (example-dev)
  *   2. Admin credentials in env: ADMIN_USER, ADMIN_PASS (defaults: admin / changeme123!)
+ *      (with unified accounts ADMIN_EMAIL instead of ADMIN_USER)
  *
  * This suite is the minimum-viable validation required before trusting the
  * example-dev cluster for downstream test work (registry install lifecycle,
@@ -26,6 +27,7 @@
  */
 import { type Page, expect, test } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 const BASE_API = process.env.CONTROL_API_URL || 'http://localhost:8090'
 const BASE_UI = process.env.CONTROL_UI_URL || 'http://localhost:3000'
@@ -79,7 +81,7 @@ async function login(page: Page) {
     return
   }
   const inputs = page.locator('input')
-  await inputs.nth(0).fill(ADMIN_USER)
+  await inputs.nth(0).fill(await adminSignInNameOn(page, ADMIN_USER))
   await inputs.nth(1).fill(ADMIN_PASS)
   await page.locator('button:has-text("Sign in")').last().click()
   await page.waitForSelector('text=Marketplace', { timeout: 20_000 })

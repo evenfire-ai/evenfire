@@ -51,7 +51,6 @@ describe('CreateMemberPage', () => {
       invitee_name: 'Jane Doe',
       email: 'jane@example.com',
       role: 'member',
-      token: 'token',
       status: 'pending',
       created_at: '2026-04-30T12:00:00.000Z',
     })

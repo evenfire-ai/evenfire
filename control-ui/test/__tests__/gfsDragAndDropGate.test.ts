@@ -95,6 +95,7 @@ describe('EvenDrive drag-and-drop E2E gate', () => {
       const env = { ...completeSetup }
       for (const key of ADMIN_USER_KEYS) delete env[key]
       expect(collectGateProblems(env).join('\n')).toContain('admin username')
+      expect(collectGateProblems({ ...env, ADMIN_EMAIL: 'admin@example.test' })).toEqual([])
     })
 
     it('refuses without an admin password', () => {

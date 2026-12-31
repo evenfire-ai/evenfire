@@ -1,7 +1,18 @@
 import Image from 'next/image'
+import { AdministratorInvitation } from '@components/AdministratorInvitation'
+import { InvitationRefused } from '@components/AdministratorInvitation/InvitationRefused'
+import { AuthPageCard } from '@components/AuthPageCard'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
+import {
+  administratorInvitationField,
+  administratorInvitationRefusal,
+} from '@lib/administratorInvitationErrors'
 import { createControlAdminInvitationCsrfToken } from '@lib/controlAdminCsrf'
 import { invitationErrorText } from '@lib/controlAdminInvitationErrors'
-import { validateControlAdminInvitationServer } from '@lib/controlAdminPublicServerApi'
+import {
+  readIdentityCapabilitiesServer,
+  validateControlAdminInvitationServer,
+} from '@lib/controlAdminPublicServerApi'
 import { AdminInvitationForm } from './AdminInvitationForm'
 
 interface AdminInvitationPageProps {
@@ -9,9 +20,48 @@ interface AdminInvitationPageProps {
   searchParams: Promise<{
     error?: string
     field?: string
+    name?: string
     username?: string
     separateDesktopPassword?: string
   }>
+}
+
+type InvitationQuery = Awaited<AdminInvitationPageProps['searchParams']>
+
+/** The page with unified accounts, and while nobody can tell which accounts there are. */
+async function unifiedInvitation(token: string, query: InvitationQuery, isAvailable: boolean) {
+  if (!token) return <InvitationRefused code="token_missing" />
+  if (!isAvailable) return <InvitationRefused code="authority_unverifiable" />
+  let email: string
+  try {
+    email = (await validateControlAdminInvitationServer(token)).email
+  } catch (error) {
+    const { code } = administratorInvitationRefusal(error)
+    // That text is about an account that may exist now, and here nobody has asked for one.
+    return <InvitationRefused code={code === REQUEST_TIMED_OUT_CODE ? 'request_failed' : code} />
+  }
+  return (
+    <>
+      <p className="cu-code-hint">
+        Choose your name and password to finish accepting this invitation. You sign in to Control
+        UI, Profile UI and the Desktop App with your email address and this password.
+      </p>
+      <AdministratorInvitation
+        csrfToken={createControlAdminInvitationCsrfToken(token)}
+        email={email}
+        initialName={String(query.name || '')}
+        initialRefusal={
+          query.error
+            ? {
+                code: String(query.error),
+                field: administratorInvitationField(String(query.field || '')),
+              }
+            : null
+        }
+        token={token}
+      />
+    </>
+  )
 }
 
 export default async function AcceptControlAdminInvitationPage({
@@ -21,6 +71,14 @@ export default async function AcceptControlAdminInvitationPage({
   const { token: rawToken } = await params
   const query = await searchParams
   const token = String(rawToken || '')
+  const capabilities = await readIdentityCapabilitiesServer()
+  if (capabilities?.identityMode !== 'legacy') {
+    return (
+      <AuthPageCard title="Become an admin">
+        {await unifiedInvitation(token, query, capabilities?.identityMode === 'canonical')}
+      </AuthPageCard>
+    )
+  }
   let email = ''
   let pageError = ''
   const formError = query.error ? invitationErrorText(String(query.error)) : ''

@@ -4,7 +4,7 @@ Admin dashboard for the control plane. A Next.js (App Router) React app that man
 
 ## How It Works
 
-- The browser only talks to same-origin paths: all API calls go to `/control-api/*` (base overridable via `NEXT_PUBLIC_CONTROL_API_BASE_URL`).
+- The browser only talks to same-origin paths: all API calls of the pages go to `/control-api/*` (base overridable via `NEXT_PUBLIC_CONTROL_API_BASE_URL`).
 - A Next.js route handler (`app/control-api/[...path]/route.ts`) proxies those requests server-side to `CONTROL_API_INTERNAL_URL` (default `http://127.0.0.1:8090`), stripping hop-by-hop headers. Requests other than GET and HEAD get an upstream timeout set by `CONTROL_API_PROXY_TIMEOUT_MS` (default 300 s); GFS upload-v2 part requests use `CONTROL_UI_GFS_UPLOAD_PROXY_TIMEOUT_MS` (default 600 s).
 - Dashboard pages redirect unauthenticated visitors to the login page — most via `<AuthGate>` (`components/AuthGate`), either directly or through a section shell (e.g. `/cost/*` via `CostShell`); the rest use an equivalent `useAuth` redirect.
 
@@ -12,10 +12,12 @@ Admin dashboard for the control plane. A Next.js (App Router) React app that man
 
 Control UI requires an admin login — it is not an open dashboard.
 
-- The root page (`app/page.tsx`) is a username/password login form with a forgot-password flow.
+- The root page (`app/page.tsx`) is a login form for a username, or with [unified accounts](../docs/deploy/unified-accounts.md) an address, and a password, with a forgot-password flow. It first asks control-api which accounts administrators have (`lib/hooks/useIdentityCapabilities.ts`). While control-api cannot say it, or does not answer, there is a message and no form.
 - Login posts to control-api `POST /api/v1/admin/auth/login`; the session is a signed admin JWT stored in an HttpOnly cookie set by control-api (`components/AuthContext.tsx`, `lib/api.ts`).
-- control-api seeds a bootstrap admin from `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME` / `CONTROL_API_ADMIN_BOOTSTRAP_PASSWORD_HASH` and locks an account after repeated failed logins (`CONTROL_API_ADMIN_AUTH_MAX_FAILURES`, default 5, for `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`, default 15).
-- The only unauthenticated routes are the public token flows — admin invitations, password resets, and email confirmations (`/admin-invitations/[token]`, `/admin-password-resets/[token]`, `/admin-email-confirmations/[token]`); the invitation and password-reset form posts are CSRF-protected with an HMAC token (`lib/controlAdminCsrf.ts`) — email confirmation has no form post.
+- Without unified accounts, control-api seeds a bootstrap admin from `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME` / `CONTROL_API_ADMIN_BOOTSTRAP_PASSWORD_HASH` and locks an account after repeated failed logins (`CONTROL_API_ADMIN_AUTH_MAX_FAILURES`, default 5, for `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`, default 15).
+- With unified accounts and no administrator yet, the root page is the first setup (`components/FirstSetup`): address, name and password of the first administrator. **Whoever opens it first becomes the administrator**, see [First setup with unified accounts](../docs/deploy/production.md#first-setup-with-unified-accounts).
+- With unified accounts, administrators type the address and the password of their member account into the same form, and the limits of the member sign-in apply instead. The forgot-password flow then sends the password reset of the member account, whose link opens Profile UI. They can also sign in through the identity provider: `components/ProviderSignIn` shows the button when control-api says that it is ready, and `app/api/oidc/start` and `app/api/oidc/callback` are the browser side of the flow (`lib/oidcFlow.ts`). Whatever ends without a session returns to the sign-in page with a code from `app/constants/oidcSignIn.ts`, which has the text for it. Only a request that can work when the page is loaded again has a page of its own. See [Administrators of Control UI](../control-api/README.md#administrators-of-control-ui).
+- The only other unauthenticated routes are the public token flows — admin invitations, password resets, and email confirmations (`/admin-invitations/[token]`, `/admin-password-resets/[token]`, `/admin-email-confirmations/[token]`); the invitation and password-reset form posts are CSRF-protected with an HMAC token (`lib/controlAdminCsrf.ts`) — email confirmation has no form post. With unified accounts the invitation asks for a name instead of a username and has no part for the Desktop App (`components/AdministratorInvitation`). `/control-admin-onboarding` is public too: the link in the mail to somebody who became an administrator. It checks nothing, takes its token out of the address and leads to a page that explains the sign-in, the same for everybody.
 
 ## Sections
 
@@ -23,7 +25,7 @@ Sidebar destinations map to the public routes in `app/constants/routes.ts` (`com
 
 | Sidebar label         | Public route                                                                           | Contents                                                                                                                   |
 | --------------------- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| Users & Teams         | `/users-and-teams/users`                                                               | Users, teams (admin / inviter / member roles), and control admins                                                          |
+| Users & Teams         | `/users-and-teams/users`                                                               | Users, teams (admin / inviter / member roles), and administrators                                                          |
 | Agents                | `/agents`                                                                              | Agent (Host) list with a Stateful/Stateless type, detail tabs, guided creation wizard; creates a private Context per agent |
 | Marketplace           | `/marketplace`                                                                         | Catalog plus the org tab `/marketplace/org` (entries, credentials, connection), formerly Publisher                         |
 | Installed Connectors  | `/connectors`                                                                          | MCP servers: list, create (incl. remote/OAuth), edit, credentials, egress policy                                           |
@@ -40,7 +42,7 @@ Sidebar destinations map to the public routes in `app/constants/routes.ts` (`com
 
 **Settings** is a footer menu, not a direct link. It contains **Settings** (`/settings/ui`) and **Logout**.
 
-Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin; `/control-admins/new` redirects there), `/plugins/sdk` (SDK grants and invocation search), `/traces/*` (hidden Traces section), and the public token flows listed above. Legacy paths such as `/cost/*`, `/registry`, `/publisher/*`, `/mcp-servers`, `/hosts` and `/contexts` redirect to their current locations (`next.config.js`, `components/LegacyContextRedirect`).
+Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin or, with unified accounts, make a member an administrator; `/control-admins/new` redirects there), `/plugins/sdk` (SDK grants and invocation search), `/traces/*` (hidden Traces section), and the public token flows listed above. Legacy paths such as `/cost/*`, `/registry`, `/publisher/*`, `/mcp-servers`, `/hosts` and `/contexts` redirect to their current locations (`next.config.js`, `components/LegacyContextRedirect`).
 
 ## Notable Features
 

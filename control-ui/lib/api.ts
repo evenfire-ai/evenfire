@@ -10,6 +10,7 @@ import {
   COMPLETE_ADMIN_INVITATION_TIMEOUT_MS,
   PUBLIC_TOKEN_TIMEOUT_MS,
 } from '@constants/requestTimeouts'
+import type { AdministratorInvitationAcceptance } from './administratorInvitation.types'
 import type {
   ApiRequestError,
   ApiRequestOptions,
@@ -279,6 +280,10 @@ export function formatApiError(res: Response, text: string): Error {
   } else if (errorCode === 'removal_busy') {
     // control-api sends a sentence for the person; the status adds nothing to it.
     throttleDetail = friendlyDetail
+  } else if (errorCode === 'identity_busy') {
+    // The same with unified accounts, for every change of an account. It has only the code.
+    throttleDetail =
+      'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.'
   } else {
     throttleDetail = `${res.status} ${res.statusText} - ${friendlyDetail}`
   }
@@ -880,7 +885,8 @@ export async function getGfsResourceByPath(
 }
 
 export type AdminLoginResponse = {
-  me: { id: string; username?: string; email?: string | null; role: 'admin' }
+  /** The name is there with unified accounts only. */
+  me: { id: string; username?: string; email?: string | null; name?: string; role: 'admin' }
 }
 
 export function clearAdminAuthToken(options: { sessionChanged?: boolean } = {}): void {
@@ -908,10 +914,28 @@ export async function loginControlUI(
   })
   if (!res.ok) {
     const text = await res.text()
-    throw new Error(`${res.status} ${res.statusText} - ${text}`)
+    const { status, code, body } = formatApiError(res, text) as ApiRequestError
+    throw Object.assign(new Error(`${res.status} ${res.statusText} - ${text}`), {
+      status,
+      code,
+      body,
+    })
   }
   const data = (await res.json()) as AdminLoginResponse
   // The shared cookie now belongs to the new session; tell every peer tab.
+  clearAdminAuthToken({ sessionChanged: true })
+  return data
+}
+
+/** Creates the first administrator of an installation with unified accounts, and signs them in. */
+export async function completeFirstSetup(payload: {
+  email: string
+  name: string
+  password: string
+}): Promise<AdminLoginResponse> {
+  clearAdminAuthToken()
+  const data = await apiPublicPost<AdminLoginResponse>('/api/v1/admin/auth/setup', payload)
+  // As after a sign-in: the cookie belongs to the new session, for every tab.
   clearAdminAuthToken({ sessionChanged: true })
   return data
 }
@@ -929,19 +953,22 @@ export async function logoutControlUI(): Promise<void> {
 }
 
 export async function getControlUIAuthMe(): Promise<{
-  me: { id?: string; username?: string; email?: string | null; role?: string }
+  me: { id?: string; username?: string; email?: string | null; name?: string; role?: string }
   namespaces?: { sandbox?: string; mcpServer?: string }
 }> {
   return apiGet('/api/v1/admin/auth/me', {}, { silentUnauthorized: true }) as Promise<{
-    me: { id?: string; username?: string; email?: string | null; role?: string }
+    me: { id?: string; username?: string; email?: string | null; name?: string; role?: string }
     namespaces?: { sandbox?: string; mcpServer?: string }
   }>
 }
 
 export type ControlAdminProfile = {
   id: string
+  /** With unified accounts it is the address again. */
   username: string
   email: string | null
+  /** With unified accounts only: it is the one of the member account. */
+  name?: string
   role: 'admin'
   pendingEmailChange?: {
     email: string
@@ -1036,6 +1063,25 @@ export async function updateControlUISettingsPassword(payload: {
   newPassword: string
 }): Promise<{ updated: true }> {
   return apiSend('POST', '/api/v1/admin/settings/password', payload) as Promise<{ updated: true }>
+}
+
+/**
+ * The same with unified accounts. A wrong current password is a 401 too, and there it does not
+ * end the session on this page.
+ */
+export async function updateAdministratorPassword(payload: {
+  currentPassword: string
+  newPassword: string
+}): Promise<void> {
+  const res = await fetchWithTimeout(`${API_BASE}/api/v1/admin/settings/password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+  })
+  if (res.ok) return
+  const error = formatApiError(res, await res.text()) as ApiRequestError
+  if (res.status === 401 && error.code !== 'current_password_invalid') handleUnauthorized()
+  throw error
 }
 
 export async function getControlAdmins(): Promise<{
@@ -1151,6 +1197,17 @@ export async function completeControlAdminInvitation(payload: {
   useSameMemberPassword?: boolean
   memberPassword?: string
 }): Promise<{ completed: true; desktopAccessCompleted?: boolean; login: { username: string } }> {
+  return apiPublicPost(
+    '/api/v1/admin/auth/control-admin-invitations/complete',
+    payload,
+    COMPLETE_ADMIN_INVITATION_TIMEOUT_MS
+  )
+}
+
+/** With unified accounts: creates the account of the new administrator. */
+export async function completeAdministratorInvitation(
+  payload: AdministratorInvitationAcceptance
+): Promise<{ completed: true; login: { email: string } }> {
   return apiPublicPost(
     '/api/v1/admin/auth/control-admin-invitations/complete',
     payload,
@@ -1469,6 +1526,12 @@ export type AdminUserContext = {
   picture: string | null
   displayName: string | null
   channels: AdminUserChannels
+  /** Only with unified accounts. */
+  isAdministrator?: boolean
+  /** Only with unified accounts: what a change of this person has to repeat. Decimal digits. */
+  adminGeneration?: string
+  /** Only with unified accounts. `retired`: the person was removed. */
+  lifecycleState?: 'active' | 'retired'
 }
 
 /**
@@ -1490,8 +1553,13 @@ export async function getHostDetailBundle(name: string, options?: ApiRequestOpti
   ) as Promise<HostDetailBundle>
 }
 
-export async function getProfileAdminOverview() {
-  return apiGet('/api/v1/admin/profile-admin/overview') as Promise<ProfileAdminOverview>
+/** With a signal a read is not shared with one that began earlier, before a change. */
+export async function getProfileAdminOverview(signal?: AbortSignal) {
+  return apiGet(
+    '/api/v1/admin/profile-admin/overview',
+    {},
+    { signal }
+  ) as Promise<ProfileAdminOverview>
 }
 
 export async function createAdminUserApi(email: string, name: string) {
@@ -3087,7 +3155,8 @@ export async function getAdminUserContext(userId: string) {
 
 export async function updateAdminUserContext(
   userId: string,
-  payload: { email: string; name?: string; channels: AdminUserChannels }
+  /** With unified accounts without `email`, see changeMemberAddress. */
+  payload: { email?: string; name?: string; channels: AdminUserChannels }
 ) {
   return apiSend(
     'PUT',
@@ -3164,7 +3233,6 @@ export async function inviteAdminTeamMember(
       invitee_name: string | null
       email: string
       role: InviteRole
-      token: string
       status: 'pending'
       created_at: string
     }>
@@ -3179,7 +3247,6 @@ export async function inviteAdminTeamMember(
     invitee_name: string | null
     email: string
     role: InviteRole
-    token: string
     status: 'pending'
     created_at: string
   }>
@@ -3242,7 +3309,8 @@ export type DeleteAdminUserRequest = {
 
 const UUID_ANY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
-function generateRetirementRequestId(): string {
+/** A UUID for an `Idempotency-Key` or a correlation header. */
+export function newRequestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
   }
@@ -3260,8 +3328,8 @@ export function createDeleteAdminUserRequest(
 ): Required<DeleteAdminUserRequest> {
   return {
     reason,
-    idempotencyKey: generateRetirementRequestId(),
-    correlationId: generateRetirementRequestId(),
+    idempotencyKey: newRequestId(),
+    correlationId: newRequestId(),
   }
 }
 
@@ -3271,11 +3339,11 @@ export function createDeleteAdminUserRequest(
  * new request identity and an explicit audit reason.
  */
 export async function deleteAdminUser(userId: string, request: DeleteAdminUserRequest = {}) {
-  const idempotencyKey = request.idempotencyKey?.trim() || generateRetirementRequestId()
+  const idempotencyKey = request.idempotencyKey?.trim() || newRequestId()
   const providedCorrelationId = request.correlationId?.trim() || ''
   const correlationId = UUID_ANY_RE.test(providedCorrelationId)
     ? providedCorrelationId.toLowerCase()
-    : generateRetirementRequestId()
+    : newRequestId()
   const reason = request.reason?.trim() || 'control_ui_user_retirement'
   return apiSend(
     'DELETE',

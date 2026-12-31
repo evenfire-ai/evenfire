@@ -2,9 +2,36 @@ import Link from 'next/link'
 import { CONTROL_ROUTES } from '@constants/routes'
 import type { GovernedTraceEvent } from '@lib/governedTrace'
 import { displayTraceValue as display, formatTraceLabel, formatTraceTimestamp } from '../formatters'
+import { formatPrincipalKind, isAdministratorKind, isMemberKind } from '../principals'
+
+function formatOperatorStatus(kind: GovernedTraceEvent['operatorPrincipalKind'], named: boolean) {
+  switch (kind) {
+    case 'control_admin':
+      return 'Verified Control UI administrator'
+    case 'canonical_admin':
+      return 'Verified administrator with a member account'
+    case 'platform_user':
+      return 'Verified platform user'
+    case 'deployment_operator':
+      return 'Ran a command in the deployment'
+    case undefined:
+    case 'system':
+    case 'unresolved':
+      return named ? 'Legacy subject attribution' : 'System initiated'
+    default:
+      // A kind that a later control-api writes.
+      return formatPrincipalKind(kind)
+  }
+}
 
 function AdministrativeRow({ event }: { event: GovernedTraceEvent }) {
-  const operator = event.operatorDisplayName || event.initiatingHumanSub || event.actorSub
+  const operator =
+    event.operatorDisplayName ||
+    event.initiatingHumanSub ||
+    event.actorSub ||
+    (event.operatorPrincipalKind === 'deployment_operator'
+      ? formatPrincipalKind(event.operatorPrincipalKind)
+      : null)
   const targetLabel =
     typeof event.payload.target_label === 'string' ? event.payload.target_label : null
   const targetUser = event.targetUserDisplayName || targetLabel || event.targetUserSub
@@ -18,24 +45,17 @@ function AdministrativeRow({ event }: { event: GovernedTraceEvent }) {
     typeof event.payload.target_principal_ref === 'string'
       ? event.payload.target_principal_ref
       : null
-  const operatorProfileId =
-    event.operatorPrincipalKind === 'platform_user' ? event.operatorPrincipalId : null
+  const operatorProfileId = isMemberKind(event.operatorPrincipalKind)
+    ? event.operatorPrincipalId
+    : null
   const localControlUiAction =
-    event.sourceKind === 'control_api_local' && event.operatorPrincipalKind === 'control_admin'
+    event.sourceKind === 'control_api_local' && isAdministratorKind(event.operatorPrincipalKind)
   const actingServiceOrAgent =
     event.delegatedActorSub ||
     event.actingAgentSub ||
     (localControlUiAction
       ? 'Not delegated (local Control UI action)'
       : 'No delegated actor recorded')
-  const operatorStatus =
-    event.operatorPrincipalKind === 'control_admin'
-      ? 'Verified Control UI administrator'
-      : event.operatorPrincipalKind === 'platform_user'
-        ? 'Verified platform user'
-        : operator
-          ? 'Legacy subject attribution'
-          : 'System initiated'
   return (
     <tr>
       <td data-label="Change / approval">
@@ -60,7 +80,9 @@ function AdministrativeRow({ event }: { event: GovernedTraceEvent }) {
         ) : (
           display(operator)
         )}
-        <div className="cu-table__cell-muted">{operatorStatus}</div>
+        <div className="cu-table__cell-muted">
+          {formatOperatorStatus(event.operatorPrincipalKind, Boolean(operator))}
+        </div>
       </td>
       <td data-label="Acting service / agent">
         <div>{actingServiceOrAgent}</div>

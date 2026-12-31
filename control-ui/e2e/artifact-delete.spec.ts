@@ -16,9 +16,10 @@
  * Prerequisites:
  *   - minikube cluster clerum-test running with all services
  *   - port-forward: control-ui :3000, control-api :8090
- *   - Admin credentials: admin / changeme123!
+ *   - Admin credentials: admin / changeme123! (with unified accounts ADMIN_EMAIL instead of admin)
  */
 import { expect, test } from '@playwright/test'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 const RECIPE_NAME = 'e2e-artifact-delete-test'
 
@@ -54,7 +55,7 @@ async function login(page: import('@playwright/test').Page) {
   await page.waitForSelector('text=Sign in', { timeout: 10_000 })
   // Form has 2 inputs: first is username (text), second is password
   const inputs = page.locator('input')
-  await inputs.nth(0).fill('admin')
+  await inputs.nth(0).fill(await adminSignInNameOn(page, 'admin'))
   await inputs.nth(1).fill('changeme123!')
   // Click the "Sign in" submit button (last one — the first is a tab label)
   await page.locator('button:has-text("Sign in")').last().click()

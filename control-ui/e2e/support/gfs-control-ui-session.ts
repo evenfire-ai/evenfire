@@ -1,4 +1,5 @@
 import { type Locator, type Page, expect } from '@playwright/test'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 
 export const CONTROL_UI_BASE_URL =
   process.env.CONTROL_UI_BASE_URL || process.env.CONTROL_UI_URL || 'http://localhost:3000'
@@ -18,9 +19,10 @@ function localAdminCredentials(): { password: string; username: string } {
     process.env.ADMIN_USERNAME ||
     process.env.TEST_ADMIN_USERNAME ||
     (isLocal ? 'admin' : '')
-  if (!password || !username) {
+  // With unified accounts ADMIN_EMAIL signs in, and no username is needed.
+  if (!password || !(username || process.env.ADMIN_EMAIL)) {
     throw new Error(
-      'Control UI E2E credentials are required for non-local URLs; set E2E_ADMIN_PASSWORD and E2E_ADMIN_USERNAME'
+      'Control UI E2E credentials are required for non-local URLs; set E2E_ADMIN_PASSWORD and E2E_ADMIN_USERNAME, or ADMIN_EMAIL with unified accounts'
     )
   }
   return { password, username }
@@ -39,8 +41,8 @@ export async function loginControlUi(page: Page): Promise<void> {
     navigation.waitFor({ state: 'visible', timeout: 60_000 }).then(() => 'authenticated' as const),
   ])
   if (entryState === 'login') {
-    await expect(page.getByLabel('Username or email')).toBeVisible()
-    await page.getByLabel('Username or email').fill(credentials.username)
+    await expect(page.locator('#cu-login-user')).toBeVisible()
+    await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, credentials.username))
     await expect(page.getByLabel('Password')).toBeVisible()
     await page.getByLabel('Password').fill(credentials.password)
     await expect(signIn.last()).toBeEnabled({ timeout: 10_000 })

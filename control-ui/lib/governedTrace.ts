@@ -39,7 +39,7 @@ export type GovernedTraceEvent = {
   hostRef: string | null
   operatorUserId?: string | null
   operatorPrincipalId?: string | null
-  operatorPrincipalKind?: 'control_admin' | 'platform_user' | 'system' | 'unresolved'
+  operatorPrincipalKind?: GovernedTracePrincipalKind
   operatorDisplayName?: string | null
   delegatedActorSub?: string | null
   sourceKind?: string | null
@@ -82,7 +82,13 @@ export type AdministrativeIdentityStatus =
   | 'legacy'
   | 'system'
   | 'unavailable'
-export type GovernedTracePrincipalKind = 'control_admin' | 'platform_user' | 'system' | 'unresolved'
+export type GovernedTracePrincipalKind =
+  | 'control_admin'
+  | 'canonical_admin'
+  | 'platform_user'
+  | 'deployment_operator'
+  | 'system'
+  | 'unresolved'
 export type PromptHistoryAvailability =
   | 'available'
   | 'disabled'

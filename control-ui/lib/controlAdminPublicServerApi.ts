@@ -3,7 +3,16 @@ import {
   COMPLETE_ADMIN_INVITATION_TIMEOUT_MS,
   PUBLIC_TOKEN_TIMEOUT_MS,
 } from '@constants/requestTimeouts'
+import type { AdministratorInvitationAcceptance } from './administratorInvitation.types'
+import { ADMINISTRATORS_UNVERIFIABLE } from './administratorSignInErrors'
 import type { ApiRequestError } from './api.types'
+import {
+  CAPABILITIES_BEFORE_THE_ROUTE,
+  IDENTITY_CAPABILITIES_PATH,
+  type IdentityCapabilities,
+  isMissingCapabilitiesRoute,
+  parseIdentityCapabilities,
+} from './identityCapabilities'
 
 const CONTROL_API_INTERNAL_URL = process.env.CONTROL_API_INTERNAL_URL || 'http://127.0.0.1:8090'
 
@@ -47,6 +56,14 @@ function errorText(status: number, detail: string, code: string | undefined): st
   if (detail === 'duplicate_email') return 'That email is already registered.'
   if (code === 'invalid_password') return 'Password must be between 8 and 256 characters.'
   if (detail === 'not_found') return 'This link is invalid or expired.'
+  // The next three do not come while the old accounts are in use.
+  if (code === 'identity_busy') {
+    return 'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.'
+  }
+  if (code === 'authority_unverifiable') return ADMINISTRATORS_UNVERIFIABLE
+  if (code === 'legacy_accounts_closed') {
+    return 'This link is no longer used. Choose "Forgot my password" on the sign-in page.'
+  }
 
   return 'We could not complete this request. Try again later.'
 }
@@ -87,6 +104,27 @@ export async function postControlAdminPublicToken<T>(
   return (await res.json()) as T
 }
 
+/** How administrators sign in and are managed now, or null when control-api does not say it. */
+export async function readIdentityCapabilitiesServer(): Promise<IdentityCapabilities | null> {
+  try {
+    const res = await fetch(controlApiUrl(IDENTITY_CAPABILITIES_PATH), {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(PUBLIC_TOKEN_TIMEOUT_MS),
+    })
+    if (res.ok) return parseIdentityCapabilities(await res.json())
+    // The answer of something else than control-api may be no JSON. That is a failure too.
+    if (isMissingCapabilitiesRoute(res.status, await res.json())) {
+      return CAPABILITIES_BEFORE_THE_ROUTE
+    }
+    throw new Error(`the identity capabilities answered ${res.status}`)
+  } catch (error) {
+    console.warn('[ControlUI] the identity capabilities could not be read', {
+      reason: error instanceof Error ? error.message : String(error),
+    })
+    return null
+  }
+}
+
 export async function validateControlAdminInvitationServer(token: string): Promise<{
   valid: true
   email: string
@@ -120,6 +158,17 @@ export async function completeControlAdminInvitationServer(payload: {
   useSameMemberPassword?: boolean
   memberPassword?: string
 }): Promise<{ completed: true; desktopAccessCompleted?: boolean; login: { username: string } }> {
+  return postControlAdminPublicToken(
+    '/api/v1/admin/auth/control-admin-invitations/complete',
+    payload,
+    COMPLETE_ADMIN_INVITATION_TIMEOUT_MS
+  )
+}
+
+/** With unified accounts: creates the account of the new administrator. */
+export async function completeAdministratorInvitationServer(
+  payload: AdministratorInvitationAcceptance
+): Promise<{ completed: true; login: { email: string } }> {
   return postControlAdminPublicToken(
     '/api/v1/admin/auth/control-admin-invitations/complete',
     payload,

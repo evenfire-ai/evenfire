@@ -21,6 +21,8 @@ vi.mock('@components/Toast', () => ({
   useToast: () => ({ showToast: vi.fn() }),
 }))
 
+vi.mock('@lib/hooks/useAdministratorIds', () => ({ useAdministratorIds: () => new Set() }))
+
 vi.mock('../../lib/api', async () => ({
   formatApiError: (await vi.importActual<typeof import('../../lib/api')>('../../lib/api'))
     .formatApiError,

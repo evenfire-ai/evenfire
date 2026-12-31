@@ -17,7 +17,7 @@ vi.mock('next/navigation', () => ({
 }))
 
 vi.mock('../AuthContext', () => ({
-  useAuth: () => ({ checkAuth, logout }),
+  useAuth: () => ({ authState: { isLoggedIn: true }, checkAuth, logout }),
 }))
 
 vi.mock('../AdminBridgeAlerts', () => ({

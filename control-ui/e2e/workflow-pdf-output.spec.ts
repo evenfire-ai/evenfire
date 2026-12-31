@@ -5,9 +5,10 @@
  * Prerequisites:
  * - minikube cluster clerum-test running with all services
  * - port-forward: control-ui :3000, control-api :8090
- * - Admin credentials: admin / changeme123!
+ * - Admin credentials: admin / changeme123! (with unified accounts ADMIN_EMAIL instead of admin)
  */
 import { expect, test } from '@playwright/test'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 // ── Workflow recipe YAML ─────────────────────────────────────────────────
 // 4 steps: research → analyze → draft → generate-pdf
@@ -64,7 +65,7 @@ async function login(page: import('@playwright/test').Page) {
   await page.goto('/')
   // Login form uses htmlFor/id (app/page.tsx:520-554) — no placeholder attribute.
   await page.waitForSelector('#cu-login-user', { timeout: 10_000 })
-  await page.fill('#cu-login-user', 'admin')
+  await page.fill('#cu-login-user', await adminSignInNameOn(page, 'admin'))
   await page.fill('#cu-login-pass', 'changeme123!')
   await page.click('button[type="submit"]')
   // Wait for dashboard to load — the tabs should appear

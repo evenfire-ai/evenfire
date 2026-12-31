@@ -15,6 +15,7 @@ import {
 } from '@lib/api'
 import type { LlmProviderCatalogPolicy } from '@lib/api.types'
 import { formatLocalTimestamp, getProviderDisplayLabel } from '@lib/llm'
+import { describeEditor } from './editor'
 import type { LlmCatalogAutoEnableDialogProps } from './types'
 
 const COLUMNS: TableHeaderColumn[] = [
@@ -260,9 +261,7 @@ export function LlmCatalogAutoEnableDialog({ open, onDismiss }: LlmCatalogAutoEn
                   </td>
                   <td className="cu-llm-auto-enable__hint">
                     {policy.overridden
-                      ? `${policy.updated_by ?? 'Unknown admin'} · ${formatLocalTimestamp(
-                          policy.updated_at
-                        )}`
+                      ? `${describeEditor(policy)} · ${formatLocalTimestamp(policy.updated_at)}`
                       : '—'}
                   </td>
                 </tr>

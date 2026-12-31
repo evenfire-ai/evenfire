@@ -33,6 +33,8 @@ type AuthState = {
   isLoading: boolean
   username: string
   email: string
+  /** Only an administrator with a unified account has one. */
+  name?: string
 }
 
 type AuthContextValue = {
@@ -78,7 +80,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const response = await getControlUIAuthMe()
       if (operation !== authOperationRef.current) return
-      const { id, username, email, role } = response.me
+      const { id, username, email, name, role } = response.me
       if (!id) {
         clearAdminAuthToken()
         setAuthState({ id: '', isLoggedIn: false, isLoading: false, username: '', email: '' })
@@ -95,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           isLoading: false,
           username: username ?? (sameIdentity ? prev.username : ''),
           email: email === undefined ? (sameIdentity ? prev.email : '') : (email ?? ''),
+          name,
         }
       })
     } catch (error) {
@@ -134,6 +137,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isLoading: false,
         username: result.me.username || username,
         email: result.me.email || '',
+        name: result.me.name,
       })
       return result
     },

@@ -22,7 +22,7 @@ test.describe('optional QA recorder: Control UI login and authenticated shell jo
     const signInButton = page.getByRole('button', { name: /^Sign in$/ })
     await expect(signInButton).toBeVisible({ timeout: 20_000 })
 
-    const usernameField = page.getByLabel('Username or email')
+    const usernameField = page.locator('#cu-login-user')
     await expect(usernameField).toBeVisible({ timeout: 20_000 })
 
     const passwordField = page.getByLabel('Password')

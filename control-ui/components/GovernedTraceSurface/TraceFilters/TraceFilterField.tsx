@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { CheckboxField, TextInput } from '@components/ui'
+import type { Administrator } from '@lib/administrators.types'
 import { getAdminUsers, getControlAdmins } from '@lib/api'
 import type { AdminUser, ControlAdminListItem } from '@lib/api'
 import type { TraceFilterFieldDefinition } from './types'
@@ -17,8 +18,14 @@ function mergeUsers(current: readonly AdminUser[], incoming: readonly AdminUser[
   return [...byId.values()]
 }
 
-function displayControlAdmin(admin: ControlAdminListItem): string {
-  return admin.username.trim() || admin.email?.trim() || admin.id
+/** With unified accounts the list has administrators, who are members and have no username. */
+type ListedAdmin = ControlAdminListItem | Administrator
+
+const hasMemberAccount = (admin: ListedAdmin): admin is Administrator => 'adminGeneration' in admin
+
+function displayControlAdmin(admin: ListedAdmin): string {
+  const name = hasMemberAccount(admin) ? admin.name : admin.username
+  return name?.trim() || admin.email?.trim() || admin.id
 }
 
 function TraceTextFilter({
@@ -95,7 +102,7 @@ function TraceIdentityFilter({
 }) {
   const includeControlAdmins = definition.type === 'operator'
   const [users, setUsers] = useState<AdminUser[]>([])
-  const [controlAdmins, setControlAdmins] = useState<ControlAdminListItem[]>([])
+  const [controlAdmins, setControlAdmins] = useState<ListedAdmin[]>([])
   const [userLookupError, setUserLookupError] = useState(false)
   const [adminLookupError, setAdminLookupError] = useState(false)
   const [query, setQuery] = useState('')
@@ -133,6 +140,10 @@ function TraceIdentityFilter({
     }
   }, [query])
 
+  // They are in both lists, and both entries choose the same events.
+  const administratorIds = new Set(controlAdmins.filter(hasMemberAccount).map(({ id }) => id))
+  const adminKind = (admin: ListedAdmin) =>
+    hasMemberAccount(admin) ? 'Administrator' : 'Control administrator'
   const resolvedOptions = [
     ...new Map(
       [
@@ -140,16 +151,16 @@ function TraceIdentityFilter({
           ? controlAdmins.map(admin => ({
               value: admin.id,
               label: displayControlAdmin(admin),
-              description: admin.email
-                ? `Control administrator · ${admin.email}`
-                : 'Control administrator',
+              description: admin.email ? `${adminKind(admin)} · ${admin.email}` : adminKind(admin),
               badge: admin.id,
             }))
           : []),
         ...users.map(user => ({
           value: user.id,
           label: displayUser(user),
-          description: includeControlAdmins ? `Platform user · ${user.email}` : user.email,
+          description: includeControlAdmins
+            ? `${administratorIds.has(user.id) ? 'Administrator' : 'Platform user'} · ${user.email}`
+            : user.email,
           badge: user.id,
         })),
       ].map(option => [option.value, option] as const)

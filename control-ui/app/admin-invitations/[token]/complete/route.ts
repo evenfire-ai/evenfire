@@ -1,9 +1,19 @@
 import { NextRequest } from 'next/server'
 import { CONTROL_ROUTES } from '@constants/routes'
+import type { AdministratorInvitationRefusal } from '@lib/administratorInvitation.types'
+import {
+  FORM_CHANGED,
+  administratorInvitationRefusal,
+  newAdministratorFormRefusal,
+} from '@lib/administratorInvitationErrors'
 import { verifyControlAdminInvitationCsrfToken } from '@lib/controlAdminCsrf'
 import { invitationRefusal } from '@lib/controlAdminInvitationErrors'
 import type { InvitationFieldName } from '@lib/controlAdminInvitationErrors.types'
-import { completeControlAdminInvitationServer } from '@lib/controlAdminPublicServerApi'
+import {
+  completeAdministratorInvitationServer,
+  completeControlAdminInvitationServer,
+} from '@lib/controlAdminPublicServerApi'
+import { saysIdentityCapabilitiesChanged } from '@lib/identityCapabilities'
 import { sameOriginRedirect } from '@lib/sameOriginRedirect'
 
 type InvitationErrorOptions = {
@@ -25,10 +35,44 @@ function setupCompletePath(login: string): string {
   return CONTROL_ROUTES.adminInvitations.setupComplete(Object.fromEntries(searchParams))
 }
 
+/** The form with unified accounts. It has a name and no username. */
+async function acceptWithUnifiedAccounts(token: string, formData: FormData): Promise<Response> {
+  const text = (field: string) => String(formData.get(field) || '')
+  const name = text('name').trim()
+  const refused = ({ code, field }: AdministratorInvitationRefusal) =>
+    sameOriginRedirect(
+      CONTROL_ROUTES.adminInvitations.detail(token, {
+        error: code,
+        ...(field ? { field } : {}),
+        ...(name ? { name } : {}),
+      })
+    )
+
+  if (!verifyControlAdminInvitationCsrfToken(token, text('csrfToken'))) {
+    return refused({ code: 'form_expired', field: null })
+  }
+  const password = text('password')
+  const wrong = newAdministratorFormRefusal({
+    name,
+    password,
+    confirmPassword: text('confirmPassword'),
+  })
+  if (wrong) return refused(wrong)
+
+  try {
+    const email = text('email').trim().toLowerCase()
+    const { login } = await completeAdministratorInvitationServer({ token, email, name, password })
+    return sameOriginRedirect(setupCompletePath(login.email))
+  } catch (error) {
+    return refused(administratorInvitationRefusal(error))
+  }
+}
+
 export async function POST(req: NextRequest, context: { params: Promise<{ token?: string }> }) {
   const { token: rawToken } = await context.params
   const token = String(rawToken || '')
   const formData = await req.formData()
+  if (token && formData.has('name')) return acceptWithUnifiedAccounts(token, formData)
   const email = String(formData.get('email') || '')
     .trim()
     .toLowerCase()
@@ -88,6 +132,9 @@ export async function POST(req: NextRequest, context: { params: Promise<{ token?
     })
     return sameOriginRedirect(setupCompletePath(response.login.username))
   } catch (error) {
+    if (saysIdentityCapabilitiesChanged(error)) {
+      return sameOriginRedirect(invitationPath(token, FORM_CHANGED))
+    }
     const { code, field } = invitationRefusal(error)
     return sameOriginRedirect(formErrorPath(code, field))
   }

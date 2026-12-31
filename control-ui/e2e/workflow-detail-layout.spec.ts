@@ -1,4 +1,5 @@
 import { type Page, expect, test } from '@playwright/test'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 const BASE_UI = process.env.CONTROL_UI_URL || 'http://localhost:3000'
 const ADMIN_USER = process.env.ADMIN_USER || 'admin'
@@ -42,8 +43,8 @@ function parseOptionalCount(source: string): number {
 
 async function login(page: Page) {
   await page.goto(BASE_UI)
-  await expect(page.getByLabel('Username')).toBeVisible({ timeout: 20_000 })
-  await page.getByLabel('Username').fill(ADMIN_USER)
+  await expect(page.locator('#cu-login-user')).toBeVisible({ timeout: 20_000 })
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USER))
   await page.getByLabel('Password').fill(ADMIN_PASS)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(workflowRecipesNav(page)).toBeVisible({

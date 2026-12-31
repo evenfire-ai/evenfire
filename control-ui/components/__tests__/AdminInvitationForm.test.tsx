@@ -80,8 +80,12 @@ describe('AdminInvitationForm', () => {
 /** Answers `complete` with a refusal and `validate` with a valid invitation. */
 function stubControlApi({ status, body }: { status: number; body: Answer['body'] | string }) {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-  const fetchMock = vi.fn(async (url: string | URL | Request) =>
-    String(url).endsWith('/validate')
+  const fetchMock = vi.fn(async (url: string | URL | Request) => {
+    // control-api/src/routes/admin/auth.ts, GET /admin/auth/capabilities
+    if (String(url).endsWith('/capabilities')) {
+      return Response.json({ identityMode: 'legacy', setup: 'done' })
+    }
+    return String(url).endsWith('/validate')
       ? Response.json({
           valid: true,
           email: FORM.email,
@@ -92,7 +96,7 @@ function stubControlApi({ status, body }: { status: number; body: Answer['body']
           status,
           statusText: STATUS_CODES[status],
         })
-  )
+  })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }

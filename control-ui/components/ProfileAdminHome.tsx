@@ -12,6 +12,14 @@ import {
 import { MEMBER_REMOVAL_ENDS } from '@constants/memberRemoval'
 import { CONTROL_ROUTES } from '@constants/routes'
 import {
+  describeMailError,
+  describeOldAccountError,
+  saysPersonIsGone,
+} from '@lib/administratorErrors'
+import { useAdministrators } from '@lib/hooks/useAdministrators'
+import { useIdentityCapabilities } from '@lib/hooks/useIdentityCapabilities'
+import { saysIdentityCapabilitiesChanged } from '@lib/identityCapabilities'
+import {
   AdminPendingInvitationListItem,
   AdminUser,
   DeleteAdminUserRequest,
@@ -33,10 +41,16 @@ import {
   getSoloMemberTeamsForUser,
 } from '../lib/profileAdminDelete'
 import { formatTeamRole } from '../lib/teamRoles'
+import { AdministratorsPanel } from './AdministratorsPanel'
 import { ControlAdminsPanel } from './ControlAdminsPanel'
+import { IdentityModeNotice } from './IdentityModeNotice'
+import { PersonChangeDialog } from './PersonChangeDialog'
+import type { PersonChangeTarget } from './PersonChangeDialog/types'
 import type { ProfileAdminHomeProps, ProfileAdminTab } from './ProfileAdminHome.types'
+import type { RowActionMenuItem } from './RowActionsMenu'
 import { RowActionsMenu } from './RowActionsMenu'
 import { SectionSearchInput } from './SectionSearchInput'
+import { SetupAdministratorPrompt } from './SetupAdministratorPrompt'
 import { IconShield, IconUsers } from './Sidebar/icons'
 import { TabBar } from './TabBar'
 import { TableHeaderRow } from './TableHeaderRow'
@@ -48,6 +62,21 @@ import { CheckboxField } from './ui'
 
 type TeamSortKey = 'name' | 'members' | 'agents' | 'contexts'
 type MemberSortKey = 'name' | 'email' | 'teams'
+
+type PasswordMail = { label: string; sent: (email: string) => string }
+
+const PASSWORD_MAILS = {
+  invitation: { label: 'Resend invite', sent: email => `New invitation sent to ${email}.` },
+  reset: {
+    label: 'Send password reset',
+    sent: email => `Email to reset the password sent to ${email}.`,
+  },
+  // Nobody knows which of the two it is, so the words are true for both.
+  unknown: {
+    label: 'Send password email',
+    sent: email => `An email to set a password was sent to ${email}.`,
+  },
+} satisfies Record<string, PasswordMail>
 
 export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: ProfileAdminHomeProps) {
   const router = useRouter()
@@ -84,10 +113,18 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
   )
   const [revokingInvitationId, setRevokingInvitationId] = useState<string | null>(null)
   const { showToast } = useToast()
+  const identity = useIdentityCapabilities()
+  const mode = identity.capabilities?.identityMode
+  const unified = mode === 'canonical'
+  const modeUnknown = identity.failed || mode === 'unavailable'
+  const administrators = useAdministrators(unified)
+  const [personToChange, setPersonToChange] = useState<PersonChangeTarget | null>(null)
+  const adminsBusy = unified ? administrators.loading : adminLoading
   const isInitialLoad = busy && !loaded
   const isListRefreshing = busy && loaded
   const deleteUserTeamCheckIdRef = useRef(0)
   const deleteUserRequestRef = useRef<DeleteAdminUserRequest | null>(null)
+  const overviewRead = useRef<AbortController | null>(null)
 
   function openUserTeams(user: AdminUser) {
     router.push(CONTROL_ROUTES.usersAndTeams.userTab(user.id, 'teams'))
@@ -115,20 +152,28 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
       return 'Teams group members who can access the Desktop App and define shared access assignments.'
     }
     if (activeTab === 'admins') {
-      return 'Admins are operators who can access Control UI. They do not receive Desktop App access from this tab.'
+      if (modeUnknown) return 'Admins can access Control UI.'
+      return unified
+        ? 'Admins are members who can also access Control UI. Their teams and agents are managed as for every member.'
+        : 'Admins are operators who can access Control UI. They do not receive Desktop App access from this tab.'
     }
     return 'Members are users who can access the Desktop App.'
-  }, [activeTab])
+  }, [activeTab, unified, modeUnknown])
 
   const handleAdminLoadingChange = useCallback((loading: boolean) => {
     setAdminLoading(loading)
   }, [])
 
   async function loadData() {
+    // Only the newest read counts: an older one may have begun before a change.
+    overviewRead.current?.abort()
+    const read = new AbortController()
+    overviewRead.current = read
     setBusy(true)
     setError('')
     try {
-      const overview = await getProfileAdminOverview()
+      const overview = await getProfileAdminOverview(read.signal)
+      if (read.signal.aborted) return
       const teamsList = Array.isArray(overview.teams) ? overview.teams : []
       setTeams(teamsList)
       setUsers(Array.isArray(overview.users) ? overview.users : [])
@@ -138,16 +183,26 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
       setTeamAgentCounts(overview.teamAgentCounts || {})
       setTeamContextCounts(overview.teamContextCounts || {})
     } catch (e) {
+      // The read that ended this one shows its own result.
+      if (read.signal.aborted) return
       setError(e instanceof Error ? e.message : 'Failed to load data')
     } finally {
-      setBusy(false)
-      setLoaded(true)
+      if (!read.signal.aborted) {
+        setBusy(false)
+        setLoaded(true)
+      }
     }
   }
 
   useEffect(() => {
     void loadData()
+    return () => overviewRead.current?.abort()
   }, [])
+
+  function refreshPeople() {
+    administrators.reload()
+    void loadData()
+  }
 
   // Filter teams locally as user types
   useEffect(() => {
@@ -257,10 +312,17 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
           onSort: () => memberSort.sortBy(column.key as MemberSortKey),
         }
   )
+  const shownAdminCounts = unified
+    ? {
+        admins: administrators.list?.admins.length ?? 0,
+        invitations: administrators.list?.invitations.length ?? 0,
+      }
+    : adminCounts
+  const adminsCounted = unified ? administrators.list !== null : !modeUnknown
   const adminsTabLabel =
-    activeTab === 'admins'
-      ? `Admins (${adminCounts.admins}${
-          adminCounts.invitations ? `, ${adminCounts.invitations} pending` : ''
+    activeTab === 'admins' && adminsCounted
+      ? `Admins (${shownAdminCounts.admins}${
+          shownAdminCounts.invitations ? `, ${shownAdminCounts.invitations} pending` : ''
         })`
       : 'Admins'
 
@@ -270,6 +332,48 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
 
   function openUser(user: AdminUser) {
     router.push(CONTROL_ROUTES.usersAndTeams.user(user.id))
+  }
+
+  /**
+   * What an administrator can do with the access of a member. With unified accounts the
+   * list of administrators says who is one: `controlAdminId` only finds an old account
+   * with the same address.
+   */
+  function accessActions(user: AdminUser): RowActionMenuItem[] {
+    if (mode === 'legacy') {
+      return [
+        {
+          key: 'admin',
+          label: user.controlAdminId ? 'View administrator access' : 'Create administrator access',
+          disabled: busy && !loaded,
+          onClick: () => openAdminAccessForUser(user),
+        },
+        {
+          key: 'delete',
+          label: 'Delete member',
+          danger: true,
+          disabled: busy && !loaded,
+          onClick: () => void openDeleteUserDialog(user),
+        },
+      ]
+    }
+    if (!administrators.list) return []
+    const administrator = administrators.list.admins.find(({ id }) => id === user.id)
+    const change = (kind: PersonChangeTarget['change']) => () =>
+      setPersonToChange({ userId: user.id, change: kind })
+    const remove = { key: 'remove', label: 'Remove', danger: true, onClick: change('remove') }
+    if (!administrator) {
+      return [{ key: 'promote', label: 'Make administrator', onClick: change('promote') }, remove]
+    }
+    const view = {
+      key: 'admin',
+      label: 'View administrator access',
+      onClick: () =>
+        router.push(CONTROL_ROUTES.usersAndTeams.admins({ highlightAdminId: administrator.id })),
+    }
+    return administrator.isCurrent
+      ? [view]
+      : [view, { key: 'demote', label: 'Demote', onClick: change('demote') }, remove]
   }
 
   function openAdminAccessForUser(user: AdminUser) {
@@ -325,15 +429,44 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
     }
   }
 
+  /** An administrator gets no invitation for a missing password, but the mail of a reset. */
+  function passwordMailOf(user: AdminUser): PasswordMail {
+    if (mode === 'legacy') return PASSWORD_MAILS.invitation
+    if (!administrators.list) return PASSWORD_MAILS.unknown
+    return administrators.list.admins.some(({ id }) => id === user.id)
+      ? PASSWORD_MAILS.reset
+      : PASSWORD_MAILS.invitation
+  }
+
+  /** The same entry in the lists of members and of administrators. */
+  function passwordMailActions(user: AdminUser | undefined): RowActionMenuItem[] {
+    if (!user?.passwordPendingFromAcceptedInvitation) return []
+    const resending = resendingPasswordSetupUserId === user.id
+    return [
+      {
+        key: 'resend',
+        label: resending ? 'Sending…' : passwordMailOf(user).label,
+        disabled: (busy && !loaded) || resending,
+        onClick: () => void resendPasswordSetupInvitation(user),
+      },
+    ]
+  }
+
   async function resendPasswordSetupInvitation(user: AdminUser) {
     setResendingPasswordSetupUserId(user.id)
     setError('')
     try {
       await resendAdminUserPasswordSetupInvitation(user.id)
-      showToast(`New invitation sent to ${user.email}.`, { tone: 'success' })
+      showToast(passwordMailOf(user).sent(user.email), { tone: 'success' })
       await loadData()
     } catch (e) {
-      const message = e instanceof Error ? e.message : 'Failed to resend invitation'
+      const message = unified
+        ? describeMailError(e)
+        : e instanceof Error
+          ? e.message
+          : 'Failed to resend invitation'
+      // Before the message, because a new read takes the last one away.
+      if (unified && saysPersonIsGone(e)) refreshPeople()
       setError(message)
       showToast(message, { tone: 'error' })
     } finally {
@@ -429,7 +562,8 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
         { tone: 'success' }
       )
     } catch (e) {
-      setDeleteDialogError(e instanceof Error ? e.message : 'Failed to delete member')
+      if (saysIdentityCapabilitiesChanged(e)) identity.reload()
+      setDeleteDialogError(describeOldAccountError(e, 'Failed to delete member'))
     } finally {
       setDeleteSubmitting(false)
     }
@@ -452,7 +586,7 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                 type="button"
                 className="cu-btn cu-btn--primary cu-btn--sm"
                 onClick={() => router.push(CONTROL_ROUTES.usersAndTeams.newAdmin())}
-                disabled={adminLoading}
+                disabled={adminsBusy || (mode !== 'legacy' && !unified)}
               >
                 Invite admin
               </button>
@@ -481,12 +615,14 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
               <button
                 type="button"
                 className="cu-btn cu-btn--icon cu-btn--toolbar"
-                onClick={() => setAdminRefreshKey(key => key + 1)}
-                disabled={adminLoading}
-                aria-label={adminLoading ? 'Refreshing admins...' : 'Reload admins'}
+                onClick={() =>
+                  unified ? administrators.reload() : setAdminRefreshKey(key => key + 1)
+                }
+                disabled={adminsBusy}
+                aria-label={adminsBusy ? 'Refreshing admins...' : 'Reload admins'}
               >
                 <IconRefresh
-                  className={adminLoading ? 'cu-spin' : undefined}
+                  className={adminsBusy ? 'cu-spin' : undefined}
                   width={18}
                   height={18}
                 />
@@ -543,7 +679,13 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                     ? 'Search teams'
                     : 'Search members'
               }
-              disabled={activeTab === 'admins' ? adminLoading : isInitialLoad}
+              disabled={
+                activeTab === 'admins'
+                  ? unified
+                    ? administrators.loading && !administrators.list
+                    : adminLoading
+                  : isInitialLoad
+              }
             />
           }
         />
@@ -577,14 +719,35 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
             {activeTabDescription}
           </p>
 
+          <SetupAdministratorPrompt
+            administrators={administrators.list?.admins ?? []}
+            onChoose={setPersonToChange}
+          />
+
           {activeTab === 'admins' ? (
-            <ControlAdminsPanel
-              highlightedAdminId={highlightedAdminId}
-              searchInput={adminSearchInput}
-              refreshKey={adminRefreshKey}
-              onCountsChange={setAdminCounts}
-              onLoadingChange={handleAdminLoadingChange}
-            />
+            unified ? (
+              <AdministratorsPanel
+                administrators={administrators}
+                highlightedAdminId={highlightedAdminId}
+                searchInput={adminSearchInput}
+                onChoose={setPersonToChange}
+                passwordMailActions={userId =>
+                  passwordMailActions(users.find(({ id }) => id === userId))
+                }
+                onModeChanged={identity.reload}
+              />
+            ) : mode === 'legacy' ? (
+              <ControlAdminsPanel
+                highlightedAdminId={highlightedAdminId}
+                searchInput={adminSearchInput}
+                refreshKey={adminRefreshKey}
+                onCountsChange={setAdminCounts}
+                onLoadingChange={handleAdminLoadingChange}
+                onModeChanged={identity.reload}
+              />
+            ) : (
+              <IdentityModeNotice identity={identity} />
+            )
           ) : activeTab === 'teams' ? (
             <TableViewport className="cu-table-wrap">
               <DataTable className="eft-table cu-table cu-table--profile cu-table--header-band">
@@ -686,6 +849,10 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
             </TableViewport>
           ) : (
             <>
+              {modeUnknown ? <IdentityModeNotice identity={identity} /> : null}
+              {administrators.error ? (
+                <div className="cu-banner cu-banner--error">{administrators.error}</div>
+              ) : null}
               {showPendingInvitations ? (
                 <div className="cu-profile-section">
                   <p className="cu-profile-section__label">Pending invitations</p>
@@ -863,36 +1030,8 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                                   label: 'View member details',
                                   onClick: () => openUser(user),
                                 },
-                                ...(user.passwordPendingFromAcceptedInvitation
-                                  ? [
-                                      {
-                                        key: 'resend',
-                                        label:
-                                          resendingPasswordSetupUserId === user.id
-                                            ? 'Sending…'
-                                            : 'Resend invite',
-                                        disabled:
-                                          (busy && !loaded) ||
-                                          resendingPasswordSetupUserId === user.id,
-                                        onClick: () => void resendPasswordSetupInvitation(user),
-                                      },
-                                    ]
-                                  : []),
-                                {
-                                  key: 'admin',
-                                  label: user.controlAdminId
-                                    ? 'View administrator access'
-                                    : 'Create administrator access',
-                                  disabled: busy && !loaded,
-                                  onClick: () => openAdminAccessForUser(user),
-                                },
-                                {
-                                  key: 'delete',
-                                  label: 'Delete member',
-                                  danger: true,
-                                  disabled: busy && !loaded,
-                                  onClick: () => void openDeleteUserDialog(user),
-                                },
+                                ...passwordMailActions(user),
+                                ...accessActions(user),
                               ]}
                             />
                           </td>
@@ -1150,6 +1289,13 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
           </div>
         </div>
       )}
+      <PersonChangeDialog
+        target={personToChange}
+        onClose={() => setPersonToChange(null)}
+        onChanged={refreshPeople}
+        onOutdated={refreshPeople}
+        onModeChanged={identity.reload}
+      />
     </>
   )
 }

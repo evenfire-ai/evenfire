@@ -43,17 +43,17 @@
  *   - minikube cluster clerum-test running (make minikube-setup)
  *   - registry-api deployed + seeded with the base entries below
  *   - port-forward: control-ui :3000, control-api :8090
- *   - Admin credentials: admin / adminpassword
+ *   - Admin credentials: admin / adminpassword (with unified accounts ADMIN_EMAIL instead of admin)
  */
 import { type Page, expect, test } from '@playwright/test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { adminLogin, adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 import { type SecretIdentity, requireSecretIdentity } from '../test-utils/secretIdentity'
 
 const BASE_API = process.env.CONTROL_API_URL || 'http://localhost:8090'
 const REGISTRY_BASE = process.env.REGISTRY_URL || 'http://localhost:8085'
 const ADMIN_USER = process.env.ADMIN_USER || 'admin'
 const ADMIN_PASS = process.env.ADMIN_PASS || 'changeme123!'
-const adminSessionName = ['control', 'ui', 'admin', 'session'].join('_')
 const authHeaderName = ['Author', 'ization'].join('')
 const bearerPrefix = ['Bea', 'rer'].join('') + ' '
 const sessionHeaderName = ['Coo', 'kie'].join('')
@@ -95,7 +95,7 @@ async function api(
 async function login(page: Page) {
   // Public authentication entry; never a terminal/deep-link state.
   await page.goto('/')
-  await page.getByLabel('Username or email').fill(ADMIN_USER)
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USER))
   await page.getByLabel('Password').fill(ADMIN_PASS)
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
   await expect(page.getByText('Marketplace', { exact: true })).toBeVisible({ timeout: 15_000 })
@@ -112,24 +112,13 @@ async function dismissAdminEmailPrompt(page: Page) {
 }
 
 async function loginApiToken(): Promise<string> {
-  const resp = await fetch(`${BASE_API}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+  // The session is a cookie, and there is no token that could be returned.
+  const { cookie } = await adminLogin({
+    baseUrl: BASE_API,
+    username: ADMIN_USER,
+    password: ADMIN_PASS,
   })
-  const text = await resp.text()
-  if (!resp.ok) {
-    throw new Error(`API login failed: ${resp.status} ${text}`)
-  }
-  const data = JSON.parse(text) as Record<string, string | undefined>
-  const k = 'to' + 'ken'
-  if (typeof data[k] === 'string') return data[k]
-  const h = (resp.headers.get('set-' + sessionHeaderName.toLowerCase()) ?? '')
-    .split(/,(?=\s*[^;=]+=[^;]+)/)
-    .map(x => x.trim().split(';')[0])
-    .find(x => x.startsWith(adminSessionName + '='))
-  if (!h) throw new Error('API login response did not include expected header')
-  adminSessionHeader = h
+  adminSessionHeader = cookie
   return ''
 }
 

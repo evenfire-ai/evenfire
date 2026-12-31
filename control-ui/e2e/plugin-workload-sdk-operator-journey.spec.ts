@@ -24,6 +24,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { adminLogin, adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 const BASE_API =
   process.env.CONTROL_API_BASE_URL ||
@@ -83,7 +84,6 @@ const USER_EMAIL =
 const INSTALLED_RECIPE_NAME =
   process.env.E2E_PLUGIN_SDK_RECIPE_NAME || process.env.E2E_SANDBOX_UI_RECIPE || ''
 const KEEP_GRANTS = process.env.E2E_PLUGIN_SDK_KEEP_GRANTS === '1'
-const adminSessionName = ['control', 'ui', 'admin', 'session'].join('_')
 const authHeaderName = ['Author', 'ization'].join('')
 const bearerPrefix = ['Bea', 'rer'].join('') + ' '
 const sessionHeaderName = ['Coo', 'kie'].join('')
@@ -213,24 +213,12 @@ async function api(
 }
 
 async function loginApiToken(): Promise<string> {
-  const resp = await fetch(`${BASE_API}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: ADMIN_USER, password: ADMIN_PASS }),
+  // The session is a cookie, and there is no token that could be returned.
+  const { cookie } = await adminLogin({
+    baseUrl: BASE_API,
+    username: ADMIN_USER,
+    password: ADMIN_PASS,
   })
-  const text = await resp.text()
-  if (!resp.ok) throw new Error(`API login failed: ${resp.status} ${text}`)
-  const data = JSON.parse(text) as { token?: string }
-  if (typeof data.token === 'string' && data.token) return data.token
-
-  // The current admin auth contract intentionally returns the token only as
-  // an HttpOnly session cookie. Keep the API helper aligned with the browser
-  // path instead of weakening the server or assuming a bearer token exists.
-  const cookie = (resp.headers.get('set-' + sessionHeaderName.toLowerCase()) ?? '')
-    .split(/,(?=\s*[^;=]+=[^;]+)/)
-    .map(value => value.trim().split(';')[0])
-    .find(value => value.startsWith(`${adminSessionName}=`))
-  if (!cookie) throw new Error('API login response did not include the admin session cookie')
   adminSessionHeader = cookie
   return ''
 }
@@ -254,7 +242,7 @@ async function dismissAdminEmailReminder(page: Page): Promise<void> {
 async function uiLogin(page: Page): Promise<void> {
   await page.goto('/')
   await expect(page.getByRole('button', { name: /^Sign in$/ })).toBeVisible({ timeout: 15_000 })
-  await page.getByLabel('Username or email').fill(ADMIN_USER)
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USER))
   await page.getByLabel('Password').fill(ADMIN_PASS)
   await page.getByRole('button', { name: /^Sign in$/ }).click()
   await expect(page.getByText('Marketplace')).toBeVisible({ timeout: 20_000 })

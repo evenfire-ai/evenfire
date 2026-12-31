@@ -181,7 +181,7 @@ export default function RegistryConnectPanel() {
         setFormError('That organization name is not available. Try a different one.')
       else if (code === 'org_name_taken')
         setFormError(
-          'That organization name is already taken. Try a different one. Registration attempts are limited to about 5 per day, so choose carefully.'
+          'That organization name is already taken. A name stays taken when an installation disconnects, so this also happens if you used it before. Choose a different name, or ask the people who run the Registry. Registration attempts are limited to about 5 per day, so choose carefully.'
         )
       else if (code === 'registration_capacity')
         setFormError('The registry is not accepting new registrations right now. Try again later.')

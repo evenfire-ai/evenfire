@@ -2,6 +2,7 @@ const PUBLIC_CONTROL_UI_PREFIXES = [
   '/admin-email-confirmations',
   '/admin-invitations',
   '/admin-password-resets',
+  '/control-admin-onboarding',
 ] as const
 
 export function isPublicControlUiPath(pathname: string): boolean {

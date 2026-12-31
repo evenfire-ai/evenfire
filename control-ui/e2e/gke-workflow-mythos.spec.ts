@@ -11,7 +11,7 @@
  * Prerequisites:
  *   - GKE cluster with all Clerum services running v0.9.5+
  *   - Port-forwards: control-ui :3000, control-api :8090
- *   - Admin credentials: admin / changeme123!
+ *   - Admin credentials: admin / changeme123! (with unified accounts ADMIN_EMAIL instead of admin)
  *   - clerum-model-secret-mapping + LLM API keys configured
  *   - web-search MCP image available: ghcr.io/aas-ee/open-web-search:latest
  *
@@ -19,6 +19,7 @@
  *   cd control-ui && npx playwright test e2e/gke-workflow-mythos.spec.ts
  */
 import { type Download, type Page, expect, test } from '@playwright/test'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 // ── Config ───────────────────────────────────────────────────────────────
 // 12 min max per workflow. Rationale: per-step `timeoutSeconds` sum to 600s
@@ -39,7 +40,7 @@ async function login(page: Page): Promise<void> {
   await page.goto('/')
   // Login form uses htmlFor/id (app/page.tsx:520-554) — no placeholder attribute.
   await page.waitForSelector('#cu-login-user', { timeout: 10_000 })
-  await page.fill('#cu-login-user', ADMIN_USER)
+  await page.fill('#cu-login-user', await adminSignInNameOn(page, ADMIN_USER))
   await page.fill('#cu-login-pass', ADMIN_PASS)
   await page.click('button[type="submit"]')
   await page.waitForSelector('text=Marketplace', { timeout: 15_000 })

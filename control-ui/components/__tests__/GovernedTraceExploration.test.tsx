@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { getAdminUsers, getControlAdmins } from '@lib/api'
 import { getGovernedTraceEvents } from '@lib/governedTrace'
 import { GovernedEventExplorer } from '../GovernedTraceSurface/GovernedEventExplorer'
+import { ADA, BO, administrator } from './fixtures/administrators'
 
 const navigation = vi.hoisted(() => ({
   pathname: '/traces/administrative',
@@ -315,6 +317,100 @@ describe('GovernedEventExplorer', () => {
       '/users-and-teams/teams/team-1'
     )
     expect(screen.queryByText('Unavailable')).not.toBeInTheDocument()
+  })
+
+  // operatorIdentitySql in control-api/src/services/tracing/operatorIdentitySql.ts.
+  it.each([
+    {
+      kind: 'canonical_admin',
+      operator: { operatorPrincipalId: ADA, operatorDisplayName: 'Ada' },
+      name: 'Ada',
+      status: 'Verified administrator with a member account',
+      href: `/users-and-teams/users/${ADA}`,
+    },
+    {
+      kind: 'deployment_operator',
+      operator: {
+        operatorPrincipalId: null,
+        operatorDisplayName: null,
+        initiatingHumanSub: null,
+        actorSub: null,
+      },
+      name: 'Deployment operator',
+      status: 'Ran a command in the deployment',
+      href: null,
+    },
+    {
+      kind: 'kind_of_a_later_version',
+      operator: { operatorPrincipalId: 'someone', operatorDisplayName: null },
+      name: 'operator-sub-1',
+      status: 'kind_of_a_later_version',
+      href: null,
+    },
+  ])('shows an operator of the kind $kind with name and kind', async expected => {
+    mockGetEvents.mockResolvedValue({
+      events: [
+        {
+          ...ADMIN_EVENT,
+          ...expected.operator,
+          operatorPrincipalKind: expected.kind as 'canonical_admin',
+          delegatedActorSub: null,
+          sourceKind: 'control_api_local',
+        },
+      ],
+      nextCursor: null,
+      capturedHighWatermark: '42',
+    })
+    render(
+      <GovernedEventExplorer
+        family="administrative"
+        subtitle="Administrative changes"
+        title="Administrative"
+      />
+    )
+    expect(await screen.findByText(expected.status)).toBeInTheDocument()
+    const name = screen.getByText(expected.name)
+    expect(name.closest('a')?.getAttribute('href') ?? null).toBe(expected.href)
+    expect(screen.queryByText('Not delegated (local Control UI action)') !== null).toBe(
+      expected.kind === 'canonical_admin'
+    )
+  })
+
+  it('offers administrators with a member account once, with their name', async () => {
+    const users = [
+      { id: ADA, name: 'Ada', email: 'ada@example.com', displayName: null, picture: null },
+      { id: BO, name: 'Bo', email: 'bo@example.com', displayName: null, picture: null },
+    ]
+    vi.mocked(getAdminUsers).mockResolvedValueOnce({ items: users } as never)
+    vi.mocked(getControlAdmins).mockResolvedValueOnce({
+      admins: [administrator()],
+      invitations: [],
+    } as never)
+    mockGetEvents.mockResolvedValue({
+      events: [ADMIN_EVENT],
+      nextCursor: null,
+      capturedHighWatermark: '40',
+    })
+    render(
+      <GovernedEventExplorer
+        family="administrative"
+        subtitle="Administrative changes"
+        title="Administrative"
+      />
+    )
+    await screen.findByText('Permission grant')
+    fireEvent.click(screen.getByRole('button', { name: 'Filter Operator' }))
+    expect(await screen.findByText('Administrator · ada@example.com')).toBeInTheDocument()
+    expect(await screen.findByText('Platform user · bo@example.com')).toBeInTheDocument()
+    expect(screen.getByText('Administrator · ada@example.com')).toBeInTheDocument()
+    expect(screen.getAllByRole('option', { name: /^(Ada|Bo),/ })).toHaveLength(2)
+    fireEvent.click(screen.getByRole('option', { name: `Ada, ${ADA}` }))
+    await waitFor(() =>
+      expect(navigation.replace).toHaveBeenCalledWith(
+        `/traces/administrative?window=24h&operatorUserId=${ADA}`,
+        { scroll: false }
+      )
+    )
   })
 
   it('shows a non-human permission target without mislabeling it as a user', async () => {

@@ -14,9 +14,11 @@ import { TablePanelHeader } from '@components/TablePanelHeader'
 import { useTheme } from '@components/ThemeContext'
 import { useToast } from '@components/Toast'
 import { Button, Field, TextInput } from '@components/ui'
+import { ownAddressErrorText, ownPasswordErrorText } from '@lib/administratorSignInErrors'
 import {
   getControlUISettingsMe,
   requestControlUISettingsEmailChange,
+  updateAdministratorPassword,
   updateControlUISettingsPassword,
   updateControlUISettingsUsername,
 } from '@lib/api'
@@ -29,7 +31,11 @@ interface ControlSettingsPanelProps {
 }
 
 export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSettingsPanelProps) {
-  const { checkAuth, logout } = useAuth()
+  const { authState, checkAuth, logout } = useAuth()
+  // Only a unified account has a name. It has no username, and no alerts about a missing account.
+  // The session says it, so it is known also when the settings below cannot be read.
+  const { name } = authState
+  const isUnified = name !== undefined
   const { setThemeMode, themeMode } = useTheme()
   const searchParams = useSearchParams()
   const { showToast } = useToast()
@@ -168,7 +174,11 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
       showToast('Confirmation email sent.', { tone: 'success' })
     } catch (saveError) {
       setProfileError(
-        saveError instanceof Error ? saveError.message : 'Failed to send confirmation email'
+        isUnified
+          ? ownAddressErrorText(saveError)
+          : saveError instanceof Error
+            ? saveError.message
+            : 'Failed to send confirmation email'
       )
     } finally {
       setSavingProfile(false)
@@ -201,14 +211,18 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
     }
     setSavingPassword(true)
     try {
-      await updateControlUISettingsPassword({
-        currentPassword,
-        newPassword,
-      })
+      const change = isUnified ? updateAdministratorPassword : updateControlUISettingsPassword
+      await change({ currentPassword, newPassword })
       showToast('Password updated. Sign in again.', { tone: 'success' })
       await logout()
     } catch (saveError) {
-      setPasswordError(saveError instanceof Error ? saveError.message : 'Failed to update password')
+      setPasswordError(
+        isUnified
+          ? ownPasswordErrorText(saveError)
+          : saveError instanceof Error
+            ? saveError.message
+            : 'Failed to update password'
+      )
     } finally {
       setSavingPassword(false)
     }
@@ -223,7 +237,11 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
             Settings
           </>
         }
-        subtitle="Manage your Control UI admin account and theme."
+        subtitle={
+          isUnified
+            ? 'Manage your Evenfire account and theme.'
+            : 'Manage your Control UI admin account and theme.'
+        }
       />
       <div className="cu-card__body">
         {error ? <div className="cu-banner cu-banner--error">{error}</div> : null}
@@ -235,6 +253,8 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
                 type="button"
                 variant="secondary"
                 size="sm"
+                // Until there is a session, nobody knows which request changes the password.
+                disabled={!authState.isLoggedIn}
                 onClick={() => setShowPasswordModal(true)}
               >
                 Change password
@@ -243,22 +263,24 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
             <div className="cu-settings-list">
               <div className="cu-settings-row">
                 <div className="cu-settings-row__main">
-                  <span className="cu-settings-row__label">Username</span>
+                  <span className="cu-settings-row__label">{isUnified ? 'Name' : 'Username'}</span>
                   <span className="cu-settings-row__value">
-                    {loading ? 'Loading...' : username || 'Not set'}
+                    {loading ? 'Loading...' : (isUnified ? name : username) || 'Not set'}
                   </span>
                 </div>
-                <div className="cu-settings-row__actions">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => beginEditing('username')}
-                    disabled={loading || editingField !== null}
-                  >
-                    Edit
-                  </Button>
-                </div>
+                {isUnified ? null : (
+                  <div className="cu-settings-row__actions">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => beginEditing('username')}
+                      disabled={loading || editingField !== null}
+                    >
+                      Edit
+                    </Button>
+                  </div>
+                )}
               </div>
 
               <div className="cu-settings-row">
@@ -367,7 +389,7 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
               </label>
             </div>
             <div className="cu-settings-list">
-              {hasResettableAlerts ? (
+              {hasResettableAlerts && !isUnified ? (
                 <div className="cu-settings-row">
                   <div className="cu-settings-row__main">
                     <span className="cu-settings-row__label">Reset Alerts</span>
@@ -428,7 +450,11 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
         open={editingField === 'email'}
         initialValue={pendingEmailChange?.email || email}
         title="Change email"
-        description="We will send a confirmation link before replacing your current email."
+        description={
+          isUnified
+            ? 'We will send a confirmation link to the new address. When you open it, your session in Control UI ends, and you sign in with the new address.'
+            : 'We will send a confirmation link before replacing your current email.'
+        }
         pending={savingProfile}
         error={editingField === 'email' ? profileError : undefined}
         isValid={emailValid}
@@ -457,7 +483,11 @@ export function ControlSettingsPanel({ emailConfirmationStatus }: ControlSetting
       <SimpleEditDialog
         open={showPasswordModal}
         title="Change password"
-        description="Confirm your current password, then choose a new password."
+        description={
+          isUnified
+            ? 'Confirm your current password, then choose a new one for Control UI, Profile UI and the Desktop App. All your sessions end.'
+            : 'Confirm your current password, then choose a new password.'
+        }
         pending={savingPassword}
         error={passwordError}
         isDirty={currentPassword.length > 0 || newPassword.length > 0 || confirmPassword.length > 0}

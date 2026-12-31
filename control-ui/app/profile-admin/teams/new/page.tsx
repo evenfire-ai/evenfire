@@ -24,6 +24,7 @@ import {
   updateAdminTeamContexts,
 } from '@lib/api'
 import type { AdminUser, HostResource } from '@lib/api'
+import { useAdministratorIds } from '@lib/hooks/useAdministratorIds'
 import { permissionsForTeamRole, setDeletePermission, setInvitePermission } from '@lib/teamRoles'
 
 type Role = 'admin' | 'inviter' | 'member'
@@ -57,6 +58,7 @@ function hostNameFromResource(item: HostResource) {
 export default function CreateTeamPage() {
   const router = useRouter()
   const { showToast } = useToast()
+  const administratorIds = useAdministratorIds()
 
   const [loadingReferenceData, setLoadingReferenceData] = useState(true)
   const [users, setUsers] = useState<AdminUser[]>([])
@@ -205,7 +207,7 @@ export default function CreateTeamPage() {
 
       await Promise.all(
         Object.entries(selectedMemberRoles).map(([userId, role]) =>
-          addAdminTeamMember(teamId, userId, role)
+          addAdminTeamMember(teamId, userId, administratorIds.has(userId) ? 'member' : role)
         )
       )
       // The Contexts follow the agents: a Context stored without its agent would
@@ -327,34 +329,42 @@ export default function CreateTeamPage() {
                                           </span>
                                         </span>
                                       </td>
-                                      <td className="cu-permission-cell">
-                                        <input
-                                          type="checkbox"
-                                          checked={permissions.canInviteMembers}
-                                          disabled={saving}
-                                          onChange={event =>
-                                            updateMemberRole(
-                                              user.id,
-                                              setInvitePermission(role, event.target.checked)
-                                            )
-                                          }
-                                          aria-label={`Can invite members for ${label}`}
-                                        />
-                                      </td>
-                                      <td className="cu-permission-cell">
-                                        <input
-                                          type="checkbox"
-                                          checked={permissions.canDeleteMembers}
-                                          disabled={saving}
-                                          onChange={event =>
-                                            updateMemberRole(
-                                              user.id,
-                                              setDeletePermission(role, event.target.checked)
-                                            )
-                                          }
-                                          aria-label={`Can delete members for ${label}`}
-                                        />
-                                      </td>
+                                      {administratorIds.has(user.id) ? (
+                                        <td className="cu-permission-cell" colSpan={2}>
+                                          Administrator
+                                        </td>
+                                      ) : (
+                                        <>
+                                          <td className="cu-permission-cell">
+                                            <input
+                                              type="checkbox"
+                                              checked={permissions.canInviteMembers}
+                                              disabled={saving}
+                                              onChange={event =>
+                                                updateMemberRole(
+                                                  user.id,
+                                                  setInvitePermission(role, event.target.checked)
+                                                )
+                                              }
+                                              aria-label={`Can invite members for ${label}`}
+                                            />
+                                          </td>
+                                          <td className="cu-permission-cell">
+                                            <input
+                                              type="checkbox"
+                                              checked={permissions.canDeleteMembers}
+                                              disabled={saving}
+                                              onChange={event =>
+                                                updateMemberRole(
+                                                  user.id,
+                                                  setDeletePermission(role, event.target.checked)
+                                                )
+                                              }
+                                              aria-label={`Can delete members for ${label}`}
+                                            />
+                                          </td>
+                                        </>
+                                      )}
                                       <td>
                                         <RowActionMenu
                                           ariaLabel={`Actions for ${label}`}

@@ -11,14 +11,20 @@ import {
 } from '@clerum/frontend-components'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { DetailPageShell } from '@components/DetailPageShell'
+import { IdentityModeNotice } from '@components/IdentityModeNotice'
+import { MemberAccessSection } from '@components/MemberAccessSection'
+import { MemberAddressDialog } from '@components/MemberAddressDialog'
+import { PersonChangeDialog } from '@components/PersonChangeDialog'
+import type { PersonChangeTarget } from '@components/PersonChangeDialog/types'
 import { RowActionsMenu } from '@components/RowActionsMenu'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TeamRolePermissionEditor } from '@components/TeamRolePermissionEditor'
 import { useToast } from '@components/Toast'
-import { CheckboxField } from '@components/ui'
+import { Button, CheckboxField } from '@components/ui'
 import { MEMBER_REMOVAL_ENDS } from '@constants/memberRemoval'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { partitionVisibleAccess } from '@lib/accessVisibility'
+import { describeAdministratorError, describeOldAccountError } from '@lib/administratorErrors'
 import {
   AGENT_ACCESS_CHANNELS_NOTE,
   applyAgentAccessCompatibilityUpdate,
@@ -28,6 +34,11 @@ import {
   teamsKeepingAgent,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
+import { useAdministrators } from '@lib/hooks/useAdministrators'
+import { useIdentityCapabilities } from '@lib/hooks/useIdentityCapabilities'
+import { saysIdentityCapabilitiesChanged } from '@lib/identityCapabilities'
+import { observedPersonOf } from '@lib/observedPerson'
+import type { ObservedPerson } from '@lib/observedPerson.types'
 import type { DeleteCandidateTeam } from '@lib/profileAdminDelete'
 import { formatTeamNames, getSoloMemberTeamsForUser } from '@lib/profileAdminDelete'
 import { IconUsers } from '../../../../components/Sidebar/icons'
@@ -89,14 +100,36 @@ function parseUserTab(value: string | undefined): UserTab {
 
 export default function UserDetailsPage() {
   const params = useParams<{ userId: string; tab?: string }>()
-  const router = useRouter()
   const userId = decodeURIComponent(params.userId || '')
+  // Another person is another page: a late answer or an open dialog never meets the next one.
+  return <UserDetails key={userId} userId={userId} tab={params.tab} />
+}
+
+function UserDetails({ userId, tab }: { userId: string; tab: string | undefined }) {
+  const router = useRouter()
   const { showToast } = useToast()
   const { confirm, confirmDialog } = useConfirmDialog()
   const deleteUserTeamCheckIdRef = useRef(0)
   const deleteUserRequestRef = useRef<DeleteAdminUserRequest | null>(null)
 
-  const [activeTab, setActiveTab] = useState<UserTab>(() => parseUserTab(params.tab))
+  const identity = useIdentityCapabilities()
+  const mode = identity.capabilities?.identityMode
+  const unified = mode === 'canonical'
+  const modeUnknown = identity.failed || mode === 'unavailable'
+  const administrators = useAdministrators(unified)
+  // Only with unified accounts, where the answer says who administers.
+  const [person, setPerson] = useState<ObservedPerson | null>(null)
+  const administers = person?.isAdministrator === true
+  const removed = person?.isRemoved === true
+  const isCurrent = administrators.list?.admins.some(
+    admin => admin.isCurrent && admin.id === userId
+  )
+  const [personToChange, setPersonToChange] = useState<PersonChangeTarget | null>(null)
+  const [changingAddress, setChangingAddress] = useState(false)
+  const [addressToConfirm, setAddressToConfirm] = useState('')
+  const loadIdRef = useRef(0)
+
+  const [activeTab, setActiveTab] = useState<UserTab>(() => parseUserTab(tab))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [initialLoading, setInitialLoading] = useState(true)
@@ -214,8 +247,8 @@ export default function UserDetailsPage() {
   )
 
   useEffect(() => {
-    setActiveTab(parseUserTab(params.tab))
-  }, [params.tab])
+    setActiveTab(parseUserTab(tab))
+  }, [tab])
 
   useEffect(() => {
     if (activeTab === 'linked-accounts') setLinkedAccountsRefreshDisabled(true)
@@ -280,6 +313,8 @@ export default function UserDetailsPage() {
   }
 
   async function loadData() {
+    const loadId = loadIdRef.current + 1
+    loadIdRef.current = loadId
     setBusy(true)
     setError('')
     try {
@@ -305,6 +340,8 @@ export default function UserDetailsPage() {
         ) as Promise<{ items?: CommunicationChannelItem[] }>,
       ])
 
+      if (loadIdRef.current !== loadId) return
+      setPerson(context.adminGeneration === undefined ? null : observedPersonOf(context))
       setEmailDraft(context.email || '')
       setUserName(context.name || context.displayName || context.email || '')
       setContactEmailsDraft(uniqueTrimmed(context.channels.emails || [], true))
@@ -344,16 +381,34 @@ export default function UserDetailsPage() {
       setCommunicationChannels(communicationChannelsData.items || [])
       setAvailableContextIds(ids)
     } catch (e) {
+      if (loadIdRef.current !== loadId) return
       setError(e instanceof Error ? e.message : 'Failed to load member details')
     } finally {
-      setBusy(false)
-      setInitialLoading(false)
+      if (loadIdRef.current === loadId) {
+        setBusy(false)
+        setInitialLoading(false)
+      }
     }
   }
 
   useEffect(() => {
     void loadData()
-  }, [userId])
+    return () => {
+      loadIdRef.current += 1
+    }
+  }, [])
+
+  function refreshPerson() {
+    administrators.reload()
+    void loadData()
+  }
+
+  function showPerson(next: ObservedPerson) {
+    setPerson(next)
+    setEmailDraft(next.email)
+    // Their teams and agents ended with the account.
+    if (next.isRemoved) refreshPerson()
+  }
 
   async function saveProfile(): Promise<boolean> {
     setBusy(true)
@@ -365,12 +420,14 @@ export default function UserDetailsPage() {
         slackUserNames: uniqueTrimmed([...slackHandlesInput, newSlackHandle]),
         telegramIds: uniqueTrimmed([...telegramIdsInput, newTelegramId]),
       }
-      const payload: { email: string; name: string; channels: AdminUserChannels } = {
-        email: contactEmailInput.trim().toLowerCase(),
+      const payload: { email?: string; name: string; channels: AdminUserChannels } = {
+        // With unified accounts the address has a request of its own.
+        ...(mode === 'legacy' ? { email: contactEmailInput.trim().toLowerCase() } : {}),
         name: contactNameInput.trim(),
         channels,
       }
       const updated = await updateAdminUserContext(userId, payload)
+      if (updated.adminGeneration !== undefined) setPerson(observedPersonOf(updated))
       setUserName(updated.name || updated.displayName || updated.email || '')
       setEmailDraft(updated.email || '')
       setContactEmailsDraft(uniqueTrimmed(updated.channels.emails || channels.emails, true))
@@ -407,7 +464,12 @@ export default function UserDetailsPage() {
       }
       return true
     } catch (e) {
-      setContactDialogError(e instanceof Error ? e.message : 'Failed to update member profile')
+      if (saysIdentityCapabilitiesChanged(e)) identity.reload()
+      setContactDialogError(
+        unified
+          ? describeAdministratorError(e)
+          : describeOldAccountError(e, 'Failed to update member profile')
+      )
       return false
     } finally {
       setBusy(false)
@@ -416,16 +478,17 @@ export default function UserDetailsPage() {
 
   async function addUserToTeams(): Promise<boolean> {
     if (selectedTeamIdsToAdd.length === 0) return false
+    const role = administers ? 'member' : selectedRoleToAdd
     setBusy(true)
     setAddTeamDialogError('')
     try {
       await Promise.all(
-        selectedTeamIdsToAdd.map(teamId => addAdminTeamMember(teamId, userId, selectedRoleToAdd))
+        selectedTeamIdsToAdd.map(teamId => addAdminTeamMember(teamId, userId, role))
       )
       const teams = await Promise.all(selectedTeamIdsToAdd.map(teamId => getAdminTeam(teamId)))
       setUserTeams(prev => [
         ...prev,
-        ...teams.map(team => ({ id: team.id, name: team.name, role: selectedRoleToAdd })),
+        ...teams.map(team => ({ id: team.id, name: team.name, role })),
       ])
       const addedCount = selectedTeamIdsToAdd.length
       setSelectedTeamIdsToAdd([])
@@ -648,17 +711,18 @@ export default function UserDetailsPage() {
       }
       router.push(CONTROL_ROUTES.usersAndTeams.users)
     } catch (e) {
-      setDeleteUserDialogError(e instanceof Error ? e.message : 'Failed to delete member')
+      if (saysIdentityCapabilitiesChanged(e)) identity.reload()
+      setDeleteUserDialogError(describeOldAccountError(e, 'Failed to delete member'))
     } finally {
       setDeletingUserAccount(false)
     }
   }
 
   const activeTabAction =
-    activeTab === 'contact' ? (
+    removed && activeTab !== 'linked-accounts' ? null : activeTab === 'contact' ? (
       <button
         className="cu-btn cu-btn--primary cu-btn--sm"
-        disabled={busy || initialLoading}
+        disabled={busy || initialLoading || (mode !== 'legacy' && !unified)}
         onClick={openContactEditor}
         type="button"
       >
@@ -799,6 +863,11 @@ export default function UserDetailsPage() {
       }))}
       title={initialLoading && !userName ? 'Member' : userName || userId}
     >
+      {person && removed ? (
+        <div className="cu-banner cu-banner--warn" role="status">
+          {person.name} was removed and can no longer sign in.
+        </div>
+      ) : null}
       {activeTab === 'contact' && (
         <>
           <p className="cu-muted cu-detail-section-copy">
@@ -814,6 +883,20 @@ export default function UserDetailsPage() {
             <div className="cu-field">
               <div className="cu-field__label">Primary email</div>
               <strong>{emailDraft || '-'}</strong>
+              {/* Your own address changes in another way, so it has to be known who looks. */}
+              {unified && person && !removed && (administrators.list || !administers) ? (
+                <div>
+                  <Button size="sm" onClick={() => setChangingAddress(true)} disabled={busy}>
+                    Change email…
+                  </Button>
+                </div>
+              ) : null}
+              {addressToConfirm ? (
+                <div className="cu-banner cu-banner--info" role="status">
+                  A confirmation email was sent to {addressToConfirm}. Your address changes when you
+                  confirm it there.
+                </div>
+              ) : null}
             </div>
 
             <div className="cu-field">
@@ -836,7 +919,16 @@ export default function UserDetailsPage() {
             </div>
           </div>
 
-          {!initialLoading && (
+          {modeUnknown ? <IdentityModeNotice identity={identity} /> : null}
+          {unified && person && !removed ? (
+            <MemberAccessSection
+              person={person}
+              isCurrent={isCurrent}
+              administrators={administrators}
+              onChoose={change => setPersonToChange({ userId, change })}
+            />
+          ) : null}
+          {mode === 'legacy' && !initialLoading && (
             <div
               style={{
                 marginTop: '2rem',
@@ -928,7 +1020,11 @@ export default function UserDetailsPage() {
 
       {activeTab === 'teams' && (
         <>
-          <p className="cu-muted cu-detail-section-copy">Team memberships and roles.</p>
+          <p className="cu-muted cu-detail-section-copy">
+            {administers
+              ? 'Team memberships. An administrator manages every team whatever their role, so the role cannot be changed here.'
+              : 'Team memberships and roles.'}
+          </p>
           {initialLoading ? (
             <TableViewport className="cu-table-wrap">
               <DataTable className="eft-table cu-table">
@@ -985,8 +1081,12 @@ export default function UserDetailsPage() {
                   <tr>
                     <th>Team</th>
                     <th>Role</th>
-                    <th>Can Invite Members</th>
-                    <th>Can Delete Members</th>
+                    {administers ? null : (
+                      <>
+                        <th>Can Invite Members</th>
+                        <th>Can Delete Members</th>
+                      </>
+                    )}
                     <th></th>
                   </tr>
                 </thead>
@@ -1009,24 +1109,28 @@ export default function UserDetailsPage() {
                             {formatTeamRole(team.role)}
                           </span>
                         </td>
-                        <td className="cu-permission-cell">
-                          <input
-                            type="checkbox"
-                            checked={permissions.canInviteMembers}
-                            readOnly
-                            disabled
-                            aria-label={`${team.name} can invite members`}
-                          />
-                        </td>
-                        <td className="cu-permission-cell">
-                          <input
-                            type="checkbox"
-                            checked={permissions.canDeleteMembers}
-                            readOnly
-                            disabled
-                            aria-label={`${team.name} can delete members`}
-                          />
-                        </td>
+                        {administers ? null : (
+                          <>
+                            <td className="cu-permission-cell">
+                              <input
+                                type="checkbox"
+                                checked={permissions.canInviteMembers}
+                                readOnly
+                                disabled
+                                aria-label={`${team.name} can invite members`}
+                              />
+                            </td>
+                            <td className="cu-permission-cell">
+                              <input
+                                type="checkbox"
+                                checked={permissions.canDeleteMembers}
+                                readOnly
+                                disabled
+                                aria-label={`${team.name} can delete members`}
+                              />
+                            </td>
+                          </>
+                        )}
                         <td className="cu-table__cell-actions">
                           <RowActionsMenu
                             ariaLabel={`Actions for ${team.name}`}
@@ -1037,15 +1141,19 @@ export default function UserDetailsPage() {
                                 onClick: () =>
                                   router.push(CONTROL_ROUTES.usersAndTeams.team(team.id)),
                               },
-                              {
-                                key: 'edit',
-                                label: 'Edit permissions',
-                                onClick: () => {
-                                  setRoleEditTeam(team)
-                                  setRoleEditDraft(team.role)
-                                },
-                                disabled: busy,
-                              },
+                              ...(administers
+                                ? []
+                                : [
+                                    {
+                                      key: 'edit',
+                                      label: 'Edit permissions',
+                                      onClick: () => {
+                                        setRoleEditTeam(team)
+                                        setRoleEditDraft(team.role)
+                                      },
+                                      disabled: busy,
+                                    },
+                                  ]),
                               {
                                 key: 'remove',
                                 label: 'Remove from team',
@@ -1276,19 +1384,21 @@ export default function UserDetailsPage() {
           />
         </div>
 
-        <div className="cu-field">
-          <label htmlFor="member-team-role">Role</label>
-          <select
-            id="member-team-role"
-            value={selectedRoleToAdd}
-            onChange={e => setSelectedRoleToAdd(e.target.value as TeamRole)}
-            disabled={busy}
-          >
-            <option value="member">{formatTeamRole('member')}</option>
-            <option value="inviter">{formatTeamRole('inviter')}</option>
-            <option value="admin">{formatTeamRole('admin')}</option>
-          </select>
-        </div>
+        {administers ? null : (
+          <div className="cu-field">
+            <label htmlFor="member-team-role">Role</label>
+            <select
+              id="member-team-role"
+              value={selectedRoleToAdd}
+              onChange={e => setSelectedRoleToAdd(e.target.value as TeamRole)}
+              disabled={busy}
+            >
+              <option value="member">{formatTeamRole('member')}</option>
+              <option value="inviter">{formatTeamRole('inviter')}</option>
+              <option value="admin">{formatTeamRole('admin')}</option>
+            </select>
+          </div>
+        )}
       </DialogShell>
 
       <DialogShell
@@ -1434,10 +1544,14 @@ export default function UserDetailsPage() {
         </div>
       )}
       <SimpleEditDialog
-        description="Update this member's name, primary email, and contact channels."
+        description={
+          mode === 'legacy'
+            ? "Update this member's name, primary email, and contact channels."
+            : "Update this member's name and contact channels."
+        }
         error={contactDialogError || undefined}
         isDirty={contactFormDirty}
-        isValid={Boolean(contactEmailInput.trim())}
+        isValid={unified || (mode === 'legacy' && Boolean(contactEmailInput.trim()))}
         onCancel={closeContactEditor}
         onSave={async () => {
           if (await saveProfile()) setEditingContact(false)
@@ -1449,6 +1563,7 @@ export default function UserDetailsPage() {
         title="Edit contact"
       >
         <div className="cu-form-stack cu-form-stack--wide">
+          {modeUnknown ? <IdentityModeNotice identity={identity} /> : null}
           <div className="cu-field">
             <label htmlFor="contact-name-input">Member name</label>
             <input
@@ -1460,16 +1575,18 @@ export default function UserDetailsPage() {
               value={contactNameInput}
             />
           </div>
-          <div className="cu-field">
-            <label htmlFor="contact-primary-email-input">Primary email</label>
-            <input
-              disabled={busy}
-              id="contact-primary-email-input"
-              onChange={event => setContactEmailInput(event.target.value)}
-              placeholder="user@example.com"
-              value={contactEmailInput}
-            />
-          </div>
+          {mode === 'legacy' ? (
+            <div className="cu-field">
+              <label htmlFor="contact-primary-email-input">Primary email</label>
+              <input
+                disabled={busy}
+                id="contact-primary-email-input"
+                onChange={event => setContactEmailInput(event.target.value)}
+                placeholder="user@example.com"
+                value={contactEmailInput}
+              />
+            </div>
+          ) : null}
           {renderContactChannelEditor({
             id: 'contact-emails-input',
             label: 'Contact emails',
@@ -1499,6 +1616,27 @@ export default function UserDetailsPage() {
           })}
         </div>
       </SimpleEditDialog>
+      {unified && person && !removed ? (
+        <MemberAddressDialog
+          open={changingAddress}
+          person={person}
+          isCurrent={isCurrent === true}
+          onClose={() => setChangingAddress(false)}
+          onPerson={showPerson}
+          onConfirmationSent={setAddressToConfirm}
+          onModeChanged={identity.reload}
+        />
+      ) : null}
+      <PersonChangeDialog
+        target={personToChange}
+        onClose={() => setPersonToChange(null)}
+        onChanged={({ change }) => {
+          if (change === 'remove') router.push(CONTROL_ROUTES.usersAndTeams.users)
+          else refreshPerson()
+        }}
+        onOutdated={refreshPerson}
+        onModeChanged={identity.reload}
+      />
       {confirmDialog}
     </DetailPageShell>
   )

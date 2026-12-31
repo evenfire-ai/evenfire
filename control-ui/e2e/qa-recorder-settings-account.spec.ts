@@ -29,13 +29,19 @@ test.describe('optional QA recorder: Control UI settings account', () => {
     const credentials = adminCredentials()
     const tempUsername = uniqueE2EName('qa-recorder')
     let originalIsDark = true
+    // An administrator with a unified account has no username.
+    let hasUsername = true
 
     try {
       await loginThroughUi(page, credentials)
       await page.goto(`${CONTROL_UI_URL}/settings`)
-      await expect(page.getByText('Manage your Control UI admin account and theme.')).toBeVisible({
-        timeout: 20_000,
-      })
+      await expect(
+        page.getByText(/^Manage your (Control UI admin|Evenfire) account and theme\.$/)
+      ).toBeVisible({ timeout: 20_000 })
+      await expect(page.getByText('Loading...', { exact: true })).toHaveCount(0)
+      hasUsername = await page
+        .getByText('Manage your Control UI admin account and theme.')
+        .isVisible()
 
       const usernameRow = page
         .locator('.cu-settings-section')
@@ -43,11 +49,15 @@ test.describe('optional QA recorder: Control UI settings account', () => {
         .locator('.cu-settings-row')
         .filter({ hasText: 'Username' })
 
-      await usernameRow.getByRole('button', { name: 'Edit', exact: true }).click()
-      await usernameRow.getByLabel('Username').fill(tempUsername)
-      await usernameRow.getByRole('button', { name: 'Save', exact: true }).click()
-      await expect(page.getByText('Username updated.', { exact: true })).toBeVisible()
-      await expect(usernameRow.getByText(tempUsername, { exact: true })).toBeVisible()
+      if (hasUsername) {
+        await usernameRow.getByRole('button', { name: 'Edit', exact: true }).click()
+        await usernameRow.getByLabel('Username').fill(tempUsername)
+        await usernameRow.getByRole('button', { name: 'Save', exact: true }).click()
+        await expect(page.getByText('Username updated.', { exact: true })).toBeVisible()
+        await expect(usernameRow.getByText(tempUsername, { exact: true })).toBeVisible()
+      } else {
+        await expect(usernameRow).toHaveCount(0)
+      }
 
       const themeGroup = page.getByRole('radiogroup', { name: 'Theme' })
       const darkRadio = themeGroup.locator('#settings-theme-dark')
@@ -78,18 +88,20 @@ test.describe('optional QA recorder: Control UI settings account', () => {
       await screenshotAndLog(page, testInfo, 'control-ui-settings-account')
     } finally {
       const usernameRow = page.locator('.cu-settings-row').filter({ hasText: 'Username' })
-      await usernameRow
-        .getByRole('button', { name: 'Edit', exact: true })
-        .click()
-        .catch(() => undefined)
-      await usernameRow
-        .getByLabel('Username')
-        .fill(credentials.username)
-        .catch(() => undefined)
-      await usernameRow
-        .getByRole('button', { name: 'Save', exact: true })
-        .click()
-        .catch(() => undefined)
+      if (hasUsername) {
+        await usernameRow
+          .getByRole('button', { name: 'Edit', exact: true })
+          .click()
+          .catch(() => undefined)
+        await usernameRow
+          .getByLabel('Username')
+          .fill(credentials.username)
+          .catch(() => undefined)
+        await usernameRow
+          .getByRole('button', { name: 'Save', exact: true })
+          .click()
+          .catch(() => undefined)
+      }
 
       const currentIsDark = await page
         .getByRole('radiogroup', { name: 'Theme' })

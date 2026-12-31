@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { adminSignInNameOn } from '../../tests/e2e/helpers/adminLogin'
 
 // Prefer `localhost` over `127.0.0.1`: when control-api runs with
 // NODE_ENV=production (any real cluster) the admin session cookie is set with
@@ -84,12 +85,13 @@ export function requiredValue(label: string, candidates: Array<string | undefine
 }
 
 export function adminCredentials(): { username: string; password: string } {
+  const usernames = [process.env.E2E_ADMIN_USER, process.env.ADMIN_USER, process.env.ADMIN_USERNAME]
   return {
-    username: requiredValue('ADMIN_USER', [
-      process.env.E2E_ADMIN_USER,
-      process.env.ADMIN_USER,
-      process.env.ADMIN_USERNAME,
-    ]),
+    // With unified accounts ADMIN_EMAIL signs in. Which of the two is needed, the
+    // sign-in finds out, and names the one that is missing.
+    username: process.env.ADMIN_EMAIL?.trim()
+      ? (usernames.find(value => value?.trim())?.trim() ?? '')
+      : requiredValue('ADMIN_USER, or ADMIN_EMAIL with unified accounts,', usernames),
     password: requiredValue('an admin password', [
       process.env.E2E_ADMIN_PASSWORD,
       process.env.ADMIN_PASSWORD,
@@ -206,7 +208,7 @@ export async function loginThroughUi(
   await expect(page.getByRole('button', { name: /^Sign in$/ })).toBeVisible({
     timeout: 20_000,
   })
-  await page.getByLabel('Username or email').fill(credentials.username)
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, credentials.username))
   await page.getByLabel('Password').fill(credentials.password)
   await page.getByRole('button', { name: /^Sign in$/ }).click()
   await expect(page.getByRole('navigation', { name: 'Main sections' })).toBeVisible({

@@ -10,6 +10,7 @@ describe('isPublicControlUiPath', () => {
     '/admin-invitations/token',
     '/admin-password-resets',
     '/admin-password-resets/token',
+    '/control-admin-onboarding/sign-in',
   ])('keeps %s outside the authenticated application frame', pathname => {
     expect(isPublicControlUiPath(pathname)).toBe(true)
   })
@@ -22,6 +23,7 @@ describe('isPublicControlUiPath', () => {
     '/admin-invitations-extra/token',
     '/admin-password-resets-extra/token',
     '/admin-email-confirmations-extra/token',
+    '/control-admin-onboarding-extra',
   ])('keeps %s inside the authenticated application frame', pathname => {
     expect(isPublicControlUiPath(pathname)).toBe(false)
   })
