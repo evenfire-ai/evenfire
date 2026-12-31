@@ -281,7 +281,8 @@ export async function apiSend(
     if (publicError.code === 'removal_busy') {
       throw new ProfileApiError(res.status, publicError.code, detail)
     }
-    // The same with unified accounts, for every change of an account. It has only the code.
+    // The same with unified accounts. It has only the code. Here it can only come from the
+    // removal of somebody, which changes nothing but the database, in one transaction.
     if (publicError.code === 'identity_busy') {
       throw new ProfileApiError(
         res.status,

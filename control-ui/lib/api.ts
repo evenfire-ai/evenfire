@@ -281,9 +281,11 @@ export function formatApiError(res: Response, text: string): Error {
     // control-api sends a sentence for the person; the status adds nothing to it.
     throttleDetail = friendlyDetail
   } else if (errorCode === 'identity_busy') {
-    // The same with unified accounts, for every change of an account. It has only the code.
+    // The same with unified accounts, and it has only the code. Some routes write to
+    // Kubernetes before they wait for the accounts, such as the ones that give an agent to
+    // somebody. Where nothing comes before, the page says more: see ACCOUNTS_BUSY.
     throttleDetail =
-      'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.'
+      'Someone else is changing the same accounts, so it is not certain that everything was changed. Check what is there now, and try again in a moment.'
   } else {
     throttleDetail = `${res.status} ${res.statusText} - ${friendlyDetail}`
   }

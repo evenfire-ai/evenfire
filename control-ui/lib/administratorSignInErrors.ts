@@ -18,6 +18,13 @@ export const SETUP_DONE_BEFORE =
 export const ADMINISTRATORS_UNVERIFIABLE =
   'Evenfire cannot verify who administers it right now, so nothing was changed. Try again later.'
 
+/**
+ * For `identity_busy`, only where control-api changes nothing but the database, in one
+ * transaction. Everything else gets the text of formatApiError.
+ */
+export const ACCOUNTS_BUSY =
+  'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.'
+
 const NO_ANSWER = 'There was no answer from Evenfire. Check your connection and try again.'
 
 /** For `authority_unverifiable` where the person is not signed in yet. */
@@ -100,12 +107,15 @@ export function ownPasswordErrorText(error: unknown): string {
     return admissionText(details)!
   }
   if (details.code === 'authority_unverifiable') return ADMINISTRATORS_UNVERIFIABLE
+  if (details.code === 'identity_busy') return ACCOUNTS_BUSY
   return error instanceof Error ? error.message : 'Failed to update password'
 }
 
 /** Why no confirmation was sent to the new address of an administrator with a unified account. */
 export function ownAddressErrorText(error: unknown): string {
-  if (detailsOf(error).code === 'authority_unverifiable') return ADMINISTRATORS_UNVERIFIABLE
+  const { code } = detailsOf(error)
+  if (code === 'authority_unverifiable') return ADMINISTRATORS_UNVERIFIABLE
+  if (code === 'identity_busy') return ACCOUNTS_BUSY
   return error instanceof Error ? error.message : 'Failed to send confirmation email'
 }
 

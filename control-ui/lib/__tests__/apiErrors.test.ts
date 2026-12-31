@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describeAdministratorError, describeOldAccountError } from '../administratorErrors'
+import { ownAddressErrorText, ownPasswordErrorText } from '../administratorSignInErrors'
 import {
   apiGet,
   apiSend,
@@ -24,6 +26,28 @@ describe('handleControlUIUnauthorized', () => {
 })
 
 describe('formatApiError', () => {
+  it('says for busy accounts that nothing was changed only where that is certain', () => {
+    const error = formatApiError(
+      new Response(null, { status: 503, statusText: 'Service Unavailable' }),
+      JSON.stringify({ error: 'identity_busy', correlationId: 'fixture' })
+    )
+    // Giving an agent to somebody can have written the channels in the cluster before.
+    expect(error.message).toBe(
+      'Someone else is changing the same accounts, so it is not certain that everything was changed. Check what is there now, and try again in a moment.'
+    )
+    // These change the database only, in one transaction.
+    const certain =
+      'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.'
+    for (const text of [
+      describeAdministratorError(error),
+      describeOldAccountError(error, ''),
+      ownPasswordErrorText(error),
+      ownAddressErrorText(error),
+    ]) {
+      expect(text).toBe(certain)
+    }
+  })
+
   it('preserves a nested structured error without rendering object Object', () => {
     const text = JSON.stringify({
       error: {

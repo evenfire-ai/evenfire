@@ -4,7 +4,7 @@ import {
   PUBLIC_TOKEN_TIMEOUT_MS,
 } from '@constants/requestTimeouts'
 import type { AdministratorInvitationAcceptance } from './administratorInvitation.types'
-import { ADMINISTRATORS_UNVERIFIABLE } from './administratorSignInErrors'
+import { ACCOUNTS_BUSY, ADMINISTRATORS_UNVERIFIABLE } from './administratorSignInErrors'
 import type { ApiRequestError } from './api.types'
 import {
   CAPABILITIES_BEFORE_THE_ROUTE,
@@ -57,9 +57,7 @@ function errorText(status: number, detail: string, code: string | undefined): st
   if (code === 'invalid_password') return 'Password must be between 8 and 256 characters.'
   if (detail === 'not_found') return 'This link is invalid or expired.'
   // The next three do not come while the old accounts are in use.
-  if (code === 'identity_busy') {
-    return 'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.'
-  }
+  if (code === 'identity_busy') return ACCOUNTS_BUSY
   if (code === 'authority_unverifiable') return ADMINISTRATORS_UNVERIFIABLE
   if (code === 'legacy_accounts_closed') {
     return 'This link is no longer used. Choose "Forgot my password" on the sign-in page.'

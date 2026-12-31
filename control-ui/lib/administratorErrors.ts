@@ -1,4 +1,5 @@
 import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
+import { ACCOUNTS_BUSY } from './administratorSignInErrors'
 import { saysIdentityCapabilitiesChanged } from './identityCapabilities'
 
 const NOBODY_CAN_TELL =
@@ -90,6 +91,7 @@ const TEXTS = new Map<string, string>([
     'No email was sent. This person has not accepted an invitation, so there is nothing to send again.',
   ],
   ['oidc_linked', 'No email was sent. This person signs in with an identity provider.'],
+  ['identity_busy', ACCOUNTS_BUSY],
   ['admin_proof_unverifiable', CANNOT_VERIFY],
   ['authority_unverifiable', CANNOT_VERIFY],
   ['unified_accounts', MODE_CHANGED],
@@ -100,8 +102,7 @@ const TEXTS = new Map<string, string>([
   ['confirmation_required', MODE_CHANGED],
   ['invalid_observed_generation', MODE_CHANGED],
   ['binding_changed', MODE_CHANGED],
-  // The sentences for a busy account and for a mail that cannot be sent come with the error,
-  // see formatApiError.
+  // The sentence for a mail that cannot be sent comes with the error, see formatApiError.
 ])
 
 const GONE_CODES: ReadonlySet<unknown> = new Set(['target_retired', 'not_found'])
@@ -256,6 +257,9 @@ export function describeReadError(error: unknown, fallback: string): string {
 
 /** For the pages of the old accounts, which show the message of the request otherwise. */
 export function describeOldAccountError(error: unknown, fallback: string): string {
-  if (saysIdentityCapabilitiesChanged(error)) return describeAdministratorError(error)
+  const { code } = (error ?? {}) as { code?: unknown }
+  if (saysIdentityCapabilitiesChanged(error) || code === 'identity_busy') {
+    return describeAdministratorError(error)
+  }
   return error instanceof Error ? error.message : fallback
 }
