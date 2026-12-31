@@ -6,6 +6,7 @@ import path from 'node:path'
 import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 import { __setChatStoreBaseDirForTests, unbindChatStore } from '../chatStoreBinding.js'
+import { MainWindowDocument } from '../mainWindowDocument.js'
 import { wireMainWindowRendererReadiness } from '../mainWindowReadiness.js'
 import { _resetPluginSdkRuntimeForTests, initPluginSdkRuntime } from '../pluginSdkRuntime.js'
 import { _resetPluginSurfacesForTests, resolvePluginSurface } from '../pluginSurfaceRegistry.js'
@@ -596,10 +597,17 @@ class FakeMainWebContents {
 
 function wireMainWindow(service: AppService): FakeMainWebContents {
   const mainWebContents = new FakeMainWebContents()
+  const document = new MainWindowDocument()
+  document.attach({
+    isLoading: () => false,
+    reload: mainWebContents.reload,
+    documentToken: () => null,
+  })
   wireMainWindowRendererReadiness({
     webContents: mainWebContents as never,
     isCurrentWindow: () => true,
-    markNotReady: vi.fn(),
+    document,
+    onUnloadVetoed: vi.fn(),
     sandboxUi: service,
   })
   return mainWebContents

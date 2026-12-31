@@ -572,7 +572,7 @@ export function assertTrustedSender(event: IpcMainInvokeEvent | IpcMainEvent): v
  * Electron throws while a frame is being disposed (e.g. inside
  * `render-process-gone`), so every read of a frame token goes through here.
  */
-function frameTokenOf(webContents: Electron.WebContents): string | null {
+export function frameTokenOf(webContents: Electron.WebContents): string | null {
   try {
     const token = webContents.mainFrame.frameToken
     return typeof token === 'string' ? token : null
@@ -581,7 +581,7 @@ function frameTokenOf(webContents: Electron.WebContents): string | null {
   }
 }
 
-function senderFrameTokenOf(event: IpcMainInvokeEvent): string | null {
+export function senderFrameTokenOf(event: IpcMainInvokeEvent): string | null {
   try {
     const token = event.senderFrame?.frameToken
     return typeof token === 'string' ? token : null

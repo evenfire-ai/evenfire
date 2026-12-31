@@ -1,122 +1,229 @@
-import { describe, expect, it } from 'vitest'
-import { vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
+import { MainWindowDocument } from '../mainWindowDocument.js'
 import { wireMainWindowRendererReadiness } from '../mainWindowReadiness.js'
 
-describe('main window renderer readiness', () => {
-  function makeWebContents() {
-    const listeners = new Map<string, (...args: unknown[]) => void>()
-    return {
-      listeners,
-      webContents: {
-        isDestroyed: vi.fn(() => false),
-        on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
-          listeners.set(event, listener)
-        }),
-        reload: vi.fn(),
-      },
-    }
+/**
+ * The window as Electron 44 reports it: a load ends with `did-stop-loading`, which comes after the
+ * `did-navigate` of its document, and before `render-process-gone` when a crash cut it short.
+ */
+class FakeWindow {
+  readonly webContents = Object.assign(new EventEmitter(), { isDestroyed: () => false })
+  private token = 'document-0'
+  private count = 0
+  private loading = false
+  reloads = 0
+  /** Whether its document refuses to unload. The load of a reload that it stops ends at once. */
+  vetoes = false
+  readonly replaceable = {
+    isLoading: () => this.loading,
+    reload: () => {
+      this.reloads += 1
+      let allowed = !this.vetoes
+      if (this.vetoes)
+        this.webContents.emit('will-prevent-unload', { preventDefault: () => (allowed = true) })
+      if (!allowed) return this.stop()
+      this.loading = true
+    },
+    documentToken: () => this.token,
   }
 
-  it('marks the renderer not ready only after a navigation commits', () => {
-    const { listeners, webContents } = makeWebContents()
-    const markNotReady = vi.fn()
+  startLoad() {
+    this.loading = true
+  }
+  commit() {
+    this.count += 1
+    this.token = `document-${this.count}`
+    this.webContents.emit('did-navigate')
+    return this.token
+  }
+  stop() {
+    this.loading = false
+    this.webContents.emit('did-stop-loading')
+  }
+  crash(reason = 'crashed') {
+    this.webContents.emit('render-process-gone', {}, { reason })
+  }
+}
 
-    wireMainWindowRendererReadiness({
-      webContents: webContents as never,
-      isCurrentWindow: () => true,
-      markNotReady,
-      sandboxUi: { closeSandboxUi: vi.fn(async () => undefined) },
-    })
+function open({ isCurrentWindow = () => true } = {}) {
+  const window = new FakeWindow()
+  const document = new MainWindowDocument()
+  document.attach(window.replaceable)
+  const closeSandboxUi = vi.fn(async () => undefined)
+  const onUnloadVetoed = vi.fn()
+  wireMainWindowRendererReadiness({
+    webContents: window.webContents as never,
+    isCurrentWindow,
+    document,
+    onUnloadVetoed,
+    sandboxUi: { closeSandboxUi },
+  })
+  return { window, document, closeSandboxUi, onUnloadVetoed }
+}
 
-    expect(listeners.has('did-start-navigation')).toBe(false)
-    expect(listeners.has('did-navigate')).toBe(true)
+/** A window whose first document is loaded and said that it can receive messages. */
+function openReady() {
+  const opened = open()
+  opened.window.startLoad()
+  const token = opened.window.commit()
+  opened.window.stop()
+  expect(opened.document.onReady(token)).toBe(true)
+  expect(opened.document.isReady()).toBe(true)
+  return { ...opened, token }
+}
 
-    listeners.get('did-navigate')?.()
-    expect(markNotReady).toHaveBeenCalledOnce()
+describe('the document of the main window', () => {
+  it('is not ready once another took its place, until that one says so', () => {
+    const { window, document, token } = openReady()
+    window.startLoad()
+    expect(document.isReady()).toBe(true)
+    const next = window.commit()
+    expect(document.isReady()).toBe(false)
+    // A late message of the one before says nothing of this one.
+    expect(document.onReady(token)).toBe(false)
+    expect(document.onReady(null)).toBe(false)
+    expect(document.isReady()).toBe(false)
+    expect(document.onReady(next)).toBe(true)
+    expect(window.reloads).toBe(0)
   })
 
-  it('reloads a crashed renderer so it can perform a new ready handshake', () => {
-    const { listeners, webContents } = makeWebContents()
-    const markNotReady = vi.fn()
-
-    wireMainWindowRendererReadiness({
-      webContents: webContents as never,
-      isCurrentWindow: () => true,
-      markNotReady,
-      sandboxUi: { closeSandboxUi: vi.fn(async () => undefined) },
-    })
-
-    listeners.get('render-process-gone')?.({}, { reason: 'crashed' })
-
-    expect(markNotReady).toHaveBeenCalledOnce()
-    expect(webContents.reload).toHaveBeenCalledOnce()
+  it('is reloaded after a crash, and is ready again when the new one says so', () => {
+    const { window, document, token } = openReady()
+    window.crash()
+    expect(document.isReady()).toBe(false)
+    expect(window.reloads).toBe(1)
+    expect(document.onReady(token)).toBe(false)
+    const next = window.commit()
+    window.stop()
+    expect(document.onReady(next)).toBe(true)
+    expect(window.reloads).toBe(1)
   })
 
-  it('does not reload a clean exit or react to an obsolete window', () => {
-    const clean = makeWebContents()
-    wireMainWindowRendererReadiness({
-      webContents: clean.webContents as never,
-      isCurrentWindow: () => true,
-      markNotReady: vi.fn(),
-      sandboxUi: { closeSandboxUi: vi.fn(async () => undefined) },
-    })
-    clean.listeners.get('render-process-gone')?.({}, { reason: 'clean-exit' })
-    expect(clean.webContents.reload).not.toHaveBeenCalled()
-
-    const obsolete = makeWebContents()
-    const markNotReady = vi.fn()
-    wireMainWindowRendererReadiness({
-      webContents: obsolete.webContents as never,
-      isCurrentWindow: () => false,
-      markNotReady,
-      sandboxUi: { closeSandboxUi: vi.fn(async () => undefined) },
-    })
-    obsolete.listeners.get('render-process-gone')?.({}, { reason: 'crashed' })
-    expect(markNotReady).not.toHaveBeenCalled()
-    expect(obsolete.webContents.reload).not.toHaveBeenCalled()
+  it('waits for a load that is running before it is reloaded', () => {
+    const { window, document } = open()
+    window.startLoad()
+    window.crash()
+    expect(window.reloads).toBe(0)
+    // Its load goes on in another process, but this document is to be replaced.
+    const passing = window.commit()
+    expect(document.onReady(passing)).toBe(false)
+    window.stop()
+    expect(window.reloads).toBe(1)
+    const next = window.commit()
+    window.stop()
+    expect(document.onReady(next)).toBe(true)
+    expect(window.reloads).toBe(1)
   })
 
-  it('closes the sandbox-ui embed once per replaced renderer of the current window', () => {
-    const navigated = makeWebContents()
-    const closeOnNavigate = vi.fn(async () => undefined)
-    wireMainWindowRendererReadiness({
-      webContents: navigated.webContents as never,
-      isCurrentWindow: () => true,
-      markNotReady: vi.fn(),
-      sandboxUi: { closeSandboxUi: closeOnNavigate },
-    })
-    navigated.listeners.get('did-navigate')?.()
-    expect(closeOnNavigate).toHaveBeenCalledOnce()
-    expect(closeOnNavigate).toHaveBeenCalledWith({ reason: 'renderer_replaced' })
-
-    // A clean exit is not reloaded, but the renderer that owned the embed is gone.
-    const exited = makeWebContents()
-    const closeOnExit = vi.fn(async () => undefined)
-    wireMainWindowRendererReadiness({
-      webContents: exited.webContents as never,
-      isCurrentWindow: () => true,
-      markNotReady: vi.fn(),
-      sandboxUi: { closeSandboxUi: closeOnExit },
-    })
-    exited.listeners.get('render-process-gone')?.({}, { reason: 'clean-exit' })
-    expect(closeOnExit).toHaveBeenCalledOnce()
-    expect(closeOnExit).toHaveBeenCalledWith({ reason: 'renderer_replaced' })
+  it.each([
+    ['while a load runs', true],
+    ['with nothing loading', false],
+  ])('has one replacement pending however many ask, %s', (_when, loading) => {
+    const { window, document } = openReady()
+    if (loading) window.startLoad()
+    document.replace()
+    document.replace()
+    if (loading) window.stop()
+    document.replace()
+    expect(window.reloads).toBe(1)
+    const next = window.commit()
+    window.stop()
+    expect(document.onReady(next)).toBe(true)
+    expect(window.reloads).toBe(1)
   })
 
-  it('never closes the sandbox-ui embed for an obsolete window', () => {
-    const obsolete = makeWebContents()
-    const closeSandboxUi = vi.fn(async () => undefined)
-    wireMainWindowRendererReadiness({
-      webContents: obsolete.webContents as never,
-      isCurrentWindow: () => false,
-      markNotReady: vi.fn(),
-      sandboxUi: { closeSandboxUi },
-    })
+  it('is not ready from the moment its replacement is asked for', () => {
+    const waiting = openReady()
+    waiting.window.startLoad()
+    waiting.document.replace()
+    expect(waiting.document.isReady()).toBe(false)
+    const reloading = openReady()
+    reloading.document.replace()
+    expect(reloading.document.isReady()).toBe(false)
+  })
 
-    obsolete.listeners.get('did-navigate')?.()
-    obsolete.listeners.get('render-process-gone')?.({}, { reason: 'crashed' })
-    obsolete.listeners.get('render-process-gone')?.({}, { reason: 'clean-exit' })
+  it('is replaced although it refuses to unload, and only then is it not asked', () => {
+    const { window, document, onUnloadVetoed } = openReady()
+    window.vetoes = true
+    const preventDefault = vi.fn()
+    window.webContents.emit('will-prevent-unload', { preventDefault })
+    expect(preventDefault).not.toHaveBeenCalled()
+    expect(onUnloadVetoed).toHaveBeenCalledOnce()
 
-    expect(closeSandboxUi).not.toHaveBeenCalled()
+    document.replace()
+    expect(onUnloadVetoed).toHaveBeenCalledOnce()
+    expect(window.replaceable.isLoading()).toBe(true)
+    const next = window.commit()
+    window.stop()
+    expect(document.onReady(next)).toBe(true)
+  })
+
+  it('is reloaded again when its reload crashed or failed', () => {
+    const { window, document } = openReady()
+    document.replace()
+    window.stop()
+    window.crash()
+    expect(window.reloads).toBe(2)
+    window.stop()
+    expect(document.isReady()).toBe(false)
+    document.replace()
+    expect(window.reloads).toBe(3)
+  })
+
+  it('is not reloaded after a clean exit, nor for a window that is no longer the main one', () => {
+    const exited = openReady()
+    exited.window.crash('clean-exit')
+    expect(exited.document.isReady()).toBe(false)
+    expect(exited.window.reloads).toBe(0)
+
+    const obsolete = open({ isCurrentWindow: () => false })
+    obsolete.window.crash()
+    obsolete.window.commit()
+    obsolete.window.stop()
+    expect(obsolete.window.reloads).toBe(0)
+  })
+
+  it('goes with its window, and an old window takes nothing from the new one', () => {
+    const { window, document, token } = openReady()
+    const next = new FakeWindow()
+    document.attach(next.replaceable)
+    expect(document.isReady()).toBe(false)
+    expect(document.onReady(token)).toBe(false)
+    const shown = next.commit()
+    expect(document.onReady(shown)).toBe(true)
+    document.detach(window.replaceable)
+    expect(document.isReady()).toBe(true)
+    document.detach(next.replaceable)
+    expect(document.isReady()).toBe(false)
+    document.replace()
+    expect([window.reloads, next.reloads]).toEqual([0, 0])
+  })
+})
+
+describe('the sandbox-ui embed of a replaced renderer', () => {
+  it('is closed once per replaced renderer, also after a clean exit', () => {
+    const navigated = open()
+    navigated.window.commit()
+    expect(navigated.closeSandboxUi).toHaveBeenCalledOnce()
+    expect(navigated.closeSandboxUi).toHaveBeenCalledWith({ reason: 'renderer_replaced' })
+
+    const exited = open()
+    exited.window.crash('clean-exit')
+    expect(exited.closeSandboxUi).toHaveBeenCalledOnce()
+    expect(exited.closeSandboxUi).toHaveBeenCalledWith({ reason: 'renderer_replaced' })
+  })
+
+  it('is left alone while a navigation has not committed, and by an obsolete window', () => {
+    const attempted = open()
+    attempted.window.webContents.emit('did-start-navigation')
+    attempted.window.stop()
+    expect(attempted.closeSandboxUi).not.toHaveBeenCalled()
+
+    const obsolete = open({ isCurrentWindow: () => false })
+    obsolete.window.commit()
+    obsolete.window.crash()
+    obsolete.window.crash('clean-exit')
+    expect(obsolete.closeSandboxUi).not.toHaveBeenCalled()
   })
 })

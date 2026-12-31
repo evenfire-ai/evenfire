@@ -37,13 +37,16 @@ import {
 } from './gfsResourceDeepLinkQueue.js'
 import {
   assertTrustedSender,
+  frameTokenOf,
   registerDeepLinkAcknowledgmentHandlers,
   registerEditorIpcHandlers,
   registerGfsDeepLinkListHandler,
   registerIpcHandlers,
+  senderFrameTokenOf,
 } from './ipc.js'
 import { mainWindowRoundedCorners } from './mainWindowChrome.js'
 import { createMainWindowCoordinator, createRetryableInitializer } from './mainWindowCoordinator.js'
+import { MainWindowDocument, type ReplaceableWindow } from './mainWindowDocument.js'
 import { wireMainWindowNavigationGuard } from './mainWindowNavigationGuard.js'
 import { wireMainWindowRendererReadiness } from './mainWindowReadiness.js'
 import { McpOauthCompletionQueue } from './mcpOauthCompletionQueue.js'
@@ -93,6 +96,7 @@ process.stdout?.on?.('error', () => {})
 process.stderr?.on?.('error', () => {})
 
 let mainWindow: BrowserWindow | null = null
+const mainWindowDocument = new MainWindowDocument()
 const sandboxUiDeepLinkQueue = new SandboxUiDeepLinkQueue()
 /**
  * Where the links that came after each desktop-setup link begin, by the token of that link. A setup
@@ -151,14 +155,13 @@ registerDeepLinkAcknowledgmentHandlers(appService, () => mainWindow, {
 // U5: deliver mcp-oauth completions to the renderer, or queue them when the
 // renderer is not yet ready (cold start), draining after `app:rendererReady`.
 const mcpOauthCompletionQueue = new McpOauthCompletionQueue(completion => {
-  if (mainWindow && !mainWindow.isDestroyed() && mainWindowRendererReady) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindowDocument.isReady()) {
     mainWindow.webContents.send('rpc:mcpOauthCompleted', completion)
     return true
   }
   return false
 })
 let mainWindowLifecycleReady = false
-let mainWindowRendererReady = false
 let appWindowVisibilityWired = false
 const appServiceInitializer = createRetryableInitializer(() => appService.initialize())
 const DESKTOP_SETUP_PROTOCOL = SANDBOX_UI_DEEP_LINK_PROTOCOL.replace(/:$/, '')
@@ -324,7 +327,7 @@ ipcMain.handle('window:close', event => {
 ipcMain.handle('app:rendererReady', event => {
   assertTrustedSender(event)
   if (!mainWindow || event.sender !== mainWindow.webContents) return
-  mainWindowRendererReady = true
+  if (!mainWindowDocument.onReady(senderFrameTokenOf(event))) return
   emitWindowControlsState(mainWindow)
   evenfireDeepLinkRouter.drainPending()
   // U5: flush mcp-oauth completions that arrived before the renderer installed
@@ -375,6 +378,16 @@ ipcMain.handle('gfs:clearPendingDeepLinks', event => {
   assertTrustedSender(event)
   return gfsResourceDeepLinkQueue.clear()
 })
+
+function replaceableWindow({ webContents }: BrowserWindow): ReplaceableWindow {
+  return {
+    isLoading: () => !webContents.isDestroyed() && webContents.isLoadingMainFrame(),
+    reload: () => {
+      if (!webContents.isDestroyed()) webContents.reload()
+    },
+    documentToken: () => frameTokenOf(webContents),
+  }
+}
 
 function focusMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return
@@ -479,7 +492,7 @@ const evenfireDeepLinkRouter = createEvenfireDeepLinkRouter<BrowserWindow>({
   focusMainWindow,
   getWindow: () => mainWindow,
   handleDesktopLoginLink,
-  isRendererReady: () => mainWindowRendererReady,
+  isRendererReady: () => mainWindowDocument.isReady(),
   logout: logoutAndClearGfsResourceDeepLinks,
   onDesktopSetupLink: setupToken => {
     // The same link is seen again when it leaves the queue of the window that was starting.
@@ -683,12 +696,6 @@ async function createWindow(): Promise<void> {
     },
   })
   mainWindow = window
-  window.webContents.on('will-prevent-unload', () => {
-    // Electron has accepted the renderer's synchronous close veto. Keep its
-    // native prompt behavior intact, but restore the current main window so a
-    // resolution left behind the native prompt remains reachable.
-    if (mainWindow === window) focusMainWindow()
-  })
   if (devIsolationPolicy.pinWindowTitle) {
     // Keep the isolated identity in the window title after the renderer updates
     // document.title: window/app automation resolves this instance by it.
@@ -698,19 +705,20 @@ async function createWindow(): Promise<void> {
     })
   }
   wireHostDesktopShortcutRouting(window)
-  mainWindowRendererReady = false
+  const replaceable = replaceableWindow(window)
+  mainWindowDocument.attach(replaceable)
   window.on('closed', () => {
-    if (mainWindow === window) {
-      mainWindow = null
-      mainWindowRendererReady = false
-    }
+    mainWindowDocument.detach(replaceable)
+    if (mainWindow === window) mainWindow = null
   })
   wireMainWindowRendererReadiness({
     webContents: window.webContents,
     isCurrentWindow: () => mainWindow === window,
-    markNotReady: () => {
-      mainWindowRendererReady = false
-    },
+    document: mainWindowDocument,
+    // Electron has accepted the renderer's synchronous close veto. Keep its
+    // native prompt behavior intact, but restore the current main window so a
+    // resolution left behind the native prompt remains reachable.
+    onUnloadVetoed: focusMainWindow,
     sandboxUi: appService,
   })
 
@@ -729,10 +737,8 @@ async function createWindow(): Promise<void> {
       await window.loadFile(htmlPath)
     }
   } catch (error) {
-    if (mainWindow === window) {
-      mainWindow = null
-      mainWindowRendererReady = false
-    }
+    mainWindowDocument.detach(replaceable)
+    if (mainWindow === window) mainWindow = null
     if (!window.isDestroyed()) window.destroy()
     throw error
   }

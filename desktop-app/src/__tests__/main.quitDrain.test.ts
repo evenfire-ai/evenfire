@@ -61,6 +61,7 @@ const harness = vi.hoisted(() => {
       options,
       webContents: {
         id: 41,
+        mainFrame: { frameToken: 'document-1' },
         on: vi.fn(),
         send: vi.fn(),
         setWindowOpenHandler: vi.fn(),
@@ -192,7 +193,6 @@ vi.mock('../ipc.js', async importOriginal => {
     }),
   }
 })
-vi.mock('../mainWindowReadiness.js', () => ({ wireMainWindowRendererReadiness: vi.fn() }))
 vi.mock('../pluginSdkRuntime.js', () => ({ initPluginSdkRuntime: vi.fn() }))
 vi.mock('../protocolLaunchArgs.js', async importOriginal => {
   const original = await importOriginal<typeof import('../protocolLaunchArgs.js')>()

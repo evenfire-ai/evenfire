@@ -2,6 +2,7 @@ import { vi } from 'vitest'
 import { testSessionToken } from '../../../testSupport/sessionTokens.js'
 import { AppService } from '../../appService.js'
 import { registerIpcHandlers } from '../../ipc.js'
+import { MainWindowDocument } from '../../mainWindowDocument.js'
 import { wireMainWindowRendererReadiness } from '../../mainWindowReadiness.js'
 import { _resetPluginSdkRuntimeForTests, initPluginSdkRuntime } from '../../pluginSdkRuntime.js'
 import { _resetPluginSurfacesForTests } from '../../pluginSurfaceRegistry.js'
@@ -156,7 +157,8 @@ export function startRealMain(options: RealMainOptions): RealMain {
   wireMainWindowRendererReadiness({
     webContents: mainWebContents as never,
     isCurrentWindow: () => true,
-    markNotReady: () => {},
+    document: new MainWindowDocument(),
+    onUnloadVetoed: () => {},
     sandboxUi: service,
   })
   electronMocks.onLoadURL = (webContents, url) => {

@@ -29,6 +29,9 @@ export function useAgentsDataController() {
           queryKey: desktopQueryKeys.accessCatalog,
           queryFn: () => Promise.resolve(catalogInput),
           staleTime: 0,
+          // Main makes the request, and the start of the app waits for this: a network that drops
+          // at that moment has to fail it, not hold it until it is back.
+          networkMode: 'always',
         })
         return true
       } catch {

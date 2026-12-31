@@ -1,14 +1,20 @@
 import type { WebContents } from 'electron'
+import type { MainWindowDocument } from './mainWindowDocument.js'
 
 export function wireMainWindowRendererReadiness(input: {
-  webContents: Pick<WebContents, 'isDestroyed' | 'on' | 'reload'>
+  webContents: Pick<WebContents, 'isDestroyed' | 'on'>
   isCurrentWindow: () => boolean
-  markNotReady: () => void
+  document: Pick<
+    MainWindowDocument,
+    'onCommitted' | 'onLoadStopped' | 'onProcessGone' | 'ignoresUnloadVeto'
+  >
+  /** The document refused to unload, and it stays. */
+  onUnloadVetoed: () => void
   // The service itself rather than a closure, so the release reason chosen here
   // cannot be dropped on the way.
   sandboxUi: { closeSandboxUi(options: { reason: 'renderer_replaced' }): Promise<void> }
 }): void {
-  const { webContents, isCurrentWindow, markNotReady, sandboxUi } = input
+  const { webContents, isCurrentWindow, document, onUnloadVetoed, sandboxUi } = input
 
   // The sandbox-ui embed is a native view painted over this renderer and owned
   // by renderer state. A replacement renderer starts with no owner for it, so
@@ -28,16 +34,26 @@ export function wireMainWindowRendererReadiness(input: {
   // embed under a renderer that is still alive and still owns it.
   webContents.on('did-navigate', () => {
     if (!isCurrentWindow()) return
-    markNotReady()
+    document.onCommitted()
     discardSandboxUi()
+  })
+
+  webContents.on('did-stop-loading', () => {
+    if (isCurrentWindow()) document.onLoadStopped()
+  })
+
+  webContents.on('will-prevent-unload', event => {
+    if (!isCurrentWindow()) return
+    // Preventing the default of this event is what lets the document unload.
+    if (document.ignoresUnloadVeto()) event.preventDefault()
+    else onUnloadVetoed()
   })
 
   webContents.on('render-process-gone', (_event, details) => {
     if (!isCurrentWindow()) return
-    markNotReady()
     discardSandboxUi()
-    if (details.reason !== 'clean-exit' && !webContents.isDestroyed()) {
-      webContents.reload()
-    }
+    document.onProcessGone({
+      restart: details.reason !== 'clean-exit' && !webContents.isDestroyed(),
+    })
   })
 }

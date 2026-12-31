@@ -80,6 +80,10 @@ const harness = vi.hoisted(() => {
       options,
       webContents: {
         id: 41,
+        mainFrame: { frameToken: 'document-1' },
+        isDestroyed: vi.fn(() => false),
+        isLoadingMainFrame: vi.fn(() => false),
+        reload: vi.fn(),
         on: vi.fn(),
         send: vi.fn(),
         setWindowOpenHandler: vi.fn(),
@@ -187,6 +191,7 @@ vi.mock('../appService.js', () => ({
     acceptDesktopLoginLink = harness.acceptDesktopLoginLink
     checkBrowserSignInDeadline = harness.checkBrowserSignInDeadline
     onWake = harness.onWake
+    closeSandboxUi = async () => undefined
   },
 }))
 vi.mock('../config.js', () => ({
@@ -212,7 +217,6 @@ vi.mock('../ipc.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../ipc.js')>()
   return { ...actual, registerIpcHandlers: vi.fn() }
 })
-vi.mock('../mainWindowReadiness.js', () => ({ wireMainWindowRendererReadiness: vi.fn() }))
 vi.mock('../pluginSdkRuntime.js', () => ({ initPluginSdkRuntime: vi.fn() }))
 vi.mock('../protocolLaunchArgs.js', async importOriginal => {
   const original = await importOriginal<typeof import('../protocolLaunchArgs.js')>()
@@ -223,9 +227,6 @@ vi.mock('../shortcutRouter.js', () => ({ wireHostDesktopShortcutRouting: vi.fn()
 vi.mock('../systemIcon.js', () => ({
   installAdaptiveSystemIcon: vi.fn(),
   resolveSystemIconPath: vi.fn(() => 'icon.png'),
-}))
-vi.mock('../clerumDeepLink.js', () => ({
-  routeClerumOauthCompleted: vi.fn(() => ({ kind: 'ignore' })),
 }))
 
 // PR 2's builder writes the link the Profile UI sends to end a Desktop sign-in.
@@ -274,10 +275,13 @@ function emitPowerEvent(event: string): void {
   for (const listener of harness.powerMonitorListeners.get(event) ?? []) listener()
 }
 
-function markRendererReady(window: Record<string, any>): void {
+function markRendererReady(window: Record<string, any>, frameToken = 'document-1'): void {
   const rendererReady = harness.handleHandlers.get('app:rendererReady')
   if (!rendererReady) throw new Error('main.ts registered no app:rendererReady handler')
-  rendererReady({ senderFrame: { url: TRUSTED_SENDER_URL }, sender: window.webContents })
+  rendererReady({
+    senderFrame: { url: TRUSTED_SENDER_URL, frameToken },
+    sender: window.webContents,
+  })
 }
 
 /** The window's `closed` listener runs and the window is gone, as when the user closes it. */
@@ -603,6 +607,70 @@ describe('main.ts browser sign-in wiring', () => {
       DESKTOP_SETUP_PAYLOAD
     )
     expect(harness.acceptDesktopLoginLink).not.toHaveBeenCalled()
+  })
+
+  it('holds a desktop-setup link until the document that is shown says that it is ready', async () => {
+    await startMain()
+    const window = mainWindow()
+    const { webContents } = window
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const [name, listener] of webContents.on.mock.calls)
+        if (name === event) listener({}, ...args)
+    }
+    const setups = () =>
+      webContents.send.mock.calls.filter(
+        ([channel]: [string]) => channel === 'auth:desktopSetupToken'
+      )
+    markRendererReady(window)
+
+    emit('render-process-gone', { reason: 'crashed' })
+    expect(webContents.reload).toHaveBeenCalledTimes(1)
+    secondInstance([process.execPath, DESKTOP_SETUP_LINK])
+    // The one before, whose message was on its way.
+    markRendererReady(window)
+    expect(setups()).toEqual([])
+
+    webContents.mainFrame = { frameToken: 'document-2' }
+    emit('did-navigate')
+    emit('did-stop-loading')
+    markRendererReady(window)
+    expect(setups()).toEqual([])
+    markRendererReady(window, 'document-2')
+    expect(setups()).toEqual([['auth:desktopSetupToken', DESKTOP_SETUP_PAYLOAD]])
+    markRendererReady(window, 'document-2')
+    expect(setups()).toHaveLength(1)
+  })
+
+  it('holds the end of a connector sign-in until the document says that it is ready', async () => {
+    await startMain()
+    const window = mainWindow()
+    const completed = () =>
+      window.webContents.send.mock.calls.filter(
+        ([channel]: [string]) => channel === 'rpc:mcpOauthCompleted'
+      )
+    openUrl(
+      'clerum://oauth-completed?clientId=c&provider=github&source=mcp&mcpServerName=github-tools'
+    )
+    expect(completed()).toEqual([])
+    markRendererReady(window)
+    expect(completed()).toEqual([
+      ['rpc:mcpOauthCompleted', { mcpServerName: 'github-tools', provider: 'github' }],
+    ])
+  })
+
+  it('does not reload over a load that is running, which would leave the app with no window', async () => {
+    await startMain()
+    const { webContents } = mainWindow()
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const [name, listener] of webContents.on.mock.calls)
+        if (name === event) listener({}, ...args)
+    }
+    webContents.isLoadingMainFrame.mockReturnValue(true)
+    emit('render-process-gone', { reason: 'crashed' })
+    expect(webContents.reload).not.toHaveBeenCalled()
+    webContents.isLoadingMainFrame.mockReturnValue(false)
+    emit('did-stop-loading')
+    expect(webContents.reload).toHaveBeenCalledTimes(1)
   })
 
   // Task 5 concern 2: acceptance never throws by contract, and the Electron handlers must not

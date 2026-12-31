@@ -3119,11 +3119,13 @@ export function App() {
     compactNavigationWasCompactRef.current = compactNavigation
   }, [compactNavigation, compactSidebarOpen])
 
+  // After the first load: a link that arrives earlier finds the session unresolved and is rejected.
   React.useEffect(() => {
+    if (vm.booting) return
     void window.clerum.app.rendererReady().catch(error => {
       console.warn('[Desktop] Could not signal renderer readiness:', error)
     })
-  }, [])
+  }, [vm.booting])
 
   React.useEffect(() => {
     if (!vm.isAuthenticated) {
