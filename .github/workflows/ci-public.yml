@@ -1995,6 +1995,9 @@ jobs:
         # interior "//"; run the contract suite in that shape too (#1942).
         run: TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh
 
+      - name: Test the rehearsal of the switch to unified accounts
+        run: bash scripts/tests/test-unified-identity-cutover.sh
+
   shell-syntax-gate:
     name: Shell script syntax (bash -n)
     needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]

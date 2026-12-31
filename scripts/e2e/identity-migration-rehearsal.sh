@@ -5,8 +5,25 @@
 # Everything that a command prints goes to a private file. The log for a pull
 # request holds fixed sentences and values whose form is checked, nothing else.
 #
-# Sourcing this file only defines the functions; the stub test does that.
+# Sourcing this file defines the functions, and removes the variables of the caller. Its
+# stub test does that, and scripts/e2e/unified-identity-cutover.sh, which has steps of its
+# own.
 set -euo pipefail
+
+# The scripts below read many variables, among them credentials and the names of
+# other clusters. None of the caller's reach them. This comes first, because a variable
+# that the caller has exported would take the value of this script with it.
+clean_environment() {
+  local name
+  for name in $(compgen -e); do
+    case "$name" in
+      PATH | HOME | USER | LOGNAME | SHELL | LANG | LC_* | TERM | TZ) ;;
+      MINIKUBE_HOME | DOCKER_HOST | DOCKER_CONTEXT | DOCKER_CONFIG) ;;
+      *) unset "$name" 2>/dev/null || true ;;
+    esac
+  done
+}
+clean_environment
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
@@ -20,6 +37,8 @@ MIGRATION=0174_identity_migration_foundation
 MIGRATION_FILE=control-api/src/migrations/identityMigrationFoundation.ts
 FLOOR_ENTRY=control-api:identity-foundation
 MARKER=identity-migration-rehearsal
+TITLE='Rehearsal of the identity migration on a local cluster of its own'
+WHAT_IS_NEW='the identity migration'
 PUBLISHED=ghcr.io/evenfire-ai
 MIGRATION_JOB=control-api-db-migrate
 # What the setup keeps in the checkout about its cluster: which images it has,
@@ -67,7 +86,8 @@ Options:
   --from <step>          Go on from this step after it stopped. Step 1 cannot be
                          continued: delete the cluster and start again with
                          another --work-dir. After step 8 has begun, only step
-                         8 can be repeated.
+                         8 can be repeated. The commit has to be the same, except
+                         for changes in scripts/e2e and scripts/tests.
   --keep                 Do not delete the cluster after the last step.
   --min-free-disk-gib    Default 30, on this computer. Where Docker keeps its data
                          it is 5 less, because the cluster runs already when
@@ -137,7 +157,7 @@ shown() { # <form> <value>
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-# ── Arguments and environment ───────────────────────────────────────────────
+# ── Arguments and work directory ───────────────────────────────────────────────
 
 parse_arguments() {
   COMMAND='' PROFILE='' WORK='' OLD_RELEASE='' FROM=1 KEEP=no
@@ -184,24 +204,12 @@ parse_arguments() {
     wrong_usage 'A limit has to be a number of GiB.'
 }
 
-# The scripts below read many variables, among them credentials and the names of
-# other clusters. None of the caller's reach them.
-clean_environment() {
-  local name
-  for name in $(compgen -e); do
-    case "$name" in
-      PATH | HOME | USER | LOGNAME | SHELL | LANG | LC_* | TERM | TZ) ;;
-      MINIKUBE_HOME | DOCKER_HOST | DOCKER_CONTEXT | DOCKER_CONFIG) ;;
-      *) unset "$name" 2>/dev/null || true ;;
-    esac
-  done
-}
-
 # Everything that this run creates outside of the cluster is in its directory,
 # also the kubeconfig: the caller's own is never read or written.
 use_work_directory() {
   PRIVATE="$WORK/private"
   SECRETS="$PRIVATE/secrets"
+  BACKUP="$PRIVATE/backup"
   STATE="$WORK/state"
   NOT_COVERED="$WORK/not-covered"
   PUBLIC_LOG="$WORK/pull-request.log"
@@ -440,6 +448,8 @@ tell_how_to_start() {
 on_exit() {
   local status=$? output="${LAST_OUTPUT:-none}"
   trap - EXIT
+  # A second Ctrl-C would leave the lock, and a command that still changes the cluster.
+  trap '' HUP INT TERM
   # Without the lock everything here belongs to another run.
   [ "${HAS_LOCK:-no}" = yes ] || exit "$status"
   close_door
@@ -484,6 +494,8 @@ require_password_hashing() {
   refuse 'the package bcryptjs of control-api is not installed, and the setup needs it.'
 }
 
+require_packages() { require_password_hashing; }
+
 newest_release() {
   git -C "$REPO_ROOT" tag --list 'v[0-9]*' --sort=-v:refname |
     grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p
@@ -502,9 +514,9 @@ inspect_sources() {
   OLD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/tags/$OLD_RELEASE^{commit}")" ||
     refuse 'the tag of the old release is not in this checkout.'
   git -C "$REPO_ROOT" cat-file -e "$HEAD_COMMIT:$MIGRATION_FILE" 2>/dev/null ||
-    refuse 'this commit does not have the identity migration.'
+    refuse "this commit does not have $WHAT_IS_NEW."
   ! git -C "$REPO_ROOT" cat-file -e "$OLD_COMMIT:$MIGRATION_FILE" 2>/dev/null ||
-    refuse 'the old release already has the identity migration. Name the release before it.'
+    refuse "the old release already has $WHAT_IS_NEW. Name the release before it."
 }
 
 require_local_docker() { docker_is_local || refuse 'Docker does not run on this computer.'; }
@@ -596,7 +608,7 @@ resolve_old_images() {
 
 print_start() {
   local image digest
-  say 'Rehearsal of the identity migration on a local cluster of its own'
+  say "$TITLE"
   say "started: $(shown time "$(now)")"
   say "new release: commit $(shown commit "$HEAD_COMMIT"), built on this computer. It has no digest of a registry; step 2 shows the ids of its images."
   say "  It contains origin/dev as this checkout knows it: $(shown commit "$DEV_COMMIT"). Nothing was fetched or merged."
@@ -608,9 +620,17 @@ print_start() {
   say "free disk space: $FREE_DISK_GIB GiB (limit $MIN_DISK_GIB); memory of Docker: $DOCKER_MEMORY_GIB GiB (limit $MIN_MEMORY_GIB)"
 }
 
+# A repair of a rehearsal or of a test is another commit too. It changes nothing that the
+# steps before have installed or shown, so they need not run again.
+only_rehearsals_differ_from() { # <commit>
+  git -C "$REPO_ROOT" diff --quiet "$1" "$HEAD_COMMIT" -- . ':!scripts/e2e' ':!scripts/tests' 2>/dev/null
+}
+
 resume_run() {
-  local step=1
-  [ "$(recall head)" = "$HEAD_COMMIT" ] || refuse 'the steps before ran with another commit. Start again.'
+  local step=1 first
+  first="$(recall head)"
+  [ "$first" = "$HEAD_COMMIT" ] || only_rehearsals_differ_from "$first" ||
+    refuse 'the steps before ran with another commit. Start again.'
   [ "$(recall old_release)" = "$OLD_RELEASE" ] && [ "$(recall old_commit)" = "$OLD_COMMIT" ] ||
     refuse 'the steps before ran with another old release. Start again, or name that one.'
   while [ "$step" -lt "$FROM" ]; do
@@ -621,6 +641,9 @@ resume_run() {
   [ "$FROM" = 8 ] || [ -z "$(recall offers)" ] ||
     refuse 'the old release was offered to the cluster already. Only step 8 can be repeated.'
 }
+
+# The rehearsal of the switch has a rule for this.
+require_step_fits() { :; }
 
 forget_from_step() { # <step>: what it and the steps after it recorded is no longer true
   local step="$1"
@@ -1024,20 +1047,22 @@ process.stdin.on("end", async () => {
   }
 })'
 
-# The body comes on the standard input, or is empty.
+# Who asks is nobody, internal, or the name of a session: one that ends with admin is
+# the session of an administrator, one that ends with member that of a member. The
+# body comes on the standard input, or is empty. REQUEST_KEY is the key of a request
+# that has to be recognized when it comes twice.
 build_request() { # <who> <method, or STREAM> <url> <seconds>
   local session=/dev/null
-  case "$1" in
-    admin) session="$SECRETS/admin-session" ;;
-    member) session="$SECRETS/member-session" ;;
-  esac
-  jq -Rsc --arg who "$1" --arg method "$2" --arg url "$3" --argjson seconds "$4" --rawfile session "$session" '
+  case "$1" in *admin | *member) session="$SECRETS/$1-session" ;; esac
+  jq -Rsc --arg who "$1" --arg method "$2" --arg url "$3" --argjson seconds "$4" --rawfile session "$session" \
+    --arg key "${REQUEST_KEY:-}" '
     {method: (if $method == "STREAM" then "GET" else $method end), $url, $seconds,
      internal: ($who == "internal"), stream: ($method == "STREAM"),
      body: (if . == "" then null else fromjson end),
      headers: ({"Content-Type": "application/json"}
-       + if $who == "admin" then {Cookie: ("control_ui_admin_session=" + $session)}
-         elif $who == "member" then {Authorization: ("Bearer " + $session)} else {} end)}'
+       + (if $key == "" then {} else {"Idempotency-Key": $key} end)
+       + if $who | endswith("admin") then {Cookie: ("control_ui_admin_session=" + $session)}
+         elif $who | endswith("member") then {Authorization: ("Bearer " + $session)} else {} end)}'
 }
 
 address_of() { # <service>: sets where the request runs
@@ -1063,26 +1088,43 @@ ask() { # <service> <who> <method> <path> <expected statuses> [<body>]
 }
 answer_text() { jq -r .text "$ANSWER"; }
 
-sign_in_admin() {
-  local pod ADMIN_USERNAME=admin ADMIN_PASSWORD ADMIN_EMAIL
-  ADMIN_PASSWORD="$(cat "$SECRETS/password")" && ADMIN_EMAIL="$(cat "$SECRETS/admin-email")" || return 1
+# control-api checks one password in 7.5 seconds, whoever asks, and five in a minute for
+# one address. The next one is refused at once with a 429. So this waits until 13 seconds
+# after the last one, and that keeps both limits. The time is in a file, because a part of
+# these commands runs in a subshell. See docs/operations/password-admission.md.
+after_a_pause() { # <command that has a password checked once>
+  local file="$PRIVATE/last-password-check" passed=13 status=0
+  [ ! -s "$file" ] || passed=$(($(date +%s) - $(cat "$file")))
+  # A clock that was set back must not make this wait long.
+  [ "$passed" -ge 0 ] || passed=0
+  [ "$passed" -ge 13 ] || sleep "$((13 - passed))"
+  "$@" || status=$?
+  date +%s >"$file"
+  return "$status"
+}
+
+sign_in_admin() { # [<name of the session, and of the username>]
+  local who="${1:-admin}" pod ADMIN_USERNAME ADMIN_PASSWORD ADMIN_EMAIL
+  # shellcheck disable=SC2034 # admin_login gets the name of the variable.
+  ADMIN_USERNAME="$who"
+  ADMIN_PASSWORD="$(cat "$SECRETS/password")" && ADMIN_EMAIL="$(cat "$SECRETS/$who-email")" || return 1
   address_of control-api || return 1
   pod="$(ready_pod "$SERVICE_NAMESPACE" app=control-api control-api)" || return 1
   admin_login_use_exec "http://localhost:$SERVICE_PORT" \
     kc -n "$SERVICE_NAMESPACE" exec -i "$pod" -c control-api --
-  if ! admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD 2>"$PRIVATE/answer.error"; then
+  if ! after_a_pause admin_login ADMIN_USERNAME ADMIN_EMAIL ADMIN_PASSWORD 2>"$PRIVATE/answer.error"; then
     printf '%s\n' "$ADMIN_LOGIN_PROBLEM" >>"$PRIVATE/answer.error"
     return 1
   fi
-  printf '%s' "$ADMIN_LOGIN_SESSION" >"$SECRETS/admin-session"
+  printf '%s' "$ADMIN_LOGIN_SESSION" >"$SECRETS/$who-session"
 }
 
-sign_in_member() {
-  local body
-  body="$(jq -Rsc --rawfile email "$SECRETS/member-email" '{email: $email, password: .}' <"$SECRETS/password")" || return 1
-  ask external-rest-api nobody POST /api/v1/auth/password-login 200 "$body" || return 1
-  answer_text | jq -er '.token | strings' | tr -d '\n' >"$SECRETS/member-session" || return 1
-  [ -s "$SECRETS/member-session" ]
+sign_in_member() { # [<name of the session> <whose address>]
+  local session="${1:-member}" email="${2:-member}" body
+  body="$(jq -Rsc --rawfile email "$SECRETS/$email-email" '{email: $email, password: .}' <"$SECRETS/password")" || return 1
+  after_a_pause ask external-rest-api nobody POST /api/v1/auth/password-login 200 "$body" || return 1
+  answer_text | jq -er '.token | strings' | tr -d '\n' >"$SECRETS/$session-session" || return 1
+  [ -s "$SECRETS/$session-session" ]
 }
 
 both_can_sign_in() { sign_in_admin && sign_in_member; }
@@ -1115,12 +1157,12 @@ frame_after() { # <name> <lines to skip> <jq condition>
 # ── The client for the identity migration ───────────────────────────────────
 
 DOOR_PID=''
-open_door() {
+open_door() { # [<namespace> <deployment or service> <port here, or nothing>:<port there>]
   local waited=0
   close_door
   : >"$PRIVATE/door.txt"
-  kubectl --kubeconfig="$OWN_KUBECONFIG" --context="$PROFILE" -n control-plane \
-    port-forward --address 127.0.0.1 deployment/control-api :8090 >"$PRIVATE/door.txt" 2>&1 &
+  kubectl --kubeconfig="$OWN_KUBECONFIG" --context="$PROFILE" -n "${1:-control-plane}" \
+    port-forward --address 127.0.0.1 "${2:-deployment/control-api}" "${3:-:8090}" >"$PRIVATE/door.txt" 2>&1 &
   DOOR_PID=$!
   while :; do
     DOOR_PORT="$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$PRIVATE/door.txt" | sed -n 1p)"
@@ -1162,23 +1204,23 @@ make_credentials() {
 
 # The setup makes the administrator and a member account that is linked to them.
 # This adds a member without a link, because a linked one has more rights.
-make_member() {
+make_member() { # [<address of the second member that the seed makes>]
   local ADMIN_PASSWORD ADMIN_EMAIL E2E_DEV_LOGIN_EMAIL
   ADMIN_PASSWORD="$(cat "$SECRETS/password")" && ADMIN_EMAIL="$(cat "$SECRETS/admin-email")" &&
     E2E_DEV_LOGIN_EMAIL="$(cat "$SECRETS/member-email")" || return 1
   export ADMIN_PASSWORD ADMIN_EMAIL E2E_DEV_LOGIN_EMAIL
-  CONTEXT="$PROFILE" SEED_PROFILE=e2e E2E_DEV_LOGIN_EMAIL_2="second-$RUN_ID@rehearsal.invalid" \
+  # The seed signs in as the administrator.
+  after_a_pause env CONTEXT="$PROFILE" SEED_PROFILE=e2e E2E_DEV_LOGIN_EMAIL_2="${1:-second-$RUN_ID@rehearsal.invalid}" \
     bash "$REPO_ROOT/scripts/e2e/seed-e2e-data.sh"
 }
 
 take_backup() {
   "$REPO_ROOT/deploy/scripts/backup-control-postgres.sh" --context "$PROFILE" --namespace control-plane \
-    --output-dir "$PRIVATE/backup"
+    --output-dir "$BACKUP"
 }
-verify_backup() { "$REPO_ROOT/deploy/scripts/verify-backup-control-postgres.sh" --backup-dir "$PRIVATE/backup"; }
+verify_backup() { "$REPO_ROOT/deploy/scripts/verify-backup-control-postgres.sh" --backup-dir "$BACKUP"; }
 
-step_1() {
-  local found
+make_installation() {
   CLUSTER_EXISTS=no
   check 'the checkout has no records of another cluster' checkout_has_no_records
   check 'the profile belongs to this checkout and branch, and neither Minikube nor Docker has it yet' name_is_free
@@ -1194,8 +1236,17 @@ step_1() {
   check 'the database has nothing of the identity migration' migration_is_absent
   check 'a member without administrator rights was made' change make-member make_member
   check 'the administrator and the member can sign in' both_can_sign_in
+}
+
+remember_accounts() {
+  local found
   found="$(accounts)" && [ -n "$found" ] || refuse 'the accounts cannot be read.'
   remember accounts "$found"
+}
+
+step_1() {
+  make_installation
+  remember_accounts
   check 'the backup script takes a backup' change take-backup take_backup
   check 'the backup restores into an empty server and matches its manifest' run_private verify-backup verify_backup
 }
@@ -1224,16 +1275,19 @@ empty_the_tables() {
   note 'The step is repeated, so the rows of the first try were removed.'
 }
 
+send_classification() {
+  change classify client_to "$PRIVATE/classify.json" classify || return 1
+  jq -e '.status == "RECORDED" and .replayed == false' "$PRIVATE/classify.json" >/dev/null
+}
+
 classify() {
   local count
-  count="$(administrators)" || return 1
-  change classify client_to "$PRIVATE/classify.json" classify || return 1
-  jq -e '.status == "RECORDED" and .replayed == false' "$PRIVATE/classify.json" >/dev/null || return 1
+  count="$(administrators)" && send_classification || return 1
   answers "$count" 'SELECT count(*) FROM identity_migration_plans' || return 1
   [ "$(journal_rows classify)" = "$count 1" ]
 }
 
-resolve_admin() {
+send_decision() {
   run_private plans client_to "$PRIVATE/plans.json" plans || return 1
   # Exactly one member may match the administrator, or a person would have to look.
   jq -e '[.items[] | select(.administrator.username == "admin")]
@@ -1246,7 +1300,11 @@ resolve_admin() {
          controlOfBothAccounts: "Rehearsal: this run signed in to both accounts"},
        reason: "Rehearsal on a local cluster"}' "$PRIVATE/plans.json" >"$PRIVATE/resolve-payload.json" || return 1
   change resolve client_to "$PRIVATE/resolve.json" --payload "$PRIVATE/resolve-payload.json" resolve || return 1
-  jq -e '.status == "RECORDED"' "$PRIVATE/resolve.json" >/dev/null || return 1
+  jq -e '.status == "RECORDED"' "$PRIVATE/resolve.json" >/dev/null
+}
+
+resolve_admin() {
+  send_decision || return 1
   [ "$(journal_rows resolve)" = '1 1' ]
 }
 
@@ -1265,28 +1323,34 @@ gfs_pods() { # <role>
   printf '%s' "$list" | jq -ce 'if length > 0 then {podCount: length, pods: .} else error("no pod") end'
 }
 
-# The old release and the restore come later, so this states honestly that they
-# were not checked. The installation must not count as ready then.
-attest() {
+# Reads the manifest, and builds the attestation for it from what the cluster says.
+build_attestation() { # <file> <JSON object with the results of the three checks>
   local status=0 writer reader floor
   run_private manifest client_to "$PRIVATE/manifest.json" manifest || status=$?
   [ "$status" = 0 ] || [ "$status" = 3 ] || return 1
   writer="$(gfs_pods writer)" && reader="$(gfs_pods reader)" && floor="$(recorded_floor)" || return 1
-  jq -e --argjson writer "$writer" --argjson reader "$reader" --arg floor "$floor" --arg release "$OLD_RELEASE" \
+  jq -e --argjson writer "$writer" --argjson reader "$reader" --arg floor "$floor" --argjson checks "$2" \
     --arg commit "$HEAD_COMMIT" --arg controlApi "$(new_image control-api)" \
     --arg gfsController "$(new_image gfs-controller)" --arg workflowRecipes "$(new_image workflow-recipes)" '
     {observedDigest: .digest, censusVersion: ("commit " + $commit),
      releasePins: {$controlApi, $gfsController, $workflowRecipes},
      floorState: {requiredCapabilities: $floor}, gfsIdentitySchema: {$writer, $reader},
-     oldReaderSmoke: {$release, result: "failed", reference: "not run yet"},
-     watchAndFeed: {result: "failed", reference: "not run yet"},
-     backupReference: "backup of the rehearsal", restoreCheck: {result: "failed", reference: "not run yet"},
+     backupReference: "backup of the rehearsal",
      recoveryOwner: "Rehearsal on a local cluster",
      oidcCallback: {notApplicable: "No single sign-on in the rehearsal"},
      managedServiceVersion: {notApplicable: "No managed service in the rehearsal"},
      memberRegistrationVersion: {notApplicable: "Not part of the rehearsal"},
-     registry: {neverConnected: "A cluster made for one rehearsal"}}' \
-    "$PRIVATE/manifest.json" >"$PRIVATE/attest-payload.json" || return 1
+     registry: {neverConnected: "A cluster made for one rehearsal"}} + $checks' \
+    "$PRIVATE/manifest.json" >"$1"
+}
+
+# The old release and the restore come later, so this states honestly that they
+# were not checked. The installation must not count as ready then.
+attest() {
+  local checks
+  checks="$(jq -nc --arg release "$OLD_RELEASE" '{result: "failed", reference: "not run yet"} as $open
+    | {oldReaderSmoke: ($open + {$release}), watchAndFeed: $open, restoreCheck: $open}')" || return 1
+  build_attestation "$PRIVATE/attest-payload.json" "$checks" || return 1
   change attest client_to "$PRIVATE/attest.json" --payload "$PRIVATE/attest-payload.json" attest || return 1
   jq -e '.status == "RECORDED"' "$PRIVATE/attest.json" >/dev/null || return 1
   [ "$(journal_rows attest)" = '1 1' ]
@@ -1410,12 +1474,7 @@ event_has_detail() {
   return 1
 }
 
-step_5() {
-  EVENTS_SINCE="$(event_time '0 days')" && EVENTS_UNTIL="$(event_time '1 day')" ||
-    refuse 'the database does not answer.'
-  check 'control-api and the GFS controllers run the old release' old_readers_run
-  check 'the administrator can sign in' sign_in_admin
-  check 'the member can sign in' sign_in_member
+check_file_system() {
   check 'the administrator can give the member a folder' give_folder
   check 'the member can write a file' member_writes_file
   check 'the member can list the folder' member_lists_folder
@@ -1425,6 +1484,15 @@ step_5() {
   check 'the open watch reports this change' watch_reports_change
   check 'the open feed of the administrator reports a change of the file system' feed_reports_change
   check 'the member reads the changed text' member_reads 'second text'
+}
+
+step_5() {
+  EVENTS_SINCE="$(event_time '0 days')" && EVENTS_UNTIL="$(event_time '1 day')" ||
+    refuse 'the database does not answer.'
+  check 'control-api and the GFS controllers run the old release' old_readers_run
+  check 'the administrator can sign in' sign_in_admin
+  check 'the member can sign in' sign_in_member
+  check_file_system
   check 'the list of governed events has events of this step' wait_for 60 events_are_listed
   check 'the detail of the event about the folder can be read' event_has_detail
   stop_streams
@@ -1555,11 +1623,11 @@ load_backup() {
   local errors="$PRIVATE/roles-errors.txt" superuser
   answers 0 "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'" || return 1
   superuser="$(in_database 'printf %s "$POSTGRES_USER"' </dev/null)" || return 1
-  in_database 'psql -U "$POSTGRES_USER" -d postgres -f -' <"$PRIVATE/backup/roles.sql" 2>"$errors" || return 1
+  in_database 'psql -U "$POSTGRES_USER" -d postgres -f -' <"$BACKUP/roles.sql" 2>"$errors" || return 1
   # One error is expected: the superuser exists already.
   ! grep 'ERROR:' "$errors" | grep -vF "role \"$superuser\" already exists" | grep -q . || return 1
   in_database 'dropdb -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null || return 1
-  in_database 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$PRIVATE/backup/database.dump"
+  in_database 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error' <"$BACKUP/database.dump"
 }
 
 restore_backup() {
@@ -1675,7 +1743,7 @@ step_7() {
   check 'it changed nothing' migration_is_complete
   check 'the accounts are the same, with the same ids and addresses' accounts_are_unchanged
   check 'the services of this commit start on the restored database' change start-services start_after_restore
-  check 'the administrator and the member can sign in' wait_for 60 both_can_sign_in
+  check 'the administrator and the member can sign in' wait_for 180 both_can_sign_in
 }
 
 # ── Step 8 ──────────────────────────────────────────────────────────────────
@@ -1801,8 +1869,8 @@ run_command() {
   require_local_docker
   require_no_other_cluster
   use_free_seed_port
+  require_packages
   if [ "$FROM" = 1 ]; then
-    require_password_hashing
     measure_machine
     require_machine
     resolve_old_images
@@ -1813,8 +1881,15 @@ run_command() {
   else
     resume_run
     require_own_cluster
+    require_step_fits
     say ''
-    say "Going on from step $FROM with the same commit and the same old release. time: $(shown time "$(now)")"
+    say "Going on from step $FROM with the same old release. time: $(shown time "$(now)")"
+    if [ "$(recall head)" = "$HEAD_COMMIT" ]; then
+      say '  The commit is the same.'
+    else
+      say "  The commit is $(shown commit "$HEAD_COMMIT") now, and was $(shown commit "$(recall head)") at the start of this log."
+      say '  Nothing is different between the two outside of scripts/e2e and scripts/tests.'
+    fi
   fi
   # A step can start the cluster, and what it leaves is needed to go on or to look.
   UNUSED_WORK=no
@@ -1860,7 +1935,6 @@ delete_command() {
 main() {
   umask 077
   parse_arguments "$@"
-  clean_environment
   case "$COMMAND" in
     run) run_command ;;
     delete) delete_command ;;

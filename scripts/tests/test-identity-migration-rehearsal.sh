@@ -681,11 +681,13 @@ fresh_state() {
   printf control-api:identity-foundation >"$S/floor-to-record"
 }
 
-# The caller has a cluster and passwords of their own. Nothing may use them.
+# The caller has a cluster and passwords of their own, and variables with the names of
+# those in the script. Nothing may use them.
 start() { # <program> <arguments...>
   STATUS=0
   env PATH="$TMP/bin:$PATH" KUBECONFIG="$TMP/callers-kubeconfig" CONTEXT=callers-cluster \
     ADMIN_PASSWORD="fixture-callers-own" MINIKUBE_PROFILE=shared CONTROL_API_LOCAL_PORT=18090 \
+    PROFILE=callers KEEP=callers MARKER=callers TITLE=callers FINISHED=yes \
     "$BASH" "$@" >"$TMP/out" 2>"$TMP/err" </dev/null || STATUS=$?
 }
 rehearse() { start "$REPO/scripts/e2e/identity-migration-rehearsal.sh" "$@"; }
@@ -1225,9 +1227,10 @@ expect_text "$TMP/out" 'step 3 is not done, so step 5 cannot follow' 'a step tha
 short --from 3 --old-release v0.9.0
 expect_status 1 'another old release'
 expect_text "$TMP/out" 'another old release' 'another old release'
-git_repo commit -q --allow-empty -m newer
+echo '# newer' >>"$REPO/scripts/minikube/context-identity.sh"
+git_repo commit -q -a -m newer
 short --from 3
-git_repo reset -q --soft HEAD~1
+git_repo reset -q --hard HEAD~1
 expect_status 1 'another commit'
 expect_text "$TMP/out" 'ran with another commit' 'another commit'
 hook 3 <<<'check "this works now" true'
