@@ -235,6 +235,13 @@ set -eu
 printf 'kubectl %s\n' "$*" >> "${FAKE_MUTATION_LOG:?}"
 STUB
   chmod +x "$stub_root/scripts/minikube/build-images.sh" "$stub_root/bin/kubectl"
+  # The release-floor check of control-api accepts and mutates nothing here;
+  # test-control-api-release-floor.sh runs it.
+  mkdir -p "$stub_root/deploy/scripts"
+  printf '#!/usr/bin/env bash\n' > "$stub_root/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+  chmod +x "$stub_root/deploy/scripts/minikube-detect-k8s-api-ip.sh"
+  : > "$stub_root/scripts/minikube/render-profile-ui-origin-patch.sh"
+  : > "$stub_root/scripts/minikube/preflight-release-floor.sh"
 
   assert_deploy_rejected_without_mutation "$stub_root" "public target with missing SVC" \
     minikube-deploy-service false "ERROR: SVC required" NS=control-plane DEPLOYMENT=control-api
