@@ -5,6 +5,7 @@ import { rootLogger } from '../../observability/logger.js'
 import { HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS } from '../../routes/admin/hostSpecValidation.js'
 import { readCommunicationChannelAccessMode } from '../communicationChannelAccess.js'
 import { K8sNotFoundError } from '../resourceService.js'
+import type { PermissionOperator } from '../tracing/controlApiPermissionEvents.js'
 import { grantAgentAdditively } from './agentGrantAdditive.js'
 
 /** The two gateway reads that the creation of a user needs. */
@@ -136,7 +137,8 @@ export async function withOpenChannelAgents<T>(
 export async function grantOpenChannelAgentsToNewUser(params: {
   db: DbClient
   userId: string
-  operatorSub: string
+  /** The person themselves when they signed up, otherwise who created the account. */
+  operatorSub: PermissionOperator
   openChannelAgents: OpenChannelAgentsInput
 }): Promise<void> {
   const { db, userId, operatorSub, openChannelAgents } = params

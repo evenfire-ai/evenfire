@@ -4,6 +4,8 @@ import { z } from 'zod'
 import { type DbClient, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { stableStringify } from '../../utils/stableStringify.js'
+import { LegacyAdminAuthorityError } from '../identity/authorityMode.js'
+import { currentAuthority } from '../identity/currentAuthority.js'
 import { classifyAdmin, resolutionToStore } from './classification.js'
 import { UnreadablePlanError, observeSources } from './observation.js'
 import { fieldOf, lostConnection, sha256 } from './shared.js'
@@ -83,6 +85,8 @@ export type IdentityMigrationErrorCode =
   | 'idempotency_key_reused'
   | 'stored_plan_unreadable'
   | 'identity_migration_busy'
+  /** Member accounts administer, so nobody has to be moved any more. */
+  | 'migration_closed'
 
 /**
  * A refusal, after which nothing is recorded. Only `identity_migration_busy` can
@@ -554,6 +558,17 @@ async function requireSession(db: DbClient, actor: ActorProof): Promise<void> {
   }
 }
 
+/**
+ * Nothing is recorded any more once member accounts administer. The routes refuse
+ * a member account before. This is for a request of an old account that was let in
+ * and then waited while the deployment was switched.
+ */
+async function requireOldAccounts(db: DbClient): Promise<void> {
+  const { mode } = await currentAuthority(db)
+  if (mode === 'canonical') throw new IdentityMigrationError('migration_closed')
+  if (mode === 'unverifiable') throw new LegacyAdminAuthorityError('authority_unverifiable')
+}
+
 /** What an operation found out about one administrator. */
 type Finding = {
   admin: AdminFact
@@ -715,13 +730,13 @@ async function writeFindings(
  * recorded. `observe` reads in one snapshot. `examine` works out from that what
  * to write, while no transaction is open, and what it refuses is not tried again.
  *
- * The write takes these steps in this order: look for a receipt, lock and check
- * the actor, compare the revisions with those of the snapshot, write the plans
- * and their journal rows, and check the session once more, because it may have
- * ended while the write waited for a plan. If a plan moved, the snapshot is
- * thrown away and the next attempt takes a new one: a newer revision is never
- * put under an older observation. The third and the fourth step are the function
- * that `examine` returns.
+ * The write takes these steps in this order: ask whether old accounts still
+ * administer, look for a receipt, lock and check the actor, compare the revisions
+ * with those of the snapshot, write the plans and their journal rows, and check the
+ * session once more, because it may have ended while the write waited for a plan. If
+ * a plan moved, the snapshot is thrown away and the next attempt takes a new one: a
+ * newer revision is never put under an older observation. The fourth and the fifth
+ * step are the function that `examine` returns.
  */
 export function record<T extends object>(
   operation: Operation,
@@ -734,6 +749,7 @@ export function record<T extends object>(
     // The receipt comes first here as well. What it recorded has made the
     // observation of a repeated request out of date, and that is no refusal.
     const { earlier: known, observed } = await inSnapshot(signal, async db => {
+      await requireOldAccounts(db)
       const earlier = await findReceipt(db, operation)
       return earlier ? { earlier, observed: null } : { earlier, observed: await observe(db) }
     })
@@ -742,6 +758,7 @@ export function record<T extends object>(
 
     const receipt = await inTransaction(signal, async db => {
       await db.query(BOUND_STATEMENTS)
+      await requireOldAccounts(db)
       const earlier = await findReceipt(db, operation)
       if (earlier) return earlier
       await lockActor(db, actor)

@@ -8,13 +8,14 @@ import {
   externalClientIp,
 } from '../../middleware/externalClientIdentity.js'
 import { LogThrottle } from '../../observability/logThrottle.js'
-import { rootLogger } from '../../observability/logger.js'
+import { type Logger, rootLogger } from '../../observability/logger.js'
 import {
   insertDesktopSignInContext,
   insertInvitationSignInContext,
 } from '../../oidc/attemptSignInContextStore.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
 import { memberPolicyEvidenceClaimNames } from '../../oidc/memberEligibility.js'
+import { OIDC_MEMBER_ATTEMPT_PURPOSE } from '../../oidc/protocolAttemptStore.js'
 import { OidcProtocolEngine, type VerifiedOidcIdentityProof } from '../../oidc/protocolEngine.js'
 import {
   OidcAttemptRejectedError,
@@ -28,6 +29,7 @@ import { OIDC_OPERATION_DEADLINE_MS } from '../../oidc/protocolTransport.js'
 import { resolveEffectiveUserAccessPolicy } from '../../services/access/userAccessRuntimePolicy.js'
 import { selectExternalSessionRepresentation } from '../../services/auth/externalSessionIssuance.js'
 import type {
+  OidcCreatedRecords,
   OidcInvitationContext,
   OidcRefusalCause,
 } from '../../services/auth/oidcAccountResolution.js'
@@ -96,19 +98,19 @@ type InvitationTokenField =
 
 const logger = rootLogger.child({ component: 'oidc_profile_flow' })
 
-/** What the operator's log says for each configuration refusal cause. */
+/** What the operator's log says about a refusal for each configuration cause. */
 const REFUSAL_CAUSE_LOG: Record<OidcRefusalCause, { message: string; action?: string }> = {
   connection_mismatch: {
     message:
-      'OIDC member sign-in refused: the registration id is recorded for another issuer or client; use a new registration id',
+      'the registration id is recorded for another issuer or client; use a new registration id',
     action: 'use a new registration id',
   },
   unknown_new_member_team: {
-    message: 'OIDC member sign-in refused: the configured new-member team does not exist',
+    message: 'the configured new-member team does not exist',
   },
   email_domain_claim_missing: {
     message:
-      'OIDC member sign-in refused: the ID token has no xms_edov claim; add it as an optional claim in the app registration',
+      'the ID token has no xms_edov claim; add it as an optional claim in the app registration',
     action: 'add the xms_edov optional claim to the ID token',
   },
 }
@@ -132,6 +134,7 @@ function defaultEngine(provider: Provider): OidcProtocolEngine {
   const cached = engines.get(provider.configurationGeneration)
   if (cached) return cached
   const engine = new OidcProtocolEngine(provider, {
+    purpose: OIDC_MEMBER_ATTEMPT_PURPOSE,
     db: pool,
     getClientSecret: () => process.env[provider.clientSecretRef] ?? '',
     encryptionKeyHex: config.oauthEncryptionKey,
@@ -225,13 +228,19 @@ export function errorSummary(error: unknown): { errorClass: string; code?: strin
  * profile-flow routes answer 503, and Desktop sign-in redeem answers 409
  * without spending the code. Its log names the settings at fault (the member
  * sign-in switch set without its release guard names
- * CONTROL_API_OIDC_UNRELEASED), never their values.
+ * CONTROL_API_OIDC_UNRELEASED), never their values. A caller that throttles the
+ * line passes how many were skipped.
  */
-export function logConfigurationFailure(error: unknown): void {
+export function logConfigurationFailure(error: unknown, suppressed = 0): void {
   const fields =
     error instanceof Error ? [...new Set(error.message.match(OIDC_SETTING_NAME_RE) ?? [])] : []
   logger.error(
-    { event: 'oidc_configuration_unavailable', ...errorSummary(error), fields },
+    {
+      event: 'oidc_configuration_unavailable',
+      ...errorSummary(error),
+      fields,
+      ...(suppressed > 0 ? { suppressed } : {}),
+    },
     'OIDC provider configuration is unusable; OIDC routes fail until it is fixed'
   )
 }
@@ -253,9 +262,9 @@ type RefusalContext = Readonly<{
   state?: string
 }>
 
-const REFUSAL_LOG_INTERVAL_MS = 60_000
+export const REFUSAL_LOG_INTERVAL_MS = 60_000
 
-function oidcOperationSignal(req: { get(name: string): string | undefined }): AbortSignal {
+export function oidcOperationSignal(req: { get(name: string): string | undefined }): AbortSignal {
   const requested = Number(req.get('x-oidc-operation-deadline-ms'))
   const budget =
     Number.isInteger(requested) && requested > 0
@@ -264,11 +273,11 @@ function oidcOperationSignal(req: { get(name: string): string | undefined }): Ab
   return AbortSignal.timeout(budget)
 }
 
-function validBinding(value: unknown): value is string {
+export function validBinding(value: unknown): value is string {
   return typeof value === 'string' && BROWSER_BINDING_RE.test(value)
 }
 
-function validState(value: unknown): value is string {
+export function validState(value: unknown): value is string {
   return typeof value === 'string' && STATE_RE.test(value)
 }
 
@@ -317,26 +326,98 @@ function desktopSignInField(value: unknown): DesktopSignInField {
   return { status: 'present', codeChallenge }
 }
 
-export function createExternalOidcProfileFlowRouter(
-  gateway: K8sGateway,
-  dependencies: ExternalOidcProfileFlowDependencies = {}
-): Router {
-  const getProvider = dependencies.getProvider ?? defaultProvider
-  const createEngine = dependencies.createEngine ?? defaultEngine
-  const signInMember: SignInMember =
-    dependencies.signInMember ??
-    ((proof, provider) => defaultSignInMember(gateway, proof, provider))
-  const writeDesktopSignInContext =
-    dependencies.writeDesktopSignInContext ?? defaultWriteDesktopSignInContext
-  // Built once for the route set: its bucket counts every request's check.
-  const checkInvitation = dependencies.checkInvitation ?? createOidcInvitationAttemptCheck()
-  const writeInvitationSignInContext =
-    dependencies.writeInvitationSignInContext ?? defaultWriteInvitationSignInContext
-  const router = Router()
+/** The attempt's state and browser with what the provider returned, or null when malformed. */
+export function oidcCompletionInput(
+  body: unknown
+): { state: string; code: string; browserBinding: string; issuer?: string } | null {
+  const { state, code, browserBinding, issuer } = (body ?? {}) as Record<string, unknown>
+  if (
+    !validState(state) ||
+    !validBinding(browserBinding) ||
+    typeof code !== 'string' ||
+    !CODE_RE.test(code)
+  ) {
+    return null
+  }
+  if (issuer === undefined) return { state, code, browserBinding }
+  return typeof issuer === 'string' && issuer.length > 0 && issuer.length <= ISSUER_MAX_LENGTH
+    ? { state, code, browserBinding, issuer }
+    : null
+}
 
+/** What each line about a finished attempt carries: never the subject, an address or a token. */
+export function oidcSignInAudit(proof: VerifiedOidcIdentityProof, req: Request) {
+  return {
+    registrationId: proof.registrationId,
+    issuer: proof.issuer,
+    subjectFingerprint: subjectFingerprint(proof),
+    requestId: req.get('x-request-id'),
+  }
+}
+
+type SignInAudit = ReturnType<typeof oidcSignInAudit>
+
+export function logOidcRefusal(
+  log: Logger,
+  who: 'member' | 'admin',
+  audit: SignInAudit,
+  { reason, cause }: Readonly<{ reason: string; cause?: OidcRefusalCause }>
+): void {
+  const line = { event: `oidc_${who}_refused`, ...audit, reason }
+  const message = `OIDC ${who} sign-in refused`
+  if (cause === undefined) {
+    log.info(line, message)
+    return
+  }
+  // A configuration refusal names its cause for the operator; the cause
+  // never goes into the response.
+  const refusal = REFUSAL_CAUSE_LOG[cause]
+  log.warn(
+    { ...line, cause, ...(refusal.action === undefined ? {} : { action: refusal.action }) },
+    `${message}: ${refusal.message}`
+  )
+}
+
+/** Logs what a sign-in did to the account of a member. It stays, whatever the sign-in ends with. */
+export function logOidcAccountChanges(
+  log: Logger,
+  member: SignInAudit & Readonly<{ userId: string }>,
+  result: Readonly<{ created: OidcCreatedRecords; invitationsApplied: number }>
+): void {
+  if (result.created.account) {
+    // An account an invitation created while account creation is off says
+    // so, and whether a plain sign-in (no invitation link) took the
+    // person's pending invitation. Never the invited address or the
+    // invitation token.
+    log.info(
+      {
+        event: 'oidc_member_account_created',
+        ...member,
+        ...(result.created.byInvitation ? { byInvitation: true } : {}),
+        ...(result.created.plainSignIn ? { plainSignIn: true } : {}),
+      },
+      'OIDC member account created'
+    )
+  }
+  if (result.created.link) {
+    log.info({ event: 'oidc_member_link_created', ...member }, 'OIDC member link created')
+  }
+  if (result.invitationsApplied > 0) {
+    log.info(
+      { event: 'oidc_member_invitation_applied', ...member, count: result.invitationsApplied },
+      'OIDC member invitations applied'
+    )
+  }
+}
+
+/**
+ * Answers what the engine throws, and logs the refusals that the answer alone does
+ * not explain. Built once per router, because it throttles those lines.
+ */
+export function createOidcFailureAnswer(log: Logger, now: () => number = Date.now) {
   // One throttle per router: a refused request is logged at most once a minute
   // per cause, and the next line carries how many were skipped.
-  const refusalThrottle = new LogThrottle(REFUSAL_LOG_INTERVAL_MS, dependencies.now ?? Date.now)
+  const refusalThrottle = new LogThrottle(REFUSAL_LOG_INTERVAL_MS, now)
 
   /**
    * Writes one value-free line for a refusal the response alone does not
@@ -355,7 +436,7 @@ export function createExternalOidcProfileFlowRouter(
         JSON.stringify(['oidc_attempt_rejected', error.attemptReason])
       )
       if (suppressed === undefined) return
-      logger.warn(
+      log.warn(
         {
           event: 'oidc_attempt_rejected',
           ...common,
@@ -373,7 +454,7 @@ export function createExternalOidcProfileFlowRouter(
       JSON.stringify(['oidc_provider_incompatible', error.reason, error.message, error.name])
     )
     if (suppressed === undefined) return
-    logger.error(
+    log.error(
       {
         event: 'oidc_provider_incompatible',
         ...common,
@@ -428,6 +509,27 @@ export function createExternalOidcProfileFlowRouter(
     }
     res.status(503).json({ error: 'oidc_unavailable' })
   }
+
+  return safeFailure
+}
+
+export function createExternalOidcProfileFlowRouter(
+  gateway: K8sGateway,
+  dependencies: ExternalOidcProfileFlowDependencies = {}
+): Router {
+  const getProvider = dependencies.getProvider ?? defaultProvider
+  const createEngine = dependencies.createEngine ?? defaultEngine
+  const signInMember: SignInMember =
+    dependencies.signInMember ??
+    ((proof, provider) => defaultSignInMember(gateway, proof, provider))
+  const writeDesktopSignInContext =
+    dependencies.writeDesktopSignInContext ?? defaultWriteDesktopSignInContext
+  // Built once for the route set: its bucket counts every request's check.
+  const checkInvitation = dependencies.checkInvitation ?? createOidcInvitationAttemptCheck()
+  const writeInvitationSignInContext =
+    dependencies.writeInvitationSignInContext ?? defaultWriteInvitationSignInContext
+  const router = Router()
+  const safeFailure = createOidcFailureAnswer(logger, dependencies.now)
 
   const edgeRateLimits = createExternalClientRateLimiters(
     'oidc_profile_flow',
@@ -547,28 +649,13 @@ export function createExternalOidcProfileFlowRouter(
   router.post('/external/oidc/profile-flow/complete', async (req, res) => {
     const provider = configuredProvider(res)
     if (!provider) return
-    const { state, code, browserBinding, issuer } = req.body ?? {}
-    if (
-      !validState(state) ||
-      !validBinding(browserBinding) ||
-      typeof code !== 'string' ||
-      !CODE_RE.test(code) ||
-      (issuer !== undefined &&
-        (typeof issuer !== 'string' || issuer.length === 0 || issuer.length > ISSUER_MAX_LENGTH))
-    ) {
-      return res.status(400).json({ error: 'invalid_oidc_attempt' })
-    }
+    const input = oidcCompletionInput(req.body)
+    if (!input) return res.status(400).json({ error: 'invalid_oidc_attempt' })
     let proof: VerifiedOidcIdentityProof
     try {
-      proof = await createEngine(provider).completeIdentityProofAttempt(
-        {
-          state,
-          code,
-          browserBinding,
-          ...(issuer !== undefined ? { issuer } : {}),
-        },
-        { signal: oidcOperationSignal(req) }
-      )
+      proof = await createEngine(provider).completeIdentityProofAttempt(input, {
+        signal: oidcOperationSignal(req),
+      })
     } catch (error) {
       return safeFailure(
         error,
@@ -576,7 +663,7 @@ export function createExternalOidcProfileFlowRouter(
         {
           registrationId: provider.registrationId,
           requestId: req.get('x-request-id'),
-          state,
+          state: input.state,
         },
         true
       )
@@ -596,12 +683,7 @@ export function createExternalOidcProfileFlowRouter(
     req: Request,
     res: Response
   ): Promise<void> {
-    const audit = {
-      registrationId: proof.registrationId,
-      issuer: proof.issuer,
-      subjectFingerprint: subjectFingerprint(proof),
-      requestId: req.get('x-request-id'),
-    }
+    const audit = oidcSignInAudit(proof, req)
     let result: OidcMemberSignInResult
     try {
       result = await signInMember(proof, provider)
@@ -615,26 +697,7 @@ export function createExternalOidcProfileFlowRouter(
       return
     }
     if (result.status === 'refused') {
-      if (result.cause === undefined) {
-        logger.info(
-          { event: 'oidc_member_refused', ...audit, reason: result.reason },
-          'OIDC member sign-in refused'
-        )
-      } else {
-        // A configuration refusal names its cause for the operator; the cause
-        // never goes into the response.
-        const refusal = REFUSAL_CAUSE_LOG[result.cause]
-        logger.warn(
-          {
-            event: 'oidc_member_refused',
-            ...audit,
-            reason: result.reason,
-            cause: result.cause,
-            ...(refusal.action === undefined ? {} : { action: refusal.action }),
-          },
-          refusal.message
-        )
-      }
+      logOidcRefusal(logger, 'member', audit, result)
       res.status(200).json({
         outcome: 'refused',
         memberAuthenticationActivated: true,
@@ -643,27 +706,7 @@ export function createExternalOidcProfileFlowRouter(
       return
     }
     const member = { ...audit, userId: result.userId }
-    if (result.created.account) {
-      // An account the invitation created while account creation is off says
-      // so. Never the invited address or the invitation token.
-      logger.info(
-        {
-          event: 'oidc_member_account_created',
-          ...member,
-          ...(result.created.byInvitation ? { byInvitation: true } : {}),
-        },
-        'OIDC member account created'
-      )
-    }
-    if (result.created.link) {
-      logger.info({ event: 'oidc_member_link_created', ...member }, 'OIDC member link created')
-    }
-    if (result.invitationsApplied > 0) {
-      logger.info(
-        { event: 'oidc_member_invitation_applied', ...member, count: result.invitationsApplied },
-        'OIDC member invitations applied'
-      )
-    }
+    logOidcAccountChanges(logger, member, result)
     if (result.status === 'desktop_code_issued') {
       // Never the code: with the Desktop's verifier it redeems for a session.
       logger.info(

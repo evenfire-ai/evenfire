@@ -35,7 +35,10 @@ function pullSecretRequest() {
     namespace: NS,
     type: 'kubernetes.io/dockerconfigjson',
     labels: { 'clerum.io/managed-by': 'control-api' },
-    annotations: { [FINGERPRINT_ANNOTATION]: 'abc123def456' },
+    annotations: {
+      [FINGERPRINT_ANNOTATION]: 'abc123def456',
+      'clerum.io/pull-key-deployment-id': 'fixture-deployment',
+    },
     data: { '.dockerconfigjson': 'eyJhdXRocyI6e319' },
   }
 }

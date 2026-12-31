@@ -1,4 +1,4 @@
-import { type Response, Router } from 'express'
+import { type Request, type Response, Router } from 'express'
 import {
   isCredentialSlotOwnedByProvider,
   isLlmProviderId,
@@ -6,6 +6,7 @@ import {
   providerDescriptor,
 } from '@clerum/llm-providers'
 import {
+  type DbTransactionClient,
   advisoryLockModelNames,
   boundCarrierTransactionIdleTimeout,
   withTransaction,
@@ -25,6 +26,13 @@ import {
   assertGrokConnectionKey,
   isGrokUnassignedConnectionKey,
 } from '../../services/grokSubscriptionConnection.js'
+import { actingAdmin } from '../../services/identity/adminActor.js'
+import {
+  type EffectCheck,
+  adminRoute,
+  withEffectCheck,
+  writeAsAdmin,
+} from '../../services/identity/adminEffect.js'
 import { listEnabledModelsWithStaleForProvider } from '../../services/llmAllowedModels.js'
 import {
   MAX_ALLOWLIST_ENTRY_LENGTH,
@@ -416,6 +424,12 @@ async function publishPromptBridgeGrantIdentity(input: {
    * is already gone and the agent owns the annotation.
    */
   onProviderConflict: 'reject' | 'skip'
+  /**
+   * The request of an administrator whose grant is not stored yet: it is checked
+   * right before the annotations are written. Absent when this only completes a
+   * grant that is gone already.
+   */
+  req?: Request
 }): Promise<{ error?: { status: number; error: string } }> {
   let recipeBrokers: string[]
   try {
@@ -454,14 +468,17 @@ async function publishPromptBridgeGrantIdentity(input: {
     if (recipeBrokers.length > 0) return {}
     next = 'unassigned'
   }
-  try {
-    await publishRecipeGrantIdentity({
+  const publish = (check?: EffectCheck) =>
+    publishRecipeGrantIdentity({
       gateway: input.gateway,
       namespace: input.recipeNamespace,
       name: input.recipeName,
       next,
       ...(input.provider ? { provider: input.provider } : {}),
+      ...(check ? { check } : {}),
     })
+  try {
+    await (input.req ? withEffectCheck(input.req, publish) : publish())
   } catch (err) {
     if (err instanceof RecipeCodexGrantIdentityError) {
       return { error: { status: err.status, error: err.error } }
@@ -492,7 +509,7 @@ export function createAdminPluginWorkloadSdkRouter(
 
   router.post(
     '/admin/plugin-workload-sdk/grants',
-    asyncHandler(async (req, res) => {
+    adminRoute('database', async (req, res) => {
       const body = isPlainObject(req.body) ? req.body : {}
 
       const recipeNamespace =
@@ -663,6 +680,7 @@ export function createAdminPluginWorkloadSdkRouter(
           nextRef: brokerConnectionRef,
           provider: brokerTarget?.provider ?? brokerProviders[0],
           onProviderConflict: 'reject',
+          req,
         })
         if (published.error) {
           res.status(published.error.status).json({ error: published.error.error })
@@ -672,11 +690,7 @@ export function createAdminPluginWorkloadSdkRouter(
 
       let grant: Awaited<ReturnType<typeof upsertGrant>>
       try {
-        grant = await withTransaction(async db => {
-          // Bound idle-in-transaction tenancy for parity with the reductor
-          // (fase 1). This seam is PG-only (no K8s write under the lock), so the
-          // lock is never held across an external round-trip — cheap, defensive.
-          await boundCarrierTransactionIdleTimeout(db)
+        const store = async (db: DbTransactionClient) => {
           // Model-name locks FIRST, deduped + totally ordered, over EVERY incoming
           // `allowed_models` name (the reductor matches by name across families)
           // and every prompt-target model: the catalog prune checks prompt
@@ -887,10 +901,25 @@ export function createAdminPluginWorkloadSdkRouter(
               promptTargets,
               defaultTargetRef: defaultTargetRef || undefined,
             },
-            (req as UiAuthedRequest).adminAuth!.sub,
+            actingAdmin((req as UiAuthedRequest).adminAuth!),
             db
           )
-        })
+        }
+        // Nothing outside is called in here, so the administrator is kept one by the
+        // first statement. Their row comes before the model and the recipe locks:
+        // nobody who holds one of those waits for a user.
+        grant = await writeAsAdmin(req, db =>
+          db
+            ? store(db)
+            : withTransaction(async tx => {
+                // Bound idle-in-transaction tenancy for parity with the reductor
+                // (fase 1). This seam is PG-only (no K8s write under the lock), so
+                // the lock is never held across an external round-trip — cheap,
+                // defensive. writeAsAdmin has a lower bound of its own.
+                await boundCarrierTransactionIdleTimeout(tx)
+                return store(tx)
+              })
+        )
       } catch (err) {
         if (err instanceof GrantModelGateError) {
           res.status(400).json(err.body)
@@ -911,7 +940,7 @@ export function createAdminPluginWorkloadSdkRouter(
 
   router.delete(
     '/admin/plugin-workload-sdk/grants/:id',
-    asyncHandler(async (req, res) => {
+    adminRoute('database', async (req, res) => {
       // Scope the delete to the grant's recipe binding (defense in depth): a
       // UUID alone must not delete a grant belonging to another recipe.
       const recipeNamespace =
@@ -923,16 +952,17 @@ export function createAdminPluginWorkloadSdkRouter(
           .json({ error: 'recipeNamespace and recipeName query parameters are required' })
         return
       }
-      const deleted = await deleteGrant(
-        req.params.id,
-        recipeNamespace,
-        recipeName,
-        (req as UiAuthedRequest).adminAuth!.sub
+      const actor = actingAdmin((req as UiAuthedRequest).adminAuth!)
+      const deleted = await writeAsAdmin(req, db =>
+        db
+          ? deleteGrant(req.params.id, recipeNamespace, recipeName, actor, db)
+          : deleteGrant(req.params.id, recipeNamespace, recipeName, actor)
       )
       if (!deleted) {
         res.status(404).json({ error: 'grant not found' })
         return
       }
+      // Point of no return: the grant is gone, and the annotations only follow it.
       if (deps.gateway) {
         const remaining = await listGrants({ recipeNamespace, recipeName })
         const remainingTarget = remaining

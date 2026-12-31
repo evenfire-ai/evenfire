@@ -1,7 +1,8 @@
 import type { Router } from 'express'
-import { GFS_READ_SCOPE, GFS_SCOPES, type GfsScope, signGfsToken } from '../../auth/gfsToken.js'
-import { asyncHandler } from '../../http/asyncHandler.js'
+import { GFS_READ_SCOPE, GFS_SCOPES, type GfsScope } from '../../auth/gfsToken.js'
+import { adminGfsTokenSigner } from '../../gfs/adminGfsToken.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
 
 /** The open-core drive is a cluster singleton; the spec names it "main". */
 export const GFS_DEFAULT_DRIVE = 'main'
@@ -37,23 +38,17 @@ export function parseRequestedGfsScopes(input: unknown): GfsScope[] | null {
  * (grant-store-driven scope/pathBinding resolution lands in P2). The
  * provisioner mint for host subjects (HCC / WRC) is a separate contract
  * (P3 / P4), never this route.
+ *
+ * Whoever has the token can use it until it expires, so handing it out is the
+ * effect: the administrator is checked where it is signed.
  */
 export function registerGfsTokenRoute(router: Router): void {
   router.post(
     '/gfs/token',
     requireAuthForControlUI,
-    asyncHandler(async (req: UiAuthedRequest, res) => {
-      const subject = req.adminAuth?.sub
-      if (!subject) {
-        res.status(401).json({ error: 'unauthorized' })
-        return
-      }
-      const authGeneration = req.adminAuth?.sessionVersion
-      if (
-        typeof authGeneration !== 'number' ||
-        !Number.isSafeInteger(authGeneration) ||
-        authGeneration < 1
-      ) {
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
+      const sign = adminGfsTokenSigner(req)
+      if (!sign) {
         res.status(401).json({ error: 'unauthorized' })
         return
       }
@@ -65,14 +60,7 @@ export function registerGfsTokenRoute(router: Router): void {
         res.status(400).json({ error: 'invalid_gfs_scopes' })
         return
       }
-      const { token, expiresInSeconds } = signGfsToken({
-        subject,
-        drive,
-        scopes,
-        pathBindings: [],
-        authGeneration,
-        principalType: 'control-admin',
-      })
+      const { token, expiresInSeconds } = await sign({ drive, scopes })
       res.status(200).json({ token, expiresInSeconds })
     })
   )

@@ -38,7 +38,9 @@ const codexOAuth = vi.hoisted(() => ({
 
 vi.mock('../src/services/grokSubscriptionOAuth.js', async () => {
   const actual = await vi.importActual<GrokOAuthModule>('../src/services/grokSubscriptionOAuth.js')
-  return { ...actual, ...grokOAuth }
+  const { withChecks } = await import('./helpers/checkedSubscriptionService.js')
+  const { getGrokSubscriptionConnection, ...writes } = grokOAuth
+  return { ...actual, getGrokSubscriptionConnection, ...withChecks(writes) }
 })
 
 vi.mock('../src/services/grokSubscriptionCatalog.js', async () => {
@@ -50,7 +52,8 @@ vi.mock('../src/services/grokSubscriptionCatalog.js', async () => {
 
 vi.mock('../src/services/codexSubscriptionOAuth.js', async () => {
   const actual = await vi.importActual('../src/services/codexSubscriptionOAuth.js')
-  return { ...actual, ...codexOAuth }
+  const { withChecks } = await import('./helpers/checkedSubscriptionService.js')
+  return { ...actual, ...withChecks(codexOAuth) }
 })
 
 vi.mock('../src/db.js', () => {

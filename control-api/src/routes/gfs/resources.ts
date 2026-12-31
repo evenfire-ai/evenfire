@@ -6,10 +6,10 @@
  * extraction of the drive-lock + tree-walk skeleton is a known follow-up.
  */
 import type { Request, Response, Router } from 'express'
-import { withTransaction } from '../../db.js'
+import { writeAsGfsCaller } from '../../gfs/callerWrite.js'
 import { auditMutation } from '../../gfs/grantAudit.js'
-import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
 import {
   type GfsCaller,
   type GrantsDb,
@@ -347,7 +347,7 @@ export async function applyResourcePatch(
 }
 
 export function registerGfsResourceRoutes(router: Router): void {
-  router.patch('/gfs/resources/:id', requireAuthForControlUI, asyncHandler(handlePatch))
+  router.patch('/gfs/resources/:id', requireAuthForControlUI, adminRoute('database', handlePatch))
 }
 
 export async function handlePatch(req: Request, res: Response): Promise<void> {
@@ -367,7 +367,7 @@ export async function handlePatch(req: Request, res: Response): Promise<void> {
     const requestId = requestIdOf(req)
     const sourceIp = req.ip
     let denied: ResourcePatchError | undefined
-    const patched = await withTransaction(async db => {
+    const patched = await writeAsGfsCaller(req, async db => {
       try {
         return await applyResourcePatch(db, caller, drive, id, body, async params => {
           await auditMutation(db, {

@@ -1,4 +1,4 @@
-import { Router } from 'express'
+import { type Request, type Response, Router } from 'express'
 import { isWorkflowRecipeDefaultAllowedCapability } from '@clerum/workflow-recipe-capability-policy'
 import {
   EVENFIRE_REGISTRY_PULL_SECRET_NAME,
@@ -7,8 +7,10 @@ import {
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { CONTENT_TYPES } from '../../http/contentTypes.js'
+import { fileInParts } from '../../http/fileInParts.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { RFC1123_RE } from '../../http/rfc1123.js'
+import { watchAdminTransfer } from '../../http/runningTransfer.js'
 import { K8sGateway } from '../../k8s.js'
 import { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { rootLogger } from '../../observability/logger.js'
@@ -18,6 +20,12 @@ import {
   type SecretOwnership,
   parseSecretOwnership,
 } from '../../secretOwnership.js'
+import {
+  adminRoute,
+  beforeAdminEffect,
+  withEffectCheck,
+} from '../../services/identity/adminEffect.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
 import { resolveRecipeGrantTransition } from '../../services/recipeGrantTransition.js'
 import {
   ensureRegistryPullSecrets,
@@ -30,8 +38,13 @@ import {
   validateWorkflowRecipeEgressPreflight,
   validateWorkflowRecipeLimits,
 } from '../../services/workflowRecipeLimits.js'
-import { buildWrcWorkflowArtifactsUrl } from '../../services/workflows/wrcClient.js'
+import { adminStopOfWrc, buildWrcWorkflowArtifactsUrl } from '../../services/workflows/wrcClient.js'
 import { signWrcDelegationToken } from '../../utils/auth/delegationToken.js'
+import {
+  createResourceAsAdmin,
+  deleteResourceAsAdmin,
+  updateResourceAsAdmin,
+} from './checkedResourceWrites.js'
 import {
   pullSecretErrorResponse,
   recipeReferencesPlatformImage,
@@ -1411,7 +1424,9 @@ async function checkRecipeNameAvailable(
   return null
 }
 
+/** The administrator is checked before each attempt. */
 async function updateRecipeWithConflictRetry(
+  req: Request,
   gateway: K8sGateway,
   name: string,
   body: {
@@ -1424,7 +1439,7 @@ async function updateRecipeWithConflictRetry(
 
   for (let attempt = 1; attempt <= UPDATE_CONFLICT_RETRY_ATTEMPTS; attempt += 1) {
     try {
-      return await gateway.updateResource(PLURAL, name, body, namespace)
+      return await updateResourceAsAdmin(req, gateway, PLURAL, name, body, namespace)
     } catch (err) {
       if (!isK8sConflictLike(err)) throw err
       lastConflict = err
@@ -1435,6 +1450,26 @@ async function updateRecipeWithConflictRetry(
   }
 
   throw lastConflict
+}
+
+/**
+ * Provides the platform's pull credential for an administrator who is about to save
+ * a recipe. The administrator is checked before the pass, not inside: it belongs to
+ * the platform, whose reconciler runs the same one, and requests that come together
+ * share it. A pass that has begun also has to reach every namespace, because its
+ * credential revokes the one before. Answers and returns false when it fails.
+ */
+async function providePullSecrets(req: Request, res: Response, gateway: K8sGateway) {
+  await beforeAdminEffect(req)
+  try {
+    await ensureRegistryPullSecrets(gateway, platformWorkloadNamespaces())
+    return true
+  } catch (err) {
+    if (err instanceof KubernetesWriteUnknownError) throw err
+    const mapped = pullSecretErrorResponse(err)
+    res.status(mapped.status).json(mapped.body)
+    return false
+  }
 }
 
 export function createAdminRecipesRouter(gateway: K8sGateway): Router {
@@ -1528,7 +1563,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
 
   router.get(
     BASE,
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
       // No enforceNamespace: this route has no caller-supplied namespace to audit.
       // List only the platform-owned WorkflowRecipe namespace.
       const all = await gateway.listResource(PLURAL, RECIPE_CRD_NAMESPACE)
@@ -1547,19 +1582,26 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         if (r.metadata?.labels?.['clerum.io/workflow-run-id']) return false
         return true
       })
+      await beforeAdminEffect(req)
       res.status(200).json({ items })
     })
   )
 
   router.post(
     `${BASE}/validate`,
-    asyncHandler(async (req, res) => {
+    adminRoute('read', async (req, res) => {
       const body = req.body as RecipeBody
       // Optional ?mode=create|edit. Defaults to 'create' because that's the
       // flow that can trigger a 409 Conflict — edit mode already knows the
       // recipe exists and shouldn't be flagged for its own name.
       const modeRaw = typeof req.query.mode === 'string' ? req.query.mode : 'create'
       const mode = modeRaw === 'edit' ? 'edit' : 'create'
+
+      // Each answer from here on may tell what the cluster has.
+      const answer = async (status: number, result: Record<string, unknown>) => {
+        await beforeAdminEffect(req)
+        res.status(status).json(result)
+      }
 
       const errors = validateRecipeBody(body)
       if (errors.length > 0) {
@@ -1578,13 +1620,13 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       }
       const policyErrors = await checkPolicyInvariant(body, gateway)
       if (policyErrors) {
-        res.status(422).json({ valid: false, errors: policyErrors })
+        await answer(422, { valid: false, errors: policyErrors })
         return
       }
       if (mode === 'create') {
         const nameErrors = await checkRecipeNameAvailable(body, gateway)
         if (nameErrors) {
-          res.status(422).json({ valid: false, errors: nameErrors })
+          await answer(422, { valid: false, errors: nameErrors })
           return
         }
       }
@@ -1597,17 +1639,17 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         }
       )
       if (workflowSecretResult.errors) {
-        res.status(422).json({ valid: false, errors: workflowSecretResult.errors })
+        await answer(422, { valid: false, errors: workflowSecretResult.errors })
         return
       }
       const pendingCredentials = workflowSecretResult.pendingCredentials
-      res.status(200).json({ valid: true, pendingCredentials })
+      await answer(200, { valid: true, pendingCredentials })
     })
   )
 
   router.post(
     `${BASE}/secrets`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const body = req.body as {
         name?: unknown
         namespace?: unknown
@@ -1728,9 +1770,15 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         stringData,
       }
       if (created) {
-        await gateway.createSecret(payload)
+        await withEffectCheck(req, check =>
+          check ? gateway.createSecret(payload, undefined, check) : gateway.createSecret(payload)
+        )
       } else {
-        await gateway.updateSecret(payload)
+        await withEffectCheck(req, check =>
+          check
+            ? gateway.updateSecret(payload, undefined, undefined, check)
+            : gateway.updateSecret(payload)
+        )
       }
 
       res.status(created ? 201 : 200).json({
@@ -1745,7 +1793,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
 
   router.post(
     BASE,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const body = req.body as RecipeBody
       const errors = validateRecipeBody(body)
       if (errors.length > 0) {
@@ -1800,13 +1848,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       // full set — one pass, one mint (see registryPullSecretService). Idempotent and
       // mint-free once every namespace already holds a current credential.
       if (recipeReferencesPlatformImage(body.spec ?? {})) {
-        try {
-          await ensureRegistryPullSecrets(gateway, platformWorkloadNamespaces())
-        } catch (err) {
-          const mapped = pullSecretErrorResponse(err)
-          res.status(mapped.status).json(mapped.body)
-          return
-        }
+        if (!(await providePullSecrets(req, res, gateway))) return
       }
       // The CRD always goes to RECIPE_CRD_NAMESPACE. Any namespace present in
       // the author YAML is deliberately discarded here because infra owns
@@ -1815,7 +1857,13 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       //   - MCP workloads (transport) → mcp-server
       //   - non-MCP workloads + PVCs  → sandbox-recipes
       const sanitized = sanitizeRecipeBody(body, grant.annotations)
-      const created = await gateway.createResource(PLURAL, sanitized, RECIPE_CRD_NAMESPACE)
+      const created = await createResourceAsAdmin(
+        req,
+        gateway,
+        PLURAL,
+        sanitized,
+        RECIPE_CRD_NAMESPACE
+      )
       res
         .status(201)
         .json(
@@ -1835,6 +1883,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       }
       try {
         const { resource } = await findRecipeNamespace(req.params.name)
+        await beforeAdminEffect(req)
         res.status(200).json(resource)
       } catch (err) {
         if (isK8sNotFoundLike(err)) {
@@ -1848,7 +1897,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
 
   router.put(
     `${BASE}/:name`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       if (!validateName(req.params.name)) {
         res.status(400).json({ error: 'Invalid recipe name' })
         return
@@ -1915,13 +1964,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         // before the write, never after — a failure must leave the persisted recipe as
         // it was.
         if (recipeReferencesPlatformImage(body.spec ?? {})) {
-          try {
-            await ensureRegistryPullSecrets(gateway, platformWorkloadNamespaces())
-          } catch (provisionErr) {
-            const mapped = pullSecretErrorResponse(provisionErr)
-            res.status(mapped.status).json(mapped.body)
-            return
-          }
+          if (!(await providePullSecrets(req, res, gateway))) return
         }
         const sanitized = sanitizeRecipeBody(
           body,
@@ -1929,7 +1972,13 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
           currentLabels,
           currentAnnotations
         )
-        const updated = await updateRecipeWithConflictRetry(gateway, req.params.name, sanitized, ns)
+        const updated = await updateRecipeWithConflictRetry(
+          req,
+          gateway,
+          req.params.name,
+          sanitized,
+          ns
+        )
         res
           .status(200)
           .json(
@@ -1956,14 +2005,14 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
 
   router.delete(
     `${BASE}/:name`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       if (!validateName(req.params.name)) {
         res.status(400).json({ error: 'Invalid recipe name' })
         return
       }
       try {
         const { ns } = await findRecipeNamespace(req.params.name)
-        const deleted = await gateway.deleteResource(PLURAL, req.params.name, ns)
+        const deleted = await deleteResourceAsAdmin(req, gateway, PLURAL, req.params.name, ns)
         res.status(200).json(deleted)
       } catch (err) {
         if (isK8sNotFoundLike(err)) {
@@ -1984,7 +2033,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
   // needed for first-party recipes.
   router.post(
     `${BASE}/:name/retry`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       if (!validateName(req.params.name)) {
         res.status(400).json({ error: 'Invalid recipe name' })
         return
@@ -2002,11 +2051,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         // Mirrors stateMachine.transition('failed', 'retry') in workflow-recipes.
         // Duplicated rather than imported because control-api must not depend
         // on workflow-recipes source.
-        await gateway.patchResourceStatus(
-          PLURAL,
-          req.params.name,
-          { phase: 'candidate', message: 'Manual retry requested by operator' },
-          ns
+        const status = { phase: 'candidate', message: 'Manual retry requested by operator' }
+        await withEffectCheck(req, check =>
+          check
+            ? gateway.patchResourceStatus(PLURAL, req.params.name, status, ns, check)
+            : gateway.patchResourceStatus(PLURAL, req.params.name, status, ns)
         )
         res.status(200).json({ name: req.params.name, phase: 'candidate' })
       } catch (err) {
@@ -2073,6 +2122,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       try {
         const { resource } = await resolveLatestRun(req.params.name)
         const status = (resource as { status?: Record<string, unknown> }).status ?? {}
+        await beforeAdminEffect(req)
         res.status(200).json(status)
       } catch (err) {
         if (isK8sNotFoundLike(err)) {
@@ -2099,6 +2149,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
       }
       try {
         const pods = await gateway.listPodsForRecipe(req.params.name)
+        await beforeAdminEffect(req)
         res.status(200).json({ pods })
       } catch (err) {
         if (isK8sNotFoundLike(err)) {
@@ -2133,6 +2184,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
               }
             }
           )?.status?.artifacts ?? []
+        await beforeAdminEffect(req)
         res.status(200).json({ artifacts })
       } catch (err) {
         if (isK8sNotFoundLike(err)) {
@@ -2200,8 +2252,10 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         }
         throw err
       }
+      await beforeAdminEffect(req)
       const delegationToken = signWrcDelegationToken({
         adminUserId,
+        adminProof: req.adminAuth?.proof,
         recipeName: runName,
         recipeNamespace,
         scope: 'admin:artifact_read',
@@ -2217,34 +2271,60 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
 
       const controller = new AbortController()
       const timeoutId = setTimeout(() => controller.abort(), ARTIFACT_FETCH_TIMEOUT_MS)
+      const transfer = watchAdminTransfer(req, res)
 
       try {
-        const upstream = await fetch(wrcUrl, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${delegationToken}`,
-            Accept: 'application/octet-stream',
-          },
-          signal: controller.signal,
-        })
+        let upstream: Awaited<ReturnType<typeof fetch>>
+        let fileBuffer: Buffer
+        try {
+          upstream = await fetch(wrcUrl, {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${delegationToken}`,
+              Accept: 'application/octet-stream',
+            },
+            signal: AbortSignal.any([controller.signal, transfer.signal]),
+          })
 
-        if (!upstream.ok) {
-          // Mirror upstream status codes for 4xx, collapse 5xx to preserve
-          // the "control-api never leaks internal details" rule. Never echo
-          // the upstream body verbatim — it may contain unexpected headers.
-          if (upstream.status === 404) {
-            res.status(404).json({ error: `Artifact "${artifactName}" not found` })
-          } else if (upstream.status === 401 || upstream.status === 403) {
-            res.status(upstream.status).json({ error: 'Not authorized to read artifact' })
-          } else {
-            res.status(502).json({ error: 'Upstream artifact service error' })
+          if (!upstream.ok) {
+            const stopped = await adminStopOfWrc(upstream)
+            if (stopped) {
+              res.status(stopped.status).json(stopped.body)
+              return
+            }
+            // Mirror upstream status codes for 4xx, collapse 5xx to preserve
+            // the "control-api never leaks internal details" rule. Never echo
+            // the upstream body verbatim — it may contain unexpected headers.
+            if (upstream.status === 404) {
+              res.status(404).json({ error: `Artifact "${artifactName}" not found` })
+            } else if (upstream.status === 401 || upstream.status === 403) {
+              res.status(upstream.status).json({ error: 'Not authorized to read artifact' })
+            } else {
+              res.status(502).json({ error: 'Upstream artifact service error' })
+            }
+            return
           }
+
+          fileBuffer = Buffer.from(await upstream.arrayBuffer())
+        } catch (err) {
+          // Closed because of its administrator or its client, which the error handler knows.
+          if (transfer.signal.aborted) throw transfer.signal.reason
+          if (err instanceof Error && err.name === 'AbortError') {
+            res.status(504).json({ error: 'Upstream artifact fetch timed out' })
+            return
+          }
+          const msg = err instanceof Error ? err.message : 'Unknown error'
+          logger.error(
+            { event: 'artifact_proxy_error', recipe: req.params.name, error: msg },
+            'Failed to load a recipe artifact'
+          )
+          res.status(502).json({ error: 'Upstream artifact service error' })
           return
+        } finally {
+          clearTimeout(timeoutId)
         }
 
-        const arrayBuffer = await upstream.arrayBuffer()
-        const fileBuffer = Buffer.from(arrayBuffer)
-
+        await beforeAdminEffect(req)
         const ext = artifactName.split('.').pop()?.toLowerCase() ?? ''
         const contentType =
           upstream.headers.get('content-type') ?? CONTENT_TYPES[ext] ?? 'application/octet-stream'
@@ -2253,19 +2333,10 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         const safeFilename = artifactName.replace(/[^a-zA-Z0-9_.\-]/g, '_')
         res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`)
         res.setHeader('Content-Length', fileBuffer.length)
-        res.send(fileBuffer)
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          res.status(504).json({ error: 'Upstream artifact fetch timed out' })
-          return
-        }
-        const msg = err instanceof Error ? err.message : 'Unknown error'
-        console.error(
-          JSON.stringify({ event: 'artifact_proxy_error', recipe: req.params.name, error: msg })
-        )
-        res.status(502).json({ error: 'Upstream artifact service error' })
+        if (req.adminAuth?.proof) await transfer.send(fileInParts(fileBuffer))
+        else res.send(fileBuffer)
       } finally {
-        clearTimeout(timeoutId)
+        transfer.finished()
       }
     })
   )
@@ -2274,7 +2345,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
   router.delete(
     `${BASE}/:name/artifacts/:artifactName`,
     enforceNamespace(config.sandboxNamespace),
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
       if (!validateName(req.params.name)) {
         res.status(400).json({ error: 'Invalid recipe name' })
         return
@@ -2304,8 +2375,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         }
         throw err
       }
+      // Once workflow-recipes has the request, it asks for itself before it deletes.
+      await beforeAdminEffect(req)
       const delegationToken = signWrcDelegationToken({
         adminUserId,
+        adminProof: req.adminAuth?.proof,
         recipeName: runName,
         recipeNamespace,
         artifactName,
@@ -2323,6 +2397,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
           signal: controller.signal,
         })
         if (!upstream.ok) {
+          const stopped = await adminStopOfWrc(upstream)
+          if (stopped) {
+            res.status(stopped.status).json(stopped.body)
+            return
+          }
           if (upstream.status === 404) {
             res.status(404).json({ error: `Artifact "${artifactName}" not found` })
           } else if (upstream.status === 401 || upstream.status === 403) {
@@ -2339,13 +2418,14 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
           return
         }
         const msg = err instanceof Error ? err.message : 'Unknown error'
-        console.error(
-          JSON.stringify({
+        logger.error(
+          {
             event: 'artifact_file_delete_proxy_error',
             recipe: runName,
             artifact: artifactName,
             error: msg,
-          })
+          },
+          'Failed to delete a recipe artifact'
         )
         res.status(502).json({ error: 'Upstream artifact service error' })
       } finally {
@@ -2364,7 +2444,7 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
   router.delete(
     `${BASE}/:name/artifacts`,
     enforceNamespace(config.sandboxNamespace),
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
       if (!validateName(req.params.name)) {
         res.status(400).json({ error: 'Invalid recipe name' })
         return
@@ -2390,8 +2470,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         }
         throw err
       }
+      // Once workflow-recipes has the request, it asks for itself before it deletes.
+      await beforeAdminEffect(req)
       const delegationToken = signWrcDelegationToken({
         adminUserId,
+        adminProof: req.adminAuth?.proof,
         recipeName: runName,
         recipeNamespace,
         scope: 'admin:artifact_delete',
@@ -2412,6 +2495,11 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
         })
 
         if (!upstream.ok) {
+          const stopped = await adminStopOfWrc(upstream)
+          if (stopped) {
+            res.status(stopped.status).json(stopped.body)
+            return
+          }
           if (upstream.status === 404) {
             res.status(404).json({ error: 'Recipe not found or no artifacts' })
           } else if (upstream.status === 401 || upstream.status === 403) {
@@ -2429,8 +2517,9 @@ export function createAdminRecipesRouter(gateway: K8sGateway): Router {
           return
         }
         const msg = err instanceof Error ? err.message : 'Unknown error'
-        console.error(
-          JSON.stringify({ event: 'artifact_delete_proxy_error', recipe: runName, error: msg })
+        logger.error(
+          { event: 'artifact_delete_proxy_error', recipe: runName, error: msg },
+          'Failed to delete the artifacts of a recipe'
         )
         res.status(502).json({ error: 'Upstream artifact service error' })
       } finally {

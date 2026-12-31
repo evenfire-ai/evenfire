@@ -50,7 +50,8 @@ const isSamePassword = (one: CredentialFact, other: CredentialFact) =>
   one.fingerprint !== null && one.fingerprint === other.fingerprint
 
 /** The address that an account made for this administrator would get. */
-const plannedAddress = (address: AddressFact) => address.email.trim().toLowerCase()
+export const plannedAddress = (address: Pick<AddressFact, 'email'>) =>
+  address.email.trim().toLowerCase()
 
 /** Null for a missing address and for one of spaces only, which match nothing. */
 function addressOf(fact: AdminFact | UserFact): AddressFact | null {

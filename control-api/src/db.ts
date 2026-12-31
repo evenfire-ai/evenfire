@@ -47,6 +47,7 @@ import {
   EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
   LAST_DEV_MIGRATION_VERSION,
   applyPendingPr1Migrations,
+  runBoundedTransaction,
 } from './migrations/migrationRunner.js'
 import {
   NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
@@ -56,6 +57,16 @@ import {
   NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
   applyNotificationPreferredMediumAllowsTeams,
 } from './migrations/notificationPreferredMediumAllowsTeams.js'
+import { OIDC_ADMIN_SIGN_IN_MIGRATION, applyOidcAdminSignIn } from './migrations/oidcAdminSignIn.js'
+import {
+  TRIGGER_GRANTS_MEMBER_ACTOR_MIGRATION,
+  applyTriggerGrantsMemberActor,
+} from './migrations/triggerGrantsMemberActor.js'
+import { UNIFIED_IDENTITY_MIGRATIONS } from './migrations/unifiedIdentityAuthority.js'
+import {
+  UNIFIED_IDENTITY_CODEX_SIGN_IN_MIGRATION,
+  applyUnifiedIdentityCodexSignIn,
+} from './migrations/unifiedIdentityCodexSignIn.js'
 import {
   WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION,
   applyWorkflowApprovalLinkCodeLimits,
@@ -130,6 +141,15 @@ import {
   applyGrokSubscriptionTerminalConnectionKeySchema,
   applyLlmProviderAttemptsGrokBrokerSchema,
 } from './services/grokSubscriptionSchema.js'
+import {
+  type InstallOptions,
+  decideAuthority,
+  seedsLegacyAdmin,
+} from './services/identity/authorityRecord.js'
+import {
+  isFirstSetupPending,
+  publishCanonicalConstraints,
+} from './services/identity/canonicalConstraints.js'
 import {
   applyLlmCatalogPruneColumnsSchema,
   applyLlmCatalogPruneStateSchema,
@@ -226,7 +246,8 @@ type DbMigration = {
   // Equivalent names used before a branch merge renumbered the same migration body.
   legacyVersions?: readonly string[]
   apply: (db: DbClient) => Promise<void>
-  // Extra attempts when the transaction loses a lock wait (runner versions only).
+  // Extra attempts when the transaction loses a lock wait or a deadlock (runner
+  // versions only).
   lockRetries?: number
 }
 
@@ -1099,26 +1120,30 @@ async function applyBaselineSchema(db: DbClient): Promise<void> {
 
   await applyWorkflowRunCompletedNotificationTrigger(db)
 
-  await db.query(
-    `INSERT INTO control_admin_users(username, password_hash, email, role, status)
-     SELECT $1, $2, NULLIF($3, ''), 'admin', 'active'
-      WHERE NOT EXISTS (
-        SELECT 1 FROM control_admin_users WHERE status = 'active'
-      )
-     ON CONFLICT (username) DO UPDATE
-     SET password_hash = EXCLUDED.password_hash,
-         email = COALESCE(EXCLUDED.email, control_admin_users.email),
-         role = 'admin',
-         status = 'active',
-         updated_at = NOW()
-      WHERE NOT EXISTS (
-        SELECT 1
-         FROM control_admin_users
-         WHERE status = 'active'
-           AND username <> EXCLUDED.username
-      )`,
-    [config.adminBootstrapUsername, config.adminBootstrapPasswordHash, config.adminBootstrapEmail]
-  )
+  // The condition was added to a body that had shipped. That is safe because
+  // this body runs only while a database is created, and no table changes.
+  if (await seedsLegacyAdmin(db)) {
+    await db.query(
+      `INSERT INTO control_admin_users(username, password_hash, email, role, status)
+       SELECT $1, $2, NULLIF($3, ''), 'admin', 'active'
+        WHERE NOT EXISTS (
+          SELECT 1 FROM control_admin_users WHERE status = 'active'
+        )
+       ON CONFLICT (username) DO UPDATE
+       SET password_hash = EXCLUDED.password_hash,
+           email = COALESCE(EXCLUDED.email, control_admin_users.email),
+           role = 'admin',
+           status = 'active',
+           updated_at = NOW()
+        WHERE NOT EXISTS (
+          SELECT 1
+           FROM control_admin_users
+           WHERE status = 'active'
+             AND username <> EXCLUDED.username
+        )`,
+      [config.adminBootstrapUsername, config.adminBootstrapPasswordHash, config.adminBootstrapEmail]
+    )
+  }
 
   // gfs (Global File System) permission store — created for fresh clusters as
   // part of the baseline; existing clusters receive the same tables through
@@ -7160,6 +7185,30 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     apply: applyIdentityMigrationFoundation,
     lockRetries: 2,
   },
+  // 0175_unified_identity_authority and the ones after it, one per live table.
+  // Each locks a table that requests use, or users for a foreign key.
+  ...UNIFIED_IDENTITY_MIGRATIONS.map(migration => ({ ...migration, lockRetries: 2 })),
+  {
+    // Its ALTER TABLE needs an exclusive lock on codex_subscription_oauth_states,
+    // which every sign-in to a Codex subscription uses.
+    version: UNIFIED_IDENTITY_CODEX_SIGN_IN_MIGRATION,
+    apply: applyUnifiedIdentityCodexSignIn,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on oidc_protocol_attempts, which
+    // every sign-in through the provider uses.
+    version: OIDC_ADMIN_SIGN_IN_MIGRATION,
+    apply: applyOidcAdminSignIn,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on trigger_grants_audit, which every
+    // change of a workflow grant writes.
+    version: TRIGGER_GRANTS_MEMBER_ACTOR_MIGRATION,
+    apply: applyTriggerGrantsMemberActor,
+    lockRetries: 2,
+  },
 ]
 
 /**
@@ -7627,7 +7676,9 @@ async function waitForPasswordVerifierDrain(db: DbClient): Promise<void> {
   }
 }
 
-export async function initDb(db: DbConnector = pool): Promise<void> {
+export type InitDbOptions = InstallOptions
+
+export async function initDb(db: DbConnector = pool, options: InitDbOptions = {}): Promise<void> {
   const client = await db.connect()
   let locked = false
   let inTransaction = false
@@ -7643,11 +7694,15 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
     // Ensure the rollout fence is durably committed before the schema transaction
     // can alter the old verifier's admission state. The session advisory lock is
     // held across both phases and the owner drain, but no database transaction is.
+    // The same commit records who administers an empty database: the baseline
+    // creates the first administrator, and an interrupted start has to find the
+    // same answer.
     await client.query('BEGIN')
     inTransaction = true
     await client.query('SET LOCAL synchronous_commit = on')
     await ensureSchemaMigrationsTable(client)
     const initialAppliedVersions = await loadAppliedMigrationVersions(client)
+    await decideAuthority(client, initialAppliedVersions.size, options)
     const drainLegacyVerifiers = await preparePasswordAdmissionMigrationFence(
       client,
       initialAppliedVersions
@@ -7675,12 +7730,20 @@ export async function initDb(db: DbConnector = pool): Promise<void> {
     await client.query('COMMIT')
     inTransaction = false
 
+    // Only the first transaction above can record a pending setup, so the answer
+    // is the same before and after the migrations that follow.
+    const firstSetupPending = await isFirstSetupPending(client)
     await applyPendingPr1Migrations({
       db: client,
       migrations: CONTROL_API_MIGRATIONS,
       appliedVersions,
       recordMigration,
     })
+    // First setup needs these rules. An interrupted installation may lack them,
+    // and the next run gets here without the option.
+    if (firstSetupPending) {
+      await runBoundedTransaction(client, () => publishCanonicalConstraints(client))
+    }
   } catch (error) {
     destroySession = true
     if (inTransaction) {

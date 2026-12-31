@@ -108,7 +108,7 @@ import {
   parseImageInputCapability,
 } from '@clerum/llm-providers'
 import { config } from '../config.js'
-import { pool } from '../db.js'
+import { type DbTransactionClient, pool } from '../db.js'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import { rootLogger } from '../observability/logger.js'
 import {
@@ -190,12 +190,11 @@ export function discoveryImageInput(
 
 type SyncTxClient = {
   query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[]; rowCount: number | null }>
-  release: () => void
 }
 
 /** Minimal connector shape — pg's Pool satisfies it. */
 export type SyncConnector = {
-  connect: () => Promise<SyncTxClient>
+  connect: () => Promise<SyncTxClient & { release: () => void }>
 }
 
 /** Summary of one sync run (the endpoint response contract). */
@@ -967,6 +966,15 @@ export async function syncDiscoveredModels(
      * without it nothing is pruned, which is the safe side.
      */
     prune?: CatalogPrune
+    /**
+     * The administrator who asked. `write` runs the reconcile in a transaction in
+     * which they stay one, or gives none and leaves it to the connector. The cron
+     * and the boot sync have nobody to check.
+     */
+    admin?: {
+      startedBy: string
+      write: <T>(run: (db?: DbTransactionClient) => Promise<T>) => Promise<T>
+    }
   },
   connector: SyncConnector = pool
 ): Promise<CatalogSyncResult> {
@@ -1004,7 +1012,7 @@ export async function syncDiscoveredModels(
     )
   }
 
-  const committed = await reconcileCatalogInTransaction(connector, {
+  const run: CatalogReconcileRun = {
     byProvider,
     markStale: decidable,
     providerMinLive,
@@ -1013,12 +1021,17 @@ export async function syncDiscoveredModels(
     canDecide: decidable,
     maxPerProvider,
     maxPerRun,
-  })
+  }
+  const reconcile = (db?: DbTransactionClient) =>
+    db ? reconcileCatalog(db, run) : reconcileCatalogInTransaction(connector, run)
+  const committed = await (opts.admin ? opts.admin.write(reconcile) : reconcile())
+  // Point of no return: publishing and pruning complete what is committed.
   const { counters } = committed
 
   log.info(
     {
       event: 'llm_catalog_sync_run',
+      startedBy: opts.admin?.startedBy,
       source,
       globallyImplausible,
       added: counters.added,
@@ -1155,7 +1168,7 @@ async function recordEscapedPrune(
   run: Parameters<CatalogPrune>[0],
   result: CatalogPruneResult
 ): Promise<void> {
-  let client: SyncTxClient
+  let client: Awaited<ReturnType<SyncConnector['connect']>>
   try {
     client = await connector.connect()
   } catch (err) {
@@ -1173,83 +1186,30 @@ async function recordEscapedPrune(
   }
 }
 
+type CatalogReconcileRun = {
+  byProvider: ReturnType<typeof mapCatalogToProviders>
+  markStale: boolean
+  providerMinLive: number
+  imageEvidence: { capturedAt: string; ttlMs: number }
+  source: 'live' | 'vendored'
+  canDecide: boolean
+  maxPerProvider: number
+  maxPerRun: number
+}
+
 async function reconcileCatalogInTransaction(
   connector: SyncConnector,
-  run: {
-    byProvider: ReturnType<typeof mapCatalogToProviders>
-    markStale: boolean
-    providerMinLive: number
-    imageEvidence: { capturedAt: string; ttlMs: number }
-    source: 'live' | 'vendored'
-    canDecide: boolean
-    maxPerProvider: number
-    maxPerRun: number
-  }
+  run: CatalogReconcileRun
 ): Promise<{ ranAt: string; counters: RunCounters }> {
   const client = await connector.connect()
   let inTransaction = false
   try {
     await client.query('BEGIN')
     inTransaction = true
-    // Serialize concurrent syncs and policy toggles (xact-scoped advisory lock).
-    await acquireCatalogSyncLock(client)
-
-    // Layer 1 (source==='live') AND layer 3 (global plausibility) both gate the
-    // vanished→stale inference for the whole run (`markStale`); layer 2
-    // (per-provider floor) is applied inside reconcileProvider. A vendored
-    // fallback must not stale live models (see reconcileProvider).
-    // Read under the lock: the policy toggle takes the same lock, so this run
-    // sees a toggle entirely or not at all.
-    const decision: InsertDecisionContext = {
-      policy: await readEffectiveAutoEnablePolicy(client),
-      canDecide: run.canDecide,
-      live: run.source === 'live',
-      maxPerProvider: run.maxPerProvider,
-      maxPerRun: run.maxPerRun,
-    }
-    const counters: RunCounters = {
-      added: 0,
-      updated: 0,
-      staled: 0,
-      enabledImageInputChanged: 0,
-      autoEnabled: 0,
-      reEnabled: 0,
-      byProvider: {},
-    }
-    for (const provider of PROVIDER_IDS) {
-      await reconcileProvider(
-        client,
-        provider,
-        run.byProvider[provider] ?? [],
-        run.markStale,
-        run.providerMinLive,
-        run.imageEvidence,
-        decision,
-        counters
-      )
-    }
-
-    // Persist the run summary (the UI's "last synced"). ran_at defaults to NOW();
-    // read it back so the result's `ranAt` matches what the status endpoint will
-    // later report for this run.
-    const runRes = await client.query(
-      `INSERT INTO llm_catalog_sync_runs (source, added, updated, staled, provider_counts)
-       VALUES ($1, $2, $3, $4, $5::jsonb)
-       RETURNING ran_at`,
-      [
-        run.source,
-        counters.added,
-        counters.updated,
-        counters.staled,
-        JSON.stringify(counters.byProvider),
-      ]
-    )
+    const reconciled = await reconcileCatalog(client, run)
     await client.query('COMMIT')
     inTransaction = false
-
-    const rawRanAt = (runRes.rows[0] as { ran_at?: unknown } | undefined)?.ran_at
-    const ranAt = rawRanAt instanceof Date ? rawRanAt.toISOString() : String(rawRanAt)
-    return { ranAt, counters }
+    return reconciled
   } catch (err) {
     if (inTransaction) {
       try {
@@ -1262,6 +1222,70 @@ async function reconcileCatalogInTransaction(
   } finally {
     client.release()
   }
+}
+
+/** One run, in the transaction of `db`. */
+async function reconcileCatalog(
+  db: SyncTxClient,
+  run: CatalogReconcileRun
+): Promise<{ ranAt: string; counters: RunCounters }> {
+  // Serialize concurrent syncs and policy toggles (xact-scoped advisory lock).
+  await acquireCatalogSyncLock(db)
+
+  // Layer 1 (source==='live') AND layer 3 (global plausibility) both gate the
+  // vanished→stale inference for the whole run (`markStale`); layer 2
+  // (per-provider floor) is applied inside reconcileProvider. A vendored
+  // fallback must not stale live models (see reconcileProvider).
+  // Read under the lock: the policy toggle takes the same lock, so this run
+  // sees a toggle entirely or not at all.
+  const decision: InsertDecisionContext = {
+    policy: await readEffectiveAutoEnablePolicy(db),
+    canDecide: run.canDecide,
+    live: run.source === 'live',
+    maxPerProvider: run.maxPerProvider,
+    maxPerRun: run.maxPerRun,
+  }
+  const counters: RunCounters = {
+    added: 0,
+    updated: 0,
+    staled: 0,
+    enabledImageInputChanged: 0,
+    autoEnabled: 0,
+    reEnabled: 0,
+    byProvider: {},
+  }
+  for (const provider of PROVIDER_IDS) {
+    await reconcileProvider(
+      db,
+      provider,
+      run.byProvider[provider] ?? [],
+      run.markStale,
+      run.providerMinLive,
+      run.imageEvidence,
+      decision,
+      counters
+    )
+  }
+
+  // Persist the run summary (the UI's "last synced"). ran_at defaults to NOW();
+  // read it back so the result's `ranAt` matches what the status endpoint will
+  // later report for this run.
+  const runRes = await db.query(
+    `INSERT INTO llm_catalog_sync_runs (source, added, updated, staled, provider_counts)
+     VALUES ($1, $2, $3, $4, $5::jsonb)
+     RETURNING ran_at`,
+    [
+      run.source,
+      counters.added,
+      counters.updated,
+      counters.staled,
+      JSON.stringify(counters.byProvider),
+    ]
+  )
+
+  const rawRanAt = (runRes.rows[0] as { ran_at?: unknown } | undefined)?.ran_at
+  const ranAt = rawRanAt instanceof Date ? rawRanAt.toISOString() : String(rawRanAt)
+  return { ranAt, counters }
 }
 
 /** Last persisted sync run (status endpoint), or null if none has run. */

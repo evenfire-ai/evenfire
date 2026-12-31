@@ -237,6 +237,9 @@ export function createExternalInvitationsRouter(gateway: K8sGateway): Router {
           if (result.error === 'forbidden') {
             return res.status(403).json({ error: 'forbidden' })
           }
+          if (result.error === 'target_is_administrator') {
+            return res.status(403).json({ error: 'target_is_administrator' })
+          }
           if (result.error === 'password_already_set') {
             return res.status(409).json({ error: 'password_already_set' })
           }
@@ -361,7 +364,8 @@ export function createExternalInvitationsRouter(gateway: K8sGateway): Router {
             if ('error' in result && result.error) return { error: result.error }
             // Only the transaction that consumed a pending invitation proves the
             // capability. A replay must stay a success without minting a session,
-            // because the token may already be public knowledge.
+            // because the token may already be public knowledge. An administrator gets
+            // the same answer to a first acceptance (isProtectedAdministrator).
             if ('replay' in result.data) return { data: result.data, replay: true as const }
             // The acceptance locked the user row before its membership writes;
             // issuance reuses that locked row instead of locking it again.

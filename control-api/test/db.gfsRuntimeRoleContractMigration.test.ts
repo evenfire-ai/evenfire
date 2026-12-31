@@ -6,7 +6,7 @@ describe('0074_gfs_runtime_role_exact_contract', () => {
     const source = readFileSync(new URL('../src/db.ts', import.meta.url), 'utf8')
     const previous = source.indexOf("version: '0073_gfs_audit_decision_evidence'")
     const start = source.indexOf("version: '0074_gfs_runtime_role_exact_contract'")
-    const sql = source.slice(start, source.indexOf('\n  },\n]', start))
+    const sql = source.slice(start, source.indexOf('\n  },\n  {', start))
 
     expect(start).toBeGreaterThan(previous)
     expect(sql).toContain(
@@ -24,7 +24,7 @@ describe('0074_gfs_runtime_role_exact_contract', () => {
   it('rebuilds exact table, sequence, audit, and subject-column grants', () => {
     const source = readFileSync(new URL('../src/db.ts', import.meta.url), 'utf8')
     const start = source.indexOf("version: '0074_gfs_runtime_role_exact_contract'")
-    const sql = source.slice(start, source.indexOf('\n  },\n]', start))
+    const sql = source.slice(start, source.indexOf('\n  },\n  {', start))
 
     expect(sql).toContain(
       'gfs_blob_manifests, gfs_audit FROM gfs_controller, gfs_controller_reader, PUBLIC'

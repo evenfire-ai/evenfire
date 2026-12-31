@@ -5,7 +5,7 @@ import {
   parseVerifierMaterial,
 } from '@clerum/jwt-key-policy'
 import { type DevJwtSlot, loadOrCreateDevJwtSigningMaterial } from './devSigningKeys.js'
-import { REACTIVE_REFRESH_BUFFER_MS } from './oauth/tokenHelper.js'
+import { REACTIVE_REFRESH_BUFFER_MS } from './oauth/refreshBuffer.js'
 import { rootLogger } from './observability/logger.js'
 import {
   GFS_WATCH_MAX_CONNECTIONS,
@@ -123,6 +123,8 @@ type Config = {
   publisherUiEnabled: boolean
   adminAuthMaxFailures: number
   adminAuthLockMinutes: number
+  /** Where ConfigMap `control-api-release-floor` is mounted. It is optional. */
+  identityFloorDir: string
   adminBootstrapUsername: string
   adminBootstrapEmail: string
   adminBootstrapPasswordHash: string
@@ -396,8 +398,19 @@ type Config = {
   // Timeout (ms) for the control-api→gfsc proxied fetch. Homologous with the browser
   // client (GFS_UPLOAD_TIMEOUT_MS, 300s) and the control-ui server proxy
   // (CONTROL_API_PROXY_TIMEOUT_MS, 300s in deploy/base and as its route.ts code
-  // default). This one defaults to 300s in code. Raise all three together.
+  // default). This one defaults to 300s in code. Raise all three together, and
+  // with them CONTROL_API_TRANSFER_IDLE_TIMEOUT_MS (transferIdleTimeoutMs below).
   gfscProxyTimeoutMs: number
+  // How long (ms) nothing may move in a file transfer of an administrator with a
+  // member account, in either direction, before the proxy closes it. The wait for the
+  // first answer counts too. In the proxy to shared filesystems, fetch itself ends an
+  // answer that stays silent for 5 minutes, so there a higher value only helps an
+  // upload that pauses or a download whose reader pauses.
+  transferIdleTimeoutMs: number
+  // How long (ms) a write of an administrator with a member account waits for
+  // Kubernetes. After that its result is unknown, and nothing sends it again. A write
+  // that an open transaction waits for ends earlier, see writeInWaitingTransaction.
+  adminKubernetesWriteTimeoutMs: number
   // Upload-v2 edge admission. These are transport-abuse budgets, separate
   // from the 200 MiB product/file limit and GFSC's 4/16 stream authority.
   gfsUploadRequestPerMinute: number
@@ -830,7 +843,7 @@ if (
 // (mini-spec L §3) is validated BEFORE the config object is built — a proactive
 // window that does not clear the reactive buffer would let the two paths compete
 // for the same row on the happy path, defeating the idempotency argument. Br is
-// the reactive buffer's single source of truth (`tokenHelper.ts`), never a
+// the reactive buffer's single source of truth (`refreshBuffer.ts`), never a
 // re-typed literal. Fail-fast (throw) rather than clamp, like every other
 // invalid config value here.
 const oauthProactiveRefreshBufferMs = positiveIntegerFromEnv(
@@ -956,6 +969,8 @@ export const config: Config = {
   publisherUiEnabled: process.env.CONTROL_API_PUBLISHER_UI_ENABLED !== 'false',
   adminAuthMaxFailures: Number(process.env.CONTROL_API_ADMIN_AUTH_MAX_FAILURES || 5),
   adminAuthLockMinutes: Number(process.env.CONTROL_API_ADMIN_AUTH_LOCK_MINUTES || 15),
+  identityFloorDir:
+    process.env.CONTROL_API_RELEASE_FLOOR_DIR || '/etc/evenfire/control-api-release-floor',
   adminBootstrapUsername: requiredOrDevDefault('CONTROL_API_ADMIN_BOOTSTRAP_USERNAME', 'admin'),
   adminBootstrapEmail: process.env.CONTROL_API_ADMIN_BOOTSTRAP_EMAIL || '',
   adminBootstrapPasswordHash: requiredOrDevDefault(
@@ -1545,6 +1560,11 @@ export const config: Config = {
   gfscWriteBaseUrl:
     process.env.CONTROL_API_GFSC_WRITE_BASE_URL || 'http://gfsc-writer.gfs.svc.cluster.local:8087',
   gfscProxyTimeoutMs: parseTimeoutMs(process.env.CONTROL_API_GFSC_PROXY_TIMEOUT_MS, 300_000),
+  transferIdleTimeoutMs: parseTimeoutMs(process.env.CONTROL_API_TRANSFER_IDLE_TIMEOUT_MS, 300_000),
+  adminKubernetesWriteTimeoutMs: parseTimeoutMs(
+    process.env.CONTROL_API_ADMIN_KUBERNETES_WRITE_TIMEOUT_MS,
+    30_000
+  ),
   gfsUploadRequestPerMinute: positiveIntegerFromEnv(
     'CONTROL_API_GFS_UPLOAD_REQUESTS_PER_MINUTE',
     120

@@ -214,6 +214,7 @@ describeRealPostgres('OIDC attempt expiry cleanup on real PostgreSQL', () => {
     }
 
     const liveBinding = {
+      purpose: 'identity-proof-v1' as const,
       registrationId: 'company-login',
       configurationGeneration: 'g1',
       issuer: 'https://issuer.example.test',
@@ -321,6 +322,7 @@ describeRealPostgres('OIDC attempt expiry cleanup on real PostgreSQL', () => {
     expect(await contextsFor(expiredIds)).toBe(ATTEMPT_STATUSES.length)
 
     const inserted = await insertOidcProtocolAttempt(runtimePool!, ENCRYPTION_KEY, {
+      purpose: 'identity-proof-v1',
       registrationId: 'company-login',
       configurationGeneration: 'g1',
       issuer: 'https://issuer.example.test',

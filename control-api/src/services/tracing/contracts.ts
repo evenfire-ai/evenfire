@@ -274,6 +274,12 @@ export interface AdministrativeServerBindingV1 {
   sourceAuditRef: string | null
   identityIssuer?: string | null
   operatorUserId?: string | null
+  /**
+   * The kind of the operator, when they are not an old administrator account.
+   * For an old account the key is absent, also not null: the binding is part of
+   * the event's hash.
+   */
+  operatorIdentityNamespace?: 'canonical_admin' | 'deployment_operator'
   delegatedActorSub?: string | null
   resourceAud?: string | null
   effectiveScopes?: readonly string[]
@@ -395,7 +401,7 @@ export interface GovernedEventReadRowV1 {
   hostRef: string | null
   operatorUserId: string | null
   operatorPrincipalId: string | null
-  operatorPrincipalKind: 'control_admin' | 'platform_user' | 'system' | 'unresolved'
+  operatorPrincipalKind: GovernedTracePrincipalKind
   operatorDisplayName: string | null
   delegatedActorSub: string | null
   sourceKind: string | null
@@ -590,7 +596,18 @@ export type GovernedTraceSessionPageV1 = {
   capturedHighWatermark: string
 }
 
-export type GovernedTracePrincipalKind = 'control_admin' | 'platform_user' | 'system' | 'unresolved'
+/**
+ * `control_admin` is an account of the old administrator table,
+ * `canonical_admin` a member account that acted as an administrator, and
+ * `deployment_operator` somebody who ran a command on the deployment.
+ */
+export type GovernedTracePrincipalKind =
+  | 'control_admin'
+  | 'canonical_admin'
+  | 'platform_user'
+  | 'deployment_operator'
+  | 'system'
+  | 'unresolved'
 
 export type GovernedTraceIdentityV1 = {
   status: 'verified' | 'verified_late' | 'legacy' | 'system' | 'unavailable'

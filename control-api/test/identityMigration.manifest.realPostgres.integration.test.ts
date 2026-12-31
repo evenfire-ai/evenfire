@@ -1045,9 +1045,11 @@ describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
   describe('the shape of the schema', () => {
     const VERSION = '0174_identity_migration_foundation'
     const FORGET = `DELETE FROM schema_migrations WHERE version = '${VERSION}'`
+    // CASCADE: triggers of later migrations use the two columns.
     const DROP_USERS_PART = `
       DROP TRIGGER users_admin_generation_monotonic ON users;
-      ALTER TABLE users DROP COLUMN is_administrator, DROP COLUMN admin_authority_generation`
+      ALTER TABLE users DROP COLUMN is_administrator CASCADE,
+        DROP COLUMN admin_authority_generation CASCADE`
     const DROP_ALL = `DROP TABLE ${PLANS}, ${JOURNAL}; ${DROP_USERS_PART}`
 
     /** Reads after a change of the schema that is undone at once. */
@@ -1091,7 +1093,7 @@ describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
       ['RECORD_DRIFT', `ALTER TABLE ${PLANS} ALTER COLUMN revision TYPE INTEGER`],
       ['RECORD_DRIFT', `ALTER TABLE ${JOURNAL} DROP COLUMN new_revision`],
       ['RECORD_DRIFT', `ALTER TABLE ${JOURNAL} ALTER COLUMN detail DROP NOT NULL`],
-      ['RECORD_DRIFT', 'ALTER TABLE users DROP COLUMN is_administrator'],
+      ['RECORD_DRIFT', 'ALTER TABLE users DROP COLUMN is_administrator CASCADE'],
       ['RECORD_DRIFT', 'ALTER TABLE users ALTER COLUMN is_administrator DROP DEFAULT'],
       ['RECORD_DRIFT', 'ALTER TABLE users ALTER COLUMN is_administrator SET DEFAULT true'],
       [
@@ -1345,6 +1347,34 @@ describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
       await expectReady(at(3))
     })
 
+    it('an installation that was disconnected states that, also after it had evidence', async () => {
+      await prepared()
+      await connect()
+      const registry = { disconnected: 'Disconnected for the switch' }
+      await expect(attest({ registry }, NOW)).rejects.toMatchObject({ code: 'registry_connected' })
+      await attest({ registry: await evidence('self_hosted_status') }, NOW)
+      await pool.query('DELETE FROM registry_connection')
+
+      await attest({ registry }, at(1))
+      const found = await expectReady(at(1))
+      // Nothing from the evidence of before, and no word about access that has ended.
+      expect(found.registry).toEqual({ trust: 'NOT_APPLICABLE' })
+      expect(found.registryContainment).toBe('OPEN')
+      expect(found.attestation?.notApplicable).toMatchObject({
+        'registry.disconnected': registry.disconnected,
+      })
+      // The other statement would not be true.
+      expect(Object.keys(found.attestation!.notApplicable)).not.toContain('registry')
+
+      // The connection is read now, whatever was stated.
+      await connect()
+      const later = await expectBlocked(
+        [everybody('ATTESTATION_INCOMPLETE'), everybody('REGISTRY_EVIDENCE_UNVERIFIED')],
+        at(1)
+      )
+      expect(later.attestation?.openFields).toEqual(['registry'])
+    })
+
     it('needs somebody who has seen the entry in the access log', async () => {
       await prepared()
       await connect()
@@ -1486,6 +1516,12 @@ describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
         'a statement that contradicts the connection',
         () => connect(),
         () => NEVER_CONNECTED,
+        { code: 'registry_connected' },
+      ],
+      [
+        'a statement that it was disconnected while the connection is still there',
+        () => connect({ status: 'pending' }),
+        () => ({ disconnected: 'Disconnected for the switch' }),
         { code: 'registry_connected' },
       ],
       ['evidence without a connection', async () => {}, e => e, { code: 'registry_not_connected' }],
@@ -1732,6 +1768,9 @@ describeRealPostgres('identity migration readiness on real PostgreSQL', () => {
       ['restoreCheck.reference', '( / )'],
       ['registry.neverConnected', ' '],
       ['registry', { neverConnected: 'fixture', transcript: {} }],
+      ['registry', { disconnected: '<why it was disconnected>' }, 'registry.disconnected'],
+      ['registry', { disconnected: ' ' }, 'registry.disconnected'],
+      ['registry', { neverConnected: 'fixture', disconnected: 'fixture' }],
       [
         'registry',
         { transcript: {}, accessLogEntrySeen: true, corroboration: {} },

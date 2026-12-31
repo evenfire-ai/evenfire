@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import type { K8sGateway } from '../../k8s.js'
+import { beforeAdminEffect } from '../../services/identity/adminEffect.js'
 import {
   getAuthorizedRecipeResources,
   getResourceName,
@@ -138,6 +139,7 @@ export function createAdminOutputsRouter(gateway: K8sGateway): Router {
         })
       )
 
+      await beforeAdminEffect(req)
       res.status(200).json({
         workflowOutputs,
         chatArtifacts: chatResults.flatMap(result =>

@@ -6,6 +6,7 @@ import { RFC1123_RE } from '../../http/rfc1123.js'
 import { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { deleteOAuthGrant, listUserGrantsForServer } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
 
 /**
  * Admin oversight for mcp-server OAuth user-grants (spec 04 U3) — the mirror of
@@ -66,7 +67,7 @@ export function createAdminMcpServerOauthRouter(): Router {
   // in the server-CR uninstall (DEC-R2 §3).
   router.delete(
     `${BASE}/:name/oauth/user-grants/:userId`,
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('database', async (req: UiAuthedRequest, res) => {
       const { name, userId } = req.params
       if (!RFC1123_RE.test(name)) {
         res.status(400).json({ error: 'invalid_request' })
@@ -86,14 +87,16 @@ export function createAdminMcpServerOauthRouter(): Router {
         res.status(401).json({ error: 'Unauthorized' })
         return
       }
-      await deleteOAuthGrant(dbClient(), {
-        grantKind: 'user',
-        ownerKind: 'mcpserver',
-        recipeNamespace: MCP_SERVER_NAMESPACE,
-        recipeName: name,
-        userId,
-        oauthClientId,
-      })
+      await writeAsAdmin(req, db =>
+        deleteOAuthGrant(db ?? dbClient(), {
+          grantKind: 'user',
+          ownerKind: 'mcpserver',
+          recipeNamespace: MCP_SERVER_NAMESPACE,
+          recipeName: name,
+          userId,
+          oauthClientId,
+        })
+      )
       // Audit trail (sensitive: a revocation). Structured, pino-redacted; the
       // same event the recipe lane emits, parameterised with owner_kind mcpserver.
       log.info(

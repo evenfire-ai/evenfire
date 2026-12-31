@@ -231,6 +231,30 @@ describe('retireDesktopUser', () => {
     expect(mocks.endAcceptedInvitationsInTransaction).not.toHaveBeenCalled()
   })
 
+  describe.each(['55P03', '40P01', '57014'])('when a lock fails with %s', code => {
+    const failure = Object.assign(new Error('fixture lock failure'), { code })
+    const remove = async (unifiedAccounts: boolean) => {
+      const { retireDesktopUser } = await import('../src/services/directory/users.js')
+      mocks.txQuery.mockRejectedValueOnce(failure)
+      return retireDesktopUser(
+        { kind: 'platform_user', desktopUserId: MANAGER_ID },
+        USER_ID,
+        'manager retirement',
+        'idem-busy-1',
+        null,
+        { db: { query: mocks.txQuery }, unifiedAccounts }
+      )
+    }
+
+    it('ends as busy with old accounts', async () => {
+      await expect(remove(false)).rejects.toMatchObject({ code: 'removal_busy', cause: failure })
+    })
+
+    it('leaves the error to the caller with unified accounts', async () => {
+      await expect(remove(true)).rejects.toBe(failure)
+    })
+  })
+
   it('keeps a platform-user actor distinct from a Control Admin', async () => {
     const { retireDesktopUser } = await import('../src/services/directory/users.js')
     mocks.txQuery

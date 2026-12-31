@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { type DbTransactionClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { type PasswordAdmissionDenialReason } from '../../observability/metrics.js'
+import { storedAddressOf } from '../identity/accountBinding.js'
 import { PasswordAdmissionError } from './passwordAdmissionError.js'
 import {
   type PasswordIdentifierState,
@@ -55,7 +56,8 @@ export type PasswordUser = {
 }
 
 export type PasswordCapture = {
-  email: string
+  /** What the statements compare `users.email` with, see storedAddressOf. */
+  email: string | null
   key: string
   instance: string
   revision: string
@@ -206,6 +208,7 @@ export async function capturePasswordEvaluation(
   const normalized = email.trim().toLowerCase()
   const key = passwordIdentifierKey(normalized)
   if (options.scope === 'authenticated_reverification' && options.userId === undefined) return null
+  const stored = await storedAddressOf(normalized)
 
   const reserved = await withTransaction(async db => {
     await useOutcomeAdmissionProtocol(db)
@@ -215,7 +218,7 @@ export async function capturePasswordEvaluation(
         `SELECT id, email, name, picture, password_hash, lifecycle_state,
          lifecycle_version, password_auth_generation FROM users
          WHERE email = $1 AND id::text = $2 FOR SHARE`,
-        [normalized, options.userId]
+        [stored, options.userId]
       )
       principal = (users.rows[0] as PasswordUser) ?? null
       if (!principal) return null
@@ -237,7 +240,7 @@ export async function capturePasswordEvaluation(
       await clearProvisional(
         db,
         {
-          email: normalized,
+          email: stored,
           key,
           instance: row.instance,
           revision: String(row.revision),
@@ -301,7 +304,7 @@ export async function capturePasswordEvaluation(
     return {
       denied: false as const,
       capture: {
-        email: normalized,
+        email: stored,
         key,
         instance: row.instance,
         revision: String(row.revision),
@@ -323,7 +326,7 @@ export async function capturePasswordEvaluation(
     const users = await pool.query(
       `SELECT id, email, name, picture, password_hash, lifecycle_state,
        lifecycle_version, password_auth_generation FROM users WHERE email = $1 LIMIT 1`,
-      [normalized]
+      [stored]
     )
     return { ...capture, user: (users.rows[0] as PasswordUser) ?? null }
   } catch (error) {
@@ -664,11 +667,35 @@ export async function completeUncertainPasswordEvaluation(
   return finalizePasswordEvaluation(capture, 'uncertain', lease)
 }
 
+/**
+ * Why a check refused a person. For the log only: every one of them does the same
+ * work, and no answer may tell them apart.
+ */
+export type PasswordRefusal =
+  | 'unknown_account'
+  | 'account_not_active'
+  | 'no_usable_password'
+  | 'wrong_password'
+  | 'success_quota_used'
+  | 'changed_during_check'
+
+function refusalOf(
+  capture: PasswordCapture,
+  current: boolean,
+  supported: boolean
+): PasswordRefusal {
+  if (!current) return 'changed_during_check'
+  if (!capture.user) return 'unknown_account'
+  if (capture.user.lifecycle_state !== 'active') return 'account_not_active'
+  if (!supported) return 'no_usable_password'
+  return capture.quotaMasked ? 'success_quota_used' : 'wrong_password'
+}
+
 let busy = false
 export async function verifyMemberPassword(
   email: string,
   password: string,
-  options: { publicLogin: boolean; userId?: string }
+  options: { publicLogin: boolean; userId?: string; onRefused?: (reason: PasswordRefusal) => void }
 ): Promise<PasswordUser | null> {
   let capture: PasswordCapture | null = null
   let lease: PasswordWorkLease | null = null
@@ -683,7 +710,10 @@ export async function verifyMemberPassword(
       scope,
       userId: options.userId,
     })
-    if (!capture) return null
+    if (!capture) {
+      options.onRefused?.('unknown_account')
+      return null
+    }
     try {
       await reservePasswordPace()
     } catch (error) {
@@ -711,6 +741,7 @@ export async function verifyMemberPassword(
       await cancelUnstartedOrFailClosed(capture, {
         knownUnstartedLease: lease,
       })
+      options.onRefused?.('changed_during_check')
       return null
     }
 
@@ -738,7 +769,9 @@ export async function verifyMemberPassword(
     const authenticated =
       !capture.quotaMasked && !!user && user.lifecycle_state === 'active' && supported && match
     const current = await completePasswordEvaluation(capture, authenticated, lease)
-    return current && authenticated ? user : null
+    if (current && authenticated) return user
+    options.onRefused?.(refusalOf(capture, current, hasSupportedCredential))
+    return null
   } catch (error) {
     if (capture && !bcryptStarted && !reservationTerminal) {
       try {

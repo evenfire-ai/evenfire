@@ -2,12 +2,7 @@ import { type Response as ExpressResponse, type NextFunction, type Request, Rout
 import { MemoryStore, type RateLimitInfo, ipKeyGenerator, rateLimit } from 'express-rate-limit'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ActionOperationId, CanonicalActionTarget } from '@clerum/action-context-contracts'
-import {
-  GFS_DELETE_SCOPE,
-  GFS_READ_SCOPE,
-  GFS_WRITE_SCOPE,
-  signGfsToken,
-} from '../../auth/gfsToken.js'
+import { GFS_DELETE_SCOPE, GFS_READ_SCOPE, GFS_WRITE_SCOPE } from '../../auth/gfsToken.js'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import {
@@ -15,9 +10,11 @@ import {
   ExternalGfsAuthorityError,
   type ExternalGfsUserTokenInput,
   type RequestWithExternalGfsAuthority,
+  assertMemberLinkCurrent,
   attachExternalGfsAuthority,
   attachExternalGfsUserLifecycle,
   signCurrentExternalGfsUserToken,
+  signLinkedAdminGfsToken,
 } from '../../gfs/externalAuthority.js'
 import { mintExternalGfsReadToken } from '../../gfs/externalGfsRead.js'
 import { isValidHostSubjectId, makeHostSubjectId } from '../../gfs/hostSubject.js'
@@ -31,6 +28,7 @@ import {
   listChildrenPaged,
 } from '../../gfs/tree.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { type RunningTransfer, watchTransfer } from '../../http/runningTransfer.js'
 import type { K8sGateway } from '../../k8s.js'
 import {
   type ExternalGfsOperationClass,
@@ -54,6 +52,7 @@ import {
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
 import { getUserAgents } from '../../services/directory/index.js'
+import { adminRoute, beforeEffectWithProof } from '../../services/identity/adminEffect.js'
 import {
   WorkflowAuthorityError,
   requireWorkflowActionAuthority,
@@ -837,21 +836,21 @@ export function createExternalGfsRouter(
     externalGrantsMutationRateLimit,
     asyncHandler(attachExternalGfsCallerSubjects),
     asyncHandler(assertHostTargetsWithinCallerAgents),
-    asyncHandler(handleGrantWrite)
+    adminRoute('database', handleGrantWrite)
   )
   router.delete(
     '/external/gfs/grants/:id',
     externalGfsGrantsMutationRouteRateLimit,
     externalGrantsMutationRateLimit,
     asyncHandler(attachExternalGfsCallerSubjects),
-    asyncHandler(handleGrantDelete)
+    adminRoute('database', handleGrantDelete)
   )
   router.post(
     '/external/gfs/shares',
     externalGfsSharesMutationRouteRateLimit,
     externalGrantsMutationRateLimit,
     asyncHandler(attachExternalGfsCallerSubjects),
-    asyncHandler(handleShareWrite)
+    adminRoute('database', handleShareWrite)
   )
   router.get(
     '/external/gfs/shares',
@@ -865,7 +864,7 @@ export function createExternalGfsRouter(
     externalGfsSharesMutationRouteRateLimit,
     externalGrantsMutationRateLimit,
     asyncHandler(attachExternalGfsCallerSubjects),
-    asyncHandler(handleShareDelete)
+    adminRoute('database', handleShareDelete)
   )
 
   // ── affordances: which bits does the caller hold on a resource? ──
@@ -893,13 +892,13 @@ export function createExternalGfsRouter(
     '/external/gfs/resources/:id',
     externalGfsMutationRouteRateLimit,
     asyncHandler(attachExternalGfsCallerSubjects),
-    asyncHandler(handlePatch)
+    adminRoute('database', handlePatch)
   )
 
   router.post(
     '/external/gfs/resources/:id/children',
     externalGfsMutationRouteRateLimit,
-    asyncHandler(async (req: ExternalAuthedRequest, res) => {
+    adminRoute('outside', async (req: ExternalAuthedRequest, res) => {
       const rid = String(req.params.id)
       if (!UUID_RE.test(rid)) {
         res.status(400).json({ error: 'resource_invalid' })
@@ -919,7 +918,7 @@ export function createExternalGfsRouter(
   router.put(
     '/external/gfs/resources/:id/content',
     externalGfsMutationRouteRateLimit,
-    asyncHandler(async (req: ExternalAuthedRequest, res) => {
+    adminRoute('outside', async (req: ExternalAuthedRequest, res) => {
       const rid = String(req.params.id)
       if (!UUID_RE.test(rid)) {
         res.status(400).json({ error: 'resource_invalid' })
@@ -939,7 +938,7 @@ export function createExternalGfsRouter(
   router.delete(
     '/external/gfs/resources/:id',
     externalGfsMutationRouteRateLimit,
-    asyncHandler(async (req: ExternalAuthedRequest, res) => {
+    adminRoute('outside', async (req: ExternalAuthedRequest, res) => {
       const rid = String(req.params.id)
       if (!UUID_RE.test(rid)) {
         res.status(400).json({ error: 'resource_invalid' })
@@ -1158,7 +1157,57 @@ export function createExternalGfsRouter(
     })
   )
 
+  // The authority of a request can end while it runs. The answer is the one of
+  // attachExternalGfsAuthority.
+  router.use(
+    '/external/gfs',
+    (error: unknown, _req: Request, res: ExpressResponse, next: NextFunction) => {
+      if (!(error instanceof ExternalGfsAuthorityError) || res.headersSent) {
+        next(error)
+        return
+      }
+      res.status(error.status).json({ error: error.code })
+    }
+  )
+
   return router
+}
+
+/** The token that `sign` gives for this caller, or null when the answer is sent. */
+async function tokenOrAnswer(
+  res: import('express').Response,
+  authority: ExternalGfsAuthority,
+  sign: () => Promise<{ token: string } | null>
+): Promise<string | null> {
+  const issued = await sign()
+  if (issued) return issued.token
+  // A 401 would end a valid session: only the operator link stopped counting.
+  if (authority.kind === 'linked-admin') {
+    res.status(503).json({ error: 'gfs_authority_unavailable' })
+  } else {
+    res.status(401).json({ error: 'Unauthorized' })
+  }
+  return null
+}
+
+/**
+ * Watches a file that is passed on for this caller. What a member may do, gfsc
+ * has decided when the file began. The rights of an administrator end with the
+ * link, or with the old accounts, and then the transfer is closed.
+ */
+function watchTransferOf(
+  req: Request,
+  res: ExpressResponse,
+  authority: ExternalGfsAuthority
+): RunningTransfer {
+  if (authority.kind !== 'linked-admin') return watchTransfer(req, res, { check: async () => {} })
+  if (!authority.regime) {
+    return watchTransfer(req, res, { check: () => beforeEffectWithProof('old_account') })
+  }
+  return watchTransfer(req, res, {
+    check: () => assertMemberLinkCurrent(pool, authority),
+    idleMs: config.transferIdleTimeoutMs,
+  })
 }
 
 /**
@@ -1175,97 +1224,88 @@ async function proxyReadToGfsc(
   forwardContentVersion = false
 ): Promise<void> {
   const authority = authorityOf(req as ExternalGfsRequest)
-  let issued: { token: string } | null
+  const token = await tokenOrAnswer(res, authority, () =>
+    mintExternalGfsReadToken(req.externalSessionAuthentication, authority, drive)
+  )
+  if (token === null) return
+  const target = `${config.gfscBaseUrl.replace(/\/+$/, '')}${gfscPath}`
+  const transfer = watchTransferOf(req, res, authority)
   try {
-    issued = await mintExternalGfsReadToken(req.externalSessionAuthentication, authority, drive)
-  } catch (error) {
-    if (error instanceof ExternalGfsAuthorityError) {
-      res.status(error.status).json({ error: error.code })
+    let upstream: Response
+    // Header-only deadline: bound the wait for gfsc to START responding, but never
+    // the streamed download body — a large/slow read must not be truncated
+    // mid-stream by the mutation budget. Cleared once headers arrive.
+    const readDeadline = new AbortController()
+    const readTimer = setTimeout(() => readDeadline.abort(), config.gfscProxyTimeoutMs)
+    try {
+      upstream = await fetch(target, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'x-request-id': (req as ExternalGfsRequest).gfsRequestId!,
+        },
+        signal: AbortSignal.any([readDeadline.signal, transfer.signal]),
+      })
+    } catch (err) {
+      if (transfer.signal.aborted) throw transfer.signal.reason
+      const timedOut =
+        readDeadline.signal.aborted || (err instanceof Error && err.name === 'TimeoutError')
+      rootLogger.error(
+        { err, gfscPath, timeoutMs: config.gfscProxyTimeoutMs },
+        timedOut
+          ? 'gfs external read proxy: gfsc fetch timed out'
+          : 'gfs external read proxy: gfsc fetch failed'
+      )
+      res
+        .status(timedOut ? 504 : 502)
+        .json({ error: timedOut ? 'gfsc_timeout' : 'gfsc_unreachable' })
+      return
+    } finally {
+      clearTimeout(readTimer)
+    }
+    if (upstream.status >= 400) {
+      // Error envelopes are small JSON: buffer, LOG, forward verbatim (a gfsc 5xx on a
+      // read was invisible at this hop before). Success bodies keep streaming below.
+      const errorBody = await upstream.text()
+      if (upstream.status >= 500) {
+        rootLogger.error(
+          { gfscPath, status: upstream.status, body: errorBody.slice(0, 2048) },
+          'gfs external read proxy: gfsc upstream error'
+        )
+      }
+      res.status(upstream.status)
+      const ct = upstream.headers.get('content-type')
+      if (ct) res.setHeader('content-type', ct)
+      res.send(errorBody)
       return
     }
-    throw error
-  }
-  if (!issued) {
-    res.status(401).json({ error: 'Unauthorized' })
-    return
-  }
-  const token = issued.token
-  const target = `${config.gfscBaseUrl.replace(/\/+$/, '')}${gfscPath}`
-  let upstream: Response
-  // Header-only deadline: bound the wait for gfsc to START responding, but never
-  // the streamed download body — a large/slow read must not be truncated
-  // mid-stream by the mutation budget. Cleared once headers arrive.
-  const readDeadline = new AbortController()
-  const readTimer = setTimeout(() => readDeadline.abort(), config.gfscProxyTimeoutMs)
-  try {
-    upstream = await fetch(target, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${token}`,
-        'x-request-id': (req as ExternalGfsRequest).gfsRequestId!,
-      },
-      signal: readDeadline.signal,
-    })
-  } catch (err) {
-    const timedOut =
-      readDeadline.signal.aborted || (err instanceof Error && err.name === 'TimeoutError')
-    rootLogger.error(
-      { err, gfscPath, timeoutMs: config.gfscProxyTimeoutMs },
-      timedOut
-        ? 'gfs external read proxy: gfsc fetch timed out'
-        : 'gfs external read proxy: gfsc fetch failed'
-    )
-    res.status(timedOut ? 504 : 502).json({ error: timedOut ? 'gfsc_timeout' : 'gfsc_unreachable' })
-    return
-  } finally {
-    clearTimeout(readTimer)
-  }
-  if (upstream.status >= 400) {
-    // Error envelopes are small JSON: buffer, LOG, forward verbatim (a gfsc 5xx on a
-    // read was invisible at this hop before). Success bodies keep streaming below.
-    const errorBody = await upstream.text()
-    if (upstream.status >= 500) {
-      rootLogger.error(
-        { gfscPath, status: upstream.status, body: errorBody.slice(0, 2048) },
-        'gfs external read proxy: gfsc upstream error'
-      )
-    }
     res.status(upstream.status)
-    const ct = upstream.headers.get('content-type')
-    if (ct) res.setHeader('content-type', ct)
-    res.send(errorBody)
-    return
-  }
-  res.status(upstream.status)
-  if (forwardContentVersion && upstream.status >= 200 && upstream.status < 300) {
-    const version = upstream.headers.get('x-gfs-version')
-    if (version) res.setHeader('x-gfs-version', version)
-  }
-  for (const h of ['content-type', 'content-disposition', 'content-length']) {
-    const v = upstream.headers.get(h)
-    if (v) res.setHeader(h, v)
-  }
-  if (!upstream.body) {
-    res.end()
-    return
-  }
-  const reader = upstream.body.getReader()
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value) res.write(Buffer.from(value))
+    if (forwardContentVersion && upstream.status >= 200 && upstream.status < 300) {
+      const version = upstream.headers.get('x-gfs-version')
+      if (version) res.setHeader('x-gfs-version', version)
     }
-    res.end()
-  } catch (err) {
-    // Mid-stream gfsc read failure (pod restart, network abort). Surface it —
-    // never swallow silently. If headers are already committed we can only end
-    // the (now-truncated) response; the logged error is the operator's trace.
-    rootLogger.error({ err, gfscPath }, 'gfs external read proxy: gfsc upstream stream error')
-    if (!res.headersSent) {
-      if (forwardContentVersion) res.removeHeader('x-gfs-version')
-      res.status(502).json({ error: 'gfsc upstream error' })
-    } else res.end()
+    for (const h of ['content-type', 'content-disposition', 'content-length']) {
+      const v = upstream.headers.get(h)
+      if (v) res.setHeader(h, v)
+    }
+    if (!upstream.body) {
+      res.end()
+      return
+    }
+    try {
+      await transfer.send(upstream.body)
+    } catch (err) {
+      // Mid-stream gfsc read failure (pod restart, network abort). Surface it —
+      // never swallow silently. If headers are already committed we can only end
+      // the (now-truncated) response; the logged error is the operator's trace.
+      rootLogger.error({ err, gfscPath }, 'gfs external read proxy: gfsc upstream stream error')
+      if (!res.headersSent) {
+        if (forwardContentVersion) res.removeHeader('x-gfs-version')
+        res.status(502).json({ error: 'gfsc upstream error' })
+      } else res.end()
+    }
+  } finally {
+    transfer.finished()
   }
 }
 
@@ -1278,98 +1318,96 @@ async function proxyMutationToGfsc(
   scope: typeof GFS_WRITE_SCOPE | typeof GFS_DELETE_SCOPE
 ): Promise<void> {
   const authority = authorityOf(req as ExternalGfsRequest)
-  let token: string
-  if (authority.kind === 'linked-admin') {
-    token = signGfsToken({
-      subject: authority.tokenSubject,
-      drive,
-      scopes: [scope],
-      ...(authority.authGeneration === undefined
-        ? {}
-        : { authGeneration: authority.authGeneration }),
-      principalType: 'control-admin',
-      brokeredAuthority: {
-        desktopUserId: authority.desktopUserId,
-        controlAdminId: authority.controlAdminId,
-        authoritySource: authority.authoritySource,
-        linkLineageId: authority.linkLineageId,
-        linkGeneration: authority.linkGeneration,
-        desktopUserGeneration: authority.desktopUserGeneration,
-      },
-    }).token
-  } else {
-    const issued = await signCurrentUserToken(req, res, {
-      subject: authority.tokenSubject,
-      drive,
-      scopes: [scope],
-    })
-    if (!issued) return
-    token = issued.token
-  }
+  const token = await tokenOrAnswer(res, authority, () =>
+    authority.kind === 'linked-admin'
+      ? signLinkedAdminGfsToken(authority, { drive, scopes: [scope] })
+      : signCurrentExternalGfsUserToken(req.externalSessionAuthentication, {
+          subject: authority.tokenSubject,
+          drive,
+          scopes: [scope],
+        })
+  )
+  if (token === null) return
+  // The link of a member account was compared where the token was signed, and a
+  // member acts on their own behalf. gfsc compares all of them again. From here on
+  // it may have made the change, whatever the answer is.
+  const oldAccount = authority.kind === 'linked-admin' && !authority.regime
+  await beforeEffectWithProof(oldAccount ? 'old_account' : 'member')
   const target = `${config.gfscWriteBaseUrl.replace(/\/+$/, '')}${gfscPath}`
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   headers['author' + 'ization'] = ['Bearer', token].join(' ')
   headers['x-request-id'] = (req as ExternalGfsRequest).gfsRequestId!
-  let upstream: Response
   // A TOTAL deadline (not the header-only one the streaming read proxies use):
   // a mutation response is a small JSON body, so bounding the whole fetch+read
   // exchange is correct — the read proxies stream large bodies and must clear the
   // timer after headers, but here we want the whole exchange bounded. Without a
   // timeout a hung gfsc pinned the desktop upload indefinitely (#281/H1).
   const deadline = AbortSignal.timeout(config.gfscProxyTimeoutMs)
+  const transfer = watchTransferOf(req, res, authority)
   try {
-    upstream = await fetch(target, {
-      method,
-      headers,
-      body: JSON.stringify(req.body ?? {}),
-      signal: deadline,
-    })
-  } catch (err) {
-    const timedOut = deadline.aborted || (err instanceof Error && err.name === 'TimeoutError')
-    rootLogger.error(
-      { err, gfscPath, method, timeoutMs: config.gfscProxyTimeoutMs },
-      timedOut
-        ? 'gfs external mutation proxy: gfsc fetch timed out'
-        : 'gfs external mutation proxy: gfsc fetch failed'
-    )
-    res.status(timedOut ? 504 : 502).json({ error: timedOut ? 'gfsc_timeout' : 'gfsc_unreachable' })
-    return
+    let upstream: Response
+    try {
+      upstream = await fetch(target, {
+        method,
+        headers,
+        body: JSON.stringify(req.body ?? {}),
+        signal: AbortSignal.any([deadline, transfer.signal]),
+      })
+    } catch (err) {
+      if (transfer.signal.aborted) throw transfer.signal.reason
+      const timedOut = deadline.aborted || (err instanceof Error && err.name === 'TimeoutError')
+      rootLogger.error(
+        { err, gfscPath, method, timeoutMs: config.gfscProxyTimeoutMs },
+        timedOut
+          ? 'gfs external mutation proxy: gfsc fetch timed out'
+          : 'gfs external mutation proxy: gfsc fetch failed'
+      )
+      res
+        .status(timedOut ? 504 : 502)
+        .json({ error: timedOut ? 'gfsc_timeout' : 'gfsc_unreachable' })
+      return
+    }
+    // The same deadline also bounds this response-body read. If gfsc sent headers
+    // and then stalled the body, text() rejects — classify it (504/502) instead of
+    // letting it reject uncaught into a generic 500. Read BEFORE committing status,
+    // so a read failure can still set the right code.
+    let text: string
+    try {
+      text = await upstream.text()
+    } catch (err) {
+      if (transfer.signal.aborted) throw transfer.signal.reason
+      const timedOut =
+        deadline.aborted ||
+        (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError'))
+      rootLogger.error(
+        { err, gfscPath, method, status: upstream.status, timeoutMs: config.gfscProxyTimeoutMs },
+        'gfs external mutation proxy: gfsc response body read failed'
+      )
+      res
+        .status(timedOut ? 504 : 502)
+        .json({ error: timedOut ? 'gfsc_timeout' : 'gfsc_unreachable' })
+      return
+    }
+    res.status(upstream.status)
+    const contentType = upstream.headers.get('content-type')
+    if (contentType) res.setHeader('content-type', contentType)
+    // Never silent: surface a gfsc 4xx/5xx at this hop (the base64 RangeError 500 was
+    // invisible here before) while forwarding the body verbatim.
+    if (upstream.status >= 500) {
+      rootLogger.error(
+        { gfscPath, method, status: upstream.status, body: text.slice(0, 2048) },
+        'gfs external mutation proxy: gfsc upstream error'
+      )
+    } else if (upstream.status >= 400) {
+      rootLogger.warn(
+        { gfscPath, method, status: upstream.status, body: text.slice(0, 2048) },
+        'gfs external mutation proxy: gfsc upstream client error'
+      )
+    }
+    res.send(text)
+  } finally {
+    transfer.finished()
   }
-  // The same deadline also bounds this response-body read. If gfsc sent headers
-  // and then stalled the body, text() rejects — classify it (504/502) instead of
-  // letting it reject uncaught into a generic 500. Read BEFORE committing status,
-  // so a read failure can still set the right code.
-  let text: string
-  try {
-    text = await upstream.text()
-  } catch (err) {
-    const timedOut =
-      deadline.aborted ||
-      (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError'))
-    rootLogger.error(
-      { err, gfscPath, method, status: upstream.status, timeoutMs: config.gfscProxyTimeoutMs },
-      'gfs external mutation proxy: gfsc response body read failed'
-    )
-    res.status(timedOut ? 504 : 502).json({ error: timedOut ? 'gfsc_timeout' : 'gfsc_unreachable' })
-    return
-  }
-  res.status(upstream.status)
-  const contentType = upstream.headers.get('content-type')
-  if (contentType) res.setHeader('content-type', contentType)
-  // Never silent: surface a gfsc 4xx/5xx at this hop (the base64 RangeError 500 was
-  // invisible here before) while forwarding the body verbatim.
-  if (upstream.status >= 500) {
-    rootLogger.error(
-      { gfscPath, method, status: upstream.status, body: text.slice(0, 2048) },
-      'gfs external mutation proxy: gfsc upstream error'
-    )
-  } else if (upstream.status >= 400) {
-    rootLogger.warn(
-      { gfscPath, method, status: upstream.status, body: text.slice(0, 2048) },
-      'gfs external mutation proxy: gfsc upstream client error'
-    )
-  }
-  res.send(text)
 }
 
 async function proxyUploadToGfsc(

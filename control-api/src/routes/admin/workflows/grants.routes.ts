@@ -2,7 +2,10 @@ import { type Request, type Response, Router } from 'express'
 import { asyncHandler } from '../../../http/asyncHandler.js'
 import type { K8sGateway } from '../../../k8s.js'
 import { rootLogger } from '../../../observability/logger.js'
+import { adminRoute, beforeAdminEffect } from '../../../services/identity/adminEffect.js'
 import { runWithAdministrativeRequestContext } from '../../../services/tracing/adminOperationContext.js'
+import type { WorkflowCaller } from '../../../services/workflows/types.js'
+import { getCallerAdmin } from '../../../services/workflows/workflowCallerService.js'
 import {
   WorkflowGrantHttpError,
   allowWorkflowRecipeApprovalTeam,
@@ -25,9 +28,17 @@ import {
 const BASE = '/admin/workflows'
 const logger = rootLogger.child({ module: 'admin-workflow-grants' })
 
-function withAdministrativeTraceContext<T>(req: Request, operatorSub: string, work: () => T): T {
+function withAdministrativeTraceContext<T>(
+  req: Request,
+  caller: Extract<WorkflowCaller, { kind: 'admin-ui' }>,
+  work: () => T
+): T {
   return runWithAdministrativeRequestContext(
-    { operatorSub, requestId: req.correlationId ?? null },
+    {
+      operatorSub: caller.userId,
+      requestId: req.correlationId ?? null,
+      ...(caller.actor ? { actor: caller.actor } : {}),
+    },
     work
   )
 }
@@ -51,6 +62,7 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
 
       try {
         const users = await listWorkflowRecipeGrants(gateway, req.params.ns, req.params.name)
+        await beforeAdminEffect(req)
         res.status(200).json({ items: users })
       } catch (err) {
         if (err instanceof WorkflowGrantHttpError) {
@@ -66,17 +78,18 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
     `${BASE}/:ns/:name/grants`,
     ...writeRateLimits,
     bindAdminWorkflowAuth,
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const caller = requireBoundAdminWorkflowCaller(req, res)
       if (!caller) return
 
       try {
-        const result = await withAdministrativeTraceContext(req, caller.userId, () =>
+        const result = await withAdministrativeTraceContext(req, caller, () =>
           replaceWorkflowRecipeGrants({
             gateway,
             recipeNamespace: req.params.ns,
             recipeName: req.params.name,
-            operatorUserId: caller.userId,
+            operatorUserId: getCallerAdmin(caller),
+            proof: caller.proof,
             rawUserIds: (req.body as { userIds?: unknown } | undefined)?.userIds,
           })
         )
@@ -117,6 +130,7 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
 
       try {
         const teams = await listWorkflowRecipeTeamGrants(gateway, req.params.ns, req.params.name)
+        await beforeAdminEffect(req)
         res.status(200).json({ items: teams })
       } catch (err) {
         if (err instanceof WorkflowGrantHttpError) {
@@ -132,17 +146,18 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
     `${BASE}/:ns/:name/team-grants`,
     ...writeRateLimits,
     bindAdminWorkflowAuth,
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const caller = requireBoundAdminWorkflowCaller(req, res)
       if (!caller) return
 
       try {
-        const result = await withAdministrativeTraceContext(req, caller.userId, () =>
+        const result = await withAdministrativeTraceContext(req, caller, () =>
           replaceWorkflowRecipeTeamGrants({
             gateway,
             recipeNamespace: req.params.ns,
             recipeName: req.params.name,
-            operatorUserId: caller.userId,
+            operatorUserId: getCallerAdmin(caller),
+            proof: caller.proof,
             rawTeamIds: (req.body as { teamIds?: unknown } | undefined)?.teamIds,
           })
         )
@@ -187,6 +202,7 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
           recipeNamespace: req.params.ns,
           recipeName: req.params.name,
         })
+        await beforeAdminEffect(req)
         res.status(200).json({ items: teams })
       } catch (err) {
         if (err instanceof WorkflowGrantHttpError) {
@@ -202,17 +218,18 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
     `/admin/workflow-recipes/:ns/:name/allowed-teams/:teamId`,
     ...writeRateLimits,
     bindAdminWorkflowAuth,
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const caller = requireBoundAdminWorkflowCaller(req, res)
       if (!caller) return
 
       try {
-        const result = await withAdministrativeTraceContext(req, caller.userId, () =>
+        const result = await withAdministrativeTraceContext(req, caller, () =>
           allowWorkflowRecipeApprovalTeam({
             gateway,
             recipeNamespace: req.params.ns,
             recipeName: req.params.name,
-            actorUserId: caller.userId,
+            actorUserId: getCallerAdmin(caller),
+            proof: caller.proof,
             teamId: req.params.teamId,
           })
         )
@@ -242,17 +259,18 @@ export function createAdminWorkflowGrantRoutes(gateway: K8sGateway): Router {
     `/admin/workflow-recipes/:ns/:name/allowed-teams/:teamId`,
     ...writeRateLimits,
     bindAdminWorkflowAuth,
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const caller = requireBoundAdminWorkflowCaller(req, res)
       if (!caller) return
 
       try {
-        const result = await withAdministrativeTraceContext(req, caller.userId, () =>
+        const result = await withAdministrativeTraceContext(req, caller, () =>
           revokeWorkflowRecipeApprovalTeam({
             gateway,
             recipeNamespace: req.params.ns,
             recipeName: req.params.name,
-            actorUserId: caller.userId,
+            actorUserId: getCallerAdmin(caller),
+            proof: caller.proof,
             teamId: req.params.teamId,
           })
         )

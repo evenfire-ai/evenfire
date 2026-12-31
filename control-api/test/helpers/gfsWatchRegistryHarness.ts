@@ -596,7 +596,8 @@ export async function createRegistryHarness(adminUrl: string) {
       const bcrypt = (await import('bcryptjs')).default
       await writer.query(`UPDATE users SET password_hash = $2 WHERE id = $1`, [
         userId,
-        await bcrypt.hash(current, 4),
+        // The cost of the product: with unified accounts no other hash is accepted.
+        await bcrypt.hash(current, 12),
       ])
       const r = await passwordModule.updateUserPassword(
         userId,

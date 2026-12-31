@@ -1256,9 +1256,15 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
   it('refusals issue no session and write no link', async () => {
     const teamId = await seedTeam('refusal-team')
 
-    // no_account: an unknown address with a pending invitation.
+    // no_account: an unknown address whose only pending invitation is not a
+    // member invitation. A pending member invitation would create the account
+    // on this plain sign-in with a mailbox proof.
     const unknownEmail = `${uniqueLabel('refused-unknown')}@fixture.test`
-    const unknownInvitation = await seedInvitation({ email: unknownEmail, teamId })
+    const unknownInvitation = await seedInvitation({
+      email: unknownEmail,
+      teamId,
+      purpose: 'admin_desktop_access',
+    })
     // account_disabled: a linked, retired member.
     const retiredSubject = uniqueLabel('refused-retired-subject')
     const retiredEmail = `${uniqueLabel('refused-retired')}@fixture.test`
@@ -1988,7 +1994,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       ])
     })
 
-    it('password setup resend refuses an account that OIDC sign-in re-created and copies no invitation', async () => {
+    it('password setup resend refuses an account that OIDC sign-in re-created and creates no invitation', async () => {
       const orphan = await orphanedAdminInvitation('recreated-resend')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-resend')
 
@@ -2016,7 +2022,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       }
     )
 
-    it('control: without an OIDC link, the account that accepted the invitation is offered password setup, not a re-created one, and resend copies the invitation', async () => {
+    it('control: without an OIDC link, the account that accepted the invitation is offered password setup, not a re-created one, and resend sends an invitation that names no team', async () => {
       const orphan = await orphanedAdminInvitation('recreated-unlinked-resend')
       const user = await createAdminUser({
         gateway: fakeChannelGateway({ channels: [] }),
@@ -2046,13 +2052,13 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(await createPasswordSetupInvitationForUser(user.id)).toMatchObject({
         sent: true,
         email: orphan.email,
-        teamId: orphan.teamId,
+        teamId: null,
       })
 
       expect(await otherInvitations(orphan.email, orphan.invitationId)).toEqual([
         {
-          team_id: orphan.teamId,
-          role: 'admin',
+          team_id: null,
+          role: 'member',
           status: 'pending',
           purpose: 'member_invitation',
         },

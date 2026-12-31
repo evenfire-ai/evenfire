@@ -1,24 +1,30 @@
 import { randomUUID } from 'node:crypto'
-import { GFS_READ_SCOPE, signGfsToken } from '../auth/gfsToken.js'
+import { GFS_READ_SCOPE } from '../auth/gfsToken.js'
 import { config } from '../config.js'
 import {
   type AuthenticatedExternalSession,
   type ExternalGfsAuthority,
+  operatorLinkInEffect,
   signCurrentExternalGfsUserToken,
+  signLinkedAdminGfsToken,
 } from './externalAuthority.js'
 
 /**
  * Mint the `gfs.read` token one external caller uses against gfsc for `drive`.
  *
- * A linked operator signs locally as `control-admin` with the brokered
- * authority gfsc requires to decide by the operator's grants. A user-session
+ * A linked operator gets a `control-admin` token with the brokered authority gfsc
+ * requires to decide by the operator's grants; the link of a member account is
+ * compared with the database, see `signLinkedAdminGfsToken`. A user-session
  * signs through `signCurrentExternalGfsUserToken`, which revalidates the
  * session against the database and takes the generation from the row.
  *
- * Resolves `null` when the session is no longer current (the caller answers
- * 401) and rejects with `ExternalGfsAuthorityError(503)` when the session
- * database cannot answer. No abort signal: the user-session read holds a pooled
- * connection for one unlocked statement and must be allowed to return it.
+ * Resolves `null` when the authority is no longer current. For a user-session
+ * the session has ended (the caller answers 401). For a linked operator the link
+ * stopped counting after `authority` was resolved, which a watch stream does
+ * once, when it opens; the session itself stays valid. Rejects with
+ * `ExternalGfsAuthorityError(503)` when the database cannot answer. No abort
+ * signal: the user-session read holds a pooled connection for one unlocked
+ * statement and must be allowed to return it.
  */
 export async function mintExternalGfsReadToken(
   authentication: AuthenticatedExternalSession | undefined,
@@ -26,23 +32,8 @@ export async function mintExternalGfsReadToken(
   drive: string
 ): Promise<{ token: string; expiresInSeconds: number } | null> {
   if (authority.kind === 'linked-admin') {
-    return signGfsToken({
-      subject: authority.tokenSubject,
-      drive,
-      scopes: [GFS_READ_SCOPE],
-      ...(authority.authGeneration === undefined
-        ? {}
-        : { authGeneration: authority.authGeneration }),
-      principalType: 'control-admin',
-      brokeredAuthority: {
-        desktopUserId: authority.desktopUserId,
-        controlAdminId: authority.controlAdminId,
-        authoritySource: authority.authoritySource,
-        linkLineageId: authority.linkLineageId,
-        linkGeneration: authority.linkGeneration,
-        desktopUserGeneration: authority.desktopUserGeneration,
-      },
-    })
+    if (!authority.regime && !(await operatorLinkInEffect(authority))) return null
+    return signLinkedAdminGfsToken(authority, { drive, scopes: [GFS_READ_SCOPE] })
   }
   return signCurrentExternalGfsUserToken(authentication, {
     subject: authority.tokenSubject,

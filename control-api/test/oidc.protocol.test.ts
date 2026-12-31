@@ -429,6 +429,7 @@ function fixture(
   const provider = providerConfiguration(issuer)
   const createEngine = () =>
     new OidcProtocolEngine(provider, {
+      purpose: 'identity-proof-v1',
       db: db.client,
       getClientSecret: () => currentClientSecret,
       encryptionKeyHex: ENCRYPTION_KEY,
@@ -701,6 +702,7 @@ describe('generic OIDC protocol foundation', () => {
     const wrongClientEngine = new OidcProtocolEngine(
       providerConfiguration(GENERIC_ISSUER, 'other-client'),
       {
+        purpose: 'identity-proof-v1',
         db: f.db.client,
         getClientSecret: () => CLIENT_SECRET,
         encryptionKeyHex: ENCRYPTION_KEY,

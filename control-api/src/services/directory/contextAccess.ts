@@ -1,6 +1,7 @@
-import type { DbClient } from '../../db.js'
+import type { DbClient, DbTransactionClient } from '../../db.js'
 import { pool } from '../../db.js'
 import { bulkSetLinkedItems } from '../../shared/generics.js'
+import type { ActingAdmin } from '../identity/adminActor.js'
 import {
   type ControlApiPermissionSubject,
   appendControlApiPermissionEventsInTransaction,
@@ -8,7 +9,7 @@ import {
 
 async function appendContextAccessChanges(
   db: DbClient,
-  operatorSub: string,
+  operatorSub: ActingAdmin,
   subject: ControlApiPermissionSubject,
   change: { added: string[]; removed: string[] }
 ): Promise<void> {
@@ -25,15 +26,21 @@ async function appendContextAccessChanges(
   })
 }
 
-export async function setUserContexts(userId: string, contextIds: string[], operatorSub: string) {
+export async function setUserContexts(
+  userId: string,
+  contextIds: string[],
+  operatorSub: ActingAdmin,
+  db?: DbTransactionClient
+) {
   const result = await bulkSetLinkedItems(
     'user_contexts',
     'user_id',
     userId,
     'context_id',
     contextIds,
-    (db, change) =>
-      appendContextAccessChanges(db, operatorSub, { kind: 'user', id: userId }, change)
+    (tx, change) =>
+      appendContextAccessChanges(tx, operatorSub, { kind: 'user', id: userId }, change),
+    { db }
   )
   return { userId, contextIds: result.items }
 }
@@ -77,15 +84,21 @@ export async function listUsersByContext(contextId: string) {
   }))
 }
 
-export async function setTeamContexts(teamId: string, contextIds: string[], operatorSub: string) {
+export async function setTeamContexts(
+  teamId: string,
+  contextIds: string[],
+  operatorSub: ActingAdmin,
+  db?: DbTransactionClient
+) {
   const result = await bulkSetLinkedItems(
     'team_contexts',
     'team_id',
     teamId,
     'context_id',
     contextIds,
-    (db, change) =>
-      appendContextAccessChanges(db, operatorSub, { kind: 'team', id: teamId }, change)
+    (tx, change) =>
+      appendContextAccessChanges(tx, operatorSub, { kind: 'team', id: teamId }, change),
+    { db }
   )
   return { teamId, contextIds: result.items }
 }

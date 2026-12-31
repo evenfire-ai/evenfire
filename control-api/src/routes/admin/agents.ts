@@ -1,11 +1,13 @@
-import { Router } from 'express'
+import { type Request, Router } from 'express'
 import { config } from '../../config.js'
-import { withTransaction } from '../../db.js'
+import { type DbTransactionClient, withTransaction } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { addSubjectsToAgentListChannels } from '../../services/communicationChannelGrantPropagation.js'
 import {
+  AgentGrantPreconditionError,
   countActiveUsersWithoutAgent,
+  listAgentUserIds,
   listGrantableSubjects,
   listSubjectsWithoutAgent,
 } from '../../services/directory/agentAccess.js'
@@ -16,6 +18,10 @@ import {
   setAgentTeams,
   setAgentUsers,
 } from '../../services/directory/index.js'
+import { actingAdmin } from '../../services/identity/adminActor.js'
+import { adminRoute, withEffectCheck, writeAsAdmin } from '../../services/identity/adminEffect.js'
+import { adminSessionOf } from '../../services/identity/adminSession.js'
+import { replacePeople } from '../../services/identity/replacePeople.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import { sendChannelAccessPropagationError } from './agentGrants.js'
 
@@ -32,17 +38,24 @@ function readBatchSubjects(body: unknown): SubjectIds | null {
   return { userIds: unique(userIds), teamIds: unique(teamIds) }
 }
 
-/** Adds the subjects who do not hold the agent yet to the agent's list channels. */
+/**
+ * Adds the subjects who do not hold the agent yet to the agent's list channels.
+ *
+ * The three writes below begin with it. They declare `database`, because not every
+ * success writes a channel; each channel is checked by itself. An entry that stays
+ * after a refusal lets nobody in who does not have the agent. The grant is their
+ * last effect, and its commit the point of no return.
+ */
 async function addNewSubjectsToChannels(
+  req: Request,
   gateway: K8sGateway,
   agentName: string,
   grantable: SubjectIds
 ): Promise<void> {
-  await addSubjectsToAgentListChannels({
-    gateway,
-    agentNames: [agentName],
-    subjects: await listSubjectsWithoutAgent(agentName, grantable),
-  })
+  const subjects = await listSubjectsWithoutAgent(agentName, grantable)
+  await withEffectCheck(req, (...check) =>
+    addSubjectsToAgentListChannels({ gateway, agentNames: [agentName], subjects }, ...check)
+  )
 }
 
 export function createAdminAgentsRouter(gateway: K8sGateway): Router {
@@ -74,56 +87,62 @@ export function createAdminAgentsRouter(gateway: K8sGateway): Router {
    * Semantics: destructive (matches PUT /admin/users/:userId/agents).
    * Called by Control UI when creating or editing a Host.
    */
-  router.put('/admin/agents/:agentName/users', async (req, res, next) => {
-    try {
-      const userIds = Array.isArray(req.body?.userIds) ? req.body.userIds.map(String) : []
-      await addNewSubjectsToChannels(
-        gateway,
-        req.params.agentName,
-        await listGrantableSubjects({ userIds, teamIds: [] })
-      )
-      res
-        .status(200)
-        .json(
-          await setAgentUsers(
-            req.params.agentName,
-            userIds,
-            (req as UiAuthedRequest).adminAuth!.sub
-          )
+  router.put(
+    '/admin/agents/:agentName/users',
+    adminRoute('database', async (req, res) => {
+      try {
+        const userIds = Array.isArray(req.body?.userIds) ? req.body.userIds.map(String) : []
+        await addNewSubjectsToChannels(
+          req,
+          gateway,
+          req.params.agentName,
+          await listGrantableSubjects({ userIds, teamIds: [] })
         )
-    } catch (error) {
-      if (sendChannelAccessPropagationError(res, error)) return
-      next(error)
-    }
-  })
+        const admin = actingAdmin((req as UiAuthedRequest).adminAuth!)
+        const { agentName } = req.params
+        const replaced = await replacePeople(adminSessionOf(req)!.proof ?? 'old_account', userIds, {
+          read: () => listAgentUserIds(agentName),
+          replace: (...within) => setAgentUsers(agentName, userIds, admin, ...within),
+          isOtherList: error => error instanceof AgentGrantPreconditionError,
+        })
+        res.status(200).json(replaced)
+      } catch (error) {
+        if (sendChannelAccessPropagationError(res, error)) return
+        throw error
+      }
+    })
+  )
 
   /**
    * Replace the full set of teams authorized for this agent.
    * Body: { teamIds: string[] }
    * Semantics: destructive (matches PUT /admin/teams/:teamId/agents).
    */
-  router.put('/admin/agents/:agentName/teams', async (req, res, next) => {
-    try {
-      const teamIds = Array.isArray(req.body?.teamIds) ? req.body.teamIds.map(String) : []
-      await addNewSubjectsToChannels(
-        gateway,
-        req.params.agentName,
-        await listGrantableSubjects({ userIds: [], teamIds })
-      )
-      res
-        .status(200)
-        .json(
-          await setAgentTeams(
-            req.params.agentName,
-            teamIds,
-            (req as UiAuthedRequest).adminAuth!.sub
-          )
+  router.put(
+    '/admin/agents/:agentName/teams',
+    adminRoute('database', async (req, res) => {
+      try {
+        const teamIds = Array.isArray(req.body?.teamIds) ? req.body.teamIds.map(String) : []
+        await addNewSubjectsToChannels(
+          req,
+          gateway,
+          req.params.agentName,
+          await listGrantableSubjects({ userIds: [], teamIds })
         )
-    } catch (error) {
-      if (sendChannelAccessPropagationError(res, error)) return
-      next(error)
-    }
-  })
+        const { agentName } = req.params
+        const admin = actingAdmin((req as UiAuthedRequest).adminAuth!)
+        const updated = await writeAsAdmin(req, db =>
+          db
+            ? setAgentTeams(agentName, teamIds, admin, db)
+            : setAgentTeams(agentName, teamIds, admin)
+        )
+        res.status(200).json(updated)
+      } catch (error) {
+        if (sendChannelAccessPropagationError(res, error)) return
+        throw error
+      }
+    })
+  )
 
   /**
    * Give the agent to several users and teams at once.
@@ -131,49 +150,55 @@ export function createAdminAgentsRouter(gateway: K8sGateway): Router {
    * Semantics: additive. It removes nobody, and all of them get the agent or
    * none does.
    */
-  router.post('/admin/agents/:agentName/grants', async (req, res, next) => {
-    try {
-      const { agentName } = req.params
-      const subjects = readBatchSubjects(req.body)
-      if (!subjects) {
-        res.status(422).json({ error: 'invalid_agent_grant_request' })
-        return
-      }
-      const grantable = await listGrantableSubjects(subjects)
-      const refused = {
-        userIds: subjects.userIds.filter(id => !grantable.userIds.includes(id)),
-        teamIds: subjects.teamIds.filter(id => !grantable.teamIds.includes(id)),
-      }
-      if (refused.userIds.length > 0 || refused.teamIds.length > 0) {
-        res.status(422).json({ error: 'access_subject_not_found', ...refused })
-        return
-      }
+  router.post(
+    '/admin/agents/:agentName/grants',
+    adminRoute('database', async (req, res) => {
+      try {
+        const { agentName } = req.params
+        const subjects = readBatchSubjects(req.body)
+        if (!subjects) {
+          res.status(422).json({ error: 'invalid_agent_grant_request' })
+          return
+        }
+        const grantable = await listGrantableSubjects(subjects)
+        const refused = {
+          userIds: subjects.userIds.filter(id => !grantable.userIds.includes(id)),
+          teamIds: subjects.teamIds.filter(id => !grantable.teamIds.includes(id)),
+        }
+        if (refused.userIds.length > 0 || refused.teamIds.length > 0) {
+          res.status(422).json({ error: 'access_subject_not_found', ...refused })
+          return
+        }
 
-      const host = (await gateway.getResource('hosts', agentName, config.hostsNamespace)) as {
-        spec?: { contextRef?: string }
-      }
-      await addNewSubjectsToChannels(gateway, agentName, subjects)
-      // Everything slow is done: the transaction holds the inserts only.
-      await withTransaction(db =>
-        grantAgentAdditively({
-          db,
-          agentName,
-          contextRef: host.spec?.contextRef?.trim() || null,
-          subjects: { kind: 'listed', ...subjects },
-          operatorSub: (req as UiAuthedRequest).adminAuth!.sub,
-          detailRef: null,
+        const host = (await gateway.getResource('hosts', agentName, config.hostsNamespace)) as {
+          spec?: { contextRef?: string }
+        }
+        await addNewSubjectsToChannels(req, gateway, agentName, subjects)
+        // Everything slow is done: the transaction holds the inserts only.
+        const grant = (db: DbTransactionClient) =>
+          grantAgentAdditively({
+            db,
+            agentName,
+            contextRef: host.spec?.contextRef?.trim() || null,
+            subjects: { kind: 'listed', ...subjects },
+            operatorSub: actingAdmin((req as UiAuthedRequest).adminAuth!),
+            detailRef: null,
+          })
+        await writeAsAdmin(req, db => (db ? grant(db) : withTransaction(grant)), {
+          population: false,
+          userIds: subjects.userIds,
         })
-      )
-      res.status(200).json({ agentName, ...subjects })
-    } catch (error) {
-      if (sendChannelAccessPropagationError(res, error)) return
-      if (error instanceof K8sNotFoundError) {
-        res.status(404).json({ error: 'agent_not_found' })
-        return
+        res.status(200).json({ agentName, ...subjects })
+      } catch (error) {
+        if (sendChannelAccessPropagationError(res, error)) return
+        if (error instanceof K8sNotFoundError) {
+          res.status(404).json({ error: 'agent_not_found' })
+          return
+        }
+        throw error
       }
-      next(error)
-    }
-  })
+    })
+  )
 
   return router
 }

@@ -74,6 +74,7 @@ describeRealPostgres('OIDC Desktop sign-in schema on real PostgreSQL', () => {
 
   async function seedAttempt(): Promise<string> {
     const created = await insertOidcProtocolAttempt(pool!, ENCRYPTION_KEY, {
+      purpose: 'identity-proof-v1',
       registrationId: 'company-login',
       configurationGeneration: 'v1:generation-one',
       issuer: 'https://issuer.example.test',

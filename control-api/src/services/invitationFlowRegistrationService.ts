@@ -1,5 +1,6 @@
 import { config } from '../config.js'
 import { memberRegistrationServiceRequest } from '../memberRegistrationServiceClient.js'
+import type { EffectCheck } from './identity/adminEffect.js'
 
 export async function registerAndSendInvitation(
   email: string,
@@ -10,6 +11,7 @@ export async function registerAndSendInvitation(
   options: {
     purpose?: 'member_invitation' | 'password_reset' | 'admin_desktop_access'
     teamNames?: string[]
+    check?: EffectCheck
   } = {}
 ): Promise<void> {
   await memberRegistrationServiceRequest<{ sent: true; registered: true }>(
@@ -30,6 +32,7 @@ export async function registerAndSendInvitation(
         desktopProfileUiBaseUrl: config.desktopProfileUiBaseUrl,
         desktopAppName: config.desktopAppName,
       },
+      check: options.check,
     }
   )
 }

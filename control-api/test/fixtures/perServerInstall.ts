@@ -16,6 +16,7 @@ import { config } from '../../src/config.js'
 import type { DbClient } from '../../src/db.js'
 import type { PinnedTransport } from '../../src/http/pinnedFetch.js'
 import type { K8sGateway } from '../../src/k8s.js'
+import type { UiAuthedRequest } from '../../src/middleware/controlUIAuth.js'
 import { type DiscoveryResult, discoverRemoteOAuth } from '../../src/oauth/discovery.js'
 import { probeMcpTransport } from '../../src/oauth/mcpTransportProbe.js'
 import { createAdminRemoteMcpRouter } from '../../src/routes/admin/remoteMcp.js'
@@ -111,6 +112,17 @@ export async function enableServerInContext(
     : []
   const app = express()
   app.use(express.json())
+  // The guard in front of the routes, which leaves the session of an administrator.
+  app.use((req, _res, next) => {
+    ;(req as UiAuthedRequest).adminAuth = {
+      sub: 'fixture-administrator',
+      typ: 'user',
+      role: 'admin',
+      jti: 'fixture-session',
+      exp: Number.MAX_SAFE_INTEGER,
+    }
+    next()
+  })
   app.use(createAdminResourcesRouter(gateway as unknown as K8sGateway, { oauthDb }))
   const res = await request(app)
     .put(`/admin/contexts/${contextName}`)
@@ -143,6 +155,17 @@ export async function installRemoteServer(opts: {
   })
   const app = express()
   app.use(express.json())
+  // The guard in front of the route, which leaves the session of an administrator.
+  app.use((req, _res, next) => {
+    ;(req as UiAuthedRequest).adminAuth = {
+      sub: 'fixture-administrator',
+      typ: 'user',
+      role: 'admin',
+      jti: 'fixture-session',
+      exp: Number.MAX_SAFE_INTEGER,
+    }
+    next()
+  })
   if (opts.reqLog) {
     app.use((req, _res, next) => {
       ;(req as { log?: unknown }).log = opts.reqLog

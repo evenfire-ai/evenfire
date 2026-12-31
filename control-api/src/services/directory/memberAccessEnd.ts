@@ -7,19 +7,24 @@ import {
 } from '../../gfs/grantAudit.js'
 import { deleteUserOAuthGrantsForUser, lockUserOAuthGrantsForUser } from '../../oauth/store.js'
 import { linkedItemsLockKey } from '../../shared/generics.js'
+import type { GfsDesktopOperatorLifecycleActor } from '../gfsDesktopOperatorLinkService.js'
+import { sameBindingKey } from '../identity/accountBinding.js'
+import { type LegacyAdminId, actingMember, adminActorText } from '../identity/adminActor.js'
 import {
   type ControlApiPermissionChange,
+  type PermissionOperator,
   appendControlApiPermissionEventsInTransaction,
 } from '../tracing/controlApiPermissionEvents.js'
 import { removalLocks } from './memberRemovalBusy.js'
-import type { DesktopUserRetirementActor } from './users.js'
 import { workflowUserGrantsLockKey } from './workflowGrants.js'
 
 /**
  * Ends the access of a member who is being removed, inside the removal's
  * transaction. The removal (`retireDesktopUser`) calls the steps in this order:
  *
- * 1. `lockMemberAccessWriters`, before it locks the member's `users` row
+ * 1. `lockMemberAccessWriters`, before it locks the member's `users` row. With
+ *    unified accounts it is a step of `lockPrincipals`, which begins with the
+ *    advisory locks of the people.
  * 2. `endMemberRequestsInTransaction`, under that row lock
  * 3. `endAcceptedInvitationsInTransaction`, only when the row is deleted
  * 4. `endMemberGrantsInTransaction`, under that row lock
@@ -40,24 +45,43 @@ type GfsAuditActor = Pick<
 
 type DeletedGfsRow = { drive: string; resource_id: string; permissions: string[] }
 
+/** Who removes a member. A member administrator with the generation of their session. */
+export type MemberRemovalActor =
+  | GfsDesktopOperatorLifecycleActor
+  | { kind: 'canonical_admin'; userId: string; generation: string }
+
 /**
  * Who the audit rows name. The gfs_audit columns are the ones `resolveCaller`
  * (routes/gfs/grants.ts) sets: a Control admin acts as the operator, a team
  * admin as their own Desktop session.
  */
-function auditActor(actor: DesktopUserRetirementActor): {
-  operatorSub: string
+function auditActor(actor: MemberRemovalActor): {
+  id: string
+  permissions: { operatorSub: PermissionOperator; operatorKind?: 'control_admin' | 'platform_user' }
   gfs: GfsAuditActor
 } {
   switch (actor.kind) {
     case 'control_admin':
       return {
-        operatorSub: actor.controlAdminId,
+        id: actor.controlAdminId,
+        permissions: {
+          operatorSub: actor.controlAdminId as LegacyAdminId,
+          operatorKind: actor.kind,
+        },
         gfs: { actorKey: 'operator:', actorOnBehalfOf: 'operator:' },
       }
+    case 'canonical_admin': {
+      const admin = { namespace: actor.kind, id: actor.userId, generation: actor.generation }
+      return {
+        id: actor.userId,
+        permissions: { operatorSub: admin },
+        gfs: { actorKey: 'operator:', actorOnBehalfOf: adminActorText(admin) },
+      }
+    }
     case 'platform_user':
       return {
-        operatorSub: actor.desktopUserId,
+        id: actor.desktopUserId,
+        permissions: { operatorSub: actingMember(actor.desktopUserId), operatorKind: actor.kind },
         gfs: {
           actorKey: `user:${actor.desktopUserId}`,
           actorOnBehalfOf: null,
@@ -119,8 +143,11 @@ async function lockReplaceSetWriters(db: DbClient, userId: string): Promise<void
  * day ago.
  *
  * The personal connector grants come first: a refresh holds its row while it
- * calls the provider, and a removal that waits for it must not hold a lock that
- * the writers for other people need.
+ * calls the provider, and a removal that waits for it must not hold the lock of
+ * a list or a table, which the writers for other people need. With unified
+ * accounts it holds the advisory locks of lockPrincipals by then. Those stop
+ * writes about the person, and what the person saves as an administrator, so
+ * nobody without the rights gets this far (deleteManagedUserForUser).
  */
 export async function lockMemberAccessWriters(db: DbClient, userId: string): Promise<void> {
   await lockUserOAuthGrantsForUser(db, userId)
@@ -157,11 +184,19 @@ const OPEN_MEMBER_INVITATION = `invitations.status IN ('draft', 'pending')
 
 /**
  * Cancels the approval requests addressed to the member and revokes the open
- * invitations to their address ({@link OPEN_MEMBER_INVITATION}).
+ * invitations to their address ({@link OPEN_MEMBER_INVITATION}). With unified
+ * accounts an address belongs to an account without its outer spaces too
+ * (`users_email_binding_key`), so an invitation is found the same way.
  *
  * The caller holds the member's `users` row `FOR UPDATE`.
  */
-export async function endMemberRequestsInTransaction(db: DbClient, userId: string): Promise<void> {
+export async function endMemberRequestsInTransaction(
+  db: DbClient,
+  userId: string,
+  { unifiedAccounts = false } = {}
+): Promise<void> {
+  const address = (column: string) =>
+    unifiedAccounts ? `lower(btrim(${column}))` : `lower(${column})`
   await db.query(
     `UPDATE workflow_approval_requests
         SET status = 'cancelled',
@@ -180,7 +215,7 @@ export async function endMemberRequestsInTransaction(db: DbClient, userId: strin
       WHERE id IN (SELECT team_id FROM team_members WHERE user_id = $1::uuid)
          OR id IN (SELECT invitation.team_id
                      FROM invitations invitation
-                     JOIN users member ON lower(member.email) = lower(invitation.email)
+                     JOIN users member ON ${address('member.email')} = ${address('invitation.email')}
                     WHERE member.id = $1::uuid)
         FOR KEY SHARE`,
     [userId]
@@ -190,7 +225,7 @@ export async function endMemberRequestsInTransaction(db: DbClient, userId: strin
         SET status = 'revoked'
        FROM users member
       WHERE member.id = $1::uuid
-        AND lower(member.email) = lower(invitations.email)
+        AND ${address('member.email')} = ${address('invitations.email')}
         AND ${OPEN_MEMBER_INVITATION}`,
     [userId]
   )
@@ -199,18 +234,74 @@ export async function endMemberRequestsInTransaction(db: DbClient, userId: strin
 /**
  * Revokes the open invitations ({@link OPEN_MEMBER_INVITATION}) to an address
  * that a member had until this transaction. `address` is trimmed and in lower
- * case. The caller holds the member's `users` row `FOR UPDATE`.
+ * case. With unified accounts it may be as the account stored it. The caller holds
+ * the member's `users` row at least `FOR NO KEY UPDATE`.
  */
 export async function endInvitationsToFormerAddressInTransaction(
-  db: DbClient,
-  address: string
+  db: Pick<DbClient, 'query'>,
+  address: string,
+  { unifiedAccounts = false } = {}
+): Promise<void> {
+  const toThisAddress = unifiedAccounts ? sameBindingKey('email', '$1') : 'lower(email) = $1'
+  await db.query(
+    `UPDATE invitations
+        SET status = 'revoked'
+      WHERE ${toThisAddress}
+        AND ${OPEN_MEMBER_INVITATION}`,
+    [address]
+  )
+}
+
+/**
+ * Revokes the open requests of a person to change their own address. The caller holds
+ * the person's `users` row.
+ */
+export async function endEmailChangeRequestsInTransaction(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<void> {
+  await db.query(
+    `UPDATE control_admin_email_change_requests
+        SET status = 'revoked'
+      WHERE subject_user_id = $1::uuid
+        AND status = 'pending'`,
+    [userId]
+  )
+}
+
+/**
+ * Revokes the open password resets of a person: those that name them, whatever
+ * address they went to, and those that name nobody and went to the address that is
+ * stored now. The second kind is from before accounts were unified. A reset that
+ * names somebody else stays here, also when it went to this address. It ends when the
+ * person gets another address, with everything open that went to the former one.
+ * `except` is the one that is being redeemed.
+ *
+ * Only for unified accounts, where an address belongs to one account without its
+ * capitals and outer spaces (`users_email_binding_key`). The caller holds the
+ * person's `users` row at least `FOR NO KEY UPDATE`.
+ */
+export async function endOpenPasswordResetsInTransaction(
+  db: Pick<DbClient, 'query'>,
+  userId: string,
+  { except }: { except?: string } = {}
 ): Promise<void> {
   await db.query(
     `UPDATE invitations
         SET status = 'revoked'
-      WHERE lower(email) = $1
-        AND ${OPEN_MEMBER_INVITATION}`,
-    [address]
+       FROM users member
+      WHERE member.id = $1::uuid
+        AND invitations.purpose = 'password_reset'
+        AND invitations.status IN ('draft', 'pending')
+        AND (
+          invitations.subject_user_id = member.id
+          OR (
+            invitations.subject_user_id IS NULL
+            AND lower(btrim(invitations.email)) = lower(btrim(member.email))
+          )
+        )
+        AND invitations.id IS DISTINCT FROM $2::uuid`,
+    [userId, except ?? null]
   )
 }
 
@@ -257,15 +348,22 @@ export async function endAcceptedInvitationsInTransaction(
  */
 export async function endMemberGrantsInTransaction(
   db: DbClient,
-  input: { userId: string; actor: DesktopUserRetirementActor; requestId: string | null }
+  input: {
+    userId: string
+    actor: MemberRemovalActor
+    requestId: string | null
+    /** Only then a member who acts can be told from an old administrator account by a kind. */
+    unifiedAccounts?: boolean
+  }
 ): Promise<void> {
   const { userId } = input
   const actor = auditActor(input.actor)
   const operationId = randomUUID()
   const subject = { kind: 'user', id: userId } as const
   const changes: ControlApiPermissionChange[] = []
-  // For the member's rows. The audit rows and events go through `db`.
-  const locks = removalLocks(db)
+  // For the member's rows. The audit rows and events go through `db`, and so does
+  // everything with unified accounts, where the caller answers a wait for a lock.
+  const locks = input.unifiedAccounts ? db : removalLocks(db)
 
   const memberships = await locks.query(
     `UPDATE team_members
@@ -343,16 +441,26 @@ export async function endMemberGrantsInTransaction(
     // One revoke row per recipe. As in setWorkflowGrants, `before` and `after`
     // are the recipe's full grantee sets, and the payload carries the operation
     // id of the permission events.
+    const kind = input.unifiedAccounts
+      ? {
+          names: ', admin_actor_namespace, admin_actor_generation',
+          values: ', $6::text, $7::bigint',
+          params: [
+            input.actor.kind,
+            input.actor.kind === 'canonical_admin' ? input.actor.generation : null,
+          ],
+        }
+      : { names: '', values: '', params: [] }
     await db.query(
       `INSERT INTO trigger_grants_audit (
          operator_user_id, target_user_id,
          recipe_namespace, recipe_name,
-         action, payload_json
+         action, payload_json${kind.names}
        )
-       SELECT $1::uuid, $2::uuid, recipe.namespace, recipe.name, 'revoke', recipe.payload::jsonb
+       SELECT $1::uuid, $2::uuid, recipe.namespace, recipe.name, 'revoke', recipe.payload::jsonb${kind.values}
          FROM unnest($3::text[], $4::text[], $5::text[]) AS recipe(namespace, name, payload)`,
       [
-        actor.operatorSub,
+        actor.id,
         userId,
         recipes.map(row => row.recipe_namespace),
         recipes.map(row => row.recipe_name),
@@ -363,6 +471,7 @@ export async function endMemberGrantsInTransaction(
             administrative_operation_id: operationId,
           })
         ),
+        ...kind.params,
       ]
     )
     for (const row of recipes) {
@@ -432,8 +541,7 @@ export async function endMemberGrantsInTransaction(
   await locks.query(`DELETE FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`, [userId])
 
   await appendControlApiPermissionEventsInTransaction(db, {
-    operatorSub: actor.operatorSub,
-    operatorKind: input.actor.kind,
+    ...actor.permissions,
     operationId,
     requestId: input.requestId,
     changes,

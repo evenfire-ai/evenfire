@@ -1,4 +1,9 @@
 import { type DbClient, pool } from '../../db.js'
+import { actingMember } from '../identity/adminActor.js'
+import {
+  lockUserIdByBindingKey,
+  lowercasesToAnotherMailbox,
+} from '../identity/canonicalConstraints.js'
 import {
   type OpenChannelAgentsInput,
   grantOpenChannelAgentsToNewUser,
@@ -120,13 +125,22 @@ export async function getInvitationRecordById(
   invitationId: string,
   options: { lock?: boolean } = {}
 ): Promise<InvitationRow | null> {
+  return (await invitationById<InvitationRow>(db, invitationId, '', options)) ?? null
+}
+
+async function invitationById<Row>(
+  db: Pick<DbClient, 'query'>,
+  invitationId: string,
+  moreColumns: string,
+  options: { lock?: boolean }
+): Promise<Row | undefined> {
   const normalizedInvitationId = invitationId.trim()
-  if (!normalizedInvitationId) return null
+  if (!normalizedInvitationId) return undefined
 
   const result = await db.query(
     `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
             i.accepted_user_id,
-            t.name AS team_name
+            t.name AS team_name${moreColumns}
        FROM invitations i
   LEFT JOIN teams t ON t.id = i.team_id
       WHERE i.id::text = $1
@@ -134,8 +148,98 @@ export async function getInvitationRecordById(
       ${options.lock ? 'FOR UPDATE OF i' : ''}`,
     [normalizedInvitationId]
   )
-  return (result.rows[0] as InvitationRow | undefined) || null
+  return result.rows[0] as Row | undefined
 }
+
+/**
+ * Whom a password reset is for, and the state of their account that it is for. The
+ * database raises the generations when the password, the address, the rights or the
+ * state of the account change, so a reset from before such a change can be told from
+ * one of now. Both are decimal text: a number loses digits above 2^53.
+ */
+export type PasswordResetSubject = {
+  userId: string
+  passwordGeneration: string
+  adminGeneration: string
+}
+
+/** Kept apart from the invitation, whose columns go to clients. */
+export type PasswordResetRecord = {
+  invitation: InvitationRow
+  /** Null for a reset that names nobody, as those of the old accounts. */
+  subject: PasswordResetSubject | null
+  /** The database has recorded unified accounts, or has lost its record. */
+  notRecordedAsLegacy: boolean
+}
+
+export async function getPasswordResetById(
+  db: Pick<DbClient, 'query'>,
+  invitationId: string,
+  options: { lock?: boolean } = {}
+): Promise<PasswordResetRecord | null> {
+  const row = await invitationById<
+    InvitationRow & {
+      subject_user_id?: string | null
+      subject_password_generation?: string | null
+      subject_admin_generation?: string | null
+      not_recorded_as_legacy?: boolean
+    }
+  >(
+    db,
+    invitationId,
+    `,
+            i.subject_user_id::text AS subject_user_id,
+            i.subject_password_generation::text AS subject_password_generation,
+            i.subject_admin_generation::text AS subject_admin_generation,
+            (SELECT mode FROM identity_authority) IS DISTINCT FROM 'legacy'
+              AS not_recorded_as_legacy`,
+    options
+  )
+  if (!row) return null
+  const {
+    subject_user_id: userId,
+    subject_password_generation: passwordGeneration,
+    subject_admin_generation: adminGeneration,
+    not_recorded_as_legacy: notRecordedAsLegacy = false,
+    ...invitation
+  } = row
+  // A constraint of the table keeps the three together.
+  const subject =
+    userId && passwordGeneration && adminGeneration
+      ? { userId, passwordGeneration, adminGeneration }
+      : null
+  return { invitation, subject, notRecordedAsLegacy }
+}
+
+/** What a reset for this account stores now, or null when it is not active. */
+export async function passwordResetSubjectOf(
+  db: Pick<DbClient, 'query'>,
+  userId: string,
+  options: { lock?: boolean } = {}
+): Promise<PasswordResetSubject | null> {
+  const result = await db.query(
+    `SELECT id::text AS "userId",
+            password_auth_generation::text AS "passwordGeneration",
+            admin_authority_generation::text AS "adminGeneration"
+       FROM users
+      WHERE id = $1
+        AND lifecycle_state = 'active'
+      ${options.lock ? 'FOR NO KEY UPDATE' : ''}`,
+    [userId]
+  )
+  return (result.rows[0] as PasswordResetSubject | undefined) ?? null
+}
+
+/** Whether the reset is still for this account in this state. */
+export const isPasswordResetFor = (
+  subject: PasswordResetSubject | null,
+  account: PasswordResetSubject | null
+): boolean =>
+  subject !== null &&
+  account !== null &&
+  subject.userId === account.userId &&
+  subject.passwordGeneration === account.passwordGeneration &&
+  subject.adminGeneration === account.adminGeneration
 
 export async function lockPasswordResetUser(
   db: Pick<DbClient, 'query'>,
@@ -171,6 +275,27 @@ export async function lockInvitationUserForPasswordSetup(
     [userId]
   )
   return (result.rows[0] as InvitationUserRow | undefined) ?? null
+}
+
+/**
+ * The account of an address, locked: the one with exactly this address, or else
+ * the one that the unique key of unified accounts gives it to.
+ */
+async function lockInvitationUserByEmail(
+  db: Pick<DbClient, 'query'>,
+  email: string
+): Promise<InvitationUserRow | null> {
+  const exact = await db.query(
+    `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
+       FROM users
+      WHERE email = $1
+      LIMIT 1
+      FOR NO KEY UPDATE`,
+    [email]
+  )
+  if (exact.rows[0]) return exact.rows[0] as InvitationUserRow
+  const userId = await lockUserIdByBindingKey(db, email)
+  return userId === undefined ? null : lockInvitationUserForPasswordSetup(db, userId)
 }
 
 /**
@@ -213,38 +338,28 @@ export async function ensureInvitationUser(
 ): Promise<InvitationUserRow> {
   const normalizedEmail = email.trim().toLowerCase()
   const normalizedInviteeName = String(inviteeName || '').trim() || null
-  const existing = await db.query(
-    `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
-       FROM users
-      WHERE email = $1
-      LIMIT 1
-      FOR NO KEY UPDATE`,
-    [normalizedEmail]
-  )
+  if (await lowercasesToAnotherMailbox(db, email)) {
+    throw new Error('Failed to resolve invitation user')
+  }
 
-  let user = (existing.rows[0] as InvitationUserRow | undefined) || null
+  // Before the insert, and not only after a conflict: the password trigger of
+  // `users` runs first, and would end a lock after failed sign-ins.
+  let user = await lockInvitationUserByEmail(db, normalizedEmail)
   let created = false
   if (!user) {
     const inserted = await db.query(
       `INSERT INTO users(email, name)
        VALUES($1, $2)
-       ON CONFLICT (email) DO NOTHING
+       ON CONFLICT DO NOTHING
        RETURNING id, email, name, picture, password_hash, lifecycle_state, lifecycle_version`,
       [normalizedEmail, normalizedInviteeName]
     )
     user = (inserted.rows[0] as InvitationUserRow | undefined) || null
     created = user !== null
-    if (!user) {
-      const racedExisting = await db.query(
-        `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
-           FROM users
-          WHERE email = $1
-          LIMIT 1
-          FOR NO KEY UPDATE`,
-        [normalizedEmail]
-      )
-      user = (racedExisting.rows[0] as InvitationUserRow | undefined) || null
-    }
+    // A parallel transaction created the account first. A conflict on another
+    // key of `users` ends here too, and one with the account of another mailbox:
+    // then nobody has the address.
+    if (!user) user = await lockInvitationUserByEmail(db, normalizedEmail)
   }
   if (!user) throw new Error('Failed to resolve invitation user')
 
@@ -258,7 +373,7 @@ export async function ensureInvitationUser(
     await grantOpenChannelAgentsToNewUser({
       db,
       userId: user.id,
-      operatorSub: user.id,
+      operatorSub: actingMember(user.id),
       openChannelAgents,
     })
   }
@@ -377,8 +492,9 @@ export function invitationResponse(
 
 export async function insertInvitationForTeams(
   db: Pick<DbClient, 'query'>,
-  input: InvitationForTeamsInput & { status: 'draft' | 'pending' }
+  input: InvitationForTeamsInput & { status: 'draft' | 'pending'; subject?: PasswordResetSubject }
 ): Promise<InvitationWithTeams> {
+  const { subject } = input
   const normalizedAssignments = normalizeInvitationTeamAssignments(input.teamAssignments)
   const primaryAssignment = normalizedAssignments[0] || null
   const fallbackRole =
@@ -388,8 +504,12 @@ export async function insertInvitationForTeams(
     purpose === 'password_reset' ? PASSWORD_RESET_INVITATION_TTL_HOURS : INVITATION_TTL_HOURS
   const invited = await db.query(
     `WITH inserted AS (
-       INSERT INTO invitations(team_id, invitee_name, email, role, token, status, purpose, expires_at)
-       VALUES($1, $2, $3, $4, gen_random_uuid()::text, $5, $6, NOW() + ($7::text || ' hours')::interval)
+       INSERT INTO invitations(team_id, invitee_name, email, role, token, status, purpose, expires_at${
+         subject ? ', subject_user_id, subject_password_generation, subject_admin_generation' : ''
+       })
+       VALUES($1, $2, $3, $4, gen_random_uuid()::text, $5, $6, NOW() + ($7::text || ' hours')::interval${
+         subject ? ', $8, $9, $10' : ''
+       })
        RETURNING id, team_id, invitee_name, email, role, token, status, purpose, created_at, expires_at, accepted_at, accepted_user_id
      )
      SELECT inserted.id,
@@ -415,6 +535,7 @@ export async function insertInvitationForTeams(
       input.status,
       purpose,
       String(ttlHours),
+      ...(subject ? [subject.userId, subject.passwordGeneration, subject.adminGeneration] : []),
     ]
   )
   const invitation = invited.rows[0] as InvitationRow

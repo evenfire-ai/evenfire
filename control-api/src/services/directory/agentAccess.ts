@@ -1,6 +1,7 @@
-import type { DbClient } from '../../db.js'
+import type { DbClient, DbTransactionClient } from '../../db.js'
 import { pool } from '../../db.js'
 import { bulkSetLinkedItems } from '../../shared/generics.js'
+import type { ActingAdmin } from '../identity/adminActor.js'
 import {
   type ControlApiPermissionSubject,
   appendControlApiPermissionEventsInTransaction,
@@ -8,7 +9,7 @@ import {
 
 async function appendAgentAccessChanges(
   db: DbClient,
-  operatorSub: string,
+  operatorSub: ActingAdmin,
   subject: ControlApiPermissionSubject,
   change: { added: string[]; removed: string[] }
 ): Promise<void> {
@@ -30,8 +31,9 @@ export { LinkedItemsPreconditionError as AgentGrantPreconditionError } from '../
 export async function setUserAgents(
   userId: string,
   agentNames: string[],
-  operatorSub: string,
-  expectedCurrentAgentNames?: string[]
+  operatorSub: ActingAdmin,
+  expectedCurrentAgentNames?: string[],
+  db?: DbTransactionClient
 ) {
   const result = await bulkSetLinkedItems(
     'user_agents',
@@ -39,8 +41,8 @@ export async function setUserAgents(
     userId,
     'agent_name',
     agentNames,
-    (db, change) => appendAgentAccessChanges(db, operatorSub, { kind: 'user', id: userId }, change),
-    { expectedItems: expectedCurrentAgentNames }
+    (tx, change) => appendAgentAccessChanges(tx, operatorSub, { kind: 'user', id: userId }, change),
+    { expectedItems: expectedCurrentAgentNames, db }
   )
   return { userId, agentNames: result.items }
 }
@@ -49,8 +51,17 @@ export async function setUserAgents(
  * Replace the full set of users authorized to invoke a given agent.
  * Inverse of setUserAgents — manages user_agents from the agent's perspective.
  * Used when creating or editing a Host CRD and selecting its authorized users.
+ *
+ * `within` is the caller's open transaction, and the list for which the caller has
+ * locked everybody whom the replacement changes. With another list it throws
+ * AgentGrantPreconditionError and writes nothing.
  */
-export async function setAgentUsers(agentName: string, userIds: string[], operatorSub: string) {
+export async function setAgentUsers(
+  agentName: string,
+  userIds: string[],
+  operatorSub: ActingAdmin,
+  within?: { db: DbTransactionClient; expectedUserIds: string[] }
+) {
   const result = await bulkSetLinkedItems(
     'user_agents',
     'agent_name',
@@ -75,9 +86,19 @@ export async function setAgentUsers(agentName: string, userIds: string[], operat
           })),
         ],
       })
-    }
+    },
+    { expectedItems: within?.expectedUserIds, db: within?.db }
   )
   return { agentName, userIds: result.items }
+}
+
+/** Everybody who holds the agent directly, retired people included. */
+export async function listAgentUserIds(agentName: string): Promise<string[]> {
+  const result = await pool.query(
+    `SELECT user_id::text AS id FROM user_agents WHERE agent_name = $1`,
+    [agentName]
+  )
+  return result.rows.map(row => (row as { id: string }).id)
 }
 
 export async function getUserAgents(userId: string, db: Pick<DbClient, 'query'> = pool) {
@@ -198,8 +219,9 @@ export async function listSubjectsWithoutAgent(
 export async function setTeamAgents(
   teamId: string,
   agentNames: string[],
-  operatorSub: string,
-  expectedCurrentAgentNames?: string[]
+  operatorSub: ActingAdmin,
+  expectedCurrentAgentNames?: string[],
+  db?: DbTransactionClient
 ) {
   const result = await bulkSetLinkedItems(
     'team_agents',
@@ -207,8 +229,8 @@ export async function setTeamAgents(
     teamId,
     'agent_name',
     agentNames,
-    (db, change) => appendAgentAccessChanges(db, operatorSub, { kind: 'team', id: teamId }, change),
-    { expectedItems: expectedCurrentAgentNames }
+    (tx, change) => appendAgentAccessChanges(tx, operatorSub, { kind: 'team', id: teamId }, change),
+    { expectedItems: expectedCurrentAgentNames, db }
   )
   return { teamId, agentNames: result.items }
 }
@@ -218,15 +240,20 @@ export async function setTeamAgents(
  * Inverse of setTeamAgents — manages team_agents from the agent's perspective.
  * Used when creating or editing a Host CRD and selecting its authorized teams.
  */
-export async function setAgentTeams(agentName: string, teamIds: string[], operatorSub: string) {
+export async function setAgentTeams(
+  agentName: string,
+  teamIds: string[],
+  operatorSub: ActingAdmin,
+  db?: DbTransactionClient
+) {
   const result = await bulkSetLinkedItems(
     'team_agents',
     'agent_name',
     agentName,
     'team_id',
     teamIds,
-    async (db, change) => {
-      await appendControlApiPermissionEventsInTransaction(db, {
+    async (tx, change) => {
+      await appendControlApiPermissionEventsInTransaction(tx, {
         operatorSub,
         changes: [
           ...change.added.map(teamId => ({
@@ -243,7 +270,8 @@ export async function setAgentTeams(agentName: string, teamIds: string[], operat
           })),
         ],
       })
-    }
+    },
+    { db }
   )
   return { agentName, teamIds: result.items }
 }

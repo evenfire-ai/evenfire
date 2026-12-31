@@ -1,7 +1,15 @@
 import { NextFunction, Request, Response } from 'express'
+import type { UiAuthedRequest } from '../../../middleware/controlUIAuth.js'
 import type { ExternalAuthedRequest } from '../../../middleware/externalSessionAuth.js'
 import { authenticateAdminSession } from '../../../services/adminSessionAuth.js'
+import {
+  actingAdmin,
+  actorFromRequest,
+  isSameAdmin,
+} from '../../../services/identity/adminActor.js'
+import { LegacyAdminAuthorityError } from '../../../services/identity/authorityMode.js'
 import type { WorkflowCaller } from '../../../services/workflows/types.js'
+import { getCallerAdmin } from '../../../services/workflows/workflowCallerService.js'
 import {
   type McpHostControlScope,
   verifyMcpHostControlJwt,
@@ -38,7 +46,33 @@ export async function requireAdminWorkflowCaller(
   const adminToken = getAdminUiToken(req)
   const adminClaims = await authenticateAdminSession(adminToken)
   if (!adminClaims) return unauthorized(res)
-  return { kind: 'admin-ui', userId: adminClaims.sub }
+  // Where the check before a write looks for the session, as on every other route.
+  const authed: UiAuthedRequest = req
+  authed.adminAuth = adminClaims
+  return {
+    kind: 'admin-ui',
+    userId: adminClaims.sub,
+    ...(adminClaims.proof
+      ? { actor: actorFromRequest(adminClaims), proof: adminClaims.proof }
+      : {}),
+  }
+}
+
+/**
+ * For a stream that outlives its request: whether the session that opened it
+ * still counts. Rejects when that cannot be decided.
+ */
+export async function isAdminWorkflowCallerCurrent(
+  req: Request,
+  caller: Extract<WorkflowCaller, { kind: 'admin-ui' }>
+): Promise<boolean> {
+  try {
+    const current = await authenticateAdminSession(getAdminUiToken(req))
+    return current !== null && isSameAdmin(actingAdmin(current), getCallerAdmin(caller))
+  } catch (error) {
+    if (error instanceof LegacyAdminAuthorityError) return false
+    throw error
+  }
 }
 
 /** Express middleware — keeps authorization out of business handlers for SAST. */

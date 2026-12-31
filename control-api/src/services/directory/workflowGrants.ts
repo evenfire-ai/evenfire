@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { type DbClient, pool, withTransaction } from '../../db.js'
+import { type DbTransactionClient, pool, withTransaction } from '../../db.js'
+import { type ActingAdmin, actingAdminId, adminKindColumns } from '../identity/adminActor.js'
 import { appendControlApiPermissionEventsInTransaction } from '../tracing/controlApiPermissionEvents.js'
 
 /**
@@ -67,6 +68,29 @@ export async function listWorkflowGrants(
   }))
 }
 
+/** Every user with a grant for this recipe, also one who cannot use it at the moment. */
+export async function listWorkflowGrantUserIds(
+  recipeNamespace: string,
+  recipeName: string
+): Promise<string[]> {
+  const result = await pool.query(
+    `SELECT user_id::text AS user_id
+       FROM user_workflow_triggers
+      WHERE recipe_namespace = $1 AND recipe_name = $2
+   ORDER BY user_id ASC`,
+    [recipeNamespace.trim(), recipeName.trim()]
+  )
+  return result.rows.map(row => (row as { user_id: string }).user_id)
+}
+
+/** Somebody else has changed the grants of the recipe. Nothing was written. */
+export class WorkflowGrantsChangedError extends Error {
+  constructor() {
+    super('workflow_grants_changed')
+    this.name = 'WorkflowGrantsChangedError'
+  }
+}
+
 /** The advisory lock name that serializes `setWorkflowGrants` for one recipe. */
 export function workflowUserGrantsLockKey(recipeNamespace: string, recipeName: string): string {
   return `workflow_user_grants:${recipeNamespace}:${recipeName}`
@@ -89,18 +113,29 @@ export function workflowUserGrantsLockKey(recipeNamespace: string, recipeName: s
  * Audit: emit one 'grant' row per added user and one 'revoke' row per removed
  * user, sharing payload_json so auditors can correlate back to the originating
  * PUT request. Deleted users are later anonymized by the audit FK.
+ *
+ * `within` is an open transaction in which the caller has locked everybody whom
+ * the change from `expectedUserIds` adds or removes. When the grants are other
+ * ones by now, this throws {@link WorkflowGrantsChangedError}. Only the rows that
+ * change are written then: a new row locks its user, and whoever keeps the grant is
+ * not locked yet. Without it every row is written again.
  */
 export async function setWorkflowGrants(
   recipeNamespace: string,
   recipeName: string,
   userIds: readonly string[],
-  operatorUserId: string
+  operatorUserId: ActingAdmin,
+  within?: { db: DbTransactionClient; expectedUserIds: string[] }
 ): Promise<SetWorkflowGrantsResult> {
   const ns = recipeNamespace.trim()
   const name = recipeName.trim()
+  const kind = adminKindColumns(operatorUserId, 6, {
+    namespace: 'admin_actor_namespace',
+    generation: 'admin_actor_generation',
+  })
   const after = [...userIds] // assumed already deduped + normalized by caller
 
-  return withTransaction(async db => {
+  const replace = async (db: DbTransactionClient): Promise<SetWorkflowGrantsResult> => {
     await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
       workflowUserGrantsLockKey(ns, name),
     ])
@@ -117,28 +152,41 @@ export async function setWorkflowGrants(
       [ns, name]
     )
     const before = beforeResult.rows.map(r => String((r as { user_id: string }).user_id))
-
-    await db.query(
-      `DELETE FROM user_workflow_triggers WHERE recipe_namespace = $1 AND recipe_name = $2`,
-      [ns, name]
-    )
-
-    if (after.length > 0) {
-      // No ON CONFLICT: the DELETE above leaves the (ns, name) partition empty
-      // for the duration of this transaction (the FOR UPDATE lock keeps
-      // concurrent writers out), so unique-constraint conflicts are impossible
-      // here. The caller is responsible for dedup.
-      await db.query(
-        `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name)
-         SELECT unnest($1::uuid[]), $2, $3`,
-        [after, ns, name]
-      )
+    if (within && before.join() !== within.expectedUserIds.join()) {
+      throw new WorkflowGrantsChangedError()
     }
 
     const beforeSet = new Set(before)
     const afterSet = new Set(after)
     const added = after.filter(uid => !beforeSet.has(uid))
     const removed = before.filter(uid => !afterSet.has(uid))
+
+    if (!within) {
+      await db.query(
+        `DELETE FROM user_workflow_triggers WHERE recipe_namespace = $1 AND recipe_name = $2`,
+        [ns, name]
+      )
+    } else if (removed.length > 0) {
+      await db.query(
+        `DELETE FROM user_workflow_triggers
+          WHERE recipe_namespace = $1 AND recipe_name = $2 AND user_id = ANY($3::uuid[])`,
+        [ns, name, removed]
+      )
+    }
+
+    const inserted = within ? added : after
+    if (inserted.length > 0) {
+      // No ON CONFLICT: none of these has a row in the (ns, name) partition any
+      // more for the duration of this transaction (the locks above keep
+      // concurrent writers out), so unique-constraint conflicts are impossible
+      // here. The caller is responsible for dedup.
+      await db.query(
+        `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name)
+         SELECT unnest($1::uuid[]), $2, $3`,
+        [inserted, ns, name]
+      )
+    }
+
     const operationId = added.length > 0 || removed.length > 0 ? randomUUID() : null
     const sharedPayload = JSON.stringify({
       before,
@@ -155,10 +203,10 @@ export async function setWorkflowGrants(
         `INSERT INTO trigger_grants_audit (
            operator_user_id, target_user_id,
            recipe_namespace, recipe_name,
-           action, payload_json
+           action, payload_json${kind.names}
          )
-         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'grant', $5::jsonb`,
-        [operatorUserId, added, ns, name, sharedPayload]
+         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'grant', $5::jsonb${kind.values}`,
+        [actingAdminId(operatorUserId), added, ns, name, sharedPayload, ...kind.params]
       )
       await appendControlApiPermissionEventsInTransaction(db, {
         operatorSub: operatorUserId,
@@ -178,10 +226,10 @@ export async function setWorkflowGrants(
         `INSERT INTO trigger_grants_audit (
            operator_user_id, target_user_id,
            recipe_namespace, recipe_name,
-           action, payload_json
+           action, payload_json${kind.names}
          )
-         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'revoke', $5::jsonb`,
-        [operatorUserId, removed, ns, name, sharedPayload]
+         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'revoke', $5::jsonb${kind.values}`,
+        [actingAdminId(operatorUserId), removed, ns, name, sharedPayload, ...kind.params]
       )
       await appendControlApiPermissionEventsInTransaction(db, {
         operatorSub: operatorUserId,
@@ -198,7 +246,8 @@ export async function setWorkflowGrants(
     }
 
     return { userIds: after, added, removed }
-  })
+  }
+  return within ? replace(within.db) : withTransaction(replace)
 }
 
 export async function listTeamWorkflowGrants(
@@ -224,17 +273,25 @@ export async function listTeamWorkflowGrants(
   }))
 }
 
+/**
+ * Replace the full set of teams of a recipe. `within` is an open transaction, in
+ * which only the rows that change are written: a new row locks its team, and a team
+ * that keeps the grant may be about to be deleted. Without it every row is written
+ * again.
+ */
 export async function setTeamWorkflowGrants(
   recipeNamespace: string,
   recipeName: string,
   teamIds: readonly string[],
-  actorUserId: string
+  actorUserId: ActingAdmin,
+  within?: DbTransactionClient
 ): Promise<SetTeamWorkflowGrantsResult> {
   const ns = recipeNamespace.trim()
   const name = recipeName.trim()
+  const kind = adminKindColumns(actorUserId, 6, { namespace: 'admin_actor_namespace' })
   const after = [...teamIds]
 
-  return withTransaction(async db => {
+  const replace = async (db: DbTransactionClient): Promise<SetTeamWorkflowGrantsResult> => {
     await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
       `workflow_team_grants:${ns}:${name}`,
     ])
@@ -249,23 +306,33 @@ export async function setTeamWorkflowGrants(
     )
     const before = beforeResult.rows.map(r => String((r as { team_id: string }).team_id))
 
-    await db.query(
-      `DELETE FROM team_workflow_triggers WHERE recipe_namespace = $1 AND recipe_name = $2`,
-      [ns, name]
-    )
-
-    if (after.length > 0) {
-      await db.query(
-        `INSERT INTO team_workflow_triggers (team_id, recipe_namespace, recipe_name)
-         SELECT unnest($1::uuid[]), $2, $3`,
-        [after, ns, name]
-      )
-    }
-
     const beforeSet = new Set(before)
     const afterSet = new Set(after)
     const added = after.filter(id => !beforeSet.has(id))
     const removed = before.filter(id => !afterSet.has(id))
+
+    if (!within) {
+      await db.query(
+        `DELETE FROM team_workflow_triggers WHERE recipe_namespace = $1 AND recipe_name = $2`,
+        [ns, name]
+      )
+    } else if (removed.length > 0) {
+      await db.query(
+        `DELETE FROM team_workflow_triggers
+          WHERE recipe_namespace = $1 AND recipe_name = $2 AND team_id = ANY($3::uuid[])`,
+        [ns, name, removed]
+      )
+    }
+
+    const inserted = within ? added : after
+    if (inserted.length > 0) {
+      await db.query(
+        `INSERT INTO team_workflow_triggers (team_id, recipe_namespace, recipe_name)
+         SELECT unnest($1::uuid[]), $2, $3`,
+        [inserted, ns, name]
+      )
+    }
+
     const operationId = added.length > 0 || removed.length > 0 ? randomUUID() : null
     const sharedPayload = JSON.stringify({
       before,
@@ -278,10 +345,10 @@ export async function setTeamWorkflowGrants(
         `INSERT INTO team_workflow_grants_audit (
            actor_user_id, target_team_id,
            recipe_namespace, recipe_name,
-           action, payload_json
+           action, payload_json${kind.names}
          )
-         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'grant', $5::jsonb`,
-        [actorUserId, added, ns, name, sharedPayload]
+         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'grant', $5::jsonb${kind.values}`,
+        [actingAdminId(actorUserId), added, ns, name, sharedPayload, ...kind.params]
       )
       await appendControlApiPermissionEventsInTransaction(db, {
         operatorSub: actorUserId,
@@ -301,10 +368,10 @@ export async function setTeamWorkflowGrants(
         `INSERT INTO team_workflow_grants_audit (
            actor_user_id, target_team_id,
            recipe_namespace, recipe_name,
-           action, payload_json
+           action, payload_json${kind.names}
          )
-         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'revoke', $5::jsonb`,
-        [actorUserId, removed, ns, name, sharedPayload]
+         SELECT $1::uuid, unnest($2::uuid[]), $3, $4, 'revoke', $5::jsonb${kind.values}`,
+        [actingAdminId(actorUserId), removed, ns, name, sharedPayload, ...kind.params]
       )
       await appendControlApiPermissionEventsInTransaction(db, {
         operatorSub: actorUserId,
@@ -321,5 +388,6 @@ export async function setTeamWorkflowGrants(
     }
 
     return { teamIds: after, added, removed }
-  })
+  }
+  return within ? replace(within) : withTransaction(replace)
 }

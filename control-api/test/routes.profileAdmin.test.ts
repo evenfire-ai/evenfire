@@ -53,8 +53,13 @@ const serviceErrors = vi.hoisted(() => ({
   },
 }))
 
-vi.mock('../src/services/directory/index.js', () => ({
+vi.mock('../src/services/directory/index.js', async () => ({
   ...svc,
+  invitationWithoutToken: (
+    await vi.importActual<typeof import('../src/services/directory/membership.js')>(
+      '../src/services/directory/membership.js'
+    )
+  ).invitationWithoutToken,
   AgentGrantPreconditionError: serviceErrors.AgentGrantPreconditionError,
   DesktopUserRetirementError: serviceErrors.DesktopUserRetirementError,
 }))
@@ -186,6 +191,24 @@ describe('routes/profileAdmin', () => {
     expect(usersByAgent.body.items).toHaveLength(1)
     const teamsByAgent = await request(app).get('/admin/agents/agent-a/teams').expect(200)
     expect(teamsByAgent.body.items).toHaveLength(1)
+  })
+
+  it.each([
+    { route: '/admin/invitations', create: 'createInvitationForTeams' },
+    { route: '/admin/teams/t1/invitations', create: 'createInvitation' },
+  ] as const)('answers $route without the token of the mail', async ({ route, create }) => {
+    svc.listUsers.mockResolvedValue([])
+    svc[create].mockResolvedValue({ id: 'inv1', token: 'fixture-token', teams: [{ id: 't1' }] })
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
+
+    const response = await request(app)
+      .post(route)
+      .send({ name: 'User Name', email: 'u@example.com', role: 'member' })
+      .expect(200)
+    expect(response.body).toEqual({ id: 'inv1', teams: [{ id: 't1' }] })
   })
 
   it('rejects Control UI member invitations when an active member already uses the email', async () => {

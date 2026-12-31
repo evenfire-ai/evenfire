@@ -6,6 +6,7 @@ import {
   addMemberToTeam,
   adminDeleteTeam,
   createTeam,
+  createTeamInTransaction,
   getTeamById,
   listAllPendingInvitationsAdmin,
   listAllTeams,
@@ -18,6 +19,8 @@ import {
   updateMemberRole,
 } from '../../services/directory/index.js'
 import { normalizeTeamRoleInput } from '../../services/directory/types.js'
+import { actingAdmin } from '../../services/identity/adminActor.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
 import {
   loadAdminActiveAgentNames,
   loadAdminActiveContextIds,
@@ -123,18 +126,20 @@ export function createAdminTeamsRouter(gateway: K8sGateway): Router {
     }
   })
 
-  router.post('/admin/teams', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/teams',
+    adminRoute('database', async (req, res) => {
       const name = String(req.body?.name || '').trim()
       if (!name) {
         res.status(400).json({ error: 'name is required' })
         return
       }
-      res.status(200).json(await createTeam(name))
-    } catch (error) {
-      next(error)
-    }
-  })
+      const team = await writeAsAdmin(req, db =>
+        db ? createTeamInTransaction(db, name) : createTeam(name)
+      )
+      res.status(200).json(team)
+    })
+  )
 
   registerAdminTeamInvitationRoutes(router)
 
@@ -158,44 +163,46 @@ export function createAdminTeamsRouter(gateway: K8sGateway): Router {
    * Audit history is retained, so teams referenced by workflow audit rows cannot be deleted
    * (409 team_has_audit_history).
    */
-  router.delete('/admin/teams/:teamId', async (req, res, next) => {
-    try {
-      const deleted = await adminDeleteTeam(req.params.teamId)
-      if ('error' in deleted) {
-        if (deleted.error === 'team_not_empty') {
-          res.status(409).json({ error: 'team_not_empty' })
+  router.delete(
+    '/admin/teams/:teamId',
+    adminRoute('database', async (req, res) => {
+      try {
+        const deleted = await writeAsAdmin(req, db => adminDeleteTeam(req.params.teamId, db))
+        if ('error' in deleted) {
+          if (deleted.error === 'team_not_empty') {
+            res.status(409).json({ error: 'team_not_empty' })
+            return
+          }
+          res.status(404).json({ error: 'not_found' })
           return
         }
-        res.status(404).json({ error: 'not_found' })
-        return
+        res.status(200).json({ deleted: true, id: deleted.id })
+      } catch (error) {
+        if (isTeamAuditHistoryForeignKeyError(error)) {
+          res.status(409).json({ error: 'team_has_audit_history' })
+          return
+        }
+        throw error
       }
-      res.status(200).json({ deleted: true, id: deleted.id })
-    } catch (error) {
-      if (isTeamAuditHistoryForeignKeyError(error)) {
-        res.status(409).json({ error: 'team_has_audit_history' })
-        return
-      }
-      next(error)
-    }
-  })
+    })
+  )
 
-  router.put('/admin/teams/:teamId/name', async (req, res, next) => {
-    try {
+  router.put(
+    '/admin/teams/:teamId/name',
+    adminRoute('database', async (req, res) => {
       const name = String(req.body?.name || '').trim()
       if (!name) {
         res.status(400).json({ error: 'name is required' })
         return
       }
-      const updated = await renameTeam(req.params.teamId, name)
+      const updated = await writeAsAdmin(req, db => renameTeam(req.params.teamId, name, db))
       if (!updated) {
         res.status(404).json({ error: 'not_found' })
         return
       }
       res.status(200).json(updated)
-    } catch (error) {
-      next(error)
-    }
-  })
+    })
+  )
 
   router.get('/admin/teams/:teamId/members', async (req, res, next) => {
     try {
@@ -205,67 +212,60 @@ export function createAdminTeamsRouter(gateway: K8sGateway): Router {
     }
   })
 
-  router.post('/admin/teams/:teamId/members', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/teams/:teamId/members',
+    adminRoute('database', async (req, res) => {
       const userId = String(req.body?.userId || '').trim()
       const role = normalizeTeamRoleInput(req.body?.role || 'member')
       if (!userId || !role) {
         res.status(400).json({ error: 'invalid payload' })
         return
       }
-      res
-        .status(200)
-        .json(
-          await addMemberToTeam(
-            req.params.teamId,
-            userId,
-            (req as UiAuthedRequest).adminAuth!.sub,
-            role
-          )
-        )
-    } catch (error) {
-      next(error)
-    }
-  })
+      const admin = actingAdmin((req as UiAuthedRequest).adminAuth!)
+      const membership = await writeAsAdmin(
+        req,
+        db => addMemberToTeam(req.params.teamId, userId, admin, role, db),
+        { population: false, userIds: [userId] }
+      )
+      res.status(200).json(membership)
+    })
+  )
 
-  router.patch('/admin/teams/:teamId/members/:userId/role', async (req, res, next) => {
-    try {
+  router.patch(
+    '/admin/teams/:teamId/members/:userId/role',
+    adminRoute('database', async (req, res) => {
       const role = normalizeTeamRoleInput(req.body?.role)
       if (!role) {
         res.status(400).json({ error: 'invalid role' })
         return
       }
-      res
-        .status(200)
-        .json(
-          await updateMemberRole(
-            req.params.teamId,
-            req.params.userId,
-            role,
-            (req as UiAuthedRequest).adminAuth!.sub
-          )
-        )
-    } catch (error) {
-      next(error)
-    }
-  })
-
-  router.delete('/admin/teams/:teamId/members/:userId', async (req, res, next) => {
-    try {
-      const deleted = await softDeleteMember(
-        req.params.teamId,
-        req.params.userId,
-        (req as UiAuthedRequest).adminAuth!.sub
+      const { teamId, userId } = req.params
+      const admin = actingAdmin((req as UiAuthedRequest).adminAuth!)
+      const membership = await writeAsAdmin(
+        req,
+        db => updateMemberRole(teamId, userId, role, admin, db),
+        { population: false, userIds: [userId] }
       )
+      res.status(200).json(membership)
+    })
+  )
+
+  router.delete(
+    '/admin/teams/:teamId/members/:userId',
+    adminRoute('database', async (req, res) => {
+      const { teamId, userId } = req.params
+      const admin = actingAdmin((req as UiAuthedRequest).adminAuth!)
+      const deleted = await writeAsAdmin(req, db => softDeleteMember(teamId, userId, admin, db), {
+        population: false,
+        userIds: [userId],
+      })
       if (!deleted) {
         res.status(404).json({ error: 'not_found' })
         return
       }
       res.status(200).json(deleted)
-    } catch (error) {
-      next(error)
-    }
-  })
+    })
+  )
 
   registerAdminTeamAccessRoutes(router, gateway)
 

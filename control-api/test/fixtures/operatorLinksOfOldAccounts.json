@@ -1,0 +1,425 @@
+{
+  "answers": {
+    "first setup": "done",
+    "first setup again": "done",
+    "another administrator for the same Desktop user": {
+      "code": "link_conflict",
+      "conflictIdentity": "desktop_user"
+    },
+    "another Desktop user for the same administrator": {
+      "code": "link_conflict",
+      "conflictIdentity": "control_admin"
+    },
+    "read the active link": {
+      "status": 200,
+      "body": {
+        "gfsOperatorLinkStatus": "active",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 1,
+        "rowVersion": 1,
+        "revocationReason": null
+      }
+    },
+    "revoke without a reason": {
+      "status": 400,
+      "body": {
+        "error": "invalid_input"
+      }
+    },
+    "revoke an old version": {
+      "status": 409,
+      "body": {
+        "error": "malformed_link"
+      }
+    },
+    "revoke": {
+      "status": 200,
+      "body": {
+        "revoked": true,
+        "gfsOperatorLinkStatus": "revoked",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 1,
+        "rowVersion": 2
+      }
+    },
+    "revoke again": {
+      "status": 200,
+      "body": {
+        "revoked": false,
+        "gfsOperatorLinkStatus": "revoked",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 1,
+        "rowVersion": 2
+      }
+    },
+    "read the revoked link": {
+      "status": 200,
+      "body": {
+        "gfsOperatorLinkStatus": "revoked",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 1,
+        "rowVersion": 2,
+        "revocationReason": "fixture"
+      }
+    },
+    "link the same pair again": {
+      "code": "link_conflict",
+      "conflictIdentity": null
+    },
+    "reactivate without a version": {
+      "status": 400,
+      "body": {
+        "error": "invalid_input"
+      }
+    },
+    "reactivate an old version": {
+      "status": 409,
+      "body": {
+        "error": "link_conflict"
+      }
+    },
+    "reactivate": {
+      "status": 200,
+      "body": {
+        "reactivated": true,
+        "gfsOperatorLinkStatus": "active",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 2,
+        "rowVersion": 1
+      }
+    },
+    "reactivate again": {
+      "status": 200,
+      "body": {
+        "reactivated": true,
+        "gfsOperatorLinkStatus": "active",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 2,
+        "rowVersion": 1
+      }
+    },
+    "read the successor": {
+      "status": 200,
+      "body": {
+        "gfsOperatorLinkStatus": "active",
+        "controlAdminId": "11111111-0000-4000-8000-000000000001",
+        "desktopUserId": "11111111-0000-4000-8000-000000000004",
+        "generation": 2,
+        "rowVersion": 1,
+        "revocationReason": null
+      }
+    },
+    "read the id of a member": {
+      "status": 200,
+      "body": {
+        "gfsOperatorLinkStatus": "revoked",
+        "controlAdminId": "11111111-0000-4000-8000-000000000007",
+        "desktopUserId": null,
+        "generation": null,
+        "rowVersion": null,
+        "revocationReason": null
+      }
+    },
+    "revoke with the id of a member": {
+      "status": 404,
+      "body": {
+        "error": "not_found"
+      }
+    },
+    "reactivate with the id of a member": {
+      "status": 200,
+      "body": {
+        "reactivated": false,
+        "gfsOperatorLinkStatus": "revoked",
+        "controlAdminId": "11111111-0000-4000-8000-000000000007",
+        "desktopUserId": null,
+        "generation": null,
+        "rowVersion": null
+      }
+    },
+    "remove the administrator": {
+      "status": 200,
+      "body": {
+        "deleted": true
+      }
+    },
+    "link the second pair": "done",
+    "remove the Desktop user": {
+      "status": 200,
+      "body": {
+        "deleted": true,
+        "id": "11111111-0000-4000-8000-000000000005"
+      }
+    },
+    "link the third pair": "done",
+    "a team manager removes the Desktop user": "done"
+  },
+  "rows": [
+    {
+      "id": "dbdbdbdb-0000-4000-8000-000000000001",
+      "state": "revoked",
+      "source": "initial_setup",
+      "user_id": "11111111-0000-4000-8000-000000000004",
+      "created_at": "TIME",
+      "created_by": "11111111-0000-4000-8000-000000000001",
+      "generation": 1,
+      "lineage_id": "dbdbdbdb-0000-4000-8000-000000000002",
+      "revoked_at": "TIME",
+      "row_version": 2,
+      "revoked_by_id": "11111111-0000-4000-8000-000000000002",
+      "predecessor_id": null,
+      "revoked_by_type": "control_admin",
+      "control_admin_id": "11111111-0000-4000-8000-000000000001",
+      "revocation_reason": "fixture",
+      "canonical_admin_user_id": null,
+      "revoked_by_desktop_user_id": null,
+      "revoked_by_control_admin_id": "11111111-0000-4000-8000-000000000002",
+      "created_by_canonical_admin_user_id": null,
+      "revoked_by_canonical_admin_user_id": null
+    },
+    {
+      "id": "dbdbdbdb-0000-4000-8000-000000000003",
+      "state": "revoked",
+      "source": "initial_setup",
+      "user_id": "11111111-0000-4000-8000-000000000004",
+      "created_at": "TIME",
+      "created_by": "11111111-0000-4000-8000-000000000001",
+      "generation": 2,
+      "lineage_id": "dbdbdbdb-0000-4000-8000-000000000002",
+      "revoked_at": "TIME",
+      "row_version": 2,
+      "revoked_by_id": "11111111-0000-4000-8000-000000000002",
+      "predecessor_id": "dbdbdbdb-0000-4000-8000-000000000001",
+      "revoked_by_type": "control_admin",
+      "control_admin_id": "11111111-0000-4000-8000-000000000001",
+      "revocation_reason": "control_admin_retired",
+      "canonical_admin_user_id": null,
+      "revoked_by_desktop_user_id": null,
+      "revoked_by_control_admin_id": "11111111-0000-4000-8000-000000000002",
+      "created_by_canonical_admin_user_id": null,
+      "revoked_by_canonical_admin_user_id": null
+    },
+    {
+      "id": "dbdbdbdb-0000-4000-8000-000000000005",
+      "state": "revoked",
+      "source": "initial_setup",
+      "user_id": "11111111-0000-4000-8000-000000000005",
+      "created_at": "TIME",
+      "created_by": "11111111-0000-4000-8000-000000000001",
+      "generation": 1,
+      "lineage_id": "dbdbdbdb-0000-4000-8000-000000000006",
+      "revoked_at": "TIME",
+      "row_version": 2,
+      "revoked_by_id": "11111111-0000-4000-8000-000000000003",
+      "predecessor_id": null,
+      "revoked_by_type": "control_admin",
+      "control_admin_id": "11111111-0000-4000-8000-000000000002",
+      "revocation_reason": "fixture",
+      "canonical_admin_user_id": null,
+      "revoked_by_desktop_user_id": null,
+      "revoked_by_control_admin_id": "11111111-0000-4000-8000-000000000003",
+      "created_by_canonical_admin_user_id": null,
+      "revoked_by_canonical_admin_user_id": null
+    },
+    {
+      "id": "dbdbdbdb-0000-4000-8000-000000000008",
+      "state": "revoked",
+      "source": "initial_setup",
+      "user_id": "11111111-0000-4000-8000-000000000006",
+      "created_at": "TIME",
+      "created_by": "11111111-0000-4000-8000-000000000001",
+      "generation": 1,
+      "lineage_id": "dbdbdbdb-0000-4000-8000-000000000009",
+      "revoked_at": "TIME",
+      "row_version": 2,
+      "revoked_by_id": null,
+      "predecessor_id": null,
+      "revoked_by_type": "platform_user",
+      "control_admin_id": "11111111-0000-4000-8000-000000000003",
+      "revocation_reason": "fixture",
+      "canonical_admin_user_id": null,
+      "revoked_by_desktop_user_id": "11111111-0000-4000-8000-000000000007",
+      "revoked_by_control_admin_id": null,
+      "created_by_canonical_admin_user_id": null,
+      "revoked_by_canonical_admin_user_id": null
+    }
+  ],
+  "events": [
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000001:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000001",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000004:11111111-0000-4000-8000-000000000001",
+      "request_id": "fixture-setup",
+      "payload_metadata": {
+        "status": "linked",
+        "detail_ref": "event:link.created;desktop_user_id:11111111-0000-4000-8000-000000000004;control_admin_id:11111111-0000-4000-8000-000000000001;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000002;generation:1",
+        "reason_code": "permission_granted",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "1e0c2b683e0fb36980d996297de4174a15d5a5c6afd70a28d278d83cd2d72459"
+    },
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000003:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000002",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000004:11111111-0000-4000-8000-000000000001",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "unlinked",
+        "detail_ref": "event:link.revoked;desktop_user_id:11111111-0000-4000-8000-000000000004;control_admin_id:11111111-0000-4000-8000-000000000001;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000002;generation:1;reason:fixture",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "590dd4bff705206510f9b235ad27f618a63bdbf888a1474e7940ac8af42a7379"
+    },
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000004:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000001",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000004:11111111-0000-4000-8000-000000000001",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "linked",
+        "detail_ref": "event:link.reactivated;desktop_user_id:11111111-0000-4000-8000-000000000004;control_admin_id:11111111-0000-4000-8000-000000000001;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000002;generation:2;predecessor_id:dbdbdbdb-0000-4000-8000-000000000001;reason:fixture",
+        "reason_code": "permission_granted",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "39a8700d18219bb9b2ae641bf068bc16f8c7d1428f55e97da97b060d56e058e8"
+    },
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000005:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000002",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000004:11111111-0000-4000-8000-000000000001",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "unlinked",
+        "detail_ref": "event:link.revoked;desktop_user_id:11111111-0000-4000-8000-000000000004;control_admin_id:11111111-0000-4000-8000-000000000001;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000002;generation:2;predecessor_id:dbdbdbdb-0000-4000-8000-000000000001;actor_type:control_admin;actor_control_admin_id:11111111-0000-4000-8000-000000000002;reason:control_admin_retired",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "3419b9f0f88f0be53ff9aaff820a3783850f1259a7fce96cdf309ed8a4c13eaa"
+    },
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000005:1",
+      "operator_sub": "11111111-0000-4000-8000-000000000002",
+      "operator_identity_namespace": null,
+      "target_ref": "control_admin:11111111-0000-4000-8000-000000000001",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "retired",
+        "detail_ref": "event:parent.retired;desktop_user_id:11111111-0000-4000-8000-000000000004;control_admin_id:11111111-0000-4000-8000-000000000001;source:initial_setup;actor_type:control_admin;actor_control_admin_id:11111111-0000-4000-8000-000000000002;reason:control_admin_retired",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_control_admin",
+        "target_principal_ref": "operator:",
+        "target_principal_kind": "operator"
+      },
+      "payload_sha256": "f20e979f5bcc884f5c98ac2c2943866853aefd079c905046fa9f9c47fa980105"
+    },
+    {
+      "source_event_id": "control_admin_deletion_audit:dbdbdbdb-0000-4000-8000-000000000004",
+      "operator_sub": "11111111-0000-4000-8000-000000000002",
+      "operator_identity_namespace": null,
+      "target_ref": "control_admin:11111111-0000-4000-8000-000000000001",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "revoked",
+        "reason_code": "control_admin_access_revoked",
+        "target_label": "fixture-11111111-0000-4000-8000-000000000001",
+        "resource_class": "control_admin_access"
+      },
+      "payload_sha256": "304021e0760264d974a5db377138fd4992b17d909de83ea5307687dcab442da8"
+    },
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000006:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000001",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000005:11111111-0000-4000-8000-000000000002",
+      "request_id": null,
+      "payload_metadata": {
+        "status": "linked",
+        "detail_ref": "event:link.created;desktop_user_id:11111111-0000-4000-8000-000000000005;control_admin_id:11111111-0000-4000-8000-000000000002;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000006;generation:1",
+        "reason_code": "permission_granted",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "660ba8e80d7c5cf8d5de909a673bac03cefdbd9f7e3e3438c0d8fb45c5533dac"
+    },
+    {
+      "source_event_id": "control-api:permission:dbdbdbdb-0000-4000-8000-000000000007:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000003",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000005:11111111-0000-4000-8000-000000000002",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "unlinked",
+        "detail_ref": "event:link.revoked;desktop_user_id:11111111-0000-4000-8000-000000000005;control_admin_id:11111111-0000-4000-8000-000000000002;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000006;generation:1;actor_type:control_admin;actor_control_admin_id:11111111-0000-4000-8000-000000000003;reason:fixture",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "019bc1447a834a01852cea30d7df7feecf021fc122c5990a6a6f2f82f9fd97db"
+    },
+    {
+      "source_event_id": "control-api:permission:dbdbdbdb-0000-4000-8000-000000000007:1",
+      "operator_sub": "11111111-0000-4000-8000-000000000003",
+      "operator_identity_namespace": null,
+      "target_ref": "desktop_user:11111111-0000-4000-8000-000000000005",
+      "request_id": "11111111-0000-4000-8000-000000000008",
+      "payload_metadata": {
+        "status": "retired",
+        "detail_ref": "event:parent.retired;desktop_user_id:11111111-0000-4000-8000-000000000005;control_admin_id:11111111-0000-4000-8000-000000000002;source:initial_setup;actor_type:control_admin;actor_control_admin_id:11111111-0000-4000-8000-000000000003;reason:fixture",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_desktop_user"
+      },
+      "payload_sha256": "991e412a1b74129e93b34352c1c1e827ed8e3f40222d1b14ab7b2690609e490a"
+    },
+    {
+      "source_event_id": "control-api:permission:aaaaaaaa-0000-4000-8000-000000000008:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000001",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000006:11111111-0000-4000-8000-000000000003",
+      "request_id": null,
+      "payload_metadata": {
+        "status": "linked",
+        "detail_ref": "event:link.created;desktop_user_id:11111111-0000-4000-8000-000000000006;control_admin_id:11111111-0000-4000-8000-000000000003;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000009;generation:1",
+        "reason_code": "permission_granted",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "4f54b094dbb0c60f8a778380c9a9811fbfb39c043e9499bc70daf78ac9993cf3"
+    },
+    {
+      "source_event_id": "control-api:permission:dbdbdbdb-0000-4000-8000-000000000010:0",
+      "operator_sub": "11111111-0000-4000-8000-000000000007",
+      "operator_identity_namespace": null,
+      "target_ref": "gfs_desktop_operator_link:11111111-0000-4000-8000-000000000006:11111111-0000-4000-8000-000000000003",
+      "request_id": null,
+      "payload_metadata": {
+        "status": "unlinked",
+        "detail_ref": "event:link.revoked;desktop_user_id:11111111-0000-4000-8000-000000000006;control_admin_id:11111111-0000-4000-8000-000000000003;source:initial_setup;lineage_id:dbdbdbdb-0000-4000-8000-000000000009;generation:1;actor_type:platform_user;actor_desktop_user_id:11111111-0000-4000-8000-000000000007;reason:fixture",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_link"
+      },
+      "payload_sha256": "28b33e890c65f062f706075dbfdd0482a6ddf325ff5f6ad43ed85f72c74bd0ce"
+    },
+    {
+      "source_event_id": "control-api:permission:dbdbdbdb-0000-4000-8000-000000000010:1",
+      "operator_sub": "11111111-0000-4000-8000-000000000007",
+      "operator_identity_namespace": null,
+      "target_ref": "desktop_user:11111111-0000-4000-8000-000000000006",
+      "request_id": null,
+      "payload_metadata": {
+        "status": "retired",
+        "detail_ref": "event:parent.retired;desktop_user_id:11111111-0000-4000-8000-000000000006;control_admin_id:11111111-0000-4000-8000-000000000003;source:initial_setup;actor_type:platform_user;actor_desktop_user_id:11111111-0000-4000-8000-000000000007;reason:fixture",
+        "reason_code": "permission_revokeed",
+        "resource_class": "gfs_desktop_operator_desktop_user"
+      },
+      "payload_sha256": "e67eef8ede84b0040cb957e1e6a2dcb4ba5f6aedd4568b2750e8747ed8354927"
+    }
+  ]
+}

@@ -16,6 +16,10 @@ import {
   withOpenChannelAgents,
 } from '../directory/newUserChannelGrants.js'
 import type { TeamRole } from '../directory/types.js'
+import { invitedAddressAtSignIn } from '../identity/accountBinding.js'
+import { actingMember } from '../identity/adminActor.js'
+import { currentAuthority } from '../identity/currentAuthority.js'
+import { adminSignInClosed } from '../identity/memberAdministrator.js'
 import {
   type ExternalSessionContract,
   issueExternalUserSession,
@@ -27,6 +31,7 @@ import {
   type OidcResolvedAccount,
   resolveOidcAccount,
 } from './oidcAccountResolution.js'
+import { type OidcAdminSignInResult, endOidcAdminSignIn } from './oidcAdminSignIn.js'
 import { mintDesktopSignInCode } from './oidcDesktopSignInCode.js'
 
 export type OidcMemberSignInResult =
@@ -51,9 +56,9 @@ export type OidcMemberSignInResult =
   | OidcRefusal
 
 /**
- * What the sign-in ends with: a session in the given format, or a one-use
- * Desktop code bound to the Desktop's PKCE challenge, which redeem exchanges
- * for a session.
+ * What the sign-in of a member ends with: a session in the given format, or a
+ * one-use Desktop code bound to the Desktop's PKCE challenge, which redeem
+ * exchanges for a session.
  */
 type OidcMemberSignInCompletion =
   | Readonly<{
@@ -63,13 +68,23 @@ type OidcMemberSignInCompletion =
     }>
   | Readonly<{ kind: 'desktop_code'; codeChallenge: string }>
 
-type OidcMemberSignInInput = Readonly<{
+/** The session of Control UI, for a member who is an administrator. */
+type OidcAdminSignInCompletion = Readonly<{ kind: 'admin_session' }>
+
+type OidcSignInInput<Completion> = Readonly<{
   gateway: NewUserChannelGrantsGateway
   proof: VerifiedOidcIdentityProof
   provider: OidcProviderConfiguration
   policy: OidcMemberSignInPolicy
-  completion: OidcMemberSignInCompletion
+  completion: Completion
 }>
+
+type OidcMemberSignInInput = OidcSignInInput<OidcMemberSignInCompletion>
+type OidcAdminSignInInput = OidcSignInInput<OidcAdminSignInCompletion>
+
+const isForControlUi = (
+  input: OidcMemberSignInInput | OidcAdminSignInInput
+): input is OidcAdminSignInInput => input.completion.kind === 'admin_session'
 
 export type MemberTransaction = <T>(work: (db: DbTransactionClient) => Promise<T>) => Promise<T>
 
@@ -112,10 +127,8 @@ const INVITATION_SAVEPOINT = 'oidc_member_invitation'
  * sign-in reaches is OIDC-linked, and no path reads that role back today:
  * login never heals an OIDC-linked account from accepted invitations, and an
  * admin's password setup resend (createPasswordSetupInvitationForUser)
- * refuses one. The rollback keeps that true should an account ever lose its
- * link: both paths would then put that role on its membership (the heal
- * directly, the resend through the link acceptance of the invitation it
- * copies), and an inviter could demote an admin.
+ * refuses one and copies no role. The rollback keeps that true should an
+ * account ever lose its link, because login would then heal it.
  *
  * The decision uses what the insert did, so a row that a concurrent
  * transaction committed first also leaves the invitation pending. An error
@@ -165,6 +178,7 @@ async function applyPendingInvitations(
   db: DbTransactionClient,
   account: OidcResolvedAccount
 ): Promise<InvitationRow[]> {
+  const toThisAccount = await invitedAddressAtSignIn('lower(i.email) = lower($1)', 'i.email', '$1')
   const pending = await db.query(
     `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose,
             i.created_at, i.expires_at, i.accepted_at, i.accepted_user_id,
@@ -172,7 +186,7 @@ async function applyPendingInvitations(
             (extract(epoch FROM i.created_at) * 1000000)::bigint::text AS created_at_us
        FROM invitations i
   LEFT JOIN teams t ON t.id = i.team_id
-      WHERE lower(i.email) = lower($1)
+      WHERE ${toThisAccount}
         AND i.status = 'pending'
         AND i.purpose = 'member_invitation'
         AND i.expires_at > now()
@@ -253,11 +267,15 @@ async function latestInvitedTeam(
   return undefined
 }
 
-async function signInResolvedMember(
+/**
+ * What every sign-in does to the account, whatever it ends with: finds or creates
+ * it, applies its pending invitations and gives a new one its agents.
+ */
+async function prepareMember(
   db: DbTransactionClient,
-  input: OidcMemberSignInInput,
+  input: OidcMemberSignInInput | OidcAdminSignInInput,
   openChannelAgents: OpenChannelAgentsInput
-): Promise<OidcMemberSignInResult> {
+) {
   const context = input.proof.signInContext
   const resolution = await resolveOidcAccount(db, {
     proof: input.proof,
@@ -301,10 +319,38 @@ async function signInResolvedMember(
     await grantOpenChannelAgentsToNewUser({
       db,
       userId: account.userId,
-      operatorSub: account.userId,
+      operatorSub: actingMember(account.userId),
       openChannelAgents,
     })
   }
+  return { status: 'prepared' as const, account, before, applied }
+}
+
+/**
+ * The authority comes first and is read in this transaction. A command that
+ * changes it locks the table before (see assertProtectedAdmin), so it waits until
+ * the sign-in has ended.
+ */
+async function signInResolvedAdministrator(
+  db: DbTransactionClient,
+  input: OidcAdminSignInInput,
+  openChannelAgents: OpenChannelAgentsInput
+): Promise<OidcAdminSignInResult> {
+  const reason = adminSignInClosed(await currentAuthority(db))
+  if (reason) return { status: 'closed', reason }
+  const prepared = await prepareMember(db, input, openChannelAgents)
+  if (prepared.status === 'refused') return prepared
+  return endOidcAdminSignIn(db, input.proof, prepared.account, prepared.applied.length)
+}
+
+async function signInResolvedMember(
+  db: DbTransactionClient,
+  input: OidcMemberSignInInput,
+  openChannelAgents: OpenChannelAgentsInput
+): Promise<OidcMemberSignInResult> {
+  const prepared = await prepareMember(db, input, openChannelAgents)
+  if (prepared.status === 'refused') return prepared
+  const { account, before, applied } = prepared
   const kept = before?.team_id
     ? await currentMembershipIn(db, account.userId, before.team_id)
     : undefined
@@ -369,11 +415,13 @@ async function signInResolvedMember(
  * Signs a verified OIDC identity in as a member, in one transaction: account
  * resolution (resolveOidcAccount), pending invitations for the account's
  * stored email, the team, then the completion: a session, or a one-use Desktop
- * code. A refusal issues no session, mints no code and writes nothing except
- * the connection record. The one exception is an invitation withdrawn while
- * the sign-in waited on it (OidcInvitationWithdrawnError): its transaction
- * rolls back whole, so the connection record is undone too, and the answer is
- * `no_account`. It is never retried.
+ * code. For Control UI the same happens to the account, and the completion is an
+ * administrator session or none (endOidcAdminSignIn). A refusal issues no
+ * session, mints no code and writes nothing except the connection record. The
+ * one exception is an invitation withdrawn while the sign-in waited on it
+ * (OidcInvitationWithdrawnError): its transaction rolls back whole, so the
+ * connection record is undone too, and the answer is `no_account`. It is never
+ * retried.
  *
  * A unique-key conflict means a parallel sign-in committed the same link or
  * account first. PostgreSQL has aborted that transaction, so the whole sign-in
@@ -386,21 +434,35 @@ async function signInResolvedMember(
  * inside each of those two runs, so it reuses the agents already read.
  */
 export async function signInOidcMember(
+  input: OidcAdminSignInInput,
+  deps?: Readonly<{ transaction?: MemberTransaction }>
+): Promise<OidcAdminSignInResult>
+export async function signInOidcMember(
   input: OidcMemberSignInInput,
+  deps?: Readonly<{ transaction?: MemberTransaction }>
+): Promise<OidcMemberSignInResult>
+export async function signInOidcMember(
+  input: OidcMemberSignInInput | OidcAdminSignInInput,
   deps: Readonly<{ transaction?: MemberTransaction }> = {}
-): Promise<OidcMemberSignInResult> {
+): Promise<OidcMemberSignInResult | OidcAdminSignInResult> {
   const transaction: MemberTransaction =
     deps.transaction ??
     (<T>(work: (db: DbTransactionClient) => Promise<T>) => withTransaction(work))
   const attempt = async (
     openChannelAgents: OpenChannelAgentsInput
-  ): Promise<OidcMemberSignInResult> => {
+  ): Promise<OidcMemberSignInResult | OidcAdminSignInResult> => {
     try {
-      return await transaction(db => signInResolvedMember(db, input, openChannelAgents))
+      return await transaction<OidcMemberSignInResult | OidcAdminSignInResult>(db =>
+        isForControlUi(input)
+          ? signInResolvedAdministrator(db, input, openChannelAgents)
+          : signInResolvedMember(db, input, openChannelAgents)
+      )
     } catch (error) {
       // The invitation that was creating the account no longer qualifies, and
       // the transaction has rolled back. That is the refusal the unlocked read
-      // would have given, not a failure; a rerun would refuse the same way.
+      // would have given, not a failure. From the link, a rerun would refuse
+      // the same way. A plain sign-in's rerun might find an older qualifying
+      // invitation; the refusal stands, and the person signs in again.
       if (error instanceof OidcInvitationWithdrawnError) return WITHDRAWN_INVITATION
       throw error
     }

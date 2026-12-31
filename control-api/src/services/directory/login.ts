@@ -1,5 +1,6 @@
 import { type DbTransactionClient, withTransaction } from '../../db.js'
 import { verifyMemberPassword } from '../auth/passwordCredentialVerification.js'
+import { belongsToAccount, hasOldAccounts, usesBindingKey } from '../identity/accountBinding.js'
 import type { TeamRole } from './types.js'
 
 type MembershipRow = {
@@ -8,6 +9,12 @@ type MembershipRow = {
   team_name: string | null
 }
 
+/**
+ * The team that somebody starts in: first the one of the latest invitation that they
+ * accepted. It only orders the teams that they are in already. While old accounts
+ * administer, an accepted invitation to the address counts for the order as well,
+ * whoever accepted it.
+ */
 export async function findFirstActiveMembership(
   db: {
     query: (
@@ -17,6 +24,7 @@ export async function findFirstActiveMembership(
   },
   userId: string
 ) {
+  const toTheirAddress = (await hasOldAccounts()) ? 'OR LOWER(i.email) = LOWER(u.email)' : ''
   return db.query(
     `SELECT tm.team_id, tm.role, t.name AS team_name
        FROM team_members tm
@@ -29,7 +37,7 @@ export async function findFirstActiveMembership(
            JOIN users u ON u.id = tm.user_id
           WHERE (i.team_id = tm.team_id OR it.team_id = tm.team_id)
             AND i.status = 'accepted'
-            AND (i.accepted_user_id = tm.user_id OR LOWER(i.email) = LOWER(u.email))
+            AND (i.accepted_user_id = tm.user_id ${toTheirAddress})
        ) accepted_invitation ON TRUE
       WHERE tm.user_id = $1
         AND tm.status = 'active'
@@ -45,7 +53,8 @@ export async function findFirstActiveMembership(
 
 /**
  * Restores missing memberships of an account from the invitations that it
- * accepted itself with its current address.
+ * accepted itself with its current address. `byBindingKey` compares the two
+ * addresses as unified accounts do, without their capitals and outer spaces.
  */
 async function healAcceptedInvitationMemberships(
   db: {
@@ -55,8 +64,12 @@ async function healAcceptedInvitationMemberships(
     ) => Promise<{ rows: unknown[]; rowCount: number | null }>
   },
   userId: string,
-  email: string
+  email: string,
+  byBindingKey: boolean
 ) {
+  const toThisMember = byBindingKey
+    ? belongsToAccount('i.email', '$2')
+    : 'LOWER(i.email) = LOWER($2)'
   await db.query(
     `INSERT INTO team_members(team_id, user_id, role, status)
        SELECT assignment.team_id, $1, assignment.role, 'active'
@@ -68,7 +81,7 @@ async function healAcceptedInvitationMemberships(
                  i.created_at
             FROM invitations i
        LEFT JOIN invitation_teams it ON it.invitation_id = i.id
-        WHERE LOWER(i.email) = LOWER($2)
+        WHERE ${toThisMember}
           AND COALESCE(it.team_id, i.team_id) IS NOT NULL
           AND i.status = 'accepted'
           AND i.accepted_user_id = $1
@@ -97,9 +110,9 @@ function teamlessMemberMembership(): MembershipRow {
  * them, just as OIDC sign-in itself never heals. So login does not heal it, and
  * an admin's password setup resend (createPasswordSetupInvitationForUser)
  * refuses it. An unlinked account is healed from the invitations that it
- * accepted itself. (The default-team order in findFirstActiveMembership also
- * reads the accepted invitations to the address of any account, read-only, to
- * rank memberships the account already has.)
+ * accepted itself. (The default-team order in findFirstActiveMembership reads
+ * them for a linked account as well, read-only, to rank memberships the account
+ * already has.)
  */
 export async function hasOidcLink(
   db: Pick<DbTransactionClient, 'query'>,
@@ -118,7 +131,7 @@ async function healAcceptedInvitationsUnlessOidcLinked(
   email: string
 ): Promise<void> {
   if (await hasOidcLink(db, userId)) return
-  await healAcceptedInvitationMemberships(db, userId, email)
+  await healAcceptedInvitationMemberships(db, userId, email, await usesBindingKey(email, db))
 }
 
 async function currentMemberMembership(

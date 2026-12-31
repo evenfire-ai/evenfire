@@ -10,7 +10,7 @@
  */
 import type { Pool } from 'pg'
 import { PROVIDER_CATALOG_AUTO_ENABLE_DEFAULT } from '@clerum/llm-providers'
-import { type DbClient, pool, withTransaction } from '../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import { acquireCatalogSyncLock } from './llmCatalogSyncLock.js'
 import { type ModelsDevMappedProviderId, PROVIDER_KEY_MAP } from './modelsDevClient.js'
 
@@ -31,8 +31,8 @@ export interface ProviderCatalogPolicy {
 }
 
 /**
- * The toggle could not take the catalog-sync lock before the statement
- * timeout: a sync run is holding it. Nothing was written; retrying is safe.
+ * The toggle could not take the catalog-sync lock in time: a sync run is
+ * holding it. Nothing was written; retrying is safe.
  */
 export class CatalogPolicyLockTimeoutError extends Error {
   constructor() {
@@ -130,6 +130,12 @@ async function acquireCatalogSyncLockOrTimeout(db: DbClient): Promise<void> {
   }
 }
 
+type ProviderAutoEnableChange = {
+  policy: ProviderCatalogPolicy
+  previousAutoEnable: boolean
+  previousOverridden: boolean
+}
+
 /**
  * Persist the operator's override for one provider, or with `null` reset it to
  * the code default, and return the new entry plus the entry it replaced. The
@@ -142,34 +148,46 @@ export async function setProviderAutoEnable(
   autoEnable: boolean | null,
   actor: string,
   txPool: Pool = pool
-): Promise<{
-  policy: ProviderCatalogPolicy
-  previousAutoEnable: boolean
-  previousOverridden: boolean
-}> {
-  return withTransaction(async db => {
-    await acquireCatalogSyncLockOrTimeout(db)
-    const before = await db.query(
-      `SELECT provider, auto_enable, updated_at, updated_by
+): Promise<ProviderAutoEnableChange> {
+  return withTransaction(
+    db => setProviderAutoEnableInTransaction(db, provider, autoEnable, actor),
+    txPool
+  )
+}
+
+/**
+ * setProviderAutoEnable in the transaction of the caller. The wait for the
+ * catalog-sync lock ends at the lower of the two limits that the transaction
+ * has: `statement_timeout`, or the `lock_timeout` that comes with the locks of
+ * an administrator (see lockPrincipals).
+ */
+export async function setProviderAutoEnableInTransaction(
+  db: DbTransactionClient,
+  provider: CatalogPolicyProviderId,
+  autoEnable: boolean | null,
+  actor: string
+): Promise<ProviderAutoEnableChange> {
+  await acquireCatalogSyncLockOrTimeout(db)
+  const before = await db.query(
+    `SELECT provider, auto_enable, updated_at, updated_by
            FROM llm_provider_catalog_settings
           WHERE provider = $1`,
-      [provider]
-    )
-    const previous = toPolicy(provider, before.rows[0] as CatalogSettingsRow | undefined)
-    const result = await db.query(
-      `INSERT INTO llm_provider_catalog_settings (provider, auto_enable, updated_at, updated_by)
+    [provider]
+  )
+  const previous = toPolicy(provider, before.rows[0] as CatalogSettingsRow | undefined)
+  const result = await db.query(
+    `INSERT INTO llm_provider_catalog_settings (provider, auto_enable, updated_at, updated_by)
          VALUES ($1, $2, NOW(), $3)
          ON CONFLICT (provider) DO UPDATE
            SET auto_enable = EXCLUDED.auto_enable,
                updated_at = EXCLUDED.updated_at,
                updated_by = EXCLUDED.updated_by
          RETURNING provider, auto_enable, updated_at, updated_by`,
-      [provider, autoEnable, actor]
-    )
-    return {
-      policy: toPolicy(provider, result.rows[0] as CatalogSettingsRow),
-      previousAutoEnable: previous.auto_enable,
-      previousOverridden: previous.overridden,
-    }
-  }, txPool)
+    [provider, autoEnable, actor]
+  )
+  return {
+    policy: toPolicy(provider, result.rows[0] as CatalogSettingsRow),
+    previousAutoEnable: previous.auto_enable,
+    previousOverridden: previous.overridden,
+  }
 }

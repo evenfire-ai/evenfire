@@ -1,3 +1,4 @@
+import type { CanonicalAdminProof } from '../services/identity/adminProof.js'
 import {
   type McpServerOAuthReader,
   type McpServerOAuthSubject,
@@ -66,6 +67,11 @@ export type BuildAuthorizeUrlInput =
       subjectKind?: 'recipe'
       recipeNamespace: string
       recipeName: string
+      /**
+       * `service` only: the proof of the administrator's session, if it has one.
+       * Signed into the state, because the callback has no session to ask.
+       */
+      adminProof?: CanonicalAdminProof
     })
   | (BuildAuthorizeUrlCommonInput & {
       subjectKind: 'mcp'
@@ -162,6 +168,7 @@ export async function buildAuthorizeUrl(
     oauthClientId: input.oauthClientId,
     grantKind: input.grantKind,
     background: input.background ?? false,
+    ...(input.adminProof ? { adminProof: input.adminProof } : {}),
   })
 }
 

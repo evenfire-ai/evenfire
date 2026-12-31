@@ -229,6 +229,9 @@ export class HccAdministrativeOutcomeBindingResolver implements AdministrativeOp
         sourceAuditRef: null,
         identityIssuer: intent.identityIssuer,
         operatorUserId: intent.operatorUserId,
+        ...(intent.operatorIdentityNamespace
+          ? { operatorIdentityNamespace: intent.operatorIdentityNamespace }
+          : {}),
         resourceAud: intent.resourceAud,
         effectiveScopes: intent.effectiveScopes,
         tokenExchangeId: intent.tokenExchangeId,

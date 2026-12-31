@@ -77,6 +77,16 @@
  * refuses a replace or delete against an object that moved in the gap (`mutateOwned`).
  * A namespace that changed hands is recorded (`ownership_changed`) and left alone; one that
  * merely vanished is created, since the mint has already revoked whatever key it held.
+ *
+ * A key belongs to the CONNECTION it was made with. An installation can disconnect and
+ * connect again, and is another deployment at the registry then, often of another
+ * organization. The earlier key goes on working until the registry ends it, and never
+ * opens the private images of the new organization. So each copy names its deployment, and
+ * one of our own that names another is replaced in place like a broken one. One that names
+ * none is from a release that did not write it, and only gets the name when its key is of
+ * this connection (`isOfConnection`): an update makes no new key. Disconnecting replaces
+ * and deletes nothing: without a connection a pass ends before it reads a Secret, and what
+ * is installed goes on pulling with the earlier key.
  */
 import { createHash } from 'node:crypto'
 import { config } from '../config.js'
@@ -88,19 +98,26 @@ import {
   registryHostFromUrl,
 } from '../routes/admin/registryImagePullSecret.js'
 import type { SecretPreconditions, SecretUpsertRequest } from '../types.js'
-import { mintOrgPullCredential, resolvePublishScope } from './registryClient.js'
-import { isRegistryAuthActive } from './registryConnectionDb.js'
+import {
+  mintOrgPullCredential,
+  organizationOfPullKey,
+  resolvePublishScope,
+} from './registryClient.js'
+import {
+  type RegistryConnectionRow,
+  getRegistryConnection,
+  isRegistryAuthActive,
+} from './registryConnectionDb.js'
+import { invalidateRegistryIdentityCaches } from './registryIdentityCache.js'
 
 const logger = rootLogger.child({ module: 'registry-pull-secret' })
 
 /**
- * Audit trail for minting + writing a registry credential, matching the `[AUDIT]` shape
+ * Audit trail for minting + writing a registry credential, matching the `registry-audit` shape
  * the admin registry routes emit. NEVER include the key or the dockerconfigjson payload.
  */
 function auditPullSecret(action: string, details: Record<string, unknown>): void {
-  console.log(
-    `[AUDIT] ${JSON.stringify({ timestamp: new Date().toISOString(), action, ...details })}`
-  )
+  logger.info({ action, ...details }, 'registry-audit')
 }
 
 const MANAGED_BY_LABEL = 'clerum.io/managed-by'
@@ -108,13 +125,17 @@ const MANAGED_BY_VALUE = 'control-api'
 const DOCKERCONFIG_KEY = '.dockerconfigjson'
 const DOCKERCONFIG_TYPE = 'kubernetes.io/dockerconfigjson'
 const FINGERPRINT_ANNOTATION = 'clerum.io/pull-key-fingerprint'
+/** The deployment id of the connection that the key was made with. It is no secret. */
+const DEPLOYMENT_ANNOTATION = 'clerum.io/pull-key-deployment-id'
+/** How far the clocks of the cluster and of the database may be apart. */
+const CLOCK_DIFFERENCE_MS = 5 * 60_000
 
 /**
  * This service is a PLATFORM writer, not a user-facing route: it stamps
- * `clerum.io/`-prefixed metadata (the ownership label and the key fingerprint) that
+ * `clerum.io/`-prefixed metadata (the ownership label, the key fingerprint and its deployment) that
  * `secretConstraints` deliberately blocks by default, so a caller cannot forge platform
  * ownership through `/admin/secrets` or the recipe-secret routes. Every write here declares
- * the exact pull-secret capability — dropping it makes the real writer reject the fingerprint,
+ * the exact pull-secret capability — dropping it makes the real writer reject both annotations,
  * and `MockGateway` (which bypasses `SecretService`) will NOT catch it; see
  * test/services.pullSecretConstraints.test.ts.
  */
@@ -234,7 +255,10 @@ interface SecretView extends SecretIdentity {
   labels: Record<string, string>
   annotations: Record<string, string>
   type: string | undefined
+  data: Record<string, string>
   dockerconfig: string | undefined
+  /** By the clock of the cluster. A write to the Secret does not change it. */
+  createdAt: Date | undefined
 }
 
 function readSecret(raw: unknown): SecretView {
@@ -244,6 +268,7 @@ function readSecret(raw: unknown): SecretView {
       annotations?: Record<string, string>
       uid?: string
       resourceVersion?: string
+      creationTimestamp?: Date
     }
     type?: string
     data?: Record<string, string>
@@ -254,7 +279,9 @@ function readSecret(raw: unknown): SecretView {
     uid: s.metadata?.uid,
     resourceVersion: s.metadata?.resourceVersion,
     type: s.type,
+    data: s.data ?? {},
     dockerconfig: s.data?.[DOCKERCONFIG_KEY],
+    createdAt: s.metadata?.creationTimestamp,
   }
 }
 
@@ -264,7 +291,10 @@ function buildSecretReq(targetNs: string, cred: MintedCredential): SecretUpsertR
     namespace: targetNs,
     type: DOCKERCONFIG_TYPE,
     labels: { [MANAGED_BY_LABEL]: MANAGED_BY_VALUE },
-    annotations: { [FINGERPRINT_ANNOTATION]: cred.fingerprint },
+    annotations: {
+      [FINGERPRINT_ANNOTATION]: cred.fingerprint,
+      [DEPLOYMENT_ANNOTATION]: cred.deploymentId,
+    },
     data: { [DOCKERCONFIG_KEY]: cred.dockerconfigjson },
   }
 }
@@ -273,6 +303,7 @@ interface MintedCredential {
   dockerconfigjson: string
   /** Short digest of the key, so copies in different namespaces can be compared. */
   fingerprint: string
+  deploymentId: string
 }
 
 /**
@@ -280,11 +311,16 @@ interface MintedCredential {
  * rotate-on-call, so a second mint revokes the first and would strand any namespace
  * already written with it.
  */
-async function mintCredential(orgName: string, host: string): Promise<MintedCredential> {
+async function mintCredential(
+  orgName: string,
+  host: string,
+  deploymentId: string
+): Promise<MintedCredential> {
   const { key } = await mintOrgPullCredential(orgName)
   return {
     dockerconfigjson: buildDockerconfigjson(host, key),
     fingerprint: createHash('sha256').update(key).digest('hex').slice(0, 12),
+    deploymentId,
   }
 }
 
@@ -485,11 +521,20 @@ export async function ensureRegistryPullSecret(
  * object it meant. `foreign` and `absent` carry none: nothing is ever mutated on a foreign
  * target, and an absent one is created (a create is its own compare-and-swap — it 409s if
  * the name is taken, which `writeCredential` already handles).
+ *
+ * `earlier` is a copy whose key was made with another connection. A `valid` one that is
+ * not `isNamed` was written before copies named their connection.
  */
 type TargetState =
   | { kind: 'foreign'; unusable: string | null }
-  | { kind: 'valid'; fingerprint: string; observed: SecretIdentity }
+  | {
+      kind: 'valid'
+      fingerprint: string
+      isNamed: boolean
+      observed: SecretView
+    }
   | { kind: 'absent' }
+  | { kind: 'earlier'; observed: SecretIdentity }
   | { kind: 'broken'; wrongType: boolean; observed: SecretIdentity }
 
 /**
@@ -515,7 +560,7 @@ function foreignUsabilityProblem(current: SecretView, host: string): string | nu
   return null
 }
 
-function classify(current: SecretView | null, host: string): TargetState {
+function classify(current: SecretView | null, host: string, deploymentId: string): TargetState {
   if (!current) return { kind: 'absent' }
   // INVARIANT 1: never write a Secret we do not own — even a broken one. Adopting it would
   // seize an external operator's credential; repairing it in place would rotate the org
@@ -536,7 +581,71 @@ function classify(current: SecretView | null, host: string): TargetState {
   if (wrongType || !dockerconfigMatchesHost(current.dockerconfig, host) || !fingerprint) {
     return { kind: 'broken', wrongType, observed }
   }
-  return { kind: 'valid', fingerprint, observed }
+  const madeWith = current.annotations[DEPLOYMENT_ANNOTATION]
+  if (madeWith && madeWith !== deploymentId) return { kind: 'earlier', observed }
+  return { kind: 'valid', fingerprint, isNamed: Boolean(madeWith), observed: current }
+}
+
+/** What the copies are compared with. */
+type Connection = Pick<RegistryConnectionRow, 'deploymentId' | 'createdAt'> & { orgName: string }
+
+/**
+ * Whether the key in a copy of ours that names no connection was made with this one.
+ *
+ * A key can only be made after its connection, so a copy that is younger holds a key of
+ * this connection. An older one mostly holds a key of another connection, but earlier
+ * releases also wrote a new key into a copy that was there. The same doubt remains when
+ * the two times are close, because they are of two clocks. Then the Registry is asked for
+ * the organization of the key. When it does not answer, the pass ends and changes nothing.
+ */
+async function isOfConnection(
+  copy: SecretView,
+  { createdAt, orgName }: Connection,
+  host: string
+): Promise<boolean> {
+  const age = Number(copy.createdAt) - createdAt.getTime()
+  if (age > CLOCK_DIFFERENCE_MS) return true
+  const key = keyIn(copy, host)
+  return key !== undefined && (await organizationOfPullKey(key)) === orgName
+}
+
+/** The key in a copy that `buildDockerconfigjson` has written. */
+function keyIn(copy: SecretView, host: string): string | undefined {
+  const text = Buffer.from(copy.dockerconfig ?? '', 'base64').toString('utf8')
+  const { auths } = JSON.parse(text) as { auths: Record<string, { password?: string }> }
+  return auths[host]?.password
+}
+
+/**
+ * Writes into a copy for which connection its key was made. Everything else in it stays,
+ * so the write names the version that was read. When the copy has changed since, it is
+ * left alone: the next pass looks at it again.
+ */
+async function nameConnection(
+  gateway: K8sGateway,
+  ns: string,
+  copy: SecretView,
+  deploymentId: string
+): Promise<void> {
+  const { uid, resourceVersion, type, labels, data } = copy
+  const named: SecretUpsertRequest = {
+    name: EVENFIRE_REGISTRY_PULL_SECRET_NAME,
+    namespace: ns,
+    type,
+    labels,
+    annotations: { ...copy.annotations, [DEPLOYMENT_ANNOTATION]: deploymentId },
+    data,
+  }
+  try {
+    await gateway.updateSecret(named, { uid, resourceVersion }, PLATFORM_WRITE)
+  } catch (err) {
+    const status = k8sStatus(err)
+    if (status !== 404 && status !== 409) throw err
+    logger.info(
+      { namespace: ns },
+      'registry pull secret has changed since it was read; the next pass notes its connection'
+    )
+  }
 }
 
 /**
@@ -770,7 +879,8 @@ async function ensureInner(gateway: K8sGateway, targets: string[]): Promise<Ensu
       400
     )
   }
-  if (!(await isRegistryAuthActive())) {
+  const connection = (await isRegistryAuthActive()) ? await getRegistryConnection() : null
+  if (!connection) {
     throw new PullSecretProvisionError(
       'registry connection is not active; complete the registry connect flow before installing a private plugin',
       'registry_not_connected',
@@ -779,8 +889,9 @@ async function ensureInner(gateway: K8sGateway, targets: string[]): Promise<Ensu
   }
   // A cold-started control-api can cache a null org from before the registry bound this
   // client. Force one refresh before failing, mirroring the self-service key routes.
-  let { orgName } = await resolvePublishScope()
-  if (!orgName) ({ orgName } = await resolvePublishScope({ force: true }))
+  let scope = await resolvePublishScope({ withClient: true })
+  if (!scope.orgName) scope = await resolvePublishScope({ withClient: true, force: true })
+  const { orgName, clientId } = scope
   if (!orgName) {
     throw new PullSecretProvisionError(
       'registry has not bound this deployment to an organization yet; cannot mint an image-pull credential',
@@ -789,10 +900,23 @@ async function ensureInner(gateway: K8sGateway, targets: string[]): Promise<Ensu
     )
   }
 
+  // The connection, the organization and the token are kept for different times. When
+  // another replica has connected again, the new connection can meet the organization of
+  // the earlier one here. A key of that one would then name the new connection, and no
+  // later pass would replace it.
+  if (clientId !== connection.clientId) {
+    invalidateRegistryIdentityCaches()
+    throw new PullSecretProvisionError(
+      'the connection to the registry has changed; try again',
+      'registry_connection_changed',
+      409
+    )
+  }
+
   // Everything from here — read, classify, mint, write — must be serialized across
   // replicas, not just within this process (see withPullSecretLock).
   return withPullSecretLock(orgName, () =>
-    ensureLocked(gateway, targets, host, orgName as string, pass)
+    ensureLocked(gateway, targets, host, { ...connection, orgName }, pass)
   )
 }
 
@@ -854,17 +978,21 @@ async function ensureLocked(
   gateway: K8sGateway,
   targets: string[],
   host: string,
-  orgName: string,
+  connection: Connection,
   // `pass.missing` is always empty on this path: a namespace with nothing in it is one we
   // PROVISION, not one we report as missing. It rides along so both passes return the same
   // shape.
   pass: EnsurePass
 ): Promise<EnsurePass> {
   const { results: out, unusable, blocked } = pass
+  const { deploymentId, orgName } = connection
   // ── Read + classify every target BEFORE minting anything ──────────────────
   const states = new Map<string, TargetState>()
   for (const ns of targets) {
-    states.set(ns, classify(await readCurrent(gateway, ns), host))
+    const state = classify(await readCurrent(gateway, ns), host, deploymentId)
+    const isKnown = state.kind !== 'valid' || state.isNamed
+    const isGood = isKnown || (await isOfConnection(state.observed, connection, host))
+    states.set(ns, isGood ? state : { kind: 'earlier', observed: state.observed })
   }
 
   // ── Foreign targets: hands off, but not a free pass ───────────────────────
@@ -895,18 +1023,31 @@ async function ensureLocked(
   }
   if (ours.length === 0) return pass
 
+  const earlier = ours.filter(ns => states.get(ns)!.kind === 'earlier')
+  if (earlier.length > 0) {
+    logger.warn(
+      { event: 'registry_pull_secret_of_earlier_connection', namespaces: earlier },
+      'registry pull secret is not of the current connection to the registry; it has to be replaced'
+    )
+  }
+
   // A mint is needed when any namespace we own lacks a usable credential, OR when the
   // copies have diverged — divergence means an earlier pass wrote some namespaces and
   // failed on others, and we cannot recover the live key from a fingerprint.
-  const valid = ours.filter(ns => states.get(ns)!.kind === 'valid')
-  const fingerprints = new Set(
-    valid.map(ns => (states.get(ns) as { fingerprint: string }).fingerprint)
-  )
-  const diverged = fingerprints.size > 1
+  const valid = ours.map(ns => states.get(ns)!).filter(state => state.kind === 'valid')
+  const diverged = new Set(valid.map(({ fingerprint }) => fingerprint)).size > 1
   const needsMint = valid.length !== ours.length || diverged
 
+  /** For the copies that stay. A new one names its connection from the start. */
+  const keep = async (ns: string) => {
+    const state = states.get(ns)!
+    if (state.kind === 'valid' && !state.isNamed) {
+      await nameConnection(gateway, ns, state.observed, deploymentId)
+    }
+    out.set(ns, 'exists-ours')
+  }
   if (!needsMint) {
-    for (const ns of ours) out.set(ns, 'exists-ours')
+    for (const ns of ours) await keep(ns)
     return pass
   }
 
@@ -946,7 +1087,7 @@ async function ensureLocked(
     // so report them honestly. Leaving them out would fall through the wrapper's
     // `?? 'skipped'` and claim provisioning was never our job.
     for (const ns of ours) {
-      if (!blocked.has(ns)) out.set(ns, 'exists-ours')
+      if (!blocked.has(ns)) await keep(ns)
     }
     logger.warn(
       { external: blocking, unfillable },
@@ -1006,7 +1147,7 @@ async function ensureLocked(
   // ── Mint ONCE, then fan the same credential out to every namespace we own ──
   // Namespaces that were already valid are rewritten too: the mint just revoked the key
   // they were holding.
-  const cred = await mintCredential(orgName, host)
+  const cred = await mintCredential(orgName, host, deploymentId)
   for (const ns of writable) {
     const state = states.get(ns)!
     const outcome = await writeCredential(gateway, ns, state, cred, recreate.has(ns), {

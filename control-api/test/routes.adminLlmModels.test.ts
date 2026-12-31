@@ -39,6 +39,9 @@ vi.mock('../src/services/adminAuthService.js', () => ({
   isAdminTokenRevoked: (...args: unknown[]) => mockIsAdminTokenRevoked(...args),
 }))
 
+type SyncOptions = Parameters<
+  typeof import('../src/services/llmCatalogSync.js').syncDiscoveredModels
+>[0]
 const mockSyncDiscoveredModels = vi.fn()
 const mockGetLastCatalogSyncRun = vi.fn()
 
@@ -46,7 +49,11 @@ vi.mock('../src/services/llmCatalogSync.js', async importOriginal => ({
   CatalogPublishAfterCommitError: (
     await importOriginal<typeof import('../src/services/llmCatalogSync.js')>()
   ).CatalogPublishAfterCommitError,
-  syncDiscoveredModels: (...args: unknown[]) => mockSyncDiscoveredModels(...args),
+  syncDiscoveredModels: async (opts: SyncOptions, ...rest: unknown[]) => {
+    // Like the service: it writes in the transaction that it is handed.
+    await opts.admin?.write(async () => {})
+    return mockSyncDiscoveredModels(opts, ...rest)
+  },
   getLastCatalogSyncRun: (...args: unknown[]) => mockGetLastCatalogSyncRun(...args),
 }))
 

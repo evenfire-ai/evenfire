@@ -1,4 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import type { EffectStarter } from '../services/identity/adminEffect.js'
+import type { CanonicalAdminProof } from '../services/identity/adminProof.js'
+import { parseStoredAdminProof } from '../services/identity/storedAdminProof.js'
 
 /**
  * State binding for an OAuth callback. The state value carried in the
@@ -33,7 +36,8 @@ interface OAuthStateCommonClaims {
    * context-identity mcp-server, bootstrapped by `userId` for the Context named
    * by the mcp claims' `contextId`).
    * `service` — admin "connect for the recipe" flow (Path B). `userId` is the
-   * initiating admin, recorded for audit only and NOT written to the grant.
+   * initiating admin, recorded for audit only and NOT written to the grant. Whether
+   * they may finish the flow is asked with the recipe claims' `adminProof`.
    */
   grantKind: 'user' | 'service'
   /** True when the user opted into background (offline) use of this grant. */
@@ -52,6 +56,12 @@ export interface OAuthRecipeStateClaims extends OAuthStateCommonClaims {
   subjectKind?: undefined
   recipeNamespace: string
   recipeName: string
+  /**
+   * `service` only: the proof from the session of an administrator who is a member
+   * account. It is a claim, which the callback checks before it stores the grant.
+   * Absent for an old account, whose state stays as it was.
+   */
+  adminProof?: CanonicalAdminProof
 }
 
 /** OAuth McpServer subject (U5) — additive, `subjectKind:'mcp'`. */
@@ -108,6 +118,8 @@ export type SignStateInput =
       oauthClientId: string
       grantKind: 'user' | 'service'
       background: boolean
+      /** `service` only: the proof of the administrator's session, if it has one. */
+      adminProof?: CanonicalAdminProof
     }
   | {
       /** OAuth McpServer subject (U5). */
@@ -152,7 +164,8 @@ export function signOAuthState(secret: string, input: SignStateInput): string {
   } else {
     // FROZEN recipe subject — this object literal (field set + order) MUST stay
     // byte-for-byte identical to the pre-U5 shape. No `subjectKind`, no mcp
-    // fields. The golden test in oauth.state.test.ts pins this.
+    // fields. The golden test in oauth.state.test.ts pins this. Only the proof of
+    // an administrator who is a member account comes after it.
     claims = {
       recipeNamespace: input.recipeNamespace,
       recipeName: input.recipeName,
@@ -162,11 +175,23 @@ export function signOAuthState(secret: string, input: SignStateInput): string {
       background: input.background,
       expiresAt,
       nonce,
+      ...(input.adminProof ? { adminProof: input.adminProof } : {}),
     }
   }
   const payload = encodePayload(claims)
   const signature = computeSignature(secret, payload)
   return `${STATE_VERSION}.${payload}.${signature}`
+}
+
+/**
+ * Who started the flow, for the check before the callback stores its grant. A
+ * `user` grant is always the consent of a member for themselves. A `service` grant
+ * is started by an administrator, and one without a proof is an old account.
+ */
+export function starterOfOAuthState(claims: OAuthStateClaims): EffectStarter {
+  if (claims.grantKind === 'user') return 'member'
+  const proof = claims.subjectKind === undefined ? claims.adminProof : undefined
+  return proof ?? 'old_account'
 }
 
 export type VerifyOAuthStateResult =
@@ -282,6 +307,17 @@ function decodePayload(payload: string): OAuthStateClaims {
     nonce: obj.nonce,
   }
 
+  // Only the administrator who connects a recipe has a proof. Anywhere else it
+  // contradicts the rest of the state, and an unreadable one must not pass for none.
+  let adminProof: CanonicalAdminProof | undefined
+  if (obj.adminProof !== undefined) {
+    const proof = parseStoredAdminProof(obj.adminProof)
+    if (proof === 'unreadable' || obj.grantKind !== 'service' || obj.subjectKind !== undefined) {
+      throw new Error('decodePayload: malformed administrator proof')
+    }
+    adminProof = proof
+  }
+
   // mcp subject — requires a well-formed mcpServerName. Fail closed otherwise.
   if (obj.subjectKind === 'mcp') {
     if (typeof obj.mcpServerName !== 'string' || obj.mcpServerName.length === 0) {
@@ -314,7 +350,12 @@ function decodePayload(payload: string): OAuthStateClaims {
     if (typeof obj.recipeNamespace !== 'string' || typeof obj.recipeName !== 'string') {
       throw new Error('decodePayload: malformed recipe claims')
     }
-    return { recipeNamespace: obj.recipeNamespace, recipeName: obj.recipeName, ...common }
+    return {
+      recipeNamespace: obj.recipeNamespace,
+      recipeName: obj.recipeName,
+      ...common,
+      ...(adminProof ? { adminProof } : {}),
+    }
   }
 
   // Any other `subjectKind` value is an unknown subject — fail closed rather

@@ -1,4 +1,4 @@
-import { type DbClient, pool, withTransaction } from '../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import { excludeMember, workspaceExclusionScope } from './externalChannelExclusionService.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
 import {
@@ -12,6 +12,7 @@ import {
   type ExternalChannelMediumAdapter,
   externalChannelMediumAdapterFor,
 } from './externalChannelMediumAdapters.js'
+import type { ActingAdmin } from './identity/adminActor.js'
 
 /**
  * Ending one external channel identity by its id, for the identities no active
@@ -189,11 +190,12 @@ export async function listEndedIdentities(userId: string): Promise<EndedExternal
 export async function disableIdentityByIdForUser(
   params: { userId: string; identityId: string } & (
     | { reason: 'user_unlink' }
-    | { reason: 'admin_removal'; removedBy: string }
-  )
+    | { reason: 'admin_removal'; removedBy: ActingAdmin }
+  ),
+  db?: DbTransactionClient
 ): Promise<boolean> {
   const { userId, identityId } = params
-  const read = await pool.query(
+  const read = await (db ?? pool).query(
     `SELECT medium,
             provider_scope_id AS "providerScopeId",
             provider_account_id AS "providerAccountId"
@@ -207,15 +209,18 @@ export async function disableIdentityByIdForUser(
   if (!adapter) throw new Error(`unsupported_external_channel_medium: ${medium}`)
 
   if (params.reason === 'admin_removal') {
-    const result = await excludeMember({
-      userId,
-      scope: workspaceExclusionScope(adapter.medium, key.providerScopeId),
-      createdBy: params.removedBy,
-      isStillLinked: db => isRemovableIdentity(db, { adapter, key, userId, identityId }),
-    })
+    const result = await excludeMember(
+      {
+        userId,
+        scope: workspaceExclusionScope(adapter.medium, key.providerScopeId),
+        createdBy: params.removedBy,
+        isStillLinked: db => isRemovableIdentity(db, { adapter, key, userId, identityId }),
+      },
+      db
+    )
     return result.kind === 'excluded'
   }
-  return withTransaction(async db => {
+  const unlink = async (db: DbTransactionClient) => {
     await lockExternalChannelIdentityKey(db, adapter.medium, key)
     await selectIdentitiesOfKeyForUpdate(db, adapter, key)
     if (!(await isRemovableIdentity(db, { adapter, key, userId, identityId }))) return false
@@ -226,7 +231,8 @@ export async function disableIdentityByIdForUser(
       [identityId]
     )
     return true
-  })
+  }
+  return db ? unlink(db) : withTransaction(unlink)
 }
 
 /**

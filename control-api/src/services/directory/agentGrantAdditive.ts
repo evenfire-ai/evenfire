@@ -1,6 +1,7 @@
 import type { DbClient } from '../../db.js'
 import {
   type ControlApiPermissionChange,
+  type PermissionOperator,
   appendControlApiPermissionEventsInTransaction,
 } from '../tracing/controlApiPermissionEvents.js'
 
@@ -66,7 +67,7 @@ export async function grantAgentAdditively(params: {
   agentName: string
   contextRef: string | null
   subjects: AgentGrantSubjects
-  operatorSub: string
+  operatorSub: PermissionOperator
   detailRef: string | null
 }): Promise<{ usersGranted: number; teamsGranted: number }> {
   const { db, agentName, contextRef, subjects, operatorSub, detailRef } = params

@@ -1,5 +1,6 @@
 import { extractK8sError } from '../http/k8sError.js'
 import type { K8sGateway } from '../k8s.js'
+import type { EffectCheck } from './identity/adminEffect.js'
 import { K8sNotFoundError } from './resourceService.js'
 
 /** Shape of a Context CR as the allowlist writers read it. */
@@ -54,6 +55,7 @@ export function isNotFound(err: unknown): boolean {
  * `initial` lets a caller that already listed the Context skip the first GET.
  * `onRead` observes every snapshot the edit is computed from (registry keeps the last
  * one as the before-image for its ambiguous-outcome readback).
+ * `check` runs right before each write, also before the one that follows a conflict.
  */
 export async function editContextAllowlist(
   gateway: AllowlistGateway,
@@ -63,6 +65,7 @@ export async function editContextAllowlist(
     initial?: ContextAllowlistSnapshot
     onRead?: (ctx: ContextAllowlistSnapshot) => void
     maxAttempts?: number
+    check?: EffectCheck
   } = {}
 ): Promise<{ changed: boolean }> {
   const { name, namespace } = target
@@ -96,7 +99,11 @@ export async function editContextAllowlist(
       } as Record<string, unknown>,
     }
     try {
-      if (namespace === undefined) {
+      if (options.check) {
+        await gateway.updateResource('contexts', name, body, namespace, {
+          beforeKubernetesWrite: options.check,
+        })
+      } else if (namespace === undefined) {
         await gateway.updateResource('contexts', name, body)
       } else {
         await gateway.updateResource('contexts', name, body, namespace)
@@ -128,13 +135,14 @@ export function attachServerToContext(
  * Removes `serverName` from every Context in `namespace` that allowlists it. A Context
  * deleted between the list and its write is already clean. Throws on the first Context
  * that cannot be written; the ones already stripped are returned through `onStripped`
- * so a partial run is reportable.
+ * so a partial run is reportable. `check` runs before each Context is written.
  */
 export async function stripServerFromContexts(
   gateway: Pick<K8sGateway, 'listResource' | 'getResource' | 'updateResource'>,
   namespace: string,
   serverName: string,
-  onStripped: (contextName: string) => void
+  onStripped: (contextName: string) => void,
+  check?: EffectCheck
 ): Promise<void> {
   const contexts = (await gateway.listResource('contexts', namespace)) as ContextAllowlistSnapshot[]
   for (const ctx of contexts) {
@@ -145,7 +153,7 @@ export async function stripServerFromContexts(
         gateway,
         { name: contextName, namespace },
         servers => (servers.includes(serverName) ? servers.filter(s => s !== serverName) : null),
-        { initial: ctx }
+        { initial: ctx, check }
       )
       if (changed) onStripped(contextName)
     } catch (err) {

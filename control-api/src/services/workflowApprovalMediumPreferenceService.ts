@@ -1,4 +1,4 @@
-import { pool } from '../db.js'
+import { type DbClient, pool } from '../db.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 
 export type PreferredMediumAccount = VerifiedMediumAccount & {
@@ -37,11 +37,14 @@ export async function listVerifiedMediumAccountsWithPreference(
   return result.rows as PreferredMediumAccount[]
 }
 
-export async function preferVerifiedMediumAccount(params: {
-  userId: string
-  accountId: string
-}): Promise<PreferredMediumAccount | null> {
-  const result = await pool.query(
+export async function preferVerifiedMediumAccount(
+  params: {
+    userId: string
+    accountId: string
+  },
+  db: Pick<DbClient, 'query'> = pool
+): Promise<PreferredMediumAccount | null> {
+  const result = await db.query(
     `UPDATE workflow_approval_medium_accounts
         SET updated_at = NOW()
       WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL AND NOT projected

@@ -1,5 +1,6 @@
 import { config } from './config.js'
 import { rootLogger } from './observability/logger.js'
+import type { EffectCheck } from './services/identity/adminEffect.js'
 import {
   ensureEnrollment,
   normalizeEnrollmentHost,
@@ -113,10 +114,18 @@ export async function memberRegistrationServiceRequest<T>(
      * domain, and a failed mint writes a backoff for all of them.
      */
     signal?: AbortSignal
+    /**
+     * Awaited right before the request, because the enrollment that resolveTarget
+     * waits on can take MINT_TIMEOUT_MS. What it throws reaches the caller as it is,
+     * and nothing is sent.
+     */
+    check?: EffectCheck
   }
 ): Promise<T> {
   const { baseUrl, credential } = await resolveTarget(options.destinationBaseUrl)
   const context = { baseUrl, method, path }
+  // No other await between this and the fetch.
+  await options.check?.()
   const timeout = AbortSignal.timeout(SEND_TIMEOUT_MS)
 
   let response: Response
@@ -209,8 +218,12 @@ export async function memberRegistrationServiceRequest<T>(
     if (parsed && typeof parsed === 'object' && 'message' in parsed) {
       errorMessage = `${errorMessage}: ${String((parsed as { message: unknown }).message)}`
     }
-    throw new Error(
-      `Member registration service ${method} ${path} failed (${response.status}): ${errorMessage}`
+    // Not named `status`: the error handler would then answer with it.
+    throw Object.assign(
+      new Error(
+        `Member registration service ${method} ${path} failed (${response.status}): ${errorMessage}`
+      ),
+      { upstreamStatus: response.status }
     )
   }
 

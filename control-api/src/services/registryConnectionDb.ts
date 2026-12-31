@@ -40,6 +40,8 @@ export interface RegistryConnectionRow {
   contactEmail: string
   status: 'pending' | 'approved' | 'connected'
   registryUrl: string | null
+  /** Every registration makes a new row. Claiming or recovering it keeps this time. */
+  createdAt: Date
 }
 
 interface RawRow {
@@ -54,6 +56,7 @@ interface RawRow {
   contact_email: string
   status: 'pending' | 'approved' | 'connected'
   registry_url: string | null
+  created_at: Date
 }
 
 // Process-local cache with a bounded TTL: a control-api serves one deployment
@@ -90,7 +93,8 @@ export async function getRegistryConnection(
     }
     const res = await db.query(
       `SELECT deployment_id, key_id, public_key_pem, private_key_encrypted, client_id,
-              client_secret_encrypted, org_name, requested_org_name, contact_email, status, registry_url
+              client_secret_encrypted, org_name, requested_org_name, contact_email, status, registry_url,
+              created_at
          FROM registry_connection
         ORDER BY created_at DESC
         LIMIT 1`
@@ -119,6 +123,7 @@ export async function getRegistryConnection(
       contactEmail: raw.contact_email,
       status: raw.status,
       registryUrl: raw.registry_url,
+      createdAt: raw.created_at,
     }
     if (isRegistryIdentityCacheGenerationCurrent(generation)) {
       cached = row

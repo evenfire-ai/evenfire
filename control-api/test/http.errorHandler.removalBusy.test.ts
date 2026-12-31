@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { correlationIdMiddleware } from '../src/middleware/correlationId.js'
+import { endMemberGrantsInTransaction } from '../src/services/directory/memberAccessEnd.js'
 import {
   MemberRemovalBusyError,
   REPLACED_ADMIN_BUSY,
@@ -64,6 +65,22 @@ describe('a removal that cannot get its locks', () => {
       message: REPLACED_ADMIN_BUSY,
     })
     expect(busy).toMatchObject({ cause: { code: '57014' } })
+  })
+
+  it.each([
+    ['old accounts', undefined, 'removal_busy'],
+    ['unified accounts, whose caller has its own answer', true, '57014'],
+  ])('while the grants end, with %s', async (_label, unifiedAccounts, code) => {
+    const ended = endMemberGrantsInTransaction(
+      { query: () => Promise.reject(databaseError('57014')) },
+      {
+        userId: '11111111-1111-4111-8111-111111111111',
+        actor: { kind: 'platform_user', desktopUserId: '22222222-2222-4222-8222-222222222222' },
+        requestId: null,
+        unifiedAccounts,
+      }
+    )
+    await expect(ended).rejects.toMatchObject({ code })
   })
 
   it.each([

@@ -52,6 +52,7 @@ import { initDb, withTransaction } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { PinnedTransport } from '../src/http/pinnedFetch.js'
 import type { K8sGateway } from '../src/k8s.js'
+import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import type { DiscoveryResult } from '../src/oauth/discovery.js'
 import { deriveOAuthEncryptionKey } from '../src/oauth/encryption.js'
 import { buildMcpServerGrantKey, resolveServerOAuth } from '../src/oauth/mcpServerOAuthSpec.js'
@@ -822,6 +823,17 @@ describeRealPostgres('remote-OAuth catalog slots against a reference model (real
   function buildApp(gateway: K8sGateway): express.Express {
     const inner = express()
     inner.use(express.json())
+    // The guard in front of the routes, which leaves the session of an administrator.
+    inner.use((req, _res, next) => {
+      ;(req as UiAuthedRequest).adminAuth = {
+        sub: 'fixture-administrator',
+        typ: 'user',
+        role: 'admin',
+        jti: 'fixture-session',
+        exp: Number.MAX_SAFE_INTEGER,
+      }
+      next()
+    })
     inner.use(
       createAdminRemoteMcpRouter(gateway, {
         db: gatedDb,

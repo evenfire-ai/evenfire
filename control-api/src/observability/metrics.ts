@@ -759,6 +759,16 @@ export const llmAllowlistConfigMapWriteFailuresTotal = getOrCreateCounter({
   labelNames: ['phase'] as const as Array<'phase'>, // mutation | boot | sync | sync_retry
 })
 
+// ─── Administrator writes without their check ─────────────────────────────
+// Increments when a route of an administrator answered with success but had not
+// checked its administrator again right before what it changed. A rate > 0 is a
+// defect of a route; the log line `admin_write_unchecked` names it.
+export const adminWriteUncheckedTotal = getOrCreateCounter({
+  name: 'clerum_admin_write_unchecked_total',
+  help: 'Count of successful administrator writes without the check they declare, by effect.',
+  labelNames: ['effect'] as const as Array<'effect'>, // database | outside | both
+})
+
 // ─── LLM catalog prune (stale catalog models nobody uses) ─────────────────
 // One increment per prune phase of a catalog sync run. `aborted` means a LIST
 // or a query failed and the run stopped with what it had already pruned; a

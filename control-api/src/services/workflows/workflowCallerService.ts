@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
 import { getMcpHostCallerKey } from '../../utils/auth/mcpHostJwtToken.js'
+import { type ActingAdmin, actingAdmin } from '../identity/adminActor.js'
+import type { EffectStarter } from '../identity/adminEffect.js'
+import type { CanonicalAdminProof } from '../identity/adminProof.js'
 import type { TriggerAllowedActor, WorkflowCaller, WorkflowRouteCaller } from './types.js'
 
 function isUuid(value: string): boolean {
@@ -21,6 +24,20 @@ export function getWorkflowPrincipalId(caller: WorkflowRouteCaller): string {
     case 'mcp-host-control':
       return getMcpHostWorkflowPrincipalId(getMcpHostCallerKey(caller.claims))
   }
+}
+
+/** The administrator to record for a Control UI caller. */
+export function getCallerAdmin(caller: Extract<WorkflowCaller, { kind: 'admin-ui' }>): ActingAdmin {
+  return caller.actor ?? actingAdmin({ sub: caller.userId })
+}
+
+/**
+ * Whom to check again before a write of an administrator takes effect. A proof that
+ * got lost on the way is not a way around the check: an old account is refused once
+ * administrators are member accounts.
+ */
+export function effectStarterOf({ proof }: { proof?: CanonicalAdminProof }): EffectStarter {
+  return proof ?? 'old_account'
 }
 
 export function getMcpHostWorkflowPrincipalId(callerKey: string): string {

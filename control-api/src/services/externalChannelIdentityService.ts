@@ -20,6 +20,13 @@ import type {
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
 import {
+  AmbiguousAddressError,
+  findUserByBinding,
+  hasProviderAddress,
+  hasProviderAddressWithoutKey,
+  usesBindingKey,
+} from './identity/accountBinding.js'
+import {
   createSlackAuthTestCache,
   isSlackUserNotFoundError,
   slackAuthTest,
@@ -535,8 +542,10 @@ export async function deleteUnmatchedSendersOfKey(
 /**
  * The one active user whose email equals `email`, ignoring case, or null when
  * no user or several match, and the database time of that read as text with its
- * microseconds. Both come from one statement, so the time is never later than
- * the view of `users` the match was read from, and a user whose email was set
+ * microseconds. With unified accounts it is the user of its binding key, and nobody
+ * for an address of another mailbox that lower() takes for the stored one. Both come
+ * from one statement, or the time from the first of two, so the time is never later
+ * than the view of `users` the match was read from, and a user whose email was set
  * after it (`users.email_set_at`) is one the match may have missed. The match
  * also misses a change still uncommitted at that time, whose `email_set_at` can
  * be earlier (see `readRememberedSender`).
@@ -545,11 +554,16 @@ export async function matchActiveUserByEmail(
   db: DbClient,
   email: string
 ): Promise<{ userId: string | null; lookedUpAt: string }> {
+  if (await usesBindingKey(email, db)) {
+    const read = await db.query(`SELECT now()::text AS "lookedUpAt"`)
+    const { lookedUpAt } = read.rows[0] as { lookedUpAt: string }
+    return { userId: await activeUserOfBinding(db, email), lookedUpAt }
+  }
   const result = await db.query(
     `SELECT now()::text AS "lookedUpAt",
             ARRAY(
               SELECT id::text FROM users
-               WHERE lower(email) = lower($1) AND lifecycle_state = 'active'
+               WHERE ${await hasProviderAddressWithoutKey('$1')} AND lifecycle_state = 'active'
                LIMIT 2
             ) AS "userIds"`,
     [email]
@@ -559,6 +573,17 @@ export async function matchActiveUserByEmail(
   return {
     userId: userId !== undefined && secondUserId === undefined ? userId : null,
     lookedUpAt: row.lookedUpAt,
+  }
+}
+
+/** Two accounts of one address are nobody's match, and findUserByBinding logs them. */
+async function activeUserOfBinding(db: DbClient, email: string): Promise<string | null> {
+  try {
+    const match = await findUserByBinding(db, email)
+    return match?.lifecycleState === 'active' ? match.userId : null
+  } catch (error) {
+    if (error instanceof AmbiguousAddressError) return null
+    throw error
   }
 }
 
@@ -794,9 +819,10 @@ async function linkIdentityAndAccountByEmail(params: {
   const { adapter, key, userId } = params
   try {
     return await withTransaction(async db => {
+      const hasThisEmail = await hasProviderAddress(db, '$2', params.email)
       const user = await db.query(
         `SELECT 1 FROM users
-          WHERE id = $1 AND lifecycle_state = 'active' AND lower(email) = lower($2)
+          WHERE id = $1 AND lifecycle_state = 'active' AND ${hasThisEmail}
             FOR SHARE`,
         [userId, params.email]
       )

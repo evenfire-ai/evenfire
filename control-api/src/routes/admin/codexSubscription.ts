@@ -24,6 +24,7 @@ import {
   generateCodexConnectionKey,
   getSafeCodexSubscriptionConnection,
   listSafeCodexSubscriptionConnections,
+  lockCodexSubscriptionConnection,
   normalizeCodexConnectionKey,
   updateCodexSubscriptionConnectionMetadata,
 } from '../../services/codexSubscriptionConnection.js'
@@ -64,6 +65,7 @@ import {
   generateGrokConnectionKey,
   getSafeGrokSubscriptionConnection,
   listSafeGrokSubscriptionConnections,
+  lockGrokSubscriptionConnection,
   updateGrokSubscriptionConnectionMetadata,
 } from '../../services/grokSubscriptionConnection.js'
 import {
@@ -78,10 +80,19 @@ import {
   startGrokDeviceConnect,
 } from '../../services/grokSubscriptionOAuth.js'
 import {
+  adminRoute,
+  beforeAdminEffect,
+  withEffectCheck,
+  writeAsAdmin,
+} from '../../services/identity/adminEffect.js'
+import { isAdminRefusal } from '../../services/identity/adminRefusal.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
+import {
   publishAllowedModelsConfigMapAfterGrantChange,
   syncOutcomeChangedTheRow,
 } from '../../services/llmAllowedModelsConfigMap.js'
 import { K8sConflictError } from '../../services/resourceService.js'
+import { completedBySystem, subscriptionWorkOf } from '../../services/subscriptionAdmin.js'
 import {
   adminSubscriptionReadRateLimits,
   adminSubscriptionWriteRateLimits,
@@ -150,9 +161,7 @@ function resolveBrowserRedirectUri(req: { get: (h: string) => string | undefined
 }
 
 function oauthDeps(
-  req: {
-    get: (h: string) => string | undefined
-  },
+  req: Request,
   redirectUri = resolveBrowserRedirectUri(req),
   connectionKey?: string
 ): CodexOAuthDeps {
@@ -164,6 +173,7 @@ function oauthDeps(
     redirectUri,
     enabled: config.codexSubscriptionEnabled,
     connectionKey: normalizeCodexConnectionKey(connectionKey),
+    ...subscriptionWorkOf(req),
   }
 }
 
@@ -340,7 +350,7 @@ export function createAdminCodexSubscriptionRouter(
     next()
   }
 
-  function grokOauthDeps(connectionKey: string): GrokOAuthDeps {
+  function grokOauthDeps(req: Request, connectionKey = grokKeyFromReq(req)): GrokOAuthDeps {
     return {
       db: dbClient(),
       encryptionKey: deriveOAuthEncryptionKey(config.oauthEncryptionKey),
@@ -348,6 +358,7 @@ export function createAdminCodexSubscriptionRouter(
       clientId: config.grokOAuthClientId,
       enabled: config.grokSubscriptionEnabled,
       connectionKey,
+      ...subscriptionWorkOf(req),
     }
   }
 
@@ -425,6 +436,7 @@ export function createAdminCodexSubscriptionRouter(
   }
 
   async function writeHostConnectionRef(
+    req: Request,
     hostRef: string,
     host: HostRecord,
     nextConnectionRef: string,
@@ -491,20 +503,24 @@ export function createAdminCodexSubscriptionRouter(
       }
     }
     try {
-      await gateway.updateResource(
-        'hosts',
-        hostRef,
-        {
-          metadata: host.metadata?.resourceVersion
-            ? { resourceVersion: host.metadata.resourceVersion }
-            : undefined,
-          spec,
-        },
-        config.hostsNamespace
+      await withEffectCheck(req, check =>
+        gateway.updateResource(
+          'hosts',
+          hostRef,
+          {
+            metadata: host.metadata?.resourceVersion
+              ? { resourceVersion: host.metadata.resourceVersion }
+              : undefined,
+            spec,
+          },
+          config.hostsNamespace,
+          ...(check ? [{ beforeKubernetesWrite: check }] : [])
+        )
       )
       for (const event of hostTolerations) emitHostSpecIncoherenceTolerated(event)
       return { ok: true, warnings: hostWarnings, model: resolvedModel }
     } catch (err) {
+      if (isAdminRefusal(err) || err instanceof KubernetesWriteUnknownError) throw err
       if (err instanceof K8sConflictError) {
         return { ok: false, status: 409, error: 'conflict', reason: 'resource_changed' }
       }
@@ -516,29 +532,36 @@ export function createAdminCodexSubscriptionRouter(
     }
   }
 
+  /** Completes a row that is committed, and is not checked: its retries are no new decision. */
   async function publishRuntimeAllowlist(): Promise<void> {
     await publishAllowedModelsConfigMapAfterGrantChange(gateway?.llmAllowedModelsConfigMap())
   }
 
-  async function publishRuntimeAllowlistOrFail(res: {
-    status: (n: number) => { json: (body: unknown) => void }
-  }): Promise<boolean> {
+  /** Counts and logs a failure, and returns whether it was published. */
+  async function tryToPublishRuntimeAllowlist(): Promise<boolean> {
     try {
       await publishRuntimeAllowlist()
-      return false
+      return true
     } catch (err) {
       llmAllowlistConfigMapWriteFailuresTotal.inc({ phase: 'mutation' })
       log.error(
         { err, event: 'codex_allowed_models_cm_write_failed' },
         'Codex grant change saved but the runtime ConfigMap was not updated'
       )
-      res.status(503).json({
-        error: 'configmap_write_failed',
-        message:
-          'the grant change was saved but the ConfigMap could not be updated; runtime hosts still see the previous snapshot — retry or it will reconcile on the next change/boot',
-      })
-      return true
+      return false
     }
+  }
+
+  async function publishRuntimeAllowlistOrFail(res: {
+    status: (n: number) => { json: (body: unknown) => void }
+  }): Promise<boolean> {
+    if (await tryToPublishRuntimeAllowlist()) return false
+    res.status(503).json({
+      error: 'configmap_write_failed',
+      message:
+        'the grant change was saved but the ConfigMap could not be updated; runtime hosts still see the previous snapshot — retry or it will reconcile on the next change/boot',
+    })
+    return true
   }
 
   async function withAssignedHosts<T extends { connectionKey: string }>(
@@ -559,7 +582,7 @@ export function createAdminCodexSubscriptionRouter(
   const getConnectionHandler = asyncHandler(async (req, res) => {
     try {
       if (isGrokReq(req)) {
-        const connection = await getGrokSubscriptionConnection(grokOauthDeps(grokKeyFromReq(req)))
+        const connection = await getGrokSubscriptionConnection(grokOauthDeps(req))
         res.status(200).json(await withAssignedHosts(connection, undefined, 'grok-subscription'))
         return
       }
@@ -572,7 +595,7 @@ export function createAdminCodexSubscriptionRouter(
     }
   })
 
-  const browserStartHandler = asyncHandler(async (req, res) => {
+  const browserStartHandler = adminRoute('database', async (req, res) => {
     try {
       const redirectUri = resolveBrowserRedirectUri(req)
       if (isPublicCodexCliClient(config.codexOAuthClientId)) {
@@ -591,11 +614,11 @@ export function createAdminCodexSubscriptionRouter(
     }
   })
 
-  const deviceStartHandler = asyncHandler(async (req, res) => {
+  const deviceStartHandler = adminRoute('both', async (req, res) => {
     try {
       if (isGrokReq(req)) {
         const started = await startGrokDeviceConnect(
-          grokOauthDeps(grokKeyFromReq(req)),
+          grokOauthDeps(req),
           parseIntent(req.body?.intent)
         )
         res.status(200).json(started)
@@ -611,16 +634,17 @@ export function createAdminCodexSubscriptionRouter(
     }
   })
 
-  const devicePollHandler = asyncHandler(async (req, res) => {
+  const devicePollHandler = adminRoute('outside', async (req, res) => {
     try {
       const state = typeof req.query.state === 'string' ? req.query.state : ''
       if (isGrokReq(req)) {
         const connectionKey = grokKeyFromReq(req)
-        const deps = grokOauthDeps(connectionKey)
+        const deps = grokOauthDeps(req, connectionKey)
         let result = await pollGrokDevice(deps, state)
         if (result.status === 'connected') {
+          // Point of no return: the grant is stored, the system completes it.
           const sync = await runGrokCatalogSync(
-            deps,
+            completedBySystem(deps),
             result.connection.connectionKey,
             grokCatalogTransport
           )
@@ -642,8 +666,9 @@ export function createAdminCodexSubscriptionRouter(
       const deps = oauthDeps(req, resolveBrowserRedirectUri(req), connectionKey)
       let result = await pollCodexDevice(deps, state)
       if (result.status === 'connected') {
+        // Point of no return: the grant is stored, the system completes it.
         const sync = await runCodexCatalogSync(
-          deps,
+          completedBySystem(deps),
           result.connection.connectionKey,
           catalogTransport
         )
@@ -663,12 +688,10 @@ export function createAdminCodexSubscriptionRouter(
     }
   })
 
-  const refreshHandler = asyncHandler(async (req, res) => {
+  const refreshHandler = adminRoute('outside', async (req, res) => {
     try {
       if (isGrokReq(req)) {
-        const connection = await refreshGrokSubscriptionConnection(
-          grokOauthDeps(grokKeyFromReq(req))
-        )
+        const connection = await refreshGrokSubscriptionConnection(grokOauthDeps(req))
         if (await publishRuntimeAllowlistOrFail(res)) return
         res.status(200).json(connection)
         return
@@ -692,7 +715,7 @@ export function createAdminCodexSubscriptionRouter(
     }
   })
 
-  const catalogSyncHandler = asyncHandler(async (req, res) => {
+  const catalogSyncHandler = adminRoute('both', async (req, res) => {
     try {
       if (isGrokReq(req)) {
         if (!config.grokSubscriptionEnabled) {
@@ -701,7 +724,7 @@ export function createAdminCodexSubscriptionRouter(
         }
         const connectionKey = grokKeyFromReq(req)
         const synced = await runGrokCatalogSync(
-          grokOauthDeps(connectionKey),
+          grokOauthDeps(req, connectionKey),
           connectionKey,
           grokCatalogTransport
         )
@@ -721,6 +744,11 @@ export function createAdminCodexSubscriptionRouter(
         // the control plane already knows is broken, whatever status code this
         // handler picks afterwards. `syncOutcomeChangedTheRow` is the same rule
         // the reconciliation cron applies.
+        if (synced.refused) {
+          // The status is stored, and publishing it completes that, whoever asks.
+          await tryToPublishRuntimeAllowlist()
+          throw synced.refused
+        }
         if (syncOutcomeChangedTheRow(synced)) {
           if (await publishRuntimeAllowlistOrFail(res)) return
         }
@@ -798,10 +826,10 @@ export function createAdminCodexSubscriptionRouter(
     }
   })
 
-  const revokeHandler = asyncHandler(async (req, res) => {
+  const revokeHandler = adminRoute('database', async (req, res) => {
     try {
       if (isGrokReq(req)) {
-        const connection = await revokeGrokSubscription(grokOauthDeps(grokKeyFromReq(req)))
+        const connection = await revokeGrokSubscription(grokOauthDeps(req))
         if (await publishRuntimeAllowlistOrFail(res)) return
         res.status(200).json(await withAssignedHosts(connection, undefined, 'grok-subscription'))
         return
@@ -942,7 +970,7 @@ export function createAdminCodexSubscriptionRouter(
   router.post(
     `${BASE}/connections`,
     ...adminSubscriptionWriteRateLimits(),
-    asyncHandler(async (req, res) => {
+    adminRoute('database', async (req, res) => {
       if (isGrokReq(req)) {
         if (!config.grokSubscriptionEnabled) {
           res.status(404).json({ error: 'disabled' })
@@ -961,10 +989,12 @@ export function createAdminCodexSubscriptionRouter(
             typeof req.body?.connectionKey === 'string' && req.body.connectionKey.trim()
               ? assertGrokConnectionKey(req.body.connectionKey.trim())
               : generateGrokConnectionKey()
-          const created = await createNamedGrokSubscriptionConnection(dbClient(), {
-            connectionKey: requestedKey,
-            displayName,
-          })
+          const created = await writeAsAdmin(req, tx =>
+            createNamedGrokSubscriptionConnection(tx ?? dbClient(), {
+              connectionKey: requestedKey,
+              displayName,
+            })
+          )
           res.status(201).json(await withAssignedHosts(created, undefined, 'grok-subscription'))
         } catch (err) {
           if (err instanceof GrokSubscriptionInvalidConnectionKeyError) {
@@ -998,10 +1028,12 @@ export function createAdminCodexSubscriptionRouter(
           typeof req.body?.connectionKey === 'string' && req.body.connectionKey.trim()
             ? assertCodexConnectionKey(req.body.connectionKey.trim())
             : generateCodexConnectionKey()
-        const created = await createNamedCodexSubscriptionConnection(dbClient(), {
-          connectionKey: requestedKey,
-          displayName,
-        })
+        const created = await writeAsAdmin(req, tx =>
+          createNamedCodexSubscriptionConnection(tx ?? dbClient(), {
+            connectionKey: requestedKey,
+            displayName,
+          })
+        )
         res.status(201).json(await withAssignedHosts(created))
       } catch (err) {
         if (err instanceof CodexSubscriptionInvalidConnectionKeyError) {
@@ -1027,7 +1059,7 @@ export function createAdminCodexSubscriptionRouter(
           res.status(404).json({ error: 'disabled' })
           return
         }
-        const connection = await getGrokSubscriptionConnection(grokOauthDeps(grokKeyFromReq(req)))
+        const connection = await getGrokSubscriptionConnection(grokOauthDeps(req))
         if (!('id' in connection)) {
           res.status(409).json({ error: 'not_connected' })
           return
@@ -1055,7 +1087,7 @@ export function createAdminCodexSubscriptionRouter(
   router.patch(
     `${BASE}/connections/:key`,
     ...adminSubscriptionWriteRateLimits(),
-    asyncHandler(async (req, res) => {
+    adminRoute('database', async (req, res) => {
       const grok = isGrokReq(req)
       if (grok ? !config.grokSubscriptionEnabled : !config.codexSubscriptionEnabled) {
         res.status(404).json({ error: 'disabled' })
@@ -1092,15 +1124,15 @@ export function createAdminCodexSubscriptionRouter(
           return
         }
       }
-      const updated = grok
-        ? await updateGrokSubscriptionConnectionMetadata(dbClient(), connectionKey, {
-            ...(hasDisplayName ? { displayName: req.body.displayName } : {}),
-            ...(hasDefaultModel ? { defaultModel: defaultModel || null } : {}),
-          })
-        : await updateCodexSubscriptionConnectionMetadata(dbClient(), connectionKey, {
-            ...(hasDisplayName ? { displayName: req.body.displayName } : {}),
-            ...(hasDefaultModel ? { defaultModel: defaultModel || null } : {}),
-          })
+      const changes = {
+        ...(hasDisplayName ? { displayName: req.body.displayName } : {}),
+        ...(hasDefaultModel ? { defaultModel: defaultModel || null } : {}),
+      }
+      const updated = await writeAsAdmin(req, async tx =>
+        grok
+          ? updateGrokSubscriptionConnectionMetadata(tx ?? dbClient(), connectionKey, changes)
+          : updateCodexSubscriptionConnectionMetadata(tx ?? dbClient(), connectionKey, changes)
+      )
       if (!updated) {
         res.status(404).json({ error: 'no_grant' })
         return
@@ -1120,7 +1152,7 @@ export function createAdminCodexSubscriptionRouter(
   router.patch(
     `${BASE}/connections/:key/models/:model`,
     ...adminSubscriptionWriteRateLimits(),
-    asyncHandler(async (req, res) => {
+    adminRoute('database', async (req, res) => {
       const grok = isGrokReq(req)
       if (grok ? !config.grokSubscriptionEnabled : !config.codexSubscriptionEnabled) {
         res.status(404).json({ error: 'disabled' })
@@ -1149,9 +1181,15 @@ export function createAdminCodexSubscriptionRouter(
         res.status(404).json({ error: 'model_not_found' })
         return
       }
-      const models = grok
-        ? await setGrokCatalogModelEnabled(dbClient(), connection.id, model, req.body.enabled)
-        : await setCodexCatalogModelEnabled(dbClient(), connection.id, model, req.body.enabled)
+      const { enabled } = req.body as { enabled: boolean }
+      const models = await writeAsAdmin(req, async tx => {
+        if (grok) {
+          if (tx) await lockGrokSubscriptionConnection(tx, connection.id)
+          return setGrokCatalogModelEnabled(tx ?? dbClient(), connection.id, model, enabled)
+        }
+        if (tx) await lockCodexSubscriptionConnection(tx, connection.id)
+        return setCodexCatalogModelEnabled(tx ?? dbClient(), connection.id, model, enabled)
+      })
       if (!models) {
         res.status(404).json({ error: 'model_not_found' })
         return
@@ -1179,7 +1217,7 @@ export function createAdminCodexSubscriptionRouter(
   )
 
   const bindUnbindHandler = (action: 'bind' | 'unbind') =>
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const grok = isGrokReq(req)
       if (grok ? !config.grokSubscriptionEnabled : !config.codexSubscriptionEnabled) {
         res.status(404).json({ error: 'disabled' })
@@ -1222,6 +1260,7 @@ export function createAdminCodexSubscriptionRouter(
 
       if (action === 'unbind') {
         if (currentRef === unassigned) {
+          await beforeAdminEffect(req)
           res.status(200).json({
             host: hostRef,
             connectionRef: unassigned,
@@ -1233,7 +1272,13 @@ export function createAdminCodexSubscriptionRouter(
           res.status(409).json({ error: 'connection_mismatch' })
           return
         }
-        const written = await writeHostConnectionRef(hostRef, loaded.host, unassigned, provider)
+        const written = await writeHostConnectionRef(
+          req,
+          hostRef,
+          loaded.host,
+          unassigned,
+          provider
+        )
         if (!written.ok) {
           res.status(written.status).json({
             error: written.error,
@@ -1252,6 +1297,7 @@ export function createAdminCodexSubscriptionRouter(
       }
 
       if (currentRef === connectionKey && currentModel) {
+        await beforeAdminEffect(req)
         res.status(200).json({
           host: hostRef,
           connectionRef: connectionKey,
@@ -1259,7 +1305,13 @@ export function createAdminCodexSubscriptionRouter(
         })
         return
       }
-      const written = await writeHostConnectionRef(hostRef, loaded.host, connectionKey, provider)
+      const written = await writeHostConnectionRef(
+        req,
+        hostRef,
+        loaded.host,
+        connectionKey,
+        provider
+      )
       if (!written.ok) {
         res.status(written.status).json({
           error: written.error,

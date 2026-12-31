@@ -24,6 +24,8 @@ import {
 } from './configuration.js'
 import {
   type ClaimedOidcProtocolAttempt,
+  type OIDC_ADMIN_ATTEMPT_PURPOSE,
+  OIDC_MEMBER_ATTEMPT_PURPOSE,
   OIDC_PROTOCOL_ATTEMPT_TTL_MS,
   type OidcProtocolAttemptBinding,
   cancelOidcProtocolAttempt,
@@ -50,6 +52,15 @@ import {
   type ValidatedOidcProviderProfile,
 } from './providerProfile.js'
 
+/**
+ * Whom an engine signs in. A member returns to the callback of the configuration,
+ * an administrator to one of Control UI, registered at the same client. The rest
+ * of the configuration is the same for both, and so is its generation.
+ */
+export type OidcSignInTarget =
+  | Readonly<{ purpose: typeof OIDC_MEMBER_ATTEMPT_PURPOSE }>
+  | Readonly<{ purpose: typeof OIDC_ADMIN_ATTEMPT_PURPOSE; redirectUri: string }>
+
 export type OidcProtocolDependencies = Readonly<{
   db: Pick<DbClient, 'query'>
   getClientSecret: () => string
@@ -57,7 +68,8 @@ export type OidcProtocolDependencies = Readonly<{
   /** Server-owned claim names needed by the later eligibility-policy owner. */
   policyEvidenceClaimNames?: readonly string[]
   now?: () => number
-}>
+}> &
+  OidcSignInTarget
 
 type TrustedConfiguration = Readonly<{
   client: Configuration
@@ -215,6 +227,7 @@ export class OidcProtocolEngine {
   private cachedConfiguration?: TrustedConfiguration
   private readonly operationContext = new AsyncLocalStorage<OidcOperationContext>()
   private readonly policyEvidenceClaimNames: readonly string[]
+  private readonly redirectUri: string
 
   constructor(
     private readonly provider: OidcProviderConfiguration,
@@ -223,6 +236,10 @@ export class OidcProtocolEngine {
     this.policyEvidenceClaimNames = this.validatePolicyEvidenceClaimNames(
       dependencies.policyEvidenceClaimNames ?? []
     )
+    this.redirectUri =
+      dependencies.purpose === OIDC_MEMBER_ATTEMPT_PURPOSE
+        ? provider.redirectUri
+        : dependencies.redirectUri
   }
 
   async validateProvider(options: { signal?: AbortSignal } = {}): Promise<OidcProviderValidation> {
@@ -274,7 +291,7 @@ export class OidcProtocolEngine {
 
       const authorizationUrl = buildAuthorizationUrl(trusted.client, {
         client_id: this.provider.clientId,
-        redirect_uri: this.provider.redirectUri,
+        redirect_uri: this.redirectUri,
         response_type: trusted.profile.responseType,
         response_mode: trusted.profile.responseMode,
         scope: trusted.profile.scopes.join(' '),
@@ -388,7 +405,7 @@ export class OidcProtocolEngine {
       )
 
     try {
-      const callback = new URL(this.provider.redirectUri)
+      const callback = new URL(this.redirectUri)
       callback.searchParams.set('code', input.code)
       callback.searchParams.set('state', input.state)
       if (input.issuer !== undefined) callback.searchParams.set('iss', input.issuer)
@@ -694,7 +711,7 @@ export class OidcProtocolEngine {
         new URL(this.provider.issuer),
         this.provider.clientId,
         {
-          redirect_uris: [this.provider.redirectUri],
+          redirect_uris: [this.redirectUri],
           token_endpoint_auth_method: this.provider.clientAuthenticationMethod,
           id_token_signed_response_alg: OIDC_ID_TOKEN_ALGORITHM,
         },
@@ -728,22 +745,24 @@ export class OidcProtocolEngine {
 
   private binding(profile: ValidatedOidcProviderProfile): OidcProtocolAttemptBinding {
     return {
+      purpose: this.dependencies.purpose,
       registrationId: this.provider.registrationId,
       configurationGeneration: this.provider.configurationGeneration,
       issuer: this.provider.issuer,
       clientId: this.provider.clientId,
-      redirectUri: this.provider.redirectUri,
+      redirectUri: this.redirectUri,
       responseMode: profile.responseMode,
     }
   }
 
   private configuredBinding(): OidcProtocolAttemptBinding {
     return {
+      purpose: this.dependencies.purpose,
       registrationId: this.provider.registrationId,
       configurationGeneration: this.provider.configurationGeneration,
       issuer: this.provider.issuer,
       clientId: this.provider.clientId,
-      redirectUri: this.provider.redirectUri,
+      redirectUri: this.redirectUri,
       responseMode: this.provider.responseMode,
     }
   }

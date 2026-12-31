@@ -1,5 +1,7 @@
 import type { DbClient } from '../db.js'
 import { decryptOAuthSecret, encryptOAuthSecret } from '../oauth/encryption.js'
+import type { CanonicalAdminProof } from './identity/adminProof.js'
+import { parseStoredAdminProof } from './identity/storedAdminProof.js'
 
 export type CodexSubscriptionOAuthFlow = 'browser' | 'device'
 export type CodexSubscriptionOAuthIntent = 'connect' | 'reconnect' | 'replace'
@@ -26,12 +28,22 @@ export type CodexSubscriptionOAuthStateWrite = {
   deviceCode?: string
   expiresAt: Date
   connectionKey?: string
+  /** The administrator who starts a sign-in in the browser. Absent for an old account. */
+  startedBy?: CanonicalAdminProof
 }
 
-export type CodexSubscriptionConsumedOAuthState = {
+export type CodexSubscriptionPendingOAuthState = {
   safe: CodexSubscriptionOAuthSafeState
   pkceVerifier?: string
   deviceCode?: string
+}
+
+export type CodexSubscriptionConsumedOAuthState = CodexSubscriptionPendingOAuthState & {
+  /**
+   * Who started, for the public callback. Absent for an old account, whose row has
+   * no value. An `unreadable` value is nobody's, and has to be refused.
+   */
+  startedBy?: CanonicalAdminProof | 'unreadable'
 }
 
 type SafeOAuthStateRow = {
@@ -46,7 +58,7 @@ type SafeOAuthStateRow = {
   created_at: Date | string
 }
 
-type ConsumedOAuthStateRow = SafeOAuthStateRow & {
+type PendingOAuthStateRow = SafeOAuthStateRow & {
   pkce_verifier_encrypted: string | null
   device_code_encrypted: string | null
 }
@@ -113,6 +125,10 @@ export async function insertCodexSubscriptionOAuthState(
   if (input.flow === 'device' && !input.deviceCode) {
     throw new Error('device OAuth state requires a device code')
   }
+  // Nothing for an old account, whose statement stays the one from before the column.
+  const startedBy = input.startedBy
+    ? { name: ', started_by', value: ', $8::jsonb', params: [JSON.stringify(input.startedBy)] }
+    : { name: '', value: '', params: [] }
   const result = await db.query(
     `INSERT INTO codex_subscription_oauth_states (
        state,
@@ -122,8 +138,8 @@ export async function insertCodexSubscriptionOAuthState(
        device_code_encrypted,
        status,
        expires_at,
-       connection_key
-     ) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
+       connection_key${startedBy.name}
+     ) VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7${startedBy.value})
      RETURNING ${SAFE_OAUTH_STATE_COLUMNS}`,
     [
       input.state,
@@ -133,6 +149,7 @@ export async function insertCodexSubscriptionOAuthState(
       input.deviceCode ? encryptOAuthSecret(encryptionKey, input.deviceCode) : null,
       input.expiresAt,
       input.connectionKey ?? 'deployment-default',
+      ...startedBy.params,
     ]
   )
   return toSafeOAuthState(result.rows[0] as SafeOAuthStateRow)
@@ -142,7 +159,7 @@ export async function peekPendingCodexSubscriptionOAuthState(
   db: DbClient,
   encryptionKey: Buffer,
   state: string
-): Promise<CodexSubscriptionConsumedOAuthState | null> {
+): Promise<CodexSubscriptionPendingOAuthState | null> {
   const result = await db.query(
     `SELECT ${SAFE_OAUTH_STATE_COLUMNS},
             pkce_verifier_encrypted,
@@ -153,9 +170,9 @@ export async function peekPendingCodexSubscriptionOAuthState(
         AND expires_at > now()`,
     [state]
   )
-  const row = result.rows[0] as ConsumedOAuthStateRow | undefined
+  const row = result.rows[0] as PendingOAuthStateRow | undefined
   if (!row) return null
-  return toConsumedOAuthState(row, encryptionKey)
+  return toPendingOAuthState(row, encryptionKey)
 }
 
 export async function expireCodexSubscriptionOAuthState(
@@ -172,10 +189,10 @@ export async function expireCodexSubscriptionOAuthState(
   return (result.rowCount ?? 0) > 0
 }
 
-function toConsumedOAuthState(
-  row: ConsumedOAuthStateRow,
+function toPendingOAuthState(
+  row: PendingOAuthStateRow,
   encryptionKey: Buffer
-): CodexSubscriptionConsumedOAuthState {
+): CodexSubscriptionPendingOAuthState {
   return {
     safe: toSafeOAuthState(row),
     pkceVerifier: row.pkce_verifier_encrypted
@@ -201,12 +218,20 @@ export async function consumeCodexSubscriptionOAuthState(
         AND expires_at > now()
       RETURNING ${SAFE_OAUTH_STATE_COLUMNS},
                 pkce_verifier_encrypted,
-                device_code_encrypted`,
+                device_code_encrypted,
+                started_by,
+                started_by IS NOT NULL AS has_starter`,
     [state]
   )
-  const row = result.rows[0] as ConsumedOAuthStateRow | undefined
+  const row = result.rows[0] as
+    | (PendingOAuthStateRow & { started_by: unknown; has_starter: boolean })
+    | undefined
   if (!row) return null
-  return toConsumedOAuthState(row, encryptionKey)
+  return {
+    ...toPendingOAuthState(row, encryptionKey),
+    // The JSON value null reads like a column without a value, and is none.
+    ...(row.has_starter && { startedBy: parseStoredAdminProof(row.started_by) }),
+  }
 }
 
 export async function cancelCodexSubscriptionOAuthState(

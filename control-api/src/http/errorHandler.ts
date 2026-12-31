@@ -9,8 +9,14 @@ import {
   passwordMutationCauseKind,
 } from '../services/auth/passwordAdmissionError.js'
 import { MemberRemovalBusyError, sqlStateOf } from '../services/directory/memberRemovalBusy.js'
+import { AdminProofStaleError } from '../services/identity/adminProof.js'
+import { KubernetesWriteUnknownError } from '../services/identity/adminWriteLimit.js'
+import { LegacyAdminAuthorityError } from '../services/identity/authorityMode.js'
+import { IdentityBusyError } from '../services/identity/principalLocks.js'
 import { memberRegistrationErrorResponse } from '../services/memberRegistrationErrors.js'
 import { sendPublicApiError } from './publicApiError.js'
+import { TransferClientGoneError } from './transferClientGoneError.js'
+import { TransferIdleError } from './transferIdleError.js'
 
 // Only errors we construct with these codes are ever forwarded verbatim by the
 // global handler. Keeps the blast radius tight: every other status-less or
@@ -199,6 +205,69 @@ export function clerumErrorHandler(
       'A session could not be issued right now. Try again in two seconds.',
       true
     )
+    return
+  }
+
+  // The cause is logged where the authority is read, once per change.
+  if (err instanceof LegacyAdminAuthorityError) {
+    log.warn(
+      { event: err.code, correlationId },
+      'request refused by the authority of the deployment'
+    )
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(err.status).json({ error: err.code, correlationId })
+    return
+  }
+
+  // The client only learns that it has to sign in again; the reason is for the
+  // operator.
+  if (err instanceof AdminProofStaleError) {
+    log.warn(
+      { event: err.code, condition: err.condition, userId: err.userId, correlationId },
+      'administrator session is not current any more'
+    )
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(err.status).json({ error: err.code, correlationId })
+    return
+  }
+
+  // Another request is changing the same person, or the administrators as a whole.
+  if (err instanceof IdentityBusyError) {
+    log.warn(
+      { event: err.code, sqlState: err.sqlState, correlationId },
+      'the locks of a user were not free in time'
+    )
+    res.setHeader('Retry-After', '2')
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(err.status).json({ error: err.code, correlationId })
+    return
+  }
+
+  // Nobody knows whether the write has happened, so no client may just repeat it.
+  if (err instanceof KubernetesWriteUnknownError) {
+    log.error(
+      { event: err.code, correlationId },
+      'Kubernetes did not answer a write of an administrator in time'
+    )
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(err.status).json({
+      error: err.code,
+      message: 'Kubernetes did not answer in time. The result is unknown: check before retrying.',
+      correlationId,
+    })
+    return
+  }
+
+  // Logged where the transfer was closed.
+  if (err instanceof TransferIdleError) {
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(err.status).json({ error: err.code, correlationId })
+    return
+  }
+
+  // No error: the client has left, and its call was given up for that.
+  if (err instanceof TransferClientGoneError) {
+    res.end()
     return
   }
 

@@ -2053,13 +2053,14 @@ describe('routes/resources', () => {
           plural: string,
           name: string,
           body: { metadata?: { resourceVersion?: string }; spec: Record<string, unknown> },
-          namespace?: string
+          namespace?: string,
+          options?: object
         ) => Promise<unknown>
       }
       const realUpdate = gw.updateResource.bind(gateway)
-      gw.updateResource = async (plural, name, body, namespace) => {
+      gw.updateResource = async (plural, name, body, namespace, options) => {
         seenResourceVersion = body.metadata?.resourceVersion
-        return realUpdate(plural, name, body, namespace)
+        return realUpdate(plural, name, body, namespace, options)
       }
 
       await request(app)

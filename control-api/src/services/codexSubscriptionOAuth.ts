@@ -35,6 +35,8 @@ import {
   insertCodexSubscriptionOAuthState,
   peekPendingCodexSubscriptionOAuthState,
 } from './codexSubscriptionOAuthState.js'
+import { isAdminRefusal } from './identity/adminRefusal.js'
+import { type SubscriptionWork, subscriptionWorkStartedBy, writeFor } from './subscriptionAdmin.js'
 
 const log = rootLogger.child({ module: 'codex-subscription-oauth' })
 
@@ -128,7 +130,7 @@ export class CodexSubscriptionOAuthError extends Error {
   }
 }
 
-export type CodexOAuthDeps = {
+export type CodexOAuthDeps = SubscriptionWork & {
   db: DbClient
   encryptionKey: Buffer
   fetchFn: typeof fetch
@@ -184,7 +186,7 @@ export type CodexDevicePollResult =
   | { status: 'expired' }
   | { status: 'denied' }
 
-/** Fail-soft catalog fetch after a grant is persisted. Never throws. */
+/** Fail-soft catalog fetch after a grant is persisted, see runCodexCatalogSync. */
 export type CodexCatalogSyncResult =
   | {
       ok: true
@@ -232,14 +234,17 @@ export async function startCodexBrowserConnect(
   const state = randomBytes(24).toString('base64url')
   const pkceVerifier = randomBytes(32).toString('base64url')
   const expiresAt = new Date(Date.now() + BROWSER_STATE_TTL_MS)
-  const safe = await insertCodexSubscriptionOAuthState(deps.db, deps.encryptionKey, {
-    state,
-    flow: 'browser',
-    intent,
-    pkceVerifier,
-    expiresAt,
-    connectionKey: connectionKeyOf(deps),
-  })
+  const safe = await writeFor(deps, tx =>
+    insertCodexSubscriptionOAuthState(tx ?? deps.db, deps.encryptionKey, {
+      state,
+      flow: 'browser',
+      intent,
+      pkceVerifier,
+      expiresAt,
+      connectionKey: connectionKeyOf(deps),
+      startedBy: deps.admin?.proof,
+    })
+  )
   const challenge = createHash('sha256').update(pkceVerifier).digest('base64url')
   const url = new URL(CODEX_OAUTH_AUTHORIZE_URL)
   url.searchParams.set('response_type', 'code')
@@ -249,7 +254,10 @@ export async function startCodexBrowserConnect(
   url.searchParams.set('state', state)
   url.searchParams.set('code_challenge', challenge)
   url.searchParams.set('code_challenge_method', 'S256')
-  log.info({ event: 'codex_oauth_browser_start', intent: safe.intent }, 'browser OAuth start')
+  log.info(
+    { event: 'codex_oauth_browser_start', intent: safe.intent, startedBy: deps.startedBy },
+    'browser OAuth start'
+  )
   return { authorizeUrl: url.toString(), state, intent: safe.intent, expiresAt: safe.expiresAt }
 }
 
@@ -258,6 +266,7 @@ export async function startCodexDeviceConnect(
   intent: CodexSubscriptionOAuthIntent = 'connect'
 ): Promise<CodexDeviceStartResult> {
   requireEnabled(deps)
+  await deps.admin?.check()
   const started = await postJson(deps, CODEX_OAUTH_DEVICE_USERCODE_URL, {
     client_id: deps.clientId,
   })
@@ -270,15 +279,20 @@ export async function startCodexDeviceConnect(
   const intervalSeconds = parsePositiveNumber(body.interval, 5)
   const expiresAt = parseDeviceExpiry(body)
   const state = randomBytes(24).toString('base64url')
-  const safe = await insertCodexSubscriptionOAuthState(deps.db, deps.encryptionKey, {
-    state,
-    flow: 'device',
-    intent,
-    deviceCode: encodeDeviceAuthHandle({ deviceAuthId, userCode }),
-    expiresAt,
-    connectionKey: connectionKeyOf(deps),
-  })
-  log.info({ event: 'codex_oauth_device_start', intent: safe.intent }, 'device OAuth start')
+  const safe = await writeFor(deps, tx =>
+    insertCodexSubscriptionOAuthState(tx ?? deps.db, deps.encryptionKey, {
+      state,
+      flow: 'device',
+      intent,
+      deviceCode: encodeDeviceAuthHandle({ deviceAuthId, userCode }),
+      expiresAt,
+      connectionKey: connectionKeyOf(deps),
+    })
+  )
+  log.info(
+    { event: 'codex_oauth_device_start', intent: safe.intent, startedBy: deps.startedBy },
+    'device OAuth start'
+  )
   return {
     userCode,
     verificationUri: CODEX_OAUTH_DEVICE_VERIFICATION_URI,
@@ -290,17 +304,22 @@ export async function startCodexDeviceConnect(
   }
 }
 
+/**
+ * The public end of a sign-in in the browser. There is no session: the state names
+ * the administrator who started, and is used up whatever the answer is. The result
+ * keeps the name, for the log of what completes the sign-in.
+ */
 export async function handleCodexBrowserCallback(
-  deps: CodexOAuthDeps,
+  callback: CodexOAuthDeps,
   input: { code: string; state: string }
-): Promise<CodexSubscriptionSafeConnection> {
-  requireEnabled(deps)
+): Promise<CodexSubscriptionSafeConnection & { startedBy?: string }> {
+  requireEnabled(callback)
   if (!input.code || !input.state) {
     throw new CodexSubscriptionOAuthError('invalid_callback', 'missing code or state')
   }
   const consumed = await consumeCodexSubscriptionOAuthState(
-    deps.db,
-    deps.encryptionKey,
+    callback.db,
+    callback.encryptionKey,
     input.state
   )
   if (!consumed) {
@@ -309,14 +328,19 @@ export async function handleCodexBrowserCallback(
   if (consumed.safe.flow !== 'browser' || !consumed.pkceVerifier) {
     throw new CodexSubscriptionOAuthError('invalid_callback', 'state is not a browser PKCE flow')
   }
+  if (consumed.startedBy === 'unreadable') {
+    throw new CodexSubscriptionOAuthError('invalid_callback', 'state does not say who started it')
+  }
+  const deps = { ...callback, ...subscriptionWorkStartedBy(consumed.startedBy ?? 'old_account') }
   const token = await exchangeAuthorizationCode(deps, input.code, consumed.pkceVerifier)
-  return persistGrantedTokens(
+  const connection = await persistGrantedTokens(
     deps,
     consumed.safe.intent,
     token,
     completionConnectionKey(deps, consumed.safe.connectionKey),
     input.state
   )
+  return deps.startedBy ? { ...connection, startedBy: deps.startedBy } : connection
 }
 
 export async function pollCodexDevice(
@@ -330,7 +354,8 @@ export async function pollCodexDevice(
   }
   completionConnectionKey(deps, pending.safe.connectionKey)
   if (pending.safe.expiresAt.getTime() <= Date.now()) {
-    await expireCodexSubscriptionOAuthState(deps.db, state)
+    await deps.admin?.check()
+    await writeFor(deps, tx => expireCodexSubscriptionOAuthState(tx ?? deps.db, state))
     return { status: 'expired' }
   }
   const handle = decodeDeviceAuthHandle(pending.deviceCode)
@@ -352,14 +377,16 @@ export async function pollCodexDevice(
     }
   }
   if (tokenResult.kind === 'expired') {
-    await expireCodexSubscriptionOAuthState(deps.db, state)
+    await writeFor(deps, tx => expireCodexSubscriptionOAuthState(tx ?? deps.db, state))
     return { status: 'expired' }
   }
   if (tokenResult.kind === 'denied') {
-    await cancelCodexSubscriptionOAuthState(deps.db, state)
+    await writeFor(deps, tx => cancelCodexSubscriptionOAuthState(tx ?? deps.db, state))
     return { status: 'denied' }
   }
-  const consumed = await consumeCodexSubscriptionOAuthState(deps.db, deps.encryptionKey, state)
+  const consumed = await writeFor(deps, tx =>
+    consumeCodexSubscriptionOAuthState(tx ?? deps.db, deps.encryptionKey, state)
+  )
   if (!consumed) {
     throw new CodexSubscriptionOAuthError(
       'state_replayed',
@@ -386,11 +413,8 @@ export async function refreshCodexSubscriptionConnection(
     throw new CodexSubscriptionOAuthError('not_connected', 'no active Codex subscription')
   }
   const lockToken = randomBytes(16).toString('hex')
-  const locked = await acquireCodexSubscriptionRefreshLock(
-    deps.db,
-    lockToken,
-    REFRESH_LOCK_TTL_MS,
-    key
+  const locked = await writeFor(deps, tx =>
+    acquireCodexSubscriptionRefreshLock(tx ?? deps.db, lockToken, REFRESH_LOCK_TTL_MS, key)
   )
   if (!locked) {
     throw new CodexSubscriptionOAuthError('refresh_in_flight', 'another refresh holds the lock')
@@ -404,8 +428,10 @@ export async function refreshCodexSubscriptionConnection(
       connectionKey: key,
       lockToken,
     })
+    // Point of no return: the provider may have replaced the token that is stored.
+    // The new one is stored whoever is an administrator now.
     try {
-      return await rotateCodexSubscriptionCredentials(
+      const refreshed = await rotateCodexSubscriptionCredentials(
         deps.db,
         deps.encryptionKey,
         secrets.credentialRevision,
@@ -418,6 +444,11 @@ export async function refreshCodexSubscriptionConnection(
         },
         key
       )
+      log.info(
+        { event: 'codex_oauth_refreshed', connectionKey: key, startedBy: deps.startedBy },
+        'Codex token refreshed'
+      )
+      return refreshed
     } catch (err) {
       if (err instanceof CodexSubscriptionStaleRevisionError) {
         throw new CodexSubscriptionOAuthError('stale_revision', 'refresh lost the credential race')
@@ -441,8 +472,12 @@ export async function revokeCodexSubscription(
   requireEnabled(deps)
   const key = connectionKeyOf(deps)
   const secrets = await loadCodexSubscriptionSecrets(deps.db, deps.encryptionKey, key)
-  const local = await revokeCodexSubscriptionConnection(deps.db, key)
-  await rebuildLiveCodexUnionAllowlist(deps.db)
+  const local = await writeFor(deps, async tx => {
+    const revoked = await revokeCodexSubscriptionConnection(tx ?? deps.db, key)
+    await rebuildLiveCodexUnionAllowlist(tx ?? deps.db)
+    return revoked
+  })
+  // Point of no return: the provider hears of it whoever is an administrator now.
   if (secrets?.refreshToken) {
     try {
       const revokePayload: Record<string, string> = {
@@ -455,7 +490,10 @@ export async function revokeCodexSubscription(
       log.warn({ event: 'codex_oauth_upstream_revoke_failed', err }, 'upstream revoke failed')
     }
   }
-  log.info({ event: 'codex_oauth_revoked_local' }, 'local Codex subscription revoked')
+  log.info(
+    { event: 'codex_oauth_revoked_local', startedBy: deps.startedBy },
+    'local Codex subscription revoked'
+  )
   return local ?? { connectionKey: key, status: 'disconnected' }
 }
 
@@ -492,17 +530,53 @@ async function persistGrantedTokens(
   state: string
 ): Promise<CodexSubscriptionSafeConnection> {
   const key = normalizeCodexConnectionKey(connectionKey)
+  try {
+    const stored = await writeFor(deps, tx =>
+      storeGrantedTokens(tx ?? deps.db, deps, intent, parsed, key, state)
+    )
+    // Point of no return: the grant is stored, and what follows only completes it.
+    log.info(
+      { event: 'codex_oauth_persisted', connectionKey: key, startedBy: deps.startedBy },
+      'Codex grant persisted'
+    )
+    return stored
+  } catch (err) {
+    // Only here: a statement that failed has ended the transaction of the write.
+    if (isCodexConnectionKeyConflict(err)) {
+      throw await lostKeyRaceError(deps, key, state, 'a concurrent grant created this connection')
+    }
+    if (err instanceof CodexSubscriptionStaleRevisionError) {
+      throw await lostKeyRaceError(deps, key, state, 'connection was replaced concurrently')
+    }
+    if (err instanceof CodexSubscriptionFingerprintConflictError) {
+      throw new CodexSubscriptionOAuthError(
+        'fingerprint_in_use',
+        'a live Codex subscription already uses this ChatGPT account'
+      )
+    }
+    throw err
+  }
+}
+
+async function storeGrantedTokens(
+  db: DbClient,
+  deps: CodexOAuthDeps,
+  intent: CodexSubscriptionOAuthIntent,
+  parsed: ParsedCodexToken,
+  key: string,
+  state: string
+): Promise<CodexSubscriptionSafeConnection> {
   // Revoke cancels pending states, but a completion may already have consumed
   // its state when the revoke landed. That authorization predates the revoke
   // and must not recreate the grant; a flow started after the revoke may.
-  if (await wasCodexConnectionRevokedSinceOAuthState(deps.db, key, state)) {
+  if (await wasCodexConnectionRevokedSinceOAuthState(db, key, state)) {
     log.warn(
       { event: 'codex_oauth_completion_revoked', connectionKey: key },
       'OAuth completion predates a revoke of its connection'
     )
     throw revokedDuringAuthorizationError()
   }
-  const existing = await getSafeCodexSubscriptionConnection(deps.db, key)
+  const existing = await getSafeCodexSubscriptionConnection(db, key)
   if (existing?.revokedAt || existing?.status === 'revoked') {
     throw new CodexSubscriptionOAuthError(
       'not_connected',
@@ -534,50 +608,15 @@ async function persistGrantedTokens(
     )
   }
   if (!existing) {
-    try {
-      const created = await insertInitialCodexSubscriptionConnection(
-        deps.db,
-        deps.encryptionKey,
-        write,
-        key
-      )
-      log.info({ event: 'codex_oauth_persisted', connectionKey: key }, 'Codex grant persisted')
-      return created
-    } catch (err) {
-      if (isCodexConnectionKeyConflict(err)) {
-        throw await lostKeyRaceError(deps, key, state, 'a concurrent grant created this connection')
-      }
-      if (err instanceof CodexSubscriptionFingerprintConflictError) {
-        throw new CodexSubscriptionOAuthError(
-          'fingerprint_in_use',
-          'a live Codex subscription already uses this ChatGPT account'
-        )
-      }
-      throw err
-    }
+    return insertInitialCodexSubscriptionConnection(db, deps.encryptionKey, write, key)
   }
-  try {
-    const rotated = await rotateCodexSubscriptionCredentials(
-      deps.db,
-      deps.encryptionKey,
-      existing.credentialRevision,
-      write,
-      key
-    )
-    log.info({ event: 'codex_oauth_persisted', connectionKey: key }, 'Codex grant persisted')
-    return rotated
-  } catch (err) {
-    if (err instanceof CodexSubscriptionStaleRevisionError) {
-      throw await lostKeyRaceError(deps, key, state, 'connection was replaced concurrently')
-    }
-    if (err instanceof CodexSubscriptionFingerprintConflictError) {
-      throw new CodexSubscriptionOAuthError(
-        'fingerprint_in_use',
-        'a live Codex subscription already uses this ChatGPT account'
-      )
-    }
-    throw err
-  }
+  return rotateCodexSubscriptionCredentials(
+    db,
+    deps.encryptionKey,
+    existing.credentialRevision,
+    write,
+    key
+  )
 }
 
 type ParsedCodexToken = {
@@ -591,6 +630,7 @@ type ParsedCodexToken = {
 /**
  * Refresh the ChatGPT access token without bumping credential_revision.
  * Authorize tickets bind that revision; rotating it after issue invalidates them.
+ * An agent that needs a token passes no administrator, and is not checked.
  */
 export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise<void> {
   requireEnabled(deps)
@@ -605,18 +645,20 @@ export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise
     secrets.accessTokenExpiresAt.getTime() - Date.now() < ACCESS_TOKEN_REFRESH_SKEW_MS
   if (secrets.accessToken && !expiring && accountId) {
     if (!secrets.chatgptAccountId) {
-      await persistCodexChatgptAccountId(deps.db, deps.encryptionKey, accountId, key)
+      const known = accountId
+      await writeFor(deps, tx =>
+        persistCodexChatgptAccountId(tx ?? deps.db, deps.encryptionKey, known, key)
+      )
     }
     return
   }
 
+  const acquire = (token: string) =>
+    writeFor(deps, tx =>
+      acquireCodexSubscriptionRefreshLock(tx ?? deps.db, token, REFRESH_LOCK_TTL_MS, key)
+    )
   let lockToken = randomBytes(16).toString('hex')
-  let locked = await acquireCodexSubscriptionRefreshLock(
-    deps.db,
-    lockToken,
-    REFRESH_LOCK_TTL_MS,
-    key
-  )
+  let locked = await acquire(lockToken)
   if (!locked) {
     // The winner's upstream token exchange takes seconds. A single 400 ms
     // peek loses every concurrent completion at the hourly expiry boundary.
@@ -630,7 +672,9 @@ export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise
       const waitedAccountId = latest.chatgptAccountId || chatgptAccountIdFromJwt(latest.accessToken)
       if (accessTokenIsUsable(latest)) {
         if (waitedAccountId && !latest.chatgptAccountId) {
-          await persistCodexChatgptAccountId(deps.db, deps.encryptionKey, waitedAccountId, key)
+          await writeFor(deps, tx =>
+            persistCodexChatgptAccountId(tx ?? deps.db, deps.encryptionKey, waitedAccountId, key)
+          )
         }
         return
       }
@@ -638,12 +682,7 @@ export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise
         throw new CodexSubscriptionOAuthError('refresh_in_flight', 'another refresh holds the lock')
       }
       lockToken = randomBytes(16).toString('hex')
-      locked = await acquireCodexSubscriptionRefreshLock(
-        deps.db,
-        lockToken,
-        REFRESH_LOCK_TTL_MS,
-        key
-      )
+      locked = await acquire(lockToken)
       if (locked) break
     }
   }
@@ -657,6 +696,7 @@ export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise
       connectionKey: key,
       lockToken,
     })
+    // Point of no return, as in refreshCodexSubscriptionConnection.
     accountId = token.chatgptAccountId || chatgptAccountIdFromJwt(token.accessToken) || accountId
     await updateCodexAccessTokenInPlace(
       deps.db,
@@ -669,6 +709,10 @@ export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise
         chatgptAccountId: accountId,
       },
       key
+    )
+    log.info(
+      { event: 'codex_oauth_refreshed', connectionKey: key, startedBy: deps.startedBy },
+      'Codex token refreshed'
     )
   } catch (err) {
     if (err instanceof CodexSubscriptionStaleRevisionError) {
@@ -684,8 +728,9 @@ export async function ensureFreshCodexAccessToken(deps: CodexOAuthDeps): Promise
 }
 
 /**
- * Fail-soft first catalog fetch after OAuth persist. Never throws: a connected
- * grant stays connected when ChatGPT catalog is unavailable.
+ * Fail-soft first catalog fetch after OAuth persist. Only throws when the
+ * administrator who asked is refused: a connected grant stays connected when
+ * ChatGPT catalog is unavailable.
  */
 export async function runCodexCatalogSync(
   deps: CodexOAuthDeps,
@@ -700,9 +745,13 @@ export async function runCodexCatalogSync(
     if (!secrets?.accessToken) {
       return { ok: false, catalogStatus: 'never_synced', reason: 'no_grant' }
     }
-    const synced = await syncCodexSubscriptionCatalog(deps.db, transport, secrets.accessToken, {
-      connectionKey: key,
-    })
+    const synced = await syncCodexSubscriptionCatalog(
+      deps.db,
+      transport,
+      secrets.accessToken,
+      { connectionKey: key },
+      { admin: deps.admin, startedBy: deps.startedBy }
+    )
     if (!synced.connection) {
       return { ok: false, catalogStatus: 'never_synced', reason: 'stale_revision' }
     }
@@ -726,6 +775,7 @@ export async function runCodexCatalogSync(
       connection: synced.connection,
     }
   } catch (err) {
+    if (isAdminRefusal(err)) throw err
     log.warn(
       { err, event: 'codex_catalog_auto_sync_failed', connectionKey: key },
       'automatic catalog sync after grant failed'
@@ -744,6 +794,7 @@ async function exchangeAuthorizationCode(
   pkceVerifier: string,
   redirectUri = deps.redirectUri
 ): Promise<ParsedCodexToken> {
+  await deps.admin?.check()
   const result = await postForm(deps, CODEX_OAUTH_TOKEN_URL, {
     grant_type: 'authorization_code',
     code,
@@ -770,6 +821,7 @@ async function exchangeRefreshToken(
   refreshToken: string,
   fence: { expectedRevision: number; connectionKey: string; lockToken: string }
 ): Promise<ParsedCodexToken> {
+  await deps.admin?.check()
   const result = await postForm(deps, CODEX_OAUTH_TOKEN_URL, {
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
@@ -889,6 +941,7 @@ async function pollDeviceAuthorization(
   | { kind: 'expired' }
   | { kind: 'denied' }
 > {
+  await deps.admin?.check()
   const result = await postJson(deps, CODEX_OAUTH_DEVICE_TOKEN_URL, {
     device_auth_id: handle.deviceAuthId,
     user_code: handle.userCode,

@@ -36,6 +36,8 @@ import {
   insertGrokSubscriptionOAuthState,
   peekPendingGrokSubscriptionOAuthState,
 } from './grokSubscriptionOAuthState.js'
+import { isAdminRefusal } from './identity/adminRefusal.js'
+import { type SubscriptionWork, writeFor } from './subscriptionAdmin.js'
 
 const log = rootLogger.child({ module: 'grok-subscription-oauth' })
 
@@ -139,7 +141,7 @@ export class GrokSubscriptionOAuthError extends Error {
   }
 }
 
-export type GrokOAuthDeps = {
+export type GrokOAuthDeps = SubscriptionWork & {
   db: DbClient
   encryptionKey: Buffer
   fetchFn: typeof fetch
@@ -225,6 +227,11 @@ export type GrokCatalogSyncResult =
        * change?" — only this field can.
        */
       persisted?: boolean
+      /**
+       * The administrator is refused after a status was stored. It is still to be
+       * published; then this error is the answer. Without such a status it is thrown.
+       */
+      refused?: unknown
     }
 
 export async function getGrokSubscriptionConnection(
@@ -242,6 +249,7 @@ export async function startGrokDeviceConnect(
   requireEnabled(deps)
   const connectionKey = connectionKeyOf(deps)
   await assertKeyNotRevoked(deps, connectionKey)
+  await deps.admin?.check()
   const started = await postForm(deps, GROK_OAUTH_DEVICE_URL, {
     client_id: deps.clientId,
     scope: GROK_OAUTH_SCOPES.join(' '),
@@ -262,14 +270,19 @@ export async function startGrokDeviceConnect(
   const intervalSeconds = parsePositiveNumber(body.interval, 5)
   const expiresAt = parseDeviceExpiry(body)
   const state = randomBytes(24).toString('base64url')
-  const safe = await insertGrokSubscriptionOAuthState(deps.db, deps.encryptionKey, {
-    state,
-    intent,
-    deviceCode,
-    expiresAt,
-    connectionKey,
-  })
-  log.info({ event: 'grok_oauth_device_start', intent: safe.intent }, 'device OAuth start')
+  const safe = await writeFor(deps, tx =>
+    insertGrokSubscriptionOAuthState(tx ?? deps.db, deps.encryptionKey, {
+      state,
+      intent,
+      deviceCode,
+      expiresAt,
+      connectionKey,
+    })
+  )
+  log.info(
+    { event: 'grok_oauth_device_start', intent: safe.intent, startedBy: deps.startedBy },
+    'device OAuth start'
+  )
   return {
     userCode,
     verificationUri,
@@ -293,7 +306,8 @@ export async function pollGrokDevice(
   }
   completionConnectionKey(deps, pending.safe.connectionKey)
   if (pending.safe.expiresAt.getTime() <= Date.now()) {
-    await expireGrokSubscriptionOAuthState(deps.db, state)
+    await deps.admin?.check()
+    await writeFor(deps, tx => expireGrokSubscriptionOAuthState(tx ?? deps.db, state))
     return { status: 'expired' }
   }
   if (!pending.deviceCode) {
@@ -314,14 +328,16 @@ export async function pollGrokDevice(
     }
   }
   if (tokenResult.kind === 'expired') {
-    await expireGrokSubscriptionOAuthState(deps.db, state)
+    await writeFor(deps, tx => expireGrokSubscriptionOAuthState(tx ?? deps.db, state))
     return { status: 'expired' }
   }
   if (tokenResult.kind === 'denied') {
-    await cancelGrokSubscriptionOAuthState(deps.db, state)
+    await writeFor(deps, tx => cancelGrokSubscriptionOAuthState(tx ?? deps.db, state))
     return { status: 'denied' }
   }
-  const consumed = await consumeGrokSubscriptionOAuthState(deps.db, deps.encryptionKey, state)
+  const consumed = await writeFor(deps, tx =>
+    consumeGrokSubscriptionOAuthState(tx ?? deps.db, deps.encryptionKey, state)
+  )
   if (!consumed) {
     throw new GrokSubscriptionOAuthError('state_replayed', 'device state was consumed concurrently')
   }
@@ -344,11 +360,8 @@ export async function refreshGrokSubscriptionConnection(
     throw new GrokSubscriptionOAuthError('not_connected', 'no active Grok subscription')
   }
   const lockToken = randomBytes(16).toString('hex')
-  const locked = await acquireGrokSubscriptionRefreshLock(
-    deps.db,
-    lockToken,
-    REFRESH_LOCK_TTL_MS,
-    key
+  const locked = await writeFor(deps, tx =>
+    acquireGrokSubscriptionRefreshLock(tx ?? deps.db, lockToken, REFRESH_LOCK_TTL_MS, key)
   )
   if (!locked) {
     throw new GrokSubscriptionOAuthError('refresh_in_flight', 'another refresh holds the lock')
@@ -367,11 +380,13 @@ export async function revokeGrokSubscription(
   const key = connectionKeyOf(deps)
   const secrets = await loadGrokSubscriptionSecrets(deps.db, deps.encryptionKey, key)
   const runInTransaction = deps.withTransaction ?? defaultGrokTransactionRunner
-  const local = await runInTransaction(async tx => {
+  const revoke = async (tx: DbClient) => {
     const revoked = await revokeGrokSubscriptionConnection(tx, key)
     await rebuildLiveGrokUnionAllowlist(tx)
     return revoked
-  })
+  }
+  const local = await writeFor(deps, tx => (tx ? revoke(tx) : runInTransaction(revoke)))
+  // Point of no return: the provider hears of it whoever is an administrator now.
   if (secrets?.refreshToken) {
     try {
       await postForm(deps, GROK_OAUTH_REVOKE_URL, {
@@ -383,11 +398,20 @@ export async function revokeGrokSubscription(
       log.warn({ event: 'grok_oauth_upstream_revoke_failed', err }, 'upstream revoke failed')
     }
   }
-  log.info({ event: 'grok_oauth_revoked_local' }, 'local Grok subscription revoked')
+  log.info(
+    { event: 'grok_oauth_revoked_local', startedBy: deps.startedBy },
+    'local Grok subscription revoked'
+  )
   return local ?? { connectionKey: key, status: 'disconnected' }
 }
 
+/** An agent that needs a token passes no administrator, and is not checked. */
 export async function ensureFreshGrokAccessToken(deps: GrokOAuthDeps): Promise<void> {
+  await refreshExpiringToken(deps)
+}
+
+/** Returns whether a refresh has stored a status that is to be published. */
+async function refreshExpiringToken(deps: GrokOAuthDeps): Promise<boolean> {
   requireEnabled(deps)
   const key = connectionKeyOf(deps)
   const secrets = await loadGrokSubscriptionSecrets(deps.db, deps.encryptionKey, key)
@@ -397,15 +421,14 @@ export async function ensureFreshGrokAccessToken(deps: GrokOAuthDeps): Promise<v
   const expiring =
     secrets.accessTokenExpiresAt != null &&
     secrets.accessTokenExpiresAt.getTime() - Date.now() < ACCESS_TOKEN_REFRESH_SKEW_MS
-  if (secrets.accessToken && !expiring) return
+  if (secrets.accessToken && !expiring) return false
 
+  const acquire = (token: string) =>
+    writeFor(deps, tx =>
+      acquireGrokSubscriptionRefreshLock(tx ?? deps.db, token, REFRESH_LOCK_TTL_MS, key)
+    )
   let lockToken = randomBytes(16).toString('hex')
-  let locked = await acquireGrokSubscriptionRefreshLock(
-    deps.db,
-    lockToken,
-    REFRESH_LOCK_TTL_MS,
-    key
-  )
+  let locked = await acquire(lockToken)
   if (!locked) {
     const deadline = Date.now() + REFRESH_LOCK_TTL_MS
     while (true) {
@@ -414,22 +437,18 @@ export async function ensureFreshGrokAccessToken(deps: GrokOAuthDeps): Promise<v
       if (!latest) {
         throw new GrokSubscriptionOAuthError('no_grant', 'encrypted refresh token missing')
       }
-      if (accessTokenIsUsable(latest)) return
+      if (accessTokenIsUsable(latest)) return false
       if (Date.now() >= deadline) {
         throw new GrokSubscriptionOAuthError('refresh_in_flight', 'another refresh holds the lock')
       }
       lockToken = randomBytes(16).toString('hex')
-      locked = await acquireGrokSubscriptionRefreshLock(
-        deps.db,
-        lockToken,
-        REFRESH_LOCK_TTL_MS,
-        key
-      )
+      locked = await acquire(lockToken)
       if (locked) break
     }
   }
   try {
-    await rotateLockedRefresh(deps, key, lockToken)
+    const { status } = await rotateLockedRefresh(deps, key, lockToken)
+    return status === 'reauth_required'
   } finally {
     await releaseGrokSubscriptionRefreshLock(deps.db, lockToken, key)
   }
@@ -441,9 +460,10 @@ export async function runGrokCatalogSync(
   transport: GrokCatalogTransport
 ): Promise<GrokCatalogSyncResult> {
   const key = assertGrokConnectionKey(connectionKey)
+  let statusStored = false
   try {
     const keyed = { ...deps, connectionKey: key }
-    await ensureFreshGrokAccessToken(keyed)
+    statusStored = await refreshExpiringToken(keyed)
     const secrets = await loadGrokSubscriptionSecrets(deps.db, deps.encryptionKey, key)
     if (!secrets?.accessToken) {
       return { ok: false, catalogStatus: 'never_synced', reason: 'no_grant' }
@@ -453,7 +473,7 @@ export async function runGrokCatalogSync(
       transport,
       secrets.accessToken,
       { connectionKey: key },
-      { withTransaction: deps.withTransaction }
+      { withTransaction: deps.withTransaction, admin: deps.admin, startedBy: deps.startedBy }
     )
     if (!synced.connection) {
       return { ok: false, catalogStatus: 'never_synced', reason: 'stale_revision' }
@@ -463,6 +483,10 @@ export async function runGrokCatalogSync(
     }
     return { ok: true, catalogStatus: 'ready', connection: synced.connection }
   } catch (err) {
+    if (isAdminRefusal(err)) {
+      if (!statusStored) throw err
+      return { ok: false, catalogStatus: 'never_synced', persisted: true, refused: err }
+    }
     log.warn(
       { err, event: 'grok_catalog_auto_sync_failed', connectionKey: key },
       'automatic catalog sync after grant failed'
@@ -491,6 +515,8 @@ async function rotateLockedRefresh(
     lockToken,
     connectionKey: key,
   })
+  // Point of no return: the provider may have replaced the token that is stored. The
+  // new one is stored whoever is an administrator now.
   try {
     const persisted = await persistGrokRefreshCiphertextFirst(deps.db, deps.encryptionKey, {
       connectionKey: key,
@@ -498,6 +524,10 @@ async function rotateLockedRefresh(
       lockToken,
       refreshToken: pair.refreshToken,
     })
+    log.info(
+      { event: 'grok_oauth_refreshed', connectionKey: key, startedBy: deps.startedBy },
+      'Grok token refreshed'
+    )
     let subject: string
     try {
       subject = subjectFromTokens(pair.idToken, pair.accessToken)
@@ -549,8 +579,43 @@ async function persistGrantedTokens(
   connectionKey: string
 ): Promise<GrokSubscriptionSafeConnection> {
   const key = assertGrokConnectionKey(connectionKey)
+  try {
+    const stored = await writeFor(deps, tx =>
+      storeGrantedTokens(tx ?? deps.db, deps, intent, parsed, key)
+    )
+    // Point of no return: the grant is stored, and what follows only completes it.
+    log.info(
+      { event: 'grok_oauth_persisted', connectionKey: key, startedBy: deps.startedBy },
+      'Grok grant persisted'
+    )
+    return stored
+  } catch (err) {
+    // Only here: a statement that failed has ended the transaction of the write.
+    if (err instanceof GrokSubscriptionConnectionKeyConflictError) {
+      throw await lostKeyRaceError(deps, key, 'a concurrent grant created this connection')
+    }
+    if (err instanceof GrokSubscriptionStaleRevisionError) {
+      throw await lostKeyRaceError(deps, key, 'connection was replaced concurrently')
+    }
+    if (err instanceof GrokSubscriptionFingerprintConflictError) {
+      throw new GrokSubscriptionOAuthError(
+        'fingerprint_in_use',
+        'a live Grok subscription already uses this account'
+      )
+    }
+    throw err
+  }
+}
+
+async function storeGrantedTokens(
+  db: DbClient,
+  deps: GrokOAuthDeps,
+  intent: GrokSubscriptionOAuthIntent,
+  parsed: ParsedGrokToken,
+  key: string
+): Promise<GrokSubscriptionSafeConnection> {
   // Tombstone-aware: a key revoked after this flow started must not be revived.
-  const existing = await getGrokSubscriptionConnectionIncludingRevoked(deps.db, key)
+  const existing = await getGrokSubscriptionConnectionIncludingRevoked(db, key)
   if (isRevoked(existing)) throw revokedKeyError()
   if (
     existing?.accountFingerprint &&
@@ -570,50 +635,15 @@ async function persistGrantedTokens(
     status: 'connected' as const,
   }
   if (!existing) {
-    try {
-      const created = await insertInitialGrokSubscriptionConnection(
-        deps.db,
-        deps.encryptionKey,
-        write,
-        key
-      )
-      log.info({ event: 'grok_oauth_persisted', connectionKey: key }, 'Grok grant persisted')
-      return created
-    } catch (err) {
-      if (err instanceof GrokSubscriptionConnectionKeyConflictError) {
-        throw await lostKeyRaceError(deps, key, 'a concurrent grant created this connection')
-      }
-      if (err instanceof GrokSubscriptionFingerprintConflictError) {
-        throw new GrokSubscriptionOAuthError(
-          'fingerprint_in_use',
-          'a live Grok subscription already uses this account'
-        )
-      }
-      throw err
-    }
+    return insertInitialGrokSubscriptionConnection(db, deps.encryptionKey, write, key)
   }
-  try {
-    const rotated = await rotateGrokSubscriptionCredentials(
-      deps.db,
-      deps.encryptionKey,
-      existing.credentialRevision,
-      write,
-      key
-    )
-    log.info({ event: 'grok_oauth_persisted', connectionKey: key }, 'Grok grant persisted')
-    return rotated
-  } catch (err) {
-    if (err instanceof GrokSubscriptionStaleRevisionError) {
-      throw await lostKeyRaceError(deps, key, 'connection was replaced concurrently')
-    }
-    if (err instanceof GrokSubscriptionFingerprintConflictError) {
-      throw new GrokSubscriptionOAuthError(
-        'fingerprint_in_use',
-        'a live Grok subscription already uses this account'
-      )
-    }
-    throw err
-  }
+  return rotateGrokSubscriptionCredentials(
+    db,
+    deps.encryptionKey,
+    existing.credentialRevision,
+    write,
+    key
+  )
 }
 
 /**
@@ -652,6 +682,7 @@ async function pollDeviceAuthorization(
   | { kind: 'expired' }
   | { kind: 'denied' }
 > {
+  await deps.admin?.check()
   const result = await postForm(deps, GROK_OAUTH_TOKEN_URL, {
     grant_type: GROK_OAUTH_DEVICE_GRANT,
     device_code: deviceCode,
@@ -683,6 +714,7 @@ async function exchangeRefreshToken(
   refreshToken: string,
   fence: { expectedRevision: number; lockToken: string; connectionKey: string }
 ): Promise<GrokTokenPair> {
+  await deps.admin?.check()
   const result = await postForm(deps, GROK_OAUTH_TOKEN_URL, {
     grant_type: 'refresh_token',
     refresh_token: refreshToken,

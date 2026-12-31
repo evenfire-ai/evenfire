@@ -5,7 +5,7 @@ import { config } from '../../config.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
-import { findAdminById } from '../../services/adminAuthService.js'
+import { adminRoute, beforeAdminEffect, writeAsAdmin } from '../../services/identity/adminEffect.js'
 import {
   deleteConnection,
   getRegistryConnection,
@@ -13,10 +13,12 @@ import {
   markConnected,
   upsertPendingConnection,
 } from '../../services/registryConnectionDb.js'
+import { invalidateRegistryIdentityCaches } from '../../services/registryIdentityCache.js'
 import {
   RegistrySigningMaterialUnavailableError,
   signPop,
 } from '../../services/registryPopSigner.js'
+import { registryAdminOf } from './registryAdmin.js'
 
 /**
  * The self-hosted connect flow (spec §6.1/§6.3). control-ui JWT auth; the
@@ -82,7 +84,12 @@ export function createRegistryConnectRouter(): Router {
   // markConnected encrypts and writes to
   // Postgres AFTER the registry has already burned the one-time secret, so a
   // throw here must be a value the caller can act on, never an unhandled 500.
+  //
+  // The claim is the point of no return: the administrator is checked right before
+  // it, and what it returns is stored in any case, because it is told only once. A
+  // refusal propagates as well, and leaves the token for another administrator.
   async function redeemClaim(input: {
+    req: Request
     deploymentId: string
     keyId: string
     privateKeyPem: string
@@ -94,6 +101,7 @@ export function createRegistryConnectRouter(): Router {
       sub: input.adminId,
       kid: input.keyId,
     })
+    await beforeAdminEffect(input.req)
     try {
       const claimRes = await fetch(`${base()}/claim`, {
         method: 'POST',
@@ -174,9 +182,8 @@ export function createRegistryConnectRouter(): Router {
       res.status(409).json({ error: 'registry_url_not_configured' })
       return null
     }
-    const sub = (req as UiAuthedRequest).adminAuth?.sub
-    const admin = sub ? await findAdminById(sub) : null
-    if (!admin || admin.status !== 'active') {
+    const admin = await registryAdminOf(req)
+    if (!admin) {
       res.status(401).json({ error: 'unauthorized' })
       return null
     }
@@ -363,7 +370,7 @@ export function createRegistryConnectRouter(): Router {
       },
       onBackendUnavailable: 'process-memory',
     }),
-    async (req, res, next) => {
+    adminRoute('outside', async (req, res, next) => {
       try {
         const ctx = await requireSelfHostedAdmin(req, res)
         if (!ctx) return
@@ -398,6 +405,7 @@ export function createRegistryConnectRouter(): Router {
         // Register PoP: signed by the NEW key, NO kid (the registry verifies it
         // against the body public_key_pem); its sub becomes designated_admin_sub.
         const pop = signPop({ privateKeyPem: privateKey, sub: ctx.adminId })
+        await beforeAdminEffect(req)
         const regRes = await fetch(`${base()}/register`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -484,7 +492,9 @@ export function createRegistryConnectRouter(): Router {
         const hasClaimToken = typeof reg.claim_token === 'string'
         // Persist BEFORE claiming. The keypair is the only artifact that can
         // recover this deployment (rotate is PoP-gated); claiming first and dying
-        // before the write would burn the one-time token AND lose the key.
+        // before the write would burn the one-time token AND lose the key. For the
+        // same reason the administrator is not checked again: the registration has
+        // happened, and somebody else can finish it with the key.
         await upsertPendingConnection({
           deploymentId: reg.deployment_id,
           keyId: reg.key_id,
@@ -512,6 +522,7 @@ export function createRegistryConnectRouter(): Router {
           return
         }
         const outcome = await redeemClaim({
+          req,
           deploymentId: reg.deployment_id,
           keyId: reg.key_id,
           privateKeyPem: privateKey,
@@ -543,64 +554,69 @@ export function createRegistryConnectRouter(): Router {
         if (respondToSigningMaterialFailure(err, res, 'registration')) return
         next(err)
       }
-    }
+    })
   )
 
   // POST claim — redeem the claim token (PoP in the DPoP header), persist creds.
-  router.post('/admin/registry/connect/claim', requireAuthForControlUI, async (req, res, next) => {
-    try {
-      const ctx = await requireSelfHostedAdmin(req, res)
-      if (!ctx) return
-      const row = await getRegistryConnection()
-      if (!row || row.status === 'connected') {
-        res.status(409).json({ error: 'not_pending' })
-        return
+  router.post(
+    '/admin/registry/connect/claim',
+    requireAuthForControlUI,
+    adminRoute('outside', async (req, res, next) => {
+      try {
+        const ctx = await requireSelfHostedAdmin(req, res)
+        if (!ctx) return
+        const row = await getRegistryConnection()
+        if (!row || row.status === 'connected') {
+          res.status(409).json({ error: 'not_pending' })
+          return
+        }
+        const claimToken = (req.body as { claim_token?: unknown })?.claim_token
+        if (typeof claimToken !== 'string') {
+          res.status(400).json({ error: 'invalid_request' })
+          return
+        }
+        const outcome = await redeemClaim({
+          req,
+          deploymentId: row.deploymentId,
+          keyId: row.keyId,
+          privateKeyPem: row.privateKeyPem,
+          adminId: ctx.adminId,
+          claimToken,
+        })
+        switch (outcome.kind) {
+          case 'connected':
+            res.status(200).json({ state: 'connected', org: outcome.org })
+            return
+          case 'expired':
+            res.status(410).json({ error: 'claim_expired' })
+            return
+          case 'rejected':
+            res.status(401).json({ error: 'claim_rejected' })
+            return
+          case 'already_claimed':
+            res.status(409).json({ error: 'already_claimed' })
+            return
+          case 'client_unavailable':
+            res.status(409).json({ error: 'client_unavailable' })
+            return
+          case 'superseded':
+            res.status(409).json({ error: 'connection_superseded' })
+            return
+          // Preserves today's behaviour exactly: a registry-unreachable failure
+          // threw out of this handler and became a 500. Collapsing it to 502 here
+          // would be a silent contract change for the manual route.
+          case 'unreachable':
+            throw outcome.err
+          case 'error':
+            res.status(502).json({ error: 'registry_integration_error' })
+            return
+        }
+      } catch (err) {
+        if (respondToSigningMaterialFailure(err, res, 'claim')) return
+        next(err)
       }
-      const claimToken = (req.body as { claim_token?: unknown })?.claim_token
-      if (typeof claimToken !== 'string') {
-        res.status(400).json({ error: 'invalid_request' })
-        return
-      }
-      const outcome = await redeemClaim({
-        deploymentId: row.deploymentId,
-        keyId: row.keyId,
-        privateKeyPem: row.privateKeyPem,
-        adminId: ctx.adminId,
-        claimToken,
-      })
-      switch (outcome.kind) {
-        case 'connected':
-          res.status(200).json({ state: 'connected', org: outcome.org })
-          return
-        case 'expired':
-          res.status(410).json({ error: 'claim_expired' })
-          return
-        case 'rejected':
-          res.status(401).json({ error: 'claim_rejected' })
-          return
-        case 'already_claimed':
-          res.status(409).json({ error: 'already_claimed' })
-          return
-        case 'client_unavailable':
-          res.status(409).json({ error: 'client_unavailable' })
-          return
-        case 'superseded':
-          res.status(409).json({ error: 'connection_superseded' })
-          return
-        // Preserves today's behaviour exactly: a registry-unreachable failure
-        // threw out of this handler and became a 500. Collapsing it to 502 here
-        // would be a silent contract change for the manual route.
-        case 'unreachable':
-          throw outcome.err
-        case 'error':
-          res.status(502).json({ error: 'registry_integration_error' })
-          return
-      }
-    } catch (err) {
-      if (respondToSigningMaterialFailure(err, res, 'claim')) return
-      next(err)
-    }
-  })
+    })
+  )
 
   // POST recover — finish an auto-approved connection whose inline claim failed.
   // Explicit POST rather than a side effect of GET: GET has a second caller
@@ -624,7 +640,7 @@ export function createRegistryConnectRouter(): Router {
       },
       onBackendUnavailable: 'process-memory',
     }),
-    async (req, res, next) => {
+    adminRoute('outside', async (req, res, next) => {
       try {
         const ctx = await requireSelfHostedAdmin(req, res)
         if (!ctx) return
@@ -667,6 +683,7 @@ export function createRegistryConnectRouter(): Router {
           sub: ctx.adminId,
           kid: row.keyId,
         })
+        await beforeAdminEffect(req)
         try {
           const rotRes = await fetch(`${base()}/${row.deploymentId}/claim-token`, {
             method: 'POST',
@@ -697,6 +714,7 @@ export function createRegistryConnectRouter(): Router {
           return
         }
         const outcome = await redeemClaim({
+          req,
           deploymentId: row.deploymentId,
           keyId: row.keyId,
           privateKeyPem: row.privateKeyPem,
@@ -741,20 +759,28 @@ export function createRegistryConnectRouter(): Router {
         if (respondToSigningMaterialFailure(err, res, 'recovery')) return
         next(err)
       }
-    }
+    })
   )
 
-  // DELETE — disconnect (drop the row).
-  router.delete('/admin/registry/connect', requireAuthForControlUI, async (req, res, next) => {
-    try {
+  // DELETE — disconnect (drop the row). The registry is not told, so this also works
+  // while it does not answer.
+  router.delete(
+    '/admin/registry/connect',
+    requireAuthForControlUI,
+    adminRoute('database', async (req, res) => {
       const ctx = await requireSelfHostedAdmin(req, res, { requireRegistryUrl: false })
       if (!ctx) return
-      await deleteConnection()
+      try {
+        await writeAsAdmin(req, db => deleteConnection(db))
+      } finally {
+        // Until the commit every other request still reads the row, and caches it with
+        // the tokens that it gets for it. So all of that ends once more after it, also
+        // when the answer of the commit was lost.
+        invalidateRegistryIdentityCaches()
+      }
       res.status(204).end()
-    } catch (err) {
-      next(err)
-    }
-  })
+    })
+  )
 
   return router
 }

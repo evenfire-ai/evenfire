@@ -15,7 +15,11 @@ import { IDENTITY_MIGRATION_FOUNDATION_MIGRATION } from './identityMigrationFoun
 import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
 import { NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION } from './notificationChannelFallbackDefaultOff.js'
 import { NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION } from './notificationPreferredMediumAllowsTeams.js'
+import { OIDC_ADMIN_SIGN_IN_MIGRATION } from './oidcAdminSignIn.js'
 import { hasPostSchemaWork, preparePr1Migration } from './pr1OnlineIndexPlan.js'
+import { TRIGGER_GRANTS_MEMBER_ACTOR_MIGRATION } from './triggerGrantsMemberActor.js'
+import { UNIFIED_IDENTITY_MIGRATION_VERSIONS } from './unifiedIdentityAuthority.js'
+import { UNIFIED_IDENTITY_CODEX_SIGN_IN_MIGRATION } from './unifiedIdentityCodexSignIn.js'
 import { WORKFLOW_APPROVAL_LINK_CODE_LIMITS_MIGRATION } from './workflowApprovalLinkCodeLimits.js'
 import { WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION } from './workflowApprovalLinkCodeUnique.js'
 import { WORKFLOW_APPROVAL_MEDIUM_DIRECTORY_USER_ID_MIGRATION } from './workflowApprovalMediumDirectoryUserId.js'
@@ -110,6 +114,10 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION,
   EXTERNAL_CHANNEL_REFUSED_MESSAGES_MIGRATION,
   IDENTITY_MIGRATION_FOUNDATION_MIGRATION,
+  ...UNIFIED_IDENTITY_MIGRATION_VERSIONS,
+  UNIFIED_IDENTITY_CODEX_SIGN_IN_MIGRATION,
+  OIDC_ADMIN_SIGN_IN_MIGRATION,
+  TRIGGER_GRANTS_MEMBER_ACTOR_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {
@@ -117,9 +125,9 @@ export type MigrationDescriptor = {
   legacyVersions?: readonly string[]
   apply: (db: DbClient) => Promise<void>
   /**
-   * Extra attempts of the schema transaction after it lost a lock wait. The
-   * online work, the constraint validations and the separate receipt of a
-   * version with post-schema work are not retried.
+   * Extra attempts of the schema transaction after it lost a lock wait or a
+   * deadlock. The online work, the constraint validations and the separate
+   * receipt of a version with post-schema work are not retried.
    */
   lockRetries?: number
 }
@@ -140,10 +148,14 @@ const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(res
 
 const MAX_LOCK_RETRIES = 3
 
-// 55P03: lock_timeout expired. Nothing is applied after the ROLLBACK, so the
-// whole transaction is retried and holds no lock between attempts.
-function isLockWaitTimeout(error: unknown): boolean {
-  return (error as { code?: unknown } | null)?.code === '55P03'
+// 55P03: lock_timeout expired. 40P01: PostgreSQL ended this transaction to
+// resolve a deadlock with a serving writer. Nothing is applied after the
+// ROLLBACK, so the whole transaction is retried and holds no lock between
+// attempts.
+const LOST_LOCK_SQLSTATES: readonly unknown[] = Object.freeze(['55P03', '40P01'])
+
+function isLostLock(error: unknown): boolean {
+  return LOST_LOCK_SQLSTATES.includes((error as { code?: unknown } | null)?.code)
 }
 
 export async function runBoundedTransaction(
@@ -171,7 +183,7 @@ export async function runBoundedTransaction(
   }
 }
 
-/** Runs one bounded transaction again, up to `lockRetries` times, after a lost lock wait. */
+/** Runs one bounded transaction again, up to `lockRetries` times, after a lost lock. */
 async function runTransactionWithLockRetries(
   db: DbClient,
   { version, lockRetries: retries = 0 }: MigrationDescriptor,
@@ -183,10 +195,10 @@ async function runTransactionWithLockRetries(
       await runBoundedTransaction(db, work)
       return
     } catch (error) {
-      if (attempt >= retries || !isLockWaitTimeout(error)) throw error
+      if (attempt >= retries || !isLostLock(error)) throw error
       log.warn(
         { err: error, version, attempt: attempt + 1, retries },
-        'Migration lost a lock wait; retrying'
+        'Migration lost a lock wait or a deadlock; retrying'
       )
       await sleep(LOCK_RETRY_DELAY_MS * (attempt + 1))
     }

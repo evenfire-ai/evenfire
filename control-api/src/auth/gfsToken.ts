@@ -50,6 +50,10 @@ export interface GfsTokenClaims extends jwt.JwtPayload {
   pathBindings: GfsPathBinding[]
   /** Current users.lifecycle_version or control-admin session_version. */
   authGeneration?: number
+  /** Set for an administrator who is a member account: `sub` is then a users.id. */
+  regime?: 'canonical_admin'
+  /** users.admin_authority_generation as text; always and only present with `regime`. */
+  adminGeneration?: string
   brokeredAuthority?: GfsBrokeredAuthority
   principalType?: 'user' | 'control-admin'
   actionAuthority?: FilesystemActionAuthorityV2
@@ -93,21 +97,30 @@ export function gfsSigningKeyId(): string {
 }
 
 /**
+ * A token names an old administrator account or a user by `authGeneration`, or a
+ * member account that administers by `adminGeneration`. gfsc refuses both at once.
+ */
+type GfsTokenGeneration =
+  | { authGeneration?: number; adminGeneration?: undefined }
+  | { authGeneration?: undefined; adminGeneration: string; principalType: 'control-admin' }
+
+/**
  * Sign a short-lived gfs access token for a principal (`sub` is a userId or a
  * host identity — never an operator/team/context, which are groups resolved to
  * principals at check time). The signature, audience, issuer, and TTL mirror
  * the existing wfc/rpc token path exactly.
  */
-export function signGfsToken(input: {
-  subject: string
-  drive: string
-  scopes: readonly GfsScope[]
-  pathBindings?: readonly GfsPathBinding[]
-  authGeneration?: number
-  brokeredAuthority?: GfsBrokeredAuthority
-  principalType?: 'user' | 'control-admin'
-  actionAuthority?: FilesystemActionAuthorityV2
-}): { token: string; expiresInSeconds: number } {
+export function signGfsToken(
+  input: {
+    subject: string
+    drive: string
+    scopes: readonly GfsScope[]
+    pathBindings?: readonly GfsPathBinding[]
+    brokeredAuthority?: GfsBrokeredAuthority
+    principalType?: 'user' | 'control-admin'
+    actionAuthority?: FilesystemActionAuthorityV2
+  } & GfsTokenGeneration
+): { token: string; expiresInSeconds: number } {
   const lifetime = boundedActionAuthorityTokenLifetime(
     config.gfsTokenTtlSeconds,
     input.actionAuthority
@@ -118,6 +131,9 @@ export function signGfsToken(input: {
     scopes: [...input.scopes],
     pathBindings: input.pathBindings ? input.pathBindings.map(b => ({ ...b })) : [],
     ...(input.authGeneration === undefined ? {} : { authGeneration: input.authGeneration }),
+    ...(input.adminGeneration === undefined
+      ? {}
+      : { regime: 'canonical_admin', adminGeneration: input.adminGeneration }),
     ...(input.brokeredAuthority ? { brokeredAuthority: { ...input.brokeredAuthority } } : {}),
     ...(input.principalType ? { principalType: input.principalType } : {}),
     ...(input.actionAuthority

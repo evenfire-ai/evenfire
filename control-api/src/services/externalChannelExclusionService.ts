@@ -1,4 +1,4 @@
-import { type DbClient, pool, withTransaction } from '../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import {
   type ExternalChannelExclusionScope,
   WORKSPACE_SCOPE_KIND,
@@ -16,6 +16,12 @@ import {
   type ExternalChannelMediumAdapter,
   externalChannelMediumAdapterFor,
 } from './externalChannelMediumAdapters.js'
+import {
+  type ActingAdmin,
+  actingAdminId,
+  adminKindColumns,
+  canonicalAdmin,
+} from './identity/adminActor.js'
 
 /**
  * What an administrator does with the exclusions from the external channels:
@@ -30,9 +36,13 @@ export type ExternalChannelExclusion = {
   createdAt: string
   /** The administrator, or null for an exclusion the upgrade wrote for an earlier removal. */
   createdBy: string | null
+  /** Set only when `createdBy` is a member account. Otherwise it is an old administrator account. */
+  createdByType?: 'canonical_admin'
   /** ISO 8601 timestamp, or null while the exclusion is active. */
   revertedAt: string | null
   revertedBy: string | null
+  /** As `createdByType`. */
+  revertedByType?: 'canonical_admin'
 }
 
 export type ExcludeMemberResult =
@@ -52,8 +62,10 @@ const EXCLUSION_COLUMNS = `id,
             provider_scope_id AS "providerScopeId",
             created_at AS "createdAt",
             created_by AS "createdBy",
+            created_by_type AS "createdByType",
             reverted_at AS "revertedAt",
-            reverted_by AS "revertedBy"`
+            reverted_by AS "revertedBy",
+            reverted_by_type AS "revertedByType"`
 
 /** The media whose account rows a scope can cover. */
 const MEDIA_OF_SCOPE: Record<
@@ -70,8 +82,10 @@ type ExclusionRow = {
   id: string
   createdAt: Date
   createdBy: string | null
+  createdByType: string | null
   revertedAt: Date | null
   revertedBy: string | null
+  revertedByType: string | null
 } & (
   | { kind: 'all_channels'; providerScopeId: null }
   | { kind: 'telegram'; providerScopeId: null }
@@ -87,8 +101,10 @@ function exclusionOf(row: ExclusionRow): ExternalChannelExclusion {
         : { kind: row.kind, providerScopeId: row.providerScopeId },
     createdAt: row.createdAt.toISOString(),
     createdBy: row.createdBy,
+    ...(row.createdByType === 'canonical_admin' ? { createdByType: row.createdByType } : {}),
     revertedAt: row.revertedAt === null ? null : row.revertedAt.toISOString(),
     revertedBy: row.revertedBy,
+    ...(row.revertedByType === 'canonical_admin' ? { revertedByType: row.revertedByType } : {}),
   }
 }
 
@@ -154,14 +170,17 @@ export async function listExclusions(
  * `isStillLinked` belongs to a remove button. It runs once the links are locked,
  * and false means the link had already ended, so nothing is written.
  */
-export async function excludeMember(params: {
-  userId: string
-  scope: ExternalChannelExclusionScope
-  createdBy: string
-  isStillLinked?: (db: DbClient) => Promise<boolean>
-}): Promise<ExcludeMemberResult> {
+export async function excludeMember(
+  params: {
+    userId: string
+    scope: ExternalChannelExclusionScope
+    createdBy: ActingAdmin
+    isStillLinked?: (db: DbClient) => Promise<boolean>
+  },
+  db?: DbTransactionClient
+): Promise<ExcludeMemberResult> {
   const { userId, scope } = params
-  return withTransaction(async db => {
+  const run = async (db: DbTransactionClient): Promise<ExcludeMemberResult> => {
     if (!(await lockMember(db, userId))) return { kind: 'member_not_found' }
 
     // The key locks come before the identity rows, so the keys are read first
@@ -198,7 +217,8 @@ export async function excludeMember(params: {
       (disabled.rows as Array<{ id: string }>).map(row => row.id)
     )
     return { kind: 'excluded', exclusion, created }
-  })
+  }
+  return db ? run(db) : withTransaction(run)
 }
 
 /**
@@ -207,21 +227,32 @@ export async function excludeMember(params: {
  * they are. `clock_timestamp()` is read after the member's row is locked, so it
  * is later than the end of every link an exclusion ended before.
  */
-export async function revertExclusion(params: {
-  userId: string
-  exclusionId: string
-  revertedBy: string
-}): Promise<boolean> {
-  return withTransaction(async db => {
+export async function revertExclusion(
+  params: {
+    userId: string
+    exclusionId: string
+    revertedBy: ActingAdmin
+  },
+  db?: DbTransactionClient
+): Promise<boolean> {
+  const canonical = canonicalAdmin(params.revertedBy)
+  const run = async (db: DbTransactionClient) => {
     if (!(await lockMember(db, params.userId))) return false
     const result = await db.query(
       `UPDATE external_channel_exclusions
-          SET reverted_at = clock_timestamp(), reverted_by = $3
+          SET reverted_at = clock_timestamp(),
+              reverted_by = $3${canonical ? ', reverted_by_type = $4' : ''}
         WHERE id = $1 AND user_id = $2 AND reverted_at IS NULL`,
-      [params.exclusionId, params.userId, params.revertedBy]
+      [
+        params.exclusionId,
+        params.userId,
+        actingAdminId(params.revertedBy),
+        ...(canonical ? [canonical.namespace] : []),
+      ]
     )
     return (result.rowCount ?? 0) > 0
-  })
+  }
+  return db ? run(db) : withTransaction(run)
 }
 
 /**
@@ -323,19 +354,30 @@ async function lockActiveAccountRowsInScope(
 /** The caller holds the member's row, so no other exclusion of the member is being written. */
 async function insertOrKeepExclusion(
   db: DbClient,
-  params: { userId: string; scope: ExternalChannelExclusionScope; createdBy: string }
+  params: { userId: string; scope: ExternalChannelExclusionScope; createdBy: ActingAdmin }
 ): Promise<{ exclusion: ExternalChannelExclusion; created: boolean }> {
   const { userId, scope } = params
   const providerScopeId =
     scope.kind === 'all_channels' || scope.kind === 'telegram'
       ? null
       : storedProviderScopeId(scope.kind, scope.providerScopeId)
+  // The types require an administrator. An untyped caller that names none stores
+  // an empty value, as before the kinds existed.
+  const createdBy: ActingAdmin | null = params.createdBy ?? null
+  const kind = adminKindColumns(createdBy, 5, { namespace: 'created_by_type' })
   const inserted = await db.query(
-    `INSERT INTO external_channel_exclusions (user_id, scope_kind, provider_scope_id, created_by)
-     VALUES ($1, $2, $3, $4)
+    `INSERT INTO external_channel_exclusions
+       (user_id, scope_kind, provider_scope_id, created_by${kind.names})
+     VALUES ($1, $2, $3, $4${kind.values})
      ON CONFLICT DO NOTHING
      RETURNING ${EXCLUSION_COLUMNS}`,
-    [userId, scope.kind, providerScopeId, params.createdBy]
+    [
+      userId,
+      scope.kind,
+      providerScopeId,
+      createdBy === null ? null : actingAdminId(createdBy),
+      ...kind.params,
+    ]
   )
   if ((inserted.rowCount ?? 0) > 0) {
     return { exclusion: exclusionOf(inserted.rows[0] as ExclusionRow), created: true }

@@ -192,6 +192,7 @@ describe('fake OIDC provider for member sign-in tests', () => {
     const routeProvider = loadOidcProviderConfiguration(fake.env, routeGenerationKey)!
     const routeAttempts = new OidcR5MemoryAttemptDb()
     const routeEngine = new OidcProtocolEngine(routeProvider, {
+      purpose: 'identity-proof-v1',
       db: routeAttempts.client,
       getClientSecret: () => readOidcClientSecret(routeProvider, fake.env),
       encryptionKeyHex: routeGenerationKey,

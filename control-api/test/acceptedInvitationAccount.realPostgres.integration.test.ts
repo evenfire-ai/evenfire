@@ -203,7 +203,7 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       })
     })
 
-    it('is offered the password setup with the teams of the invitation', async () => {
+    it('is offered the password setup, which names no team', async () => {
       const userId = await account(email, createdAt, null)
       await invitation(userId)
 
@@ -211,10 +211,10 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       expect(await createPasswordSetupInvitationForUser(userId)).toMatchObject({
         sent: true,
         email,
-        teamId,
+        teamId: null,
       })
       expect(await openInvitations()).toEqual([
-        { team_id: teamId, email, role: 'admin', purpose: 'member_invitation', status: 'pending' },
+        { team_id: null, email, role: 'member', purpose: 'member_invitation', status: 'pending' },
       ])
       expect(sendInvitation).toHaveBeenCalledTimes(1)
     })

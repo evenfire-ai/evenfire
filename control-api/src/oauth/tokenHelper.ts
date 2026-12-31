@@ -21,6 +21,7 @@ import {
   parseRemoteTokenResponse,
 } from './providers.js'
 import { resolveExactRecipeOAuthClient } from './recipeOAuthClient.js'
+import { REACTIVE_REFRESH_BUFFER_MS } from './refreshBuffer.js'
 import {
   type OAuthGrantKey,
   getOAuthGrant,
@@ -46,14 +47,7 @@ import {
  * the grant). Reactive callers use {@link getAccessTokenReactive}, never this.
  */
 
-/**
- * Reactive refresh buffer (Br): a stored access token is treated as stale, and
- * refreshed on demand, once it is within this window of expiry. The default when
- * a caller passes no `refreshBufferMs`. Exported so the proactive buffer (Bp) can
- * be validated `Bp > Br` at config load (mini-spec L §3) against the SAME source
- * of truth the reactive path uses — never a re-typed literal.
- */
-export const REACTIVE_REFRESH_BUFFER_MS = 60_000
+export { REACTIVE_REFRESH_BUFFER_MS }
 
 /**
  * A stored access token is "stale" — due for refresh — once it sits within

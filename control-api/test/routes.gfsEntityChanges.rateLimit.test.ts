@@ -118,3 +118,31 @@ describe('operator entity-change stream admission limits', () => {
     expect(stream.streamEntityChanges).not.toHaveBeenCalled()
   })
 })
+
+describe('the session check of an open entity-change stream', () => {
+  async function openStream(): Promise<() => Promise<boolean>> {
+    limiterState.counts.clear()
+    auth.authenticateAdminSession.mockReset().mockResolvedValue({ sub: 'operator-a' })
+    stream.streamEntityChanges.mockReset().mockImplementation((_req, res) => {
+      res.status(204).end()
+    })
+    expect((await streamRequest(makeApp(), 'operator-a')).status).toBe(204)
+    return stream.streamEntityChanges.mock.calls[0]![3]
+  }
+
+  it('holds while the session belongs to the same operator', async () => {
+    const isAuthorized = await openStream()
+    expect(await isAuthorized()).toBe(true)
+    auth.authenticateAdminSession.mockResolvedValue({ sub: 'operator-b' })
+    expect(await isAuthorized()).toBe(false)
+    auth.authenticateAdminSession.mockResolvedValue(null)
+    expect(await isAuthorized()).toBe(false)
+  })
+
+  it('is undecided, neither passed nor signed out, when administration is closed', async () => {
+    const isAuthorized = await openStream()
+    const closed = new Error('fixture')
+    auth.authenticateAdminSession.mockRejectedValue(closed)
+    await expect(isAuthorized()).rejects.toBe(closed)
+  })
+})

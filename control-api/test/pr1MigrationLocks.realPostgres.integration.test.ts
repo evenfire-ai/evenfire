@@ -120,6 +120,34 @@ const ALLOWED_POST_PR1_INDEX_LOCKS = [
     reason:
       'already under AccessExclusiveLock from ADD COLUMN provider_directory_user_id until COMMIT, so the rebuilt active account indexes add no blocking',
   },
+  {
+    versions: '0177_unified_identity_retirement_operations',
+    relname: 'desktop_user_retirement_operations',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN actor_canonical_admin_user_id until COMMIT, so the build of desktop_user_retirement_operations_canonical_admin_key adds no blocking',
+  },
+  {
+    versions: '0178_unified_identity_admin_invitations',
+    relname: 'control_admin_invitations',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN regime until COMMIT, so the two index builds add no blocking',
+  },
+  {
+    versions: '0180_unified_identity_email_changes',
+    relname: 'control_admin_email_change_requests',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN subject_user_id until COMMIT, so the build of control_admin_email_change_requests_pending_subject_key adds no blocking',
+  },
+  {
+    versions: '0181_unified_identity_operator_links',
+    relname: 'gfs_desktop_operator_links',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN canonical_admin_user_id until COMMIT, so the build of gfs_desktop_operator_links_active_canonical_admin_key adds no blocking',
+  },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
 // Online indexes the removed catalog migration (0133) and the removed
@@ -607,12 +635,12 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     expect(relations.rows).toEqual([])
   })
 
-  it('adds the ten planned constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
+  it('adds the fifteen planned constraints NOT VALID on a fresh database and validates each after its schema commit', async () => {
     const planned = PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS.map(entry => ({
       table: entry.table,
       constraint: entry.constraint,
     }))
-    expect(planned).toHaveLength(10)
+    expect(planned).toHaveLength(15)
     // Liveness: the runner validated every planned constraint once, in order,
     // after the PR1 receipts.
     expect(fresh.pr2Validations.map(({ table, constraint }) => ({ table, constraint }))).toEqual(
@@ -662,7 +690,7 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     }
   })
 
-  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165, 0166, 0169 and 0170 list', async () => {
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed list', async () => {
     // Liveness: the transactions after PR1 were recorded, including 0151's own
     // table and the in-transaction index on it, which the pattern below must see.
     const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')

@@ -212,6 +212,7 @@ export function createOidcDiscoveryScenario(
 
   const db = new OidcR5MemoryAttemptDb()
   const engine = new OidcProtocolEngine(provider, {
+    purpose: 'identity-proof-v1',
     db: db.client,
     getClientSecret: () => clientSecret,
     encryptionKeyHex: ENCRYPTION_KEY,

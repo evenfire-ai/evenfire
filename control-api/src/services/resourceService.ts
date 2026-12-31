@@ -19,6 +19,8 @@ import {
   strictRejectionPaths,
   strictRejectionReason,
 } from './hostFieldValidation.js'
+import type { EffectCheck } from './identity/adminEffect.js'
+import { KubernetesWriteUnknownError, adminWriteDeadline } from './identity/adminWriteLimit.js'
 import {
   addNonEmpty,
   extractK8sStatus,
@@ -145,6 +147,9 @@ async function persistHostIntent(input: {
     namespace: input.namespace,
     name: input.name,
     operatorSub: requestContext.operatorSub,
+    ...(requestContext.actor?.namespace === 'canonical_admin'
+      ? { actor: requestContext.actor }
+      : {}),
     requestId: requestContext.requestId,
     ...(input.summary === undefined ? {} : { summary: input.summary }),
   })
@@ -201,8 +206,16 @@ function auditHostApprovalChange(input: {
   }
 }
 
-async function persistHostFailure(intent: HostAdministrativeIntent | null): Promise<void> {
+/**
+ * Closes the intent of a write that failed. After a write without an answer it stays
+ * open: `failed` would claim something that nobody knows.
+ */
+async function persistHostFailure(
+  intent: HostAdministrativeIntent | null,
+  error?: unknown
+): Promise<void> {
   if (!intent || !administrativeOperationService) return
+  if (error instanceof KubernetesWriteUnknownError) return
   await administrativeOperationService.persistHostOutcome(
     intent,
     'failed',
@@ -544,7 +557,7 @@ export class ResourceService {
         ...(strict ? { fieldValidation: STRICT_FIELD_VALIDATION } : {}),
       })
     } catch (err) {
-      await persistHostFailure(intent)
+      await persistHostFailure(intent, err)
       const rejected = strict ? strictRejection(body.metadata.name, err) : undefined
       throw rejected ?? err
     }
@@ -756,7 +769,7 @@ export class ResourceService {
             continue
           }
         }
-        await persistHostFailure(intent)
+        await persistHostFailure(intent, err)
         const rejected = approvalChanged ? strictRejection(name, err) : undefined
         throw rejected ?? err
       }
@@ -860,10 +873,13 @@ export class ResourceService {
         snapshot = input.written as MutableResourceSnapshot
       } else {
         try {
+          // The write has happened, so a transaction that waits must not run out of
+          // time here: the read shares the deadline of the writes.
           snapshot = (await this.getResource(
             input.plural,
             input.name,
-            input.namespace
+            input.namespace,
+            adminWriteDeadline()
           )) as MutableResourceSnapshot
         } catch (err) {
           // One of the two places in this method that can throw — the patch
@@ -1024,9 +1040,11 @@ export class ResourceService {
     plural: ClerumResourceType,
     name: string,
     annotations: Record<string, string>,
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = this.resolveNamespace(plural, namespace)
+    await check?.()
     try {
       return await this.customApi.patchNamespacedCustomObject(
         {
@@ -1151,11 +1169,16 @@ export class ResourceService {
     )
   }
 
+  /**
+   * Read, change and replace, again from the read after a conflict. `check` runs
+   * before each replace, and not when `mutate` finds nothing to change.
+   */
   async mutateResource(
     plural: ClerumResourceType,
     name: string,
     mutate: (current: MutableResourceSnapshot) => ResourceMutation | Promise<ResourceMutation>,
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = this.resolveNamespace(plural, namespace)
     let intent: HostAdministrativeIntent | null = null
@@ -1206,6 +1229,7 @@ export class ResourceService {
 
       let replaced: unknown
       try {
+        await check?.()
         replaced = await this.customApi.replaceNamespacedCustomObject({
           group: CLERUM_GROUP,
           version: CLERUM_VERSION,
@@ -1224,7 +1248,7 @@ export class ResourceService {
         if (extractK8sStatus(err) === 409 && attempt < maxAttempts) {
           continue
         }
-        await persistHostFailure(intent)
+        await persistHostFailure(intent, err)
         throw err
       }
       await this.reconcileAdministrativeIntentGeneration({
@@ -1244,11 +1268,13 @@ export class ResourceService {
     plural: ClerumResourceType,
     name: string,
     namespace?: string,
-    precondition?: ResourcePreconditions
+    precondition?: ResourcePreconditions,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = this.resolveNamespace(plural, namespace)
     const intent = await persistHostIntent({ plural, action: 'delete', namespace: ns, name })
     try {
+      await check?.()
       const deleted = await this.customApi.deleteNamespacedCustomObject({
         group: CLERUM_GROUP,
         version: CLERUM_VERSION,
@@ -1273,7 +1299,7 @@ export class ResourceService {
       }
       return deleted
     } catch (err) {
-      await persistHostFailure(intent)
+      await persistHostFailure(intent, err)
       throw err
     }
   }
@@ -1285,9 +1311,11 @@ export class ResourceService {
     plural: ClerumResourceType,
     name: string,
     statusPatch: Record<string, unknown>,
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = this.resolveNamespace(plural, namespace)
+    await check?.()
     return this.customApi.patchNamespacedCustomObjectStatus(
       {
         group: CLERUM_GROUP,

@@ -1,0 +1,1223 @@
+{
+  "a Secret is created": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "name": "new-secret",
+        "namespace": "sandbox-recipes",
+        "keys": ["KEY"],
+        "ownership": {
+          "kind": "owner-recipe",
+          "recipeName": "report"
+        },
+        "created": true
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET secrets/new-secret",
+      "POST secrets/new-secret"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": []
+  },
+  "a Secret is changed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "name": "old-secret",
+        "namespace": "sandbox-recipes",
+        "keys": ["KEY"],
+        "ownership": {
+          "kind": "owner-recipe",
+          "recipeName": "report"
+        },
+        "created": false
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET secrets/old-secret",
+      "GET secrets/old-secret",
+      "PUT secrets/old-secret"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": []
+  },
+  "a recipe is created": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "apiVersion": "clerum.io/v1alpha1",
+        "kind": "WorkflowRecipe",
+        "metadata": {
+          "name": "summary",
+          "namespace": "sandbox-recipes",
+          "annotations": {},
+          "uid": "uid-4",
+          "resourceVersion": "4",
+          "generation": 1
+        },
+        "spec": {
+          "workloads": [
+            {
+              "id": "svc",
+              "type": "deployment",
+              "image": "fixture:1"
+            }
+          ]
+        },
+        "pendingCredentials": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/summary",
+      "POST workflowrecipes/summary"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": []
+  },
+  "a recipe is changed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "apiVersion": "clerum.io/v1alpha1",
+        "kind": "WorkflowRecipe",
+        "metadata": {
+          "name": "report",
+          "namespace": "sandbox-recipes",
+          "annotations": {},
+          "resourceVersion": "4",
+          "uid": "uid-1",
+          "generation": 2
+        },
+        "spec": {
+          "workloads": [
+            {
+              "id": "svc",
+              "type": "deployment",
+              "image": "fixture:1"
+            }
+          ]
+        },
+        "pendingCredentials": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "GET workflowrecipes/report",
+      "PUT workflowrecipes/report"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": []
+  },
+  "a recipe is deleted": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "kind": "Status",
+        "status": "Success"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "DELETE workflowrecipes/report"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": []
+  },
+  "a failed recipe is started again": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "name": "report",
+        "phase": "candidate"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "PATCH workflowrecipes/report"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": []
+  },
+  "a file of a recipe is deleted": {
+    "answer": {
+      "status": 204,
+      "body": {}
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "GET workflowrecipes",
+      "DELETE artifacts/report.pdf"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": [],
+    "claims": [
+      {
+        "sub": "admin:uuid",
+        "recipeName": "report-run",
+        "recipeNamespace": "sandbox-recipes",
+        "artifactName": "report.pdf",
+        "scopes": ["admin:artifact_delete"],
+        "aud": "clerum-wrc",
+        "iss": "control-api",
+        "jti": "string",
+        "seconds": 60
+      }
+    ]
+  },
+  "the files of a recipe are deleted": {
+    "answer": {
+      "status": 204,
+      "body": {}
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "GET workflowrecipes",
+      "DELETE artifacts/*"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": [],
+    "claims": [
+      {
+        "sub": "admin:uuid",
+        "recipeName": "report-run",
+        "recipeNamespace": "sandbox-recipes",
+        "scopes": ["admin:artifact_delete"],
+        "aud": "clerum-wrc",
+        "iss": "control-api",
+        "jti": "string",
+        "seconds": 60
+      }
+    ]
+  },
+  "a user is added to a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "userIds": ["uuid", "uuid"],
+        "added": ["uuid"],
+        "removed": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT users",
+      "BEGIN",
+      "SELECT pg_advisory_xact_lock",
+      "SELECT user_workflow_triggers",
+      "DELETE user_workflow_triggers",
+      "INSERT user_workflow_triggers",
+      "INSERT trigger_grants_audit",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user added", "user removed"],
+      "audits": ["grant added by the administrator"],
+      "runs": [],
+      "events": [
+        "permission_grant workflow_recipe:sandbox-recipes/report committed the administrator"
+      ]
+    },
+    "successes": ["workflow_grants_replace"]
+  },
+  "the users of a recipe are removed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "userIds": [],
+        "added": [],
+        "removed": ["uuid"]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "BEGIN",
+      "SELECT pg_advisory_xact_lock",
+      "SELECT user_workflow_triggers",
+      "DELETE user_workflow_triggers",
+      "INSERT trigger_grants_audit",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team"],
+      "audits": ["revoke removed by the administrator"],
+      "runs": [],
+      "events": [
+        "permission_revoke workflow_recipe:sandbox-recipes/report committed the administrator"
+      ]
+    },
+    "successes": ["workflow_grants_replace"]
+  },
+  "a team is added to a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "teamIds": ["uuid", "uuid"],
+        "added": ["uuid"],
+        "removed": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT teams",
+      "BEGIN",
+      "SELECT pg_advisory_xact_lock",
+      "SELECT team_workflow_triggers",
+      "DELETE team_workflow_triggers",
+      "INSERT team_workflow_triggers",
+      "INSERT team_workflow_grants_audit",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team team", "team other team", "user removed"],
+      "audits": ["grant team by the administrator"],
+      "runs": [],
+      "events": [
+        "permission_grant workflow_recipe:sandbox-recipes/report committed the administrator"
+      ]
+    },
+    "successes": ["workflow_team_grants_replace"]
+  },
+  "the teams of a recipe are removed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "teamIds": [],
+        "added": [],
+        "removed": ["uuid"]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "BEGIN",
+      "SELECT pg_advisory_xact_lock",
+      "SELECT team_workflow_triggers",
+      "DELETE team_workflow_triggers",
+      "INSERT team_workflow_grants_audit",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "user removed"],
+      "audits": ["revoke other team by the administrator"],
+      "runs": [],
+      "events": [
+        "permission_revoke workflow_recipe:sandbox-recipes/report committed the administrator"
+      ]
+    },
+    "successes": ["workflow_team_grants_replace"]
+  },
+  "a team may approve a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "teamId": "uuid"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT teams",
+      "BEGIN",
+      "WITH workflow_recipe_allowed_teams",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT"
+    ],
+    "rows": {
+      "grants": ["approval of team", "approval of other team", "team other team", "user removed"],
+      "audits": ["allow team by the administrator"],
+      "runs": [],
+      "events": [
+        "permission_grant workflow_approval_target:sandbox-recipes/report committed the administrator"
+      ]
+    },
+    "successes": ["workflow_approval_team_allowed"]
+  },
+  "a team may not approve a recipe any more": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "teamId": "uuid",
+        "removed": true
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "BEGIN",
+      "WITH workflow_recipe_allowed_teams",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT"
+    ],
+    "rows": {
+      "grants": ["team other team", "user removed"],
+      "audits": ["revoke other team by the administrator"],
+      "runs": [],
+      "events": [
+        "permission_revoke workflow_approval_target:sandbox-recipes/report committed the administrator"
+      ]
+    },
+    "successes": ["workflow_approval_team_revoked"]
+  },
+  "a file of a run is deleted": {
+    "answer": {
+      "status": 204,
+      "body": {}
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "GET workflowrecipes/report-run",
+      "DELETE artifacts/report.pdf"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": [],
+    "claims": [
+      {
+        "sub": "admin:uuid",
+        "recipeName": "report-run",
+        "recipeNamespace": "sandbox-recipes",
+        "runId": "uuid",
+        "artifactName": "report.pdf",
+        "scopes": ["admin:artifact_delete"],
+        "aud": "clerum-wrc",
+        "iss": "control-api",
+        "jti": "string",
+        "seconds": 60
+      }
+    ]
+  },
+  "the files of a run are deleted": {
+    "answer": {
+      "status": 204,
+      "body": {}
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "GET workflowrecipes/report-run",
+      "DELETE artifacts/*"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": [],
+      "events": []
+    },
+    "successes": [],
+    "claims": [
+      {
+        "sub": "admin:uuid",
+        "recipeName": "report-run",
+        "recipeNamespace": "sandbox-recipes",
+        "runId": "uuid",
+        "scopes": ["admin:artifact_delete"],
+        "aud": "clerum-wrc",
+        "iss": "control-api",
+        "jti": "string",
+        "seconds": 60
+      }
+    ]
+  },
+  "a recipe is started": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "id": "uuid",
+        "source": "live",
+        "approvalRequestId": null,
+        "phase": "Pending",
+        "triggeredAt": "time",
+        "startedAt": null,
+        "completedAt": null,
+        "message": null,
+        "actor": {
+          "type": "admin-ui",
+          "adminUserId": "uuid"
+        },
+        "executionRef": null
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "INSERT workflow_runs"
+    ],
+    "rows": {
+      "grants": ["approval of other team", "team other team", "user removed"],
+      "audits": [],
+      "runs": ["Pending report admin the administrator"],
+      "events": []
+    },
+    "successes": ["WorkflowRun created (DB)"]
+  },
+  "a recipe is examined": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "valid": true,
+        "pendingCredentials": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/summary"
+    ]
+  },
+  "the recipes": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "report",
+              "namespace": "sandbox-recipes",
+              "uid": "uid-1",
+              "resourceVersion": "1",
+              "generation": 1
+            },
+            "spec": {
+              "workloads": [
+                {
+                  "id": "svc",
+                  "type": "deployment",
+                  "image": "fixture:1"
+                }
+              ],
+              "triggers": {
+                "onDemand": {}
+              }
+            },
+            "status": {
+              "phase": "failed"
+            }
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes"
+    ]
+  },
+  "a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "report",
+          "namespace": "sandbox-recipes",
+          "uid": "uid-1",
+          "resourceVersion": "1",
+          "generation": 1
+        },
+        "spec": {
+          "workloads": [
+            {
+              "id": "svc",
+              "type": "deployment",
+              "image": "fixture:1"
+            }
+          ],
+          "triggers": {
+            "onDemand": {}
+          }
+        },
+        "status": {
+          "phase": "failed"
+        }
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report"
+    ]
+  },
+  "the state of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "phase": "active",
+        "artifacts": [
+          {
+            "name": "report.pdf",
+            "format": "pdf",
+            "sizeBytes": 7,
+            "path": "/output/report.pdf",
+            "createdAt": "time"
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "GET workflowrecipes"
+    ]
+  },
+  "the pods of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "pods": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET pods",
+      "GET pods",
+      "GET pods"
+    ]
+  },
+  "the files of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "artifacts": [
+          {
+            "name": "report.pdf",
+            "format": "pdf",
+            "sizeBytes": 7,
+            "path": "/output/report.pdf",
+            "createdAt": "time"
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "GET workflowrecipes"
+    ]
+  },
+  "a file of a recipe": {
+    "answer": {
+      "status": 200,
+      "type": "application/pdf",
+      "headers": {
+        "content-type": "application/pdf",
+        "content-length": "7",
+        "content-disposition": "attachment; filename=\"report.pdf\"",
+        "etag": "W/\"7-BA8G/XdAkkeNRQd09bowxdp4rMg\""
+      },
+      "body": "content"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "GET workflowrecipes",
+      "GET artifacts/report.pdf"
+    ],
+    "claims": [
+      {
+        "sub": "admin:uuid",
+        "recipeName": "report-run",
+        "recipeNamespace": "sandbox-recipes",
+        "artifactName": "report.pdf",
+        "scopes": ["admin:artifact_read"],
+        "aud": "clerum-wrc",
+        "iss": "control-api",
+        "jti": "string",
+        "seconds": 60
+      }
+    ]
+  },
+  "the recipes that can be started": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "report",
+              "namespace": "sandbox-recipes",
+              "uid": "uid-1",
+              "resourceVersion": "1",
+              "generation": 1
+            },
+            "spec": {
+              "workloads": [
+                {
+                  "id": "svc",
+                  "type": "deployment",
+                  "image": "fixture:1"
+                }
+              ],
+              "triggers": {
+                "onDemand": {}
+              }
+            },
+            "status": {
+              "phase": "failed"
+            }
+          },
+          {
+            "metadata": {
+              "name": "report-run",
+              "namespace": "sandbox-recipes",
+              "creationTimestamp": "time",
+              "labels": {
+                "clerum.io/parent-recipe": "report",
+                "clerum.io/workflow-run-id": "uuid"
+              },
+              "uid": "uid-2",
+              "resourceVersion": "2",
+              "generation": 1
+            },
+            "spec": {
+              "workloads": [
+                {
+                  "id": "svc",
+                  "type": "deployment",
+                  "image": "fixture:1"
+                }
+              ]
+            },
+            "status": {
+              "phase": "active",
+              "artifacts": [
+                {
+                  "name": "report.pdf",
+                  "format": "pdf",
+                  "sizeBytes": 7,
+                  "path": "/output/report.pdf",
+                  "createdAt": "time"
+                }
+              ]
+            }
+          }
+        ],
+        "count": 2
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes"
+    ]
+  },
+  "a recipe that can be started": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "report",
+          "namespace": "sandbox-recipes",
+          "uid": "uid-1",
+          "resourceVersion": "1",
+          "generation": 1
+        },
+        "spec": {
+          "workloads": [
+            {
+              "id": "svc",
+              "type": "deployment",
+              "image": "fixture:1"
+            }
+          ],
+          "triggers": {
+            "onDemand": {}
+          }
+        },
+        "status": {
+          "phase": "failed"
+        }
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report"
+    ]
+  },
+  "the health of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "recipe": "sandbox-recipes/report",
+        "phase": "failed",
+        "workflowPhase": null,
+        "activeRuns": 0,
+        "lastRun": {
+          "id": "uuid",
+          "source": "live",
+          "approvalRequestId": null,
+          "phase": "Succeeded",
+          "triggeredAt": "time",
+          "startedAt": null,
+          "completedAt": null,
+          "message": null,
+          "actor": {
+            "type": "scheduled"
+          },
+          "executionRef": {
+            "namespace": "sandbox-recipes",
+            "name": "report-run"
+          }
+        },
+        "conditions": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "SELECT workflow_runs_audit"
+    ]
+  },
+  "the users of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "id": "uuid",
+            "email": "removed@example.test",
+            "name": null,
+            "displayName": null
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT user_workflow_triggers"
+    ]
+  },
+  "the teams of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "id": "uuid",
+            "name": "other fixture team"
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT team_workflow_triggers"
+    ]
+  },
+  "the teams that may approve a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "id": "uuid",
+            "name": "other fixture team",
+            "createdAt": "time"
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_recipe_allowed_teams"
+    ]
+  },
+  "the leader of the controllers": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "held": false,
+        "leader_pid": null,
+        "leader_instance_id": null,
+        "acquired_at": null,
+        "last_query": null
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "SELECT pg_stat_activity"
+    ]
+  },
+  "the runs of a recipe": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "id": "uuid",
+            "source": "live",
+            "approvalRequestId": null,
+            "phase": "Succeeded",
+            "triggeredAt": "time",
+            "startedAt": null,
+            "completedAt": null,
+            "message": null,
+            "actor": {
+              "type": "scheduled"
+            },
+            "executionRef": {
+              "namespace": "sandbox-recipes",
+              "name": "report-run"
+            }
+          }
+        ],
+        "count": 1
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "SELECT workflow_runs_audit"
+    ]
+  },
+  "a run": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "id": "uuid",
+        "source": "live",
+        "approvalRequestId": null,
+        "phase": "Succeeded",
+        "triggeredAt": "time",
+        "startedAt": null,
+        "completedAt": null,
+        "message": null,
+        "actor": {
+          "type": "scheduled"
+        },
+        "executionRef": {
+          "namespace": "sandbox-recipes",
+          "name": "report-run"
+        }
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs"
+    ]
+  },
+  "the files of a run": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "artifacts": [
+          {
+            "name": "report.pdf",
+            "format": "pdf",
+            "sizeBytes": 7,
+            "createdAt": "time"
+          }
+        ]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "GET workflowrecipes/report-run"
+    ]
+  },
+  "a file of a run": {
+    "answer": {
+      "status": 200,
+      "type": "application/pdf",
+      "headers": {
+        "content-type": "application/pdf",
+        "content-length": "7",
+        "content-disposition": "attachment; filename=\"report.pdf\"",
+        "etag": null
+      },
+      "body": "content"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "GET workflowrecipes/report-run",
+      "GET artifacts/report.pdf"
+    ],
+    "claims": [
+      {
+        "sub": "admin:uuid",
+        "recipeName": "report-run",
+        "recipeNamespace": "sandbox-recipes",
+        "runId": "uuid",
+        "artifactName": "report.pdf",
+        "scopes": ["admin:artifact_read"],
+        "aud": "clerum-wrc",
+        "iss": "control-api",
+        "jti": "string",
+        "seconds": 60
+      }
+    ]
+  },
+  "the outputs of everything": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "workflowOutputs": [
+          {
+            "recipeName": "report",
+            "namespace": "sandbox-recipes",
+            "runId": "uuid",
+            "fileName": "report.pdf",
+            "format": "pdf",
+            "sizeBytes": 7,
+            "completedAt": "time"
+          }
+        ],
+        "chatArtifacts": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET workflowrecipes",
+      "GET hosts",
+      "SELECT workflow_runs",
+      "SELECT workflow_runs_audit",
+      "GET workflowrecipes/report",
+      "SELECT workflow_runs",
+      "GET workflowrecipes/report-run"
+    ]
+  },
+  "the files of a host": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "artifacts": [
+          {
+            "name": "report.pdf",
+            "format": "pdf",
+            "sizeBytes": 7,
+            "createdAt": "time"
+          }
+        ],
+        "hostRef": "scribe",
+        "podName": "scribe-0"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "FIND clerum.io/host=scribe",
+      "LIST scribe-0"
+    ]
+  },
+  "a file of a host": {
+    "answer": {
+      "status": 200,
+      "type": "application/pdf",
+      "headers": {
+        "content-type": "application/pdf",
+        "content-length": "7",
+        "content-disposition": "attachment; filename=\"report.pdf\"",
+        "etag": "W/\"7-BA8G/XdAkkeNRQd09bowxdp4rMg\""
+      },
+      "body": "content"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "FIND clerum.io/host=scribe",
+      "READ scribe-0/tmp/clerum-output/report.pdf"
+    ]
+  },
+  "a text of a host": {
+    "answer": {
+      "status": 200,
+      "type": "application/octet-stream",
+      "headers": {
+        "content-type": "application/octet-stream",
+        "content-length": "7",
+        "content-disposition": "attachment; filename=\"notes.log\"",
+        "etag": "W/\"7-BA8G/XdAkkeNRQd09bowxdp4rMg\""
+      },
+      "body": "content"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "FIND clerum.io/host=scribe",
+      "READ scribe-0/tmp/clerum-output/notes.log",
+      "GET secrets/host-scribe-env-secret",
+      "GET hosts/scribe"
+    ]
+  },
+  "the runs as they change": {
+    "answer": {
+      "status": 200,
+      "type": "text/event-stream",
+      "body": "event: open\ndata: {\"filter\":{\"namespace\":\"sandbox-recipes\",\"name\":\"report\"}}\n\nevent: run\ndata: {\"id\":\"uuid\",\"source\":\"live\",\"approvalRequestId\":null,\"phase\":\"Pending\",\"triggeredAt\":\"time\",\"startedAt\":null,\"completedAt\":null,\"message\":null,\"actor\":{\"type\":\"scheduled\"},\"executionRef\":null}\n\n"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "LISTEN workflow_run_update",
+      "SELECT workflow_runs",
+      "UNLISTEN workflow_run_update"
+    ]
+  }
+}

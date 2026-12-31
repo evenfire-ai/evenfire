@@ -1,10 +1,12 @@
 import type { K8sGateway } from '../../k8s.js'
 import { rootLogger } from '../../observability/logger.js'
 import { signWrcDelegationToken } from '../../utils/auth/delegationToken.js'
+import { beforeEffectWithProof } from '../identity/adminEffect.js'
 import { K8sNotFoundError } from '../resourceService.js'
 import { getRun } from '../workflowRunService.js'
 import type { WorkflowRunRow } from '../workflowRunService.js'
 import type { WorkflowRouteCaller, WorkflowRunArtifactDto } from './types.js'
+import { effectStarterOf } from './workflowCallerService.js'
 import type { WorkflowApprovalTarget } from './workflowRecipeAccessService.js'
 import {
   WORKFLOW_RECIPE_PLURAL,
@@ -13,7 +15,7 @@ import {
   isRecipeNamespaceAllowed,
 } from './workflowRecipeAccessService.js'
 import { canCallerReadWorkflowRunWithApprovalTarget } from './workflowRunReadService.js'
-import { buildWrcWorkflowArtifactsUrl } from './wrcClient.js'
+import { adminStopOfWrc, buildWrcWorkflowArtifactsUrl } from './wrcClient.js'
 
 const WRC_ARTIFACT_FETCH_TIMEOUT_MS = 30_000
 const SAFE_ARTIFACT_NAME_RE = /^[A-Za-z0-9._-]+$/
@@ -365,13 +367,17 @@ async function proxyWorkflowArtifactRequest(params: {
   caller: WorkflowRouteCaller
   method: 'GET' | 'DELETE'
   artifactName?: string
+  signal?: AbortSignal
 }): Promise<Response> {
-  const { context, caller, method, artifactName } = params
+  const { context, caller, method, artifactName, signal } = params
   if (method === 'DELETE' && caller.kind !== 'admin-ui') {
     throw new WorkflowArtifactHttpError(403, 'Only admin callers may delete workflow artifacts')
   }
+  // Once workflow-recipes has the request, it asks for itself before it reads or deletes.
+  if (caller.kind === 'admin-ui') await beforeEffectWithProof(effectStarterOf(caller))
   const delegationToken = signWrcDelegationToken({
     adminUserId: callerUserId(caller),
+    ...(caller.kind === 'admin-ui' ? { adminProof: caller.proof } : {}),
     subject: callerSubject(caller),
     recipeName: context.childName,
     recipeNamespace: context.childNamespace,
@@ -386,13 +392,15 @@ async function proxyWorkflowArtifactRequest(params: {
   })
   const wrcUrl = buildWrcWorkflowArtifactsUrl(context.childName, artifactName)
 
+  const timeout = AbortSignal.timeout(WRC_ARTIFACT_FETCH_TIMEOUT_MS)
   try {
     return await fetch(wrcUrl, {
       method,
       headers: { authorization: `Bearer ${delegationToken}` },
-      signal: AbortSignal.timeout(WRC_ARTIFACT_FETCH_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     })
   } catch (err) {
+    if (signal?.aborted) throw signal.reason
     logger.error(
       {
         err: { name: extractErrorName(err), message: extractErrorMessage(err) },
@@ -423,8 +431,10 @@ export async function downloadWorkflowRunArtifact(params: {
   artifactName: string
   approvalTarget?: WorkflowApprovalTarget
   maxBytes?: number
+  /** Ends the download. It then rejects with the reason. */
+  signal?: AbortSignal
 }): Promise<WorkflowArtifactDownloadResult> {
-  const { artifactName, caller, maxBytes } = params
+  const { artifactName, caller, maxBytes, signal } = params
   if (!artifactName || !isSafeWorkflowArtifactName(artifactName)) {
     throw new WorkflowArtifactHttpError(400, 'Invalid artifactName')
   }
@@ -443,9 +453,12 @@ export async function downloadWorkflowRunArtifact(params: {
     caller,
     method: 'GET',
     artifactName,
+    signal,
   })
 
   if (!upstream.ok) {
+    const stopped = await adminStopOfWrc(upstream)
+    if (stopped) return { ...stopped, headers: {} }
     let text = ''
     try {
       text = await upstream.text()
@@ -528,6 +541,8 @@ export async function deleteWorkflowRunArtifact(params: {
   })
 
   if (!upstream.ok) {
+    const stopped = await adminStopOfWrc(upstream)
+    if (stopped) return stopped
     return {
       status: upstream.status,
       body: { error: `Upstream returned ${upstream.status}` },
@@ -552,6 +567,8 @@ export async function deleteWorkflowRunArtifacts(params: {
   })
 
   if (!upstream.ok) {
+    const stopped = await adminStopOfWrc(upstream)
+    if (stopped) return stopped
     return {
       status: upstream.status,
       body: { error: `Upstream returned ${upstream.status}` },

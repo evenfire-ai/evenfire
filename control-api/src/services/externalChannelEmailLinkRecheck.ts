@@ -13,6 +13,7 @@ import type {
   ExternalChannelMedium,
   ExternalChannelMediumAdapter,
 } from './externalChannelMediumAdapters.js'
+import { hasProviderAddress } from './identity/accountBinding.js'
 import { type TeamsMemberCause, lookupTeamsMemberCause } from './teamsMemberLookup.js'
 import { AdministrativeEventService } from './tracing/administrativeEvents.js'
 import { CONTROL_API_LOCAL_ADMINISTRATIVE_PRINCIPAL_V1 } from './tracing/controlApiLocalAdministrativeBindingResolver.js'
@@ -159,9 +160,10 @@ async function readActiveIdentity(
  * single member when two share the address.
  */
 async function memberHasEmail(userId: string, email: string): Promise<boolean> {
+  const hasThisEmail = await hasProviderAddress(pool, '$2', email)
   const result = await pool.query(
     `SELECT 1 FROM users
-      WHERE id = $1 AND lifecycle_state = 'active' AND lower(email) = lower($2)`,
+      WHERE id = $1 AND lifecycle_state = 'active' AND ${hasThisEmail}`,
     [userId, email]
   )
   return (result.rowCount ?? 0) > 0
@@ -357,14 +359,16 @@ export async function endEmailLink(params: {
   outcome: EmailLinkEndOutcome
 }): Promise<'ended' | 'stamped' | 'unchanged'> {
   const { adapter, key, identityId, userId, outcome } = params
+  const providerEmail = outcome.kind === 'email_changed' ? outcome.providerEmail : null
   return withTransaction(async db => {
+    const hasProviderEmail = await hasProviderAddress(db, '$2::text', providerEmail ?? '')
     const memberResult = await db.query(
       `SELECT lifecycle_state = 'active' AS "active",
-              lower(email) = lower($2::text) AS "hasProviderEmail"
+              ${hasProviderEmail} AS "hasProviderEmail"
          FROM users
         WHERE id = $1
           FOR SHARE`,
-      [userId, outcome.kind === 'email_changed' ? outcome.providerEmail : null]
+      [userId, providerEmail]
     )
     const member = memberResult.rows[0] as
       | { active: boolean; hasProviderEmail: boolean | null }

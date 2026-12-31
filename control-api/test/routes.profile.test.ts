@@ -17,7 +17,7 @@ const svc = vi.hoisted(() => ({
   createTeamForUser: vi.fn(),
   findMemberRole: vi.fn(),
   findMembership: vi.fn(),
-  externalManagedInvitationResponse: vi.fn((value: unknown) => value),
+  invitationWithoutToken: vi.fn((value: unknown) => value),
   getCurrentTeam: vi.fn(),
   getMe: vi.fn(),
   getTeamAgents: vi.fn(),

@@ -13,8 +13,8 @@ export const SYNC_ADVISORY_LOCK_KEY = 'llm-catalog-sync-v1'
 
 /**
  * Take the catalog-sync lock. Transaction-scoped: must run inside an open
- * transaction and is released on COMMIT/ROLLBACK. Waits for the holder; the
- * wait is bounded only by the session's statement_timeout.
+ * transaction and is released on COMMIT/ROLLBACK. Waits for the holder until the
+ * statement_timeout of the session, or a lower lock_timeout of the transaction.
  */
 export async function acquireCatalogSyncLock(db: DbClient): Promise<void> {
   await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [SYNC_ADVISORY_LOCK_KEY])

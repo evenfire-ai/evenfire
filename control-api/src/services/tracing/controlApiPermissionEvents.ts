@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { config } from '../../config.js'
 import type { DbClient } from '../../db.js'
 import type { AdministrativeEventSubmitterPrincipalV1 } from '../../middleware/tracingSubmitterAuth.js'
-import { currentAdministrativeRequestContext } from './adminOperationContext.js'
+import type { AdminActor, LegacyAdminId, MemberId } from '../identity/adminActor.js'
+import {
+  type AdministrativeRequestContext,
+  currentAdministrativeRequestContext,
+} from './adminOperationContext.js'
 import { AdministrativeEventService } from './administrativeEvents.js'
 import type {
   AdministrativeEventInputV1,
@@ -44,11 +48,91 @@ const CONTROL_API_PERMISSION_ADMINISTRATIVE_PRINCIPAL_V1 = {
   serviceSub: 'access-administration',
 }
 
+/** Who made a permission change. A bare id has to say whether it is a member or an old account. */
+export type PermissionOperator = MemberId | LegacyAdminId | AdminActor
+
+type OperatorBinding = Pick<
+  AdministrativeServerBindingV1,
+  | 'operatorSub'
+  | 'operatorUserId'
+  | 'operatorIdentityNamespace'
+  | 'identityIssuer'
+  | 'resourceAud'
+  | 'decisionActorSub'
+>
+
+function bindPermissionOperator(
+  params: {
+    operatorSub: PermissionOperator | string
+    operatorKind?: 'control_admin' | 'platform_user'
+    internalPrincipal?: AdministrativeEventSubmitterPrincipalV1
+  },
+  requestContext: AdministrativeRequestContext | null
+): { binding: OperatorBinding; isAdminRequest: boolean } {
+  const { operatorSub, operatorKind, internalPrincipal } = params
+  if (internalPrincipal) {
+    if (internalPrincipal.serviceSub !== operatorSub) {
+      throw new Error('internal permission-event principal does not match operatorSub')
+    }
+    return {
+      binding: {
+        operatorSub,
+        operatorUserId: null,
+        identityIssuer: internalPrincipal.kind === 'wrc_internal_control' ? 'wrc' : 'hcc',
+        resourceAud: 'control-api',
+        decisionActorSub: operatorSub,
+      },
+      isAdminRequest: false,
+    }
+  }
+
+  // The id of a canonical administrator that arrives without its kind would be
+  // stored as an old account. The request knows better.
+  const ofRequest =
+    operatorKind !== 'platform_user' && requestContext?.actor?.id === operatorSub
+      ? requestContext.actor
+      : null
+  const operator = typeof operatorSub === 'string' ? (ofRequest ?? operatorSub) : operatorSub
+  if (typeof operator !== 'string' && operator.namespace === 'deployment_operator') {
+    return {
+      binding: {
+        operatorSub: null,
+        operatorUserId: null,
+        operatorIdentityNamespace: 'deployment_operator',
+        identityIssuer: null,
+        resourceAud: null,
+        decisionActorSub: null,
+      },
+      isAdminRequest: false,
+    }
+  }
+
+  const id = typeof operator === 'string' ? operator : operator.id
+  const isAdminRequest =
+    typeof operator !== 'string' ||
+    operatorKind === 'control_admin' ||
+    (operatorKind === undefined && requestContext?.operatorSub === id)
+  return {
+    binding: {
+      operatorSub: id,
+      operatorUserId: id,
+      ...(typeof operator !== 'string' && operator.namespace === 'canonical_admin'
+        ? { operatorIdentityNamespace: operator.namespace }
+        : {}),
+      identityIssuer: isAdminRequest ? config.adminJwtIssuer : config.jwtIssuer,
+      resourceAud: isAdminRequest ? config.adminJwtAudience : config.jwtAudience,
+      decisionActorSub: id,
+    },
+    isAdminRequest,
+  }
+}
+
 /** Appends one governed event per affected principal inside the mutation transaction. */
 export async function appendControlApiPermissionEventsInTransaction(
   db: DbClient,
   params: {
-    operatorSub: string
+    /** A plain string is an internal service or, from an operator link, one of its two accounts. */
+    operatorSub: PermissionOperator | string
     changes: readonly ControlApiPermissionChange[]
     operationId?: string
     operatorKind?: 'control_admin' | 'platform_user'
@@ -68,14 +152,12 @@ export async function appendControlApiPermissionEventsInTransaction(
   const now = params.dependencies?.now ?? (() => new Date())
   const requestContext = currentAdministrativeRequestContext()
   const internalPrincipal = params.internalPrincipal
-  if (internalPrincipal && internalPrincipal.serviceSub !== params.operatorSub) {
-    throw new Error('internal permission-event principal does not match operatorSub')
-  }
-  const localAdminRequest =
-    !internalPrincipal &&
-    (params.operatorKind === 'control_admin' ||
-      (params.operatorKind === undefined &&
-        Boolean(requestContext && requestContext.operatorSub === params.operatorSub)))
+  const { binding: operator, isAdminRequest } = bindPermissionOperator(params, requestContext)
+  // A deployment operator has no account. The reason is all there is to record.
+  const summary =
+    typeof params.operatorSub !== 'string' && params.operatorSub.namespace === 'deployment_operator'
+      ? params.operatorSub.reason
+      : undefined
   const events = new AdministrativeEventService({
     transaction: async () => {
       throw new Error('permission event append requires the caller transaction')
@@ -103,14 +185,13 @@ export async function appendControlApiPermissionEventsInTransaction(
       binding: {
         action: change.action === 'grant' ? 'permission_grant' : 'permission_revoke',
         outcome,
-        operatorSub: params.operatorSub,
-        operatorUserId: internalPrincipal ? null : params.operatorSub,
+        ...operator,
         operationId,
         relatedRunId: null,
         requestId:
           params.requestId !== undefined
             ? params.requestId
-            : localAdminRequest
+            : isAdminRequest
               ? (requestContext?.requestId ?? null)
               : null,
         targetType: 'permission',
@@ -123,21 +204,8 @@ export async function appendControlApiPermissionEventsInTransaction(
         targetIdentityIssuer: targetsUser ? config.jwtIssuer : null,
         targetHumanSub: targetsUser ? change.subject.id : null,
         targetUserId: targetsUser ? change.subject.id : null,
-        identityIssuer: internalPrincipal
-          ? internalPrincipal.kind === 'wrc_internal_control'
-            ? 'wrc'
-            : 'hcc'
-          : localAdminRequest
-            ? config.adminJwtIssuer
-            : config.jwtIssuer,
-        resourceAud: internalPrincipal
-          ? 'control-api'
-          : localAdminRequest
-            ? config.adminJwtAudience
-            : config.jwtAudience,
         effectiveScopes: [],
         authorizationDecision,
-        decisionActorSub: params.operatorSub,
       },
       input: {
         kind: 'service_action' as const,
@@ -158,6 +226,7 @@ export async function appendControlApiPermissionEventsInTransaction(
                 : 'revoked'),
           ...(change.detailRef ? { detail_ref: change.detailRef } : {}),
           ...(change.count === undefined ? {} : { count: change.count }),
+          ...(summary === undefined ? {} : { summary }),
           ...(targetPrincipalRef
             ? {
                 target_principal_kind: targetPrincipalKind,

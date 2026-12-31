@@ -12,6 +12,8 @@ import type { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { rootLogger } from '../../observability/logger.js'
 import { llmAllowlistConfigMapWriteFailuresTotal } from '../../observability/metrics.js'
+import { actingAdmin, adminActorText } from '../../services/identity/adminActor.js'
+import { adminRoute, beforeAdminEffect, writeAsAdmin } from '../../services/identity/adminEffect.js'
 import {
   LlmAllowedModelConflictError,
   acknowledgeAttention,
@@ -101,10 +103,12 @@ function includesAcknowledged(req: Request): boolean {
 }
 
 // Admin identity for the audit row. Auth is enforced upstream by the control-ui
-// auth gate; `sub` is the admin UUID. Fall back defensively so a mutation is
-// never silently unattributed.
+// auth gate. The row has one text column, so it holds the UUID of an old
+// administrator account and `canonical_admin:<uuid>` for a member account. Fall
+// back defensively so a mutation is never silently unattributed.
 function actorOf(req: Request): string {
-  return (req as UiAuthedRequest).adminAuth?.sub ?? 'admin'
+  const { adminAuth } = req as UiAuthedRequest
+  return adminAuth?.sub ? adminActorText(actingAdmin(adminAuth)) : 'admin'
 }
 
 const log = rootLogger.child({ module: 'admin-llm-models' })
@@ -112,6 +116,9 @@ const log = rootLogger.child({ module: 'admin-llm-models' })
 export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   const router = Router()
 
+  // The commit of a mutation is its point of no return: what follows only completes
+  // it and is not checked, the retries of the writer included.
+  //
   // Anti-drift (spec §3-R3.4 / V7): after a committed mutation, re-materialize
   // the `clerum-llm-allowed-models` ConfigMap so runtime consumers see the
   // change without a redeploy. The write is best-effort (outside the PG txn)
@@ -174,7 +181,12 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   // transaction back — nothing is mutated — and the caller answers 409 WITH the
   // impact body. `?force=true` never reaches here (the caller mutates without the
   // lock, deliberately renouncing INV-1 — mini-spec §6).
+  //
+  // The administrator is checked right before the mutation, on this client and
+  // without a lock: the LIST before it can take longer than their row may stay
+  // locked. A demotion that commits after the check counts as later.
   async function gatedReduce<T>(
+    req: Request,
     provider: string,
     model: string,
     mutate: (db: DbTransactionClient) => Promise<T>
@@ -190,8 +202,19 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
         modelImpactSourcesFromGatewayTx(gateway, hostNamespaces, db)
       )
       if (modelImpactHasReferences(impact)) throw new ModelInUseError(impact)
+      await beforeAdminEffect(req, db)
       return mutate(db)
     })
+  }
+
+  // The same mutation without the gate. Both declare what gatedReduce does, so the
+  // check comes twice here: once for the declaration, once inside of the write.
+  async function plainMutation<T>(
+    req: Request,
+    mutate: (db: DbTransactionClient) => Promise<T>
+  ): Promise<T> {
+    await beforeAdminEffect(req)
+    return writeAsAdmin(req, db => (db ? mutate(db) : withTransaction(mutate)))
   }
 
   // Map a caught `ModelInUseError` to the stable 409 body; return true when it was
@@ -234,13 +257,17 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   // yet, and those will not reopen it. Only an admin can call this route.
   router.post(
     '/admin/attention/ack',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const parsed = attentionAckSchema.safeParse(req.body)
       if (!parsed.success) {
         sendZodError(res, parsed.error)
         return
       }
-      const entry = await withTransaction(db => acknowledgeAttention(parsed.data, actorOf(req), db))
+      const acknowledge = (db: DbTransactionClient) =>
+        acknowledgeAttention(parsed.data, actorOf(req), db)
+      const entry = await writeAsAdmin(req, db =>
+        db ? acknowledge(db) : withTransaction(acknowledge)
+      )
       if (!entry) {
         res.status(409).json({
           error: 'attention_episode_changed',
@@ -261,13 +288,15 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   // Undo an acknowledgement. Idempotent: 204 whether or not one was stored.
   router.delete(
     '/admin/attention/ack',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const parsed = attentionUnackSchema.safeParse(req.body)
       if (!parsed.success) {
         sendZodError(res, parsed.error)
         return
       }
-      await withTransaction(db => unacknowledgeAttention(parsed.data, actorOf(req), db))
+      const undo = (db: DbTransactionClient) =>
+        unacknowledgeAttention(parsed.data, actorOf(req), db)
+      await writeAsAdmin(req, db => (db ? undo(db) : withTransaction(undo)))
       res.status(204).end()
     })
   )
@@ -291,12 +320,13 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
   // retry converges.
   router.post(
     '/admin/llm-models/discovery/sync',
-    asyncHandler(async (_req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       let result: Awaited<ReturnType<typeof syncDiscoveredModels>>
       try {
         result = await syncDiscoveredModels({
           materializer: gateway.llmAllowedModelsConfigMap(),
           prune: catalogPrune,
+          admin: { startedBy: actorOf(req), write: run => writeAsAdmin(req, run) },
         })
       } catch (err) {
         // The response maps the publish failure itself, as before the sync
@@ -341,7 +371,7 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
 
   router.post(
     '/admin/llm-models',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const parsed = createLlmAllowedModelSchema.safeParse(req.body)
       if (!parsed.success) {
         sendZodError(res, parsed.error)
@@ -349,7 +379,11 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
       }
       let model
       try {
-        model = await createAllowedModel(parsed.data, actorOf(req))
+        model = await writeAsAdmin(req, db =>
+          db
+            ? createAllowedModel(parsed.data, actorOf(req), db)
+            : createAllowedModel(parsed.data, actorOf(req))
+        )
       } catch (error) {
         if (handleServiceError(res, error)) return
         throw error
@@ -361,7 +395,7 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
 
   router.put(
     '/admin/llm-models/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('outside', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -410,8 +444,8 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
       let model
       try {
         model = runGate
-          ? await gatedReduce(existing.provider, existing.model, mutate)
-          : await withTransaction(mutate)
+          ? await gatedReduce(req, existing.provider, existing.model, mutate)
+          : await plainMutation(req, mutate)
       } catch (error) {
         if (sentModelInUse(res, error)) return
         if (handleServiceError(res, error)) return
@@ -428,7 +462,7 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
 
   router.delete(
     '/admin/llm-models/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('outside', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -453,8 +487,8 @@ export function createAdminLlmModelsRouter(gateway: K8sGateway): Router {
       let deleted
       try {
         deleted = isForced(req)
-          ? await withTransaction(mutate)
-          : await gatedReduce(existing.provider, existing.model, mutate)
+          ? await plainMutation(req, mutate)
+          : await gatedReduce(req, existing.provider, existing.model, mutate)
       } catch (error) {
         if (sentModelInUse(res, error)) return
         if (handleServiceError(res, error)) return

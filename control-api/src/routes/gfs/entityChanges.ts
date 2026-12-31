@@ -4,6 +4,7 @@ import { config } from '../../config.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { authenticateAdminSession } from '../../services/adminSessionAuth.js'
+import { actingAdmin, isSameAdmin } from '../../services/identity/adminActor.js'
 import { CONTROL_UI_ADMIN_SESSION_COOKIE, readCookie } from '../../utils/auth/sessionCookies.js'
 import { parseRequestedEntityChangeCursor, streamEntityChanges } from '../entityChangeStream.js'
 
@@ -42,9 +43,14 @@ export function registerGfsEntityChangeRoutes(router: Router): void {
         cursor,
         async () => {
           const current = await authenticateAdminSession(token)
-          return Boolean(current && current.sub === adminReq.adminAuth?.sub)
+          return Boolean(
+            current &&
+            adminReq.adminAuth &&
+            isSameAdmin(actingAdmin(current), actingAdmin(adminReq.adminAuth))
+          )
         },
-        `operator:${adminReq.adminAuth?.sub ?? 'unknown'}`
+        `operator:${adminReq.adminAuth?.sub ?? 'unknown'}`,
+        Boolean(adminReq.adminAuth?.proof)
       )
     }
   )

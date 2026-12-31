@@ -1958,6 +1958,39 @@ describe('routes/admin/workflows', () => {
       expect(res.text).toContain('"reason":"auto-close"')
       expect(fakeClient.release).toHaveBeenCalled()
     })
+
+    it('closes at the next keep-alive once its session has ended', async () => {
+      const fakeClient = makeFakeClient()
+      mockPoolConnect.mockResolvedValueOnce(fakeClient)
+      mockIsAdminTokenRevoked.mockResolvedValueOnce(false).mockResolvedValue(true)
+
+      const res = await request(makeStreamApp({ keepAliveMs: 10, autoCloseMs: 2_000 }))
+        .get('/admin/workflows/runs/stream')
+        .set('authorization', 'Bearer admin-token')
+        .expect(200)
+
+      expect(res.text).toContain('"reason":"reauthorize"')
+      expect(res.text).not.toContain('auto-close')
+      expect(res.text).not.toContain('keep-alive')
+      expect(fakeClient.release).toHaveBeenCalledTimes(1)
+    })
+
+    it('stays open while its session cannot be checked, and asks again', async () => {
+      mockPoolConnect.mockResolvedValueOnce(makeFakeClient())
+      mockIsAdminTokenRevoked
+        .mockResolvedValueOnce(false)
+        .mockRejectedValueOnce(new Error('db unavailable'))
+        .mockResolvedValue(false)
+
+      const res = await request(makeStreamApp({ keepAliveMs: 10, autoCloseMs: 200 }))
+        .get('/admin/workflows/runs/stream')
+        .set('authorization', 'Bearer admin-token')
+        .expect(200)
+
+      expect(res.text).toContain('keep-alive')
+      expect(res.text).toContain('"reason":"auto-close"')
+      expect(mockIsAdminTokenRevoked.mock.calls.length).toBeGreaterThan(2)
+    })
   })
 
   describe('GET /admin/workflows/:ns/:name/grants', () => {

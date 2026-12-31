@@ -9,7 +9,7 @@ const directoryMock = vi.hoisted(() => ({
   createManagedInvitationForUser: vi.fn(),
   deleteManagedMemberForUser: vi.fn(),
   deleteManagedUserForUser: vi.fn(),
-  externalManagedInvitationResponse: vi.fn((value: Record<string, unknown>) => {
+  invitationWithoutToken: vi.fn((value: Record<string, unknown>) => {
     const { token: _token, ...safe } = value
     return safe
   }),

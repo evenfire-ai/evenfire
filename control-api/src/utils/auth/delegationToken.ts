@@ -1,6 +1,8 @@
 import jwt from 'jsonwebtoken'
 import { createPublicKey, randomUUID } from 'node:crypto'
 import { config } from '../../config.js'
+import type { CanonicalAdminProof } from '../../services/identity/adminProof.js'
+import { parseStoredAdminProof } from '../../services/identity/storedAdminProof.js'
 
 // Derive the SPKI PEM at module load, mirroring adminAuthToken.ts:6-8.
 // WRC imports this PEM via jose.importSPKI() to verify delegation JWTs
@@ -25,6 +27,8 @@ export interface SignWrcDelegationTokenInput {
   artifactName?: string
   subject?: string
   scope: WrcDelegationScope
+  /** Of an administrator with a member account. The caller has just checked it. */
+  adminProof?: CanonicalAdminProof
 }
 
 const DELEGATION_TTL_SECONDS = 60
@@ -47,6 +51,8 @@ const DELEGATION_AUDIENCE = 'clerum-wrc' as const
  * - `sub: "admin:<userId>"` — carries admin attribution all the way to mcp-host audit logs
  * - `recipeName` — binds the token to a single recipe (WRC cross-checks against URL path)
  * - `scopes` — principle of least privilege; only artifact_read or artifact_delete
+ * - `adminProof` — only of an administrator with a member account. WRC cannot read it
+ *   as more than "ask control-api again before you act", see {@link adminProofOfDelegation}
  * - `exp: +60s`, `iat: now`, `jti: uuid` — ephemeral, uniquely identifiable
  */
 export function signWrcDelegationToken(input: SignWrcDelegationTokenInput): string {
@@ -58,6 +64,7 @@ export function signWrcDelegationToken(input: SignWrcDelegationTokenInput): stri
       ...(input.runId ? { runId: input.runId } : {}),
       ...(input.artifactName ? { artifactName: input.artifactName } : {}),
       scopes: [input.scope],
+      ...(input.adminProof ? { adminProof: input.adminProof } : {}),
       jti: randomUUID(),
     },
     config.adminJwtPrivateKey,
@@ -68,6 +75,36 @@ export function signWrcDelegationToken(input: SignWrcDelegationTokenInput): stri
       expiresIn: DELEGATION_TTL_SECONDS,
     }
   )
+}
+
+const ADMIN_SCOPES: unknown[] = ['admin:artifact_read', 'admin:artifact_delete']
+
+/**
+ * The proof of the administrator for whom control-api has signed this delegation
+ * token, or null when it is not such a token. The caller still has to check it.
+ *
+ * The 60 seconds of the token do not count. WRC has accepted it within them, and
+ * asks again for as long as its work takes. The proof expires on its own.
+ */
+export function adminProofOfDelegation(token: unknown): CanonicalAdminProof | null {
+  if (typeof token !== 'string') return null
+  let claims: string | jwt.JwtPayload
+  try {
+    claims = jwt.verify(token, controlApiPublicKeyPem, {
+      algorithms: ['RS256'],
+      issuer: DELEGATION_ISSUER,
+      audience: DELEGATION_AUDIENCE,
+      ignoreExpiration: true,
+    })
+  } catch {
+    // Not signed here, or not for WRC: it names no administrator.
+    return null
+  }
+  if (typeof claims === 'string' || !Array.isArray(claims.scopes)) return null
+  if (claims.scopes.length !== 1 || !ADMIN_SCOPES.includes(claims.scopes[0])) return null
+  const proof = parseStoredAdminProof(claims.adminProof)
+  if (proof === 'unreadable' || claims.sub !== `admin:${proof.userId}`) return null
+  return proof
 }
 
 /**

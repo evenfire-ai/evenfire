@@ -1,0 +1,1152 @@
+{
+  "the installation is connected": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "state": "connected",
+        "org": "acme",
+        "deploymentId": "uuid",
+        "authEnabled": true
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/api/v1/deployments/register",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "requested_org_name": "acme",
+          "public_key_pem": "a public key",
+          "contact_email": "fixture@example.test",
+          "deployment_info": {
+            "auto_claim": true,
+            "client": "control-api"
+          },
+          "pop": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api"
+            },
+            "seconds": 120
+          }
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/deployments/claim",
+        "headers": {
+          "content-type": "application/json",
+          "dpop": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api"
+            },
+            "seconds": 120
+          }
+        },
+        "body": {
+          "claim_token": "fixture-claim-1"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "an approved connection is claimed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "state": "connected",
+        "org": "acme"
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/api/v1/deployments/claim",
+        "headers": {
+          "content-type": "application/json",
+          "dpop": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api"
+            },
+            "seconds": 120
+          }
+        },
+        "body": {
+          "claim_token": "fixture-claim-1"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "a connection that got stuck is finished": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "state": "connected",
+        "org": "acme",
+        "authEnabled": true
+      }
+    },
+    "registry": [
+      {
+        "method": "GET",
+        "path": "/api/v1/deployments/uuid/status",
+        "headers": {
+          "dpop": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api"
+            },
+            "seconds": 120
+          }
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/deployments/uuid/claim-token",
+        "headers": {
+          "dpop": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api"
+            },
+            "seconds": 120
+          }
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/deployments/claim",
+        "headers": {
+          "content-type": "application/json",
+          "dpop": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api"
+            },
+            "seconds": 120
+          }
+        },
+        "body": {
+          "claim_token": "fixture-claim-2"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "an entry is published": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "name": "@acme/fresh",
+        "entryType": "mcp-server",
+        "version": "1.0.0",
+        "entry_type": "mcp-server"
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "name": "@acme/fresh",
+          "entryType": "mcp-server"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "an install is reported": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "acknowledged": true,
+        "stored": true
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/weather/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "fixture",
+          "version": "1.0.0",
+          "clusterFingerprint": "fixture",
+          "success": true
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "files of a version are uploaded": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "uploaded": true,
+        "artifact_refs": {}
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/weather/versions/1.0.0/artifacts",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "bundle": "content: fixture"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "a version is described anew": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "id": "uuid",
+        "name": "@acme/weather",
+        "version": "1.0.0",
+        "owner_type": "org",
+        "trust_level": "mid",
+        "status": "published",
+        "visibility": "public",
+        "entry_type": "mcp-server",
+        "server_mode": "local",
+        "transport": "streamableHttp",
+        "mcp_server_meta": {
+          "imageRef": "registry.example.test/acme/weather:1.0.0",
+          "port": 3000,
+          "credentialSchema": {
+            "required": true,
+            "authType": "api-key",
+            "keys": [
+              {
+                "name": "API_KEY"
+              }
+            ]
+          }
+        },
+        "description": "changed"
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "PUT",
+        "path": "/api/v1/entries/@acme/weather/versions/1.0.0",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "description": "changed"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "a version is deleted": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "deleted": true
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/v1/entries/@acme/weather/versions/1.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      }
+    ],
+    "cluster": []
+  },
+  "a server is installed": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "serverName": "forecast",
+        "namespace": "mcp-server",
+        "registryEntry": "@acme/weather",
+        "registryVersion": "1.0.0",
+        "correlationId": "uuid",
+        "pendingCredentials": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/weather/versions/1.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/weather/versions/1.0.0/digest",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/weather/versions/1.0.0/credential-schema",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/org/acme/registry-pull-credential",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/weather/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "uuid",
+          "version": "1.0.0",
+          "success": true
+        }
+      }
+    ],
+    "cluster": [
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/forecast-credentials",
+      "POST mcpservers/forecast"
+    ]
+  },
+  "a recipe is installed": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "recipeName": "summary",
+        "registryEntry": "@acme/report",
+        "registryVersion": "1.0.0",
+        "correlationId": "uuid",
+        "pendingCredentials": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/report/versions/1.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/org/acme/registry-pull-credential",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/report/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "uuid",
+          "version": "1.0.0",
+          "success": true
+        }
+      }
+    ],
+    "cluster": [
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "POST workflowrecipes/summary"
+    ]
+  },
+  "a hook is installed": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "hookName": "fresh-guard",
+        "namespace": "llm-hooks",
+        "hostRef": "scribe",
+        "trustLevel": "mid",
+        "lifecyclePoints": ["preCall"],
+        "registryEntry": "@acme/guard",
+        "registryVersion": "1.0.0",
+        "correlationId": "uuid",
+        "pendingCredentials": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/guard/versions/1.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/guard/versions/1.0.0/credential-schema",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/guard/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "uuid",
+          "version": "1.0.0",
+          "success": true
+        }
+      }
+    ],
+    "cluster": ["POST llmhooks/fresh-guard", "PUT hosts/scribe"]
+  },
+  "a server is upgraded": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "serverName": "weather",
+        "namespace": "mcp-server",
+        "registryEntry": "@acme/weather",
+        "registryVersion": "2.0.0",
+        "correlationId": "uuid",
+        "upgraded": true,
+        "labels": {
+          "clerum.io/managed-by": "control-api",
+          "clerum.io/server-mode": "local"
+        },
+        "pendingCredentials": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/weather/versions/2.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/weather/versions/2.0.0/credential-schema",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/org/acme/registry-pull-credential",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/weather/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "uuid",
+          "version": "2.0.0",
+          "success": true
+        }
+      }
+    ],
+    "cluster": [
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "PUT secrets/weather-credentials",
+      "PUT mcpservers/weather"
+    ]
+  },
+  "a recipe is upgraded": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "recipeName": "report",
+        "namespace": "sandbox-recipes",
+        "registryEntry": "@acme/report",
+        "registryVersion": "2.0.0",
+        "correlationId": "uuid",
+        "upgraded": true,
+        "labels": {
+          "clerum.io/managed-by": "control-api"
+        },
+        "pendingCredentials": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/report/versions/2.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/org/acme/registry-pull-credential",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/report/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "uuid",
+          "version": "2.0.0",
+          "success": true
+        }
+      }
+    ],
+    "cluster": [
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "POST secrets/evenfire-registry-pull",
+      "PUT workflowrecipes/report"
+    ]
+  },
+  "a hook is upgraded": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "hookName": "guard",
+        "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+        "registryEntry": "@acme/guard",
+        "registryVersion": "2.0.0",
+        "trustLevel": "mid",
+        "syncedHosts": ["guarded"]
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/entries/@acme/guard/versions/2.0.0",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/entries/@acme/guard/report-install",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "correlationId": "uuid",
+          "version": "2.0.0",
+          "success": true
+        }
+      }
+    ],
+    "cluster": ["PUT llmhooks/guard", "PUT hosts/guarded"]
+  },
+  "a server is removed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "resourceName": "weather",
+        "resourceType": "mcp-server",
+        "namespace": "mcp-server",
+        "deleted": [
+          "Context/office (removed from allowlist)",
+          "Secret/weather-credentials",
+          "McpServer/weather"
+        ],
+        "warnings": []
+      }
+    },
+    "registry": [],
+    "cluster": [
+      "PUT contexts/office",
+      "DELETE secrets/weather-credentials",
+      "DELETE mcpservers/weather"
+    ]
+  },
+  "a recipe is removed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "resourceName": "report",
+        "resourceType": "recipe",
+        "namespace": "sandbox-recipes",
+        "deleted": ["WorkflowRecipe/report"],
+        "warnings": []
+      }
+    },
+    "registry": [],
+    "cluster": ["DELETE workflowrecipes/report"]
+  },
+  "the keys are listed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "org": "acme",
+        "keys": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/user/exchange",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "voucher": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api",
+              "iss": "control-api"
+            },
+            "seconds": 60
+          }
+        }
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/org/acme/keys",
+        "headers": {
+          "authorization": "Bearer fixture-user-token-4"
+        },
+        "body": ""
+      }
+    ],
+    "cluster": []
+  },
+  "the images are listed": {
+    "answer": {
+      "status": 200,
+      "body": {
+        "org": "acme",
+        "images": []
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/user/exchange",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "voucher": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api",
+              "iss": "control-api"
+            },
+            "seconds": 60
+          }
+        }
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/org/acme/images",
+        "headers": {
+          "authorization": "Bearer fixture-user-token-4"
+        },
+        "body": ""
+      }
+    ],
+    "cluster": []
+  },
+  "a key is created": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "id": "key",
+        "key": "fixture-key",
+        "key_prefix": "fix",
+        "scopes": ["registry:read"],
+        "expires_at": null
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/user/exchange",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "voucher": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api",
+              "iss": "control-api"
+            },
+            "seconds": 60
+          }
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/org/acme/keys",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-user-token-4"
+        },
+        "body": {
+          "description": "fixture",
+          "scopes": ["registry:read"],
+          "expiresInDays": 7
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "a key is revoked": {
+    "answer": {
+      "status": 204,
+      "body": {}
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/user/exchange",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "voucher": {
+            "header": {
+              "alg": "RS256",
+              "typ": "JWT",
+              "kid": "uuid"
+            },
+            "claims": {
+              "sub": "the administrator",
+              "jti": "uuid",
+              "aud": "registry-api",
+              "iss": "control-api"
+            },
+            "seconds": 60
+          }
+        }
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/v1/org/acme/keys/fixture-key-id",
+        "headers": {
+          "authorization": "Bearer fixture-user-token-4"
+        },
+        "body": ""
+      }
+    ],
+    "cluster": []
+  },
+  "a grant is given": {
+    "answer": {
+      "status": 201,
+      "body": {
+        "created": true,
+        "grant": {
+          "id": "grant",
+          "pluginName": "@acme/weather",
+          "granteeOrg": "other"
+        }
+      }
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "POST",
+        "path": "/api/v1/org/acme/grants",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": {
+          "pluginName": "@acme/weather",
+          "granteeOrg": "other",
+          "actingUserId": "the administrator"
+        }
+      }
+    ],
+    "cluster": []
+  },
+  "a grant is taken back": {
+    "answer": {
+      "status": 204,
+      "body": {}
+    },
+    "registry": [
+      {
+        "method": "POST",
+        "path": "/oauth/token",
+        "headers": {
+          "authorization": "uuid:fixture-client-secret-2",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "body": "grant_type=client_credentials"
+      },
+      {
+        "method": "GET",
+        "path": "/api/v1/whoami",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      },
+      {
+        "method": "DELETE",
+        "path": "/api/v1/org/acme/grants/fixture-grant-id?actingUserId=the administrator",
+        "headers": {
+          "authorization": "Bearer fixture-machine-token-3"
+        },
+        "body": ""
+      }
+    ],
+    "cluster": []
+  }
+}

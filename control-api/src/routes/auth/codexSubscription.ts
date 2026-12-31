@@ -1,7 +1,6 @@
 import { Router } from 'express'
 import { config } from '../../config.js'
 import { pool } from '../../db.js'
-import { asyncHandler } from '../../http/asyncHandler.js'
 import type { K8sGateway } from '../../k8s.js'
 import { deriveOAuthEncryptionKey } from '../../oauth/encryption.js'
 import { rootLogger } from '../../observability/logger.js'
@@ -21,6 +20,7 @@ import {
   buildCodexBrowserReturnLocation,
   resolveCodexCallbackControlUiBaseUrl,
 } from '../../services/codexSubscriptionRedirectUri.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
 import { publishAllowedModelsConfigMapAfterGrantChange } from '../../services/llmAllowedModelsConfigMap.js'
 import { subscriptionOAuthCallbackRateLimits } from '../workflows/shared/rateLimit.js'
 
@@ -66,13 +66,19 @@ export function createAuthCodexSubscriptionRouter(
   router.get(
     '/auth/codex-subscription/callback',
     ...subscriptionOAuthCallbackRateLimits(),
-    asyncHandler(async (req, res) => {
+    // The answer is a redirect, for which no missing check is reported.
+    adminRoute('both', async (req, res) => {
       const code = typeof req.query.code === 'string' ? req.query.code : ''
       const state = typeof req.query.state === 'string' ? req.query.state : ''
       try {
         const connection = await handleCodexBrowserCallback(oauthDeps(req), { code, state })
+        // Point of no return: the grant is stored, the system completes it.
         await runCodexCatalogSync(
-          { ...oauthDeps(req), connectionKey: connection.connectionKey },
+          {
+            ...oauthDeps(req),
+            connectionKey: connection.connectionKey,
+            startedBy: connection.startedBy,
+          },
           connection.connectionKey,
           catalogTransport
         )

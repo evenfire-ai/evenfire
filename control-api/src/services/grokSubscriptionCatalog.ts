@@ -12,6 +12,7 @@ import {
   readHostGrokConnectionRef,
   recordGrokCatalogOutcome,
 } from './grokSubscriptionConnection.js'
+import type { SubscriptionWork } from './subscriptionAdmin.js'
 import { boundDiscoveredCatalogModels } from './subscriptionCatalogBounds.js'
 
 const log = rootLogger.child({ module: 'grok-subscription-catalog' })
@@ -301,13 +302,16 @@ export async function rebuildLiveGrokUnionAllowlist(db: DbClient): Promise<void>
  * fenced UPDATE row-locks the connection first, so concurrent syncs on one
  * revision serialize and exactly one commits an outcome. Callers publish the
  * runtime allowlist only after this resolves (i.e. after commit).
+ *
+ * `options.admin` is the administrator who asked, checked before the provider call
+ * and in the transaction. The scheduled synchronisation has none.
  */
 export async function syncGrokSubscriptionCatalog(
   db: DbClient,
   transport: GrokCatalogTransport,
   accessToken: string,
   expected: { credentialRevision?: number; catalogRevision?: number; connectionKey: string },
-  options: { withTransaction?: GrokTransactionRunner } = {}
+  options: SubscriptionWork & { withTransaction?: GrokTransactionRunner } = {}
 ): Promise<{
   outcome: GrokCatalogOutcome
   connection: GrokSubscriptionSafeConnection | null
@@ -321,10 +325,11 @@ export async function syncGrokSubscriptionCatalog(
   }
   const expectedCredentialRevision = expected.credentialRevision ?? connection.credentialRevision
   const expectedCatalogRevision = expected.catalogRevision ?? connection.catalogRevision
+  await options.admin?.check()
   const result = boundGrokCatalogResult(await transport.listModels({ accessToken }))
   const outcomePlan = planGrokCatalogReconcile([], result)
   const runInTransaction = options.withTransaction ?? defaultGrokTransactionRunner
-  const committed = await runInTransaction(async tx => {
+  const store = async (tx: DbClient) => {
     const recorded = await recordGrokCatalogOutcome(tx, {
       catalogStatus: outcomePlan.catalogStatus as GrokSubscriptionCatalogStatus,
       connectionStatus: outcomePlan.connectionStatus,
@@ -341,7 +346,11 @@ export async function syncGrokSubscriptionCatalog(
     const staled = await staleMissing(tx, connection.id, plan.stale)
     await rebuildLiveGrokUnionAllowlist(tx)
     return { recorded, added, refreshed, staled }
-  })
+  }
+  // The provider has only been read: an administrator who is none any more stores nothing.
+  const committed = await (options.admin
+    ? options.admin.write(tx => (tx ? store(tx) : runInTransaction(store)))
+    : runInTransaction(store))
   const { recorded, added, refreshed, staled } = committed
   if (!recorded) {
     log.warn(
@@ -352,6 +361,7 @@ export async function syncGrokSubscriptionCatalog(
     log.info(
       {
         event: 'grok_catalog_reconciled',
+        startedBy: options.startedBy,
         outcome: outcomePlan.catalogStatus,
         added,
         refreshed,

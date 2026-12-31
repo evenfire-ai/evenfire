@@ -23,16 +23,19 @@ const catalog = vi.hoisted(() => ({
 
 vi.mock('../src/services/codexSubscriptionOAuth.js', async () => {
   const actual = await vi.importActual('../src/services/codexSubscriptionOAuth.js')
+  const { withChecks } = await import('./helpers/checkedSubscriptionService.js')
   return {
     ...actual,
     getCodexSubscriptionConnection: oauth.getConnection,
-    startCodexBrowserConnect: oauth.startBrowser,
-    startCodexDeviceConnect: oauth.startDevice,
-    pollCodexDevice: oauth.pollDevice,
-    refreshCodexSubscriptionConnection: oauth.refresh,
-    revokeCodexSubscription: oauth.revoke,
     ensureFreshCodexAccessToken: oauth.ensureFresh,
-    runCodexCatalogSync: oauth.runCatalogSync,
+    ...withChecks({
+      startCodexBrowserConnect: oauth.startBrowser,
+      startCodexDeviceConnect: oauth.startDevice,
+      pollCodexDevice: oauth.pollDevice,
+      refreshCodexSubscriptionConnection: oauth.refresh,
+      revokeCodexSubscription: oauth.revoke,
+      runCodexCatalogSync: oauth.runCatalogSync,
+    }),
   }
 })
 

@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import request from 'supertest'
+import { config } from '../src/config.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { createExternalAuthRouter } from '../src/routes/external/auth.js'
@@ -42,6 +46,8 @@ vi.mock('../src/services/auth/userSessionService.js', async importOriginal => {
 })
 vi.mock('../src/services/access/liveTeamAuthorization.js', () => liveTeam)
 vi.mock('../src/services/directory/index.js', () => directory)
+// The set-up of the tests answers this one. Here it asks the database below.
+vi.unmock('../src/services/identity/currentAuthority.js')
 vi.mock('../src/db.js', () => ({
   pool: { query: (...args: unknown[]) => database.query(...args) },
   withTransaction: vi.fn(),
@@ -208,6 +214,39 @@ describe('external auth authority unavailability parity', () => {
       })
       expect(JSON.stringify(response.body)).not.toContain('private pg-pool sentinel')
       expectMarkedAuthorityUnavailable(response, 'external_auth_authority_unavailable')
+    })
+  })
+
+  describe('POST /external/auth/session-token with a release floor of unified accounts', () => {
+    const before = config.identityFloorDir
+    let floor: string
+
+    beforeEach(async () => {
+      floor = await mkdtemp(join(tmpdir(), 'session-token-floor-'))
+      await writeFile(join(floor, 'identityAuthority'), 'canonical')
+      await writeFile(join(floor, 'deploymentId'), 'fixture-deployment')
+      config.identityFloorDir = floor
+    })
+
+    afterEach(async () => {
+      config.identityFloorDir = before
+      await rm(floor, { recursive: true, force: true })
+    })
+
+    it('answers 503 when it cannot ask how addresses are compared', async () => {
+      database.query.mockRejectedValue(new Error('private pg-pool sentinel'))
+
+      const response = await sessionTokenRequest()
+
+      expect(response.status).toBe(503)
+      expect(response.body).toMatchObject({
+        error: { code: 'authority_unavailable', retryable: true },
+      })
+      expect(JSON.stringify(response.body)).not.toContain('private pg-pool sentinel')
+      expectMarkedAuthorityUnavailable(response, 'external_auth_authority_unavailable')
+      expect(database.query).toHaveBeenCalledOnce()
+      expect(database.query.mock.calls[0]![0]).toContain('FROM identity_authority')
+      expect(issuance.exchangeLegacyExternalUserSession).not.toHaveBeenCalled()
     })
   })
 

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { capturePinoOutput } from '../../../../test/helpers/pinoOutputCapture.js'
 
 // vi.mock specifier is resolved RELATIVE TO THIS TEST FILE (routes/admin/__tests__/),
 // so we need three "../" to reach src/middleware/. The route file at routes/admin/
@@ -323,24 +324,24 @@ describe('admin personalization route', () => {
     })
 
     it('logs an audit entry on success without leaking content', async () => {
-      const auditSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
       const gateway = {
         getResource: vi.fn().mockResolvedValue(existingHost('10')),
         replaceHost: vi.fn().mockResolvedValue({ metadata: { resourceVersion: '11' } }),
       }
       const app = buildApp(gateway)
-      await request(app)
-        .put('/api/v1/admin/hosts/foo/personalization')
-        .send({ identity: 'secret-content', resourceVersion: '10' })
-      const auditCall = auditSpy.mock.calls.find(
-        args => typeof args[0] === 'string' && args[0].includes('personalization_updated')
-      )
-      expect(auditCall).toBeTruthy()
-      const json = String(auditCall![1] ?? '')
-      expect(json).not.toContain('secret-content')
-      expect(json).toContain('foo')
-      expect(json).toContain('mcp-host') // namespace included for observability
-      auditSpy.mockRestore()
+      const log = capturePinoOutput()
+      try {
+        await request(app)
+          .put('/api/v1/admin/hosts/foo/personalization')
+          .send({ identity: 'secret-content', resourceVersion: '10' })
+      } finally {
+        log.restore()
+      }
+      const line = log.lines.find(written => written.includes('personalization_updated'))
+      expect(line).toBeTruthy()
+      expect(line).not.toContain('secret-content')
+      expect(line).toContain('foo')
+      expect(line).toContain('mcp-host') // namespace included for observability
     })
   })
 })

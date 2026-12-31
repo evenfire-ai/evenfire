@@ -1,16 +1,25 @@
 import { config } from '../config.js'
 import { rootLogger } from '../observability/logger.js'
-import type { AdminUserRecord } from './adminAuthService.js'
+import type { EffectCheck } from './identity/adminEffect.js'
 import {
   isRegistryIdentityCacheGenerationCurrent,
   withCurrentRegistryIdentity,
 } from './registryIdentityCache.js'
-import { mintIdentityVoucher } from './registryVoucher.js'
+import { type RegistryAdmin, mintIdentityVoucher } from './registryVoucher.js'
 
 const API_BASE = `${config.registryUrl}/api/v1`
 
-/** Per-admin cache of the exchanged registry USER token. */
-const userTokenCache = new Map<string, { generation: number; token: string }>()
+/**
+ * Per-admin cache of the exchanged registry USER token. It is good for one connection
+ * to the Registry, which `generation` counts, and for one term of the administrator:
+ * `authority` is their admin_authority_generation, which a demotion ends. An old
+ * account has none.
+ */
+const userTokenCache = new Map<
+  string,
+  { generation: number; authority: string | undefined; token: string }
+>()
+/** By session: the check of one that has signed out fails for nobody else. */
 const pendingUserTokenRequests = new Map<string, { generation: number; promise: Promise<string> }>()
 
 export function __resetUserTokenCacheForTests(): void {
@@ -64,8 +73,9 @@ export interface OrgImage {
   tags: string[]
 }
 
-async function exchangeVoucher(admin: AdminUserRecord): Promise<string> {
+async function exchangeVoucher(admin: RegistryAdmin, check?: EffectCheck): Promise<string> {
   const voucher = await mintIdentityVoucher(admin)
+  await check?.()
   const res = await fetch(`${API_BASE}/user/exchange`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -100,28 +110,34 @@ async function exchangeVoucher(admin: AdminUserRecord): Promise<string> {
   return json.token
 }
 
-async function getUserToken(admin: AdminUserRecord): Promise<string> {
+async function getUserToken(admin: RegistryAdmin, check?: EffectCheck): Promise<string> {
+  const authority = admin.proof?.generation
+  const session = admin.proof ? `${admin.id} ${admin.proof.jti}` : admin.id
   return withCurrentRegistryIdentity(
     generation => {
       const cached = userTokenCache.get(admin.id)
-      if (cached?.generation === generation) return Promise.resolve(cached.token)
+      if (cached?.generation === generation && cached.authority === authority) {
+        return Promise.resolve(cached.token)
+      }
 
-      const pending = pendingUserTokenRequests.get(admin.id)
+      const pending = pendingUserTokenRequests.get(session)
       if (pending?.generation === generation) return pending.promise
 
-      const promise = exchangeVoucher(admin)
-        .then(token => {
+      const promise = exchangeVoucher(admin, check)
+        .then(async token => {
+          // The exchange took a while. Nobody uses a token that came too late.
+          await check?.()
           if (isRegistryIdentityCacheGenerationCurrent(generation)) {
-            userTokenCache.set(admin.id, { generation, token })
+            userTokenCache.set(admin.id, { generation, authority, token })
           }
           return token
         })
         .finally(() => {
-          if (pendingUserTokenRequests.get(admin.id)?.promise === promise) {
-            pendingUserTokenRequests.delete(admin.id)
+          if (pendingUserTokenRequests.get(session)?.promise === promise) {
+            pendingUserTokenRequests.delete(session)
           }
         })
-      pendingUserTokenRequests.set(admin.id, { generation, promise })
+      pendingUserTokenRequests.set(session, { generation, promise })
       return promise
     },
     { staleError: () => new RegistryStatusError('registry_integration_error', 502) }
@@ -142,14 +158,17 @@ async function toStatusError(res: Response): Promise<RegistryStatusError> {
 }
 
 /** Mirrors registryClient.authedFetch's 401-evict-retry-once, for the per-admin
- *  USER token. Inline (not shared) to avoid refactoring the stable machine path. */
+ *  USER token. Inline (not shared) to avoid refactoring the stable machine path.
+ *  `check` runs right before every request that this sends. */
 async function userAuthedFetch(
-  admin: AdminUserRecord,
+  admin: RegistryAdmin,
   path: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  check?: EffectCheck
 ): Promise<Response> {
   const send = async (): Promise<Response> => {
-    const token = await getUserToken(admin)
+    const token = await getUserToken(admin, check)
+    await check?.()
     return fetch(`${API_BASE}${path}`, {
       ...init,
       headers: {
@@ -172,10 +191,11 @@ async function userAuthedFetch(
 }
 
 export async function listKeys(
-  admin: AdminUserRecord,
-  org: string
+  admin: RegistryAdmin,
+  org: string,
+  check?: EffectCheck
 ): Promise<{ keys: OrgApiKey[] }> {
-  const res = await userAuthedFetch(admin, `/org/${encodeURIComponent(org)}/keys`)
+  const res = await userAuthedFetch(admin, `/org/${encodeURIComponent(org)}/keys`, {}, check)
   if (!res.ok) throw await toStatusError(res)
   return (await res.json()) as { keys: OrgApiKey[] }
 }
@@ -185,10 +205,11 @@ export async function listKeys(
 // returns { repos: [{ id, name, visibility, createdAt }] } (tags not included);
 // tolerate an `images` key + a future `tags` field too.
 export async function listImages(
-  admin: AdminUserRecord,
-  org: string
+  admin: RegistryAdmin,
+  org: string,
+  check?: EffectCheck
 ): Promise<{ images: OrgImage[] }> {
-  const res = await userAuthedFetch(admin, `/org/${encodeURIComponent(org)}/images`)
+  const res = await userAuthedFetch(admin, `/org/${encodeURIComponent(org)}/images`, {}, check)
   if (!res.ok) throw await toStatusError(res)
   const raw = (await res.json()) as {
     repos?: { name: string; visibility: string; createdAt: string; tags?: string[] }[]
@@ -206,24 +227,36 @@ export async function listImages(
 }
 
 export async function createKey(
-  admin: AdminUserRecord,
+  admin: RegistryAdmin,
   org: string,
-  input: CreateOrgApiKeyInput
+  input: CreateOrgApiKeyInput,
+  check?: EffectCheck
 ): Promise<CreatedOrgApiKey> {
-  const res = await userAuthedFetch(admin, `/org/${encodeURIComponent(org)}/keys`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  })
+  const res = await userAuthedFetch(
+    admin,
+    `/org/${encodeURIComponent(org)}/keys`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+    check
+  )
   if (!res.ok) throw await toStatusError(res)
   return (await res.json()) as CreatedOrgApiKey
 }
 
-export async function revokeKey(admin: AdminUserRecord, org: string, id: string): Promise<void> {
+export async function revokeKey(
+  admin: RegistryAdmin,
+  org: string,
+  id: string,
+  check?: EffectCheck
+): Promise<void> {
   const res = await userAuthedFetch(
     admin,
     `/org/${encodeURIComponent(org)}/keys/${encodeURIComponent(id)}`,
-    { method: 'DELETE' }
+    { method: 'DELETE' },
+    check
   )
   if (!res.ok) throw await toStatusError(res)
 }

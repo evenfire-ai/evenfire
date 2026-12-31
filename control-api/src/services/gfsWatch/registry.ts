@@ -3,6 +3,7 @@ import type { Pool, QueryConfig } from 'pg'
 import {
   type AuthenticatedExternalSession,
   type ExternalGfsAuthority,
+  operatorLinkInEffect,
   resolveExternalGfsAuthorityForSession,
 } from '../../gfs/externalAuthority.js'
 import {
@@ -81,7 +82,7 @@ export const GFS_WATCH_READ_TIMEOUT_MS = 5_000
 const READ_PARALLELISM = 4
 const FLUSH_WINDOW_MS = 250
 const MAX_BUFFERED_BYTES = 64 * 1024
-const DRAIN_TIMEOUT_MS = 5_000
+export const DRAIN_TIMEOUT_MS = 5_000
 const DIRTY_RIDS_CAP = 1_024
 /** gfsc's decision cache (5 s) plus NOTIFY latency: a suspect key is not worth retrying sooner. */
 const SUSPECT_RETRY_FLOOR_MS = 6_000
@@ -141,7 +142,11 @@ const FAIL_CLOSED_CEILING_MS = 5_000
 export const GFS_WATCH_EXPAND_TEAMS_SQL = `SELECT user_id::text AS u FROM team_members
   WHERE team_id = ANY($1::uuid[]) AND status = 'active'`
 
-/** Desktop users linked to the changed admins; revoked links stay in the table as history. */
+/**
+ * Desktop users linked to the changed old accounts; revoked links stay in the
+ * table as history. The streams of links to member accounts are in
+ * `byMemberAdmin`, so a change of those needs no statement.
+ */
 export const GFS_WATCH_EXPAND_ADMINS_SQL = `SELECT user_id::text AS u FROM gfs_desktop_operator_links
   WHERE control_admin_id = ANY($1::uuid[]) AND state = 'active'`
 
@@ -186,6 +191,8 @@ export interface WatchSocket {
   flushHeaders(): unknown
   write(chunk: string): boolean
   end(): unknown
+  /** Drops the connection with everything that the client has not taken yet. */
+  destroy?(): unknown
   once(event: 'drain', listener: () => void): unknown
   /** Registers the client-gone listener: the client left or the socket failed. */
   onGone(listener: () => void): unknown
@@ -240,6 +247,8 @@ type ConnTimers = {
   lifetime: TimerHandle | null
   rootsTrailing: TimerHandle | null
   drain: TimerHandle | null
+  /** Runs after the close, until the client has taken the end. */
+  cut: TimerHandle | null
 }
 
 export type WatchOp = {
@@ -452,6 +461,8 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
   const reauthPending = { users: new Set<Uuid>(), conns: new Set<WatchConnection>() }
   const rootsPending = new Set<WatchConnection>()
   const linkedOperators = new Set<WatchConnection>()
+  // The linked operators whose administrator is a member account, by that account.
+  const byMemberAdmin = new Map<Uuid, Set<WatchConnection>>()
 
   // Process-level window handles; `rt.cancel` takes the holder and the field.
   const windows: {
@@ -577,6 +588,12 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
     if (key.kind === 'u' || (key.kind === 's' && key.t === 'user')) {
       if (key.id === null) return
       reauthPending.users.add(key.id)
+      // An administrator who changed: the streams that have their rights are held
+      // from here on, and close even when the same person administers again by the
+      // time the window ends. A grant (`s`) changes nothing for those streams.
+      if (key.kind === 'u') {
+        for (const conn of byMemberAdmin.get(key.id) ?? []) reauthPending.conns.add(conn)
+      }
     } else if (key.kind === 's' && key.t === 'team') {
       if (key.id === null) return
       authzTeams.add(key.id)
@@ -949,7 +966,22 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
     send(conn, { type: 'heartbeat' })
     // send may have closed the connection (slow consumer): rearming then would
     // leave a timer holding a closed connection forever.
-    if (conn.phase === 'ready') armHeartbeat(conn)
+    if (conn.phase !== 'ready') return
+    armHeartbeat(conn)
+    if (linkedOperators.has(conn)) void recheckOperatorLink(conn)
+  }
+
+  /**
+   * A linked operator hears of every change in the drive. A hint announces most
+   * changes of their link, but not a change of the kind of accounts that
+   * administer. A check that fails closes nothing: the next heartbeat asks again,
+   * and until then no token can be minted either.
+   */
+  async function recheckOperatorLink(conn: WatchConnection): Promise<void> {
+    const { authority } = conn
+    if (authority?.kind !== 'linked-admin') return
+    const inEffect = await rt.total(() => operatorLinkInEffect(authority), 'operator-link')
+    if (inEffect === false) rt.guarded(conn, () => closeConn(conn, 'reauthorize'))
   }
 
   function armLifetime(conn: WatchConnection): void {
@@ -1077,6 +1109,8 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
     rootsPending.delete(conn)
     reauthPending.conns.delete(conn)
     linkedOperators.delete(conn)
+    const memberAdmin = memberAdminOf(conn)
+    if (memberAdmin !== null) removeFromIndex(byMemberAdmin, memberAdmin, conn)
     for (const k of conn.keys.keys()) unindex(conn, k)
     removeFromIndex(byUser, conn.binding.userId, conn)
     if (byConnId.get(conn.connId) === conn) {
@@ -1092,7 +1126,23 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
     rt.bestEffort(() => conn.closeCtl.abort())
     // In `opening` without headers nothing is written here: the open's
     // outcome produces the response.
-    if (wasReady || conn.socket.headersSent) rt.bestEffort(() => conn.socket.end())
+    if (!wasReady && !conn.socket.headersSent) return
+    rt.bestEffort(() => conn.socket.end())
+    // end() waits for a client that takes nothing. What such a client has not
+    // taken of an administrator's stream is dropped, so that its end is bounded.
+    if (memberAdmin !== null) {
+      conn.timers.cut = rt.timer(DRAIN_TIMEOUT_MS, () =>
+        rt.bestEffort(() => conn.socket.destroy?.())
+      )
+      conn.timers.cut.unref?.()
+    }
+  }
+
+  /** The member account whose rights a stream has; null for every other stream. */
+  function memberAdminOf({ authority }: WatchConnection): Uuid | null {
+    return authority?.kind === 'linked-admin' && authority.regime
+      ? normUid(authority.controlAdminId)
+      : null
   }
 
   // ─── Op ──────────────────────────────────────────────────────────────────
@@ -1630,6 +1680,7 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
           lifetime: null,
           rootsTrailing: null,
           drain: null,
+          cut: null,
         },
         rootsLastSentAt: Number.NEGATIVE_INFINITY,
       }
@@ -1638,7 +1689,12 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
       admittedPerPrincipal.set(uid, (admittedPerPrincipal.get(uid) ?? 0) + 1)
       addToIndex(byUser, uid, c)
       gfsWatchConnectionsActive.inc({ principal_kind: c.principalKind })
-      input.socket.onGone(() => rt.guarded(c, () => closeConn(c, 'client_gone')))
+      input.socket.onGone(() =>
+        rt.guarded(c, () => {
+          closeConn(c, 'client_gone')
+          rt.cancel(c.timers, 'cut')
+        })
+      )
       const op = newOp(
         c,
         'open',
@@ -1692,13 +1748,38 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
         closeConn(c, 'internal')
         return reply(503, 'watch_reopen', DEFAULT_CLOSE_RETRY_AFTER_SEC)
       }
-      c.authority = resolved.value
+      const authority = resolved.value
+      c.authority = authority
       if (pk !== c.principalKind) {
         gfsWatchConnectionsActive.dec({ principal_kind: c.principalKind })
         gfsWatchConnectionsActive.inc({ principal_kind: pk })
         c.principalKind = pk
       }
       if (pk === 'linked_operator') linkedOperators.add(c)
+      const memberAdmin = memberAdminOf(c)
+      if (authority.kind === 'linked-admin' && memberAdmin !== null) {
+        // From here on a hint finds the stream. One that arrived while the
+        // authority was being read did not, so the link is compared once more.
+        addToIndex(byMemberAdmin, memberAdmin, c)
+        const inEffect = await rt.step(operatorLinkInEffect(authority), op.signal)
+        if (!gate(c, op)) return replyFromClose(c)
+        if ('aborted' in inEffect && inEffect.aborted) {
+          closeConn(c, 'deadline')
+          return reply(503, 'watch_reopen', DEFAULT_CLOSE_RETRY_AFTER_SEC)
+        }
+        if (!inEffect.ok) {
+          closeConn(c, 'internal')
+          return {
+            kind: 'classify',
+            origin: 'authority',
+            error: (inEffect as { error: unknown }).error,
+          }
+        }
+        if (!inEffect.value) {
+          closeConn(c, 'reauthorize')
+          return replyFromClose(c)
+        }
+      }
 
       // Authorize the keys; emits `ready` or leaves the connection closed.
       await runOpSafe(c, op)
@@ -1730,6 +1811,7 @@ export function createGfsWatchRegistry(deps: GfsWatchRegistryDeps) {
     state: {
       byConnId: byConnId as ReadonlyMap<string, WatchConnection>,
       byUser: byUser as ReadonlyMap<Uuid, ReadonlySet<WatchConnection>>,
+      byMemberAdmin: byMemberAdmin as ReadonlyMap<Uuid, ReadonlySet<WatchConnection>>,
       byResource: byResource as ReadonlyMap<Rid32, ReadonlySet<WatchConnection>>,
       byAncestor: byAncestor as ReadonlyMap<Rid32, ReadonlySet<WatchConnection>>,
       opsInFlight: opsInFlight as ReadonlySet<WatchConnection>,

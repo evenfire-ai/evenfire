@@ -6,7 +6,12 @@ import { config } from '../../config.js'
 import { pool } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
+import {
+  legacyAdminRefusal,
+  requireLegacyAdminAuthority,
+} from '../../middleware/legacyAdminAuthority.js'
 import { sendPasswordAdmissionError } from '../../middleware/passwordLoginAdmission.js'
+import { passwordResetRateLimit } from '../../middleware/passwordResetRateLimit.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
 import {
@@ -19,12 +24,14 @@ import {
   getPendingControlAdminEmailChangeRequest,
   getPendingControlAdminInvitation,
   getPendingControlAdminPasswordResetRequest,
+  isInitialAdminSetupPending,
   isValidAdminEmail,
   isValidAdminUsername,
   markControlAdminInvitationOpened,
   registerAdminFailedLogin,
   registerAdminSuccessfulLogin,
   revokeAdminTokenJti,
+  revokeCanonicalAdminToken,
   revokeControlAdminPasswordResetRequest,
   setupInitialAdminCredentials,
 } from '../../services/adminAuthService.js'
@@ -38,6 +45,7 @@ import {
   acceptInvitationById,
   getPendingMemberInvitationForEmail,
   provisionAdminDesktopWorkspace,
+  requestProfilePasswordReset,
   setInvitationPasswordForUser,
 } from '../../services/directory/index.js'
 import {
@@ -45,6 +53,14 @@ import {
   withMemberPasswordWorkLease,
 } from '../../services/directory/membership.js'
 import { readOpenChannelAgents } from '../../services/directory/newUserChannelGrants.js'
+import {
+  canConfirmOwnEmailChange,
+  confirmOwnEmailChange,
+} from '../../services/identity/accountEmail.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
+import type { AuthorityState } from '../../services/identity/authorityMode.js'
+import { currentAuthority } from '../../services/identity/currentAuthority.js'
+import { findMemberAdministrator } from '../../services/identity/memberAdministrator.js'
 import { setupInitialAdminWithDesktopWorkspace } from '../../services/initialAdminSetupService.js'
 import { memberRegistrationErrorResponse } from '../../services/memberRegistrationErrors.js'
 import { signAdminToken } from '../../utils/auth/adminAuthToken.js'
@@ -53,6 +69,9 @@ import {
   clearHttpOnlySessionCookie,
   setHttpOnlySessionCookie,
 } from '../../utils/auth/sessionCookies.js'
+import { acceptInvitation, openInvitation } from './administratorInvitations.js'
+import { firstSetup } from './firstSetup.js'
+import { administratorPasswordSignIn } from './passwordSignIn.js'
 
 const ADMIN_PASSWORD_MIN_LENGTH = 8
 const ADMIN_PASSWORD_MAX_LENGTH = 256
@@ -109,8 +128,81 @@ function publicAdminTokenRateLimits(routeName: string): [RequestHandler, Request
   return [perValue, perIp]
 }
 
+async function isSetupPending(authority: AuthorityState): Promise<boolean> {
+  if (authority.mode === 'legacy') return isInitialAdminSetupPending(config.adminBootstrapUsername)
+  return authority.mode === 'canonical' && authority.setup === 'setup_pending'
+}
+
+// These two answer for a session, which authenticateAdminSession judges.
+const ADMIN_SESSION_PATHS = new Set(['/me', '/logout'])
+/** The links that somebody gets by mail and opens without a session. */
+const MAILED_LINK_PATHS = new Set([
+  '/control-admin-email-confirmations/validate',
+  '/control-admin-email-confirmations/complete',
+  '/control-admin-invitations/validate',
+  '/control-admin-invitations/complete',
+])
+
+// This one is for the old accounts and for unified ones, and reads the authority itself.
+const PASSWORD_RESET_REQUEST_PATH = '/password-reset/request'
+
+/** Refuses while the authority cannot be verified, and says which accounts there are. */
+const authorityOfPasswordReset: RequestHandler = async (_req, res, next) => {
+  try {
+    const authority = await currentAuthority()
+    res.locals.unifiedAccounts = authority.mode === 'canonical'
+    next(authority.mode === 'canonical' ? undefined : (legacyAdminRefusal(authority) ?? undefined))
+  } catch (error) {
+    next(error)
+  }
+}
+
+const addressPasswordResetLimit = passwordResetRateLimit(req => req.body?.username)
+
+/**
+ * With unified accounts the password of an administrator is the one of their member
+ * account, so this asks for the reset that Profile UI asks for. The answer is the same
+ * whether the address has an account or not.
+ */
+const resetOfMemberAccount: RequestHandler[] = [
+  (req, res, next) => {
+    if (res.locals.unifiedAccounts) addressPasswordResetLimit(req, res, next)
+    else next()
+  },
+  async (req, res, next) => {
+    if (!res.locals.unifiedAccounts) {
+      next()
+      return
+    }
+    try {
+      await requestProfilePasswordReset(String(req.body?.username || ''))
+      res.status(202).json({ requested: true })
+    } catch (error) {
+      next(error)
+    }
+  },
+]
+
 export function createAdminAuthRouter(gateway: K8sGateway): Router {
   const router = Router()
+
+  // Public: says how to sign in, and nothing about why administration is closed.
+  router.get('/admin/auth/capabilities', async (_req, res, next) => {
+    try {
+      const authority = await currentAuthority()
+      const pending = await isSetupPending(authority)
+      res.setHeader('Cache-Control', 'no-store')
+      res.status(200).json({
+        identityMode: authority.mode === 'unverifiable' ? 'unavailable' : authority.mode,
+        setup: pending ? 'pending' : 'done',
+      })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  // With unified accounts the first of the two answers. It reads the authority for both.
+  router.post('/admin/auth/login', ...administratorPasswordSignIn)
 
   router.post('/admin/auth/login', async (req, res, next) => {
     try {
@@ -163,6 +255,9 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
       next(error)
     }
   })
+
+  // The same: with unified accounts the first of the two answers.
+  router.post('/admin/auth/setup', firstSetup(gateway))
 
   router.post('/admin/auth/setup', async (req, res, next) => {
     try {
@@ -280,9 +375,33 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
     }
   })
 
+  // Everything below is for the old administrator accounts, except for the two paths of
+  // a session, the request of a password reset, which reads the authority itself, and
+  // the links that confirm a new address or accept an invitation. Those are for both
+  // kinds of accounts, and `unifiedAccounts` tells their routes which one administers.
+  router.use('/admin/auth', async (req, res, next) => {
+    if (ADMIN_SESSION_PATHS.has(req.path) || req.path === PASSWORD_RESET_REQUEST_PATH) {
+      next()
+      return
+    }
+    if (!MAILED_LINK_PATHS.has(req.path)) {
+      await requireLegacyAdminAuthority(req, res, next)
+      return
+    }
+    try {
+      const authority = await currentAuthority()
+      res.locals.unifiedAccounts = authority.mode === 'canonical'
+      next((!res.locals.unifiedAccounts && legacyAdminRefusal(authority)) || undefined)
+    } catch (error) {
+      next(error)
+    }
+  })
+
   router.post(
     '/admin/auth/password-reset/request',
+    authorityOfPasswordReset,
     ...publicAdminTokenRateLimits('password_reset_request'),
+    ...resetOfMemberAccount,
     async (req, res, next) => {
       try {
         const username = String(req.body?.username || '').trim()
@@ -416,6 +535,7 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
   router.post(
     '/admin/auth/control-admin-invitations/validate',
     ...publicAdminTokenRateLimits('invitation_validate'),
+    openInvitation,
     async (req, res, next) => {
       try {
         const token = String(req.body?.token || '').trim()
@@ -455,6 +575,7 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
   router.post(
     '/admin/auth/control-admin-invitations/complete',
     ...publicAdminTokenRateLimits('invitation_complete'),
+    acceptInvitation(gateway),
     async (req, res, next) => {
       try {
         const token = String(req.body?.token || '').trim()
@@ -604,12 +725,11 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           token,
           email || undefined
         )
-        const confirmation = await getPendingControlAdminEmailChangeRequest(
-          pool,
-          validation.confirmationUuid,
-          validation.email
-        )
-        if (!confirmation) {
+        const { confirmationUuid } = validation
+        const canBeConfirmed = res.locals.unifiedAccounts
+          ? await canConfirmOwnEmailChange(confirmationUuid, validation.email)
+          : await getPendingControlAdminEmailChangeRequest(pool, confirmationUuid, validation.email)
+        if (!canBeConfirmed) {
           res.status(404).json({ error: 'invalid_confirmation' })
           return
         }
@@ -652,6 +772,23 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           res.status(400).json({ error: 'invalid_confirmation' })
           return
         }
+        if (res.locals.unifiedAccounts) {
+          const confirmed = await confirmOwnEmailChange(
+            validation.confirmationUuid,
+            validation.email
+          )
+          if ('error' in confirmed) {
+            const status = confirmed.error === 'not_found' ? 404 : 409
+            res.status(status).json({ error: confirmed.error })
+            return
+          }
+          res.status(200).json({
+            completed: true,
+            alreadyConfirmed: confirmed.status === 'already_confirmed',
+            login: { username: confirmed.email },
+          })
+          return
+        }
         const result = await completeControlAdminEmailChangeRequest({
           requestId: validation.confirmationUuid,
           email: validation.email,
@@ -687,8 +824,12 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
 
   router.get('/admin/auth/me', requireAuthForControlUI, async (req: UiAuthedRequest, res, next) => {
     try {
-      const adminId = req.adminAuth?.sub
-      const admin = adminId ? await findAdminById(adminId) : null
+      const { sub: adminId, proof } = req.adminAuth ?? {}
+      const admin = proof
+        ? await findMemberAdministrator(pool, proof.userId)
+        : adminId
+          ? await findAdminById(adminId)
+          : null
       if (!admin) {
         res.status(401).json({ error: 'Unauthorized' })
         return
@@ -700,6 +841,8 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
           username: admin.username,
           email: admin.email,
           role: admin.role,
+          // An old account has no name.
+          ...('name' in admin && { name: admin.name }),
         },
         // The recipe-secret namespaces this control-api enforces (see
         // WORKFLOW_RECIPE_SECRET_NAMESPACES in the recipes route). In a managed
@@ -721,16 +864,13 @@ export function createAdminAuthRouter(gateway: K8sGateway): Router {
   router.post(
     '/admin/auth/logout',
     requireAuthForControlUI,
-    async (req: UiAuthedRequest, res, next) => {
-      try {
-        const claims = req.adminAuth!
-        await revokeAdminTokenJti(claims.jti, claims.exp)
-        clearHttpOnlySessionCookie(req, res, CONTROL_UI_ADMIN_SESSION_COOKIE)
-        res.status(200).json({ ok: true })
-      } catch (error) {
-        next(error)
-      }
-    }
+    adminRoute('database', async (req: UiAuthedRequest, res) => {
+      const { proof, jti, exp } = req.adminAuth!
+      if (proof) await revokeCanonicalAdminToken(proof)
+      else await writeAsAdmin(req, () => revokeAdminTokenJti(jti, exp))
+      clearHttpOnlySessionCookie(req, res, CONTROL_UI_ADMIN_SESSION_COOKIE)
+      res.status(200).json({ ok: true })
+    })
   )
 
   return router

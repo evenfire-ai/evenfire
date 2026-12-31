@@ -14,6 +14,7 @@ import {
   isKnownOAuthProvider,
 } from '../../oauth/providers.js'
 import { rootLogger } from '../../observability/logger.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
 import { buildPublicCallbackUrl } from '../external/oauthCallback.js'
 
 const log = rootLogger.child({ module: 'admin-oauth-providers' })
@@ -88,7 +89,7 @@ export function createAdminOauthProvidersRouter(deps: AdminOauthProvidersDeps = 
   // POST /admin/oauth/discover — dry-run generic AS discovery, no writes (D-A6/E-19.5).
   router.post(
     '/admin/oauth/discover',
-    asyncHandler(async (req, res) => {
+    adminRoute('read', async (req, res) => {
       const parsed = discoverBodySchema.safeParse(req.body)
       if (!parsed.success) {
         res.status(400).json({ error: 'url is required' })

@@ -1,9 +1,12 @@
 import { Router } from 'express'
-import { Readable } from 'node:stream'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
+import { watchAdminTransfer } from '../../http/runningTransfer.js'
 import { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
+import { adminRoute, beforeAdminEffect } from '../../services/identity/adminEffect.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import {
   WFC_BROWSING_SCOPES,
@@ -11,6 +14,9 @@ import {
   signWfcBrowsingToken,
 } from '../../utils/auth/wfcBrowsingToken.js'
 import { wfcServiceUrl } from '../../utils/wfcServiceUrl.js'
+import { createResourceAsAdmin, deleteResourceAsAdmin } from './checkedResourceWrites.js'
+
+const log = rootLogger.child({ module: 'admin-shared-filesystems' })
 
 /**
  * Admin endpoints for SharedFileSystem CRDs and the per-SharedFileSystem
@@ -18,7 +24,7 @@ import { wfcServiceUrl } from '../../utils/wfcServiceUrl.js'
  *
  *   GET  /admin/shared-filesystems                       — list (mcp-host ns)
  *   GET  /admin/shared-filesystems/:name                 — single CRD + status
- *   POST /admin/shared-filesystems/:name/token           — mint browsing JWT
+ *   POST /admin/shared-filesystems/:name/token           — mint browsing JWT (old accounts only)
  *   *    /admin/shared-filesystems/:name/proxy/<path...> — reverse proxy to wfc
  *
  * v1 policy: ALL writes go through here, and ALL writes require admin auth
@@ -79,7 +85,7 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
   // (PVC → wfc Deployment with a seeding initContainer → Service → NetworkPolicies).
   router.post(
     '/admin/shared-filesystems',
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const b = (req.body ?? {}) as {
         name?: string
         size?: string
@@ -105,7 +111,9 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
       if (b.security && Object.keys(b.security).length > 0) spec.security = b.security
 
       try {
-        const created = await gateway.createResource(
+        const created = await createResourceAsAdmin(
+          req,
+          gateway,
           'sharedfilesystems',
           { metadata: { name: b.name }, spec },
           ns
@@ -124,9 +132,9 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
 
   router.delete(
     '/admin/shared-filesystems/:name',
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       try {
-        await gateway.deleteResource('sharedfilesystems', req.params.name, ns)
+        await deleteResourceAsAdmin(req, gateway, 'sharedfilesystems', req.params.name, ns)
         res.status(204).end()
       } catch (e) {
         if (e instanceof K8sNotFoundError) {
@@ -138,9 +146,19 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
     })
   )
 
+  // Nobody asks again about a token that has been handed out, so it would outlive a
+  // demotion. A member account goes through the proxy below, which checks each
+  // request. Old accounts keep the token for as long as there are any.
   router.post(
     '/admin/shared-filesystems/:name/token',
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
+      if (req.adminAuth?.proof) {
+        res.status(410).json({
+          error: 'browsing_token_gone',
+          message: 'Use the proxy of the shared filesystem instead of a token.',
+        })
+        return
+      }
       // Confirm the SharedFileSystem actually exists before we mint a token
       // for a name that has no wfc behind it. This avoids handing out tokens
       // that are valid-looking but route nowhere.
@@ -160,6 +178,7 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
         res.status(400).json({ error: 'invalid_wfc_browsing_scopes' })
         return
       }
+      await beforeAdminEffect(req)
       const { token, expiresInSeconds } = signWfcBrowsingToken({
         subject,
         sharedFileSystem: req.params.name,
@@ -180,9 +199,12 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
   // freshly-minted browsing JWT bound to this SharedFileSystem before
   // forwarding. The browser never sees the wfc token, and the wfc never
   // sees an admin token — each side gets the audience it expects.
+  //
+  // The administrator is checked before each request, a GET as well, and again and
+  // again while a file is on its way.
   router.use(
     '/admin/shared-filesystems/:name/proxy',
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
       const upstream = wfcServiceUrl(req.params.name, ns)
       const subPath = req.url === '/' ? '' : req.url
       const target = `${upstream}${subPath}`
@@ -200,58 +222,59 @@ export function createAdminSharedFilesystemsRouter(gateway: K8sGateway): Router 
       if (ct) headers['content-type'] = ct
       // Express auto-decodes JSON bodies; we re-stringify when forwarding.
       const isReadOnly = req.method === 'GET' || req.method === 'HEAD'
-      let body: BodyInit | undefined
-      if (!isReadOnly) {
-        if (ct?.includes('application/json')) {
-          body = JSON.stringify(req.body ?? {})
-        } else {
-          // Multipart and other stream bodies must still be readable here. If a
-          // future body parser consumes them before this proxy, fail clearly
-          // instead of forwarding an empty write to the wfc.
-          if (req.destroyed || req.readableEnded || !req.readable) {
-            res.status(400).json({ error: 'Request body is no longer readable' })
-            return
-          }
-          body = Readable.toWeb(req) as unknown as BodyInit
-        }
-      }
-
-      const upstreamRes = await fetch(target, {
-        method: req.method,
-        headers,
-        body,
-        // Required for piping a Node Readable as fetch body; harmless otherwise.
-        // @ts-expect-error — duplex is a Node fetch extension not in the lib types.
-        duplex: 'half',
-      })
-
-      res.status(upstreamRes.status)
-      const upstreamCt = upstreamRes.headers.get('content-type')
-      if (upstreamCt) res.setHeader('content-type', upstreamCt)
-      const upstreamCd = upstreamRes.headers.get('content-disposition')
-      if (upstreamCd) res.setHeader('content-disposition', upstreamCd)
-      const upstreamCl = upstreamRes.headers.get('content-length')
-      if (upstreamCl) res.setHeader('content-length', upstreamCl)
-
-      if (!upstreamRes.body) {
-        res.end()
+      const isJson = ct?.includes('application/json')
+      await beforeAdminEffect(req)
+      // Multipart and other stream bodies must still be readable here. If a
+      // future body parser consumes them before this proxy, fail clearly
+      // instead of forwarding an empty write to the wfc.
+      if (!isReadOnly && !isJson && (req.destroyed || req.readableEnded || !req.readable)) {
+        res.status(400).json({ error: 'Request body is no longer readable' })
         return
       }
-      // Pipe the upstream stream straight to the response.
-      const reader = upstreamRes.body.getReader()
-      const pump = async (): Promise<void> => {
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value) res.write(Buffer.from(value))
-        }
-        res.end()
-      }
+      const transfer = watchAdminTransfer(req, res)
       try {
-        await pump()
-      } catch {
-        if (!res.headersSent) res.status(502).json({ error: 'wfc upstream error' })
-        else res.end()
+        let body: BodyInit | undefined
+        if (!isReadOnly) {
+          body = isJson
+            ? JSON.stringify(req.body ?? {})
+            : (transfer.upload(req) as unknown as BodyInit)
+        }
+
+        const upstreamRes = await fetch(target, {
+          method: req.method,
+          headers,
+          body,
+          signal: transfer.signal,
+          // Required for piping a Node Readable as fetch body; harmless otherwise.
+          // @ts-expect-error — duplex is a Node fetch extension not in the lib types.
+          duplex: 'half',
+        })
+
+        res.status(upstreamRes.status)
+        const upstreamCt = upstreamRes.headers.get('content-type')
+        if (upstreamCt) res.setHeader('content-type', upstreamCt)
+        const upstreamCd = upstreamRes.headers.get('content-disposition')
+        if (upstreamCd) res.setHeader('content-disposition', upstreamCd)
+        const upstreamCl = upstreamRes.headers.get('content-length')
+        if (upstreamCl) res.setHeader('content-length', upstreamCl)
+
+        if (!upstreamRes.body) {
+          res.end()
+          return
+        }
+        // Pipe the upstream stream straight to the response.
+        try {
+          await transfer.send(upstreamRes.body)
+        } catch (err) {
+          ;(req.log ?? log).warn(
+            { event: 'shared_filesystem_proxy_failed', err: safeErrorLogMessage(err) },
+            'the answer of a shared filesystem broke off'
+          )
+          if (!res.headersSent) res.status(502).json({ error: 'wfc upstream error' })
+          else res.end()
+        }
+      } finally {
+        transfer.finished()
       }
     })
   )

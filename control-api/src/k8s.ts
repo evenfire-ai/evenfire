@@ -1,8 +1,10 @@
 import * as k8s from '@kubernetes/client-node'
 import { config } from './config.js'
+import { kubernetesApiClient } from './kubernetesClient.js'
 import { rootLogger } from './observability/logger.js'
 import { HostEnvService } from './services/hostEnvService.js'
 import { HostOverviewService } from './services/hostOverviewService.js'
+import type { EffectCheck } from './services/identity/adminEffect.js'
 import {
   type AllowedModelsConfigMapPublisher,
   LlmAllowedModelsConfigMapWriter,
@@ -183,8 +185,8 @@ export class K8sGateway {
     const kc = new k8s.KubeConfig()
     kc.loadFromDefault()
     this.kc = kc
-    const customApi = kc.makeApiClient(k8s.CustomObjectsApi)
-    const coreApi = kc.makeApiClient(k8s.CoreV1Api)
+    const customApi = kubernetesApiClient(kc, k8s.CustomObjectsApi)
+    const coreApi = kubernetesApiClient(kc, k8s.CoreV1Api)
     this.customApi = customApi
     this.coreApi = coreApi
     this.namespace = namespace
@@ -316,9 +318,10 @@ export class K8sGateway {
     plural: ClerumResourceType,
     name: string,
     annotations: Record<string, string>,
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
-    return this.resources.patchResourceAnnotations(plural, name, annotations, namespace)
+    return this.resources.patchResourceAnnotations(plural, name, annotations, namespace, check)
   }
 
   /**
@@ -346,18 +349,20 @@ export class K8sGateway {
     plural: ClerumResourceType,
     name: string,
     mutate: Parameters<ResourceService['mutateResource']>[2],
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
-    return this.resources.mutateResource(plural, name, mutate, namespace)
+    return this.resources.mutateResource(plural, name, mutate, namespace, check)
   }
 
   async patchResourceStatus(
     plural: ClerumResourceType,
     name: string,
     statusPatch: Record<string, unknown>,
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
-    return this.resources.patchResourceStatus(plural, name, statusPatch, namespace)
+    return this.resources.patchResourceStatus(plural, name, statusPatch, namespace, check)
   }
 
   /**
@@ -378,16 +383,19 @@ export class K8sGateway {
    * unchanged; this is defense-in-depth so a future annotations-bearing caller
    * cannot silently drop the platform projection.
    */
-  async replaceHost(body: {
-    metadata: {
-      annotations?: Record<string, string>
-      labels?: Record<string, string>
-      name: string
-      namespace: string
-      resourceVersion: string
-    }
-    spec: Record<string, unknown>
-  }): Promise<{ metadata?: { resourceVersion?: string } }> {
+  async replaceHost(
+    body: {
+      metadata: {
+        annotations?: Record<string, string>
+        labels?: Record<string, string>
+        name: string
+        namespace: string
+        resourceVersion: string
+      }
+      spec: Record<string, unknown>
+    },
+    check?: EffectCheck
+  ): Promise<{ metadata?: { resourceVersion?: string } }> {
     const current = (await this.customApi.getNamespacedCustomObject({
       group: 'clerum.io',
       version: 'v1alpha1',
@@ -401,6 +409,7 @@ export class K8sGateway {
       body.metadata.annotations
     )
 
+    await check?.()
     return (await this.customApi.replaceNamespacedCustomObject({
       group: 'clerum.io',
       version: 'v1alpha1',
@@ -423,9 +432,10 @@ export class K8sGateway {
     plural: ClerumResourceType,
     name: string,
     namespace?: string,
-    precondition?: ResourcePreconditions
+    precondition?: ResourcePreconditions,
+    check?: EffectCheck
   ): Promise<unknown> {
-    return this.resources.deleteResource(plural, name, namespace, precondition)
+    return this.resources.deleteResource(plural, name, namespace, precondition, check)
   }
 
   async listSecrets(namespace = this.secretsNamespace): Promise<unknown[]> {
@@ -443,29 +453,33 @@ export class K8sGateway {
 
   // SecretService's public write methods are names-only. Registry and rollback
   // need an internal snapshot for UID/RV CAS and restoration; those snapshots
-  // are never serialized by an HTTP route.
+  // are never serialized by an HTTP route. Each of them awaits `check` right
+  // before its one write, after the read that most of them begin with.
   async createSecret(
     req: SecretUpsertRequest,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
-    return this.secrets.createSecretSnapshot(req, opts)
+    return this.secrets.createSecretSnapshot(req, opts, check)
   }
 
   /** `precondition` makes the replace ownership-bound; see `SecretPreconditions`. */
   async updateSecret(
     req: SecretUpsertRequest,
     precondition?: SecretPreconditions,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
-    return this.secrets.updateSecretSnapshot(req, precondition, opts)
+    return this.secrets.updateSecretSnapshot(req, precondition, opts, check)
   }
 
   async mergeSecret(
     req: SecretUpsertRequest,
     opts?: SecretConstraintOptions,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
-    return this.secrets.mergeSecretSnapshot(req, opts, precondition)
+    return this.secrets.mergeSecretSnapshot(req, opts, precondition, check)
   }
 
   async removeSecretKey(
@@ -474,18 +488,20 @@ export class K8sGateway {
       namespace?: string
       key: string
     },
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
-    return this.secrets.removeSecretKeySnapshot(req, precondition)
+    return this.secrets.removeSecretKeySnapshot(req, precondition, check)
   }
 
   /** `precondition` binds the delete to a specific object; see `SecretPreconditions`. */
   async deleteSecret(
     name: string,
     namespace?: string,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<DeleteSecretSummary> {
-    return this.secrets.deleteSecret(name, namespace, precondition)
+    return this.secrets.deleteSecret(name, namespace, precondition, check)
   }
 
   async getHostOverview(hostName: string, namespace?: string): Promise<HostOverview> {

@@ -257,6 +257,8 @@ export function pendingGovernedAdministrativeEventFromEnvelope<Payload extends o
       { name: 'operator_sub', value: envelope.operatorSub },
       { name: 'identity_issuer', value: envelope.identityIssuer ?? null },
       { name: 'operator_user_id', value: envelope.operatorUserId ?? null },
+      // Always present: the events of one batch are one INSERT with one column list.
+      { name: 'operator_identity_namespace', value: envelope.operatorIdentityNamespace ?? null },
       { name: 'delegated_actor_sub', value: envelope.delegatedActorSub ?? null },
       { name: 'resource_aud', value: envelope.resourceAud ?? null },
       { name: 'effective_scopes', value: [...(envelope.effectiveScopes ?? [])].sort() },

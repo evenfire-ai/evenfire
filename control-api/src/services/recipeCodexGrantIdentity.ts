@@ -12,6 +12,9 @@ import {
   getSafeGrokSubscriptionConnection,
   isGrokUnassignedConnectionKey,
 } from './grokSubscriptionConnection.js'
+import type { EffectCheck } from './identity/adminEffect.js'
+import { isAdminRefusal } from './identity/adminRefusal.js'
+import { KubernetesWriteUnknownError } from './identity/adminWriteLimit.js'
 import { K8sConflictError } from './resourceService.js'
 import {
   SUBSCRIPTION_CONNECTION_REF_ANNOTATION,
@@ -67,6 +70,8 @@ export async function publishRecipeGrantIdentity(input: {
   next: string
   db?: DbClient
   provider?: string
+  /** Awaited right before the annotations are written. */
+  check?: EffectCheck
 }): Promise<{ published: string; resourceVersion?: string; noop: boolean }> {
   const grok = input.provider === 'grok-subscription'
   const unassignedKey = grok ? GROK_UNASSIGNED_CONNECTION_KEY : CODEX_UNASSIGNED_CONNECTION_KEY
@@ -156,9 +161,11 @@ export async function publishRecipeGrantIdentity(input: {
         },
         spec,
       },
-      input.namespace
+      input.namespace,
+      ...(input.check ? [{ beforeKubernetesWrite: input.check }] : [])
     )
   } catch (err) {
+    if (isAdminRefusal(err) || err instanceof KubernetesWriteUnknownError) throw err
     if (err instanceof K8sConflictError) {
       throw new RecipeCodexGrantIdentityError(
         409,

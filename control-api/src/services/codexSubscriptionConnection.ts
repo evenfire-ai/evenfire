@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import type { DbClient } from '../db.js'
+import type { DbClient, DbTransactionClient } from '../db.js'
 import { decryptOAuthSecret, encryptOAuthSecret } from '../oauth/encryption.js'
 
 export const CODEX_SUBSCRIPTION_CONNECTION_KEY = 'deployment-default' as const
@@ -454,7 +454,9 @@ export async function rotateCodexSubscriptionCredentials(
  * Codex keys are NOT terminal (0105 made them reusable): an OAuth flow started
  * after this revoke may reconnect the same key as a fresh live row. A
  * completion that consumed its state before the revoke is rejected by
- * `wasCodexConnectionRevokedSinceOAuthState`.
+ * `wasCodexConnectionRevokedSinceOAuthState`. The time of the revoke is that of this
+ * statement: `now()` could lie before waits in the same transaction, and a flow that
+ * started during them would survive.
  */
 export async function revokeCodexSubscriptionConnection(
   db: DbClient,
@@ -465,7 +467,7 @@ export async function revokeCodexSubscriptionConnection(
     `WITH cancelled_states AS (
        UPDATE codex_subscription_oauth_states
           SET status = 'cancelled',
-              cancelled_at = now()
+              cancelled_at = statement_timestamp()
         WHERE connection_key = $1
           AND status = 'pending'
         RETURNING 1
@@ -481,7 +483,7 @@ export async function revokeCodexSubscriptionConnection(
               credential_revision = credential_revision + 1,
               refresh_lock_token = NULL,
               refresh_lock_expires_at = NULL,
-              revoked_at = now(),
+              revoked_at = statement_timestamp(),
               updated_at = now()
         WHERE connection_key = $1
           AND revoked_at IS NULL
@@ -529,6 +531,11 @@ export async function wasCodexConnectionRevokedSinceOAuthState(
   return row?.revoked_since === true
 }
 
+/**
+ * The time of the lock counts from this statement. `now()` is the start of the
+ * transaction, which for an administrator may have waited for other locks since:
+ * the lock could then end while the provider still answers.
+ */
 export async function acquireCodexSubscriptionRefreshLock(
   db: DbClient,
   lockToken: string,
@@ -538,14 +545,14 @@ export async function acquireCodexSubscriptionRefreshLock(
   const result = await db.query(
     `UPDATE codex_subscription_connections
         SET refresh_lock_token = $1,
-            refresh_lock_expires_at = now() + ($2 * interval '1 millisecond'),
+            refresh_lock_expires_at = statement_timestamp() + ($2 * interval '1 millisecond'),
             updated_at = now()
       WHERE connection_key = $3
         AND revoked_at IS NULL
         AND (
           refresh_lock_token IS NULL
           OR refresh_lock_expires_at IS NULL
-          OR refresh_lock_expires_at <= now()
+          OR refresh_lock_expires_at <= statement_timestamp()
         )
       RETURNING refresh_lock_token`,
     [lockToken, ttlMs, normalizeCodexConnectionKey(connectionKey)]
@@ -757,6 +764,18 @@ function remapFingerprintConflict(err: unknown): never | Error {
     return new CodexSubscriptionFingerprintConflictError()
   }
   throw err
+}
+
+/**
+ * For a transaction that changes the models of a connection. A catalog
+ * synchronisation and a revocation lock the connection first too: another order
+ * could end in a deadlock with them.
+ */
+export async function lockCodexSubscriptionConnection(
+  tx: DbTransactionClient,
+  id: string
+): Promise<void> {
+  await tx.query('SELECT 1 FROM codex_subscription_connections WHERE id = $1 FOR UPDATE', [id])
 }
 
 export async function updateCodexSubscriptionConnectionMetadata(

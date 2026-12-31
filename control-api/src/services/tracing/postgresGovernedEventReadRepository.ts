@@ -6,6 +6,16 @@ import type {
   GovernedEventReadRepositoryV1,
   GovernedEventReadRowV1,
 } from './contracts.js'
+import { administratorAudience, operatorIdentitySql } from './operatorIdentitySql.js'
+
+const OPERATOR_ID = `COALESCE(
+           admin.operator_user_id,
+           CASE
+             WHEN admin.operator_sub ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+               THEN admin.operator_sub::uuid
+             ELSE NULL
+           END
+         )`
 
 function rowPayload(value: unknown): Record<string, unknown> {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -186,6 +196,11 @@ export class PostgresGovernedEventReadRepository implements GovernedEventReadRep
       default:
         throw new Error('run reads require a workflow_run or host_run scope')
     }
+    const operator = operatorIdentitySql({
+      event: 'admin',
+      operatorId: OPERATOR_ID,
+      audience: bind(administratorAudience()),
+    })
     values.push(query.limit)
     const limitPlaceholder = `$${values.length}`
 
@@ -206,21 +221,10 @@ export class PostgresGovernedEventReadRepository implements GovernedEventReadRep
               v.event_type, v.outcome, admin.target_type, v.target_ref,
               agent.recipe_namespace, agent.recipe_name, agent.host_ref,
               admin.operator_user_id::text,
+              ${operator.displayName} AS operator_display_name,
+              ${operator.kind} AS operator_principal_kind,
               CASE
-                WHEN operator_user.id IS NOT NULL AND operator_admin.id IS NULL
-                  THEN COALESCE(operator_profile.display_name, operator_user.name, operator_user.email)
-                WHEN operator_admin.id IS NOT NULL AND operator_user.id IS NULL
-                  THEN COALESCE(operator_admin.username, operator_admin.email)
-                ELSE NULL
-              END AS operator_display_name,
-              CASE
-                WHEN operator_user.id IS NOT NULL AND operator_admin.id IS NULL THEN 'platform_user'
-                WHEN operator_admin.id IS NOT NULL AND operator_user.id IS NULL THEN 'control_admin'
-                WHEN admin.operator_sub IS NULL AND admin.operator_user_id IS NULL THEN 'system'
-                ELSE 'unresolved'
-              END AS operator_principal_kind,
-              CASE
-                WHEN (operator_user.id IS NOT NULL) <> (operator_admin.id IS NOT NULL)
+                WHEN ${operator.isNamed}
                   THEN COALESCE(admin.operator_user_id::text, admin.operator_sub)
                 ELSE NULL
               END AS operator_principal_id,
@@ -274,23 +278,7 @@ export class PostgresGovernedEventReadRepository implements GovernedEventReadRep
            ON p.event_family = 'agent_run' AND agent.event_id = p.event_id
          LEFT JOIN administrative_events admin
            ON p.event_family = 'administrative' AND admin.event_id = p.event_id
-         LEFT JOIN users operator_user ON operator_user.id = COALESCE(
-           admin.operator_user_id,
-           CASE
-             WHEN admin.operator_sub ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-               THEN admin.operator_sub::uuid
-             ELSE NULL
-           END
-         )
-         LEFT JOIN profiles operator_profile ON operator_profile.user_id = operator_user.id
-         LEFT JOIN control_admin_users operator_admin ON operator_admin.id = COALESCE(
-           admin.operator_user_id,
-           CASE
-             WHEN admin.operator_sub ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-               THEN admin.operator_sub::uuid
-             ELSE NULL
-           END
-         )
+         ${operator.joins}
          LEFT JOIN users target_user ON target_user.id = admin.target_user_id
          LEFT JOIN profiles target_profile ON target_profile.user_id = target_user.id
          LEFT JOIN control_admin_users target_admin ON target_admin.id = CASE

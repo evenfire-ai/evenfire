@@ -1,8 +1,11 @@
-import { type Response, Router } from 'express'
+import { type Request, type Response, Router } from 'express'
+import { pool } from '../../db.js'
 import {
+  type InvitationAsAdmin,
   createInvitation,
   createInvitationForTeams,
   getTeamById,
+  invitationWithoutToken,
   listPendingInvitationsForTeam,
   listUsers,
   resendInvitation,
@@ -10,6 +13,14 @@ import {
 } from '../../services/directory/index.js'
 import { normalizeTeamRoleInput } from '../../services/directory/types.js'
 import type { UserLifecycleState } from '../../services/directory/users.js'
+import { findUserByBinding, usesBindingKey } from '../../services/identity/accountBinding.js'
+import {
+  adminRoute,
+  beforeAdminEffect,
+  withEffectCheck,
+  writeAsAdmin,
+} from '../../services/identity/adminEffect.js'
+import { adminSessionOf } from '../../services/identity/adminSession.js'
 
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
@@ -24,6 +35,12 @@ type ExistingMember = { id: string; email: string; lifecycleState: UserLifecycle
 async function findExistingMemberByEmail(email: string): Promise<ExistingMember | null> {
   const normalizedEmail = email.trim().toLowerCase()
   if (!normalizedEmail) return null
+  if (await usesBindingKey(normalizedEmail)) {
+    const member = await findUserByBinding(pool, normalizedEmail)
+    if (!member) return null
+    const { userId: id, email: stored, lifecycleState } = member
+    return { id, email: stored, lifecycleState: lifecycleState as UserLifecycleState }
+  }
   const matches = await listUsers(normalizedEmail, { includeRetired: true })
   return (
     matches.find(member => String(member.email || '').toLowerCase() === normalizedEmail) || null
@@ -53,9 +70,30 @@ function sendExistingMemberConflict(res: Response, member: ExistingMember): void
   })
 }
 
+/**
+ * Stores the invitation, then sends the mail for it. A member administrator is asked
+ * before each of the two. Point of no return: once the mail is out, the invitation is
+ * made valid, whoever they are by then. One that got no mail stays a draft, which nobody
+ * can use, and is deleted after a day.
+ */
+async function sendInvitation<T>(
+  req: Request,
+  create: (...asAdmin: [InvitationAsAdmin?]) => Promise<T>
+): Promise<T> {
+  if (adminSessionOf(req)?.proof) {
+    return create({
+      store: insert => writeAsAdmin(req, db => insert(db!)),
+      beforeMail: () => beforeAdminEffect(req),
+    })
+  }
+  await beforeAdminEffect(req)
+  return writeAsAdmin(req, () => create())
+}
+
 export function registerAdminTeamInvitationRoutes(router: Router): void {
-  router.post('/admin/invitations', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/invitations',
+    adminRoute('both', async (req, res) => {
       const name = String(req.body?.name || '').trim()
       const email = String(req.body?.email || '')
         .trim()
@@ -78,45 +116,47 @@ export function registerAdminTeamInvitationRoutes(router: Router): void {
       }
       const existingMember = await findExistingMemberByEmail(email)
       if (existingMember) return sendExistingMemberConflict(res, existingMember)
-      res.status(200).json(
-        await createInvitationForTeams({
-          inviteeName: name,
-          email,
-          purpose: 'member_invitation',
-          teamAssignments,
-          fallbackRole,
-        })
+      const invitation = await sendInvitation(req, (...asAdmin) =>
+        createInvitationForTeams(
+          {
+            inviteeName: name,
+            email,
+            purpose: 'member_invitation',
+            teamAssignments,
+            fallbackRole,
+          },
+          ...asAdmin
+        )
       )
-    } catch (error) {
-      next(error)
-    }
-  })
+      res.status(200).json(invitationWithoutToken(invitation))
+    })
+  )
 
-  router.post('/admin/invitations/:invitationId/resend', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/invitations/:invitationId/resend',
+    adminRoute('outside', async (req, res) => {
       const invitationId = String(req.params.invitationId || '').trim()
       if (!isUuid(invitationId))
         return void res.status(400).json({ error: 'invalid_invitation_id' })
-      const resent = await resendInvitation(null, invitationId)
+      const resent = await withEffectCheck(req, (...check) =>
+        resendInvitation(null, invitationId, ...check)
+      )
       if (!resent) return void res.status(404).json({ error: 'not_found' })
       res.status(200).json({ sent: true, id: resent.id, email: resent.email })
-    } catch (error) {
-      next(error)
-    }
-  })
+    })
+  )
 
-  router.delete('/admin/invitations/:invitationId', async (req, res, next) => {
-    try {
+  router.delete(
+    '/admin/invitations/:invitationId',
+    adminRoute('database', async (req, res) => {
       const invitationId = String(req.params.invitationId || '').trim()
       if (!isUuid(invitationId))
         return void res.status(400).json({ error: 'invalid_invitation_id' })
-      const revoked = await revokePendingInvitation(null, invitationId)
+      const revoked = await writeAsAdmin(req, db => revokePendingInvitation(null, invitationId, db))
       if (!revoked) return void res.status(404).json({ error: 'not_found' })
       res.status(200).json({ revoked: true, id: revoked.id, email: revoked.email })
-    } catch (error) {
-      next(error)
-    }
-  })
+    })
+  )
 
   router.get('/admin/teams/:teamId/invitations', async (req, res, next) => {
     try {
@@ -128,8 +168,9 @@ export function registerAdminTeamInvitationRoutes(router: Router): void {
     }
   })
 
-  router.post('/admin/teams/:teamId/invitations', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/teams/:teamId/invitations',
+    adminRoute('both', async (req, res) => {
       const name = String(req.body?.name || '').trim()
       const email = String(req.body?.email || '')
         .trim()
@@ -139,29 +180,32 @@ export function registerAdminTeamInvitationRoutes(router: Router): void {
         return void res.status(400).json({ error: 'invalid invitation payload' })
       const existingMember = await findExistingMemberByEmail(email)
       if (existingMember) return sendExistingMemberConflict(res, existingMember)
-      res.status(200).json(await createInvitation(req.params.teamId, name, email, role))
-    } catch (error) {
-      next(error)
-    }
-  })
+      const invitation = await sendInvitation(req, (...asAdmin) =>
+        createInvitation(req.params.teamId, name, email, role, ...asAdmin)
+      )
+      res.status(200).json(invitationWithoutToken(invitation))
+    })
+  )
 
-  router.post('/admin/teams/:teamId/invitations/:invitationId/resend', async (req, res, next) => {
-    try {
-      const resent = await resendInvitation(req.params.teamId, req.params.invitationId)
+  router.post(
+    '/admin/teams/:teamId/invitations/:invitationId/resend',
+    adminRoute('outside', async (req, res) => {
+      const resent = await withEffectCheck(req, (...check) =>
+        resendInvitation(req.params.teamId, req.params.invitationId, ...check)
+      )
       if (!resent) return void res.status(404).json({ error: 'not_found' })
       res.status(200).json({ sent: true, id: resent.id, email: resent.email })
-    } catch (error) {
-      next(error)
-    }
-  })
+    })
+  )
 
-  router.delete('/admin/teams/:teamId/invitations/:invitationId', async (req, res, next) => {
-    try {
-      const revoked = await revokePendingInvitation(req.params.teamId, req.params.invitationId)
+  router.delete(
+    '/admin/teams/:teamId/invitations/:invitationId',
+    adminRoute('database', async (req, res) => {
+      const revoked = await writeAsAdmin(req, db =>
+        revokePendingInvitation(req.params.teamId, req.params.invitationId, db)
+      )
       if (!revoked) return void res.status(404).json({ error: 'not_found' })
       res.status(200).json({ revoked: true, id: revoked.id, email: revoked.email })
-    } catch (error) {
-      next(error)
-    }
-  })
+    })
+  )
 }

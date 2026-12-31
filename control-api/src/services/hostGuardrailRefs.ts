@@ -11,6 +11,7 @@
  *     hook).
  */
 import { K8sGateway } from '../k8s.js'
+import type { EffectCheck } from './identity/adminEffect.js'
 
 type HookRef = { id: string; digest?: string }
 type HostGuardrails = { hooks?: Record<string, HookRef[]>; [k: string]: unknown }
@@ -53,7 +54,8 @@ async function mutateHostHooks(
   gateway: K8sGateway,
   name: string,
   hostsNamespace: string,
-  derive: (hooks: Record<string, HookRef[]>) => Record<string, HookRef[]>
+  derive: (hooks: Record<string, HookRef[]>) => Record<string, HookRef[]>,
+  check?: EffectCheck
 ): Promise<void> {
   await gateway.mutateResource(
     'hosts',
@@ -64,7 +66,8 @@ async function mutateHostHooks(
       guardrails.hooks = derive(guardrails.hooks ?? {})
       return { spec: { ...spec, guardrails } }
     },
-    hostsNamespace
+    hostsNamespace,
+    check
   )
 }
 
@@ -83,7 +86,8 @@ function withoutHook(hooks: Record<string, HookRef[]>, hookId: string): Record<s
  * Referential integrity on install: reference `hookId` from every phase in
  * `lifecyclePoints` on ONE Host. Idempotent per phase (an existing ref is left
  * alone), and atomic — refs another operation added after this request started
- * are preserved rather than clobbered (see mutateHostHooks).
+ * are preserved rather than clobbered (see mutateHostHooks). `check` runs before
+ * each attempt to write the Host.
  */
 export async function addHookRefToHost(
   gateway: K8sGateway,
@@ -91,9 +95,10 @@ export async function addHookRefToHost(
   hookId: string,
   lifecyclePoints: string[],
   digest: string | undefined,
-  hostsNamespace: string
+  hostsNamespace: string,
+  check?: EffectCheck
 ): Promise<void> {
-  await mutateHostHooks(gateway, hostName, hostsNamespace, current => {
+  const withHook = (current: Record<string, HookRef[]>) => {
     const hooks: Record<string, HookRef[]> = { ...current }
     for (const phase of lifecyclePoints) {
       const arr = hooks[phase] ? [...hooks[phase]] : []
@@ -103,25 +108,28 @@ export async function addHookRefToHost(
       hooks[phase] = arr
     }
     return hooks
-  })
+  }
+  await mutateHostHooks(gateway, hostName, hostsNamespace, withHook, check)
 }
 
 /**
  * Referential integrity on uninstall: remove every `{ id: hookId }` reference
  * from all referencing Hosts. Call this BEFORE deleting the LlmHook CR so a
- * dangling ref never exists. Returns the Host names touched.
+ * dangling ref never exists. Returns the Host names touched. `check` runs before
+ * each Host is written.
  */
 export async function stripHookRefFromHosts(
   gateway: K8sGateway,
   hookId: string,
-  hostsNamespace: string
+  hostsNamespace: string,
+  check?: EffectCheck
 ): Promise<string[]> {
   const hosts = await listHostsReferencingHook(gateway, hookId, hostsNamespace)
   const touched: string[] = []
   for (const host of hosts) {
     const name = host.metadata?.name
     if (!name) continue
-    await mutateHostHooks(gateway, name, hostsNamespace, hooks => withoutHook(hooks, hookId))
+    await mutateHostHooks(gateway, name, hostsNamespace, hooks => withoutHook(hooks, hookId), check)
     touched.push(name)
   }
   return touched

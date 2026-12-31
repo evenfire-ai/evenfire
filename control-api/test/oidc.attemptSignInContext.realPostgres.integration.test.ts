@@ -45,6 +45,7 @@ const ENCRYPTION_KEY = 'ab'.repeat(32)
 const CONTEXTS_TABLE = 'oidc_attempt_sign_in_contexts'
 const CLAIM_STATEMENT_MARKER = 'WITH candidate AS'
 const BINDING: OidcProtocolAttemptBinding = {
+  purpose: 'identity-proof-v1',
   registrationId: 'company-login',
   configurationGeneration: 'v1:generation-one',
   issuer: 'https://issuer.example.test',

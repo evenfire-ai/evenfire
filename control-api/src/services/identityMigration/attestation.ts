@@ -68,9 +68,9 @@ export type Attestation = {
   memberRegistrationVersion: Version | NotApplicable
   /**
    * The evidence from the Registry, with whether the administrator has seen the
-   * entry in the access log that it names. An installation that was never
-   * connected states that instead, with the reason. One whose connection was
-   * removed cannot: it connects again and takes the evidence then.
+   * entry in the access log that it names. An installation without a connection has no
+   * evidence and states with a reason how that is: it was never connected, or it was
+   * connected and then disconnected.
    */
   registry:
     | {
@@ -79,6 +79,7 @@ export type Attestation = {
         accessLogEntrySeen: boolean
       }
     | { neverConnected: string }
+    | { disconnected: string }
 }
 
 const notApplicable = z.strictObject({ notApplicable: writtenText })
@@ -146,6 +147,7 @@ export const attestationSchema = z
         accessLogEntrySeen: z.boolean(),
       }),
       z.strictObject({ neverConnected: writtenText }),
+      z.strictObject({ disconnected: writtenText }),
     ]),
   })
   .superRefine(({ gfsIdentitySchema, releasePins, watchAndFeed }, context) => {
@@ -184,7 +186,8 @@ function isPrepared({ writer, reader }: { writer: GfsPods; reader: GfsPods }): b
  *
  * With `hasStoredFiles` nobody can leave out the Global File System, with
  * `hasMemberSignIn` nobody the sign-in through the OIDC provider, and with
- * `hadRegistryEvidence` nobody can say that there was never a connection.
+ * `hadRegistryEvidence` nobody can say that there was never a connection. That it
+ * was disconnected is true then too, as long as there is none.
  */
 export function openFacts(
   facts: Attestation,
@@ -217,7 +220,7 @@ export function openFacts(
     registry:
       'transcript' in facts.registry
         ? connection !== 'none' && facts.registry.accessLogEntrySeen
-        : connection === 'none' && !hadRegistryEvidence,
+        : connection === 'none' && ('disconnected' in facts.registry || !hadRegistryEvidence),
   }
   return (Object.keys(holds) as (keyof Attestation)[]).filter(field => !holds[field])
 }
@@ -227,17 +230,20 @@ const HIDDEN = /[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu
 
 /**
  * The fields that have a reason in place of a fact, by name, each with its reason.
- * `registry` is one of them when it says that there was never a connection. Nobody
- * can check a reason here, so the manifest shows it to whoever approves the later
- * switch. It is the text that an administrator wrote, up to the length that
- * `writtenText` allows.
+ * `registry` is one of them when it says that there was never a connection, and
+ * `registry.disconnected` when there was one. Nobody can check a reason here, so the
+ * manifest shows it to whoever approves the later switch. It is the text that an
+ * administrator wrote, up to the length that `writtenText` allows.
  */
 export function leftOutFacts(attestation: Attestation): Record<string, string> {
   const { releasePins, registry, ...facts } = attestation
   const stated = {
     ...facts,
     'releasePins.gfsController': releasePins.gfsController,
-    registry: 'neverConnected' in registry ? { notApplicable: registry.neverConnected } : registry,
+    ...('neverConnected' in registry && { registry: { notApplicable: registry.neverConnected } }),
+    ...('disconnected' in registry && {
+      'registry.disconnected': { notApplicable: registry.disconnected },
+    }),
   }
   return Object.fromEntries(
     Object.entries(stated)

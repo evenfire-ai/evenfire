@@ -232,7 +232,7 @@ describe('D34 migration execution policy', () => {
       '0155_workflow_run_failure_reason',
       '0156_workflow_authorization_pause',
     ])
-    expect(RUNNER_MIGRATION_VERSIONS.slice(-18)).toEqual([
+    expect(RUNNER_MIGRATION_VERSIONS.slice(-35)).toEqual([
       '0157_governed_trace_retention_indexed',
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
@@ -251,6 +251,23 @@ describe('D34 migration execution policy', () => {
       '0172_external_channel_exclusions',
       '0173_external_channel_refused_messages',
       '0174_identity_migration_foundation',
+      '0175_unified_identity_authority',
+      '0176_unified_identity_users',
+      '0177_unified_identity_retirement_operations',
+      '0178_unified_identity_admin_invitations',
+      '0179_unified_identity_invitations',
+      '0180_unified_identity_email_changes',
+      '0181_unified_identity_operator_links',
+      '0182_unified_identity_administrative_events',
+      '0183_unified_identity_channel_exclusions',
+      '0184_unified_identity_workflow_runs',
+      '0185_unified_identity_workflow_runs_audit',
+      '0186_unified_identity_trigger_grants',
+      '0187_unified_identity_team_grants',
+      '0188_unified_identity_recipe_teams',
+      '0189_unified_identity_codex_sign_in_states',
+      '0190_oidc_admin_sign_in',
+      '0191_trigger_grants_member_actor',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -365,6 +382,19 @@ describe('D34 migration execution policy', () => {
         '0171_external_channel_link_revalidation',
         'administrative_events',
         'administrative_events_target_type_check',
+      ],
+      ['0176_unified_identity_users', 'users', 'users_lifecycle_state_check'],
+      ['0179_unified_identity_invitations', 'invitations', 'invitations_subject_check'],
+      [
+        '0182_unified_identity_administrative_events',
+        'administrative_events',
+        'administrative_events_operator_namespace_check',
+      ],
+      ['0184_unified_identity_workflow_runs', 'workflow_runs', 'workflow_runs_admin_actor_check'],
+      [
+        '0185_unified_identity_workflow_runs_audit',
+        'workflow_runs_audit',
+        'workflow_runs_audit_admin_actor_check',
       ],
     ])
     // A version with only constraint validations (0152, 0155) still has
@@ -608,16 +638,17 @@ describe('D34 PR1 migration runner', () => {
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
     // 0153-0154, 0157 to 0170_workflow_approval_medium_directory_user_id,
-    // 0172_external_channel_exclusions, 0173_external_channel_refused_messages
-    // and 0174_identity_migration_foundation);
+    // 0172_external_channel_exclusions, 0173_external_channel_refused_messages,
+    // 0174_identity_migration_foundation, 0175_unified_identity_authority, 0177,
+    // 0178, 0180, 0181, 0183 and 0186 to 0191_trigger_grants_member_actor);
     // a version with it commits its schema, each validation and its receipt
     // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1,
-    // 0171 1 + 2 + 1.
-    const transactions = 33 + 6 + 3 + 3 + 4 + 4
+    // 0171 1 + 2 + 1, and 0176, 0179, 0182, 0184 and 0185 1 + 1 + 1 each.
+    const transactions = 45 + 6 + 3 + 3 + 4 + 4 + 5 * 3
     expect(queries.filter(({ sql }) => sql === 'BEGIN')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'COMMIT')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'ROLLBACK')).toHaveLength(0)
-    expect(queries.filter(({ sql }) => VALIDATE_CONSTRAINT.test(sql))).toHaveLength(10)
+    expect(queries.filter(({ sql }) => VALIDATE_CONSTRAINT.test(sql))).toHaveLength(15)
   })
 
   it('runs after-schema online indexes, then each constraint validation, before recording', async () => {
@@ -936,12 +967,33 @@ describe('D34 PR1 migration runner', () => {
       ['0172_external_channel_exclusions', 2],
       // 0174's ALTER TABLE needs the same lock on users as 0165's.
       ['0174_identity_migration_foundation', 2],
+      // 0175's mapping table references users and control_admin_users.
+      ['0175_unified_identity_authority', 2],
+      // Each of these changes one live table, most with a foreign key to users.
+      ['0176_unified_identity_users', 2],
+      ['0177_unified_identity_retirement_operations', 2],
+      ['0178_unified_identity_admin_invitations', 2],
+      ['0179_unified_identity_invitations', 2],
+      ['0180_unified_identity_email_changes', 2],
+      ['0181_unified_identity_operator_links', 2],
+      ['0182_unified_identity_administrative_events', 2],
+      ['0183_unified_identity_channel_exclusions', 2],
+      ['0184_unified_identity_workflow_runs', 2],
+      ['0185_unified_identity_workflow_runs_audit', 2],
+      ['0186_unified_identity_trigger_grants', 2],
+      ['0187_unified_identity_team_grants', 2],
+      ['0188_unified_identity_recipe_teams', 2],
+      ['0189_unified_identity_codex_sign_in_states', 2],
+      // 0190's ALTER TABLE locks the attempts of every sign-in through OIDC.
+      ['0190_oidc_admin_sign_in', 2],
+      // 0191's ALTER TABLE locks the history of workflow grants.
+      ['0191_trigger_grants_member_actor', 2],
     ])
   })
 
   // The SQLSTATE of a lost lock wait comes from real PostgreSQL in
   // gfsWatch.authzSessionTriggers.realPostgres.integration.test.ts; these cases
-  // pin the runner's bounds around it.
+  // pin the runner's bounds around it and around a lost deadlock.
   describe('lock retries', () => {
     const retried = '0147_gfs_watch_session_users_notify'
     const validated = '0171_external_channel_link_revalidation'
@@ -1011,17 +1063,40 @@ describe('D34 PR1 migration runner', () => {
       expect(r.recorded).toEqual([])
     })
 
+    it('retries the whole transaction after a lost deadlock, within the same limit', async () => {
+      const won = lockFailingRun([{ code: '40P01' }, { code: '55P03' }], 2)
+      await won.run
+      expect(won.attempts()).toBe(3)
+      expect(won.recorded).toEqual([retried])
+      expect(won.transactions).toEqual([
+        'BEGIN',
+        'ROLLBACK',
+        'BEGIN',
+        'ROLLBACK',
+        'BEGIN',
+        'COMMIT',
+      ])
+      expect(won.sleeps).toEqual([1_000, 2_000])
+
+      const lost = lockFailingRun([{ code: '55P03' }, { code: '40P01' }, { code: '40P01' }], 2)
+      await expect(lost.run).rejects.toMatchObject({ code: '40P01' })
+      expect(lost.attempts()).toBe(3)
+      expect(lost.recorded).toEqual([])
+    })
+
     it('does not retry other errors, nor a version without lockRetries', async () => {
-      for (const code of ['57014', '40P01']) {
+      for (const code of ['57014', '40001']) {
         const other = lockFailingRun([{ code }], 2)
         await expect(other.run).rejects.toMatchObject({ code })
         expect(other.attempts(), code).toBe(1)
       }
 
-      const noRetries = lockFailingRun([{ code: '55P03' }])
-      await expect(noRetries.run).rejects.toMatchObject({ code: '55P03' })
-      expect(noRetries.attempts()).toBe(1)
-      expect(noRetries.sleeps).toEqual([])
+      for (const code of ['55P03', '40P01']) {
+        const noRetries = lockFailingRun([{ code }])
+        await expect(noRetries.run).rejects.toMatchObject({ code })
+        expect(noRetries.attempts(), code).toBe(1)
+        expect(noRetries.sleeps, code).toEqual([])
+      }
     })
 
     it('retries only the schema transaction of a version with constraint validations', async () => {
@@ -1054,17 +1129,16 @@ describe('D34 PR1 migration runner', () => {
       expect(r.sleeps).toEqual([])
     })
 
-    it('does not retry a constraint validation that loses its lock wait', async () => {
-      const r = lockFailingRun([], 2, {
-        version: validated,
-        validationFailure: { code: '55P03' },
-      })
-      await expect(r.run).rejects.toMatchObject({ code: '55P03' })
-      expect(r.attempts()).toBe(1)
-      expect(r.validations).toEqual(['administrative_events_action_check'])
-      expect(r.transactions).toEqual(['BEGIN', 'COMMIT', 'BEGIN', 'ROLLBACK'])
-      expect(r.recorded).toEqual([])
-      expect(r.sleeps).toEqual([])
+    it('does not retry a constraint validation that loses its lock wait or a deadlock', async () => {
+      for (const code of ['55P03', '40P01']) {
+        const r = lockFailingRun([], 2, { version: validated, validationFailure: { code } })
+        await expect(r.run).rejects.toMatchObject({ code })
+        expect(r.attempts(), code).toBe(1)
+        expect(r.validations, code).toEqual(['administrative_events_action_check'])
+        expect(r.transactions, code).toEqual(['BEGIN', 'COMMIT', 'BEGIN', 'ROLLBACK'])
+        expect(r.recorded, code).toEqual([])
+        expect(r.sleeps, code).toEqual([])
+      }
     })
   })
 
@@ -1305,6 +1379,23 @@ describe('PR1 earlier-head guard', () => {
       '0172_external_channel_exclusions',
       '0173_external_channel_refused_messages',
       '0174_identity_migration_foundation',
+      '0175_unified_identity_authority',
+      '0176_unified_identity_users',
+      '0177_unified_identity_retirement_operations',
+      '0178_unified_identity_admin_invitations',
+      '0179_unified_identity_invitations',
+      '0180_unified_identity_email_changes',
+      '0181_unified_identity_operator_links',
+      '0182_unified_identity_administrative_events',
+      '0183_unified_identity_channel_exclusions',
+      '0184_unified_identity_workflow_runs',
+      '0185_unified_identity_workflow_runs_audit',
+      '0186_unified_identity_trigger_grants',
+      '0187_unified_identity_team_grants',
+      '0188_unified_identity_recipe_teams',
+      '0189_unified_identity_codex_sign_in_states',
+      '0190_oidc_admin_sign_in',
+      '0191_trigger_grants_member_actor',
     ])
   })
 })

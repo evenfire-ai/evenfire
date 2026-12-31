@@ -1,0 +1,498 @@
+{
+  "a Context is created": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "Context",
+      "metadata": {
+        "name": "beta",
+        "namespace": "mcp-server",
+        "uid": "uid-13",
+        "resourceVersion": "13",
+        "generation": 1
+      },
+      "spec": {
+        "contextId": "beta",
+        "mcpServers": ["files"]
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET mcpservers/files",
+      "POST contexts/beta",
+      "DELETE oauth_grants"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a Host is created": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "Host",
+      "metadata": {
+        "name": "analyst",
+        "namespace": "mcp-host",
+        "annotations": {
+          "clerum.io/administrative-intent-id": "uuid",
+          "clerum.io/administrative-intent-generation": "1"
+        },
+        "uid": "uid-13",
+        "resourceVersion": "13",
+        "generation": 1
+      },
+      "spec": {
+        "host": "analyst",
+        "contextRef": "alpha"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "BEGIN",
+      "SELECT set_config",
+      "BEGIN",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT",
+      "SELECT 1",
+      "POST hosts/analyst",
+      "COMMIT"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": ["mcp-host/analyst attempted"]
+    }
+  },
+  "a channel is created": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "CommunicationChannel",
+      "metadata": {
+        "name": "sales",
+        "namespace": "channels",
+        "uid": "uid-13",
+        "resourceVersion": "13",
+        "generation": 1
+      },
+      "spec": {
+        "hostRef": "trader",
+        "access": {
+          "mode": "members",
+          "users": [],
+          "teams": []
+        }
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "POST communicationchannels/sales"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a channel with credentials is created": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "CommunicationChannel",
+      "metadata": {
+        "name": "sales",
+        "namespace": "channels",
+        "uid": "uid-14",
+        "resourceVersion": "14",
+        "generation": 1
+      },
+      "spec": {
+        "hostRef": "trader",
+        "access": {
+          "mode": "members",
+          "users": [],
+          "teams": []
+        },
+        "telegram": [],
+        "credentialsSecretRef": {
+          "name": "cc-sales-credentials"
+        }
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "POST secrets/cc-sales-credentials",
+      "POST communicationchannels/sales"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a channel for everybody is created": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "CommunicationChannel",
+      "metadata": {
+        "name": "sales",
+        "namespace": "channels",
+        "uid": "uid-13",
+        "resourceVersion": "13",
+        "generation": 1
+      },
+      "spec": {
+        "hostRef": "trader",
+        "access": {
+          "mode": "workspace"
+        }
+      },
+      "grantedEveryone": {
+        "agent": "trader",
+        "users": 1
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET hosts/trader",
+      "BEGIN",
+      "SELECT set_config",
+      "SELECT users",
+      "INSERT user_agents",
+      "INSERT user_contexts",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "SELECT 1",
+      "POST communicationchannels/sales",
+      "COMMIT"
+    ],
+    "rows": {
+      "agents": ["trader"],
+      "operations": ["agent:trader committed", "context:alpha committed"]
+    }
+  },
+  "a Context is changed": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "Context",
+      "metadata": {
+        "name": "alpha",
+        "namespace": "mcp-server",
+        "resourceVersion": "13",
+        "uid": "uid-1",
+        "generation": 2
+      },
+      "spec": {
+        "contextId": "alpha",
+        "mcpServers": []
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET contexts/alpha",
+      "PUT contexts/alpha",
+      "DELETE oauth_grants"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a connector is changed": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "McpServer",
+      "metadata": {
+        "name": "files",
+        "namespace": "mcp-server",
+        "resourceVersion": "13",
+        "uid": "uid-5",
+        "generation": 2
+      },
+      "spec": {
+        "image": "fixture/files:1"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET mcpservers/files",
+      "PUT mcpservers/files"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a Host is changed": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "Host",
+      "metadata": {
+        "name": "trader",
+        "namespace": "mcp-host",
+        "annotations": {
+          "clerum.io/administrative-intent-id": "uuid",
+          "clerum.io/administrative-intent-generation": "2"
+        },
+        "resourceVersion": "13",
+        "uid": "uid-4",
+        "generation": 2
+      },
+      "spec": {
+        "host": "trader",
+        "contextRef": "beta"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET hosts/trader",
+      "BEGIN",
+      "SELECT set_config",
+      "GET hosts/trader",
+      "BEGIN",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT",
+      "SELECT 1",
+      "PUT hosts/trader",
+      "COMMIT"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": ["mcp-host/trader attempted"]
+    }
+  },
+  "a channel is changed": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "CommunicationChannel",
+      "metadata": {
+        "name": "support",
+        "namespace": "channels",
+        "uid": "uid-7",
+        "resourceVersion": "13",
+        "generation": 1
+      },
+      "spec": {
+        "hostRef": "trader",
+        "access": {
+          "mode": "members",
+          "users": [],
+          "teams": []
+        },
+        "telegram": [],
+        "credentialsSecretRef": {
+          "name": "cc-support-credentials"
+        }
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET communicationchannels/support",
+      "GET communicationchannels/support",
+      "PUT communicationchannels/support"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a connector is deleted": {
+    "body": {
+      "kind": "Status",
+      "status": "Success"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET mcpservers/files",
+      "GET secrets/files-credentials",
+      "GET secrets/files-oauth-client",
+      "GET contexts",
+      "GET contexts/alpha",
+      "PUT contexts/alpha",
+      "GET contexts/gamma",
+      "PUT contexts/gamma",
+      "DELETE dynamic_clients",
+      "DELETE oauth_grants",
+      "GET secrets/files-credentials",
+      "DELETE secrets/files-credentials",
+      "DELETE mcpservers/files",
+      "DELETE oauth_grants"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a channel is deleted": {
+    "body": {
+      "kind": "Status",
+      "status": "Success"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET communicationchannels/support",
+      "GET secrets/cc-support-credentials",
+      "DELETE communicationchannels/support",
+      "GET secrets/cc-support-credentials",
+      "DELETE secrets/cc-support-credentials",
+      "BEGIN",
+      "SELECT workflow_approval_medium_accounts",
+      "UPDATE workflow_approval_medium_accounts",
+      "DELETE external_channel_unmatched_senders",
+      "DELETE external_channel_lookup_pauses",
+      "COMMIT",
+      "DELETE external_channel_refused_messages"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a Context is deleted": {
+    "body": {
+      "kind": "Status",
+      "status": "Success"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "DELETE contexts/alpha",
+      "DELETE oauth_grants"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a guardrail hook is deleted": {
+    "body": {
+      "kind": "Status",
+      "status": "Success",
+      "unlinkedHosts": ["clerk", "trader"]
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET hosts",
+      "GET hosts/clerk",
+      "BEGIN",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT",
+      "PUT hosts/clerk",
+      "GET hosts/trader",
+      "BEGIN",
+      "SELECT unnest",
+      "WITH jsonb_to_recordset",
+      "WITH administrative_events",
+      "COMMIT",
+      "PUT hosts/trader",
+      "DELETE llmhooks/audit"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": ["mcp-host/clerk attempted", "mcp-host/trader attempted"]
+    }
+  },
+  "the personality of a Host is changed": {
+    "body": {
+      "resourceVersion": "13"
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET hosts/trader",
+      "GET hosts/trader",
+      "PUT hosts/trader"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a variable of a Host is deleted": {
+    "body": {},
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "GET configmaps/host-trader-env",
+      "GET secrets/host-trader-env-secret",
+      "POST configmaps/host-trader-env",
+      "GET configmaps/host-trader-env",
+      "PUT configmaps/host-trader-env",
+      "POST secrets/host-trader-env-secret",
+      "GET secrets/host-trader-env-secret",
+      "PUT secrets/host-trader-env-secret"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a shared filesystem is created": {
+    "body": {
+      "apiVersion": "clerum.io/v1alpha1",
+      "kind": "SharedFileSystem",
+      "metadata": {
+        "name": "plans",
+        "namespace": "mcp-host",
+        "uid": "uid-13",
+        "resourceVersion": "13",
+        "generation": 1
+      },
+      "spec": {
+        "size": "5Gi"
+      }
+    },
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "POST sharedfilesystems/plans"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  },
+  "a shared filesystem is deleted": {
+    "body": {},
+    "steps": [
+      "SELECT identity_authority",
+      "SELECT control_admin_revoked_tokens",
+      "SELECT control_admin_users",
+      "DELETE sharedfilesystems/reports"
+    ],
+    "rows": {
+      "agents": [],
+      "operations": []
+    }
+  }
+}

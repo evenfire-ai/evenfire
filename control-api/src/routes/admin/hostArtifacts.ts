@@ -2,10 +2,17 @@ import { type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { CONTENT_TYPES } from '../../http/contentTypes.js'
+import { fileInParts } from '../../http/fileInParts.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { RFC1123_RE } from '../../http/rfc1123.js'
+import { watchAdminTransfer } from '../../http/runningTransfer.js'
 import { K8sGateway } from '../../k8s.js'
+import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
 import { loadHostSecretEntries, redactArtifactBuffer } from '../../services/artifactRedactor.js'
+import { beforeAdminEffect } from '../../services/identity/adminEffect.js'
+
+const logger = rootLogger.child({ module: 'admin-host-artifacts' })
 
 const BASE = '/admin/hosts'
 const BINARY_ARTIFACT_FORMATS = new Set(['doc', 'docx', 'pdf', 'ppt', 'pptx', 'xls', 'xlsx', 'zip'])
@@ -176,9 +183,9 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
         return
       }
 
+      let result: Awaited<ReturnType<typeof listHostArtifactsForHost>>
       try {
-        const result = await listHostArtifactsForHost(gateway, hostRef)
-        res.status(200).json(result)
+        result = await listHostArtifactsForHost(gateway, hostRef)
       } catch (err) {
         const podName = podNameFromHostArtifactError(err, hostRef)
         if (isArtifactListingTooLargeError(err)) {
@@ -186,25 +193,30 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
           return
         }
         if (isPodNotFoundError(err)) {
-          console.warn(
-            `[hostArtifacts] host pod not found host=${hostRef} pod=${podName}: ${errorMessage(err)}`
+          logger.warn(
+            { event: 'host_artifact_pod_not_found', hostRef, podName, error: errorMessage(err) },
+            'Host pod not found'
           )
           sendPodNotFound(res, hostRef, podName)
           return
         }
         if (isArtifactNotFoundError(err)) {
-          res.status(200).json({ artifacts: [], hostRef, podName })
-          return
-        }
-        if (isExecPolicyError(err)) {
+          result = { artifacts: [], hostRef, podName }
+        } else if (isExecPolicyError(err)) {
           res.status(403).json({ error: 'Artifact listing rejected by exec policy' })
           return
+        } else {
+          logger.warn(
+            { event: 'host_artifact_list_error', hostRef, podName, error: errorMessage(err) },
+            'Failed to list the artifacts of a host'
+          )
+          res.status(502).json({ error: 'Failed to list artifacts from host pod' })
+          return
         }
-        console.warn(
-          `[hostArtifacts] failed to list artifacts host=${hostRef} pod=${podName}: ${errorMessage(err)}`
-        )
-        res.status(502).json({ error: 'Failed to list artifacts from host pod' })
       }
+      // Outside of the catch, which would take a refusal for an error of the pod.
+      await beforeAdminEffect(req)
+      res.status(200).json(result)
     })
   )
 
@@ -212,7 +224,7 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
   router.get(
     `${BASE}/:hostRef/artifacts/:artifactName/download`,
     enforceNamespace(config.hostsNamespace),
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req: UiAuthedRequest, res) => {
       const hostRef = req.params.hostRef
       if (!hostRef || !RFC1123_RE.test(hostRef)) {
         res.status(400).json({ error: 'Invalid host reference' })
@@ -226,6 +238,8 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
         return
       }
 
+      const ext = artifactName.split('.').pop()?.toLowerCase() ?? ''
+      let redacted: ReturnType<typeof redactArtifactBuffer>
       try {
         const { podName, namespace } = await resolveHostPod(gateway, hostRef)
         const filePath = `/tmp/clerum-output/${artifactName}`
@@ -239,8 +253,9 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
             return
           }
           if (isPodNotFoundError(err)) {
-            console.warn(
-              `[hostArtifacts] host pod not found host=${hostRef} pod=${podName}: ${errorMessage(err)}`
+            logger.warn(
+              { event: 'host_artifact_pod_not_found', hostRef, podName, error: errorMessage(err) },
+              'Host pod not found'
             )
             sendPodNotFound(res, hostRef, podNameFromError(err, podName))
             return
@@ -255,15 +270,19 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
             res.status(403).json({ error: 'Artifact read rejected by exec policy' })
             return
           }
-          console.warn(
-            `[hostArtifacts] failed to read artifact host=${hostRef} pod=${podName} artifact=${artifactName}: ${errorMessage(err)}`
+          logger.warn(
+            {
+              event: 'host_artifact_read_error',
+              hostRef,
+              podName,
+              artifact: artifactName,
+              error: errorMessage(err),
+            },
+            'Failed to read an artifact of a host'
           )
           res.status(502).json({ error: 'Failed to read artifact from host pod' })
           return
         }
-
-        const ext = artifactName.split('.').pop()?.toLowerCase() ?? ''
-        const contentType = CONTENT_TYPES[ext] ?? 'application/octet-stream'
 
         // Redact ConfigStore-managed secret values before streaming text artifacts.
         // Binary office/PDF/ZIP formats must remain byte-exact: replacing a raw
@@ -271,25 +290,20 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
         const secretEntries = isBinaryArtifactFormat(ext)
           ? []
           : await loadHostSecretEntries(gateway, hostRef, namespace)
-        const { buffer: redactedBuffer, redactedCount } = isBinaryArtifactFormat(ext)
+        redacted = isBinaryArtifactFormat(ext)
           ? { buffer: fileBuffer, redactedCount: 0 }
           : redactArtifactBuffer(fileBuffer, secretEntries)
-        if (redactedCount > 0) {
-          console.warn(
-            `[hostArtifacts] redacted ${redactedCount} secret value(s) from "${artifactName}" (host=${hostRef})`
+        if (redacted.redactedCount > 0) {
+          logger.warn(
+            {
+              event: 'host_artifact_redacted',
+              hostRef,
+              artifact: artifactName,
+              redactedCount: redacted.redactedCount,
+            },
+            'Redacted secret values from an artifact of a host'
           )
         }
-
-        res.setHeader('Content-Type', contentType)
-        const safeFilename = artifactName.replace(/[^a-zA-Z0-9_.\-]/g, '_')
-        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`)
-        // Signal to the desktop that the file went through redaction. Binary
-        // formats may still contain compressed/encoded copies of secrets we
-        // couldn't substring-match — the header lets the UI surface that
-        // caveat next to the Download button if it wants to.
-        res.setHeader('X-Clerum-Redaction', redactionHeaderValue(ext, redactedCount))
-        res.setHeader('Content-Length', String(redactedBuffer.length))
-        res.send(redactedBuffer)
       } catch (err) {
         if (isPodNotFoundError(err)) {
           sendPodNotFound(res, hostRef, podNameFromError(err, hostRef))
@@ -301,6 +315,26 @@ export function createAdminHostArtifactsRouter(gateway: K8sGateway): Router {
         } else {
           res.status(500).json({ error: msg })
         }
+        return
+      }
+
+      // Outside of the catch, which would take a refusal for an error of the pod.
+      await beforeAdminEffect(req)
+      const transfer = watchAdminTransfer(req, res)
+      try {
+        res.setHeader('Content-Type', CONTENT_TYPES[ext] ?? 'application/octet-stream')
+        const safeFilename = artifactName.replace(/[^a-zA-Z0-9_.\-]/g, '_')
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`)
+        // Signal to the desktop that the file went through redaction. Binary
+        // formats may still contain compressed/encoded copies of secrets we
+        // couldn't substring-match — the header lets the UI surface that
+        // caveat next to the Download button if it wants to.
+        res.setHeader('X-Clerum-Redaction', redactionHeaderValue(ext, redacted.redactedCount))
+        res.setHeader('Content-Length', String(redacted.buffer.length))
+        if (req.adminAuth?.proof) await transfer.send(fileInParts(redacted.buffer))
+        else res.send(redacted.buffer)
+      } finally {
+        transfer.finished()
       }
     })
   )

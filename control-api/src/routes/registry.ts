@@ -1,8 +1,9 @@
 import { Router } from 'express'
 import { type UiAuthedRequest, requireAuthForControlUI } from '../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../middleware/rateLimitMiddleware.js'
-import { findAdminById } from '../services/adminAuthService.js'
+import { adminRoute, beforeAdminEffect } from '../services/identity/adminEffect.js'
 import { VoucherUnavailableError, mintIdentityVoucher } from '../services/registryVoucher.js'
+import { registryAdminOf } from './admin/registryAdmin.js'
 
 /**
  * Issues short-lived identity vouchers the Control UI exchanges with
@@ -34,36 +35,28 @@ export function createRegistryRouter(): Router {
       },
       onBackendUnavailable: 'process-memory',
     }),
-    async (req: UiAuthedRequest, res, next) => {
-      try {
-        const claims = req.adminAuth
-        if (!claims?.sub) {
-          res.status(401).json({ error: 'unauthorized' })
-          return
-        }
-
-        const admin = await findAdminById(claims.sub)
-        if (!admin || admin.status !== 'active') {
-          res.status(401).json({ error: 'unauthorized' })
-          return
-        }
-
-        let voucher: string
-        try {
-          voucher = await mintIdentityVoucher(admin)
-        } catch (err) {
-          if (err instanceof VoucherUnavailableError) {
-            res.status(500).json({ error: 'registry_voucher_unavailable' })
-            return
-          }
-          throw err
-        }
-
-        res.status(200).json({ voucher })
-      } catch (error) {
-        next(error)
+    adminRoute('outside', async (req, res) => {
+      const admin = await registryAdminOf(req)
+      if (!admin) {
+        res.status(401).json({ error: 'unauthorized' })
+        return
       }
-    }
+
+      let voucher: string
+      try {
+        voucher = await mintIdentityVoucher(admin)
+      } catch (err) {
+        if (err instanceof VoucherUnavailableError) {
+          res.status(500).json({ error: 'registry_voucher_unavailable' })
+          return
+        }
+        throw err
+      }
+
+      // The effect is the voucher in the hands of the browser, not its signature.
+      await beforeAdminEffect(req)
+      res.status(200).json({ voucher })
+    })
   )
 
   return router

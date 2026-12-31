@@ -101,8 +101,8 @@ export type BindingCorroboration = {
  * - none: there is no `registry_connection` row, and the managed voucher key and
  *   its key id are both unset. Any one of the three means a connection. This is
  *   the only way to NOT_APPLICABLE. It says nothing about a connection that was
- *   removed. So a self-hosted attestation also has to state "never connected",
- *   with a reason, and that is not checked here.
+ *   removed. So the attestation also has to state "never connected" or
+ *   "disconnected", with a reason, and that is not checked here.
  * - self_hosted: the row holds the key that signs vouchers. `keyId`,
  *   `deploymentId` and `connectionStatus` are from that row.
  * - managed: the configuration holds the key, and `keyId` is the configured key

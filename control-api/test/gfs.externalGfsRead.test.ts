@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPublicKey } from 'node:crypto'
 import { once } from 'node:events'
 import { type Server, createServer } from 'node:http'
@@ -14,6 +14,7 @@ import {
   mintExternalGfsReadToken,
   readGfsc,
 } from '../src/gfs/externalGfsRead.js'
+import type { AuthorityState } from '../src/services/identity/authorityMode.js'
 
 // Error envelopes are serialized by gfsc's own `toResponse`, the function its
 // server uses for every failure. gfsc raises the 403 with
@@ -287,7 +288,43 @@ describe('readGfsc', () => {
   })
 })
 
+const authority = vi.hoisted(() => ({ currentAuthority: vi.fn<() => Promise<AuthorityState>>() }))
+vi.mock('../src/services/identity/currentAuthority.js', () => authority)
+
 describe('mintExternalGfsReadToken for a linked operator', () => {
+  const opened = {
+    kind: 'linked-admin',
+    desktopUserId: '11111111-1111-4111-8111-111111111111',
+    controlAdminId: '22222222-2222-4222-8222-222222222222',
+    tokenSubject: '22222222-2222-4222-8222-222222222222',
+    authoritySource: 'linked-admin',
+    authGeneration: 6,
+    linkLineageId: '33333333-3333-4333-8333-333333333333',
+    linkGeneration: 4,
+    desktopUserGeneration: 5,
+    controlAdminGeneration: 6,
+  } as const
+  beforeEach(() => {
+    authority.currentAuthority.mockReset().mockResolvedValue({ mode: 'legacy' })
+  })
+
+  it.each<AuthorityState>([
+    { mode: 'unverifiable', reason: 'record_missing' },
+    { mode: 'canonical', setup: 'initialized', deploymentId: 'fixture' },
+  ])('signs nothing for an authority from before %o', async state => {
+    expect(await mintExternalGfsReadToken(undefined, opened, 'main')).not.toBeNull()
+    authority.currentAuthority.mockResolvedValue(state)
+    expect(await mintExternalGfsReadToken(undefined, opened, 'main')).toBeNull()
+  })
+
+  it('signs nothing when the record cannot be read', async () => {
+    authority.currentAuthority.mockRejectedValue(new Error('fixture'))
+    await expect(mintExternalGfsReadToken(undefined, opened, 'main')).rejects.toMatchObject({
+      status: 503,
+      code: 'gfs_authority_unavailable',
+    })
+  })
+
   it('signs a control-admin read token with the brokered authority gfsc verifies', async () => {
     // The authority comes from the real resolver; the link row is the shape
     // gfsDesktopOperatorLinkService returns (same seam as the resolver suite).

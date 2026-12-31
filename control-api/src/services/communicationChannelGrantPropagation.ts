@@ -1,6 +1,8 @@
 import { config } from '../config.js'
 import type { K8sGateway } from '../k8s.js'
 import { readCommunicationChannelAccessMode } from './communicationChannelAccess.js'
+import type { EffectCheck } from './identity/adminEffect.js'
+import { isAdminRefusal } from './identity/adminRefusal.js'
 
 type CommunicationChannelResource = {
   metadata: { name: string }
@@ -48,12 +50,18 @@ function specWithSubjects(
  * caller runs it before it writes the grant, and outside any transaction. A
  * failure in between leaves an entry, which admits only a person who already has
  * the agent, for example through a team. Repeating the request completes it.
+ *
+ * `check` runs before each attempt to write a channel. What it throws reaches the
+ * caller as it is, and the entries written until then stay.
  */
-export async function addSubjectsToAgentListChannels(params: {
-  gateway: K8sGateway
-  agentNames: string[]
-  subjects: { userIds: string[]; teamIds: string[] }
-}): Promise<void> {
+export async function addSubjectsToAgentListChannels(
+  params: {
+    gateway: K8sGateway
+    agentNames: string[]
+    subjects: { userIds: string[]; teamIds: string[] }
+  },
+  ...check: [EffectCheck?]
+): Promise<void> {
   const { gateway, agentNames, subjects } = params
   if (agentNames.length === 0) return
   if (subjects.userIds.length === 0 && subjects.teamIds.length === 0) return
@@ -85,9 +93,11 @@ export async function addSubjectsToAgentListChannels(params: {
             const spec = specWithSubjects(current.spec, agentName, subjects)
             return spec && { spec }
           },
-          namespace
+          namespace,
+          ...check
         )
       } catch (error) {
+        if (isAdminRefusal(error)) throw error
         throw new ChannelAccessPropagationError(name, error)
       }
     }

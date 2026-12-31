@@ -8,7 +8,7 @@
     "node": ">=24.22.3"
   },
   "scripts": {
-    "build": "tsc && node -e \"const fs=require('fs'); for (const file of ['dist/main.js','dist/migrate.js','dist/provisionRuntimeRoles.js','dist/traceMaintenance.js']) { if (!fs.existsSync(file)) { throw new Error('Missing build artifact: ' + file); } }\"",
+    "build": "tsc && node -e \"const fs=require('fs'); for (const file of ['dist/main.js','dist/migrate.js','dist/provisionRuntimeRoles.js','dist/recoverAdministrator.js','dist/administratorStatus.js','dist/activateUnifiedIdentity.js','dist/prepareRestoredDatabase.js','dist/readOpenChannelAgentsCli.js','dist/traceMaintenance.js']) { if (!fs.existsSync(file)) { throw new Error('Missing build artifact: ' + file); } }\"",
     "migrate": "node dist/migrate.js",
     "start": "node dist/main.js",
     "start:trace-maintenance": "node dist/traceMaintenance.js",

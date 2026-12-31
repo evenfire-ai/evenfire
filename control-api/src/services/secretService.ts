@@ -1,5 +1,6 @@
 import * as k8s from '@kubernetes/client-node'
 import { SecretPreconditions, SecretUpsertRequest } from '../types.js'
+import type { EffectCheck } from './identity/adminEffect.js'
 import {
   type SecretConstraintOptions,
   assertMutablePreservedSecretType,
@@ -120,7 +121,8 @@ export class SecretService {
 
   private async createSecretRaw(
     req: SecretUpsertRequest,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<unknown> {
     assertValidSecretConstraints(req, opts)
     assertValidSecretWriteKeys(req)
@@ -138,6 +140,7 @@ export class SecretService {
       stringData: req.stringData,
     }
 
+    await check?.()
     const created = await this.coreApi.createNamespacedSecret({
       namespace: req.namespace || this.defaultNamespace,
       body,
@@ -147,10 +150,11 @@ export class SecretService {
 
   async createSecretSnapshot(
     req: SecretUpsertRequest,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     const namespace = req.namespace || this.defaultNamespace
-    const created = await this.createSecretRaw(req, opts)
+    const created = await this.createSecretRaw(req, opts, check)
     return toSecretSnapshot(created, req.name, namespace)
   }
 
@@ -184,7 +188,8 @@ export class SecretService {
   private async updateSecretRaw(
     req: SecretUpsertRequest,
     precondition?: SecretPreconditions,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<unknown> {
     if (req.type !== undefined) assertValidSecretType(req.type)
     assertValidSecretWriteKeys(req)
@@ -221,6 +226,7 @@ export class SecretService {
       ...(typeof existing?.immutable === 'boolean' ? { immutable: existing.immutable } : {}),
     }
 
+    await check?.()
     // Explicit types passed the write allowlist above. A preserved type is
     // mutable unless it belongs to a Kubernetes or Helm-managed Secret.
     const replaced = await this.coreApi.replaceNamespacedSecret({
@@ -234,10 +240,11 @@ export class SecretService {
   async updateSecretSnapshot(
     req: SecretUpsertRequest,
     precondition?: SecretPreconditions,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     const namespace = req.namespace || this.defaultNamespace
-    const replaced = await this.updateSecretRaw(req, precondition, opts)
+    const replaced = await this.updateSecretRaw(req, precondition, opts, check)
     return toSecretSnapshot(replaced, req.name, namespace)
   }
 
@@ -274,7 +281,8 @@ export class SecretService {
   private async mergeSecretRaw(
     req: SecretUpsertRequest,
     opts?: SecretConstraintOptions,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<unknown> {
     if (req.type !== undefined) assertValidSecretType(req.type)
     assertValidSecretWriteKeys(req)
@@ -319,6 +327,7 @@ export class SecretService {
     }
     if (req.type !== undefined) body.type = req.type
 
+    await check?.()
     const patched = await this.coreApi.patchNamespacedSecret(
       {
         namespace: ns,
@@ -335,10 +344,11 @@ export class SecretService {
   async mergeSecretSnapshot(
     req: SecretUpsertRequest,
     opts?: SecretConstraintOptions,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     const namespace = req.namespace || this.defaultNamespace
-    const patched = await this.mergeSecretRaw(req, opts, precondition)
+    const patched = await this.mergeSecretRaw(req, opts, precondition, check)
     return toSecretSnapshot(patched, req.name, namespace)
   }
 
@@ -358,7 +368,8 @@ export class SecretService {
       namespace?: string
       key: string
     },
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<unknown> {
     assertValidSecretDataKey(req.key)
     const ns = req.namespace || this.defaultNamespace
@@ -380,6 +391,7 @@ export class SecretService {
       data: { [req.key]: null },
     } as unknown as Partial<k8s.V1Secret>
 
+    await check?.()
     const patched = await this.coreApi.patchNamespacedSecret(
       {
         namespace: ns,
@@ -399,10 +411,11 @@ export class SecretService {
       namespace?: string
       key: string
     },
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     const namespace = req.namespace || this.defaultNamespace
-    const patched = await this.removeSecretKeyRaw(req, precondition)
+    const patched = await this.removeSecretKeyRaw(req, precondition, check)
     return toSecretSnapshot(patched, req.name, namespace)
   }
 
@@ -433,7 +446,8 @@ export class SecretService {
   async deleteSecret(
     name: string,
     namespace?: string,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<DeleteSecretSummary> {
     const ns = namespace || this.defaultNamespace
 
@@ -446,6 +460,7 @@ export class SecretService {
     assertMutablePreservedSecretType(existing.type)
 
     const hasPrecondition = Boolean(precondition?.uid || precondition?.resourceVersion)
+    await check?.()
     await this.coreApi.deleteNamespacedSecret({
       namespace: ns,
       name,

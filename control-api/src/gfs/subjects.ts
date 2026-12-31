@@ -41,9 +41,9 @@ export type Principal = { type: 'user' | 'host'; id: string }
  * itself plus each group it belongs to. A user belongs to every team it is an
  * ACTIVE member of (soft-deleted memberships are excluded — deny-by-default).
  * A host's context bindings are resolved in P3 once `context` is a first-class
- * grantee. A user principal (a `users.id`) is never a cluster operator (that is
- * a separate `control_admin_users` pool, authenticated as an operator directly),
- * so `operator:` is never added here.
+ * grantee. A user principal is somebody with the session of a member. When that
+ * person also administers, they are an operator only in the session of an
+ * administrator or through an operator link, so `operator:` is never added here.
  */
 export async function resolvePrincipalSubjects(
   db: SubjectsDb,

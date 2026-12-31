@@ -1,6 +1,6 @@
 import { createHash, createHmac, pbkdf2Sync, randomBytes } from 'node:crypto'
-import { Socket } from 'node:net'
 import { Client, type ClientConfig, DatabaseError } from 'pg'
+import { boundedCloseClient } from './boundedCloseClient.js'
 import { resolveMigrationConnectionString } from './migrationConnection.js'
 import { rootLogger } from './observability/logger.js'
 import { RUNTIME_ROLE_LOGIN_LOCK_CLASS } from './services/advisoryLockClasses.js'
@@ -26,7 +26,6 @@ const CONNECT_TIMEOUT_MS = 10_000
 const STATEMENT_TIMEOUT_MS = 15_000
 // Later than the server's own limit, whose error says more.
 const QUERY_TIMEOUT_MS = STATEMENT_TIMEOUT_MS + 1_000
-const CLOSE_TIMEOUT_MS = 2_000
 
 const logger = rootLogger.child({ module: 'runtime-role-provisioning' })
 
@@ -59,12 +58,10 @@ async function withClient(
   config: ClientConfig,
   run: (client: Client) => Promise<void>
 ): Promise<void> {
-  const socket = new Socket()
-  const client = new Client({
+  const { client, close } = boundedCloseClient({
     connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
     statement_timeout: STATEMENT_TIMEOUT_MS,
     query_timeout: QUERY_TIMEOUT_MS,
-    stream: () => socket,
     ...config,
   })
   // The next query fails too. Without a listener the process would end here,
@@ -74,10 +71,7 @@ async function withClient(
     await client.connect()
     await run(client)
   } finally {
-    // Closing waits for the server, which may never answer.
-    const closing = setTimeout(() => socket.destroy(), CLOSE_TIMEOUT_MS)
-    await client.end()
-    clearTimeout(closing)
+    await close()
   }
 }
 

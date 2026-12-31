@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { PROVIDER_CREDENTIAL_SLOTS } from '@clerum/llm-providers'
 import { EVENFIRE_REGISTRY_PULL_SECRET_NAME } from '@clerum/workflow-runtime-core'
 import { config } from '../../config.js'
+import type { DbTransactionClient } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { extractK8sError } from '../../http/k8sError.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
@@ -19,6 +20,9 @@ import {
   type SecretOwnership,
   parseSecretOwnership,
 } from '../../secretOwnership.js'
+import { adminRoute, withEffectCheck, writeAsAdmin } from '../../services/identity/adminEffect.js'
+import { isAdminRefusal } from '../../services/identity/adminRefusal.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
 import {
   type McpSecretRollbackPermit,
   type McpSecretRollbackPermitClaim,
@@ -45,7 +49,10 @@ const logger = rootLogger
 
 export type McpSecretRollbackPermitStore = {
   issue(input: McpSecretRollbackPermit): Promise<void>
-  claim(input: McpSecretRollbackPermitLookup): Promise<McpSecretRollbackPermitClaim | null>
+  claim(
+    input: McpSecretRollbackPermitLookup,
+    db?: DbTransactionClient
+  ): Promise<McpSecretRollbackPermitClaim | null>
   release(input: McpSecretRollbackPermitClaimBinding): Promise<void>
   finalize(input: McpSecretRollbackPermitClaimBinding): Promise<void>
 }
@@ -256,6 +263,11 @@ async function findFallbackCredentialReferences(
   return listFallbackCredentialReferences(hosts, secretName)
 }
 
+/** Who made a change, for its event. The events of an old account stay as they were. */
+function startedBy(req: UiAuthedRequest): { admin?: string } {
+  return req.adminAuth?.proof ? { admin: req.adminAuth.sub } : {}
+}
+
 function auditErrorFields(err: unknown): { name: string; message: string } {
   const k8sErr = extractK8sError(err)
   return {
@@ -363,7 +375,7 @@ export function createAdminSecretsRouter(
   router.post(
     '/admin/secrets',
     enforceNamespace(config.secretsNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const llmSlotError = validateLlmSecretSlots(req.body)
       if (llmSlotError) {
         res.status(400).json({ error: llmSlotError })
@@ -373,7 +385,9 @@ export function createAdminSecretsRouter(
         ...(req.body as SecretUpsertRequest),
         namespace: config.secretsNamespace,
       } as SecretUpsertRequest
-      const created = await gateway.createSecret(body)
+      const created = await withEffectCheck(req, check =>
+        check ? gateway.createSecret(body, undefined, check) : gateway.createSecret(body)
+      )
       res.status(201).json(toPublicSecretSummary(created))
     })
   )
@@ -381,7 +395,7 @@ export function createAdminSecretsRouter(
   router.put(
     '/admin/secrets',
     enforceNamespace(config.secretsNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       // Opt-in merge semantics (spec R4 FIX 2b): with `merge: true` the update is
       // a server-side read-then-replace that OVERLAYS the sent keys onto the
       // existing Secret's keys (preserving keys the caller didn't send — e.g.
@@ -489,12 +503,17 @@ export function createAdminSecretsRouter(
           res.status(400).json({ error: llmSlotError })
           return
         }
-        const updated = await gateway.updateSecret({
+        const merged = {
           name: name.trim(),
           namespace: config.secretsNamespace,
           type: (req.body as { type?: string }).type,
           data: mergedData,
-        } as SecretUpsertRequest)
+        } as SecretUpsertRequest
+        const updated = await withEffectCheck(req, check =>
+          check
+            ? gateway.updateSecret(merged, undefined, undefined, check)
+            : gateway.updateSecret(merged)
+        )
         // Never echo the k8s Secret object here: the merged Secret carries the
         // base64 VALUES of every stored key — including keys the caller did NOT
         // send (other providers' credentials). The R4 contract is names-only
@@ -554,7 +573,9 @@ export function createAdminSecretsRouter(
         ...(req.body as SecretUpsertRequest),
         namespace: config.secretsNamespace,
       } as SecretUpsertRequest
-      const updated = await gateway.updateSecret(body)
+      const updated = await withEffectCheck(req, check =>
+        check ? gateway.updateSecret(body, undefined, undefined, check) : gateway.updateSecret(body)
+      )
       res.status(200).json(toPublicSecretSummary(updated))
     })
   )
@@ -562,7 +583,7 @@ export function createAdminSecretsRouter(
   router.delete(
     '/admin/secrets/:name',
     enforceNamespace(config.secretsNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const name = req.params.name.trim()
       const references = await findFallbackCredentialReferences(gateway, name)
       if (references.length > 0) {
@@ -571,7 +592,11 @@ export function createAdminSecretsRouter(
         })
         return
       }
-      const deleted = await gateway.deleteSecret(name, config.secretsNamespace)
+      const deleted = await withEffectCheck(req, check =>
+        check
+          ? gateway.deleteSecret(name, config.secretsNamespace, undefined, check)
+          : gateway.deleteSecret(name, config.secretsNamespace)
+      )
       res.status(200).json(toPublicDeleteSecretSummary(deleted))
     })
   )
@@ -622,10 +647,12 @@ export function createAdminSecretsRouter(
   // Namespace is set server-side to `config.mcpServersNamespace`.
   // Any caller-supplied namespace is silently ignored and logged as a security event.
 
+  // The created Secret is the point of no return: the permit to take it back is
+  // stored without another check of the administrator.
   router.post(
     '/admin/mcp-secrets',
     enforceNamespace(config.mcpServersNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { name, data } = req.body as {
         name?: string
         data?: Record<string, string>
@@ -682,8 +709,27 @@ export function createAdminSecretsRouter(
       const createdKeys = Object.keys(data).sort((a, b) => a.localeCompare(b))
       let created: Awaited<ReturnType<typeof gateway.createSecret>>
       try {
-        created = await gateway.createSecret(secretReq)
+        created = await withEffectCheck(req, check =>
+          check
+            ? gateway.createSecret(secretReq, undefined, check)
+            : gateway.createSecret(secretReq)
+        )
       } catch (err) {
+        if (err instanceof KubernetesWriteUnknownError) {
+          // The Secret may exist, and then it has no permit to take it back.
+          logger.warn(
+            {
+              module: 'admin-secrets',
+              event: 'mcp-secret-create-unknown',
+              name: name.trim(),
+              namespace: targetNs,
+              createdKeys,
+              ...startedBy(req),
+            },
+            'MCP Secret create got no answer in time'
+          )
+          throw err
+        }
         logger.warn(
           {
             module: 'admin-secrets',
@@ -708,6 +754,7 @@ export function createAdminSecretsRouter(
           name: name.trim(),
           namespace: targetNs,
           createdKeys,
+          ...startedBy(req),
         },
         'MCP Secret created'
       )
@@ -760,6 +807,7 @@ export function createAdminSecretsRouter(
             // fields are apiserver metadata, never Secret data.
             uid: completeIdentity.uid,
             resourceVersion: completeIdentity.resourceVersion,
+            ...startedBy(req),
           },
           'MCP Secret create could not persist its rollback permit'
         )
@@ -807,7 +855,7 @@ export function createAdminSecretsRouter(
   router.put(
     '/admin/mcp-secrets/:name',
     enforceNamespace(config.mcpServersNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const name = (req.params.name || '').trim()
       const { data } = req.body as { data?: Record<string, string> }
 
@@ -900,12 +948,15 @@ export function createAdminSecretsRouter(
         res.status(503).json({ error: 'secret_identity_unavailable', outcome: 'repair_required' })
         return
       }
-      const merged = await gateway.mergeSecret(
-        { name, namespace: targetNs, stringData: data },
-        // Public rotation has no metadata capability; the optional constraints
-        // parameter precedes the UID fence in the gateway contract.
-        undefined,
-        precondition
+      const merged = await withEffectCheck(req, (...check) =>
+        gateway.mergeSecret(
+          { name, namespace: targetNs, stringData: data },
+          // Public rotation has no metadata capability; the optional constraints
+          // parameter precedes the UID fence in the gateway contract.
+          undefined,
+          precondition,
+          ...check
+        )
       )
 
       // The credential IS rotated at this point. Emit the audit record NOW,
@@ -919,6 +970,7 @@ export function createAdminSecretsRouter(
           name,
           namespace: targetNs,
           rotatedKeys: Object.keys(data).sort((a, b) => a.localeCompare(b)),
+          ...startedBy(req),
         },
         'MCP Secret rotated'
       )
@@ -974,12 +1026,17 @@ export function createAdminSecretsRouter(
   // Delete an MCP Server Secret. Used by the Control UI as a best-effort
   // rollback when CRD creation fails after the Secret was already created
   // (see PR-A / A2 — Secret-first + CRD-second transactional create).
+  //
+  // The deleted Secret is the point of no return. The administrator is checked
+  // before the claim of a permit and before the deletion. A claim is released or
+  // finalized without a check, also after a refusal.
   router.delete(
     '/admin/mcp-secrets/:name',
     enforceNamespace(config.mcpServersNamespace),
     mcpSecretDeleteEdgeRateLimit,
     mcpSecretDeleteRateLimit,
-    asyncHandler(async (req, res) => {
+    // Only a delete without an identity claims a permit in the database as well.
+    adminRoute('outside', async (req, res) => {
       if (isPlatformManagedSecretName(req.params.name)) {
         res.status(400).json({ error: PLATFORM_MANAGED_SECRET_ERROR })
         return
@@ -1002,6 +1059,7 @@ export function createAdminSecretsRouter(
               event: `mcp-secret-delete-rollback-claim-${mode}-failed`,
               name,
               namespace: config.mcpServersNamespace,
+              ...startedBy(req),
             },
             `MCP Secret rollback claim could not ${mode}`
           )
@@ -1039,11 +1097,10 @@ export function createAdminSecretsRouter(
           return
         }
         try {
-          const claimed = await rollbackPermits.claim({
-            sessionJti,
-            name,
-            namespace: config.mcpServersNamespace,
-          })
+          const lookup = { sessionJti, name, namespace: config.mcpServersNamespace }
+          const claimed = await writeAsAdmin(req, db =>
+            db ? rollbackPermits.claim(lookup, db) : rollbackPermits.claim(lookup)
+          )
           deletePrecondition = claimed
             ? { uid: claimed.uid, resourceVersion: claimed.resourceVersion }
             : null
@@ -1056,6 +1113,7 @@ export function createAdminSecretsRouter(
             }
           }
         } catch (err) {
+          if (isAdminRefusal(err)) throw err
           logger.error(
             {
               err,
@@ -1162,11 +1220,10 @@ export function createAdminSecretsRouter(
           'MCP Secret delete used a server-side rollback permit'
         )
       }
+      const precondition = deletePrecondition
       try {
-        const deleted = await gateway.deleteSecret(
-          name,
-          config.mcpServersNamespace,
-          deletePrecondition
+        const deleted = await withEffectCheck(req, (...check) =>
+          gateway.deleteSecret(name, config.mcpServersNamespace, precondition, ...check)
         )
         await settleRollbackClaim('finalize')
         res.status(200).json(toPublicDeleteSecretSummary(deleted))
@@ -1176,6 +1233,8 @@ export function createAdminSecretsRouter(
           res.status(409).json({ error: 'secret_identity_changed', outcome: 'repair_required' })
           return
         }
+        // Also when nobody knows whether the Secret is gone. The permit names it by uid
+        // and version, so a repetition deletes nothing else, or finds nothing.
         await settleRollbackClaim('release')
         throw err
       }
@@ -1381,7 +1440,7 @@ export function createAdminSecretsRouter(
   router.post(
     '/admin/recipe-secrets',
     enforceNamespace(config.sandboxNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { name, data } = req.body as {
         name?: string
         data?: Record<string, string>
@@ -1449,7 +1508,9 @@ export function createAdminSecretsRouter(
         stringData: data,
       }
 
-      const created = await gateway.createSecret(secretReq)
+      const created = await withEffectCheck(req, check =>
+        check ? gateway.createSecret(secretReq, undefined, check) : gateway.createSecret(secretReq)
+      )
       const identity = secretIdentityPreconditions(created)
       if (!identity) {
         res.status(503).json({ error: 'secret_identity_unavailable', outcome: 'repair_required' })
@@ -1468,7 +1529,7 @@ export function createAdminSecretsRouter(
   router.put(
     '/admin/recipe-secrets',
     enforceNamespace(config.sandboxNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { name, data, removeKeys } = req.body as {
         name?: string
         data?: Record<string, string>
@@ -1556,7 +1617,11 @@ export function createAdminSecretsRouter(
         data: mergedData,
       }
 
-      const updated = await gateway.updateSecret(secretReq, precondition)
+      const updated = await withEffectCheck(req, check =>
+        check
+          ? gateway.updateSecret(secretReq, precondition, undefined, check)
+          : gateway.updateSecret(secretReq, precondition)
+      )
       res.status(200).json(toPublicSecretSummary(updated))
     })
   )
@@ -1564,7 +1629,7 @@ export function createAdminSecretsRouter(
   router.delete(
     '/admin/recipe-secrets/:name',
     enforceNamespace(config.sandboxNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const name = req.params.name
       const namespaceParse = parseRecipeSecretTargetNamespace(req.query)
       if (!namespaceParse.ok) {
@@ -1597,7 +1662,9 @@ export function createAdminSecretsRouter(
         res.status(409).json({ error: 'secret_identity_changed', outcome: 'repair_required' })
         return
       }
-      const deleted = await gateway.deleteSecret(name, targetNamespace, requestedPrecondition)
+      const deleted = await withEffectCheck(req, (...check) =>
+        gateway.deleteSecret(name, targetNamespace, requestedPrecondition, ...check)
+      )
       res.status(200).json(toPublicDeleteSecretSummary(deleted))
     })
   )

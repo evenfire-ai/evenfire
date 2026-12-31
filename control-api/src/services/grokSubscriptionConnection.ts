@@ -1,4 +1,4 @@
-import type { DbClient } from '../db.js'
+import type { DbClient, DbTransactionClient } from '../db.js'
 import { decryptOAuthSecret, encryptOAuthSecret } from '../oauth/encryption.js'
 import {
   generateGrokConnectionKey,
@@ -439,7 +439,7 @@ export async function revokeGrokSubscriptionConnection(
     `WITH cancelled_states AS (
        UPDATE grok_subscription_oauth_states
           SET status = 'cancelled',
-              cancelled_at = now()
+              cancelled_at = statement_timestamp()
         WHERE connection_key = $1
           AND status = 'pending'
         RETURNING 1
@@ -454,7 +454,7 @@ export async function revokeGrokSubscriptionConnection(
               credential_revision = credential_revision + 1,
               refresh_lock_token = NULL,
               refresh_lock_expires_at = NULL,
-              revoked_at = now(),
+              revoked_at = statement_timestamp(),
               updated_at = now()
         WHERE connection_key = $1
           AND revoked_at IS NULL
@@ -476,6 +476,11 @@ export async function revokeGrokSubscriptionConnection(
   return toSafeConnection(row)
 }
 
+/**
+ * The time of the lock counts from this statement. `now()` is the start of the
+ * transaction, which for an administrator may have waited for other locks since:
+ * the lock could then end while the provider still answers.
+ */
 export async function acquireGrokSubscriptionRefreshLock(
   db: DbClient,
   lockToken: string,
@@ -486,14 +491,14 @@ export async function acquireGrokSubscriptionRefreshLock(
   const result = await db.query(
     `UPDATE grok_subscription_connections
         SET refresh_lock_token = $1,
-            refresh_lock_expires_at = now() + ($2 * interval '1 millisecond'),
+            refresh_lock_expires_at = statement_timestamp() + ($2 * interval '1 millisecond'),
             updated_at = now()
       WHERE connection_key = $3
         AND revoked_at IS NULL
         AND (
           refresh_lock_token IS NULL
           OR refresh_lock_expires_at IS NULL
-          OR refresh_lock_expires_at <= now()
+          OR refresh_lock_expires_at <= statement_timestamp()
         )
       RETURNING refresh_lock_token`,
     [lockToken, ttlMs, key]
@@ -628,6 +633,18 @@ export async function recordGrokCatalogOutcome(
   )
   const row = result.rows[0] as SafeConnectionRow | undefined
   return row ? toSafeConnection(row) : null
+}
+
+/**
+ * For a transaction that changes the models of a connection. A catalog
+ * synchronisation and a revocation lock the connection first too: another order
+ * could end in a deadlock with them.
+ */
+export async function lockGrokSubscriptionConnection(
+  tx: DbTransactionClient,
+  id: string
+): Promise<void> {
+  await tx.query('SELECT 1 FROM grok_subscription_connections WHERE id = $1 FOR UPDATE', [id])
 }
 
 export async function updateGrokSubscriptionConnectionMetadata(

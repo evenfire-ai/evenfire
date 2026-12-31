@@ -4,6 +4,8 @@ import type { K8sGateway } from '../k8s.js'
 import type { Logger } from '../observability/logger.js'
 import { mcpServerUninstallTeardownFailuresTotal } from '../observability/metrics.js'
 import { isNotFound, stripServerFromContexts } from '../services/contextAllowlist.js'
+import type { EffectCheck } from '../services/identity/adminEffect.js'
+import { isAdminRefusal } from '../services/identity/adminRefusal.js'
 import { type SecretCleanupCapture, captureSecretForCleanup } from '../services/secretCleanup.js'
 import type { DcrDeps } from './dcr.js'
 import { teardownMcpServerOAuthState } from './mcpServerOAuthTeardown.js'
@@ -31,6 +33,11 @@ import { deleteOAuthGrantsForServer } from './store.js'
  * The first failing step stops the run and is reported as `incomplete` with the CR
  * still present, so repeating the same request completes it. The result is transport
  * neutral: each route maps it to its own HTTP contract.
+ *
+ * The point of no return is the first write that succeeds, whatever step it belongs
+ * to. Until then `check` is asked before every attempt of a write, and its refusal is
+ * thrown instead of being reported as `incomplete`. What follows only completes the
+ * uninstall and runs without a check.
  */
 
 export type McpServerUninstallStage =
@@ -106,7 +113,8 @@ export async function captureMcpServerSecrets(
 
 /**
  * Deletes every `ready` capture, fenced on its snapshot. A 404 is already clean.
- * Returns the names deleted and whether any delete failed; never throws.
+ * Returns the names deleted and whether any delete failed. Throws only when the
+ * check of an administrator refuses a delete.
  */
 export async function deleteCapturedSecrets(
   gateway: Pick<K8sGateway, 'deleteSecret'>,
@@ -133,6 +141,7 @@ export async function deleteCapturedSecrets(
       deleted.push(`Secret/${capture.name}`)
       logger.info({ secretName: capture.name, namespace }, 'Deleted McpServer Secret')
     } catch (err) {
+      if (isAdminRefusal(err)) throw err
       if (extractK8sError(err)?.status === 404) {
         logger.info({ secretName: capture.name, namespace }, 'McpServer Secret already gone')
         continue
@@ -160,11 +169,15 @@ function readCrUid(cr: unknown): string | undefined {
 
 export async function uninstallMcpServer(
   deps: McpServerUninstallDeps,
-  target: { name: string; namespace: string }
+  target: { name: string; namespace: string },
+  check?: EffectCheck
 ): Promise<McpServerUninstallResult> {
   const { gateway, logger } = deps
   const { name, namespace } = target
   const deleted: string[] = []
+  let begun = false
+  /** The check as a last argument, or none. */
+  const untilBegun: [EffectCheck?] = check ? [async () => (begun ? undefined : check())] : []
   const incomplete = (
     stage: McpServerUninstallStage[],
     failures: UninstallFailure[]
@@ -212,11 +225,14 @@ export async function uninstallMcpServer(
 
   // 2 · Context allowlists.
   try {
-    await stripServerFromContexts(gateway, deps.contextsNamespace, name, contextName => {
+    const onStripped = (contextName: string) => {
+      begun = true
       deleted.push(`Context/${contextName} (removed from allowlist)`)
       logger.info({ serverName: name, contextName }, 'Removed MCP server from Context allowlist')
-    })
+    }
+    await stripServerFromContexts(gateway, deps.contextsNamespace, name, onStripped, ...untilBegun)
   } catch (err) {
+    if (isAdminRefusal(err)) throw err
     mcpServerUninstallTeardownFailuresTotal.inc({ stage: 'contexts' })
     logger.error({ serverName: name, err }, 'Context allowlist cleanup failed on uninstall')
     return incomplete(
@@ -230,7 +246,9 @@ export async function uninstallMcpServer(
     )
   }
 
-  // 3 · OAuth state of THIS installation.
+  // 3 · OAuth state of THIS installation. The teardown never throws, so it is checked
+  // in front of it. It begins with its first write.
+  await untilBegun[0]?.()
   const teardown = await teardownMcpServerOAuthState(
     deps.db,
     deps.encryptionKey,
@@ -240,6 +258,7 @@ export async function uninstallMcpServer(
   )
   if (teardown.dynamicClient === 'done') deleted.push(`DynamicClient/${name}`)
   if (teardown.grants === 'done') deleted.push(`OAuthGrants/${name}`)
+  if (teardown.dynamicClient === 'done' || teardown.grants === 'done') begun = true
   const oauthPending: McpServerUninstallStage[] = []
   const oauthFailures: UninstallFailure[] = []
   if (teardown.dynamicClient === 'failed') {
@@ -253,8 +272,13 @@ export async function uninstallMcpServer(
   if (oauthPending.length > 0) return incomplete(oauthPending, oauthFailures)
 
   // 4 · Secrets, fenced on the step-1 snapshots.
+  const deleteSecret: UninstallGateway['deleteSecret'] = async (secret, ns, precondition) => {
+    const summary = await gateway.deleteSecret(secret, ns, precondition, ...untilBegun)
+    begun = true
+    return summary
+  }
   const secrets = await deleteCapturedSecrets(
-    gateway,
+    { deleteSecret },
     secretCaptures,
     namespace,
     logger,
@@ -266,9 +290,16 @@ export async function uninstallMcpServer(
   // 5 · The CR itself, fenced on the uid every cleanup above was bound to.
   let crDeleteResponse: unknown
   try {
-    crDeleteResponse = await gateway.deleteResource('mcpservers', name, namespace, { uid: crUid })
+    crDeleteResponse = await gateway.deleteResource(
+      'mcpservers',
+      name,
+      namespace,
+      { uid: crUid },
+      ...untilBegun
+    )
     await deps.awaitDeletion?.({ kind: 'McpServer', name, namespace })
   } catch (err) {
+    if (isAdminRefusal(err)) throw err
     mcpServerUninstallTeardownFailuresTotal.inc({ stage: 'mcp_server' })
     logger.error({ serverName: name, namespace, err }, 'McpServer delete failed on uninstall')
     return incomplete(

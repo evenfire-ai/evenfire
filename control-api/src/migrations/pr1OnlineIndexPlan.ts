@@ -241,6 +241,31 @@ export const PR2_POST_SCHEMA_CONSTRAINT_VALIDATIONS: readonly PostSchemaConstrai
       table: 'administrative_events',
       constraint: 'administrative_events_target_type_check',
     }),
+    constraintValidation({
+      migrationVersion: '0176_unified_identity_users',
+      table: 'users',
+      constraint: 'users_lifecycle_state_check',
+    }),
+    constraintValidation({
+      migrationVersion: '0179_unified_identity_invitations',
+      table: 'invitations',
+      constraint: 'invitations_subject_check',
+    }),
+    constraintValidation({
+      migrationVersion: '0182_unified_identity_administrative_events',
+      table: 'administrative_events',
+      constraint: 'administrative_events_operator_namespace_check',
+    }),
+    constraintValidation({
+      migrationVersion: '0184_unified_identity_workflow_runs',
+      table: 'workflow_runs',
+      constraint: 'workflow_runs_admin_actor_check',
+    }),
+    constraintValidation({
+      migrationVersion: '0185_unified_identity_workflow_runs_audit',
+      table: 'workflow_runs_audit',
+      constraint: 'workflow_runs_audit_admin_actor_check',
+    }),
   ])
 
 type IndexState = {

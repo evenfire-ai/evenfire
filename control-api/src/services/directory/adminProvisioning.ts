@@ -2,6 +2,8 @@ import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { revokeAllUserSessions } from '../auth/userSessionService.js'
 import { gfsDesktopOperatorLinkService } from '../gfsDesktopOperatorLinkService.js'
+import { hasUnifiedAccounts, storedAddressOf } from '../identity/accountBinding.js'
+import type { ActingAdmin } from '../identity/adminActor.js'
 import {
   type ControlApiPermissionChange,
   appendControlApiPermissionEventsInTransaction,
@@ -38,6 +40,21 @@ async function setProvisionedUserPassword(
     throw new Error('provisioned password update did not return its lifecycle generation')
   }
   return lifecycleVersion
+}
+
+/**
+ * What an INSERT into `users` has besides the address and the name when it stores the
+ * password as well, so that the account begins with its first generation. Only with
+ * unified accounts: with old ones the password follows in setProvisionedUserPassword.
+ */
+function withPassword(passwordHash: string | null) {
+  return passwordHash === null
+    ? { columns: '', values: '', parameters: [] }
+    : {
+        columns: ', password_hash, password_set_at',
+        values: ', $3, NOW()',
+        parameters: [passwordHash],
+      }
 }
 
 /**
@@ -143,18 +160,21 @@ export async function provisionAdminDesktopWorkspace(
   const name = input.displayName.trim() || null
   const teamLabel = input.displayName.trim() || email
   const provision = async (db: Pick<DbClient, 'query'>): Promise<{ userId: string }> => {
+    const seedPassword = input.seedPassword !== false
+    const passwordWithInsert = seedPassword && (await hasUnifiedAccounts(db))
     // Lock order: an existing user row before its team_members rows
     // (ensureDefaultTeamAndGrants) and before the operator link's user lock.
     const existing = await db.query(
       `SELECT id FROM users WHERE email = $1 LIMIT 1 FOR NO KEY UPDATE`,
-      [email]
+      [await storedAddressOf(email, db)]
     )
     let userId = (existing.rows[0] as { id: string } | undefined)?.id
     const existingUser = Boolean(userId)
     if (!userId) {
+      const password = withPassword(passwordWithInsert ? input.passwordHash : null)
       const inserted = await db.query(
-        `INSERT INTO users(email, name) VALUES($1, $2) RETURNING id`,
-        [email, name]
+        `INSERT INTO users(email, name${password.columns}) VALUES($1, $2${password.values}) RETURNING id`,
+        [email, name, ...password.parameters]
       )
       userId = (inserted.rows[0] as { id: string }).id
     }
@@ -165,7 +185,7 @@ export async function provisionAdminDesktopWorkspace(
       [userId, name]
     )
 
-    if (input.seedPassword !== false) {
+    if (seedPassword && (existingUser || !passwordWithInsert)) {
       const lifecycleVersion = await setProvisionedUserPassword(
         db,
         userId,
@@ -211,7 +231,7 @@ export async function findMemberByEmail(
 export async function provisionMemberFromAdmin(input: {
   gateway: NewUserChannelGrantsGateway
   adminId: string
-  operatorSub: string
+  operatorSub: ActingAdmin
   teamAssignments: readonly InvitationTeamAssignment[]
   seedPassword: boolean
 }): Promise<
@@ -250,16 +270,18 @@ export async function provisionMemberFromAdmin(input: {
           WHERE lower(email) = lower($1)
           LIMIT 1
           FOR NO KEY UPDATE`,
-        [admin.email]
+        [await storedAddressOf(admin.email, db)]
       )
+      const passwordWithInsert = input.seedPassword && (await hasUnifiedAccounts(db))
       let created = false
       let user = existing.rows[0] as { id: string; email: string; name: string | null } | undefined
       if (!user) {
+        const password = withPassword(passwordWithInsert ? admin.password_hash : null)
         const inserted = await db.query(
-          `INSERT INTO users(email, name)
-           VALUES($1, $2)
+          `INSERT INTO users(email, name${password.columns})
+           VALUES($1, $2${password.values})
            RETURNING id, email, name`,
-          [admin.email.trim().toLowerCase(), admin.username]
+          [admin.email.trim().toLowerCase(), admin.username, ...password.parameters]
         )
         user = inserted.rows[0] as { id: string; email: string; name: string | null }
         created = true
@@ -294,7 +316,7 @@ export async function provisionMemberFromAdmin(input: {
         })
       }
 
-      if (input.seedPassword) {
+      if (input.seedPassword && !(created && passwordWithInsert)) {
         const lifecycleVersion = await setProvisionedUserPassword(
           db,
           user.id,

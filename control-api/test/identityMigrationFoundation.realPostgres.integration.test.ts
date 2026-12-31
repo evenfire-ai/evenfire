@@ -1,13 +1,20 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { Pool } from 'pg'
-import { CONTROL_API_MIGRATIONS, type DbClient, initDb } from '../src/db.js'
+import type { DbClient } from '../src/db.js'
 import {
   IDENTITY_MIGRATION_FOUNDATION_MIGRATION,
   applyIdentityMigrationFoundation,
 } from '../src/migrations/identityMigrationFoundation.js'
+import { UNIFIED_IDENTITY_AUTHORITY_MIGRATION } from '../src/migrations/unifiedIdentityAuthority.js'
+import { GFS_ROLES, gfsRoleContract } from './helpers/gfsRoleContract.js'
+import {
+  type MigrationDatabase,
+  grantsOf,
+  migrateUpTo,
+  refusedAs,
+  runInitDb,
+} from './helpers/migrationDatabases.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
@@ -18,7 +25,6 @@ const describeRealPostgres = adminUrl ? describe.sequential : describe.skip
 const PLANS = 'identity_migration_plans'
 const JOURNAL = 'identity_migration_journal'
 const RUNTIME = 'control_api_runtime'
-const GFS_ROLES = ['gfs_controller', 'gfs_controller_reader'] as const
 const OTHER_ROLES = ['workflow_recipes_runtime', 'trace_maintenance_runtime', ...GFS_ROLES] as const
 const PERMISSION_DENIED = '42501'
 const CHECK_VIOLATION = '23514'
@@ -76,56 +82,24 @@ describeRealPostgres('0174 identity migration schema on real PostgreSQL', () => 
     return url
   }
 
-  async function createDatabase(prefix: string): Promise<{ pool: Pool; database: string }> {
+  async function createDatabase(prefix: string): Promise<MigrationDatabase> {
     const database = `${prefix}_${randomBytes(6).toString('hex')}`
     await adminPool.query(`CREATE DATABASE ${quoteIdent(database)}`)
     databases.push(database)
-    const pool = new Pool({ connectionString: databaseUrl(database).toString() })
+    const url = databaseUrl(database)
+    const pool = new Pool({ connectionString: url.toString() })
     pools.push(pool)
-    return { pool, database }
+    return { pool, database, url }
   }
 
-  const runInitDb = (pool: Pool) => initDb({ connect: () => pool.connect() })
-
-  // A database as it stands before 0174 ran: initDb runs every migration with
-  // the bodies of 0174 and of the ones after it replaced by nothing, then their
-  // receipts are removed so the next initDb applies the real bodies.
   async function databaseWithout0174(prefix: string) {
     const created = await createDatabase(prefix)
-    const from = CONTROL_API_MIGRATIONS.findIndex(
-      migration => migration.version === IDENTITY_MIGRATION_FOUNDATION_MIGRATION
-    )
-    if (from < 0) throw new Error('0174 is not registered')
-    const heldBack = CONTROL_API_MIGRATIONS.slice(from)
-    const realApplies = heldBack.map(migration => migration.apply)
-    for (const migration of heldBack) migration.apply = async () => {}
-    try {
-      await runInitDb(created.pool)
-    } finally {
-      heldBack.forEach((migration, index) => {
-        migration.apply = realApplies[index]!
-      })
-    }
-    await created.pool.query('DELETE FROM schema_migrations WHERE version = ANY($1::text[])', [
-      heldBack.map(migration => migration.version),
-    ])
+    await migrateUpTo(created.pool, IDENTITY_MIGRATION_FOUNDATION_MIGRATION)
     return created
   }
 
-  /** One statement as a role: the SQLSTATE that refused it, or null. */
-  async function refusedAs(pool: Pool, role: string, statement: string, values?: unknown[]) {
-    const client = await pool.connect()
-    try {
-      await client.query(`SET ROLE ${role}`)
-      await client.query(statement, values)
-      return null
-    } catch (error) {
-      return (error as { code?: string }).code ?? String(error)
-    } finally {
-      await client.query('RESET ROLE')
-      client.release()
-    }
-  }
+  // Runs 0174 and leaves the later migrations out: they add columns and grants too.
+  const run0174 = (pool: Pool) => migrateUpTo(pool, UNIFIED_IDENTITY_AUTHORITY_MIGRATION)
 
   async function insertUser(pool: Pool, email = `fixture-${randomUUID()}@example.test`) {
     const result = await pool.query<{ id: string }>(PREVIOUS_IMAGE_USER_INSERT, [email, 'Fixture'])
@@ -204,89 +178,6 @@ describeRealPostgres('0174 identity migration schema on real PostgreSQL', () => 
   const rowsOf = async (pool: Pool, table: string) =>
     (await pool.query(`SELECT * FROM ${table} ORDER BY 1`)).rows
 
-  /** Every privilege on a relation, a column or a function that a role, or PUBLIC, was granted. */
-  async function grantsOf(pool: Pool, role: string): Promise<string[]> {
-    const result = await pool.query<{ held: string }>(
-      `SELECT granted.held
-         FROM (
-           SELECT c.relname || ' ' || a.privilege_type AS held, a.grantee
-             FROM pg_class c, aclexplode(c.relacl) a
-            WHERE c.relnamespace = 'public'::regnamespace
-           UNION ALL
-           SELECT c.relname || '.' || t.attname || ' ' || a.privilege_type, a.grantee
-             FROM pg_attribute t JOIN pg_class c ON c.oid = t.attrelid, aclexplode(t.attacl) a
-            WHERE c.relnamespace = 'public'::regnamespace
-           UNION ALL
-           SELECT p.proname || '() ' || a.privilege_type, a.grantee
-             FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
-            WHERE p.pronamespace = 'public'::regnamespace
-         ) granted
-        WHERE granted.grantee IN (0, $1::regrole::oid)
-        ORDER BY granted.held`,
-      [role]
-    )
-    return result.rows.map(row => row.held)
-  }
-
-  // Runs the function of provision-gfs-db.sh as written, with `kc` replaced by
-  // one that drops the kubectl part and runs the psql command that follows it.
-  function verifyRoleContract(database: string, role: string, canLogIn: boolean) {
-    const script = readFileSync(
-      new URL('../../deploy/scripts/provision-gfs-db.sh', import.meta.url),
-      'utf8'
-    )
-    const from = script.indexOf('\nverify_role_contract() {')
-    const to = script.indexOf('\nverify_role() {', from)
-    if (from < 0 || to < 0) throw new Error('verify_role_contract is missing')
-    const url = databaseUrl(database)
-    const result = spawnSync(
-      'bash',
-      [
-        '-c',
-        `set -euo pipefail
-log() { :; }
-kc() { while [ "$1" != psql ]; do shift; done; "$@"; }
-${script.slice(from, to)}
-verify_role_contract "$1" "$2" "$3"`,
-        'gfs-role-contract',
-        role,
-        role === 'gfs_controller' ? 'writer' : 'reader',
-        String(canLogIn),
-      ],
-      {
-        encoding: 'utf8',
-        timeout: 30_000,
-        env: {
-          ...process.env,
-          PG_NS: 'unused',
-          PG_DEPLOY: 'unused',
-          PG_DB: database,
-          PG_SUPERUSER: decodeURIComponent(url.username),
-          PGHOST: url.hostname,
-          PGPORT: url.port,
-          PGPASSWORD: decodeURIComponent(url.password),
-        },
-      }
-    )
-    if (result.error) throw result.error
-    // A refused contract is the script's own `SELECT 1/0`; anything else is an error.
-    if (result.status === 0) return 'passes'
-    return result.stderr.includes('division by zero') ? 'refused' : result.stderr
-  }
-
-  /** The verdict for both GFS roles, which have to agree. */
-  async function gfsRoleContract({ pool, database }: { pool: Pool; database: string }) {
-    const verdicts: string[] = []
-    for (const role of GFS_ROLES) {
-      const login = await pool.query<{ rolcanlogin: boolean }>(
-        'SELECT rolcanlogin FROM pg_roles WHERE rolname = $1',
-        [role]
-      )
-      verdicts.push(verifyRoleContract(database, role, login.rows[0]!.rolcanlogin))
-    }
-    return verdicts
-  }
-
   beforeAll(async () => {
     adminPool = new Pool({ connectionString: adminUrl })
     migrated = (await createDatabase('mig0174')).pool
@@ -311,7 +202,7 @@ verify_role_contract "$1" "$2" "$3"`,
     const before = await rowsOf(pool, 'users')
     expect(Object.keys(before[0]!)).not.toContain('is_administrator')
 
-    await runInitDb(pool)
+    await run0174(pool)
 
     expect(await rowsOf(pool, 'users')).toEqual(
       before.map(row => ({ ...row, ...NOT_ADMINISTRATOR }))
@@ -584,7 +475,7 @@ verify_role_contract "$1" "$2" "$3"`,
     const before = new Map<string, string[]>()
     for (const role of GFS_ROLES) before.set(role, await grantsOf(pool, role))
 
-    await runInitDb(pool)
+    await run0174(pool)
     const userId = await insertUser(pool)
 
     for (const role of GFS_ROLES) {

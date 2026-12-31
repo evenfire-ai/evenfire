@@ -9,10 +9,10 @@ export {
   getAdminUserContext,
   listUsers,
   retireDesktopUser,
+  saveMemberProfile,
   updateAdminUserContext,
 } from './users.js'
 export type {
-  DesktopUserRetirementActor,
   DesktopUserRetirementErrorCode,
   DesktopUserRetirementOutcome,
   RetireDesktopUserResult,
@@ -21,7 +21,9 @@ export type {
 export {
   adminDeleteTeam,
   createTeam,
+  createTeamForMember,
   createTeamForUser,
+  createTeamInTransaction,
   getCurrentTeam,
   getTeamById,
   listAllTeams,
@@ -30,6 +32,7 @@ export {
 } from './teams.js'
 
 export {
+  type InvitationAsAdmin,
   acceptInvitationById,
   acceptInvitationForEmail,
   acceptInvitationForEmailInTransaction,
@@ -40,7 +43,7 @@ export {
   createInvitationForTeams,
   createSilentInvitationForTeams,
   createManagedInvitationForUser,
-  externalManagedInvitationResponse,
+  invitationWithoutToken,
   deleteManagedMemberForUser,
   deleteManagedUserForUser,
   findMemberRole,
@@ -99,8 +102,10 @@ export { grantAgentAdditively } from './agentGrantAdditive.js'
 export type { AgentGrantSubjects } from './agentGrantAdditive.js'
 
 export {
+  WorkflowGrantsChangedError,
   listTeamWorkflowGrants,
   listWorkflowGrants,
+  listWorkflowGrantUserIds,
   setTeamWorkflowGrants,
   setWorkflowGrants,
 } from './workflowGrants.js'

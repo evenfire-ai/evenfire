@@ -15,6 +15,8 @@ import {
 } from '../../oauth/callback.js'
 import { integrationNotConfigured, isSecretNotFound } from '../../oauth/integrationNotConfigured.js'
 import { deleteOAuthGrant, listUserGrantsForClient, oauthGrantExists } from '../../oauth/store.js'
+import { rootLogger } from '../../observability/logger.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import { buildPublicCallbackUrl } from '../external/oauthCallback.js'
 
@@ -40,6 +42,7 @@ function dbClient() {
 
 export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
   const router = Router()
+  const log = rootLogger.child({ module: 'admin-recipe-oauth' })
 
   const recipeReader: RecipeReader = {
     async read(name, namespace): Promise<RecipeWithOAuthClients | null> {
@@ -86,9 +89,11 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
   // POST /admin/recipes/:name/oauth/:oauthClientId/connect
   // Mints a `service` authorize URL the admin opens in a browser to connect a
   // third-party account FOR THE RECIPE (no end-user). Returns { authorizeUrl }.
+  // Changes nothing itself: the grant is stored by the callback, which checks the
+  // proof of this administrator again.
   router.post(
     `${BASE}/:name/oauth/:oauthClientId/connect`,
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('read', async (req: UiAuthedRequest, res) => {
       const { name, oauthClientId } = req.params
       if (!validParams(name, oauthClientId)) {
         res.status(400).json({ error: 'invalid_request' })
@@ -110,6 +115,7 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
           // a service grant is recipe-owned and stores no user_id.
           userId: adminUserId,
           grantKind: 'service',
+          adminProof: req.adminAuth?.proof,
           redirectUri,
         },
         { recipeReader, secretReader, stateSecret: config.oauthStateHmacSecret }
@@ -117,14 +123,15 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
 
       switch (result.kind) {
         case 'ok':
-          console.log(
-            JSON.stringify({
+          log.info(
+            {
               event: 'oauth_service_connect_initiated',
               recipeNamespace: RECIPE_CRD_NAMESPACE,
               recipeName: name,
               oauthClientId,
               adminUserId,
-            })
+            },
+            'connection of a recipe started'
           )
           res.status(200).json({ authorizeUrl: result.authorizeUrl })
           return
@@ -174,7 +181,7 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
   // side revocation is intentionally not attempted (spec §16).
   router.delete(
     `${BASE}/:name/oauth/:oauthClientId/grant`,
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('database', async (req: UiAuthedRequest, res) => {
       const { name, oauthClientId } = req.params
       if (!validParams(name, oauthClientId)) {
         res.status(400).json({ error: 'invalid_request' })
@@ -185,20 +192,23 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
         res.status(401).json({ error: 'Unauthorized' })
         return
       }
-      await deleteOAuthGrant(dbClient(), {
-        grantKind: 'service',
-        recipeNamespace: RECIPE_CRD_NAMESPACE,
-        recipeName: name,
-        oauthClientId,
-      })
-      console.log(
-        JSON.stringify({
+      await writeAsAdmin(req, db =>
+        deleteOAuthGrant(db ?? dbClient(), {
+          grantKind: 'service',
+          recipeNamespace: RECIPE_CRD_NAMESPACE,
+          recipeName: name,
+          oauthClientId,
+        })
+      )
+      log.info(
+        {
           event: 'oauth_service_grant_deleted',
           recipeNamespace: RECIPE_CRD_NAMESPACE,
           recipeName: name,
           oauthClientId,
           adminUserId,
-        })
+        },
+        'connection of a recipe deleted'
       )
       res.status(204).end()
     })
@@ -232,7 +242,7 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
   // Idempotent: 204 whether or not a row existed.
   router.delete(
     `${BASE}/:name/oauth/:oauthClientId/user-grants/:userId`,
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('database', async (req: UiAuthedRequest, res) => {
       const { name, oauthClientId, userId } = req.params
       if (!validParams(name, oauthClientId)) {
         res.status(400).json({ error: 'invalid_request' })
@@ -243,22 +253,25 @@ export function createAdminRecipeOauthRouter(gateway: K8sGateway): Router {
         res.status(401).json({ error: 'Unauthorized' })
         return
       }
-      await deleteOAuthGrant(dbClient(), {
-        grantKind: 'user',
-        recipeNamespace: RECIPE_CRD_NAMESPACE,
-        recipeName: name,
-        userId: String(userId),
-        oauthClientId,
-      })
-      console.log(
-        JSON.stringify({
+      await writeAsAdmin(req, db =>
+        deleteOAuthGrant(db ?? dbClient(), {
+          grantKind: 'user',
+          recipeNamespace: RECIPE_CRD_NAMESPACE,
+          recipeName: name,
+          userId: String(userId),
+          oauthClientId,
+        })
+      )
+      log.info(
+        {
           event: 'oauth_user_grant_force_revoked',
           recipeNamespace: RECIPE_CRD_NAMESPACE,
           recipeName: name,
           oauthClientId,
           targetUserId: userId,
           adminUserId,
-        })
+        },
+        'force-revoked user grant'
       )
       res.status(204).end()
     })

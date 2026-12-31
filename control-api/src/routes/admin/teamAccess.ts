@@ -11,6 +11,8 @@ import {
   setTeamAgents,
   setTeamContexts,
 } from '../../services/directory/index.js'
+import { actingAdmin } from '../../services/identity/adminActor.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
 import {
   loadAdminActiveContextIds,
   sendAdminAccessReconciliationError,
@@ -34,31 +36,39 @@ export function registerAdminTeamAccessRoutes(router: Router, gateway: K8sGatewa
     }
   })
 
-  router.put('/admin/teams/:teamId/contexts', async (req, res, next) => {
-    try {
-      const contextIds = Array.isArray(req.body?.contextIds) ? req.body.contextIds.map(String) : []
-      const [existing, activeContextIds] = await Promise.all([
-        getTeamContexts(req.params.teamId),
-        loadAdminActiveContextIds(gateway),
-      ])
-      const updated = await setTeamContexts(
-        req.params.teamId,
-        mergeActiveUpdateWithDeletedHistory(
+  router.put(
+    '/admin/teams/:teamId/contexts',
+    adminRoute('database', async (req, res) => {
+      try {
+        const { teamId } = req.params
+        const contextIds = Array.isArray(req.body?.contextIds)
+          ? req.body.contextIds.map(String)
+          : []
+        const [existing, activeContextIds] = await Promise.all([
+          getTeamContexts(teamId),
+          loadAdminActiveContextIds(gateway),
+        ])
+        const replacement = mergeActiveUpdateWithDeletedHistory(
           contextIds,
           activeContextIds,
           partitionAccessValues(existing.contextIds, activeContextIds).deleted
-        ),
-        (req as UiAuthedRequest).adminAuth!.sub
-      )
-      const partition = partitionAccessValues(updated.contextIds, activeContextIds)
-      res
-        .status(200)
-        .json({ ...updated, contextIds: partition.active, deletedContextIds: partition.deleted })
-    } catch (error) {
-      if (sendAdminAccessReconciliationError(res, error)) return
-      next(error)
-    }
-  })
+        )
+        const admin = actingAdmin((req as UiAuthedRequest).adminAuth!)
+        const updated = await writeAsAdmin(req, db =>
+          db
+            ? setTeamContexts(teamId, replacement, admin, db)
+            : setTeamContexts(teamId, replacement, admin)
+        )
+        const partition = partitionAccessValues(updated.contextIds, activeContextIds)
+        res
+          .status(200)
+          .json({ ...updated, contextIds: partition.active, deletedContextIds: partition.deleted })
+      } catch (error) {
+        if (sendAdminAccessReconciliationError(res, error)) return
+        throw error
+      }
+    })
+  )
 
   registerAdminAgentGrantRoutes(router, gateway, {
     path: '/admin/teams/:teamId/agents',

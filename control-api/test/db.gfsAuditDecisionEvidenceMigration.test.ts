@@ -6,7 +6,7 @@ describe('0073_gfs_audit_decision_evidence', () => {
     const source = readFileSync(new URL('../src/db.ts', import.meta.url), 'utf8')
     const previous = source.indexOf("version: '0072_gfs_reader_database_role'")
     const start = source.indexOf("version: '0073_gfs_audit_decision_evidence'")
-    const sql = source.slice(start, source.indexOf('\n  },\n]', start))
+    const sql = source.slice(start, source.indexOf('\n  },\n  {', start))
 
     expect(previous).toBeGreaterThan(-1)
     expect(start).toBeGreaterThan(previous)

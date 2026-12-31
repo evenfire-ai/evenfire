@@ -1,10 +1,12 @@
 import type { Request, Response, Router } from 'express'
 import { config } from '../../config.js'
-import { pool, withTransaction } from '../../db.js'
+import { pool } from '../../db.js'
+import { writeAsGfsCaller } from '../../gfs/callerWrite.js'
 import { auditMutation } from '../../gfs/grantAudit.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
 import {
   GfsGrantError,
   type GfsPermission,
@@ -53,13 +55,13 @@ export function registerGfsShareRoutes(router: Router): void {
     '/gfs/shares',
     requireAuthForControlUI,
     sharesRateLimit,
-    asyncHandler(handleShareWrite)
+    adminRoute('database', handleShareWrite)
   )
   router.delete(
     '/gfs/shares/:id',
     requireAuthForControlUI,
     sharesRateLimit,
-    asyncHandler(handleShareDelete)
+    adminRoute('database', handleShareDelete)
   )
 }
 
@@ -225,7 +227,7 @@ export async function handleShareWrite(req: Request, res: Response): Promise<voi
     const permissions = parsePermissions(body.permissions)
     const includeDescendants = Boolean(body.includeDescendants)
 
-    const result = await withTransaction(db =>
+    const result = await writeAsGfsCaller(req, db =>
       writeGfsShareBatchInTransaction(db, {
         req,
         caller,
@@ -258,7 +260,7 @@ export async function handleShareDelete(req: Request, res: Response): Promise<vo
       res.status(400).json({ error: 'share_invalid' })
       return
     }
-    const result = await withTransaction(async db => {
+    const result = await writeAsGfsCaller(req, async db => {
       const existing = await db.query(
         `SELECT drive, resource_id, subject_type, subject_id, permissions
            FROM gfs_shares WHERE id = $1::uuid

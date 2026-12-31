@@ -1,20 +1,33 @@
 import { type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { k8sSafeFailureMessage } from '../../http/k8sError.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import type { K8sGateway } from '../../k8s.js'
+import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
 import { slackEmailPermissionState } from '../../services/externalChannelIdentityService.js'
+import {
+  type EffectCheck,
+  adminRoute,
+  withEffectCheck,
+} from '../../services/identity/adminEffect.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
+import type { SecretSnapshot } from '../../services/secretRepository.js'
 import {
   type SlackAppPerChannelVerdict,
   checkSlackAppPerChannel,
   isSlackChannel,
 } from '../../services/slackSharedWorkspaceCheck.js'
+import type { SecretUpsertRequest } from '../../types.js'
 import { sendChannelNotFound } from './communicationChannelRefusals.js'
 import {
   ccCredentialsSecretName,
   communicationChannelCredentialsSecretRefError,
 } from './communicationChannelSpecHelpers.js'
+
+const log = rootLogger.child({ module: 'admin-channel-credentials' })
 
 const ALLOWED_CREDENTIAL_KEYS = new Set([
   'telegram-bot-token',
@@ -123,6 +136,45 @@ export function sendSlackAppCheckRefusal(
   return true
 }
 
+/**
+ * Removes the Secret that a request has created, when the administrator was refused
+ * before the channel could refer to it. Left behind it would block every later
+ * attempt. Nobody is checked for this, and the request answers with its refusal,
+ * whether the Secret could be removed or not.
+ */
+async function undoFirstCredentials(
+  gateway: K8sGateway,
+  { name, namespace, uid, resourceVersion }: SecretSnapshot,
+  admin: string | undefined
+): Promise<void> {
+  try {
+    await gateway.deleteSecret(name, namespace, { uid, resourceVersion })
+  } catch (err) {
+    if (err instanceof KubernetesWriteUnknownError) {
+      log.warn(
+        {
+          event: 'communication_channel_credentials_undo_unknown',
+          secretName: name,
+          namespace,
+          admin,
+        },
+        'nobody knows whether the Secret of refused channel credentials was removed'
+      )
+      return
+    }
+    log.error(
+      {
+        event: 'communication_channel_credentials_undo_failed',
+        secretName: name,
+        namespace,
+        admin,
+        reason: k8sSafeFailureMessage(err, 'no reason given'),
+      },
+      'the Secret of refused channel credentials could not be removed'
+    )
+  }
+}
+
 type CredentialsChannel = {
   spec?: Record<string, unknown> & { credentialsSecretRef?: { name?: string } }
 }
@@ -204,10 +256,12 @@ export function registerCommunicationChannelCredentialsRoutes(
     })
   )
 
+  // The point of no return is the one change of the stored Secret, or, for the first
+  // credentials of a channel, the ref to the Secret that this request has created.
   router.put(
     '/admin/communication-channels/:name/credentials',
     enforceNamespace(config.communicationChannelsNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
       const ns = config.communicationChannelsNamespace
       const name = req.params.name
       const validation = validateCommunicationChannelCredentials(req.body)
@@ -238,12 +292,17 @@ export function registerCommunicationChannelCredentialsRoutes(
         if (sendSlackAppCheckRefusal(res, ns, slackAppVerdict)) return
       }
       if (existingSecretName) {
-        await gateway.mergeSecret({
+        const rotated: SecretUpsertRequest = {
           name: existingSecretName,
           namespace: ns,
           type: 'Opaque',
           stringData: data,
-        })
+        }
+        await withEffectCheck(req, check =>
+          check
+            ? gateway.mergeSecret(rotated, undefined, undefined, check)
+            : gateway.mergeSecret(rotated)
+        )
         // Names-only response (mirrors routes/admin/secrets.ts, PR #223 policy):
         // respond with only the rotated key NAMES, never secret values. The write
         // result is not echoed — a merge-patch touches the whole Secret (including
@@ -261,23 +320,42 @@ export function registerCommunicationChannelCredentialsRoutes(
       }
 
       const secretName = ccCredentialsSecretName(name)
-      await gateway.createSecret({
+      const first: SecretUpsertRequest = {
         name: secretName,
         namespace: ns,
         type: 'Opaque',
         stringData: data,
-      })
+      }
+      const created = await withEffectCheck(req, check =>
+        check ? gateway.createSecret(first, undefined, check) : gateway.createSecret(first)
+      )
       // Only the ref changes, on the channel as it is stored now. The spec read
       // above can be older than another save, and writing it back would undo that
       // save: a channel restricted meanwhile would be open again.
+      //
+      // False as long as the last check has not passed: then no attempt has stored
+      // the ref. The check of an old account comes before the call, the one of a
+      // member account before each attempt inside of it.
+      let refMayBeStored = false
       try {
-        await gateway.mutateResource(
-          'communicationchannels',
-          name,
-          current => ({ spec: { ...current.spec, credentialsSecretRef: { name: secretName } } }),
-          ns
-        )
+        await withEffectCheck(req, ask => {
+          refMayBeStored = true
+          const noted = async () => {
+            refMayBeStored = false
+            await ask?.()
+            refMayBeStored = true
+          }
+          const check: [EffectCheck?] = ask ? [noted] : []
+          return gateway.mutateResource(
+            'communicationchannels',
+            name,
+            current => ({ spec: { ...current.spec, credentialsSecretRef: { name: secretName } } }),
+            ns,
+            ...check
+          )
+        })
       } catch (err) {
+        if (!refMayBeStored) await undoFirstCredentials(gateway, created, req.adminAuth?.sub)
         if (sendChannelNotFound(req, res, err)) return
         throw err
       }
@@ -297,7 +375,7 @@ export function registerCommunicationChannelCredentialsRoutes(
   router.delete(
     '/admin/communication-channels/:name/credentials/:key',
     enforceNamespace(config.communicationChannelsNamespace),
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const ns = config.communicationChannelsNamespace
       const name = req.params.name
       const key = String(req.params.key || '').trim()
@@ -318,11 +396,12 @@ export function registerCommunicationChannelCredentialsRoutes(
         sendForeignSecretRefError(res, secretRefError)
         return
       }
-      await gateway.removeSecretKey({
-        name: secretName,
-        namespace: ns,
-        key,
-      })
+      const removed = { name: secretName, namespace: ns, key }
+      await withEffectCheck(req, check =>
+        check
+          ? gateway.removeSecretKey(removed, undefined, check)
+          : gateway.removeSecretKey(removed)
+      )
       res.status(200).json({ name, secretName, namespace: ns, deletedKey: key })
     })
   )

@@ -9,7 +9,7 @@ import {
   createManagedInvitationForUser,
   deleteManagedMemberForUser,
   deleteManagedUserForUser,
-  externalManagedInvitationResponse,
+  invitationWithoutToken,
   listManageableTeamsForUser,
   listManagedMembersForUser,
   listManagedPendingInvitationsForUser,
@@ -120,7 +120,7 @@ export function createExternalMembersRouter(): Router {
       }
       return res
         .status(201)
-        .json(externalManagedInvitationResponse(result.invitation as Record<string, unknown>))
+        .json(invitationWithoutToken(result.invitation as Record<string, unknown>))
     } catch (error) {
       return next(error)
     }
@@ -207,6 +207,9 @@ export function createExternalMembersRouter(): Router {
       if ('error' in result) {
         if (result.error === 'forbidden_uncontrolled_teams') {
           return res.status(403).json({ error: 'forbidden_uncontrolled_teams' })
+        }
+        if (result.error === 'target_is_administrator') {
+          return res.status(403).json({ error: 'target_is_administrator' })
         }
         if (result.error === 'invalid_target') {
           return res.status(400).json({ error: 'invalid_target' })

@@ -27,7 +27,7 @@ const directoryMock = vi.hoisted(() => ({
   createManagedInvitationForUser: vi.fn(),
   deleteManagedMemberForUser: vi.fn(),
   deleteManagedUserForUser: vi.fn(),
-  externalManagedInvitationResponse: vi.fn((value: Record<string, unknown>) => value),
+  invitationWithoutToken: vi.fn((value: Record<string, unknown>) => value),
   listManageableTeamsForUser: vi.fn(),
   listManagedMembersForUser: vi.fn(),
   listManagedPendingInvitationsForUser: vi.fn(),

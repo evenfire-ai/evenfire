@@ -1,6 +1,7 @@
 import { config } from '../../config.js'
 import type { DbClient } from '../../db.js'
 import type { AdministrativeEventDetailV1, InfrastructureEventDetailV1 } from './contracts.js'
+import { administratorAudience, operatorIdentitySql } from './operatorIdentitySql.js'
 import { projectTraceSafeFields } from './traceSafeFieldProjection.js'
 
 function text(value: unknown): string | null {
@@ -14,6 +15,11 @@ export class GovernedEventDetailService {
   constructor(private readonly db: Pick<DbClient, 'query'>) {}
 
   async administrative(eventId: string): Promise<AdministrativeEventDetailV1 | null> {
+    const operator = operatorIdentitySql({
+      event: 'e',
+      operatorId: 'e.operator_resolved_id',
+      audience: '$3',
+    })
     const result = await this.db.query(
       `WITH event AS (
          SELECT e.*,
@@ -27,28 +33,17 @@ export class GovernedEventDetailService {
           WHERE e.event_id=$1::uuid
        )
        SELECT e.*,
+              ${operator.displayName} AS operator_display_name,
+              ${operator.kind} AS operator_principal_kind,
               CASE
-                WHEN ou.id IS NOT NULL AND oa.id IS NULL THEN COALESCE(op.display_name, ou.name, ou.email)
-                WHEN oa.id IS NOT NULL AND ou.id IS NULL THEN COALESCE(oa.username, oa.email)
-                ELSE NULL
-              END AS operator_display_name,
-              CASE
-                WHEN ou.id IS NOT NULL AND oa.id IS NULL THEN 'platform_user'
-                WHEN oa.id IS NOT NULL AND ou.id IS NULL THEN 'control_admin'
-                WHEN e.operator_sub IS NULL AND e.operator_resolved_id IS NULL THEN 'system'
-                ELSE 'unresolved'
-              END AS operator_principal_kind,
-              CASE
-                WHEN (ou.id IS NOT NULL) <> (oa.id IS NOT NULL) THEN e.operator_resolved_id::text
+                WHEN ${operator.isNamed} THEN e.operator_resolved_id::text
                 ELSE NULL
               END AS operator_principal_id,
               COALESCE(tp.display_name, tu.name, tu.email) AS target_display_name,
               COALESCE(ta.username, ta.email) AS target_control_admin_display_name,
               target_team.name AS target_team_display_name
          FROM event e
-    LEFT JOIN users ou ON ou.id=e.operator_resolved_id
-    LEFT JOIN profiles op ON op.user_id=ou.id
-    LEFT JOIN control_admin_users oa ON oa.id=e.operator_resolved_id
+         ${operator.joins}
     LEFT JOIN users tu ON tu.id=e.target_user_id LEFT JOIN profiles tp ON tp.user_id=tu.id
     LEFT JOIN control_admin_users ta ON ta.id = CASE
       WHEN e.target_identity_issuer = $2
@@ -62,7 +57,7 @@ export class GovernedEventDetailService {
       ELSE NULL
     END
         `,
-      [eventId, config.adminJwtIssuer]
+      [eventId, config.adminJwtIssuer, administratorAudience()]
     )
     const row = result.rows[0] as Record<string, unknown> | undefined
     if (!row) return null
@@ -89,17 +84,22 @@ export class GovernedEventDetailService {
         status:
           operatorPrincipalKind === 'system'
             ? 'system'
-            : operatorPrincipalKind === 'unresolved'
-              ? operatorSubject
-                ? 'legacy'
-                : 'unavailable'
-              : operatorUserId
-                ? 'verified'
-                : 'verified_late',
+            : operatorPrincipalKind === 'deployment_operator'
+              ? 'unavailable'
+              : operatorPrincipalKind === 'unresolved'
+                ? operatorSubject
+                  ? 'legacy'
+                  : 'unavailable'
+                : operatorUserId
+                  ? 'verified'
+                  : 'verified_late',
         principalKind: operatorPrincipalKind,
         principalId: operatorPrincipalId,
         subject: operatorSubject,
-        userId: operatorPrincipalKind === 'platform_user' ? operatorPrincipalId : null,
+        userId:
+          operatorPrincipalKind === 'platform_user' || operatorPrincipalKind === 'canonical_admin'
+            ? operatorPrincipalId
+            : null,
         displayName: operatorPrincipalId ? text(row.operator_display_name) : null,
         identityIssuer: text(row.identity_issuer),
       },

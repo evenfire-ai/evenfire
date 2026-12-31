@@ -81,17 +81,21 @@ describe('db.initDb', () => {
     // 0169_workflow_approval_link_code_limits,
     // 0170_workflow_approval_medium_directory_user_id,
     // 0172_external_channel_exclusions,
-    // 0173_external_channel_refused_messages and
-    // 0174_identity_migration_foundation use one each.
+    // 0173_external_channel_refused_messages,
+    // 0174_identity_migration_foundation, 0175_unified_identity_authority,
+    // 0189_unified_identity_codex_sign_in_states, 0190_oidc_admin_sign_in and
+    // 0191_trigger_grants_member_actor use one each.
     // 0171_external_channel_link_revalidation uses four: its schema, two
-    // constraint validations and its receipt.
+    // constraint validations and its receipt. Of the 13 versions from
+    // 0176_unified_identity_users to 0188_unified_identity_recipe_teams, five
+    // validate one constraint and use three, the others use one.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
-    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 39)
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 66)
     expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(
-      2 + PR1_MIGRATION_VERSIONS.length + 39
+      2 + PR1_MIGRATION_VERSIONS.length + 66
     )
     expect(sqls.filter(sql => /^ALTER TABLE \w+ VALIDATE CONSTRAINT \w+$/.test(sql))).toHaveLength(
-      10
+      15
     )
     expect(sqls[sqls.length - 2]).toBe('COMMIT')
     expect(sqls[sqls.length - 1]).toContain('SELECT pg_advisory_unlock')

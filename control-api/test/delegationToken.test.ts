@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken'
 import { createPublicKey } from 'node:crypto'
 import { config } from '../src/config.js'
 import {
+  adminProofOfDelegation,
   getControlApiPublicKeyPem,
   signWrcDelegationToken,
 } from '../src/utils/auth/delegationToken.js'
@@ -138,6 +139,41 @@ describe('utils/auth/delegationToken', () => {
       expect(decoded.runId).toBe('run-123')
       expect(decoded.artifactName).toBe('custom-sdk-result.json')
       expect(decoded.scopes).toEqual(['artifact_read'])
+    })
+  })
+
+  describe('adminProof', () => {
+    const adminProof = {
+      kind: 'canonical_admin' as const,
+      userId: '00000000-0000-4000-8000-000000000001',
+      generation: '1',
+      jti: 'fixture-session',
+      exp: 4_102_444_800,
+      iat: 1_767_225_600,
+    }
+    const input = {
+      adminUserId: adminProof.userId,
+      recipeName: 'report',
+      recipeNamespace: 'sandbox-recipes',
+      scope: 'admin:artifact_delete' as const,
+    }
+    // All that a token had before there were proofs, in the order of its fields.
+    const before = ['sub', 'recipeName', 'recipeNamespace', 'scopes', 'jti']
+    const standard = ['iat', 'exp', 'aud', 'iss']
+
+    it('is a claim of its own, and without it the token has the claims of before', () => {
+      const claimsOf = (token: string) => Object.keys(jwt.decode(token) as jwt.JwtPayload).sort()
+      expect(claimsOf(signWrcDelegationToken(input))).toEqual([...before, ...standard].sort())
+      expect(claimsOf(signWrcDelegationToken({ ...input, adminProof }))).toEqual(
+        ['adminProof', ...before, ...standard].sort()
+      )
+    })
+
+    it('is read back from the token', () => {
+      expect(adminProofOfDelegation(signWrcDelegationToken({ ...input, adminProof }))).toEqual(
+        adminProof
+      )
+      expect(adminProofOfDelegation(signWrcDelegationToken(input))).toBeNull()
     })
   })
 

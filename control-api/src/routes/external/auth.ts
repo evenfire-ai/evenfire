@@ -1,5 +1,4 @@
 import { type NextFunction, type Request, type Response, Router } from 'express'
-import { createHash } from 'node:crypto'
 import { pool } from '../../db.js'
 import { sendPublicApiError } from '../../http/publicApiError.js'
 import type { K8sGateway } from '../../k8s.js'
@@ -16,7 +15,7 @@ import {
   sendPasswordAdmissionError,
   validatePasswordLogin,
 } from '../../middleware/passwordLoginAdmission.js'
-import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
+import { passwordResetRateLimit } from '../../middleware/passwordResetRateLimit.js'
 import { type AuthClaims, RpcScope, TEAM_ROLES } from '../../profileTypes.js'
 import { getLiveTeamMembership } from '../../services/access/liveTeamAuthorization.js'
 import { resolveEffectiveUserAccessPolicy } from '../../services/access/userAccessRuntimePolicy.js'
@@ -42,6 +41,7 @@ import {
   getUserAgents,
   requestProfilePasswordReset,
 } from '../../services/directory/index.js'
+import { hasUnifiedAccounts, sameBindingKey } from '../../services/identity/accountBinding.js'
 import {
   SANDBOX_UI_RPC_HOST_REF,
   classifyRpcTokenDenial,
@@ -51,8 +51,6 @@ import {
 } from '../../utils/auth/rpcAuthToken.js'
 import { userHasUiBearingRecipeAccess } from '../../utils/auth/sandboxUiScope.js'
 import { externalLoginResponseBody } from './loginResponse.js'
-
-const PASSWORD_RESET_RATE_LIMIT_PER_MINUTE = 5
 
 /**
  * What an external client says about its session format: its version (header
@@ -220,22 +218,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
 
   router.post(
     '/external/auth/password-reset/request',
-    rateLimitMiddleware({
-      bucketType: 'profile_password_reset_request',
-      maxPerMinute: PASSWORD_RESET_RATE_LIMIT_PER_MINUTE,
-      getBucketKey: req => {
-        const email = String(req.body?.email || '')
-          .trim()
-          .toLowerCase()
-        // The email is client-supplied and unbounded before this limiter, so it
-        // enters the key as a fixed-size digest: an oversized value cannot grow
-        // the limiter's storage, and the same email still maps to one bucket.
-        return email
-          ? `profile_password_reset:${createHash('sha256').update(email).digest('hex')}`
-          : `profile_password_reset_ip:${req.ip}`
-      },
-      onBackendUnavailable: 'process-memory',
-    }),
+    passwordResetRateLimit(req => req.body?.email),
     async (req, res, next) => {
       try {
         const email = String(req.body?.email || '')
@@ -295,9 +278,14 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
           return res.status(400).json({ error: 'invalid payload' })
         }
         const authentication = req.externalSessionAuthentication!
+        // With unified accounts outer spaces are no part of an address, and `email` has none.
+        const unifiedAccounts = await runExternalSessionDatabaseOperation(() =>
+          hasUnifiedAccounts()
+        )
+        const { email: stored } = authentication.claims
         if (
           authentication.claims.userId !== userId ||
-          authentication.claims.email.toLowerCase() !== email
+          (unifiedAccounts ? stored.trim() : stored).toLowerCase() !== email
         ) {
           sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
           return
@@ -315,6 +303,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
             {
               policy: authentication.policy,
               onDatabaseFailure: externalSessionDatabaseFailure,
+              unifiedAccounts,
             }
           )
           if (exchange.status === 'invalid_session') {
@@ -337,7 +326,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
            FROM users u
            JOIN team_members tm ON tm.user_id = u.id
           WHERE u.id = $1
-            AND LOWER(u.email) = LOWER($2)
+            AND ${unifiedAccounts ? sameBindingKey('u.email', '$2') : 'LOWER(u.email) = LOWER($2)'}
             AND tm.team_id = $3
             AND tm.status = 'active'
             AND u.lifecycle_state = 'active'

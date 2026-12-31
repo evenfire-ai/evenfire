@@ -86,6 +86,10 @@ export function normalizeChannels(input: unknown): ChannelMapping {
   }
 }
 
+export type CreateTeamForMemberResult =
+  | { id: string; name: string }
+  | { error: 'team_creation_requires_administrator' }
+
 export type AdminDeleteTeamResult =
   | { ok: true; id: string }
   | { error: 'not_found' | 'team_not_empty' }

@@ -1,6 +1,7 @@
 import { config } from '../config.js'
 import {
   type DbClient,
+  type DbTransactionClient,
   assertCarrierTransactionAlive,
   boundCarrierTransactionIdleTimeout,
   pool,
@@ -12,12 +13,14 @@ import type {
   CommunicationChannelGrant,
 } from './communicationChannelAccessSave.js'
 import { grantAgentAdditively } from './directory/index.js'
+import type { ActingAdmin } from './identity/adminActor.js'
+import { writeInWaitingTransaction } from './identity/adminEffect.js'
 import { K8sNotFoundError } from './resourceService.js'
 
 /** A grant whose agent exists and whose listed subjects can receive it. */
 export type PreparedCommunicationChannelGrant = CommunicationChannelGrant & {
   contextRef: string | null
-  operatorSub: string
+  operatorSub: ActingAdmin
 }
 
 export type CommunicationChannelGrantPreparation =
@@ -70,7 +73,7 @@ async function readHostContextRef(
 export async function prepareCommunicationChannelGrant(params: {
   gateway: K8sGateway
   grant: CommunicationChannelGrant
-  operatorSub: string
+  operatorSub: ActingAdmin
 }): Promise<CommunicationChannelGrantPreparation> {
   const { gateway, grant, operatorSub } = params
   const host = await readHostContextRef(gateway, grant.agentName)
@@ -100,7 +103,7 @@ export async function prepareCommunicationChannelGrant(params: {
  * Writes a channel and, when the save grants, the grants with it. The grants
  * commit only after Kubernetes accepted the channel with every field, so nobody
  * is granted for a channel that was refused. A save without a grant opens no
- * transaction.
+ * transaction, and `write` checks its administrator itself.
  *
  * The two stores have no common commit. `undoWrite` takes the channel write
  * back when Kubernetes dropped a field, and also when the commit fails if
@@ -111,11 +114,17 @@ export async function writeCommunicationChannel(params: {
   grant: PreparedCommunicationChannelGrant | null
   /** `beforeKubernetesWrite` must run just before the write reaches Kubernetes. */
   write: (options?: { beforeKubernetesWrite: () => Promise<void> }) => Promise<unknown>
+  /**
+   * Checks the administrator inside of the transaction with the grants, as the last
+   * question before the write reaches Kubernetes.
+   */
+  check: (db: DbTransactionClient) => Promise<void>
   findDroppedField: (written: unknown) => string | null
+  /** Runs also for somebody who is no administrator any more. */
   undoWrite: (written: unknown) => Promise<void>
   undoOnFailedCommit: boolean
 }): Promise<{ channel: unknown; usersGranted: number }> {
-  const { grant, write, findDroppedField, undoWrite, undoOnFailedCommit } = params
+  const { grant, write, check, findDroppedField, undoWrite, undoOnFailedCommit } = params
   const accepted: { channel?: unknown } = {}
   const writeAndCheck = async (options?: Parameters<typeof write>[0]): Promise<unknown> => {
     const channel = await write(options)
@@ -131,9 +140,13 @@ export async function writeCommunicationChannel(params: {
       await boundCarrierTransactionIdleTimeout(db)
       // The operator who saves the channel is the operator of the events.
       const { usersGranted } = await grantAgentAdditively({ db, ...grant, detailRef: null })
-      const channel = await writeAndCheck({
-        beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
-      })
+      const channel = await writeInWaitingTransaction(
+        async () => {
+          await assertCarrierTransactionAlive(db)
+          await check(db)
+        },
+        beforeKubernetesWrite => writeAndCheck({ beforeKubernetesWrite })
+      )
       return { channel, usersGranted }
     })
   } catch (err) {

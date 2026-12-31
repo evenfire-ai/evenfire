@@ -15,6 +15,7 @@ import {
   updateBudgetSchema,
   withSpend,
 } from '../../services/budgets/index.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
 
 // `id` is a UUID column; a malformed id would otherwise reach Postgres and
 // raise 22P02 (→ 500). Treat a non-UUID id as a missing row (404).
@@ -78,14 +79,14 @@ export function createAdminBudgetsRouter(): Router {
 
   router.post(
     '/admin/budgets',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const parsed = createBudgetSchema.safeParse(req.body)
       if (!parsed.success) {
         sendZodError(res, parsed.error)
         return
       }
       try {
-        const budget = await createBudget(parsed.data)
+        const budget = await writeAsAdmin(req, db => createBudget(parsed.data, db))
         res.status(201).json(budget)
       } catch (error) {
         if (handleServiceError(res, error)) return
@@ -96,7 +97,7 @@ export function createAdminBudgetsRouter(): Router {
 
   router.put(
     '/admin/budgets/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -107,7 +108,7 @@ export function createAdminBudgetsRouter(): Router {
         return
       }
       try {
-        const budget = await updateBudget(req.params.id, parsed.data)
+        const budget = await writeAsAdmin(req, db => updateBudget(req.params.id, parsed.data, db))
         if (!budget) {
           res.status(404).json({ error: 'not_found' })
           return
@@ -123,7 +124,7 @@ export function createAdminBudgetsRouter(): Router {
   // Quick enabled toggle (§4.2 optional PATCH).
   router.patch(
     '/admin/budgets/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -133,7 +134,9 @@ export function createAdminBudgetsRouter(): Router {
         sendZodError(res, parsed.error)
         return
       }
-      const budget = await setBudgetEnabled(req.params.id, parsed.data.enabled)
+      const budget = await writeAsAdmin(req, db =>
+        setBudgetEnabled(req.params.id, parsed.data.enabled, db)
+      )
       if (!budget) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -144,12 +147,12 @@ export function createAdminBudgetsRouter(): Router {
 
   router.delete(
     '/admin/budgets/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
       }
-      const deleted = await deleteBudget(req.params.id)
+      const deleted = await writeAsAdmin(req, db => deleteBudget(req.params.id, db))
       if (!deleted) {
         res.status(404).json({ error: 'not_found' })
         return

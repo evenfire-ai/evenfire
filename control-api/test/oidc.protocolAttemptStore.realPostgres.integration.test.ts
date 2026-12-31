@@ -49,6 +49,7 @@ const CLAIM_CONCURRENCY = 12
 const ENCRYPTION_KEY = 'ab'.repeat(32)
 const BROWSER_BINDING = randomBytes(32).toString('base64url')
 const BINDING: OidcProtocolAttemptBinding = {
+  purpose: 'identity-proof-v1',
   registrationId: 'company-login',
   configurationGeneration: 'v1:generation-one',
   issuer: 'https://issuer.example.test',

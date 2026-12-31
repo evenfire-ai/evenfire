@@ -311,6 +311,7 @@ function watchSocketOf(req: Request, res: Response): WatchSocket {
     flushHeaders: () => res.flushHeaders(),
     write: chunk => res.write(chunk),
     end: () => res.end(),
+    destroy: () => res.destroy(),
     once: (event, listener) => res.once(event, listener),
     onGone: listener => {
       res.on('close', listener)

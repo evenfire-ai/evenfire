@@ -126,7 +126,15 @@ describe('deploy/scripts/provision-gfs-db.sh', () => {
        AND NOT has_column_privilege(:'role_name', 'users', column_name, 'SELECT')`
     )
     expect(script).toContain(
-      "column_name NOT IN ('id', 'lineage_id', 'generation', 'user_id', 'control_admin_id', 'state', 'source')"
+      "column_name NOT IN ('id', 'lineage_id', 'generation', 'user_id', 'control_admin_id', 'state', 'source', 'canonical_admin_user_id')"
+    )
+    expect(script).toContain(
+      `AND column_name = 'canonical_admin_user_id'
+       AND NOT has_column_privilege(:'role_name', 'gfs_desktop_operator_links', column_name, 'SELECT')`
+    )
+    expect(script).toContain(
+      `has_column_privilege(:'role_name', table_name::text, column_name, 'SELECT')
+           <> (column_name = 'mode')`
     )
     expect(script).toContain("column_name NOT IN ('team_id', 'user_id', 'status')")
     expect(script).toContain("'INSERT,UPDATE,REFERENCES'")

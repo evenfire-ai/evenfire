@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import type { AdministrativeEventSubmitterPrincipalV1 } from '../middleware/tracingSubmitterAuth.js'
 import { stableStringify } from '../utils/stableStringify.js'
+import { type ActingAdmin, adminActorText } from './identity/adminActor.js'
 import {
   type LlmProviderAttemptRow,
   isLinkedCodexInFlightWithoutUsage,
@@ -566,7 +567,7 @@ export interface UpsertGrantParams {
 
 export async function upsertGrant(
   params: UpsertGrantParams,
-  operatorSub: string,
+  operatorSub: ActingAdmin,
   // When the caller already runs inside a carrier transaction (the grant
   // write-gate, which holds the per-model advisory locks — R1-H3 fase 2), the
   // upsert MUST reuse that same transaction so the recipe lock is taken AFTER
@@ -583,7 +584,7 @@ export async function upsertGrant(
 
 async function upsertGrantInTransaction(
   params: UpsertGrantParams,
-  operatorSub: string,
+  operatorSub: ActingAdmin,
   db: DbTransactionClient
 ): Promise<PluginWorkloadSdkGrant> {
   {
@@ -683,7 +684,7 @@ async function upsertGrantInTransaction(
         JSON.stringify(params.modelPolicies ?? {}),
         JSON.stringify(params.promptTargets ?? []),
         params.defaultTargetRef ?? null,
-        operatorSub,
+        adminActorText(operatorSub),
       ]
     )
     const grant = mapGrantRow(result.rows[0] as Record<string, unknown>)
@@ -1210,9 +1211,10 @@ export async function deleteGrant(
   id: string,
   recipeNamespace: string,
   recipeName: string,
-  operatorSub: string
+  operatorSub: ActingAdmin,
+  tx?: DbTransactionClient
 ): Promise<boolean> {
-  return withTransaction(async db => {
+  const remove = async (db: DbTransactionClient) => {
     await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
       `plugin_workload_sdk:${recipeNamespace}/${recipeName}`,
     ])
@@ -1261,7 +1263,8 @@ export async function deleteGrant(
       capabilityFamily: grant.capabilityFamily,
     })
     return true
-  })
+  }
+  return tx ? remove(tx) : withTransaction(remove)
 }
 
 // ─── Recipients (clientNotifications picker) ─────────────────────────────

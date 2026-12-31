@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express'
+import { config } from '../../config.js'
 
 export const CONTROL_UI_ADMIN_SESSION_COOKIE = 'control_ui_admin_session'
 
@@ -38,6 +39,12 @@ export function setHttpOnlySessionCookie(
     path: '/',
     maxAge: maxAgeSeconds * 1000,
   })
+}
+
+/** Gives the browser the session of an administrator, for as long as its token is good. */
+export function setAdminSessionCookie(req: Request, res: Response, token: string): void {
+  const { adminJwtTtlSeconds } = config
+  setHttpOnlySessionCookie(req, res, CONTROL_UI_ADMIN_SESSION_COOKIE, token, adminJwtTtlSeconds)
 }
 
 export function clearHttpOnlySessionCookie(req: Request, res: Response, name: string): void {

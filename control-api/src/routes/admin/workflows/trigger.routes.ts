@@ -1,7 +1,7 @@
 import { type Request, type Response, Router } from 'express'
-import { asyncHandler } from '../../../http/asyncHandler.js'
 import type { K8sGateway } from '../../../k8s.js'
 import { rootLogger } from '../../../observability/logger.js'
+import { adminRoute } from '../../../services/identity/adminEffect.js'
 import type { TriggerBody } from '../../../services/workflows/types.js'
 import { getCallerDisplayId } from '../../../services/workflows/workflowCallerService.js'
 import { asRecord } from '../../../services/workflows/workflowRecipeAccessService.js'
@@ -22,7 +22,7 @@ export function createAdminWorkflowTriggerRoutes(gateway: K8sGateway): Router {
   router.post(
     `${BASE}/:ns/:name/trigger`,
     adminWorkflowTriggerRateLimit(),
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const caller = await requireAdminWorkflowCaller(req, res)
       if (!caller) return
 

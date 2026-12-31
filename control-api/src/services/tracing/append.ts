@@ -169,6 +169,7 @@ const SERVER_OWNED_INPUT_KEYS = new Set([
   'service_sub',
   'operator_sub',
   'operator_user_id',
+  'operator_identity_namespace',
   'identity_issuer',
   'actor_human_sub',
   'agent_sub',

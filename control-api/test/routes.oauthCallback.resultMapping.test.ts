@@ -15,7 +15,17 @@ const handler = vi.hoisted(() => ({ result: undefined as unknown }))
 
 vi.mock('../src/oauth/callback.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/oauth/callback.js')>()
-  return { ...actual, handleOAuthCallback: vi.fn(async () => handler.result) }
+  const { beforeEffectWithProof, writeWithProof } =
+    await import('../src/services/identity/adminEffect.js')
+  return {
+    ...actual,
+    // Like the real one, it checks who started before its call and with its write.
+    handleOAuthCallback: vi.fn(async () => {
+      await beforeEffectWithProof('member')
+      await writeWithProof('member', async () => {})
+      return handler.result
+    }),
+  }
 })
 
 const { createOAuthCallbackRouter } = await import('../src/routes/external/oauthCallback.js')

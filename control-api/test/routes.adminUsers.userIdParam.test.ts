@@ -37,6 +37,12 @@ const revocationSvc = vi.hoisted(() => ({
   listEndedIdentities: vi.fn(),
 }))
 
+const designationSvc = vi.hoisted(() => ({
+  demoteUser: vi.fn(),
+  promoteUser: vi.fn(),
+  retireUser: vi.fn(),
+}))
+const addressSvc = vi.hoisted(() => ({ changeEmail: vi.fn(), newAddressOf: vi.fn() }))
 const exclusionSvc = vi.hoisted(() => ({
   excludeMember: vi.fn(),
   listExclusions: vi.fn(),
@@ -50,6 +56,8 @@ vi.mock('../src/services/directory/index.js', () => ({
   DesktopUserRetirementError: serviceErrors.DesktopUserRetirementError,
 }))
 vi.mock('../src/services/externalChannelExclusionService.js', () => exclusionSvc)
+vi.mock('../src/services/identity/designation.js', () => designationSvc)
+vi.mock('../src/services/identity/accountEmail.js', () => addressSvc)
 vi.mock('../src/services/externalChannelIdentityRevocationService.js', () => revocationSvc)
 vi.mock('../src/services/workflowApprovalMediumIdentityService.js', () => ({
   disableVerifiedMediumAccount: mediumSvc.disableVerifiedMediumAccount,
@@ -277,6 +285,31 @@ const rows: Array<[string, Row]> = [
       },
     },
   ],
+  ...(['promote', 'demote'] as const).map((action): [string, Row] => [
+    `POST /admin/users/:userId/${action}`,
+    {
+      method: 'post',
+      path: id => `/admin/users/${id}/${action}`,
+      reached: () => designationSvc[`${action}User`],
+      // The administrator of this suite is an old account, which the handler refuses.
+      witness: (_id, response) => {
+        expect(response.status).toBe(409)
+        expect(response.body).toEqual({ error: 'unified_accounts_required' })
+      },
+    },
+  ]),
+  [
+    'POST /admin/users/:userId/email',
+    {
+      method: 'post',
+      path: id => `/admin/users/${id}/email`,
+      reached: () => addressSvc.changeEmail,
+      witness: (_id, response) => {
+        expect(response.status).toBe(409)
+        expect(response.body).toEqual({ error: 'unified_accounts_required' })
+      },
+    },
+  ],
   [
     'DELETE /admin/users/:userId',
     {
@@ -338,7 +371,7 @@ describe('routes/admin users: user id and team id format', () => {
           )
         : []
     )
-    expect(registered).toHaveLength(17)
+    expect(registered).toHaveLength(20)
     expect([...registered].sort()).toEqual(rows.map(([label]) => label).sort())
   })
 

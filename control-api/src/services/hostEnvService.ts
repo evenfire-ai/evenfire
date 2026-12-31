@@ -1,4 +1,5 @@
 import * as k8s from '@kubernetes/client-node'
+import type { EffectCheck } from './identity/adminEffect.js'
 
 /**
  * Per-Host operator-managed env var management.
@@ -139,19 +140,14 @@ export class HostEnvService {
    * List names + metadata of all per-Host env vars. Never returns values.
    */
   async list(hostRef: string): Promise<HostEnvEntry[]> {
-    const [cm, secret] = await Promise.all([
-      this.readCm(hostRef),
-      this.readSecret(hostRef),
-    ])
+    const [cm, secret] = await Promise.all([this.readCm(hostRef), this.readSecret(hostRef)])
     const entries: HostEnvEntry[] = []
     const cmTimestamp =
       cm?.metadata?.annotations?.['clerum.io/last-updated'] ||
       (cm?.metadata?.creationTimestamp ? String(cm.metadata.creationTimestamp) : undefined)
     const secretTimestamp =
       secret?.metadata?.annotations?.['clerum.io/last-updated'] ||
-      (secret?.metadata?.creationTimestamp
-        ? String(secret.metadata.creationTimestamp)
-        : undefined)
+      (secret?.metadata?.creationTimestamp ? String(secret.metadata.creationTimestamp) : undefined)
     for (const k of Object.keys(cm?.data ?? {})) {
       entries.push({ key: k, secret: false, updatedAt: cmTimestamp })
     }
@@ -169,8 +165,15 @@ export class HostEnvService {
    * Validates guardrails; rejects reserved/CLERUM_ names; enforces size
    * limits; refuses overlap between CM and Secret for the same Host.
    * Returns showOnce only for secrets created or updated by this call.
+   *
+   * `check` runs before each write. The ConfigMap stays written when it refuses
+   * the Secret after it.
    */
-  async putMany(hostRef: string, entries: HostEnvWriteEntry[]): Promise<HostEnvWriteResult> {
+  async putMany(
+    hostRef: string,
+    entries: HostEnvWriteEntry[],
+    check?: EffectCheck
+  ): Promise<HostEnvWriteResult> {
     if (!Array.isArray(entries) || entries.length === 0) {
       badRequest('Body must be a non-empty array of {key, value, secret}.')
     }
@@ -245,8 +248,8 @@ export class HostEnvService {
     // Persist. ConfigMap stores plaintext under .data. Secret stores values
     // under .stringData (K8s base64-encodes them server-side).
     const now = utcNow()
-    await this.upsertCm(hostRef, cmData, now)
-    await this.upsertSecret(hostRef, decodedSecret, now)
+    await this.upsertCm(hostRef, cmData, now, check)
+    await this.upsertSecret(hostRef, decodedSecret, now, check)
 
     const keys = await this.list(hostRef)
     return { keys, showOnce }
@@ -255,7 +258,7 @@ export class HostEnvService {
   /**
    * Remove a single key from whichever resource holds it. 404 if absent.
    */
-  async deleteKey(hostRef: string, key: string): Promise<void> {
+  async deleteKey(hostRef: string, key: string, check?: EffectCheck): Promise<void> {
     if (typeof key !== 'string' || !key) badRequest('key path param is required')
     const [cm, secret] = await Promise.all([this.readCm(hostRef), this.readSecret(hostRef)])
     const cmData: Record<string, string> = { ...(cm?.data ?? {}) }
@@ -264,7 +267,7 @@ export class HostEnvService {
     if (cmData[key] !== undefined) {
       delete cmData[key]
       removed = true
-      await this.upsertCm(hostRef, cmData, utcNow())
+      await this.upsertCm(hostRef, cmData, utcNow(), check)
     }
     if (secretData[key] !== undefined) {
       const decoded: Record<string, string> = {}
@@ -273,7 +276,7 @@ export class HostEnvService {
         decoded[k] = Buffer.from(v, 'base64').toString('utf-8')
       }
       removed = true
-      await this.upsertSecret(hostRef, decoded, utcNow())
+      await this.upsertSecret(hostRef, decoded, utcNow(), check)
     }
     if (!removed) {
       throw new HostEnvServiceError(404, `Key "${key}" not found on Host "${hostRef}"`)
@@ -309,7 +312,8 @@ export class HostEnvService {
   private async upsertCm(
     hostRef: string,
     data: Record<string, string>,
-    timestamp: string
+    timestamp: string,
+    check?: EffectCheck
   ): Promise<void> {
     const name = this.cmName(hostRef)
     const body: k8s.V1ConfigMap = {
@@ -324,6 +328,7 @@ export class HostEnvService {
       data,
     }
     try {
+      await check?.()
       await this.coreApi.createNamespacedConfigMap({ namespace: this.namespace, body })
       return
     } catch (err) {
@@ -334,13 +339,15 @@ export class HostEnvService {
       name,
     })
     body.metadata!.resourceVersion = existing.metadata?.resourceVersion
+    await check?.()
     await this.coreApi.replaceNamespacedConfigMap({ namespace: this.namespace, name, body })
   }
 
   private async upsertSecret(
     hostRef: string,
     decodedData: Record<string, string>,
-    timestamp: string
+    timestamp: string,
+    check?: EffectCheck
   ): Promise<void> {
     const name = this.secretName(hostRef)
     const body: k8s.V1Secret = {
@@ -356,6 +363,7 @@ export class HostEnvService {
       stringData: decodedData,
     }
     try {
+      await check?.()
       await this.coreApi.createNamespacedSecret({ namespace: this.namespace, body })
       return
     } catch (err) {
@@ -366,6 +374,7 @@ export class HostEnvService {
       name,
     })
     body.metadata!.resourceVersion = existing.metadata?.resourceVersion
+    await check?.()
     await this.coreApi.replaceNamespacedSecret({ namespace: this.namespace, name, body })
   }
 }

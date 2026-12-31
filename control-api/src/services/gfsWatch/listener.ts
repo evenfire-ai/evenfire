@@ -48,10 +48,10 @@ export const LISTENER_CLIENT_OPTIONS = Object.freeze({
 } satisfies ClientConfig)
 
 const PING_EVERY_MS = 10_000
-const ECHO_CHECK_EVERY_MS = 5_000
+export const ECHO_CHECK_EVERY_MS = 5_000
 // Last echo at t0 and a check that sees > 20 s at the latest at t0 + 25 s:
 // a half-open LISTEN is detected within 30 s whatever the cause.
-const ECHO_LOST_AFTER_MS = 20_000
+export const ECHO_LOST_AFTER_MS = 20_000
 const CONNECT_DEADLINE_MS = 10_000
 const RECONNECT_BASE_MS = 1_000
 const RECONNECT_CAP_MS = 8_000

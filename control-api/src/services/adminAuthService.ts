@@ -1,6 +1,7 @@
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
+import { revokeControlAdminInvitations } from './controlAdminInvitationRevocation.js'
 import {
   INVITATION_TTL_HOURS,
   type InvitationTeamAssignment,
@@ -9,8 +10,22 @@ import {
 } from './directory/invitationStore.js'
 import { lockMemberAccessWriters } from './directory/memberAccessEnd.js'
 import { REPLACED_ADMIN_BUSY, removalError, removalLocks } from './directory/memberRemovalBusy.js'
-import { retireDesktopUserInTransaction } from './directory/users.js'
+import {
+  type RetireDesktopUserResult,
+  logRetirement,
+  retireDesktopUserInTransaction,
+} from './directory/users.js'
 import { gfsDesktopOperatorLinkService } from './gfsDesktopOperatorLinkService.js'
+import {
+  type ActingAdmin,
+  type LegacyAdminId,
+  actingAdmin,
+  actingAdminId,
+  canonicalAdmin,
+} from './identity/adminActor.js'
+import { markAdminEffect } from './identity/adminEffectMark.js'
+import { type CanonicalAdminProof, withProtectedAdmin } from './identity/adminProof.js'
+import { busyAfterLockWait, lockPrincipals } from './identity/principalLocks.js'
 import { currentAdministrativeRequestContext } from './tracing/adminOperationContext.js'
 import { AdministrativeEventService } from './tracing/administrativeEvents.js'
 import { CONTROL_API_LOCAL_ADMINISTRATIVE_PRINCIPAL_V1 } from './tracing/controlApiLocalAdministrativeBindingResolver.js'
@@ -298,13 +313,39 @@ export async function registerAdminSuccessfulLogin(userId: string): Promise<void
   )
 }
 
-export async function revokeAdminTokenJti(jti: string, expUnix: number): Promise<void> {
-  await pool.query(
+export async function revokeAdminTokenJti(
+  jti: string,
+  expUnix: number,
+  db: Pick<DbClient, 'query'> = pool
+): Promise<void> {
+  await db.query(
     `INSERT INTO control_admin_revoked_tokens(jti, expires_at)
      VALUES($1, to_timestamp($2))
      ON CONFLICT (jti) DO NOTHING`,
     [jti, expUnix]
   )
+}
+
+/**
+ * Signs out an administrator who is a member account. They are locked first:
+ * this waits for the writes that they have begun, and a write that comes later
+ * waits in turn and then finds the token revoked. Whether they still are an
+ * administrator does not matter: the token has to end either way. So the locks are
+ * the whole check of this write.
+ */
+export async function revokeCanonicalAdminToken({
+  userId,
+  jti,
+  exp,
+}: CanonicalAdminProof): Promise<void> {
+  await withTransaction(async db => {
+    await lockPrincipals(db, { population: false, userIds: [userId] })
+    markAdminEffect('database')
+    await revokeAdminTokenJti(jti, exp, db)
+  }).catch(error => {
+    // The insert waits too when another transaction has recorded the same token.
+    throw busyAfterLockWait(error)
+  })
 }
 
 export async function isAdminTokenRevoked(jti: string): Promise<boolean> {
@@ -392,6 +433,18 @@ export async function setupInitialAdminCredentials(
   )
   if ((result.rowCount ?? 0) === 0) return null
   return mapAdminRow(result.rows[0] as never)
+}
+
+/** Whether setupInitialAdminCredentials would still accept a first administrator. */
+export async function isInitialAdminSetupPending(bootstrapUsername: string): Promise<boolean> {
+  const result = await pool.query(
+    `SELECT username = $1 AND last_login_at IS NULL AS pending
+       FROM control_admin_users
+      WHERE status = 'active'
+      LIMIT 2`,
+    [bootstrapUsername]
+  )
+  return result.rows.length === 1 && (result.rows[0] as { pending: boolean }).pending
 }
 
 export async function updateAdminUsername(
@@ -572,16 +625,21 @@ export async function completeControlAdminPasswordResetRequest(input: {
   })
 }
 
+/**
+ * A member account that administers acts with its proof. It is locked before the
+ * old account and its link: the revoked link refers to it, and whoever retires a
+ * person locks that person first and then the link. The Desktop user of the link
+ * needs no lock, because nothing here writes or refers to that row anew.
+ */
 export async function deleteControlAdmin(
-  actorAdminId: string,
+  admin: LegacyAdminId | CanonicalAdminProof,
   adminId: string
 ): Promise<{ deleted: true } | { error: 'not_found' }> {
-  return withTransaction(db =>
-    retireControlAdminInTransaction(db, {
-      actorAdminId,
-      adminId,
-      reason: 'control_admin_retired',
-    })
+  const retire = (db: DbClient, actorAdminId: ActingAdmin) =>
+    retireControlAdminInTransaction(db, { actorAdminId, adminId, reason: 'control_admin_retired' })
+  if (typeof admin === 'string') return withTransaction(db => retire(db, admin))
+  return withProtectedAdmin(admin, { population: false, userIds: [] }, db =>
+    retire(db, actingAdmin({ sub: admin.userId, proof: admin }))
   )
 }
 
@@ -590,12 +648,18 @@ export async function deleteControlAdmin(
  * link retired, status disabled, sessions invalidated (session_version + 1),
  * deletion audit and governed administrative event appended. A target that is
  * missing or not active is a stable not_found.
+ *
+ * `actorAdminId` can be a member account. The link and the events then name it as
+ * one, and nothing takes it for the old account that may have the same id. The
+ * transaction then has to begin with assertProtectedAdmin.
  */
 export async function retireControlAdminInTransaction(
   db: DbClient,
-  input: { actorAdminId: string; adminId: string; reason: string; sourceStatusRef?: string }
+  input: { actorAdminId: ActingAdmin; adminId: string; reason: string; sourceStatusRef?: string }
 ): Promise<{ deleted: true } | { error: 'not_found' }> {
-  const { actorAdminId, adminId } = input
+  const { adminId } = input
+  const actorAdminId = actingAdminId(input.actorAdminId)
+  const canonicalActor = canonicalAdmin(input.actorAdminId) !== null
   const actorResult = await db.query(
     `SELECT id, username, email
          FROM control_admin_users
@@ -622,7 +686,9 @@ export async function retireControlAdminInTransaction(
   await gfsDesktopOperatorLinkService.retireParentInTransaction(db, {
     kind: 'control_admin',
     parentId: adminId,
-    actor: { kind: 'control_admin', controlAdminId: actorAdminId },
+    actor: canonicalActor
+      ? { kind: 'canonical_admin', userId: actorAdminId }
+      : { kind: 'control_admin', controlAdminId: actorAdminId },
     reason: input.reason,
   })
   const deletedResult = await db.query(
@@ -638,9 +704,12 @@ export async function retireControlAdminInTransaction(
 
   await revokeControlAdminInvitations(db, { invitedByAdminId: adminId })
 
-  const actor = actorResult.rows[0] as
-    | { id: string; username: string; email: string | null }
-    | undefined
+  const requestContext = currentAdministrativeRequestContext()
+  // An old account with the id of a member account is somebody else, so its
+  // name must not be recorded for the member.
+  const actor = canonicalActor
+    ? undefined
+    : (actorResult.rows[0] as { id: string; username: string; email: string | null } | undefined)
   const deleted = deletedResult.rows[0] as {
     id: string
     username: string
@@ -670,7 +739,6 @@ export async function retireControlAdminInTransaction(
 
   const audit = auditResult.rows[0] as { id: string } | undefined
   if (!audit?.id) throw new Error('control admin deletion audit insert did not return an id')
-  const requestContext = currentAdministrativeRequestContext()
   await administrativeEvents.appendInTransaction(
     db,
     CONTROL_API_LOCAL_ADMINISTRATIVE_PRINCIPAL_V1,
@@ -679,6 +747,7 @@ export async function retireControlAdminInTransaction(
       outcome: 'committed',
       operatorSub: actor?.id ?? actorAdminId,
       operatorUserId: actor?.id ?? actorAdminId,
+      ...(canonicalActor ? { operatorIdentityNamespace: 'canonical_admin' as const } : {}),
       operationId: audit.id,
       relatedRunId: null,
       requestId:
@@ -979,33 +1048,6 @@ export async function revokeControlAdminInvitation(invitationId: string): Promis
   await revokeControlAdminInvitations(pool, { invitationId })
 }
 
-async function revokeControlAdminInvitations(
-  db: DbClient,
-  selector: { invitationId: string } | { invitedByAdminId: string }
-): Promise<void> {
-  // The admin invitation and its paired silent Desktop invitation share the
-  // email and are revoked in one statement, so no paired Desktop access remains.
-  const predicate =
-    'invitedByAdminId' in selector ? 'invited_by_admin_id = $1::uuid' : 'id = $1::uuid'
-  const id = 'invitedByAdminId' in selector ? selector.invitedByAdminId : selector.invitationId
-
-  await db.query(
-    `WITH revoked AS (
-       UPDATE control_admin_invitations
-          SET status = 'revoked'
-        WHERE ${predicate}
-          AND status IN ('pending', 'opened')
-        RETURNING email
-     )
-     UPDATE invitations
-        SET status = 'revoked'
-      WHERE purpose = 'admin_desktop_access'
-        AND status = 'pending'
-        AND lower(email) IN (SELECT lower(email) FROM revoked)`,
-    [id]
-  )
-}
-
 export async function getPendingControlAdminInvitation(
   db: DbClient,
   invitationId: string,
@@ -1015,6 +1057,7 @@ export async function getPendingControlAdminInvitation(
     `SELECT ${INVITATION_COLUMNS}
        FROM control_admin_invitations
       WHERE id = $1
+        AND regime = 'legacy'
         AND lower(email) = lower($2)
         AND (
           status = 'pending'
@@ -1073,7 +1116,9 @@ export async function completeControlAdminInvitation(input: {
   const email = normalizeEmail(input.email)
   const username = input.username.trim()
   let replacesInviter = false
-  return withTransaction(async db => {
+  // The Desktop account of an inviter who hands over. Logged after the commit.
+  const retired: RetireDesktopUserResult[] = []
+  const completed = await withTransaction(async db => {
     const invitation = await getPendingControlAdminInvitation(db, input.invitationId, email)
     if (!invitation) return { error: 'not_found' as const }
     replacesInviter = invitation.replaceInviter
@@ -1149,6 +1194,7 @@ export async function completeControlAdminInvitation(input: {
         invitationId: invitation.id,
         inviterAdminId: invitation.invitedByAdminId,
         newAdmin: admin,
+        retired,
       })
       if (refusal) throw new ReplaceInviterRefused(refusal)
     }
@@ -1159,6 +1205,12 @@ export async function completeControlAdminInvitation(input: {
     if (error instanceof ReplaceInviterRefused) return { error: error.reason }
     throw replacesInviter ? removalError(error, REPLACED_ADMIN_BUSY) : error
   })
+  if (!('error' in completed)) {
+    for (const retirement of retired) {
+      logRetirement({ kind: 'control_admin', controlAdminId: completed.id }, retirement)
+    }
+  }
+  return completed
 }
 
 export type ReplaceInviterRefusal = 'replace_inviter_receiver_missing'
@@ -1236,7 +1288,13 @@ async function findInviterDesktopUser(
  */
 async function replaceInviterInTransaction(
   db: DbClient,
-  input: { invitationId: string; inviterAdminId: string; newAdmin: AdminUserRecord }
+  input: {
+    invitationId: string
+    inviterAdminId: string
+    newAdmin: AdminUserRecord
+    /** Gets the retirement of the inviter's Desktop account. */
+    retired: RetireDesktopUserResult[]
+  }
 ): Promise<ReplaceInviterRefusal | null> {
   const locks = removalLocks(db)
   const inviterResult = await locks.query(
@@ -1395,7 +1453,7 @@ async function replaceInviterInTransaction(
     // (2) Retire, never hard-delete, the inviter's desktop identity.
     // retireDesktopUser disables approval medium accounts on the tombstone
     // path as well as the hard-delete path.
-    await retireDesktopUserInTransaction(db, {
+    const retirement = await retireDesktopUserInTransaction(db, {
       actor: { kind: 'control_admin', controlAdminId: input.newAdmin.id },
       userId: inviterDesktopUserId,
       reason: CONTROL_ADMIN_REPLACED_REASON,
@@ -1403,11 +1461,13 @@ async function replaceInviterInTransaction(
       requestId: null,
       retainWithoutLinkHistory: true,
     })
+    input.retired.push(retirement)
   }
 
   // (3) Retire the inviter exactly as deleteControlAdmin does.
   const retired = await retireControlAdminInTransaction(db, {
-    actorAdminId: input.newAdmin.id,
+    // The hand-over has just created this old account.
+    actorAdminId: input.newAdmin.id as LegacyAdminId,
     adminId: inviter.id,
     reason: CONTROL_ADMIN_REPLACED_REASON,
     sourceStatusRef: `control_admin_invitation:${input.invitationId}`,

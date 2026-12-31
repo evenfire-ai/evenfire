@@ -1295,7 +1295,7 @@ describe('SecretService — platform annotations (clerum.io/) blocked by default
         'clerum.io/trust-level',
         'clerum.io/registry-operation-id',
       ],
-      registryPullSecret: ['clerum.io/pull-key-fingerprint'],
+      registryPullSecret: ['clerum.io/pull-key-fingerprint', 'clerum.io/pull-key-deployment-id'],
     }
 
     it('grants exactly the reviewed keys, and no capability grants any other', () => {

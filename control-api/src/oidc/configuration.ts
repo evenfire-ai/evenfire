@@ -185,6 +185,29 @@ function validatePublicHttpsUrl(raw: string, field: string, requirePath: boolean
   return url
 }
 
+/**
+ * Where the provider returns an administrator to: `/api/oidc/callback` on the
+ * origin that the operator configured for Control UI. Null when that is no public
+ * https origin, by the rules for the callback of members, or when both callbacks
+ * would be the same address.
+ */
+export function controlUiOidcCallback(
+  controlUiBaseUrl: string,
+  { redirectUri }: Pick<OidcProviderConfiguration, 'redirectUri'>
+): string | null {
+  let base: URL
+  try {
+    base = validatePublicHttpsUrl(controlUiBaseUrl, 'CONTROL_API_CONTROL_UI_BASE_URL', false)
+  } catch {
+    // An address on a private network is a normal value of this setting. It only
+    // means that this way to sign in is not offered.
+    return null
+  }
+  if (base.pathname !== '/') return null
+  const callback = `${base.origin}/api/oidc/callback`
+  return callback === new URL(redirectUri).href ? null : callback
+}
+
 function safeDisplayLabel(value: string): boolean {
   return value === value.trim() && !/[\u0000-\u001f\u007f]/.test(value)
 }

@@ -6,17 +6,21 @@ import {
   signGfsToken,
 } from '../auth/gfsToken.js'
 import { config } from '../config.js'
-import { withTransaction } from '../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import type { ExternalSessionAuthentication } from '../services/auth/externalSessionAuthentication.js'
 import {
   externalSessionDatabaseFailure,
   isExternalSessionBackendUnavailableError,
 } from '../services/auth/sessionDatabaseFailure.js'
 import {
+  type GfsActiveMemberLink,
   type GfsDesktopOperatorLink,
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../services/gfsDesktopOperatorLinkService.js'
+import type { AuthorityState } from '../services/identity/authorityMode.js'
+import { currentAuthority } from '../services/identity/currentAuthority.js'
+import { lockPrincipals } from '../services/identity/principalLocks.js'
 
 export type ExternalGfsUserAuthority = {
   kind: 'user-session'
@@ -25,18 +29,33 @@ export type ExternalGfsUserAuthority = {
   authGeneration?: number
 }
 
-export type ExternalGfsLinkedAdminAuthority = {
+type LinkedAdminAuthority = {
   kind: 'linked-admin'
   desktopUserId: string
+  /** The administrator at the other end of the link: a member account with a regime. */
   controlAdminId: string
   tokenSubject: string
   authoritySource: 'linked-admin'
-  authGeneration?: number
   linkLineageId: string
   linkGeneration: number
   desktopUserGeneration: number
+}
+
+/** Linked to an old administrator account. Counts while those administer. */
+export type ExternalGfsOldAccountLink = LinkedAdminAuthority & {
+  regime?: undefined
+  authGeneration?: number
   controlAdminGeneration: number
 }
+
+/** Linked to a member account that administers. */
+export type ExternalGfsMemberLink = LinkedAdminAuthority & {
+  regime: 'canonical_admin'
+  /** users.admin_authority_generation of the administrator. */
+  adminGeneration: string
+}
+
+export type ExternalGfsLinkedAdminAuthority = ExternalGfsOldAccountLink | ExternalGfsMemberLink
 
 export type ExternalGfsAuthority = ExternalGfsUserAuthority | ExternalGfsLinkedAdminAuthority
 
@@ -91,8 +110,8 @@ export async function signCurrentExternalGfsUserToken(
     return null
   }
 
-  try {
-    return await withTransaction(
+  return unavailableWithoutDatabase(() =>
+    withTransaction(
       async transaction => {
         // One unlocked statement per mint (M-30). V1 reads the token's
         // revocation and V2 the authenticated session row in the same snapshot
@@ -182,6 +201,125 @@ export async function signCurrentExternalGfsUserToken(
       undefined,
       { onDatabaseFailure: externalSessionDatabaseFailure }
     )
+  )
+}
+
+/**
+ * Whether a link still gives the rights of its administrator: they are one, the
+ * Desktop user is the same as before, and the link between them is active. One
+ * statement reads all of it. currentAuthority also compares the record with the
+ * release floor, which the statement cannot do.
+ */
+export async function memberLinkIsCurrent(
+  db: Pick<DbClient, 'query'>,
+  link: ExternalGfsMemberLink
+): Promise<boolean> {
+  if ((await currentAuthority(db)).mode !== 'canonical') return false
+  const { rows } = await db.query(
+    `SELECT 1
+       FROM identity_authority authority
+       JOIN gfs_desktop_operator_links links
+         ON links.user_id = $1::uuid AND links.canonical_admin_user_id = $2::uuid
+       JOIN users administrator ON administrator.id = links.canonical_admin_user_id
+       JOIN users desktop ON desktop.id = links.user_id
+      WHERE authority.mode = 'canonical'
+        AND links.state = 'active'
+        AND links.source = 'initial_setup'
+        AND links.lineage_id = $3::uuid
+        AND links.generation = $4
+        AND administrator.lifecycle_state = 'active'
+        AND administrator.is_administrator
+        AND administrator.admin_authority_generation::text = $5
+        AND desktop.lifecycle_state = 'active'
+        AND desktop.lifecycle_version = $6`,
+    [
+      link.desktopUserId,
+      link.controlAdminId,
+      link.linkLineageId,
+      link.linkGeneration,
+      link.adminGeneration,
+      link.desktopUserGeneration,
+    ]
+  )
+  return rows.length === 1
+}
+
+/** memberLinkIsCurrent where an exception has to stop what follows. */
+export async function assertMemberLinkCurrent(
+  db: Pick<DbClient, 'query'>,
+  link: ExternalGfsMemberLink
+): Promise<void> {
+  if (!(await memberLinkIsCurrent(db, link))) {
+    throw new ExternalGfsAuthorityError(503, 'gfs_authority_unavailable')
+  }
+}
+
+/**
+ * Keeps a link current until the transaction ends, as assertProtectedAdmin does
+ * for a session. It has to be the first call of the transaction, for the same
+ * reasons. A demotion, a retirement and a change of the link are then committed
+ * or undone, and any other waits. Only after that the link is compared.
+ */
+export async function assertMemberLinkHeld(
+  db: DbTransactionClient,
+  link: ExternalGfsMemberLink
+): Promise<void> {
+  await lockPrincipals(db, { population: false, userIds: [] }, link.controlAdminId)
+  // Users before everything else, which is the order of lockPrincipals. The
+  // Desktop user is no administrator here, so their row is enough.
+  await db.query(`SELECT 1 FROM users WHERE id = $1::uuid FOR SHARE`, [link.desktopUserId])
+  await db.query(
+    `SELECT 1 FROM gfs_desktop_operator_links
+      WHERE lineage_id = $1::uuid AND generation = $2
+        FOR SHARE`,
+    [link.linkLineageId, link.linkGeneration]
+  )
+  await assertMemberLinkCurrent(db, link)
+}
+
+/**
+ * Sign the token with which a linked Desktop user acts as administrator, or null
+ * when the link is not current. A link to a member account is compared in the
+ * transaction that signs, and the token leaves it only after the commit. For an
+ * old account gfsc compares the generations, as it does for both.
+ */
+export async function signLinkedAdminGfsToken(
+  link: ExternalGfsLinkedAdminAuthority,
+  input: { drive: string; scopes: readonly GfsScope[] }
+): Promise<{ token: string; expiresInSeconds: number } | null> {
+  const sign = () =>
+    signGfsToken({
+      subject: link.tokenSubject,
+      ...input,
+      ...(link.regime
+        ? { adminGeneration: link.adminGeneration }
+        : link.authGeneration === undefined
+          ? {}
+          : { authGeneration: link.authGeneration }),
+      principalType: 'control-admin',
+      brokeredAuthority: {
+        desktopUserId: link.desktopUserId,
+        controlAdminId: link.controlAdminId,
+        authoritySource: link.authoritySource,
+        linkLineageId: link.linkLineageId,
+        linkGeneration: link.linkGeneration,
+        desktopUserGeneration: link.desktopUserGeneration,
+      },
+    })
+  if (!link.regime) return sign()
+  return unavailableWithoutDatabase(() =>
+    withTransaction(
+      async db => ((await memberLinkIsCurrent(db, link)) ? sign() : null),
+      undefined,
+      { onDatabaseFailure: externalSessionDatabaseFailure }
+    )
+  )
+}
+
+/** A database that cannot be reached is a 503 for the external routes. */
+async function unavailableWithoutDatabase<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work()
   } catch (error) {
     if (isExternalSessionBackendUnavailableError(error)) {
       throw new ExternalGfsAuthorityError(503, 'gfs_authority_unavailable', { cause: error })
@@ -210,9 +348,16 @@ export class ExternalGfsAuthorityError extends Error {
 
 type AuthorityDependencies = {
   linkingEnabled: boolean
+  /** The link to an old account, asked for while those administer. */
   resolveActiveLink(desktopUserId: string): Promise<GfsDesktopOperatorLink | null>
+  /**
+   * The link to a member account, asked for once those administer. Left out only by
+   * isolated tests: the Desktop user is then an ordinary one.
+   */
+  resolveActiveMemberLink?(desktopUserId: string): Promise<GfsActiveMemberLink | null>
   /** Optional only for isolated tests; production always supplies this guard. */
   isDesktopUserActive?(desktopUserId: string): Promise<boolean>
+  currentAuthority?(): Promise<AuthorityState>
 }
 
 // The production singleton always implements the lifecycle guard. The runtime
@@ -257,6 +402,40 @@ export async function assertExternalGfsUserActive(desktopUserId: string): Promis
   await assertDesktopUserActive(desktopUserId)
 }
 
+/** What answers for an authority that could not be read. */
+async function readable<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read()
+  } catch (error) {
+    throw new ExternalGfsAuthorityError(503, 'gfs_authority_unavailable', { cause: error })
+  }
+}
+
+/**
+ * Whether a link that was resolved before still counts. One to an old account does
+ * while those administer the deployment. One to a member account does while it is
+ * current, see memberLinkIsCurrent. While nobody can say who administers, none does.
+ */
+export async function operatorLinkInEffect(
+  link: ExternalGfsLinkedAdminAuthority
+): Promise<boolean> {
+  return readable(async () =>
+    link.regime ? memberLinkIsCurrent(pool, link) : (await currentAuthority()).mode === 'legacy'
+  )
+}
+
+/** A link that is there and cannot be used is a 403, and one that cannot be read a 503. */
+async function resolvedLink<T>(resolve: () => Promise<T>): Promise<T> {
+  try {
+    return await resolve()
+  } catch (error) {
+    if (error instanceof GfsDesktopOperatorLinkError && error.code !== 'resolution_failed') {
+      throw new ExternalGfsAuthorityError(403, 'gfs_operator_link_invalid', { cause: error })
+    }
+    throw new ExternalGfsAuthorityError(503, 'gfs_authority_unavailable', { cause: error })
+  }
+}
+
 /**
  * Resolve the effective GFS authority for one authenticated Desktop user.
  *
@@ -264,27 +443,32 @@ export async function assertExternalGfsUserActive(desktopUserId: string): Promis
  * user-session authority. The flag is otherwise checked before the persisted
  * link is read. An absent row means an ordinary user session, while any
  * malformed, conflicting, missing-admin, or inactive-admin row fails closed.
+ * The record of the deployment says which administrators a link may name: old
+ * accounts or member accounts. While it cannot be verified, or for a link of the
+ * other kind, the user keeps ordinary access.
  */
 export async function resolveExternalGfsAuthority(
   desktopUserId: string,
   dependencies: AuthorityDependencies = {
     linkingEnabled: config.desktopGfsOperatorLinkingEnabled === true,
     resolveActiveLink: id => gfsDesktopOperatorLinkService.resolveActiveLink(id),
+    resolveActiveMemberLink: id => gfsDesktopOperatorLinkService.resolveActiveMemberLink(id),
     isDesktopUserActive: defaultDesktopUserLifecycleGuard,
   }
 ): Promise<ExternalGfsAuthority> {
   await assertDesktopUserActive(desktopUserId, dependencies.isDesktopUserActive)
   if (dependencies.linkingEnabled !== true) return userAuthority(desktopUserId)
 
-  let link: GfsDesktopOperatorLink | null
-  try {
-    link = await dependencies.resolveActiveLink(desktopUserId)
-  } catch (error) {
-    if (error instanceof GfsDesktopOperatorLinkError && error.code !== 'resolution_failed') {
-      throw new ExternalGfsAuthorityError(403, 'gfs_operator_link_invalid', { cause: error })
-    }
-    throw new ExternalGfsAuthorityError(503, 'gfs_authority_unavailable', { cause: error })
+  const { mode } = await readable(dependencies.currentAuthority ?? (() => currentAuthority()))
+  if (mode === 'canonical') {
+    const link = await resolvedLink(
+      async () => (await dependencies.resolveActiveMemberLink?.(desktopUserId)) ?? null
+    )
+    return link ? memberLinkAuthority(desktopUserId, link) : userAuthority(desktopUserId)
   }
+  if (mode !== 'legacy') return userAuthority(desktopUserId)
+
+  const link = await resolvedLink(() => dependencies.resolveActiveLink(desktopUserId))
   if (!link) return userAuthority(desktopUserId)
 
   if (
@@ -308,6 +492,27 @@ export async function resolveExternalGfsAuthority(
     linkGeneration: link.generation,
     desktopUserGeneration: link.desktopUserGeneration,
     controlAdminGeneration: link.controlAdminGeneration,
+  }
+}
+
+function memberLinkAuthority(
+  desktopUserId: string,
+  link: GfsActiveMemberLink
+): ExternalGfsMemberLink {
+  if (link.desktopUserId !== desktopUserId || link.source !== 'initial_setup') {
+    throw new ExternalGfsAuthorityError(403, 'gfs_operator_link_invalid')
+  }
+  return {
+    kind: 'linked-admin',
+    regime: 'canonical_admin',
+    desktopUserId,
+    controlAdminId: link.canonicalAdminUserId,
+    tokenSubject: link.canonicalAdminUserId,
+    authoritySource: 'linked-admin',
+    adminGeneration: link.adminGeneration,
+    linkLineageId: link.lineageId,
+    linkGeneration: link.generation,
+    desktopUserGeneration: link.desktopUserGeneration,
   }
 }
 

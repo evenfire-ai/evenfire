@@ -18,13 +18,13 @@ import {
 } from '../../services/directory/accessReconciliation.js'
 import {
   createManagedInvitationForUser,
-  createTeamForUser,
+  createTeamForMember,
   deleteManagedMemberForUser,
-  externalManagedInvitationResponse,
   findMemberRole,
   getCurrentTeam,
   getTeamAgents,
   getTeamContexts,
+  invitationWithoutToken,
   listMembers,
   renameTeam,
   updateManagedMemberRoleForUser,
@@ -73,7 +73,8 @@ export function createExternalTeamsRouter(gateway: K8sGateway): Router {
       const userId = String(req.body?.userId || '').trim()
       const name = String(req.body?.name || '').trim()
       if (!userId || !name) return res.status(400).json({ error: 'userId and name are required' })
-      return res.status(200).json(await createTeamForUser(userId, name))
+      const team = await createTeamForMember(userId, name)
+      return res.status('error' in team ? 403 : 200).json(team)
     } catch (error) {
       return next(error)
     }
@@ -243,7 +244,7 @@ export function createExternalTeamsRouter(gateway: K8sGateway): Router {
         }
         return res
           .status(200)
-          .json(externalManagedInvitationResponse(result.invitation as Record<string, unknown>))
+          .json(invitationWithoutToken(result.invitation as Record<string, unknown>))
       } catch (error) {
         return next(error)
       }

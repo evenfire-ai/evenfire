@@ -4,6 +4,10 @@ import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
+import { adminRoute, withEffectCheck } from '../../services/identity/adminEffect.js'
+
+const log = rootLogger.child({ module: 'admin-personalization' })
 
 type PersonalizationFields = {
   identity: string
@@ -47,10 +51,6 @@ function isK8sConflict(err: unknown): boolean {
   return (err as { code?: number }).code === 409
 }
 
-function auditLog(action: string, details: Record<string, unknown>): void {
-  console.log(`[admin-audit] ${action}`, JSON.stringify(details))
-}
-
 export function createAdminPersonalizationRouter(gateway: K8sGateway): Router {
   const router = Router()
 
@@ -89,7 +89,7 @@ export function createAdminPersonalizationRouter(gateway: K8sGateway): Router {
 
   router.put(
     '/admin/hosts/:hostRef/personalization',
-    asyncHandler(async (req: UiAuthedRequest, res: Response) => {
+    adminRoute('outside', async (req: UiAuthedRequest, res: Response) => {
       const { hostRef } = req.params
       const body = (req.body ?? {}) as Partial<PersonalizationFields> & { resourceVersion?: string }
 
@@ -155,7 +155,7 @@ export function createAdminPersonalizationRouter(gateway: K8sGateway): Router {
 
       let result: { metadata?: { resourceVersion?: string } }
       try {
-        result = await gateway.replaceHost({
+        const replacement = {
           metadata: {
             annotations: host.metadata?.annotations,
             labels: host.metadata?.labels,
@@ -164,7 +164,10 @@ export function createAdminPersonalizationRouter(gateway: K8sGateway): Router {
             resourceVersion: body.resourceVersion,
           },
           spec: newSpec,
-        })
+        }
+        result = await withEffectCheck(req, (...check) =>
+          gateway.replaceHost(replacement, ...check)
+        )
       } catch (err) {
         if (isK8sConflict(err)) {
           res.status(409).json({ error: 'resourceVersion mismatch — reload to see latest' })
@@ -180,13 +183,19 @@ export function createAdminPersonalizationRouter(gateway: K8sGateway): Router {
       const providedFields = (['identity', 'soul', 'agents', 'user'] as const).filter(
         k => typeof body[k] === 'string'
       )
-      auditLog('personalization_updated', {
-        hostRef,
-        namespace,
-        fields: providedFields,
-        userId: req.adminAuth?.sub ?? null,
-        byteCount: total,
-      })
+      // The names of the fields only, never their content.
+      const reqLog = req.log ?? log
+      reqLog.info(
+        {
+          event: 'personalization_updated',
+          hostRef,
+          namespace,
+          fields: providedFields,
+          userId: req.adminAuth?.sub ?? null,
+          byteCount: total,
+        },
+        'personalization of a Host updated'
+      )
 
       res.status(200).json({ resourceVersion: result.metadata?.resourceVersion ?? '' })
     })

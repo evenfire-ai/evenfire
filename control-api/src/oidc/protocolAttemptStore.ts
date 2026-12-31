@@ -12,10 +12,23 @@ import {
 } from './attemptSignInContextStore.js'
 
 export const OIDC_PROTOCOL_ATTEMPT_TTL_MS = 10 * 60 * 1000
-const ATTEMPT_PURPOSE = 'identity-proof-v1'
+/** A member signs in, to Profile UI or Desktop. */
+export const OIDC_MEMBER_ATTEMPT_PURPOSE = 'identity-proof-v1'
+/** An administrator signs in to Control UI. */
+export const OIDC_ADMIN_ATTEMPT_PURPOSE = 'admin-identity-proof-v1'
 const ENVELOPE_VERSION = 'v1'
 
+/**
+ * Whom an attempt signs in. It is compared like the rest of the binding and sealed
+ * into the attempt's secrets, so an attempt of one kind is never finished as the
+ * other.
+ */
+export type OidcProtocolAttemptPurpose =
+  | typeof OIDC_MEMBER_ATTEMPT_PURPOSE
+  | typeof OIDC_ADMIN_ATTEMPT_PURPOSE
+
 export type OidcProtocolAttemptBinding = Readonly<{
+  purpose: OidcProtocolAttemptPurpose
   registrationId: string
   configurationGeneration: string
   issuer: string
@@ -57,22 +70,32 @@ type ClaimedRow = OidcAttemptSignInContextColumns & {
   expires_at: Date | string
 }
 
-function aad(attemptId: string, field: 'pkce-verifier' | 'nonce'): Buffer {
-  return Buffer.from(`${ENVELOPE_VERSION}:${ATTEMPT_PURPOSE}:${attemptId}:${field}`, 'utf8')
+function aad(
+  purpose: OidcProtocolAttemptPurpose,
+  attemptId: string,
+  field: 'pkce-verifier' | 'nonce'
+): Buffer {
+  return Buffer.from(`${ENVELOPE_VERSION}:${purpose}:${attemptId}:${field}`, 'utf8')
 }
 
 function encryptAttemptSecret(
   key: Buffer,
+  purpose: OidcProtocolAttemptPurpose,
   attemptId: string,
   field: 'pkce-verifier' | 'nonce',
   plaintext: string
 ): string {
-  const encrypted = encryptAes256Gcm(key, Buffer.from(plaintext, 'utf8'), aad(attemptId, field))
+  const encrypted = encryptAes256Gcm(
+    key,
+    Buffer.from(plaintext, 'utf8'),
+    aad(purpose, attemptId, field)
+  )
   return `${ENVELOPE_VERSION}.${encrypted.nonce.toString('base64url')}.${encrypted.ciphertext.toString('base64url')}`
 }
 
 function decryptAttemptSecret(
   key: Buffer,
+  purpose: OidcProtocolAttemptPurpose,
   attemptId: string,
   field: 'pkce-verifier' | 'nonce',
   value: string
@@ -86,7 +109,9 @@ function decryptAttemptSecret(
   if (nonce.length !== 12 || ciphertext.length < 17) {
     throw new Error('Malformed OIDC attempt secret envelope')
   }
-  return decryptAes256Gcm(key, { nonce, ciphertext }, aad(attemptId, field)).toString('utf8')
+  return decryptAes256Gcm(key, { nonce, ciphertext }, aad(purpose, attemptId, field)).toString(
+    'utf8'
+  )
 }
 
 export async function applyOidcProtocolAttemptSchema(db: Pick<DbClient, 'query'>): Promise<void> {
@@ -100,7 +125,7 @@ export async function applyOidcProtocolAttemptSchema(db: Pick<DbClient, 'query'>
       client_id TEXT NOT NULL,
       redirect_uri TEXT NOT NULL,
       response_mode TEXT NOT NULL CHECK (response_mode = 'query'),
-      purpose TEXT NOT NULL CHECK (purpose = '${ATTEMPT_PURPOSE}'),
+      purpose TEXT NOT NULL CHECK (purpose = '${OIDC_MEMBER_ATTEMPT_PURPOSE}'),
       pkce_verifier_encrypted TEXT,
       nonce_encrypted TEXT,
       browser_binding_hash TEXT,
@@ -195,10 +220,10 @@ export async function insertOidcProtocolAttempt(
       input.clientId,
       input.redirectUri,
       input.responseMode,
-      ATTEMPT_PURPOSE,
+      input.purpose,
       browserBindingHash,
-      encryptAttemptSecret(key, id, 'pkce-verifier', input.pkceVerifier),
-      encryptAttemptSecret(key, id, 'nonce', input.nonce),
+      encryptAttemptSecret(key, input.purpose, id, 'pkce-verifier', input.pkceVerifier),
+      encryptAttemptSecret(key, input.purpose, id, 'nonce', input.nonce),
       input.expiresAt,
     ]
   )
@@ -268,22 +293,30 @@ export async function claimOidcProtocolAttempt(
       binding.clientId,
       binding.redirectUri,
       binding.responseMode,
-      ATTEMPT_PURPOSE,
+      binding.purpose,
     ]
   )
   const row = result.rows[0] as ClaimedRow | undefined
   if (!row) return null
   const key = deriveOAuthEncryptionKey(encryptionKeyHex)
+  const { purpose } = binding
   return {
     id: row.id,
+    purpose,
     registrationId: row.registration_id,
     configurationGeneration: row.configuration_generation,
     issuer: row.issuer,
     clientId: row.client_id,
     redirectUri: row.redirect_uri,
     responseMode: row.response_mode,
-    pkceVerifier: decryptAttemptSecret(key, row.id, 'pkce-verifier', row.pkce_verifier_encrypted),
-    nonce: decryptAttemptSecret(key, row.id, 'nonce', row.nonce_encrypted),
+    pkceVerifier: decryptAttemptSecret(
+      key,
+      purpose,
+      row.id,
+      'pkce-verifier',
+      row.pkce_verifier_encrypted
+    ),
+    nonce: decryptAttemptSecret(key, purpose, row.id, 'nonce', row.nonce_encrypted),
     createdAt: asDate(row.created_at),
     expiresAt: asDate(row.expires_at),
     signInContext: signInContextFromClaimRow(row),
@@ -306,6 +339,27 @@ export async function finishOidcProtocolAttempt(
     [attemptId, result]
   )
   return (response.rowCount ?? 0) === 1
+}
+
+/**
+ * Records whether an administrator's sign-in created the account, in the
+ * transaction that created it. Throws for the attempt of a member, which then
+ * undoes that transaction.
+ */
+export async function recordUserCreatedByAdminAttempt(
+  db: Pick<DbClient, 'query'>,
+  attemptId: string,
+  createdUser: boolean
+): Promise<void> {
+  const result = await db.query(
+    `UPDATE oidc_protocol_attempts
+        SET created_user = $2
+      WHERE id = $1
+        AND purpose = $3
+        AND status = 'completed'`,
+    [attemptId, createdUser, OIDC_ADMIN_ATTEMPT_PURPOSE]
+  )
+  if (result.rowCount !== 1) throw new Error('Not a completed administrator attempt')
 }
 
 export async function cancelOidcProtocolAttempt(
@@ -342,7 +396,7 @@ export async function cancelOidcProtocolAttempt(
       binding.clientId,
       binding.redirectUri,
       binding.responseMode,
-      ATTEMPT_PURPOSE,
+      binding.purpose,
     ]
   )
   return (result.rowCount ?? 0) === 1
@@ -382,7 +436,7 @@ export async function preflightOidcProtocolAttempt(
       binding.clientId,
       binding.redirectUri,
       binding.responseMode,
-      ATTEMPT_PURPOSE,
+      binding.purpose,
     ]
   )
   return result.rows.length === 1

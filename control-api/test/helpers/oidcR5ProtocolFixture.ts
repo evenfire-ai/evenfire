@@ -287,6 +287,7 @@ export function createOidcR5ProtocolFixture(options: OidcR5FixtureOptions = {}) 
   const db = new OidcR5MemoryAttemptDb()
   const browserBindings = new Map<string, string>()
   const engine = new OidcProtocolEngine(provider, {
+    purpose: 'identity-proof-v1',
     db: options.db ?? db.client,
     getClientSecret: () => CLIENT_SECRET,
     encryptionKeyHex: ENCRYPTION_KEY,

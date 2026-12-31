@@ -1,0 +1,22 @@
+{
+  "created": {
+    "body": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "name": "Core Team"
+    },
+    "status": 200
+  },
+  "requiresAdministrator": {
+    "body": {
+      "error": "team_creation_requires_administrator"
+    },
+    "status": 403
+  },
+  "unverifiable": {
+    "body": {
+      "correlationId": "fixture-correlation",
+      "error": "authority_unverifiable"
+    },
+    "status": 503
+  }
+}

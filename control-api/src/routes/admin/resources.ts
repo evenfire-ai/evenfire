@@ -2,6 +2,7 @@ import { type NextFunction, type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
 import {
   type DbClient,
+  type DbTransactionClient,
   advisoryLockModelNames,
   assertCarrierTransactionAlive,
   boundCarrierTransactionIdleTimeout,
@@ -45,6 +46,14 @@ import {
   hostSchemaFieldsRejectedBody,
 } from '../../services/hostFieldValidation.js'
 import { stripHookRefFromHosts } from '../../services/hostGuardrailRefs.js'
+import { actingAdmin } from '../../services/identity/adminActor.js'
+import {
+  adminRoute,
+  beforeAdminEffect,
+  withEffectCheck,
+  writeInWaitingTransaction,
+} from '../../services/identity/adminEffect.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
 import { readLiveMcpServerUid } from '../../services/liveMcpServer.js'
 import {
   K8sConflictError,
@@ -74,6 +83,11 @@ import {
   catalogInstanceIdentityChanges,
   isCatalogRemoteOAuthInstance,
 } from './catalogRemoteOAuth.js'
+import {
+  createResourceAsAdmin,
+  deleteResourceAsAdmin,
+  updateResourceAsAdmin,
+} from './checkedResourceWrites.js'
 import {
   registerCommunicationChannelCredentialsRoutes,
   sendSlackAppCheckRefusal,
@@ -322,12 +336,15 @@ async function prepareGrantOrRefuse(
   grant: CommunicationChannelGrant | null
 ): Promise<{ grant: PreparedCommunicationChannelGrant | null } | null> {
   if (!grant) return { grant: null }
-  const operatorSub = req.adminAuth?.sub
-  if (!operatorSub) {
+  if (!req.adminAuth?.sub) {
     res.status(401).json({ error: 'Unauthorized' })
     return null
   }
-  const prepared = await prepareCommunicationChannelGrant({ gateway, grant, operatorSub })
+  const prepared = await prepareCommunicationChannelGrant({
+    gateway,
+    grant,
+    operatorSub: actingAdmin(req.adminAuth),
+  })
   if (prepared.kind === 'ready') return { grant: prepared.grant }
   if (prepared.kind === 'host_missing') {
     res.status(422).json({ errors: prepared.errors })
@@ -736,6 +753,18 @@ function hostValidationDeps(db: DbClient) {
   return createHostValidationDeps(db)
 }
 
+/**
+ * Right before each attempt of a Host write. The check of the administrator uses
+ * the client of the open transaction and is the last question: the transaction has
+ * just proved that it still holds the lock.
+ */
+function beforeHostWrite(req: Request, db: DbTransactionClient): () => Promise<void> {
+  return async () => {
+    await assertCarrierTransactionAlive(db)
+    await beforeAdminEffect(req, db)
+  }
+}
+
 // Bounds the per-write fan-out of McpServer reads; a Context write rarely adds
 // more than a handful of servers at once.
 const ADDED_MCP_SERVER_READ_CONCURRENCY = 4
@@ -1112,7 +1141,8 @@ export function createAdminResourcesRouter(
         write: options =>
           options
             ? gateway.updateResource('communicationchannels', name, updateBody, ns, options)
-            : gateway.updateResource('communicationchannels', name, updateBody, ns),
+            : updateResourceAsAdmin(req, gateway, 'communicationchannels', name, updateBody, ns),
+        check: db => beforeAdminEffect(req, db),
         findDroppedField: updated => droppedCommunicationChannelField(nextSpec, updated),
         undoWrite: updated =>
           restoreCommunicationChannel(
@@ -1173,7 +1203,7 @@ export function createAdminResourcesRouter(
 
   router.post(
     RESOURCE_PATTERN,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { plural, ns } = resolveResource(req.params.resource)!
       const body = req.body as {
         metadata: { name: string }
@@ -1353,14 +1383,19 @@ export function createAdminResourcesRouter(
         if (!prepared) return
         const secretName = ccCredentialsSecretName(ccName)
         let createdCredentialPreconditions: SecretPreconditions | undefined
+        const credentialSecret = {
+          name: secretName,
+          namespace: ns,
+          type: 'Opaque',
+          stringData: credentialValidation.values,
+        }
         let createdCredential: unknown
         try {
-          createdCredential = await gateway.createSecret({
-            name: secretName,
-            namespace: ns,
-            type: 'Opaque',
-            stringData: credentialValidation.values,
-          })
+          createdCredential = await withEffectCheck(req, check =>
+            check
+              ? gateway.createSecret(credentialSecret, undefined, check)
+              : gateway.createSecret(credentialSecret)
+          )
         } catch (err) {
           if (sendChannelNameTaken(req, res, err)) return
           throw err
@@ -1383,7 +1418,8 @@ export function createAdminResourcesRouter(
             write: options =>
               options
                 ? gateway.createResource(plural, ccBody, ns, options)
-                : gateway.createResource(plural, ccBody, ns),
+                : createResourceAsAdmin(req, gateway, plural, ccBody, ns),
+            check: db => beforeAdminEffect(req, db),
             findDroppedField: created => droppedCommunicationChannelField(ccBody.spec, created),
             // The channel only: the catch below removes the Secret.
             undoWrite: created =>
@@ -1397,10 +1433,14 @@ export function createAdminResourcesRouter(
           })
           res.status(201).json(communicationChannelSaveBody(saved, prepared.grant, accessChange))
         } catch (err) {
-          // Best-effort rollback. 404 from a stale Secret read or a
+          // Best-effort rollback, also for somebody who is no administrator any more.
+          // 404 from a stale Secret read or a
           // missing-secret race is tolerable — log and bubble the
           // original CRD error up so the caller sees the failure cause.
-          if (createdCredentialPreconditions) {
+          if (err instanceof KubernetesWriteUnknownError) {
+            // The channel may exist, and would then have lost its credentials.
+            log.warn({ secretName }, 'CommunicationChannel credentials kept: create without answer')
+          } else if (createdCredentialPreconditions) {
             try {
               await gateway.deleteSecret(secretName, ns, createdCredentialPreconditions)
             } catch (rollbackErr) {
@@ -1435,7 +1475,8 @@ export function createAdminResourcesRouter(
             write: options =>
               options
                 ? gateway.createResource(plural, channelBody, ns, options)
-                : gateway.createResource(plural, channelBody, ns),
+                : createResourceAsAdmin(req, gateway, plural, channelBody, ns),
+            check: db => beforeAdminEffect(req, db),
             findDroppedField: created =>
               droppedCommunicationChannelField(channelBody.spec, created),
             undoWrite: created =>
@@ -1501,14 +1542,16 @@ export function createAdminResourcesRouter(
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
             // happens only after the CR is durable. The alive check runs inside
             // the write, after the host-intent append.
-            return gateway.createResource(plural, body, ns, {
-              approvalChangeSummary: buildApprovalChangeSummary({
-                before: undefined,
-                after: hostSpec.approval,
-                host: body.metadata?.name,
-              }),
-              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
-            })
+            return writeInWaitingTransaction(beforeHostWrite(req, db), beforeKubernetesWrite =>
+              gateway.createResource(plural, body, ns, {
+                approvalChangeSummary: buildApprovalChangeSummary({
+                  before: undefined,
+                  after: hostSpec.approval,
+                  host: body.metadata?.name,
+                }),
+                beforeKubernetesWrite,
+              })
+            )
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
@@ -1559,7 +1602,8 @@ export function createAdminResourcesRouter(
         // exists. HCC/Kubernetes still fail closed until the Secret is added.
       }
 
-      const created = await gateway.createResource(plural, body, ns)
+      // The point of no return: what follows completes the create, or takes it back.
+      const created = await createResourceAsAdmin(req, gateway, plural, body, ns)
       // Before any guard that answers an error: the Context now exists, so every
       // grant row under its name is from an earlier Context of the same name.
       if (plural === 'contexts') {
@@ -1608,7 +1652,7 @@ export function createAdminResourcesRouter(
 
   router.put(
     `${RESOURCE_PATTERN}/:name`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { plural, ns } = resolveResource(req.params.resource)!
       const body = req.body as {
         metadata?: {
@@ -1829,20 +1873,22 @@ export function createAdminResourcesRouter(
             // `fresh` was read under this lock. Reuse it so the version rule
             // sees the same spec the warnings were built from. The alive check
             // runs inside the write, after the host-intent append.
-            return gateway.updateResource(plural, req.params.name, body, ns, {
-              ...(fresh ? { preReadCurrent: fresh } : {}),
-              beforeKubernetesWrite: () => assertCarrierTransactionAlive(db),
-              // The summary uses the spec read under the lock, the same one the
-              // warnings used. Only a versioned PUT can change spec.approval.
-              // A version-less PUT records no summary.
-              approvalChangeSummary: body.metadata?.resourceVersion
-                ? buildApprovalChangeSummary({
-                    before: freshSpec?.approval,
-                    after: hostSpec.approval,
-                    host: req.params.name,
-                  })
-                : undefined,
-            })
+            return writeInWaitingTransaction(beforeHostWrite(req, db), beforeKubernetesWrite =>
+              gateway.updateResource(plural, req.params.name, body, ns, {
+                ...(fresh ? { preReadCurrent: fresh } : {}),
+                beforeKubernetesWrite,
+                // The summary uses the spec read under the lock, the same one the
+                // warnings used. Only a versioned PUT can change spec.approval.
+                // A version-less PUT records no summary.
+                approvalChangeSummary: body.metadata?.resourceVersion
+                  ? buildApprovalChangeSummary({
+                      before: freshSpec?.approval,
+                      after: hostSpec.approval,
+                      host: req.params.name,
+                    })
+                  : undefined,
+              })
+            )
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
@@ -1896,13 +1942,14 @@ export function createAdminResourcesRouter(
           }
         : body
       try {
-        // The contexts ratchet and the McpServer guard each hand off their read.
+        // The contexts ratchet and the McpServer guard each hand off their read. The
+        // point of no return: the grants removed below belong to this write.
         const preReadCurrent = ratchetCurrent ?? mcpServerCurrent
         const updated = preReadCurrent
-          ? await gateway.updateResource(plural, req.params.name, updateBody, ns, {
+          ? await updateResourceAsAdmin(req, gateway, plural, req.params.name, updateBody, ns, {
               preReadCurrent,
             })
-          : await gateway.updateResource(plural, req.params.name, updateBody, ns)
+          : await updateResourceAsAdmin(req, gateway, plural, req.params.name, updateBody, ns)
         // Before the displayName guard, whose 409 is answered after the spec has
         // persisted. The allowlist kept is the persisted one, not the request's.
         if (plural === 'contexts') {
@@ -1953,21 +2000,24 @@ export function createAdminResourcesRouter(
 
   router.delete(
     `${RESOURCE_PATTERN}/:name`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { plural, ns } = resolveResource(req.params.resource)!
       const name = req.params.name
 
       if (plural === 'mcpservers') {
-        const outcome = await uninstallMcpServer(
-          {
-            gateway,
-            db: oauthDb,
-            encryptionKey: oauthEncryptionKey,
-            dcrDeps: { logger: log },
-            contextsNamespace: resourceNamespace('contexts'),
-            logger: log,
-          },
-          { name, namespace: ns }
+        const outcome = await withEffectCheck(req, (...check) =>
+          uninstallMcpServer(
+            {
+              gateway,
+              db: oauthDb,
+              encryptionKey: oauthEncryptionKey,
+              dcrDeps: { logger: log },
+              contextsNamespace: resourceNamespace('contexts'),
+              logger: log,
+            },
+            { name, namespace: ns },
+            ...check
+          )
         )
         if (outcome.status === 'completed') {
           res.status(200).json(outcome.crDeleteResponse)
@@ -2039,7 +2089,8 @@ export function createAdminResourcesRouter(
           ? await captureSecretForCleanup(gateway, ccSecretRefName, ns, log)
           : null
 
-      const deleted = await gateway.deleteResource(plural, name, ns)
+      // The point of no return: all that follows cleans up after this delete.
+      const deleted = await deleteResourceAsAdmin(req, gateway, plural, name, ns)
       if (plural === 'contexts') {
         await purgeContextSharedGrants(oauthDb, req.log ?? log, name, [], 'context_delete')
       }
@@ -2154,17 +2205,16 @@ export function createAdminResourcesRouter(
   // referencing Host's guardrails.hooks FIRST, so no dangling ref is ever visible
   // (mcp-host can't fail-closed on a vanished CR — N11), THEN delete the LlmHook
   // CR; host-context-controller garbage-collects the shared pod once the last
-  // referencing hook is gone.
+  // referencing hook is gone. That delete is the point of no return: a Host without
+  // the reference is a finished step, and repeating the request goes on from there.
   router.delete(
     `${LLMHOOK_PATTERN}/:name`,
-    asyncHandler(async (req, res) => {
+    adminRoute('outside', async (req, res) => {
       const { plural, ns } = resolveResource(req.params.resource)!
-      const unlinkedHosts = await stripHookRefFromHosts(
-        gateway,
-        req.params.name,
-        config.hostsNamespace
+      const unlinkedHosts = await withEffectCheck(req, (...check) =>
+        stripHookRefFromHosts(gateway, req.params.name, config.hostsNamespace, ...check)
       )
-      const deleted = await gateway.deleteResource(plural, req.params.name, ns)
+      const deleted = await deleteResourceAsAdmin(req, gateway, plural, req.params.name, ns)
       res.status(200).json({ ...(deleted as object), unlinkedHosts })
     })
   )

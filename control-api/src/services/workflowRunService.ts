@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { type DbClient, pool, withTransaction } from '../db.js'
 import { stableStringify } from '../utils/stableStringify.js'
+import { type ActingAdmin, adminKindColumns } from './identity/adminActor.js'
 import { consumeApprovalForTrigger } from './userApprovalRequestService.js'
 import {
   type WorkflowAuthorityBinding,
@@ -33,6 +34,9 @@ export interface WorkflowRunRow {
   team_id: string | null
   usage_team_id: string | null
   actor_id: string | null
+  /** Which kind of administrator `actor_id` is. Null is an old administrator account. */
+  admin_actor_namespace?: string | null
+  admin_actor_generation?: string | null
   idempotency_key: string | null
   trigger_source: string
   inputs: Record<string, unknown> | null
@@ -61,6 +65,8 @@ export interface CreateRunInput {
   team_id?: string | null
   usage_team_id?: string | null
   actor_id: string | null
+  /** The administrator that `actor_id` is, for a run of an administrator. */
+  admin_actor?: ActingAdmin | null
   idempotency_key: string | null
   trigger_source: string
   inputs?: Record<string, unknown> | null
@@ -278,14 +284,18 @@ export async function createRun(input: CreateRunInput, db?: DbClient): Promise<C
       })
     : null
 
+  const kind = adminKindColumns(input.admin_actor ?? null, 15, {
+    namespace: 'admin_actor_namespace',
+    generation: 'admin_actor_generation',
+  })
   const inserted = await client.query(
     `INSERT INTO workflow_runs (
        recipe_namespace, recipe_name, phase, actor_type, team_id, usage_team_id, actor_id,
        idempotency_key, trigger_source, inputs, intermediate_parameters,
        output_overrides, max_duration_seconds, ttl_seconds_after_finished,
-       initiating_authority_binding_id
+       initiating_authority_binding_id${kind.names}
      )
-     VALUES ($1, $2, 'Pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+     VALUES ($1, $2, 'Pending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14${kind.values})
      ON CONFLICT (recipe_namespace, recipe_name, idempotency_key)
        WHERE idempotency_key IS NOT NULL
        DO NOTHING
@@ -305,6 +315,7 @@ export async function createRun(input: CreateRunInput, db?: DbClient): Promise<C
       input.max_duration_seconds ?? null,
       input.ttl_seconds_after_finished ?? null,
       authorityBindingId,
+      ...kind.params,
     ]
   )
 

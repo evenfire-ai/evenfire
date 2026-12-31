@@ -481,10 +481,7 @@ export type ObservedDynamicClient = Pick<DynamicClientRow, 'id' | 'installId' | 
  * runner is kept only as the injection point.
  *
  * `runInTransaction` is a REQUIRED injected runner (pass `withTransaction` from
- * db.ts) rather than a default import — this module sits on the config init path
- * (config → tokenHelper → callback → here), so importing db.ts's `withTransaction`
- * value at module top-level would close an init cycle back to `config` and leave
- * it undefined. The injection also lets tests bind the runner to a disposable pool.
+ * db.ts) rather than a default, so that tests bind it to a disposable pool.
  */
 export async function reclaimOrphanDynamicClient(
   encryptionKey: Buffer,

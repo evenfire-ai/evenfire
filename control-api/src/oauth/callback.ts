@@ -3,6 +3,11 @@ import type { PinnedTransport } from '../http/pinnedFetch.js'
 import { pinnedFetch } from '../http/pinnedFetch.js'
 import type { DnsResolver } from '../http/validateMcpServerSpec.js'
 import { rootLogger } from '../observability/logger.js'
+import {
+  type EffectCheck,
+  beforeEffectWithProof,
+  writeWithProof,
+} from '../services/identity/adminEffect.js'
 import { type AsProfileId, remoteWireForProfile } from './asProfiles.js'
 import { getDynamicClient } from './dynamicClientStore.js'
 import {
@@ -31,7 +36,7 @@ import {
   remoteCallbackVariant,
 } from './remoteCallback.js'
 import type { OAuthMcpStateClaims } from './state.js'
-import { signOAuthState, verifyOAuthStateSignature } from './state.js'
+import { signOAuthState, starterOfOAuthState, verifyOAuthStateSignature } from './state.js'
 import {
   type OAuthGrantKey,
   type UpsertOAuthGrantInput,
@@ -289,9 +294,7 @@ export interface CallbackDeps {
   db: DbClient
   /**
    * Runs the write of a personal grant in one transaction with the check of its
-   * account. The route wires `withTransaction` from db.ts; it is injected because
-   * config.ts reaches this module through tokenHelper.ts, so a value import of
-   * db.ts here would be circular.
+   * account. The route wires `withTransaction` from db.ts.
    */
   runInTransaction: <T>(work: (db: DbTransactionClient) => Promise<T>) => Promise<T>
   recipeReader: RecipeReader
@@ -455,6 +458,8 @@ type PersonalGrantInput = Extract<UpsertOAuthGrantInput, { grantKind: 'user' }>
 /**
  * Store the personal grant of a consent, for an active account only. Returns
  * `false`, with nothing stored, when the account is retired or does not exist.
+ * The transaction is its own: a member consents for themselves, so
+ * `writeWithProof` opens none for it.
  */
 async function storePersonalGrant(
   deps: CallbackDeps,
@@ -540,6 +545,10 @@ export async function handleOAuthCallback(
   // the sole minter of `service` states (SEC-1). For `service`, `userId` is the
   // initiating admin: used for audit, never written to the grant.
   const grantKind = claims.grantKind
+  // The provider sends the browser back without a session, so the state says who
+  // started. An administrator has to be one still: before the code is exchanged,
+  // and in the transaction that stores the grant.
+  const startedBy = starterOfOAuthState(claims)
 
   // ─── 2. Look up the OAuthClientDef on the recipe ──────────────────────
   let recipe: RecipeWithOAuthClients | null
@@ -560,7 +569,8 @@ export async function handleOAuthCallback(
     recipeNamespace,
     undefined,
     { code: input.code, state: input.state, redirectUri: recipeRedirectUri },
-    deps
+    deps,
+    () => beforeEffectWithProof(startedBy)
   )
   if (exchanged.kind !== 'ok') return exchanged
   const { provider, parsed } = exchanged
@@ -568,20 +578,23 @@ export async function handleOAuthCallback(
   // ─── 5. Encrypt + persist ─────────────────────────────────────────────
   // A `service` grant is recipe-owned: no `userId` column. A `user` grant
   // belongs to the connecting end-user.
+  // A refused administrator leaves the tokens unstored; they are dropped here.
   const backgroundRequested = claims.background
   let backgroundEnabled = false
-  if (grantKind === 'service') {
-    await upsertOAuthGrant(deps.db, deps.encryptionKey, {
-      grantKind: 'service',
-      recipeNamespace: recipeNamespace,
-      recipeName: recipeName,
-      oauthClientId: oauthClientId,
-      provider,
-      accessToken: parsed.accessToken,
-      refreshToken: parsed.refreshToken,
-      accessTokenExpiresInSec: parsed.expiresIn,
-    })
-  } else {
+  const stored = await writeWithProof(startedBy, async tx => {
+    if (grantKind === 'service') {
+      await upsertOAuthGrant(tx ?? deps.db, deps.encryptionKey, {
+        grantKind: 'service',
+        recipeNamespace: recipeNamespace,
+        recipeName: recipeName,
+        oauthClientId: oauthClientId,
+        provider,
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+        accessTokenExpiresInSec: parsed.expiresIn,
+      })
+      return true
+    }
     // Background consent: only enable when the provider actually returned a
     // refresh token — without one the broker could not sustain access. A plain
     // (non-background) connect never touches the flag, so re-connecting does
@@ -593,7 +606,7 @@ export async function handleOAuthCallback(
     // user-initiated revoke (DELETE /external/oauth/grants/…), an admin
     // force-revoke and the removal of the user — all delete the row entirely.
     backgroundEnabled = backgroundRequested && Boolean(parsed.refreshToken)
-    const stored = await storePersonalGrant(
+    return storePersonalGrant(
       deps,
       {
         grantKind: 'user',
@@ -608,8 +621,8 @@ export async function handleOAuthCallback(
       },
       { background: backgroundEnabled }
     )
-    if (!stored) return { kind: 'context_membership_denied' }
-  }
+  })
+  if (!stored) return { kind: 'context_membership_denied' }
 
   return { kind: 'ok', provider, userId, grantKind, backgroundRequested, backgroundEnabled }
 }
@@ -645,6 +658,8 @@ async function handleMcpOAuthCallback(
 ): Promise<CallbackResult> {
   // Fail closed: an mcp state cannot be processed without an mcp reader wired.
   if (!deps.mcpServerReader) return { kind: 'server_not_found' }
+  // Nobody but a member starts these. A state that says otherwise is refused below.
+  const startedBy = starterOfOAuthState(claims)
 
   let subject: McpServerOAuthSubject | null
   try {
@@ -758,33 +773,36 @@ async function handleMcpOAuthCallback(
     subject.namespace,
     { name: claims.mcpServerName, crUid: subject.crUid },
     { code: input.code, state: input.state, redirectUri },
-    deps
+    deps,
+    () => beforeEffectWithProof(startedBy)
   )
   if (exchanged.kind !== 'ok') return exchanged
   const { provider, parsed } = exchanged
 
-  if (sharedKey !== undefined) {
-    // Context-scoped grant, access already verified above.
-    await bootstrapSharedOAuthGrant(deps.db, deps.encryptionKey, {
-      ownerKind: sharedKey.ownerKind,
-      recipeNamespace: sharedKey.recipeNamespace,
-      recipeName: sharedKey.recipeName,
-      contextId: sharedKey.contextId,
-      // Grant coordinate = the resolved client id (`oauth.id`), NEVER the URL: the
-      // remote callbacks carry no client id in it. `subject.decl.id ===
-      // claims.oauthClientId` (checked above).
-      oauthClientId: sharedKey.oauthClientId,
-      // Bootstrapper = the signed initiator. Audit-only, first-wins on conflict.
-      bootstrappedByUserId: claims.userId,
-      provider,
-      accessToken: parsed.accessToken,
-      refreshToken: parsed.refreshToken,
-      accessTokenExpiresInSec: parsed.expiresIn,
-      // Seal to this installation so a same-name reinstall's teardown never purges it.
-      crUid: sharedKey.crUid,
-    })
-  } else {
-    const stored = await storePersonalGrant(
+  const stored = await writeWithProof(startedBy, async tx => {
+    if (sharedKey !== undefined) {
+      // Context-scoped grant, access already verified above.
+      await bootstrapSharedOAuthGrant(tx ?? deps.db, deps.encryptionKey, {
+        ownerKind: sharedKey.ownerKind,
+        recipeNamespace: sharedKey.recipeNamespace,
+        recipeName: sharedKey.recipeName,
+        contextId: sharedKey.contextId,
+        // Grant coordinate = the resolved client id (`oauth.id`), NEVER the URL: the
+        // remote callbacks carry no client id in it. `subject.decl.id ===
+        // claims.oauthClientId` (checked above).
+        oauthClientId: sharedKey.oauthClientId,
+        // Bootstrapper = the signed initiator. Audit-only, first-wins on conflict.
+        bootstrappedByUserId: claims.userId,
+        provider,
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+        accessTokenExpiresInSec: parsed.expiresIn,
+        // Seal to this installation so a same-name reinstall's teardown never purges it.
+        crUid: sharedKey.crUid,
+      })
+      return true
+    }
+    return storePersonalGrant(
       deps,
       {
         grantKind: 'user',
@@ -803,8 +821,8 @@ async function handleMcpOAuthCallback(
       },
       { background: false }
     )
-    if (!stored) return { kind: 'context_membership_denied' }
-  }
+  })
+  if (!stored) return { kind: 'context_membership_denied' }
 
   return {
     kind: 'ok',
@@ -939,7 +957,8 @@ type ExchangeAuthCodeResult =
  * Read the (clientId, clientSecret) Secrets for a declaration, then exchange the
  * auth code with the provider. Shared verbatim by the recipe and mcp callbacks
  * so the token-exchange rule lives once (D4). The recipe path's observable
- * result kinds and ordering are unchanged.
+ * result kinds and ordering are unchanged. `check` runs right before the request
+ * that redeems the code, outside of every `try` that turns an error into a result.
  */
 async function exchangeAuthCode(
   decl: OAuthClientDecl,
@@ -947,20 +966,21 @@ async function exchangeAuthCode(
   /** mcp-server owner (dynamic-client coordinate + installation); undefined for the recipe lane. */
   owner: RemoteCredentialOwner | undefined,
   grant: AuthCodeGrant,
-  deps: CallbackDeps
+  deps: CallbackDeps,
+  check: EffectCheck
 ): Promise<ExchangeAuthCodeResult> {
   // Remote lane (`source:'remote'`): discovery-derived endpoint ⇒ IP-pinned POST
   // (DEC-17), public token client, credentials per `secretSource`. Byte-identical
   // baked path is below (unchanged).
   if (decl.remote) {
-    return exchangeRemoteAuthCode(decl, secretNamespace, owner, grant, deps)
+    return exchangeRemoteAuthCode(decl, secretNamespace, owner, grant, deps, check)
   }
 
   // Generic self-hosted lane (`source:'generic'`): knob-configured request over
   // the same IP-pinned POST (DEC-17). Credentials per `secretSource` (public or
   // k8s-secret). Baked path is below (unchanged).
   if (decl.generic) {
-    return exchangeGenericAuthCode(decl, secretNamespace, owner, grant, deps)
+    return exchangeGenericAuthCode(decl, secretNamespace, owner, grant, deps, check)
   }
 
   // Baked/recipe lane. clientIdRef is always present here (remote is the only
@@ -1017,6 +1037,7 @@ async function exchangeAuthCode(
     ? deriveCodeVerifier(deps.stateSecret, grant.state)
     : undefined
 
+  await check()
   try {
     // Build INSIDE the try: a confidential-only baked adapter (notion/monday/
     // clickup) throws when handed a public (secret-less) decl. Keeping the build
@@ -1057,7 +1078,8 @@ async function exchangeRemoteAuthCode(
   secretNamespace: string,
   owner: RemoteCredentialOwner | undefined,
   grant: AuthCodeGrant,
-  deps: CallbackDeps
+  deps: CallbackDeps,
+  check: EffectCheck
 ): Promise<ExchangeAuthCodeResult> {
   // `decl.remote` presence is the branch guard in the caller.
   const remote = decl.remote as RemoteClientRouting
@@ -1082,6 +1104,7 @@ async function exchangeRemoteAuthCode(
     // asked for, so the CR's scopes are what pin the audience here.
     remoteWireForProfile(remote.asProfile).scopeOnTokenRequests ? decl.scopes : undefined
   )
+  await check()
   const posted = await postRemoteTokenForm(
     remote.tokenEndpoint,
     'spec.oauth.tokenEndpoint',
@@ -1121,7 +1144,8 @@ async function exchangeGenericAuthCode(
   secretNamespace: string,
   owner: RemoteCredentialOwner | undefined,
   grant: AuthCodeGrant,
-  deps: CallbackDeps
+  deps: CallbackDeps,
+  check: EffectCheck
 ): Promise<ExchangeAuthCodeResult> {
   // `decl.generic` presence is the branch guard in the caller.
   const generic = decl.generic as GenericClientRouting
@@ -1150,6 +1174,7 @@ async function exchangeGenericAuthCode(
     return { kind: 'provider_response_invalid', detail: (err as Error).message }
   }
 
+  await check()
   const posted = await postRemoteTokenForm(
     tokenRequest.url,
     'spec.oauth.tokenEndpoint',

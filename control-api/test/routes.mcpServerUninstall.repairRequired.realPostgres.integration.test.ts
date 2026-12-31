@@ -5,6 +5,7 @@ import { Pool } from 'pg'
 import request from 'supertest'
 import type { DbClient } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
+import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { MockGateway } from './mockGateway.js'
 
@@ -121,6 +122,17 @@ describeRealPostgres('generic McpServer uninstall — repair_required (real Post
     })
     const app = express()
     app.use(express.json())
+    // The guard in front of the routes, which leaves the session of an administrator.
+    app.use((req, _res, next) => {
+      ;(req as UiAuthedRequest).adminAuth = {
+        sub: 'fixture-administrator',
+        typ: 'user',
+        role: 'admin',
+        jti: 'fixture-session',
+        exp: Number.MAX_SAFE_INTEGER,
+      }
+      next()
+    })
     app.use(createAdminResourcesRouter(gw as unknown as K8sGateway))
 
     dbHolder.failGrantsPurge = true

@@ -14,6 +14,7 @@ import {
 import { createCimdRouter } from './oauth/cimd.js'
 import { createAdminAuthRouter } from './routes/admin/auth.js'
 import { createAdminRouter } from './routes/admin/index.js'
+import { createAdminOidcSignInRouter } from './routes/admin/oidcSignIn.js'
 import { createWorkflowsAdminRouter } from './routes/admin/workflows/index.js'
 import { createAuthRoutes } from './routes/auth/index.js'
 import { createExternalRouter } from './routes/external/index.js'
@@ -22,6 +23,7 @@ import { createGfsRouter } from './routes/gfs/index.js'
 import { createHealthRouter } from './routes/health.js'
 import { createInternalActionAuthorityCheckpointRouter } from './routes/internal/actionAuthorityCheckpoint.js'
 import { createInternalActionAuthorityHostWakeRouter } from './routes/internal/actionAuthorityHostWake.js'
+import { createInternalAdminProofRouter } from './routes/internal/adminProof.js'
 import { createInternalAdministrativeEventsRouter } from './routes/internal/administrativeEvents.js'
 import { createInternalAgentRunEventsRouter } from './routes/internal/agentRunEvents.js'
 import { createInternalBudgetsCheckRouter } from './routes/internal/budgetsCheck.js'
@@ -41,6 +43,7 @@ import { createMetricsRouter } from './routes/metrics.js'
 import { createRecipeOauthRouter } from './routes/recipeOauth.js'
 import { createRegistryRouter } from './routes/registry.js'
 import { createRpcAccessRouter } from './routes/rpc-access/index.js'
+import { actorFromRequest } from './services/identity/adminActor.js'
 import { setAdministrativeOperationService } from './services/resourceService.js'
 import { HccAdministrativeOutcomeBindingResolver } from './services/tracing/adminOperationBindingResolver.js'
 import { runWithAdministrativeRequestContext } from './services/tracing/adminOperationContext.js'
@@ -187,7 +190,9 @@ export function createApp(gateway: K8sGateway) {
     })
   )
 
-  // Allows admin users in the control-ui to authenticate
+  // Allows admin users in the control-ui to authenticate. The provider sign-in
+  // comes first: the other router closes /admin/auth once unified accounts are used.
+  api.use(createAdminOidcSignInRouter(gateway))
   api.use(createAdminAuthRouter(gateway))
 
   // Restrict UI auth middleware to /admin/* routes only, excluding /admin/auth/*.
@@ -204,12 +209,19 @@ export function createApp(gateway: K8sGateway) {
   })
 
   api.use('/admin', (req, _res, next) => {
-    const operatorSub = (req as UiAuthedRequest).adminAuth?.sub
-    if (!operatorSub) {
+    const { adminAuth } = req as UiAuthedRequest
+    if (!adminAuth?.sub) {
       next()
       return
     }
-    runWithAdministrativeRequestContext({ operatorSub, requestId: req.correlationId ?? null }, next)
+    runWithAdministrativeRequestContext(
+      {
+        operatorSub: adminAuth.sub,
+        requestId: req.correlationId ?? null,
+        actor: actorFromRequest(adminAuth),
+      },
+      next
+    )
   })
 
   // All admin/control-ui routes are mounted through a single admin router:
@@ -227,6 +239,7 @@ export function createApp(gateway: K8sGateway) {
   api.use(createMcpHostRoutes(gateway, directRunAttributionBindingService))
   api.use(createInternalActionAuthorityCheckpointRouter(gateway))
   api.use(createInternalPr2ReadinessEvidenceRouter())
+  api.use(createInternalAdminProofRouter())
   api.use(createInternalActionAuthorityHostWakeRouter(gateway))
   api.use(
     createInternalAgentRunEventsRouter({

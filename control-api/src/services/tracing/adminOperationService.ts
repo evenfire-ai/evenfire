@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto'
 import type { DbClient } from '../../db.js'
+import type { AdminAccount } from '../identity/adminActor.js'
 import {
   ADMINISTRATIVE_INTENT_ANNOTATION,
   ADMINISTRATIVE_INTENT_GENERATION_ANNOTATION,
@@ -24,6 +25,8 @@ type HostAdministrativeIntentAttribution = {
   teamId: string | null
   identityIssuer: string | null
   operatorUserId: string | null
+  /** Only of a canonical administrator, as in the binding of an event. */
+  operatorIdentityNamespace?: 'canonical_admin'
   resourceAud: string | null
   effectiveScopes: string[]
   tokenExchangeId: string | null
@@ -37,6 +40,8 @@ export type HostAdministrativeIntent = {
   targetRef: string
   namespace: string
   operatorSub: string
+  /** Only of a canonical administrator, so that the outcome names the same one. */
+  operatorIdentityNamespace?: 'canonical_admin'
   requestId: string | null
 }
 
@@ -95,7 +100,8 @@ export class PostgresAdministrativeIntentLookup implements AdministrativeIntentL
        SELECT events.operation_id::text, events.target_ref, events.namespace,
               events.operator_sub, events.request_id, events.environment,
               stream.tenant_id, events.team_id, events.identity_issuer,
-              events.operator_user_id::text, events.resource_aud,
+              events.operator_user_id::text, events.operator_identity_namespace,
+              events.resource_aud,
               events.effective_scopes, events.token_exchange_id::text,
               events.authorization_decision, events.decision_actor_sub
          FROM administrative_events events
@@ -137,6 +143,9 @@ export class PostgresAdministrativeIntentLookup implements AdministrativeIntentL
         teamId: typeof row.team_id === 'string' ? row.team_id : null,
         identityIssuer: typeof row.identity_issuer === 'string' ? row.identity_issuer : null,
         operatorUserId: typeof row.operator_user_id === 'string' ? row.operator_user_id : null,
+        ...(row.operator_identity_namespace === 'canonical_admin'
+          ? { operatorIdentityNamespace: 'canonical_admin' as const }
+          : {}),
         resourceAud: typeof row.resource_aud === 'string' ? row.resource_aud : null,
         effectiveScopes: Array.isArray(row.effective_scopes)
           ? row.effective_scopes.map(String)
@@ -178,6 +187,8 @@ export class ControlApiAdministrativeOperationService {
     namespace: string
     name: string
     operatorSub: string
+    /** The administrator of the request. Without it `operatorSub` is an old account. */
+    actor?: AdminAccount
     requestId: string | null
     /** The intended `spec.approval` change (JSON, at most 4096 characters), when the write changes it. */
     summary?: string
@@ -189,6 +200,9 @@ export class ControlApiAdministrativeOperationService {
       namespace: input.namespace,
       targetRef: `${input.namespace}/${input.name}`,
       operatorSub: input.operatorSub,
+      ...(input.actor?.namespace === 'canonical_admin'
+        ? { operatorIdentityNamespace: input.actor.namespace }
+        : {}),
       requestId: input.requestId,
     }
     await this.events.append(
@@ -219,6 +233,13 @@ export class ControlApiAdministrativeOperationService {
       action: 'host_mutation',
       outcome,
       operatorSub: intent.operatorSub,
+      // The stored kind needs the id as a UUID beside it.
+      ...(intent.operatorIdentityNamespace
+        ? {
+            operatorIdentityNamespace: intent.operatorIdentityNamespace,
+            operatorUserId: intent.operatorSub,
+          }
+        : {}),
       operationId: intent.operationId,
       relatedRunId: null,
       requestId: intent.requestId,

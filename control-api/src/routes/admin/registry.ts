@@ -24,12 +24,20 @@ import {
 } from '../../oauth/mcpServerUninstall.js'
 import { getOAuthProviderAdapter, isKnownOAuthProvider } from '../../oauth/providers.js'
 import { rootLogger } from '../../observability/logger.js'
-import { type AdminUserRecord, findAdminById } from '../../services/adminAuthService.js'
 import {
   addHookRefToHost,
   listHostsReferencingHook,
   syncHookRefsInHosts,
 } from '../../services/hostGuardrailRefs.js'
+import {
+  type EffectCheck,
+  adminRoute,
+  beforeAdminEffect,
+  isFailedCheck,
+  withEffectCheck,
+} from '../../services/identity/adminEffect.js'
+import { isAdminRefusal } from '../../services/identity/adminRefusal.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
 import { createKey, listImages, listKeys, revokeKey } from '../../services/orgApiKeyClient.js'
 import type { RegistryEntry } from '../../services/registryClient.js'
 import {
@@ -67,6 +75,7 @@ import {
   ensureRegistryPullSecrets,
   platformWorkloadNamespaces,
 } from '../../services/registryPullSecretService.js'
+import type { RegistryAdmin } from '../../services/registryVoucher.js'
 import {
   REGISTRY_SECRET_OPERATION_ID_ANNOTATION,
   invalidSecretTypeReason,
@@ -93,6 +102,7 @@ import {
   isRemoteOAuthEntry,
   isRemoteOAuthServer,
 } from './catalogRemoteOAuth.js'
+import { registryAdminOf } from './registryAdmin.js'
 import {
   type GenericOAuthSpecRefs,
   InstallGenericOAuthInputSchema,
@@ -1102,14 +1112,19 @@ async function updateResourceWithConflictRetry(
   plural: Parameters<K8sGateway['updateResource']>[0],
   name: string,
   body: Parameters<K8sGateway['updateResource']>[2],
-  namespace: string
+  namespace: string,
+  check?: EffectCheck
 ): Promise<unknown> {
   let lastConflict: unknown
 
   const maxAttempts = body.metadata?.resourceVersion ? 1 : UPDATE_CONFLICT_RETRY_ATTEMPTS
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      return await gateway.updateResource(plural, name, body, namespace)
+      return check
+        ? await gateway.updateResource(plural, name, body, namespace, {
+            beforeKubernetesWrite: check,
+          })
+        : await gateway.updateResource(plural, name, body, namespace)
     } catch (err) {
       if (extractK8sError(err)?.status !== 409) throw err
       lastConflict = err
@@ -1134,8 +1149,13 @@ type RegistryResourceMutationResult =
  * marker and spec digest, and an ambiguous response is fenced before a
  * readback is considered. A prior-state GET alone is never promoted to
  * not-committed because the original request may still be in flight.
+ *
+ * The administrator is checked right before each attempt. Nothing is sent for one
+ * who is not one any more, so that outcome is `rejected`, with the refusal as its
+ * error: the caller takes back what it wrote before, and passes the refusal on.
  */
 async function executeRegistryResourceMutation(
+  req: Request,
   gateway: K8sGateway,
   plural: Parameters<K8sGateway['updateResource']>[0],
   name: string,
@@ -1152,10 +1172,12 @@ async function executeRegistryResourceMutation(
   try {
     return {
       outcome: 'committed',
-      value: await updateResourceWithConflictRetry(gateway, plural, name, body, namespace),
+      value: await withEffectCheck(req, (...check) =>
+        updateResourceWithConflictRetry(gateway, plural, name, body, namespace, ...check)
+      ),
     }
   } catch (error) {
-    if (isDeterministicRegistryNoCommit(error)) {
+    if (isDeterministicRegistryNoCommit(error) || isAdminRefusal(error)) {
       return { outcome: 'rejected', error }
     }
 
@@ -1866,8 +1888,9 @@ export function createAdminRegistryRouter(
   })
 
   // POST /admin/registry/entries — Publish a new entry to the registry
-  router.post('/admin/registry/entries', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/registry/entries',
+    adminRoute('outside', async (req, res) => {
       // Org-bound (non-curator) clients must publish into their own org with a
       // scoped @<org>/<name>, or the registry 400s (scope_required). Curator
       // clients publish unscoped and the registry maps them to @clerum, so the
@@ -1895,12 +1918,10 @@ export function createAdminRegistryRouter(
       }
 
       const body = { ...req.body, name: scopedName }
-      const result = await publishEntry(body)
+      const result = await withEffectCheck(req, (...check) => publishEntry(body, ...check))
       res.status(201).json(resolveCatalogEntry(result))
-    } catch (err) {
-      next(err)
-    }
-  })
+    })
+  )
 
   // GET /admin/registry/entries/:name — Get latest version
   router.get('/admin/registry/entries/:name', async (req, res, next) => {
@@ -1960,29 +1981,27 @@ export function createAdminRegistryRouter(
   })
 
   // POST /admin/registry/entries/:name/report-install — Report successful install
-  router.post('/admin/registry/entries/:name/report-install', async (req, res, next) => {
-    try {
+  router.post(
+    '/admin/registry/entries/:name/report-install',
+    adminRoute('outside', async (req, res) => {
       const { correlationId, version, clusterFingerprint } = req.body ?? {}
       if (!correlationId || !version) {
         res.status(400).json({ error: 'correlationId and version are required' })
         return
       }
-      const result = await reportInstall(
-        req.params.name,
-        correlationId,
-        version,
-        clusterFingerprint
+      const result = await withEffectCheck(req, (...check) =>
+        reportInstall(req.params.name, correlationId, version, clusterFingerprint, ...check)
       )
       res.json(result)
-    } catch (err) {
-      next(err)
-    }
-  })
+    })
+  )
 
   // GET /admin/registry/entries/:name/versions/:version/bundle — Download manifest bundle
   router.get('/admin/registry/entries/:name/versions/:version/bundle', async (req, res, next) => {
     try {
       const buffer = await downloadBundle(req.params.name, req.params.version)
+      // The download may have taken a while.
+      await beforeAdminEffect(req)
       res.setHeader('Content-Type', 'application/yaml')
       res.setHeader(
         'Content-Disposition',
@@ -2007,27 +2026,23 @@ export function createAdminRegistryRouter(
   // POST /admin/registry/entries/:name/versions/:version/artifacts — Upload artifacts
   router.post(
     '/admin/registry/entries/:name/versions/:version/artifacts',
-    async (req, res, next) => {
-      try {
-        const { soulMd, bundle } = req.body ?? {}
-        if (!soulMd && !bundle) {
-          res.status(400).json({ error: 'At least one of soulMd or bundle is required' })
-          return
-        }
-        const result = await uploadArtifacts(req.params.name, req.params.version, {
-          soulMd,
-          bundle,
-        })
-        res.json(result)
-      } catch (err) {
-        next(err)
+    adminRoute('outside', async (req, res) => {
+      const { soulMd, bundle } = req.body ?? {}
+      if (!soulMd && !bundle) {
+        res.status(400).json({ error: 'At least one of soulMd or bundle is required' })
+        return
       }
-    }
+      const result = await withEffectCheck(req, (...check) =>
+        uploadArtifacts(req.params.name!, req.params.version!, { soulMd, bundle }, ...check)
+      )
+      res.json(result)
+    })
   )
 
   // PUT /admin/registry/entries/:name/versions/:version — Update version metadata
-  router.put('/admin/registry/entries/:name/versions/:version', async (req, res, next) => {
-    try {
+  router.put(
+    '/admin/registry/entries/:name/versions/:version',
+    adminRoute('outside', async (req, res) => {
       const { description, tags, visibility, mcpServer } = req.body ?? {}
       if (
         description === undefined &&
@@ -2057,33 +2072,30 @@ export function createAdminRegistryRouter(
         })
         return
       }
-      const result = await updateVersionMetadata(req.params.name, req.params.version, {
-        description,
-        tags,
-        visibility,
-        mcpServer,
-      })
+      const fields = { description, tags, visibility, mcpServer }
+      const result = await withEffectCheck(req, (...check) =>
+        updateVersionMetadata(req.params.name, req.params.version, fields, ...check)
+      )
       res.json(resolveCatalogEntry(result))
-    } catch (err) {
-      next(err)
-    }
-  })
+    })
+  )
 
   // DELETE /admin/registry/entries/:name/versions/:version — Soft-delete a version
-  router.delete('/admin/registry/entries/:name/versions/:version', async (req, res, next) => {
-    try {
-      const result = await deleteVersion(req.params.name, req.params.version)
+  router.delete(
+    '/admin/registry/entries/:name/versions/:version',
+    adminRoute('outside', async (req, res) => {
+      const result = await withEffectCheck(req, (...check) =>
+        deleteVersion(req.params.name, req.params.version, ...check)
+      )
       res.json(result)
-    } catch (err) {
-      next(err)
-    }
-  })
+    })
+  )
 
   // POST /admin/registry/install — Server-side install saga with rollback
   if (gateway) {
     router.post(
       '/admin/registry/install',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const body = req.body as Partial<RegistryInstallRequest>
 
         // ── Validate required fields ──────────────────────────────────────
@@ -2624,10 +2636,14 @@ export function createAdminRegistryRouter(
         // to pull). Runs BEFORE the per-plugin credentials Secret so a failure leaves
         // nothing to roll back, and BEFORE the McpServer CRD that references it.
         // Namespace-shared, so it is NOT part of the per-plugin rollback below.
+        // The administrator is checked before the pass, not inside: requests that
+        // come together share it, and the reconciler runs the same one.
         if (attachEvenfirePullSecret) {
+          await beforeAdminEffect(req)
           try {
             await ensureRegistryPullSecret(gateway, targetNs)
           } catch (err) {
+            if (err instanceof KubernetesWriteUnknownError) throw err
             const mapped = pullSecretErrorResponse(err)
             res.status(mapped.status).json(mapped.body)
             return
@@ -2648,10 +2664,11 @@ export function createAdminRegistryRouter(
               stringData: secretData,
             }
             try {
-              createdSecretSnapshot = await gateway.createSecret(secretReq, {
-                capability: 'registryCredential',
-              })
+              createdSecretSnapshot = await withEffectCheck(req, (...check) =>
+                gateway.createSecret(secretReq, { capability: 'registryCredential' }, ...check)
+              )
             } catch (err) {
+              if (isFailedCheck(err)) throw err
               const k8sErr = extractK8sError(err)
               if (k8sErr && k8sErr.status < 500) {
                 res
@@ -2702,9 +2719,9 @@ export function createAdminRegistryRouter(
             stringData: managedOAuthSecret.data,
           }
           try {
-            createdOAuthClientSecretSnapshot = await gateway.createSecret(oauthSecretReq, {
-              capability: 'registryCredential',
-            })
+            createdOAuthClientSecretSnapshot = await withEffectCheck(req, (...check) =>
+              gateway.createSecret(oauthSecretReq, { capability: 'registryCredential' }, ...check)
+            )
           } catch (err) {
             // The OAuth client Secret write failed. Roll back the envSecret created
             // in Step 3 (if any) with the same identity-fenced helper dev uses for
@@ -2725,6 +2742,7 @@ export function createAdminRegistryRouter(
               })
               return
             }
+            if (isFailedCheck(err)) throw err
             const k8sErr = extractK8sError(err)
             if (k8sErr && k8sErr.status < 500) {
               res
@@ -2756,8 +2774,11 @@ export function createAdminRegistryRouter(
         // ── Step 4: Create the McpServer CR ───────────────────────────────
         // A create response without uid/resourceVersion does not prove what was
         // persisted, so it is answered as an ambiguous outcome (503) rather than a
-        // success; only a deterministic rejection lets the credential Secrets roll back.
+        // success; only a deterministic rejection lets the credential Secrets roll back,
+        // or a check that has failed, whatever the reason: nothing was sent then. This is
+        // the last write of the install. The report below completes it.
         try {
+          await beforeAdminEffect(req)
           const created = await gateway.createResource(
             'mcpservers',
             {
@@ -2785,7 +2806,7 @@ export function createAdminRegistryRouter(
           const k8sErr = extractK8sError(err)
           if (
             err instanceof RegistryInstallRollbackError ||
-            !isDeterministicRegistryNoCommit(err)
+            !(isDeterministicRegistryNoCommit(err) || isFailedCheck(err))
           ) {
             res.status(503).json({
               error: 'registry_resource_outcome_ambiguous',
@@ -2864,7 +2885,7 @@ export function createAdminRegistryRouter(
   if (gateway) {
     router.post(
       '/admin/registry/install-recipe',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const body = req.body as {
           recipeName?: string
           registryEntryName?: string
@@ -3021,9 +3042,11 @@ export function createAdminRegistryRouter(
         // credential is per-org and the mint is rotate-on-call, so one pass covers every
         // namespace with a single mint (see registryPullSecretService).
         if (recipeReferencesPlatformImage(recipeSpec)) {
+          await beforeAdminEffect(req)
           try {
             await ensureRegistryPullSecrets(gateway, platformWorkloadNamespaces())
           } catch (err) {
+            if (err instanceof KubernetesWriteUnknownError) throw err
             const mapped = pullSecretErrorResponse(err)
             res.status(mapped.status).json(mapped.body)
             return
@@ -3032,6 +3055,7 @@ export function createAdminRegistryRouter(
 
         // Step 4: Apply WorkflowRecipe CRD
         try {
+          await beforeAdminEffect(req)
           await gateway.createResource('workflowrecipes', {
             metadata: {
               name: recipeName,
@@ -3070,7 +3094,7 @@ export function createAdminRegistryRouter(
   if (gateway) {
     router.post(
       '/admin/registry/install-hook',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const body = req.body as {
           hostRef?: string
           registryEntryName?: string
@@ -3270,18 +3294,19 @@ export function createAdminRegistryRouter(
             return
           }
           try {
-            createdSecretSnapshot = await gateway.createSecret(
-              {
-                name: secretName,
-                namespace: targetNs,
-                type: 'Opaque',
-                labels: registryLabels,
-                annotations: credentialAnnotations,
-                stringData: credentials,
-              },
-              REGISTRY_SECRET_WRITE_OPTIONS
+            const secretReq: SecretUpsertRequest = {
+              name: secretName,
+              namespace: targetNs,
+              type: 'Opaque',
+              labels: registryLabels,
+              annotations: credentialAnnotations,
+              stringData: credentials,
+            }
+            createdSecretSnapshot = await withEffectCheck(req, (...check) =>
+              gateway.createSecret(secretReq, REGISTRY_SECRET_WRITE_OPTIONS, ...check)
             )
           } catch (err) {
+            if (isFailedCheck(err)) throw err
             const k8sErr = extractK8sError(err)
             if (k8sErr && k8sErr.status < 500) {
               res.status(k8sErr.status).json({ error: `Secret creation failed: ${k8sErr.message}` })
@@ -3310,6 +3335,8 @@ export function createAdminRegistryRouter(
         })
         if (attachPullSecret) {
           try {
+            // Inside of the try: a refusal takes the Secret of the hook back.
+            await beforeAdminEffect(req)
             await ensureRegistryPullSecret(gateway, targetNs)
           } catch (err) {
             if (secretCreated && createdSecretSnapshot) {
@@ -3323,6 +3350,7 @@ export function createAdminRegistryRouter(
                 return
               }
             }
+            if (isAdminRefusal(err) || err instanceof KubernetesWriteUnknownError) throw err
             const mapped = pullSecretErrorResponse(err)
             res.status(mapped.status).json(mapped.body)
             return
@@ -3361,6 +3389,7 @@ export function createAdminRegistryRouter(
 
         let createdHookSnapshot: RegistryResourceSnapshot | null = null
         try {
+          await beforeAdminEffect(req)
           const created = await gateway.createResource(
             'llmhooks',
             {
@@ -3377,7 +3406,7 @@ export function createAdminRegistryRouter(
           const k8sErr = extractK8sError(err)
           if (
             err instanceof RegistryInstallRollbackError ||
-            !isDeterministicRegistryNoCommit(err)
+            !(isDeterministicRegistryNoCommit(err) || isFailedCheck(err))
           ) {
             res.status(503).json({
               error: 'registry_resource_outcome_ambiguous',
@@ -3425,43 +3454,51 @@ export function createAdminRegistryRouter(
           // reads to the operator as an active guardrail that never runs
           // (fail-OPEN). Exhausted retries throw into the rollback below rather
           // than reporting a false success.
-          await addHookRefToHost(
-            gateway,
-            body.hostRef,
-            crName,
-            hookMeta.lifecyclePoints,
-            digest,
-            config.hostsNamespace
+          //
+          // The hook does nothing before a Host refers to it, so the administrator is
+          // checked for this write as well. A failed check takes the hook back.
+          const { hostRef } = body
+          await withEffectCheck(req, (...check) =>
+            addHookRefToHost(
+              gateway,
+              hostRef,
+              crName,
+              hookMeta.lifecyclePoints,
+              digest,
+              config.hostsNamespace,
+              ...check
+            )
           )
         } catch (err) {
-          const associationOutcome = isDeterministicRegistryNoCommit(err)
-            ? 'not-committed'
-            : await readRegistryAssociationOutcome(
-                gateway,
-                'hosts',
-                body.hostRef,
-                config.hostsNamespace,
-                hostBefore!,
-                spec => {
-                  const hooks = ((
-                    spec.guardrails as { hooks?: Record<string, unknown> } | undefined
-                  )?.hooks ?? {}) as Record<string, unknown>
-                  return hookMeta.lifecyclePoints.every(phase => {
-                    const refs = hooks[phase]
-                    return (
-                      Array.isArray(refs) &&
-                      refs.some(ref => {
-                        if (!ref || typeof ref !== 'object') return false
-                        const candidate = ref as { id?: unknown; digest?: unknown }
-                        return (
-                          candidate.id === crName &&
-                          (digest === undefined || candidate.digest === digest)
-                        )
-                      })
-                    )
-                  })
-                }
-              )
+          const associationOutcome =
+            isDeterministicRegistryNoCommit(err) || isFailedCheck(err)
+              ? 'not-committed'
+              : await readRegistryAssociationOutcome(
+                  gateway,
+                  'hosts',
+                  body.hostRef,
+                  config.hostsNamespace,
+                  hostBefore!,
+                  spec => {
+                    const hooks = ((
+                      spec.guardrails as { hooks?: Record<string, unknown> } | undefined
+                    )?.hooks ?? {}) as Record<string, unknown>
+                    return hookMeta.lifecyclePoints.every(phase => {
+                      const refs = hooks[phase]
+                      return (
+                        Array.isArray(refs) &&
+                        refs.some(ref => {
+                          if (!ref || typeof ref !== 'object') return false
+                          const candidate = ref as { id?: unknown; digest?: unknown }
+                          return (
+                            candidate.id === crName &&
+                            (digest === undefined || candidate.digest === digest)
+                          )
+                        })
+                      )
+                    })
+                  }
+                )
           if (associationOutcome === 'ambiguous') {
             res.status(503).json({
               error: 'registry_install_outcome_ambiguous',
@@ -3501,6 +3538,7 @@ export function createAdminRegistryRouter(
               })
               return
             }
+            if (isFailedCheck(err)) throw err
             const k8sErr = extractK8sError(err)
             const message =
               k8sErr?.message ||
@@ -3555,7 +3593,7 @@ export function createAdminRegistryRouter(
     // lock-step, so the digest pin doesn't trip and quarantine the hook.
     router.post(
       '/admin/registry/upgrade-hook',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const body = req.body as {
           hookName?: string
           registryEntryName?: string
@@ -3757,9 +3795,11 @@ export function createAdminRegistryRouter(
           registryUrl: config.registryUrl,
         })
         if (attachPullSecret) {
+          await beforeAdminEffect(req)
           try {
             await ensureRegistryPullSecret(gateway, llmHooksNs)
           } catch (err) {
+            if (err instanceof KubernetesWriteUnknownError) throw err
             const mapped = pullSecretErrorResponse(err)
             res.status(mapped.status).json(mapped.body)
             return
@@ -3834,6 +3874,7 @@ export function createAdminRegistryRouter(
           [REGISTRY_SPEC_DIGEST_ANNOTATION]: desiredSpecDigest,
         }
         const mutation = await executeRegistryResourceMutation(
+          req,
           gateway,
           'llmhooks',
           body.hookName,
@@ -3887,6 +3928,8 @@ export function createAdminRegistryRouter(
           })
           return
         }
+        // The hook is upgraded. Its Hosts follow whatever happens to the administrator:
+        // on one that stays behind the hook would not run.
         let syncedHosts: string[]
         try {
           syncedHosts = await syncHookRefsInHosts(
@@ -3947,7 +3990,7 @@ export function createAdminRegistryRouter(
   if (gateway) {
     router.delete(
       '/admin/registry/uninstall/:resourceName',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const resourceName = req.params.resourceName
         const resourceType = (req.query.type as string) || 'mcp-server' // "mcp-server" | "recipe"
         // Default namespace depends on the resource kind. Recipes are always
@@ -3981,13 +4024,17 @@ export function createAdminRegistryRouter(
               spec: {},
             })
             if (!current) {
+              await beforeAdminEffect(req)
               warnings.push(`WorkflowRecipe/${resourceName}: not found`)
             } else {
-              await gateway.deleteResource(
-                'workflowrecipes',
-                resourceName,
-                namespace,
-                resourcePreconditions(current)
+              await withEffectCheck(req, (...check) =>
+                gateway.deleteResource(
+                  'workflowrecipes',
+                  resourceName,
+                  namespace,
+                  resourcePreconditions(current),
+                  ...check
+                )
               )
               await waitForDeletion(
                 () => gateway.getResource('workflowrecipes', resourceName, namespace),
@@ -3996,6 +4043,7 @@ export function createAdminRegistryRouter(
               deleted.push(`WorkflowRecipe/${resourceName}`)
             }
           } catch (err) {
+            if (isAdminRefusal(err)) throw err
             res.status(503).json({
               error: 'registry_uninstall_outcome_ambiguous',
               outcome: 'repair_required',
@@ -4023,26 +4071,30 @@ export function createAdminRegistryRouter(
           const encryptionKey = uninstallEncryptionKey()
           let outcome: McpServerUninstallResult
           try {
-            outcome = await uninstallMcpServer(
-              {
-                gateway,
-                db: uninstallDb,
-                encryptionKey,
-                dcrDeps: { logger: log },
-                contextsNamespace: config.contextsNamespace,
-                logger: log,
-                awaitDeletion: ({ kind, name, namespace: ns }) =>
-                  kind === 'McpServer'
-                    ? waitForDeletion(
-                        () => gateway.getResource('mcpservers', name, ns),
-                        `McpServer/${name}`
-                      )
-                    : waitForDeletion(() => gateway.getSecret(name, ns), `Secret/${name}`),
-              },
-              { name: resourceName, namespace }
+            outcome = await withEffectCheck(req, (...check) =>
+              uninstallMcpServer(
+                {
+                  gateway,
+                  db: uninstallDb,
+                  encryptionKey,
+                  dcrDeps: { logger: log },
+                  contextsNamespace: config.contextsNamespace,
+                  logger: log,
+                  awaitDeletion: ({ kind, name, namespace: ns }) =>
+                    kind === 'McpServer'
+                      ? waitForDeletion(
+                          () => gateway.getResource('mcpservers', name, ns),
+                          `McpServer/${name}`
+                        )
+                      : waitForDeletion(() => gateway.getSecret(name, ns), `Secret/${name}`),
+                },
+                { name: resourceName, namespace },
+                ...check
+              )
             )
           } catch (err) {
-            // Only the CR read throws; nothing has been touched yet.
+            if (isAdminRefusal(err)) throw err
+            // Otherwise only the CR read throws; nothing has been touched yet.
             log.error(
               { err, resourceName, namespace },
               'McpServer read failed on registry uninstall'
@@ -4065,6 +4117,7 @@ export function createAdminRegistryRouter(
             // Every cleanup runs before the CR delete, so a missing CR is already
             // clean or was deleted out of band; cleaning by name would have no uid to
             // fence a same-name reinstall's state against.
+            await beforeAdminEffect(req)
             warnings.push(`McpServer/${resourceName}: not found`)
           } else if (outcome.status === 'incomplete') {
             res.status(503).json({
@@ -4104,7 +4157,7 @@ export function createAdminRegistryRouter(
   if (gateway) {
     router.post(
       '/admin/registry/upgrade',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const body = req.body as {
           serverName: string
           registryEntryName: string
@@ -4386,9 +4439,11 @@ export function createAdminRegistryRouter(
         // AFTER preflight — matching install — so a request that will 422 never mints a
         // rotate-on-call credential.
         if (attachEvenfirePullSecret) {
+          await beforeAdminEffect(req)
           try {
             await ensureRegistryPullSecret(gateway, namespace)
           } catch (err) {
+            if (err instanceof KubernetesWriteUnknownError) throw err
             const mapped = pullSecretErrorResponse(err)
             res.status(mapped.status).json(mapped.body)
             return
@@ -4420,10 +4475,14 @@ export function createAdminRegistryRouter(
 
           try {
             if (previousSecretSnapshot) {
-              const updatedSecret = await gateway.updateSecret(
-                secretRequest,
-                secretPreconditions(previousSecretSnapshot),
-                REGISTRY_SECRET_WRITE_OPTIONS
+              const expected = secretPreconditions(previousSecretSnapshot)
+              const updatedSecret = await withEffectCheck(req, (...check) =>
+                gateway.updateSecret(
+                  secretRequest,
+                  expected,
+                  REGISTRY_SECRET_WRITE_OPTIONS,
+                  ...check
+                )
               )
               mutatedSecretSnapshot = updatedSecret
               mutatedSecretPreconditions = secretPreconditions(updatedSecret)
@@ -4434,9 +4493,8 @@ export function createAdminRegistryRouter(
                 version: body.registryEntryVersion,
               })
             } else {
-              const created = await gateway.createSecret(
-                secretRequest,
-                REGISTRY_SECRET_WRITE_OPTIONS
+              const created = await withEffectCheck(req, (...check) =>
+                gateway.createSecret(secretRequest, REGISTRY_SECRET_WRITE_OPTIONS, ...check)
               )
               mutatedSecretSnapshot = created
               secretCreatedDuringUpgrade = true
@@ -4448,6 +4506,7 @@ export function createAdminRegistryRouter(
               })
             }
           } catch (err) {
+            if (isAdminRefusal(err)) throw err
             const k8sErr = extractK8sError(err)
             if (k8sErr && k8sErr.status < 500) {
               res.status(k8sErr.status).json({ error: k8sErr.message })
@@ -4499,6 +4558,7 @@ export function createAdminRegistryRouter(
         }
 
         const mutation = await executeRegistryResourceMutation(
+          req,
           gateway,
           'mcpservers',
           body.serverName,
@@ -4651,7 +4711,7 @@ export function createAdminRegistryRouter(
   if (gateway) {
     router.post(
       '/admin/registry/upgrade-recipe',
-      asyncHandler(async (req, res) => {
+      adminRoute('outside', async (req, res) => {
         const body = req.body as {
           recipeName: string
           registryEntryName: string
@@ -4846,9 +4906,11 @@ export function createAdminRegistryRouter(
         // public image to a private one, and without this the new CRD persists and then
         // fails at pull time while the request returns 200.
         if (recipeReferencesPlatformImage(recipeSpec)) {
+          await beforeAdminEffect(req)
           try {
             await ensureRegistryPullSecrets(gateway, platformWorkloadNamespaces())
           } catch (err) {
+            if (err instanceof KubernetesWriteUnknownError) throw err
             const mapped = pullSecretErrorResponse(err)
             res.status(mapped.status).json(mapped.body)
             return
@@ -4856,6 +4918,7 @@ export function createAdminRegistryRouter(
         }
 
         const mutation = await executeRegistryResourceMutation(
+          req,
           gateway,
           'workflowrecipes',
           body.recipeName,
@@ -4947,7 +5010,7 @@ export function createAdminRegistryRouter(
   async function prepareKeysRequest(
     req: Request,
     res: Response
-  ): Promise<{ admin: AdminUserRecord; orgName: string } | null> {
+  ): Promise<{ admin: RegistryAdmin; orgName: string } | null> {
     let authActive: boolean
     try {
       authActive = await isRegistryAuthActive()
@@ -4970,9 +5033,8 @@ export function createAdminRegistryRouter(
       res.status(409).json({ error: 'registry_url_not_configured' })
       return null
     }
-    const sub = (req as UiAuthedRequest).adminAuth?.sub
-    const admin = sub ? await findAdminById(sub) : null
-    if (!admin || admin.status !== 'active') {
+    const admin = await registryAdminOf(req)
+    if (!admin) {
       res.status(401).json({ error: 'unauthorized' })
       return null
     }
@@ -5002,6 +5064,10 @@ export function createAdminRegistryRouter(
   // any error carrying a numeric status is responded directly (incl. 5xx, so a
   // 502 integration error is NOT collapsed to 500 by the global handler).
   function handleKeysError(err: unknown, res: Response, next: NextFunction, orgName: string): void {
+    if (isAdminRefusal(err)) {
+      next(err)
+      return
+    }
     const status = (err as { status?: number }).status
     if (status === 403) {
       res.status(403).json({ error: 'forbidden', org: orgName })
@@ -5014,55 +5080,82 @@ export function createAdminRegistryRouter(
     next(err)
   }
 
-  router.get('/admin/registry/keys', keysRateLimit, async (req, res, next) => {
-    const ctx = await prepareKeysRequest(req, res)
-    if (!ctx) return
-    try {
-      const { keys } = await listKeys(ctx.admin, ctx.orgName)
-      res.json({ org: ctx.orgName, keys })
-    } catch (err) {
-      handleKeysError(err, res, next, ctx.orgName)
-    }
-  })
+  // The first request for keys or images signs the person up at the Registry, and gets
+  // their token there. So these two do not only read.
+  router.get(
+    '/admin/registry/keys',
+    keysRateLimit,
+    adminRoute('outside', async (req, res, next) => {
+      const ctx = await prepareKeysRequest(req, res)
+      if (!ctx) return
+      try {
+        const { keys } = await withEffectCheck(req, (...check) =>
+          listKeys(ctx.admin, ctx.orgName, ...check)
+        )
+        res.json({ org: ctx.orgName, keys })
+      } catch (err) {
+        handleKeysError(err, res, next, ctx.orgName)
+      }
+    })
+  )
 
   // Org container images (+ tags) for the Marketplace images area. Same
   // owner-gated org resolution + error mapping as the keys read.
-  router.get('/admin/registry/images', keysRateLimit, async (req, res, next) => {
-    const ctx = await prepareKeysRequest(req, res)
-    if (!ctx) return
-    try {
-      const { images } = await listImages(ctx.admin, ctx.orgName)
-      res.json({ org: ctx.orgName, images })
-    } catch (err) {
-      handleKeysError(err, res, next, ctx.orgName)
-    }
-  })
+  router.get(
+    '/admin/registry/images',
+    keysRateLimit,
+    adminRoute('outside', async (req, res, next) => {
+      const ctx = await prepareKeysRequest(req, res)
+      if (!ctx) return
+      try {
+        const { images } = await withEffectCheck(req, (...check) =>
+          listImages(ctx.admin, ctx.orgName, ...check)
+        )
+        res.json({ org: ctx.orgName, images })
+      } catch (err) {
+        handleKeysError(err, res, next, ctx.orgName)
+      }
+    })
+  )
 
-  router.post('/admin/registry/keys', keysRateLimit, async (req, res, next) => {
-    const ctx = await prepareKeysRequest(req, res)
-    if (!ctx) return
-    try {
-      const created = await createKey(ctx.admin, ctx.orgName, {
-        description: req.body?.description,
-        scopes: req.body?.scopes,
-        expiresInDays: req.body?.expiresInDays,
-      })
-      res.status(201).json(created)
-    } catch (err) {
-      handleKeysError(err, res, next, ctx.orgName)
-    }
-  })
+  router.post(
+    '/admin/registry/keys',
+    keysRateLimit,
+    adminRoute('outside', async (req, res, next) => {
+      const ctx = await prepareKeysRequest(req, res)
+      if (!ctx) return
+      try {
+        const input = {
+          description: req.body?.description,
+          scopes: req.body?.scopes,
+          expiresInDays: req.body?.expiresInDays,
+        }
+        const created = await withEffectCheck(req, (...check) =>
+          createKey(ctx.admin, ctx.orgName, input, ...check)
+        )
+        res.status(201).json(created)
+      } catch (err) {
+        handleKeysError(err, res, next, ctx.orgName)
+      }
+    })
+  )
 
-  router.delete('/admin/registry/keys/:id', keysRateLimit, async (req, res, next) => {
-    const ctx = await prepareKeysRequest(req, res)
-    if (!ctx) return
-    try {
-      await revokeKey(ctx.admin, ctx.orgName, req.params.id)
-      res.status(204).end()
-    } catch (err) {
-      handleKeysError(err, res, next, ctx.orgName)
-    }
-  })
+  router.delete(
+    '/admin/registry/keys/:id',
+    keysRateLimit,
+    adminRoute('outside', async (req, res, next) => {
+      const ctx = await prepareKeysRequest(req, res)
+      if (!ctx) return
+      try {
+        await withEffectCheck(req, (...check) =>
+          revokeKey(ctx.admin, ctx.orgName, req.params.id, ...check)
+        )
+        res.status(204).end()
+      } catch (err) {
+        handleKeysError(err, res, next, ctx.orgName)
+      }
+    })
+  )
 
   // ── Cross-org grants + owned entries (org self-service, machine-proxied) ──────
   // Owner-side: an org admin manages pull grants for their OWN published plugins
@@ -5165,31 +5258,34 @@ export function createAdminRegistryRouter(
     return Number.isFinite(n) && n >= 0 ? n : undefined
   }
 
-  router.post('/admin/registry/grants', grantsRateLimit, async (req, res, next) => {
-    const ctx = await resolveSelfServiceOrg(req, res)
-    if (!ctx) return
-    const pluginName = req.body?.pluginName
-    const granteeOrg = req.body?.granteeOrg
-    if (
-      typeof pluginName !== 'string' ||
-      !pluginName ||
-      typeof granteeOrg !== 'string' ||
-      !granteeOrg
-    ) {
-      res.status(400).json({ error: 'missing_fields' })
-      return
-    }
-    try {
-      const created = await createOrgGrant(ctx.orgName, {
-        pluginName,
-        granteeOrg,
-        actingUserId: ctx.actingUserId,
-      })
-      res.status(201).json(created ?? {})
-    } catch (err) {
-      handleRegistryProxyError(err, res, next)
-    }
-  })
+  router.post(
+    '/admin/registry/grants',
+    grantsRateLimit,
+    adminRoute('outside', async (req, res, next) => {
+      const ctx = await resolveSelfServiceOrg(req, res)
+      if (!ctx) return
+      const pluginName = req.body?.pluginName
+      const granteeOrg = req.body?.granteeOrg
+      if (
+        typeof pluginName !== 'string' ||
+        !pluginName ||
+        typeof granteeOrg !== 'string' ||
+        !granteeOrg
+      ) {
+        res.status(400).json({ error: 'missing_fields' })
+        return
+      }
+      try {
+        const input = { pluginName, granteeOrg, actingUserId: ctx.actingUserId }
+        const created = await withEffectCheck(req, (...check) =>
+          createOrgGrant(ctx.orgName, input, ...check)
+        )
+        res.status(201).json(created ?? {})
+      } catch (err) {
+        handleRegistryProxyError(err, res, next)
+      }
+    })
+  )
 
   // Registry returns { grants: OrgGrant[] } (sub-project-1 contract); forwarded
   // verbatim, coalesced to { grants: [] } on an (contract-violating) empty body
@@ -5207,16 +5303,22 @@ export function createAdminRegistryRouter(
     }
   })
 
-  router.delete('/admin/registry/grants/:id', grantsRateLimit, async (req, res, next) => {
-    const ctx = await resolveSelfServiceOrg(req, res)
-    if (!ctx) return
-    try {
-      await revokeOrgGrant(ctx.orgName, req.params.id, ctx.actingUserId)
-      res.status(204).end()
-    } catch (err) {
-      handleRegistryProxyError(err, res, next)
-    }
-  })
+  router.delete(
+    '/admin/registry/grants/:id',
+    grantsRateLimit,
+    adminRoute('outside', async (req, res, next) => {
+      const ctx = await resolveSelfServiceOrg(req, res)
+      if (!ctx) return
+      try {
+        await withEffectCheck(req, (...check) =>
+          revokeOrgGrant(ctx.orgName, req.params.id, ctx.actingUserId, ...check)
+        )
+        res.status(204).end()
+      } catch (err) {
+        handleRegistryProxyError(err, res, next)
+      }
+    })
+  )
 
   // Registry returns { grants: GrantedToMeItem[] } (sub-project-1 contract);
   // forwarded verbatim, coalesced to { grants: [] } on an (contract-violating)

@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Pool, type PoolClient } from 'pg'
 import type { GfsKey, Uuid } from '../src/services/gfsWatch/keys.js'
 import { registryTestDatabase } from './helpers/gfsWatchRegistryEnv.js'
@@ -439,6 +442,145 @@ describeRealPostgres('GFS watch authorization window on real Postgres', () => {
       expect(co.conn.phase).toBe('ready')
     } finally {
       h.modules.config.config.desktopGfsOperatorLinkingEnabled = flag
+    }
+  })
+
+  describe('a linked operator once the old administrator accounts are closed', () => {
+    let row: Record<string, unknown>
+    beforeAll(async () => {
+      row = (await h.writer.query('SELECT * FROM identity_authority')).rows[0]
+      const { config } = h.modules.config
+      const flag = config.desktopGfsOperatorLinkingEnabled
+      config.desktopGfsOperatorLinkingEnabled = true
+      // Nothing that can fail follows the change, so it is always undone.
+      return () => {
+        config.desktopGfsOperatorLinkingEnabled = flag
+      }
+    })
+    afterEach(async () => {
+      await h.writer.query(
+        `INSERT INTO identity_authority SELECT * FROM jsonb_populate_record(NULL::identity_authority, $1)
+         ON CONFLICT DO NOTHING`,
+        [JSON.stringify(row)]
+      )
+    })
+
+    const closeOldAccounts = () => h.writer.query('DELETE FROM identity_authority')
+
+    async function linkedAndOrdinary() {
+      b = await h.build()
+      const [operator, user] = [await h.createUser(), await h.createUser()]
+      await h.authz.link(operator.userId, await h.authz.createAdmin())
+      const f = await h.tree.add('file')
+      await h.barrier()
+      const linked = await ready(operator, [])
+      expect(linked.conn.principalKind).toBe('linked_operator')
+      const ordinary = await ready(user, [])
+      return { linked, ordinary, key: h.key('file', f) }
+    }
+
+    it('gets no token for a key that it adds, and is reauthorized', async () => {
+      const { linked, key } = await linkedAndOrdinary()
+      await closeOldAccounts()
+      const reads = h.reads.length
+      await h.notifyCmd({
+        c: linked.conn.connId,
+        s: 1,
+        u: linked.conn.binding.userId,
+        g: linked.conn.binding.authGeneration,
+        r: randomUUID() as Uuid,
+        keys: new Set([key]),
+      })
+      await until(() => closings(linked.socket).length > 0)
+      expect(reauthorized(linked.socket)).toBe(true)
+      expect(h.reads.length).toBe(reads)
+    })
+
+    it('is reauthorized at its next heartbeat, and nobody else is', async () => {
+      const { linked, ordinary } = await linkedAndOrdinary()
+      await closeOldAccounts()
+      await b.advance(20_000)
+      await until(() => closings(linked.socket).length > 0)
+      expect(reauthorized(linked.socket)).toBe(true)
+      await b.advance(20_000)
+      expect(closings(ordinary.socket)).toEqual([])
+      expect(ordinary.conn.phase).toBe('ready')
+    })
+
+    it('stays open when a check fails, and is asked again at the next heartbeat', async () => {
+      const failedChecks = async () =>
+        (await h.modules.metrics.gfsWatchTotalFailedTotal.get()).values
+          .filter(value => value.labels.label === 'operator-link')
+          .reduce((sum, value) => sum + value.value, 0)
+      const { linked } = await linkedAndOrdinary()
+      const before = await failedChecks()
+      // The query then fails with an error that is not a missing table.
+      await h.writer.query('ALTER TABLE identity_authority RENAME COLUMN mode TO mode_away')
+      try {
+        await b.advance(20_000)
+        await expect.poll(failedChecks, { timeout: 8_000 }).toBe(before + 1)
+      } finally {
+        await h.writer.query('ALTER TABLE identity_authority RENAME COLUMN mode_away TO mode')
+      }
+      expect(closings(linked.socket)).toEqual([])
+      expect(linked.conn.phase).toBe('ready')
+      await closeOldAccounts()
+      await b.advance(20_000)
+      await until(() => closings(linked.socket).length > 0)
+      expect(reauthorized(linked.socket)).toBe(true)
+    })
+  })
+
+  it('a stream linked to a member account is reauthorized after its demotion', async () => {
+    const { config } = h.modules.config
+    const usual = {
+      identityFloorDir: config.identityFloorDir,
+      desktopGfsOperatorLinkingEnabled: config.desktopGfsOperatorLinkingEnabled,
+    }
+    const { rows } = await h.writer.query('DELETE FROM identity_authority RETURNING *')
+    const floor = await mkdtemp(join(tmpdir(), 'gfs-watch-floor-'))
+    try {
+      await writeFile(join(floor, 'identityAuthority'), 'canonical')
+      await writeFile(join(floor, 'deploymentId'), 'fixture')
+      Object.assign(config, { identityFloorDir: floor, desktopGfsOperatorLinkingEnabled: true })
+      await h.writer.query(
+        `INSERT INTO identity_authority (singleton, mode, setup_state, deployment_id)
+         VALUES (true, 'canonical', 'initialized', 'fixture')`
+      )
+      b = await h.build()
+      const [operator, parent] = [await h.createUser(), await h.createUser()]
+      await h.writer.query('UPDATE users SET is_administrator = true WHERE id = $1', [
+        parent.userId,
+      ])
+      await h.writer.query(
+        `INSERT INTO gfs_desktop_operator_links
+           (id, lineage_id, generation, state, source, row_version, user_id,
+            canonical_admin_user_id, created_by_canonical_admin_user_id)
+         VALUES (gen_random_uuid(), gen_random_uuid(), 1, 'active', 'initial_setup', 1, $1, $2, $2)`,
+        [operator.userId, parent.userId]
+      )
+      await h.barrier()
+      const linked = await ready(operator, [])
+      expect(linked.conn.principalKind).toBe('linked_operator')
+      await b.advance(20_000)
+      await sleep(200)
+      expect(closings(linked.socket)).toEqual([])
+
+      await h.writer.query('UPDATE users SET is_administrator = false WHERE id = $1', [
+        parent.userId,
+      ])
+      await b.advance(20_000)
+      await until(() => closings(linked.socket).length > 0)
+      expect(reauthorized(linked.socket)).toBe(true)
+    } finally {
+      Object.assign(config, usual)
+      await h.writer.query('DELETE FROM identity_authority')
+      await h.writer.query(
+        `INSERT INTO identity_authority
+         SELECT * FROM jsonb_populate_record(NULL::identity_authority, $1)`,
+        [JSON.stringify(rows[0])]
+      )
+      await rm(floor, { recursive: true, force: true })
     }
   })
 

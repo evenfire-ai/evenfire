@@ -13,6 +13,7 @@ import {
   readHostCodexConnectionRef,
   recordCodexCatalogOutcome,
 } from './codexSubscriptionConnection.js'
+import type { SubscriptionWork } from './subscriptionAdmin.js'
 import { boundDiscoveredCatalogModels } from './subscriptionCatalogBounds.js'
 
 const log = rootLogger.child({ module: 'codex-subscription-catalog' })
@@ -381,13 +382,16 @@ export async function rebuildLiveCodexUnionAllowlist(db: DbClient): Promise<void
  * fenced UPDATE row-locks the connection first, so concurrent syncs on one
  * revision serialize and exactly one commits an outcome. Callers publish the
  * runtime allowlist only after this resolves (i.e. after commit).
+ *
+ * `options.admin` is the administrator who asked, checked before the provider call
+ * and in the transaction. The scheduled synchronisation has none.
  */
 export async function syncCodexSubscriptionCatalog(
   db: DbClient,
   transport: CodexCatalogTransport,
   accessToken: string,
   expected?: { credentialRevision?: number; catalogRevision?: number; connectionKey?: string },
-  options: { withTransaction?: CodexTransactionRunner } = {}
+  options: SubscriptionWork & { withTransaction?: CodexTransactionRunner } = {}
 ): Promise<{
   outcome: CodexCatalogOutcome
   connection: CodexSubscriptionSafeConnection | null
@@ -402,10 +406,11 @@ export async function syncCodexSubscriptionCatalog(
   }
   const expectedCredentialRevision = expected?.credentialRevision ?? connection.credentialRevision
   const expectedCatalogRevision = expected?.catalogRevision ?? connection.catalogRevision
+  await options.admin?.check()
   const result = boundCodexCatalogResult(await transport.listModels({ accessToken }))
   const outcomePlan = planCodexCatalogReconcile([], result)
   const runInTransaction = options.withTransaction ?? codexTransactionRunnerFor(db)
-  const committed = await runInTransaction(async tx => {
+  const store = async (tx: DbClient) => {
     const recorded = await recordCodexCatalogOutcome(tx, {
       catalogStatus: outcomePlan.catalogStatus as CodexSubscriptionCatalogStatus,
       connectionStatus: outcomePlan.connectionStatus,
@@ -422,7 +427,11 @@ export async function syncCodexSubscriptionCatalog(
     const staled = await staleMissing(tx, connection.id, plan.stale)
     await rebuildLiveCodexUnionAllowlist(tx)
     return { recorded, added, refreshed, staled }
-  })
+  }
+  // The provider has only been read: an administrator who is none any more stores nothing.
+  const committed = await (options.admin
+    ? options.admin.write(tx => (tx ? store(tx) : runInTransaction(store)))
+    : runInTransaction(store))
   const { recorded, added, refreshed, staled } = committed
   if (!recorded) {
     log.warn(
@@ -433,6 +442,7 @@ export async function syncCodexSubscriptionCatalog(
     log.info(
       {
         event: 'codex_catalog_reconciled',
+        startedBy: options.startedBy,
         outcome: outcomePlan.catalogStatus,
         added,
         refreshed,

@@ -22,3 +22,16 @@ export const EXTERNAL_CHANNEL_IDENTITY_KEY_LOCK_CLASS = 0x50523203
 
 /** Serializes the runs that set the runtime role logins. */
 export const RUNTIME_ROLE_LOGIN_LOCK_CLASS = 0x50523204
+
+/**
+ * Serializes the changes that depend on who all the administrators are, such as
+ * keeping the last one. There is one key, 0: the population of the deployment.
+ */
+export const IDENTITY_POPULATION_LOCK_CLASS = 0x50523205
+
+/**
+ * Puts a change of one user, such as a demotion or a sign-out, in line with the
+ * writes that the user makes as an administrator. A write takes the key of its
+ * user shared, a change takes it exclusive.
+ */
+export const IDENTITY_PRINCIPAL_LOCK_CLASS = 0x50523206

@@ -1,6 +1,7 @@
 import { type Request, type Response, Router } from 'express'
 import { asyncHandler } from '../../../http/asyncHandler.js'
 import type { K8sGateway } from '../../../k8s.js'
+import { beforeAdminEffect } from '../../../services/identity/adminEffect.js'
 import { K8sNotFoundError } from '../../../services/resourceService.js'
 import {
   WORKFLOW_RECIPE_PLURAL,
@@ -31,6 +32,7 @@ export function createAdminWorkflowReadRoutes(gateway: K8sGateway): Router {
       if (!caller) return
 
       const recipes = await getAuthorizedRecipeResources(caller, gateway)
+      await beforeAdminEffect(req)
       res.json({ items: recipes, count: recipes.length })
     })
   )
@@ -55,6 +57,7 @@ export function createAdminWorkflowReadRoutes(gateway: K8sGateway): Router {
 
       try {
         const resource = await gateway.getResource(WORKFLOW_RECIPE_PLURAL, name, ns)
+        await beforeAdminEffect(req)
         res.json(resource)
       } catch (err) {
         if (err instanceof K8sNotFoundError) {
@@ -91,6 +94,7 @@ export function createAdminWorkflowReadRoutes(gateway: K8sGateway): Router {
         >
         const status = asRecord(resource.status) ?? {}
         const { activeRuns, lastRun } = await getWorkflowHealth(ns, name)
+        await beforeAdminEffect(req)
         res.json({
           recipe: `${ns}/${name}`,
           phase: status.phase ?? 'Unknown',

@@ -103,9 +103,10 @@ export function parseResourceChanged(payload: unknown): ResourceChanged | null {
 export type AuthzSubjectType = 'operator' | 'user' | 'team' | 'host' | 'context'
 
 /**
- * One `gfs_authz_changed` key. `u` a user (memberships, operator links), `a` a
- * control admin, `s` a grant or share subject. Only `user` and `team`
- * subjects carry an id; the others are emitted with an empty one.
+ * One `gfs_authz_changed` key. `u` a user (memberships, operator links, the
+ * administrator flag and its generation), `a` a control admin, `s` a grant or
+ * share subject. Only `user` and `team` subjects carry an id; the others are
+ * emitted with an empty one.
  */
 export type AuthzKey =
   | { kind: 'u'; id: Uuid }

@@ -1,13 +1,20 @@
 import { randomUUID } from 'node:crypto'
-import { pool, withTransaction } from '../../db.js'
+import { type DbTransactionClient, pool, withTransaction } from '../../db.js'
 import type { K8sGateway } from '../../k8s.js'
 import {
+  WorkflowGrantsChangedError,
   listTeamWorkflowGrants,
+  listWorkflowGrantUserIds,
   listWorkflowGrants,
   setTeamWorkflowGrants,
   setWorkflowGrants,
 } from '../directory/index.js'
+import { type ActingAdmin, actingAdminId, adminKindColumns } from '../identity/adminActor.js'
+import { writeWithProof } from '../identity/adminEffect.js'
+import type { CanonicalAdminProof } from '../identity/adminProof.js'
+import { replacePeople } from '../identity/replacePeople.js'
 import { appendControlApiPermissionEventsInTransaction } from '../tracing/controlApiPermissionEvents.js'
+import { effectStarterOf } from './workflowCallerService.js'
 import { findRecipeNamespace, isRecipeNamespaceAllowed } from './workflowRecipeAccessService.js'
 
 const MAX_GRANTS_PER_RECIPE = 500
@@ -52,7 +59,8 @@ export async function replaceWorkflowRecipeGrants(params: {
   gateway: K8sGateway
   recipeNamespace: string
   recipeName: string
-  operatorUserId: string
+  operatorUserId: ActingAdmin
+  proof?: CanonicalAdminProof
   rawUserIds: unknown
 }) {
   const { gateway, recipeNamespace: ns, recipeName: name } = params
@@ -90,14 +98,19 @@ export async function replaceWorkflowRecipeGrants(params: {
     }
   }
 
-  return setWorkflowGrants(ns, name, unique, params.operatorUserId)
+  return replacePeople(effectStarterOf(params), unique, {
+    read: () => listWorkflowGrantUserIds(ns, name),
+    replace: (...within) => setWorkflowGrants(ns, name, unique, params.operatorUserId, ...within),
+    isOtherList: error => error instanceof WorkflowGrantsChangedError,
+  })
 }
 
 export async function replaceWorkflowRecipeTeamGrants(params: {
   gateway: K8sGateway
   recipeNamespace: string
   recipeName: string
-  operatorUserId: string
+  operatorUserId: ActingAdmin
+  proof?: CanonicalAdminProof
   rawTeamIds: unknown
 }) {
   const { gateway, recipeNamespace: ns, recipeName: name } = params
@@ -135,14 +148,19 @@ export async function replaceWorkflowRecipeTeamGrants(params: {
     }
   }
 
-  return setTeamWorkflowGrants(ns, name, unique, params.operatorUserId)
+  return writeWithProof(effectStarterOf(params), db =>
+    db
+      ? setTeamWorkflowGrants(ns, name, unique, params.operatorUserId, db)
+      : setTeamWorkflowGrants(ns, name, unique, params.operatorUserId)
+  )
 }
 
 export async function allowWorkflowRecipeApprovalTeam(params: {
   gateway: K8sGateway
   recipeNamespace: string
   recipeName: string
-  actorUserId: string
+  actorUserId: ActingAdmin
+  proof?: CanonicalAdminProof
   teamId: string
 }) {
   const { gateway, recipeNamespace: ns, recipeName: name } = params
@@ -162,7 +180,8 @@ export async function allowWorkflowRecipeApprovalTeam(params: {
     throw new WorkflowGrantHttpError(404, { error: `Team ${teamId} not found` })
   }
 
-  await withTransaction(async db => {
+  const kind = adminKindColumns(params.actorUserId, 6, { namespace: 'admin_actor_namespace' })
+  const allow = async (db: DbTransactionClient): Promise<void> => {
     const operationId = randomUUID()
     const inserted = await db.query(
       `WITH inserted AS (
@@ -172,9 +191,9 @@ export async function allowWorkflowRecipeApprovalTeam(params: {
          RETURNING team_id
        ), audit AS (
          INSERT INTO workflow_recipe_allowed_teams_audit (
-           actor_user_id, target_team_id, recipe_namespace, recipe_name, action, payload_json
+           actor_user_id, target_team_id, recipe_namespace, recipe_name, action, payload_json${kind.names}
          )
-         SELECT $4::uuid, team_id, $1, $2, 'allow', $5::jsonb
+         SELECT $4::uuid, team_id, $1, $2, 'allow', $5::jsonb${kind.values}
            FROM inserted
        )
        SELECT team_id::text AS "teamId" FROM inserted`,
@@ -182,8 +201,9 @@ export async function allowWorkflowRecipeApprovalTeam(params: {
         ns,
         name,
         teamId,
-        params.actorUserId,
+        actingAdminId(params.actorUserId),
         JSON.stringify({ administrative_operation_id: operationId }),
+        ...kind.params,
       ]
     )
     if ((inserted.rowCount ?? 0) === 0) return
@@ -201,7 +221,8 @@ export async function allowWorkflowRecipeApprovalTeam(params: {
         },
       ],
     })
-  })
+  }
+  await writeWithProof(effectStarterOf(params), db => (db ? allow(db) : withTransaction(allow)))
 
   return { teamId }
 }
@@ -239,7 +260,8 @@ export async function revokeWorkflowRecipeApprovalTeam(params: {
   gateway: K8sGateway
   recipeNamespace: string
   recipeName: string
-  actorUserId: string
+  actorUserId: ActingAdmin
+  proof?: CanonicalAdminProof
   teamId: string
 }) {
   const { gateway, recipeNamespace: ns, recipeName: name } = params
@@ -252,7 +274,8 @@ export async function revokeWorkflowRecipeApprovalTeam(params: {
     throw new WorkflowGrantHttpError(400, { error: `Invalid teamId format: "${params.teamId}"` })
   }
 
-  const removed = await withTransaction(async db => {
+  const kind = adminKindColumns(params.actorUserId, 6, { namespace: 'admin_actor_namespace' })
+  const revoke = async (db: DbTransactionClient): Promise<boolean> => {
     const operationId = randomUUID()
     const result = await db.query(
       `WITH deleted AS (
@@ -261,9 +284,9 @@ export async function revokeWorkflowRecipeApprovalTeam(params: {
           RETURNING team_id
        ), audit AS (
          INSERT INTO workflow_recipe_allowed_teams_audit (
-           actor_user_id, target_team_id, recipe_namespace, recipe_name, action, payload_json
+           actor_user_id, target_team_id, recipe_namespace, recipe_name, action, payload_json${kind.names}
          )
-         SELECT $4::uuid, team_id, $1, $2, 'revoke', $5::jsonb
+         SELECT $4::uuid, team_id, $1, $2, 'revoke', $5::jsonb${kind.values}
            FROM deleted
        )
        SELECT team_id::text AS "teamId" FROM deleted`,
@@ -271,8 +294,9 @@ export async function revokeWorkflowRecipeApprovalTeam(params: {
         ns,
         name,
         teamId,
-        params.actorUserId,
+        actingAdminId(params.actorUserId),
         JSON.stringify({ administrative_operation_id: operationId }),
+        ...kind.params,
       ]
     )
     if ((result.rowCount ?? 0) === 0) return false
@@ -291,7 +315,10 @@ export async function revokeWorkflowRecipeApprovalTeam(params: {
       ],
     })
     return true
-  })
+  }
+  const removed = await writeWithProof(effectStarterOf(params), db =>
+    db ? revoke(db) : withTransaction(revoke)
+  )
 
   return { teamId, removed }
 }

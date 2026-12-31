@@ -2,6 +2,7 @@ import {
   ApprovalRequiresVersionError,
   approvalBlocksEqual,
 } from '../src/services/hostApprovalRules.js'
+import type { EffectCheck } from '../src/services/identity/adminEffect.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 import {
   type SecretConstraintOptions,
@@ -123,6 +124,12 @@ export type MockGatewayResourceCreateFault = (input: {
   snapshot: ResourceRecord
 }) => void | Promise<void>
 
+/**
+ * The real gateway awaits a `check` right before each write, so every write here
+ * calls it at the same point, and a rejection leaves the store unchanged. It is
+ * awaited only when one was passed: some callers read the store without awaiting
+ * their write.
+ */
 export class MockGateway {
   private readonly ns: string
   private identitySequence = 0
@@ -441,7 +448,8 @@ export class MockGateway {
           metadata?: { labels?: Record<string, string> }
           spec: Record<string, unknown>
         } | null>,
-    namespace?: string
+    namespace?: string,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = namespace || this.ns
     const existing = this.store[plural].get(this.key(name, ns))
@@ -450,6 +458,7 @@ export class MockGateway {
     }
     const next = await mutate(existing)
     if (!next) return existing
+    if (check) await check()
     const updated: ResourceRecord = {
       metadata: {
         ...existing.metadata,
@@ -469,10 +478,12 @@ export class MockGateway {
     plural: ResourceType,
     name: string,
     namespace?: string,
-    precondition?: ResourcePreconditions
+    precondition?: ResourcePreconditions,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = namespace || this.ns
     const key = this.key(name, ns)
+    if (check) await check()
     this.assertResourcePrecondition(name, this.store[plural].get(key), precondition)
     const existed = this.store[plural].delete(key)
     return { deleted: existed, name, namespace: ns }
@@ -513,10 +524,15 @@ export class MockGateway {
     }
   }
 
-  async createSecret(req: unknown, opts?: SecretConstraintOptions): Promise<SecretSnapshot> {
+  async createSecret(
+    req: unknown,
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
+  ): Promise<SecretSnapshot> {
     const body = req as SecretUpsertRequest
     assertValidSecretConstraints(body, opts)
     assertValidSecretWriteKeys(body)
+    if (check) await check()
     const key = this.key(body.name, body.namespace)
     if (this.secretStore.has(key)) {
       const err = new Error(`secrets "${body.name}" already exists`) as Error & {
@@ -559,7 +575,8 @@ export class MockGateway {
   async updateSecret(
     req: unknown,
     precondition?: SecretPreconditions,
-    opts?: SecretConstraintOptions
+    opts?: SecretConstraintOptions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     const body = req as SecretUpsertRequest
     const key = this.key(body.name, body.namespace)
@@ -576,6 +593,7 @@ export class MockGateway {
     assertMutablePreservedSecretType(existing.type)
     assertValidSecretConstraints(body, opts, existing.annotations)
     assertValidSecretWriteKeys(body)
+    if (check) await check()
     this.assertPrecondition(body.name, existing, precondition)
     const effectiveAnnotations = resolveSecretAnnotationsForReplace(
       existing.annotations,
@@ -605,7 +623,8 @@ export class MockGateway {
   async mergeSecret(
     req: unknown,
     opts?: SecretConstraintOptions,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     const body = req as SecretUpsertRequest
     const key = this.key(body.name, body.namespace)
@@ -622,6 +641,7 @@ export class MockGateway {
     assertMutablePreservedSecretType(existing.type)
     assertValidSecretConstraints(body, opts, existing.annotations)
     assertValidSecretWriteKeys(body)
+    if (check) await check()
     this.assertPrecondition(body.name, existing, precondition)
     const effectiveAnnotations = mergePatchMap(
       existing.annotations,
@@ -752,7 +772,8 @@ export class MockGateway {
       namespace?: string
       key: string
     },
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<SecretSnapshot> {
     assertValidSecretDataKey(req.key)
     const ns = req.namespace || this.ns
@@ -767,6 +788,7 @@ export class MockGateway {
       err.code = 404
       throw err
     }
+    if (check) await check()
     this.assertPrecondition(req.name, existing, precondition)
     assertMutablePreservedSecretType(existing.type ?? 'Opaque')
     const updated = {
@@ -784,10 +806,12 @@ export class MockGateway {
   async deleteSecret(
     name: string,
     namespace?: string,
-    precondition?: SecretPreconditions
+    precondition?: SecretPreconditions,
+    check?: EffectCheck
   ): Promise<unknown> {
     const ns = namespace || this.ns
     const key = this.key(name, ns)
+    if (check) await check()
     this.assertPrecondition(name, this.secretStore.get(key), precondition)
     const deleted = this.secretStore.delete(key)
     return { deleted, name, namespace: ns }

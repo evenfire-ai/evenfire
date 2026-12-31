@@ -18,7 +18,8 @@ export type OidcEmailState = 'verified' | 'unverified' | 'domain_claim_missing' 
 
 const NOT_ELIGIBLE: OidcEligibility = Object.freeze({ eligible: false, reason: 'not_eligible' })
 
-const MAX_EMAIL_LENGTH = 320
+/** A password sign-in accepts no longer address either. */
+export const MAX_EMAIL_LENGTH = 320
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 /** Printable ASCII without space: no whitespace, control or non-ASCII characters. */
 const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
@@ -30,7 +31,7 @@ const PRINTABLE_ASCII = /^[\x21-\x7e]+$/
  * non-ASCII letters to ASCII (U+0130 to 'i', U+212A to 'k'), so a claim for a
  * different mailbox could match another account's lowercased address.
  */
-function isPlausibleEmail(value: unknown): value is string {
+export function isPlausibleEmail(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     value.length <= MAX_EMAIL_LENGTH &&
@@ -142,6 +143,20 @@ export function evaluateOidcEligibility(
   }
 
   return Object.freeze({ eligible: true, guest })
+}
+
+/**
+ * Whether the provider proves the person receives mail at the address:
+ * `email_verified` is present and exactly `true`. Entra's `xms_edov` attests
+ * only the email's domain, so it never counts here, although `oidcEmailState`
+ * accepts it as a verified email. A plain sign-in (no invitation link) needs
+ * this proof before it may use a pending invitation to create the account
+ * while account creation is off: the invitation link proves the mailbox by
+ * itself, a plain sign-in has nothing else that does.
+ */
+export function oidcMailboxProof(proof: VerifiedOidcIdentityProof): boolean {
+  const claim = observe(proof, 'email_verified')
+  return claim.status === 'present' && claim.value === true
 }
 
 /**

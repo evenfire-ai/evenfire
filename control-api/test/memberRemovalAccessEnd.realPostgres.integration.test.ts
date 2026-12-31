@@ -18,6 +18,7 @@ import { redeemDesktopSignInCode } from '../src/services/auth/oidcDesktopSignInR
 import { setUserAgents } from '../src/services/directory/agentAccess.js'
 import { setUserContexts } from '../src/services/directory/contextAccess.js'
 import { passwordLoginData } from '../src/services/directory/login.js'
+import { endOpenPasswordResetsInTransaction } from '../src/services/directory/memberAccessEnd.js'
 import {
   acceptInvitationById,
   createPasswordSetupInvitationForUser,
@@ -932,6 +933,140 @@ describeRealPostgres('member removal ends the access of the member on real Postg
 
       expect(await states(invitations)).toEqual(open.map(({ status }) => status))
     })
+  })
+
+  describe('when the open password resets of a person end', () => {
+    type Reset = {
+      email: string
+      subject?: FixtureUser
+      purpose?: 'member_invitation' | 'password_reset'
+      status?: 'draft' | 'pending' | 'accepted'
+    }
+    const endResets = async (userId: string, options?: { except?: string }) => {
+      const db = await testPool.connect()
+      try {
+        await db.query('BEGIN')
+        await db.query(`SELECT 1 FROM users WHERE id = $1::uuid FOR UPDATE`, [userId])
+        await endOpenPasswordResetsInTransaction(db, userId, options)
+        await db.query('COMMIT')
+      } catch (error) {
+        await db.query('ROLLBACK')
+        throw error
+      } finally {
+        db.release()
+      }
+    }
+    /** Stores each one and returns how to read their states by the same names. */
+    const store = async <Name extends string>(resets: Record<Name, Reset>) => {
+      const ids = {} as Record<Name, string>
+      for (const [name, reset] of Object.entries<Reset>(resets)) {
+        const { email, subject, purpose = 'password_reset', status } = reset
+        const id = await fixture.invite(email, { purpose, status })
+        ids[name as Name] = id
+        if (!subject) continue
+        await testPool.query(
+          `UPDATE invitations
+              SET subject_user_id = member.id,
+                  subject_password_generation = member.password_auth_generation,
+                  subject_admin_generation = member.admin_authority_generation
+             FROM users member
+            WHERE invitations.id = $1::uuid AND member.id = $2::uuid`,
+          [id, subject.id]
+        )
+      }
+      const states = async () => {
+        const { rows } = await testPool.query<{ id: string; status: string }>(
+          `SELECT id::text AS id, status FROM invitations WHERE id = ANY($1::uuid[])`,
+          [Object.values(ids)]
+        )
+        const byId = new Map(rows.map(row => [row.id, row.status]))
+        return Object.fromEntries(
+          Object.entries<string>(ids).map(([name, id]) => [name, byId.get(id)])
+        )
+      }
+      return { ids, states }
+    }
+
+    it('ends those that name the person, whatever address they went to', async () => {
+      const person = await fixture.seedUser('resets-subject', 'deleted')
+      const { states } = await store({
+        pending: { email: person.email, subject: person },
+        draft: { email: person.email, subject: person, status: 'draft' },
+        toFormerAddress: { email: `former-${person.email}`, subject: person },
+      })
+
+      await endResets(person.id.toUpperCase())
+
+      expect(await states()).toEqual({
+        pending: 'revoked',
+        draft: 'revoked',
+        toFormerAddress: 'revoked',
+      })
+    })
+
+    it('ends those that name nobody and went to the address, however it is written', async () => {
+      const person = await fixture.seedUser('resets-address', 'deleted')
+      await testPool.query(`UPDATE users SET email = $2 WHERE id = $1::uuid`, [
+        person.id,
+        ` ${person.email.toUpperCase()}`,
+      ])
+      const { states } = await store({
+        pending: { email: person.email },
+        draft: { email: `${person.email} `, status: 'draft' },
+        toAnotherAddress: { email: `other-${person.email}` },
+      })
+
+      await endResets(person.id)
+
+      expect(await states()).toEqual({
+        pending: 'revoked',
+        draft: 'revoked',
+        toAnotherAddress: 'pending',
+      })
+    })
+
+    it('leaves what belongs to somebody else, has ended or is no reset', async () => {
+      const person = await fixture.seedUser('resets-kept', 'deleted')
+      const another = await fixture.seedUser('resets-kept-another', 'deleted')
+      const { states } = await store({
+        // Somebody else had this address when they asked for it.
+        ofFormerHolder: { email: person.email, subject: another },
+        toAnother: { email: another.email },
+        redeemed: { email: person.email, subject: person, status: 'accepted' },
+        invitation: { email: person.email, purpose: 'member_invitation' },
+        invitationWithSubject: {
+          email: person.email,
+          subject: person,
+          purpose: 'member_invitation',
+        },
+      })
+      const before = await states()
+
+      await endResets(person.id)
+
+      expect(await states()).toEqual(before)
+    })
+
+    it.each(['names the person', 'names nobody'] as const)(
+      'leaves the one that is being redeemed when it %s',
+      async which => {
+        const person = await fixture.seedUser('resets-redeemed', 'deleted')
+        const subject = which === 'names the person' ? person : undefined
+        const { ids, states } = await store({
+          redeemed: { email: person.email, subject },
+          sibling: { email: person.email, subject },
+          oldSibling: { email: person.email },
+        })
+
+        await endResets(person.id, { except: ids.redeemed })
+
+        expect(await states()).toEqual({
+          redeemed: 'pending',
+          sibling: 'revoked',
+          oldSibling: 'revoked',
+        })
+      }
+    )
   })
 
   it('ends every access of the inviter in a hand-over, after their teams were copied', async () => {

@@ -1,4 +1,4 @@
-import { type NextFunction, type Request, type Response, Router } from 'express'
+import { type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { pool, withTransaction } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
@@ -27,6 +27,7 @@ import {
   userHasContextEnablingMcpServer,
   userReachesContext,
 } from '../../services/access/mcpInvocable.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 
 /**
@@ -208,6 +209,11 @@ function sendCallbackResult(
  * (HMAC-bound to recipeNs/recipeName/userId/oauthClientId at authorize-URL
  * issuance, re-verified here).
  *
+ * A member consents for themselves here, and an administrator finishes the
+ * connection of a recipe. `handleOAuthCallback` tells them apart by the state, and
+ * checks the administrator's proof before the provider is asked and again in the
+ * transaction that stores the grant.
+ *
  * Spec §9.9 / Decision 20.
  */
 export function createOAuthCallbackRouter(gateway: K8sGateway): Router {
@@ -217,29 +223,25 @@ export function createOAuthCallbackRouter(gateway: K8sGateway): Router {
   async function completeCallback(
     req: Request,
     res: Response,
-    next: NextFunction,
     target: CallbackTarget
-  ): Promise<unknown> {
-    try {
-      const code = typeof req.query.code === 'string' ? req.query.code : ''
-      const state = typeof req.query.state === 'string' ? req.query.state : ''
-      if (!code || !state) {
-        return res.status(400).json({ error: 'missing_code_or_state' })
-      }
-      // The desktop deep link and the not-configured body name the integration by the
-      // URL's client id; the remote callbacks have none, so both variants report the
-      // reserved `remote` (the desktop routes remote consents by `mcpServerName`).
-      const integrationId = target.kind === 'client' ? target.id : REMOTE_CALLBACK_CLIENT_SEGMENT
-
-      const result = await handleOAuthCallback(
-        // `iss` goes through raw: each remote variant decides how a malformed value reads.
-        { target, code, state, iss: req.query.iss },
-        deps
-      )
-      return sendCallbackResult(res, result, integrationId)
-    } catch (err) {
-      next(err)
+  ): Promise<void> {
+    const code = typeof req.query.code === 'string' ? req.query.code : ''
+    const state = typeof req.query.state === 'string' ? req.query.state : ''
+    if (!code || !state) {
+      res.status(400).json({ error: 'missing_code_or_state' })
+      return
     }
+    // The desktop deep link and the not-configured body name the integration by the
+    // URL's client id; the remote callbacks have none, so both variants report the
+    // reserved `remote` (the desktop routes remote consents by `mcpServerName`).
+    const integrationId = target.kind === 'client' ? target.id : REMOTE_CALLBACK_CLIENT_SEGMENT
+
+    const result = await handleOAuthCallback(
+      // `iss` goes through raw: each remote variant decides how a malformed value reads.
+      { target, code, state, iss: req.query.iss },
+      deps
+    )
+    sendCallbackResult(res, result, integrationId)
   }
 
   // Per-server remote callback, for an AS that does not return RFC 9207 `iss`: the URI
@@ -248,48 +250,54 @@ export function createOAuthCallbackRouter(gateway: K8sGateway): Router {
   // are re-validated here with the same rules the public gateway applies: this route is
   // also reachable without the gateway, and an unvalidated segment must never reach
   // the handler.
-  router.get('/oauth-callback/remote/:serverName/:installNonce?', (req, res, next) => {
-    const { serverName, installNonce } = req.params as {
-      serverName: string
-      installNonce?: string
-    }
-    if (
-      !isValidRemoteServerNameSegment(serverName) ||
-      (installNonce !== undefined && !isValidInstallNonce(installNonce))
-    ) {
-      res.status(404).json({ error: 'Not Found' })
-      return
-    }
-    void completeCallback(req, res, next, {
-      kind: 'remote-per-server',
-      serverName,
-      installNonce,
-      // Configured origin only: a per-server URI anchored on the request Host would
-      // differ from the one registered at the AS whenever the Host differs.
-      origin: normalizeConfiguredOrigin(config.oauthCallbackBaseUrl),
+  router.get(
+    '/oauth-callback/remote/:serverName/:installNonce?',
+    adminRoute('both', async (req, res) => {
+      const { serverName, installNonce } = req.params as {
+        serverName: string
+        installNonce?: string
+      }
+      if (
+        !isValidRemoteServerNameSegment(serverName) ||
+        (installNonce !== undefined && !isValidInstallNonce(installNonce))
+      ) {
+        res.status(404).json({ error: 'Not Found' })
+        return
+      }
+      await completeCallback(req, res, {
+        kind: 'remote-per-server',
+        serverName,
+        installNonce,
+        // Configured origin only: a per-server URI anchored on the request Host would
+        // differ from the one registered at the AS whenever the Host differs.
+        origin: normalizeConfiguredOrigin(config.oauthCallbackBaseUrl),
+      })
     })
-  })
+  )
 
   // `/oauth-callback/<oauthClientId>`: one registered redirect URI per provider client,
   // stable across recipe versions — the recipe (namespace, name) is recovered from the
   // signed state, and both authorize-url minters only sign sandbox-namespace states.
   // The reserved `remote` segment is the shared callback of every remote server whose
   // AS returns RFC 9207 `iss`.
-  router.get('/oauth-callback/:oauthClientId', (req, res, next) => {
-    const { oauthClientId } = req.params
-    const target: CallbackTarget =
-      oauthClientId === REMOTE_CALLBACK_CLIENT_SEGMENT
-        ? {
-            kind: 'remote-shared',
-            origin: resolveCallbackOrigin(req, config.oauthCallbackBaseUrl),
-          }
-        : {
-            kind: 'client',
-            id: oauthClientId,
-            redirectUri: buildPublicCallbackUrl(req, oauthClientId, config.oauthCallbackBaseUrl),
-          }
-    void completeCallback(req, res, next, target)
-  })
+  router.get(
+    '/oauth-callback/:oauthClientId',
+    adminRoute('both', async (req, res) => {
+      const { oauthClientId } = req.params
+      const target: CallbackTarget =
+        oauthClientId === REMOTE_CALLBACK_CLIENT_SEGMENT
+          ? {
+              kind: 'remote-shared',
+              origin: resolveCallbackOrigin(req, config.oauthCallbackBaseUrl),
+            }
+          : {
+              kind: 'client',
+              id: oauthClientId,
+              redirectUri: buildPublicCallbackUrl(req, oauthClientId, config.oauthCallbackBaseUrl),
+            }
+      await completeCallback(req, res, target)
+    })
+  )
 
   return router
 }

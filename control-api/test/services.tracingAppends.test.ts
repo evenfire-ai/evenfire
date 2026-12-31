@@ -575,6 +575,13 @@ describe('server-owned tracing fields', () => {
     )
   })
 
+  it('does not let a caller say which kind of administrator acted', () => {
+    expect(() => assertNoClientAuthority({ payload: { status: 'granted' } })).not.toThrow()
+    expect(() => assertNoClientAuthority({ operatorIdentityNamespace: 'canonical_admin' })).toThrow(
+      expect.objectContaining({ reason: 'server_owned_or_monetary' })
+    )
+  })
+
   it('accepts a bounded administrator label but rejects arbitrary display text', () => {
     expect(() => assertSafeEventPayload({ target_label: 'deleted_admin' })).not.toThrow()
     expect(() => assertSafeEventPayload({ target_label: 'Deleted admin with spaces' })).toThrow(

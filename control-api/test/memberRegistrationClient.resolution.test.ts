@@ -125,6 +125,24 @@ describe('member-registration client per-host resolution', () => {
     }
   })
 
+  it('asks the check of a caller once the credential is there, right before it sends', async () => {
+    const steps: string[] = []
+    enrollment.ensureEnrollment.mockImplementation(async (domain: string) => {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      steps.push('credential')
+      return CREDS[domain]
+    })
+    vi.stubGlobal('fetch', async () => {
+      steps.push('mail')
+      return okJson({ sent: true, registered: true })
+    })
+    const check = async () => void steps.push('check')
+
+    await registerAndSendInvitation('a@b.c', 'u', null, '2026-01-01', '2026-02-01', { check })
+    await registerAndSendControlAdminInvitation('a@b.c', 'u', '2026-01-01', '2026-02-01', { check })
+    expect(steps).toEqual(['credential', 'check', 'mail', 'credential', 'check', 'mail'])
+  })
+
   it('remote mode signs with the env credential, never touches enrollment or /public/tenants', async () => {
     cfg.memberRegistrationMode = 'remote'
     cfg.memberRegistrationServiceBaseUrl = 'http://member-registration-service.local:8092/api/v1'

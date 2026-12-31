@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
-import { type DbClient, pool, withTransaction } from '../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../db.js'
 import { excludeMember, workspaceExclusionScope } from './externalChannelExclusionService.js'
 import type { ExternalChannelExclusionScope } from './externalChannelExclusions.js'
 import { lockExternalChannelIdentityKey } from './externalChannelIdentityKeyLock.js'
@@ -13,6 +13,7 @@ import {
   type ExternalChannelMediumAdapter,
   externalChannelMediumAdapterFor,
 } from './externalChannelMediumAdapters.js'
+import type { ActingAdmin } from './identity/adminActor.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -426,14 +427,17 @@ function exclusionScopeOfAccount(row: MediumAccountKeyRow): ExternalChannelExclu
  * nothing is only disabled. False, with nothing written, when the account is
  * not an active one of the member by the time it is locked.
  */
-export async function disableVerifiedMediumAccount(params: {
-  userId: string
-  accountId: string
-  removedBy: string
-}): Promise<boolean> {
+export async function disableVerifiedMediumAccount(
+  params: {
+    userId: string
+    accountId: string
+    removedBy: ActingAdmin
+  },
+  db?: DbTransactionClient
+): Promise<boolean> {
   // This read takes no lock: it only gives the scope. The member and the keys
   // have to be locked before the row, which is then read again.
-  const selected = await pool.query(
+  const selected = await (db ?? pool).query(
     `SELECT medium,
             provider_workspace_id AS "providerWorkspaceId",
             provider_user_id AS "providerUserId",
@@ -447,23 +451,26 @@ export async function disableVerifiedMediumAccount(params: {
   if (!row) return false
   const scope = exclusionScopeOfAccount(row)
   if (scope) {
-    const result = await excludeMember({
-      userId: params.userId,
-      scope,
-      createdBy: params.removedBy,
-      isStillLinked: async db => {
-        const active = await db.query(
-          `SELECT 1
+    const result = await excludeMember(
+      {
+        userId: params.userId,
+        scope,
+        createdBy: params.removedBy,
+        isStillLinked: async db => {
+          const active = await db.query(
+            `SELECT 1
              FROM workflow_approval_medium_accounts
             WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL`,
-          [params.accountId, params.userId]
-        )
-        return (active.rowCount ?? 0) > 0
+            [params.accountId, params.userId]
+          )
+          return (active.rowCount ?? 0) > 0
+        },
       },
-    })
+      db
+    )
     return result.kind === 'excluded'
   }
-  return withTransaction(async db => {
+  const disable = async (db: DbTransactionClient) => {
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()
@@ -483,7 +490,8 @@ export async function disableVerifiedMediumAccount(params: {
       )
     }
     return disabled
-  })
+  }
+  return db ? disable(db) : withTransaction(disable)
 }
 
 export async function findVerifiedMediumAccount(

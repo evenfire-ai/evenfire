@@ -31,9 +31,13 @@ const mockWithTransaction = vi.hoisted(() => vi.fn())
 const mockResolveActiveLink = vi.hoisted(() => vi.fn())
 const mockIsDesktopUserActive = vi.hoisted(() => vi.fn())
 const mockRequireWorkflowActionAuthority = vi.hoisted(() => vi.fn())
+const mockCurrentAuthority = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/services/auth/externalSessionAuthentication.js', () => ({
   authenticateExternalUserSession: (...a: unknown[]) => mockVerifyExternalSessionToken(...a),
+}))
+vi.mock('../src/services/identity/currentAuthority.js', () => ({
+  currentAuthority: () => mockCurrentAuthority(),
 }))
 vi.mock('../src/auth/gfsToken.js', () => ({
   GFS_DELETE_SCOPE: 'gfs.delete',
@@ -235,6 +239,7 @@ beforeEach(async () => {
   const { __resetExternalGfsIngressRateLimitForTests } =
     await import('../src/routes/external/gfs.js')
   __resetExternalGfsIngressRateLimitForTests()
+  mockCurrentAuthority.mockReset().mockResolvedValue({ mode: 'legacy' })
   mockVerifyExternalSessionToken.mockReset()
   mockSignGfsToken.mockReset()
   mockSignCurrentExternalGfsUserToken.mockReset()
@@ -1325,6 +1330,24 @@ describe('linked Desktop operator authority contract', () => {
     })
     const fetchOptions = (vi.mocked(fetch).mock.calls[0]?.[1] ?? {}) as RequestInit
     expect(new Headers(fetchOptions.headers).get('x-request-id')).toBe(REQUEST_ID)
+  })
+
+  it('answers 503 and not 401 when links stop counting during the request', async () => {
+    linked()
+    mockCurrentAuthority
+      .mockResolvedValueOnce({ mode: 'legacy' })
+      .mockResolvedValue({ mode: 'unverifiable', reason: 'record_missing' })
+    const upstream = vi.fn()
+    vi.stubGlobal('fetch', upstream)
+
+    const res = await request(await buildApp())
+      .get(`/external/gfs/proxy/${R}?drive=main`)
+      .set('x-user-session-token', 'sess')
+
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'gfs_authority_unavailable' })
+    expect(mockSignGfsToken).not.toHaveBeenCalled()
+    expect(upstream).not.toHaveBeenCalled()
   })
 
   it('uses the existing root tree primitive for a full operator root view', async () => {

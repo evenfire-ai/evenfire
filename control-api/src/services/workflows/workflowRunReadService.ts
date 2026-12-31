@@ -253,6 +253,16 @@ export async function getProviderScopedWorkflowRun(params: {
   return (result.rows[0] as ProviderScopedWorkflowRunRow | undefined) ?? null
 }
 
+function adminActorOf(
+  adminUserId: string | null | undefined,
+  namespace: unknown
+): Pick<CanonicalRunActor, 'adminUserId' | 'adminNamespace'> {
+  if (!adminUserId) return {}
+  return namespace === 'canonical_admin'
+    ? { adminUserId, adminNamespace: 'canonical_admin' }
+    : { adminUserId }
+}
+
 function actorFromDbRow(row: WorkflowRunRow): CanonicalRunActor | null {
   switch (row.actor_type) {
     case 'user':
@@ -263,7 +273,7 @@ function actorFromDbRow(row: WorkflowRunRow): CanonicalRunActor | null {
     case 'admin':
       return {
         type: 'admin-ui',
-        ...(row.actor_id ? { adminUserId: row.actor_id } : {}),
+        ...adminActorOf(row.actor_id, row.admin_actor_namespace),
       }
     case 'autonomous':
       return {
@@ -330,7 +340,7 @@ function mapAuditRun(row: Record<string, unknown>): CanonicalRunDto {
         ? {
             type: actorType,
             ...(actorType !== 'admin-ui' && userId ? { userId } : {}),
-            ...(adminUserId ? { adminUserId } : {}),
+            ...adminActorOf(adminUserId, row.admin_actor_namespace),
             ...(hostRef ? { hostRef } : {}),
           }
         : null,
@@ -348,7 +358,7 @@ export async function listAuditRunsByRecipe(
   const auditResult = await pool.query(
     `SELECT run_id, triggerer_user_id, triggerer_admin_user_id, triggerer_team_id,
             usage_team_id,
-            triggerer_actor_type, triggerer_host_ref,
+            triggerer_actor_type, triggerer_host_ref, admin_actor_namespace,
             triggered_at, started_at, completed_at, final_phase, error_message
      FROM workflow_runs_audit
      WHERE recipe_namespace = $1 AND recipe_name = $2

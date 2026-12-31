@@ -74,6 +74,23 @@ describe('member-registration client failure classification', () => {
     expect(init.signal).toBeInstanceOf(AbortSignal)
   })
 
+  it.each(['remote', 'hosted'])(
+    'an error of the check of a caller is no outage, and nothing is sent (%s)',
+    async mode => {
+      cfg.memberRegistrationMode = mode
+      enrollment.ensureEnrollment.mockResolvedValue({ secret: 's', kid: 'k', tenantId: 't' })
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+      const refused = new Error('no administrator any more')
+      const check = () => Promise.reject(refused)
+      await expect(
+        registerAndSendInvitation('a@b.c', 'u', null, '2026-01-01', '2026-02-01', { check })
+      ).rejects.toBe(refused)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(logger.rootLogger.error).not.toHaveBeenCalled()
+    }
+  )
+
   it('a non-JSON 2xx body becomes Unavailable, not a raw SyntaxError', async () => {
     vi.stubGlobal(
       'fetch',

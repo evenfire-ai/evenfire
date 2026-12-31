@@ -98,6 +98,14 @@ const migration0172 = () => {
   return migration
 }
 
+const migration0183 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === '0183_unified_identity_channel_exclusions'
+  )
+  if (!migration) throw new Error('0183 is not registered')
+  return migration
+}
+
 describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL)', () => {
   let adminPool: Pool
   const pools: Pool[] = []
@@ -144,7 +152,7 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
   // is skipped too. 0170 runs after 0163 and rebuilds the indexes 0163 creates,
   // so it is skipped too. 0171 alters the tables 0163 creates and reads the
   // column 0170 adds, so it is skipped too. 0172 reads the identities, so it is
-  // skipped too.
+  // skipped too. 0183 alters the table 0172 creates, so it is skipped too.
   async function databaseAt0162(prefix: string): Promise<Pool> {
     const pool = await databaseWithout(prefix, [
       migration0163(),
@@ -153,6 +161,7 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
       migration0170(),
       migration0171(),
       migration0172(),
+      migration0183(),
     ])
     const state = await schemaState(pool)
     expect(state).toEqual({

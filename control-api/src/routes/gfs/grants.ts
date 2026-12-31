@@ -1,16 +1,30 @@
 import type { Request, Router } from 'express'
 import { config } from '../../config.js'
-import { type DbClient, pool, withTransaction } from '../../db.js'
-import type { ExternalGfsAuthority } from '../../gfs/externalAuthority.js'
+import { type DbClient, pool } from '../../db.js'
+import { writeAsGfsCaller } from '../../gfs/callerWrite.js'
+import type {
+  ExternalGfsAuthority,
+  ExternalGfsLinkedAdminAuthority,
+} from '../../gfs/externalAuthority.js'
 import { auditMutation, permissionsDetailRef } from '../../gfs/grantAudit.js'
 import { isValidHostSubjectId } from '../../gfs/hostSubject.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { requireAuthForControlUI } from '../../middleware/controlUIAuth.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import {
+  type ActingAdmin,
+  actingAdmin,
+  actingMember,
+  actorFromRequest,
+  adminActorText,
+} from '../../services/identity/adminActor.js'
+import { adminRoute } from '../../services/identity/adminEffect.js'
+import {
   type ControlApiPermissionSubject,
+  type PermissionOperator,
   appendControlApiPermissionEventsInTransaction,
 } from '../../services/tracing/controlApiPermissionEvents.js'
+import type { AdminAuthClaims } from '../../utils/auth/adminAuthTypes.js'
 
 /**
  * gfs grant write API (Layer-1 operator seed + Layer-2 folder-owner delegation).
@@ -72,13 +86,16 @@ export interface GfsCaller {
   subjects: Set<string>
   /** Audit actor key (`operator:` or `user:<uuid>`). */
   actorKey: string
-  /** Effective admin for a linked Desktop operator; never the Desktop actor. */
-  effectiveControlAdminId?: string
+  /** The administrator that a Desktop user is linked to; never the Desktop user. */
+  linkedAdmin?: ActingAdmin
   /** Authenticated Desktop actor for brokered external requests. */
   desktopUserId?: string
   /** Broker authority attribution; independent of authorization_source evidence. */
   authoritySource?: 'user-session' | 'linked-admin'
-  /** Persisted legacy/effective actor_on_behalf_of value. */
+  /**
+   * The stored actor_on_behalf_of value: `operator:`, the id of a linked old
+   * account, or `canonical_admin:<uuid>`.
+   */
   actorOnBehalfOf?: string | null
 }
 
@@ -98,6 +115,13 @@ type RequestWithResolvedGfsSubjects = Request & {
   gfsSubjectKeys?: string[]
 }
 
+/** The administrator at the other end of a link, with the kind of their account. */
+function linkedAdminOf(link: ExternalGfsLinkedAdminAuthority): ActingAdmin {
+  return link.regime
+    ? { namespace: link.regime, id: link.controlAdminId, generation: link.adminGeneration }
+    : actingAdmin({ sub: link.controlAdminId })
+}
+
 /**
  * Reduce the authenticated request to its gfs caller. Operators authenticate
  * via Control UI (`req.adminAuth`); folder owners delegate from Profile/Desktop
@@ -106,25 +130,28 @@ type RequestWithResolvedGfsSubjects = Request & {
  * delegation in P2-S04; P2-S01 resolves the user's own `user:<uuid>` subject.
  */
 export function resolveCaller(req: Request): GfsCaller {
-  const admin = (req as { adminAuth?: { sub?: string } }).adminAuth
+  const admin = (req as { adminAuth?: AdminAuthClaims }).adminAuth
   if (admin?.sub) {
+    const actor = actorFromRequest(admin)
     return {
       isOperator: true,
       subjects: new Set(['operator:']),
       actorKey: 'operator:',
-      actorOnBehalfOf: 'operator:',
+      // An old administrator account was always written as the operator group.
+      actorOnBehalfOf: actor.namespace === 'canonical_admin' ? adminActorText(actor) : 'operator:',
     }
   }
   const authority = (req as { gfsAuthority?: ExternalGfsAuthority }).gfsAuthority
   if (authority?.kind === 'linked-admin') {
+    const linkedAdmin = linkedAdminOf(authority)
     return {
       isOperator: true,
       subjects: new Set(['operator:']),
       actorKey: 'operator:',
-      effectiveControlAdminId: authority.controlAdminId,
+      linkedAdmin,
       desktopUserId: authority.desktopUserId,
       authoritySource: 'linked-admin',
-      actorOnBehalfOf: authority.controlAdminId,
+      actorOnBehalfOf: adminActorText(linkedAdmin),
     }
   }
   const external = (req as { externalAuth?: { userId?: string } }).externalAuth
@@ -644,19 +671,17 @@ export function requestIdOf(req: Request): string | undefined {
 
 type GfsPermissionEventOperator = {
   kind: 'control_admin' | 'platform_user'
-  sub: string
+  sub: PermissionOperator
 }
 
 function permissionEventOperator(req: Request, caller: GfsCaller): GfsPermissionEventOperator {
-  if (caller.effectiveControlAdminId) {
-    return { kind: 'control_admin', sub: caller.effectiveControlAdminId }
-  }
-  const adminSub = (req as { adminAuth?: { sub?: string } }).adminAuth?.sub
-  if (adminSub) return { kind: 'control_admin', sub: adminSub }
+  if (caller.linkedAdmin) return { kind: 'control_admin', sub: caller.linkedAdmin }
+  const admin = (req as { adminAuth?: AdminAuthClaims }).adminAuth
+  if (admin?.sub) return { kind: 'control_admin', sub: actingAdmin(admin) }
   const userId = (req as { externalAuth?: { userId?: string } }).externalAuth?.userId
-  if (userId) return { kind: 'platform_user', sub: userId }
+  if (userId) return { kind: 'platform_user', sub: actingMember(userId) }
   if (caller.actorKey.startsWith('user:') && caller.actorKey.length > 'user:'.length) {
-    return { kind: 'platform_user', sub: caller.actorKey.slice('user:'.length) }
+    return { kind: 'platform_user', sub: actingMember(caller.actorKey.slice('user:'.length)) }
   }
   throw new GfsGrantError(401, 'unauthenticated')
 }
@@ -840,13 +865,13 @@ export function registerGfsGrantRoutes(router: Router): void {
     '/gfs/grants',
     requireAuthForControlUI,
     grantsRateLimit,
-    asyncHandler(handleGrantWrite)
+    adminRoute('database', handleGrantWrite)
   )
   router.delete(
     '/gfs/grants/:id',
     requireAuthForControlUI,
     grantsRateLimit,
-    asyncHandler(handleGrantDelete)
+    adminRoute('database', handleGrantDelete)
   )
 }
 
@@ -949,7 +974,7 @@ export async function handleGrantWrite(
     const subjects = normalizeMutationSubjects(body, { isShare: false })
     const permissions = parsePermissions(body.permissions)
     const inherit = Boolean(body.inherit)
-    const result = await withTransaction(db =>
+    const result = await writeAsGfsCaller(req, db =>
       writeGfsGrantBatchInTransaction(db, {
         req,
         caller,
@@ -985,7 +1010,7 @@ export async function handleGrantDelete(
       res.status(400).json({ error: 'grant_invalid' })
       return
     }
-    const result = await withTransaction(async db => {
+    const result = await writeAsGfsCaller(req, async db => {
       const existing = await db.query(
         `SELECT drive, resource_id, subject_type, subject_id, permissions
            FROM gfs_grants WHERE id = $1::uuid

@@ -10,12 +10,8 @@ import {
   isAccessTokenStale,
 } from './tokenHelper.js'
 
-// Lives OUTSIDE tokenHelper.ts on purpose. `config.ts` imports tokenHelper.ts
-// (for REACTIVE_REFRESH_BUFFER_MS), so a value import of db.ts INTO tokenHelper
-// would close a config → tokenHelper → db → …/llmProviderAttemptStore → config
-// initialization cycle and leave `config` in the TDZ at boot. The reactive
-// wrapper needs db.ts (withTransaction + the carrier idle timeout), so it sits in
-// its own module that nothing on the config init path imports.
+// Lives OUTSIDE tokenHelper.ts, which leaves the row lock to its caller. This
+// wrapper takes the lock and opens the transaction for it.
 
 export interface GetAccessTokenReactiveDeps extends GetAccessTokenDeps {
   /**

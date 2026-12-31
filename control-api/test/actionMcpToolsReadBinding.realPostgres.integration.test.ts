@@ -6,6 +6,7 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { K8sGateway } from '../src/k8s.js'
+import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { createAdminSharedFilesystemsRouter } from '../src/routes/admin/sharedFilesystems.js'
 import { AccessExecutionBudget } from '../src/services/access/accessExecutionBudget.js'
@@ -325,6 +326,17 @@ describeRealPostgres('MCP tools/read destination binding on real producers', () 
 
     const app = express()
     app.use(express.json())
+    // The guard in front of the routes, which leaves the session of an administrator.
+    app.use((req, _res, next) => {
+      ;(req as UiAuthedRequest).adminAuth = {
+        sub: 'fixture-administrator',
+        typ: 'user',
+        role: 'admin',
+        jti: 'fixture-session',
+        exp: Number.MAX_SAFE_INTEGER,
+      }
+      next()
+    })
     app.use(createAdminResourcesRouter(gateway))
     app.use(createAdminSharedFilesystemsRouter(gateway))
     for (const name of dependencyServers) {

@@ -1,6 +1,8 @@
 import type { AuthClaims } from '../../profileTypes.js'
 import type { McpHostControlClaims } from '../../utils/auth/mcpHostJwtToken.js'
 import type { ExternalSessionAuthorityContext } from '../auth/externalSessionAuthentication.js'
+import type { AdminAccount } from '../identity/adminActor.js'
+import type { CanonicalAdminProof } from '../identity/adminProof.js'
 
 export type WorkflowCaller =
   | {
@@ -8,7 +10,12 @@ export type WorkflowCaller =
       claims: AuthClaims
       session: ExternalSessionAuthorityContext
     }
-  | { kind: 'admin-ui'; userId: string }
+  /**
+   * `actor` and `proof` only of a canonical administrator. Otherwise `userId` is an
+   * old account. The proof is for a service that writes without the request, see
+   * effectStarterOf.
+   */
+  | { kind: 'admin-ui'; userId: string; actor?: AdminAccount; proof?: CanonicalAdminProof }
   | { kind: 'mcp-host-control'; claims: McpHostControlClaims }
 
 export type WorkflowRouteCaller = WorkflowCaller
@@ -16,7 +23,10 @@ export type WorkflowRouteCaller = WorkflowCaller
 export type CanonicalRunActor = {
   type: string
   userId?: string
+  /** An old administrator account, unless `adminNamespace` says otherwise. */
   adminUserId?: string
+  /** Only of an administrator who is a member account. */
+  adminNamespace?: 'canonical_admin'
   hostRef?: string
 }
 

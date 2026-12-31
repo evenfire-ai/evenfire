@@ -28,6 +28,10 @@ vi.mock('../src/db.js', () => ({
 
 vi.mock('../src/services/registryConnectionDb.js', () => ({
   isRegistryAuthActive: vi.fn(),
+  getRegistryConnection: vi.fn(async () => ({
+    deploymentId: 'fixture-deployment',
+    createdAt: new Date(0),
+  })),
 }))
 vi.mock('../src/services/registryClient.js', () => ({
   resolvePublishScope: vi.fn(),
@@ -305,7 +309,7 @@ describe('ensureRegistryPullSecret — fails loudly instead of silently skipping
       .mockResolvedValueOnce({ curator: false, orgName: 'acme', scope: '@acme' })
     const { gateway } = gw()
     await expect(ensureRegistryPullSecret(gateway, NS)).resolves.toBe('created')
-    expect(resolvePublishScope).toHaveBeenNthCalledWith(2, { force: true })
+    expect(resolvePublishScope).toHaveBeenNthCalledWith(2, expect.objectContaining({ force: true }))
     expect(mintOrgPullCredential).toHaveBeenCalledWith('acme')
   })
 

@@ -38,7 +38,11 @@ export type FakeIdTokenClaims = Record<string, unknown>
 
 export type OidcMemberSignInFakeSigningKey = 'published-1' | 'published-2' | 'unpublished'
 
-export type OidcMemberSignInFakeSignInOptions = { signWith?: OidcMemberSignInFakeSigningKey }
+export type OidcMemberSignInFakeSignInOptions = {
+  signWith?: OidcMemberSignInFakeSigningKey
+  /** A second callback registered at the client; the provider's own by default. */
+  redirectUri?: string
+}
 
 /** The query-mode callback parameters, ready for `completeIdentityProofAttempt`. */
 export type OidcMemberSignInFakeCallback = Readonly<{ state: string; code: string; issuer: string }>
@@ -223,6 +227,7 @@ export function createOidcMemberSignInFakeProvider(
   registeredIssuers.add(provider.issuer)
 
   const engine = new OidcProtocolEngine(provider, {
+    purpose: 'identity-proof-v1',
     db: options.db ?? new OidcR5MemoryAttemptDb().client,
     getClientSecret: () => readOidcClientSecret(provider, env),
     encryptionKeyHex: GENERATION_KEY_HEX,
@@ -240,6 +245,7 @@ export function createOidcMemberSignInFakeProvider(
       throw new Error('Authorization request is not addressed to this fake OIDC provider')
     }
     const params = url.searchParams
+    const redirectUri = opts.redirectUri ?? provider.redirectUri
     const state = params.get('state')
     const nonce = params.get('nonce')
     const codeChallenge = params.get('code_challenge')
@@ -250,7 +256,7 @@ export function createOidcMemberSignInFakeProvider(
       params.get('code_challenge_method') !== 'S256' ||
       params.get('response_type') !== 'code' ||
       params.get('client_id') !== provider.clientId ||
-      params.get('redirect_uri') !== provider.redirectUri
+      params.get('redirect_uri') !== redirectUri
     ) {
       throw new Error('Authorization request does not match the fake OIDC client registration')
     }
@@ -258,7 +264,7 @@ export function createOidcMemberSignInFakeProvider(
     issuedCodes.set(code, {
       issuer: provider.issuer,
       clientId: provider.clientId,
-      redirectUri: provider.redirectUri,
+      redirectUri,
       nonce,
       codeChallenge,
       claims: { ...claims },

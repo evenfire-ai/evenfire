@@ -134,6 +134,23 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
       '0172_external_channel_exclusions',
       '0173_external_channel_refused_messages',
       '0174_identity_migration_foundation',
+      '0175_unified_identity_authority',
+      '0176_unified_identity_users',
+      '0177_unified_identity_retirement_operations',
+      '0178_unified_identity_admin_invitations',
+      '0179_unified_identity_invitations',
+      '0180_unified_identity_email_changes',
+      '0181_unified_identity_operator_links',
+      '0182_unified_identity_administrative_events',
+      '0183_unified_identity_channel_exclusions',
+      '0184_unified_identity_workflow_runs',
+      '0185_unified_identity_workflow_runs_audit',
+      '0186_unified_identity_trigger_grants',
+      '0187_unified_identity_team_grants',
+      '0188_unified_identity_recipe_teams',
+      '0189_unified_identity_codex_sign_in_states',
+      '0190_oidc_admin_sign_in',
+      '0191_trigger_grants_member_actor',
     ])
   })
 

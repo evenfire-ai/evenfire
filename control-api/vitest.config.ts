@@ -31,6 +31,8 @@ export default defineConfig({
       '../scripts/testing/bind-loopback-in-tests.mjs',
       'test/setupUnitJwtTestKeys.ts',
       'test/realPostgres.requirement.ts',
+      'test/setupLegacyAuthority.ts',
+      'test/setupAdminReads.ts',
     ],
     // Control API route suites mock shared modules, env-backed config, and
     // Supertest apps. Running files in parallel can leak those process-level

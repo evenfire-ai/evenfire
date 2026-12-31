@@ -69,7 +69,7 @@ export type SecretWriteCapability = 'registryCredential' | 'registryPullSecret'
  */
 export const CAPABILITY_ANNOTATION_KEYS: Record<SecretWriteCapability, readonly string[]> = {
   registryCredential: REGISTRY_CREDENTIAL_WRITABLE_ANNOTATION_KEYS,
-  registryPullSecret: ['clerum.io/pull-key-fingerprint'],
+  registryPullSecret: ['clerum.io/pull-key-fingerprint', 'clerum.io/pull-key-deployment-id'],
 }
 
 /**

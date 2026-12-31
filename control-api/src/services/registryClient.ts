@@ -6,6 +6,7 @@
  */
 import { config } from '../config.js'
 import { rootLogger } from '../observability/logger.js'
+import type { EffectCheck } from './identity/adminEffect.js'
 import { resolveMachineCreds } from './registryConnectionDb.js'
 import {
   isRegistryIdentityCacheGenerationCurrent,
@@ -251,10 +252,11 @@ function jitterSleep(baseMs: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+/** `check` runs right before the request, and before its repetition after a 401. */
 async function authedFetch(
   path: string,
   init: RequestInit = {},
-  opts: { timeoutMs?: number } = {}
+  opts: { timeoutMs?: number; check?: EffectCheck } = {}
 ): Promise<Response> {
   // READ paths get a timeout so a stalled origin/tunnel fails fast as a
   // transient. Writes (method !== GET) pass no signal and are never retried.
@@ -268,6 +270,7 @@ async function authedFetch(
       ...(init.headers as Record<string, string> | undefined),
     }
     if (token) headers.Authorization = `Bearer ${token}`
+    await opts.check?.()
     return fetch(`${API_BASE}${path}`, {
       ...init,
       headers,
@@ -309,10 +312,10 @@ async function authedFetch(
   return attempt(isGet)
 }
 
-async function registryFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function registryFetch<T>(path: string, init?: RequestInit, check?: EffectCheck): Promise<T> {
   let res: Response
   try {
-    res = await authedFetch(path, init)
+    res = await authedFetch(path, init, { check })
   } catch (err) {
     // Remap ONLY genuine network/timeout signals to a clean "unavailable":
     // undici's "fetch failed" (ECONNREFUSED / DNS) surfaces as a TypeError, and
@@ -354,16 +357,25 @@ async function registryFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
-function registrySend<T>(path: string, method: string, body?: unknown): Promise<T> {
-  return registryFetch<T>(path, {
-    method,
-    ...(body !== undefined
-      ? {
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        }
-      : {}),
-  })
+function registrySend<T>(
+  path: string,
+  method: string,
+  body?: unknown,
+  check?: EffectCheck
+): Promise<T> {
+  return registryFetch<T>(
+    path,
+    {
+      method,
+      ...(body !== undefined
+        ? {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }
+        : {}),
+    },
+    check
+  )
 }
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {
@@ -518,14 +530,15 @@ export async function reportInstall(
   name: string,
   correlationId: string,
   version: string,
-  clusterFingerprint?: string
+  clusterFingerprint?: string,
+  check?: EffectCheck
 ): Promise<{ acknowledged: boolean; stored: boolean }> {
-  return registrySend(`/entries/${encodeURIComponent(name)}/report-install`, 'POST', {
-    correlationId,
-    version,
-    clusterFingerprint,
-    success: true,
-  })
+  return registrySend(
+    `/entries/${encodeURIComponent(name)}/report-install`,
+    'POST',
+    { correlationId, version, clusterFingerprint, success: true },
+    check
+  )
 }
 
 export async function downloadBundle(name: string, version: string): Promise<Buffer> {
@@ -552,12 +565,14 @@ export async function getDigest(name: string, version: string): Promise<{ digest
 export async function uploadArtifacts(
   name: string,
   version: string,
-  artifacts: { soulMd?: string; bundle?: string }
+  artifacts: { soulMd?: string; bundle?: string },
+  check?: EffectCheck
 ): Promise<{ uploaded: boolean; artifact_refs: Record<string, string> }> {
   return registrySend(
     `/entries/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}/artifacts`,
     'POST',
-    artifacts
+    artifacts,
+    check
   )
 }
 
@@ -571,28 +586,39 @@ export async function updateVersionMetadata(
     mcpServer?: {
       egressSummary?: { domains?: string[]; ports?: number[]; wideCidr?: boolean } | null
     }
-  }
+  },
+  check?: EffectCheck
 ): Promise<RegistryEntry> {
   const result = await registrySend<RegistryEntry>(
     `/entries/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`,
     'PUT',
-    fields
+    fields,
+    check
   )
   invalidateCatalogCaches()
   return result
 }
 
-export async function deleteVersion(name: string, version: string): Promise<{ deleted: boolean }> {
+export async function deleteVersion(
+  name: string,
+  version: string,
+  check?: EffectCheck
+): Promise<{ deleted: boolean }> {
   const result = await registrySend<{ deleted: boolean }>(
     `/entries/${encodeURIComponent(name)}/versions/${encodeURIComponent(version)}`,
-    'DELETE'
+    'DELETE',
+    undefined,
+    check
   )
   invalidateCatalogCaches()
   return result
 }
 
-export async function publishEntry(body: Record<string, unknown>): Promise<RegistryEntry> {
-  const result = await registrySend<RegistryEntry>('/entries', 'POST', body)
+export async function publishEntry(
+  body: Record<string, unknown>,
+  check?: EffectCheck
+): Promise<RegistryEntry> {
+  const result = await registrySend<RegistryEntry>('/entries', 'POST', body, check)
   invalidateCatalogCaches()
   return result
 }
@@ -658,8 +684,12 @@ async function registryProxyErrorBody(res: Response): Promise<RegistryProxyError
   }
 }
 
-async function orgRegistryFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authedFetch(path, init)
+async function orgRegistryFetch<T>(
+  path: string,
+  init?: RequestInit,
+  check?: EffectCheck
+): Promise<T> {
+  const res = await authedFetch(path, init, { check })
   if (!res.ok) {
     // A persistent 401 (authedFetch already evict-retried once) is a machine-token /
     // integration fault, NOT the admin's session — remap to 502 at the transport so
@@ -685,13 +715,18 @@ async function orgRegistryFetch<T>(path: string, init?: RequestInit): Promise<T>
 
 export async function createOrgGrant(
   orgName: string,
-  input: { pluginName: string; granteeOrg: string; actingUserId: string }
+  input: { pluginName: string; granteeOrg: string; actingUserId: string },
+  check?: EffectCheck
 ): Promise<unknown> {
-  return orgRegistryFetch(`/org/${encodeURIComponent(orgName)}/grants`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  })
+  return orgRegistryFetch(
+    `/org/${encodeURIComponent(orgName)}/grants`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+    check
+  )
 }
 
 /**
@@ -726,6 +761,28 @@ export async function mintOrgPullCredential(orgName: string): Promise<{ key: str
   return { key: res.key }
 }
 
+/**
+ * The organization whose images a pull key opens, or null when the Registry does not
+ * accept the key any more. The key asks for itself, so none is made and none ends.
+ */
+export async function organizationOfPullKey(key: string): Promise<string | null> {
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}/whoami`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(READ_TIMEOUT_MS),
+    })
+  } catch (err) {
+    if (err instanceof TypeError || isTransientFetchError(err)) throw new RegistryUnavailableError()
+    throw err
+  }
+  if (res.ok) return ((await res.json()) as { orgName: string | null }).orgName
+  await discardResponseBody(res)
+  if (res.status === 401) return null
+  if (res.status >= 500) throw new RegistryUnavailableError()
+  throw Object.assign(new Error(`Registry ${res.status}`), { status: res.status })
+}
+
 export async function listOrgGrants(orgName: string): Promise<unknown> {
   return orgRegistryFetch(`/org/${encodeURIComponent(orgName)}/grants`)
 }
@@ -733,13 +790,15 @@ export async function listOrgGrants(orgName: string): Promise<unknown> {
 export async function revokeOrgGrant(
   orgName: string,
   grantId: string,
-  actingUserId: string
+  actingUserId: string,
+  check?: EffectCheck
 ): Promise<void> {
   await orgRegistryFetch(
     `/org/${encodeURIComponent(orgName)}/grants/${encodeURIComponent(grantId)}${buildQuery({
       actingUserId,
     })}`,
-    { method: 'DELETE' }
+    { method: 'DELETE' },
+    check
   )
 }
 
@@ -771,9 +830,11 @@ export interface PublishScope {
   orgName: string | null
   scope: string | null
 }
+/** `clientId` is the client that the Registry has answered, so whose organization it is. */
+type ScopeOfClient = PublishScope & { clientId?: string }
 
-let _scopeCache: { generation: number; scope: PublishScope; ts: number } | null = null
-let _scopePending: { generation: number; promise: Promise<PublishScope> } | null = null
+let _scopeCache: { generation: number; scope: ScopeOfClient; ts: number } | null = null
+let _scopePending: { generation: number; promise: Promise<ScopeOfClient> } | null = null
 
 export async function whoami(): Promise<{
   clientId?: string
@@ -784,22 +845,30 @@ export async function whoami(): Promise<{
   return registryFetch('/whoami')
 }
 
-export async function resolvePublishScope(opts?: { force?: boolean }): Promise<PublishScope> {
+export async function resolvePublishScope(opts?: {
+  force?: boolean
+  withClient?: boolean
+}): Promise<ScopeOfClient> {
+  const { clientId, ...scope } = await resolveScopeOfClient(opts?.force)
+  return opts?.withClient ? { ...scope, clientId } : scope
+}
+
+async function resolveScopeOfClient(force = false): Promise<ScopeOfClient> {
   return withCurrentRegistryIdentity(
     generation => {
       if (
         _scopeCache &&
         _scopeCache.generation === generation &&
         Date.now() - _scopeCache.ts < PUBLISH_SCOPE_CACHE_TTL_MS &&
-        !opts?.force
+        !force
       )
         return Promise.resolve(_scopeCache.scope)
-      const pending =
-        !opts?.force && _scopePending?.generation === generation ? _scopePending : null
+      const pending = !force && _scopePending?.generation === generation ? _scopePending : null
       if (pending) return pending.promise
 
       const promise = whoami().then(w => {
         const scope = {
+          clientId: w.clientId,
           curator: w.curator,
           orgName: w.orgName,
           // Curator publishes stay unscoped (the registry maps them to @clerum).
@@ -812,7 +881,7 @@ export async function resolvePublishScope(opts?: { force?: boolean }): Promise<P
         }
         return scope
       })
-      if (!opts?.force) {
+      if (!force) {
         _scopePending = { generation, promise }
         void promise
           .finally(() => {

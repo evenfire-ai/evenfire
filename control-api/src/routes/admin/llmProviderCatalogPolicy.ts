@@ -1,13 +1,24 @@
 import { type Request, type Response, Router } from 'express'
 import { z } from 'zod'
+import { pool } from '../../db.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
 import { rootLogger } from '../../observability/logger.js'
 import {
+  actingAdmin,
+  adminActorOfText,
+  adminActorText,
+  resolveActorLabel,
+} from '../../services/identity/adminActor.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
+import {
   CatalogPolicyLockTimeoutError,
+  type ProviderCatalogPolicy,
   isCatalogPolicyProvider,
   listProviderCatalogPolicy,
   setProviderAutoEnable,
+  setProviderAutoEnableInTransaction,
 } from '../../services/llmProviderCatalogSettings.js'
 
 // `null` resets the provider to its code default; the key itself is required
@@ -39,6 +50,42 @@ function sendZodError(res: Response, error: z.ZodError): void {
   })
 }
 
+/**
+ * Adds the name of who last changed each policy, for member administrators. The name is
+ * read after a change is stored, so a failure only leaves it out.
+ */
+async function withEditorNames(
+  req: UiAuthedRequest,
+  policies: ProviderCatalogPolicy[]
+): Promise<Array<ProviderCatalogPolicy & { updated_by_name?: string | null }>> {
+  if (!req.adminAuth?.proof) return policies
+  const editors = new Set(policies.flatMap(policy => policy.updated_by ?? []))
+  const names = new Map(
+    await Promise.all(
+      [...editors].map(async editor => {
+        try {
+          return [editor, await resolveActorLabel(pool, adminActorOfText(editor))] as const
+        } catch (error) {
+          const log = req.log ?? fallbackLog
+          log.warn(
+            {
+              event: 'llm_provider_catalog_policy_editor_unnamed',
+              editor,
+              reason: safeErrorLogMessage(error),
+            },
+            'the name of who changed a catalog policy could not be read'
+          )
+          return [editor, null] as const
+        }
+      })
+    )
+  )
+  return policies.map(policy => ({
+    ...policy,
+    updated_by_name: (policy.updated_by && names.get(policy.updated_by)) || null,
+  }))
+}
+
 // Inherits the `/admin/*` control-ui admin auth gate (app.ts). The policy only
 // decides whether NEWLY discovered models start enabled; existing rows and the
 // runtime ConfigMap are untouched, so no re-materialization follows a toggle.
@@ -47,15 +94,15 @@ export function createAdminLlmProviderCatalogPolicyRouter(): Router {
 
   router.get(
     '/admin/llm-providers/catalog-policy',
-    asyncHandler(async (_req: Request, res: Response) => {
-      const providers = await listProviderCatalogPolicy()
+    asyncHandler(async (req: Request, res: Response) => {
+      const providers = await withEditorNames(req, await listProviderCatalogPolicy())
       res.status(200).json({ providers })
     })
   )
 
   router.put(
     '/admin/llm-providers/:provider/catalog-policy',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const provider = req.params.provider
       if (!isCatalogPolicyProvider(provider)) {
         res.status(CATALOG_POLICY_NOT_FOUND_STATUS).json(CATALOG_POLICY_NOT_FOUND_BODY)
@@ -66,11 +113,17 @@ export function createAdminLlmProviderCatalogPolicyRouter(): Router {
         sendZodError(res, parsed.error)
         return
       }
-      const actor = (req as UiAuthedRequest).adminAuth?.sub ?? 'admin'
+      const { adminAuth } = req as UiAuthedRequest
+      const actor = adminAuth?.sub ? adminActorText(actingAdmin(adminAuth)) : 'admin'
       const log = req.log ?? fallbackLog
       let outcome
       try {
-        outcome = await setProviderAutoEnable(provider, parsed.data.auto_enable, actor)
+        const autoEnable = parsed.data.auto_enable
+        outcome = await writeAsAdmin(req, db =>
+          db
+            ? setProviderAutoEnableInTransaction(db, provider, autoEnable, actor)
+            : setProviderAutoEnable(provider, autoEnable, actor)
+        )
       } catch (error) {
         if (error instanceof CatalogPolicyLockTimeoutError) {
           log.warn(
@@ -95,7 +148,8 @@ export function createAdminLlmProviderCatalogPolicyRouter(): Router {
         },
         'llm provider catalog auto-enable policy changed'
       )
-      res.status(200).json(outcome.policy)
+      const [policy] = await withEditorNames(req, [outcome.policy])
+      res.status(200).json(policy)
     })
   )
 

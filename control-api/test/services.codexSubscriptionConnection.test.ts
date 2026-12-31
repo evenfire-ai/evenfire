@@ -199,7 +199,9 @@ describe('codex subscription connection repository', () => {
     expect(sql).toMatch(
       /UPDATE codex_subscription_oauth_states[\s\S]*SET status = 'cancelled'[\s\S]*connection_key = \$1[\s\S]*status = 'pending'/
     )
-    expect(sql).toMatch(/UPDATE codex_subscription_connections[\s\S]*revoked_at = now\(\)/)
+    expect(sql).toMatch(
+      /UPDATE codex_subscription_connections[\s\S]*revoked_at = statement_timestamp\(\)/
+    )
     expect(sql).toMatch(/UPDATE codex_catalog_models[\s\S]*enabled = false/)
     expect(values).toEqual(['team-plus'])
   })

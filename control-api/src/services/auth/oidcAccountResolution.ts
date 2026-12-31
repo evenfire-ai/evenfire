@@ -1,7 +1,16 @@
 import type { DbClient, DbTransactionClient } from '../../db.js'
 import type { OidcMemberSignInPolicy, OidcProviderConfiguration } from '../../oidc/configuration.js'
-import { evaluateOidcEligibility, oidcEmailState } from '../../oidc/memberEligibility.js'
+import {
+  evaluateOidcEligibility,
+  oidcEmailState,
+  oidcMailboxProof,
+} from '../../oidc/memberEligibility.js'
 import type { VerifiedOidcIdentityProof } from '../../oidc/protocol.js'
+import { invitedAddressAtSignIn } from '../identity/accountBinding.js'
+import {
+  lockUserIdByBindingKey,
+  sameMailboxWithBindingKey,
+} from '../identity/canonicalConstraints.js'
 
 export type OidcRefusalReason =
   | 'account_disabled'
@@ -38,9 +47,16 @@ export type OidcRefusal = Readonly<{
 
 /**
  * What a sign-in created. `byInvitation` is present, and true, only on an
- * account the invitation created while account creation is off.
+ * account an invitation created while account creation is off. `plainSignIn`
+ * is present beside it, and true, when a sign-in without an invitation link
+ * took the person's newest pending invitation.
  */
-export type OidcCreatedRecords = { account: boolean; link: boolean; byInvitation?: true }
+export type OidcCreatedRecords = {
+  account: boolean
+  link: boolean
+  byInvitation?: true
+  plainSignIn?: true
+}
 
 export type OidcResolvedAccount = Readonly<{
   userId: string
@@ -142,6 +158,12 @@ export async function lockUserById(db: Query, userId: string): Promise<LockedUse
   return result.rows[0] as LockedUser | undefined
 }
 
+/** The account that the unique key of unified accounts gives this address to, locked. */
+async function lockUserByBindingKey(db: Query, email: string): Promise<LockedUser | undefined> {
+  const userId = await lockUserIdByBindingKey(db, email)
+  return userId === undefined ? undefined : lockUserById(db, userId)
+}
+
 async function insertLink(db: Query, identity: OidcIdentity, userId: string): Promise<void> {
   // A unique-key conflict (a parallel sign-in won) propagates: the caller
   // retries the whole transaction once.
@@ -191,9 +213,24 @@ function accountCreationAllowed(policy: OidcMemberSignInPolicy): boolean {
   }
 }
 
-/** An invitation applies by address, compared case-insensitively. */
-function differsFromInvitation(invitation: OidcInvitationContext | null, email: string): boolean {
-  return invitation !== null && email.toLowerCase() !== invitation.invitedEmail.toLowerCase()
+/**
+ * An invitation applies by address, compared case-insensitively. Outer spaces are no
+ * part of an address where the binding key is in force, which only the database knows.
+ */
+async function differsFromInvitation(
+  db: Query,
+  invitation: OidcInvitationContext | null,
+  email: string
+): Promise<boolean> {
+  if (invitation === null) return false
+  const { invitedEmail } = invitation
+  if (email.toLowerCase() === invitedEmail.toLowerCase()) return false
+  if (email.trim().toLowerCase() !== invitedEmail.trim().toLowerCase()) return true
+  const before = 'false'
+  const sameAddress = await invitedAddressAtSignIn(before, '$1::text', '$2::text')
+  if (sameAddress === before) return true
+  const result = await db.query(`SELECT ${sameAddress} AS same`, [invitedEmail, email])
+  return (result.rows[0] as { same: boolean }).same !== true
 }
 
 async function newMemberTeamExists(db: Query, teamId: string): Promise<boolean> {
@@ -202,12 +239,12 @@ async function newMemberTeamExists(db: Query, teamId: string): Promise<boolean> 
   return (result.rowCount ?? 0) > 0
 }
 
-const QUALIFYING_INVITATION = `SELECT id FROM invitations
+const qualifyingInvitation = (toThisAddress: string) => `SELECT id FROM invitations
       WHERE id = $1
         AND purpose = 'member_invitation'
         AND status = 'pending'
         AND expires_at > now()
-        AND lower(email) = $2`
+        AND ${toThisAddress}`
 
 /**
  * Whether the invitation still lets its account be created: a pending,
@@ -220,11 +257,44 @@ async function invitationQualifies(
   invitation: OidcInvitationContext,
   lock: 'unlocked' | 'for_update'
 ): Promise<boolean> {
+  const statement = qualifyingInvitation(
+    await invitedAddressAtSignIn('lower(email) = $2', 'email', '$2')
+  )
   const result = await db.query(
-    lock === 'for_update' ? `${QUALIFYING_INVITATION}\n      FOR UPDATE` : QUALIFYING_INVITATION,
+    lock === 'for_update' ? `${statement}\n      FOR UPDATE` : statement,
     [invitation.invitationId, invitation.invitedEmail]
   )
   return (result.rowCount ?? 0) > 0
+}
+
+/**
+ * The newest pending, unexpired member invitation to the verified address,
+ * read without a lock. The returned address is the claim's, not the row's, as
+ * PostgreSQL lower-cases it: the locked re-check (invitationQualifies) then
+ * holds the invitation to the verified address too.
+ */
+async function newestPendingInvitation(
+  db: Query,
+  claimEmail: string
+): Promise<OidcInvitationContext | null> {
+  const toThisAddress = await invitedAddressAtSignIn(
+    'lower(email) = lower($1::text)',
+    'email',
+    '$1::text'
+  )
+  const result = await db.query(
+    `SELECT id, lower($1::text) AS claim_email
+       FROM invitations
+      WHERE ${toThisAddress}
+        AND purpose = 'member_invitation'
+        AND status = 'pending'
+        AND expires_at > now()
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1`,
+    [claimEmail]
+  )
+  const row = result.rows[0] as { id: string; claim_email: string } | undefined
+  return row ? { invitationId: row.id, invitedEmail: row.claim_email } : null
 }
 
 /**
@@ -239,14 +309,17 @@ async function invitationQualifies(
  * refused with `invitation_email_mismatch`.
  *
  * With account creation off, a matching invitation that is pending creates
- * the one account it was sent to. The account gets neither the new-member
- * team nor its check: only the teams of the person's pending invitations,
- * which the sign-in applies afterwards. Whether the invitation qualifies is
- * read before the email lookup, so a password acceptance of it that commits
- * during the sign-in leads to the account that acceptance created, never to
- * `no_account`. If the invitation stops qualifying while the sign-in waits on
- * its lock, this throws OidcInvitationWithdrawnError, so the caller's
- * transaction rolls back whole.
+ * the one account it was sent to. From the link, that is the link's own
+ * invitation. A plain sign-in takes the newest pending member invitation to
+ * the verified address, and only when the provider proves the mailbox
+ * (oidcMailboxProof) and the person is not a guest. The account gets neither
+ * the new-member team nor its check: only the teams of the person's pending
+ * invitations, which the sign-in applies afterwards. Whether the invitation
+ * qualifies is read before the email lookup, so a password acceptance of it
+ * that commits during the sign-in leads to the account that acceptance
+ * created, never to `no_account`. If the invitation stops qualifying while the
+ * sign-in waits on its lock, this throws OidcInvitationWithdrawnError, so the
+ * caller's transaction rolls back whole.
  *
  * A created account gets no agents here: the caller grants those of the open
  * channels after it applied the invitations.
@@ -296,7 +369,9 @@ export async function resolveOidcAccount(
     if (!user) throw new Error('OIDC link references a missing user')
     if (user.lifecycle_state !== 'active') return refused('account_disabled')
     // A linked account resolves without the claim, so its stored email is compared.
-    if (differsFromInvitation(invitation, user.email)) return refused('invitation_email_mismatch')
+    if (await differsFromInvitation(db, invitation, user.email)) {
+      return refused('invitation_email_mismatch')
+    }
     return resolved(user, { account: false, link: false }, guest)
   }
 
@@ -309,26 +384,34 @@ export async function resolveOidcAccount(
     return refused('provider_configuration', 'email_domain_claim_missing')
   }
   // Before the email lookup, so a different address writes no link and no account.
-  if (differsFromInvitation(invitation, claimEmail)) return refused('invitation_email_mismatch')
+  if (await differsFromInvitation(db, invitation, claimEmail)) {
+    return refused('invitation_email_mismatch')
+  }
 
-  // With creation off, only the invitation the attempt came from may create
-  // the account: decided from this unlocked read, so an invitation that
-  // doesn't qualify writes no user, and checked again under its lock below.
-  // It runs before the email lookup. A password acceptance of this invitation
-  // that commits after it is then found by the lookup, or makes the insert
-  // below lose, so the person signs in to the account it created.
-  const creatingInvitation =
-    invitation !== null &&
-    !accountCreationAllowed(policy) &&
-    (await invitationQualifies(db, invitation, 'unlocked'))
-      ? invitation
-      : null
+  // With creation off, only an invitation may create the account: the one the
+  // attempt came from, or, for a plain sign-in with a mailbox proof by a
+  // non-guest, the person's newest pending one. An attempt with its own
+  // invitation never takes another. Decided from this unlocked read, so an
+  // invitation that doesn't qualify writes no user, and checked again under
+  // its lock below. It runs before the email lookup. A password acceptance of
+  // this invitation that commits after it is then found by the lookup, or
+  // makes the insert below lose, so the person signs in to the account it
+  // created.
+  let creatingInvitation: OidcInvitationContext | null = null
+  if (!accountCreationAllowed(policy)) {
+    if (invitation !== null) {
+      if (await invitationQualifies(db, invitation, 'unlocked')) creatingInvitation = invitation
+    } else if (oidcMailboxProof(proof) && !guest) {
+      creatingInvitation = await newestPendingInvitation(db, claimEmail)
+    }
+  }
 
   // Rows 3, 5 and 6: email finds an existing member the first time only.
   const matches = await db.query(
     `SELECT id, email, name, picture, lifecycle_state, lifecycle_version
        FROM users
       WHERE lower(email) = lower($1)
+        AND ${sameMailboxWithBindingKey('email', '$1')}
       ORDER BY id
       LIMIT 2
       FOR NO KEY UPDATE`,
@@ -337,9 +420,12 @@ export async function resolveOidcAccount(
   const candidates = matches.rows as LockedUser[]
   if (candidates.length > 1) return refused('account_needs_attention')
   if (candidates.length === 1) return resolveExistingAccount(db, candidates[0]!, identity, guest)
+  // The lookup above keeps outer spaces of a stored address, and the key does not.
+  const holder = await lockUserByBindingKey(db, claimEmail)
+  if (holder) return resolveExistingAccount(db, holder, identity, guest)
 
-  // Row 4: create the account. With creation off, only the invitation the
-  // attempt came from may create it: the one account it was sent to.
+  // Row 4: create the account. With creation off, only the creating
+  // invitation may create it: the one account it was sent to.
   if (accountCreationAllowed(policy)) {
     if (
       policy.newMemberTeamId !== null &&
@@ -348,7 +434,8 @@ export async function resolveOidcAccount(
       return refused('provider_configuration', 'unknown_new_member_team')
     }
   } else if (creatingInvitation === null) {
-    // No invitation, or none that qualified at the read before the lookup.
+    // No invitation that qualified at the read before the lookup: none from
+    // the link, and none a plain sign-in may use.
     return refused('no_account')
   }
 
@@ -356,7 +443,7 @@ export async function resolveOidcAccount(
   const inserted = await db.query(
     `INSERT INTO users (email, name)
      VALUES (lower($1), $2)
-     ON CONFLICT (email) DO NOTHING
+     ON CONFLICT DO NOTHING
      RETURNING id`,
     [claimEmail, name]
   )
@@ -367,7 +454,10 @@ export async function resolveOidcAccount(
       FOR NO KEY UPDATE`,
     [claimEmail]
   )
-  const user = reselected.rows[0] as LockedUser | undefined
+  const user =
+    (reselected.rows[0] as LockedUser | undefined) ?? (await lockUserByBindingKey(db, claimEmail))
+  // A conflict on another key of `users` ends here too, and one with the account
+  // of another mailbox: nobody has the address.
   if (!user) throw new Error('OIDC account row is missing after insert')
   // A parallel transaction created this address first: decide as for an
   // existing account. That includes a password acceptance of this very
@@ -390,7 +480,10 @@ export async function resolveOidcAccount(
   if (creatingInvitation !== null) {
     // Only the teams of the person's pending invitations, which the sign-in
     // applies next, so an inviter grants no other team.
-    return resolved(user, { account: true, link: true, byInvitation: true }, guest)
+    const created: OidcCreatedRecords = { account: true, link: true, byInvitation: true }
+    // The attempt had no invitation of its own, so this one was found by address.
+    if (invitation === null) created.plainSignIn = true
+    return resolved(user, created, guest)
   }
   if (policy.newMemberTeamId !== null) {
     await db.query(

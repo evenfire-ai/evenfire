@@ -480,14 +480,19 @@ describeRealPostgres(
               return (plural: string, ns?: string) =>
                 run('list', plural, () => target.listResource(plural as never, ns))
             case 'createResource':
-              return (plural: string, body: { metadata: { name: string } }, ns?: string) =>
+              return (
+                plural: string,
+                body: { metadata: { name: string } },
+                ns?: string,
+                options?: object
+              ) =>
                 run('create', `${plural}/${body.metadata.name}`, () =>
-                  target.createResource(plural as never, body as never, ns)
+                  target.createResource(plural as never, body as never, ns, options)
                 )
             case 'updateResource':
-              return (plural: string, name: string, body: unknown, ns?: string) =>
+              return (plural: string, name: string, body: unknown, ns?: string, options?: object) =>
                 run('update', `${plural}/${name}`, () =>
-                  target.updateResource(plural as never, name, body as never, ns)
+                  target.updateResource(plural as never, name, body as never, ns, options)
                 )
             case 'deleteResource':
               return (plural: string, name: string, ns?: string, pre?: unknown) =>

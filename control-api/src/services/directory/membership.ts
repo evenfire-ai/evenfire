@@ -1,4 +1,11 @@
-import { type DbClient, pool, withTransaction } from '../../db.js'
+import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../../db.js'
+import { hasUnifiedAccounts, sameBindingKey, storedAddressOf } from '../identity/accountBinding.js'
+import type { ActingAdmin } from '../identity/adminActor.js'
+import type { EffectCheck } from '../identity/adminEffect.js'
+import { cachedIdentityFloor } from '../identity/authorityMode.js'
+import { currentAuthority } from '../identity/currentAuthority.js'
+import { readPerson } from '../identity/designationRules.js'
+import { IdentityBusyError, busyAfterLockWait, lockPrincipals } from '../identity/principalLocks.js'
 import { registerAndSendInvitation } from '../invitationFlowRegistrationService.js'
 import { appendControlApiPermissionEventsInTransaction } from '../tracing/controlApiPermissionEvents.js'
 import {
@@ -22,11 +29,14 @@ import {
   loadInvitationTeams,
   normalizeInvitationPurpose,
   normalizeInvitationTeamAssignments,
+  passwordResetSubjectOf,
 } from './invitationStore.js'
 import { hasOidcLink } from './login.js'
 import { lockMemberAccessWriters } from './memberAccessEnd.js'
-import { removalError, removalLocks } from './memberRemovalBusy.js'
+import { MemberRemovalBusyError, removalError, removalLocks } from './memberRemovalBusy.js'
 import type { OpenChannelAgents, OpenChannelAgentsInput } from './newUserChannelGrants.js'
+import { sendResetInvitation } from './passwordResetInvitations.js'
+import { isProtectedAdministrator } from './teamInvitationLimit.js'
 import type { InviteRole, TeamRole } from './types.js'
 import {
   normalizeChannels,
@@ -34,7 +44,12 @@ import {
   roleCanDeleteMembers,
   roleCanInviteMembers,
 } from './types.js'
-import { DesktopUserRetirementError, retireDesktopUser } from './users.js'
+import {
+  DesktopUserRetirementError,
+  logRetirement,
+  readRetirementReceipt,
+  retireDesktopUser,
+} from './users.js'
 
 export {
   setInvitationPasswordForEmail,
@@ -284,6 +299,11 @@ export async function findMembership(userId: string, teamId: string) {
   )
 }
 
+/**
+ * What somebody learns about themselves. `isAdministrator` is only there when it is true,
+ * and only here: no list and no answer about other people contains it. Profile UI hides the
+ * administration of teams by it. That is no protection: the role in a team still counts here.
+ */
 export async function getMe(userId: string, teamId: string) {
   const result = await pool.query(
     `SELECT u.id, u.email, u.name, u.picture,
@@ -322,6 +342,7 @@ export async function getMe(userId: string, teamId: string) {
     teamId: row.team_id || null,
     teamName: row.team_name || null,
     role: row.role || null,
+    ...((await isProtectedAdministrator(pool, row.id)) ? { isAdministrator: true as const } : {}),
     profile: {
       displayName: row.display_name || row.name || row.email,
       channels: normalizeChannels(row.channels),
@@ -366,12 +387,12 @@ export async function listMembers(teamId: string) {
 
 export async function findMemberRole(teamId: string, userId: string) {
   const result = await pool.query(
-    `SELECT role
-       FROM team_members
-       JOIN users u ON u.id = team_members.user_id
-      WHERE team_id = $1
-        AND user_id = $2
-        AND status = 'active'
+    `SELECT tm.role
+       FROM team_members tm
+       JOIN users u ON u.id = tm.user_id
+      WHERE tm.team_id = $1
+        AND tm.user_id = $2
+        AND tm.status = 'active'
         AND u.lifecycle_state = 'active'
       LIMIT 1`,
     [teamId, userId]
@@ -383,9 +404,10 @@ export async function updateMemberRole(
   teamId: string,
   userId: string,
   role: TeamRole,
-  operatorSub: string
+  operatorSub: ActingAdmin,
+  db?: DbTransactionClient
 ) {
-  return withTransaction(async db => {
+  const run = async (db: DbTransactionClient) => {
     const before = await db.query(
       `SELECT role
          FROM team_members
@@ -430,16 +452,18 @@ export async function updateMemberRole(
       })
     }
     return result.rows[0]
-  })
+  }
+  return db ? run(db) : withTransaction(run)
 }
 
 export async function addMemberToTeam(
   teamId: string,
   userId: string,
-  operatorSub: string,
-  role: TeamRole = 'member'
+  operatorSub: ActingAdmin,
+  role: TeamRole = 'member',
+  db?: DbTransactionClient
 ) {
-  return withTransaction(async db => {
+  const run = async (db: DbTransactionClient) => {
     const before = await db.query(
       `SELECT role, status
          FROM team_members
@@ -479,19 +503,22 @@ export async function addMemberToTeam(
     }
     await appendControlApiPermissionEventsInTransaction(db, { operatorSub, changes })
     return result.rows[0]
-  })
+  }
+  return db ? run(db) : withTransaction(run)
 }
 
-export function externalManagedInvitationResponse(
-  invitation: Record<string, unknown>
-): Record<string, unknown> {
+/** An invitation as an answer. Only the service that sends the mail gets its token. */
+export function invitationWithoutToken<T extends object>(
+  invitation: T & { token?: unknown }
+): Omit<T, 'token'> {
   const { token: _secretCapability, ...safeInvitation } = invitation
   return safeInvitation
 }
 
 async function deliverAndActivateInvitation(
   inserted: InvitationWithTeams,
-  purpose: InvitationPurpose
+  purpose: InvitationPurpose,
+  beforeMail?: EffectCheck
 ) {
   await registerAndSendInvitation(
     inserted.invitation.email,
@@ -504,6 +531,7 @@ async function deliverAndActivateInvitation(
     {
       purpose,
       teamNames: inserted.teams.map(team => team.team_name),
+      check: beforeMail,
     }
   )
 
@@ -520,13 +548,24 @@ async function deliverAndActivateInvitation(
   )
 }
 
+/**
+ * For an administrator who is a member account: `store` runs the insert in the
+ * transaction that has checked them, `beforeMail` checks them again.
+ */
+export type InvitationAsAdmin = {
+  store: <T>(insert: (db: DbTransactionClient) => Promise<T>) => Promise<T>
+  beforeMail: EffectCheck
+}
+
 async function createInvitationForTeamsRecord(
   input: InvitationForTeamsInput,
-  options: { sendEmail: boolean }
+  options: { sendEmail: boolean },
+  asAdmin?: InvitationAsAdmin
 ) {
   cleanupStaleDraftInvitations().catch(() => undefined)
   const purpose = normalizeInvitationPurpose(input.purpose)
-  const inserted = await withTransaction(async db =>
+  const store = asAdmin?.store ?? withTransaction
+  const inserted = await store(async db =>
     insertInvitationForTeams(db, {
       ...input,
       purpose,
@@ -538,34 +577,41 @@ async function createInvitationForTeamsRecord(
     return invitationForTeamsResponse(inserted.invitation, inserted.teams)
   }
 
-  return deliverAndActivateInvitation(inserted, purpose)
+  return deliverAndActivateInvitation(inserted, purpose, asAdmin?.beforeMail)
 }
 
 export async function createInvitation(
   teamId: string | null | undefined,
   inviteeName: string,
   email: string,
-  role: InviteRole
+  role: InviteRole,
+  asAdmin?: InvitationAsAdmin
 ) {
   const normalizedRole = normalizeTeamRoleInput(role) || 'member'
   const normalizedTeamId = String(teamId || '').trim()
-  return createInvitationForTeams({
-    inviteeName,
-    email,
-    purpose: 'member_invitation',
-    teamAssignments: normalizedTeamId ? [{ teamId: normalizedTeamId, role: normalizedRole }] : [],
-    fallbackRole: normalizedRole,
-  })
+  return createInvitationForTeams(
+    {
+      inviteeName,
+      email,
+      purpose: 'member_invitation',
+      teamAssignments: normalizedTeamId ? [{ teamId: normalizedTeamId, role: normalizedRole }] : [],
+      fallbackRole: normalizedRole,
+    },
+    asAdmin
+  )
 }
 
-export async function createInvitationForTeams(input: {
-  inviteeName: string
-  email: string
-  teamAssignments?: readonly InvitationTeamAssignment[]
-  purpose?: InvitationPurpose
-  fallbackRole?: InviteRole
-}) {
-  return createInvitationForTeamsRecord(input, { sendEmail: true })
+export async function createInvitationForTeams(
+  input: {
+    inviteeName: string
+    email: string
+    teamAssignments?: readonly InvitationTeamAssignment[]
+    purpose?: InvitationPurpose
+    fallbackRole?: InviteRole
+  },
+  asAdmin?: InvitationAsAdmin
+) {
+  return createInvitationForTeamsRecord(input, { sendEmail: true }, asAdmin)
 }
 
 export async function createSilentInvitationForTeams(input: {
@@ -603,20 +649,35 @@ export async function getPendingMemberInvitationForEmail(email: string) {
 
 /**
  * Sends a password setup to an account that accepted an invitation and has no
- * password yet: a new invitation to the account's current address, with the
- * teams of the accepted one.
+ * password yet: a new invitation to the account's current address.
+ *
+ * The new invitation names no team, so accepting it writes no membership: a
+ * role changed or a membership removed since the first acceptance stays as it
+ * is. A team without any team_members row is not added here either; the next
+ * password login does that for a person without an active team, from the
+ * invitations with teams that they accepted (currentMemberMembership in
+ * login.ts).
  *
  * The account is read with a share lock in the transaction that inserts the
  * invitation. A removal, a new address or a new password of the account is
  * therefore either seen here or finds the invitation.
+ *
+ * With unified accounts no invitation gives an administrator a password
+ * (isProtectedAdministrator). They get the mail of a password reset instead.
+ *
+ * `asAdmin` is there for an administrator who is a member account.
  */
-export async function createPasswordSetupInvitationForUser(userId: string) {
+export async function createPasswordSetupInvitationForUser(
+  userId: string,
+  asAdmin?: InvitationAsAdmin
+) {
   const normalizedUserId = userId.trim()
   if (!normalizedUserId) {
     return { error: 'not_found' as const }
   }
 
-  const prepared = await withTransaction(async db => {
+  const store = asAdmin?.store ?? withTransaction
+  const prepared = await store(async db => {
     const userResult = await db.query(
       `SELECT id, email, password_hash
          FROM users
@@ -641,35 +702,40 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
     }
 
     const invitationResult = await db.query(
-      `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
-              i.accepted_user_id,
-              t.name AS team_name
+      `SELECT i.invitee_name
          FROM invitations i
          JOIN users u ON u.id = $1
-    LEFT JOIN teams t ON t.id = i.team_id
         WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
         ORDER BY i.accepted_at DESC NULLS LAST, i.created_at DESC
         LIMIT 1`,
       [user.id]
     )
-    const acceptedInvitation = invitationResult.rows[0] as InvitationRow | undefined
+    const acceptedInvitation = invitationResult.rows[0] as
+      | Pick<InvitationRow, 'invitee_name'>
+      | undefined
     if (!acceptedInvitation) {
       return { error: 'no_accepted_invitation' as const }
     }
 
-    const teams = await loadInvitationTeams(db, acceptedInvitation.id, acceptedInvitation)
-    return insertInvitationForTeams(db, {
+    const administrator =
+      (await hasUnifiedAccounts(db)) && (await readPerson(db, user.id))?.isAdministrator
+    const subject = administrator ? await passwordResetSubjectOf(db, user.id, { lock: true }) : null
+    const inserted = await insertInvitationForTeams(db, {
       inviteeName: acceptedInvitation.invitee_name || user.email.split('@')[0] || user.email,
       email: user.email,
-      teamAssignments: teams.map(team => ({ teamId: team.team_id, role: team.role })),
-      fallbackRole: acceptedInvitation.role,
-      purpose: 'member_invitation',
+      teamAssignments: [],
+      purpose: subject ? 'password_reset' : 'member_invitation',
       status: 'draft',
+      subject: subject ?? undefined,
     })
+    return { inserted, subject }
   })
   if ('error' in prepared) return prepared
 
-  const created = await deliverAndActivateInvitation(prepared, 'member_invitation')
+  const { inserted, subject } = prepared
+  const created = subject
+    ? await sendResetInvitation(inserted, subject, asAdmin?.beforeMail)
+    : await deliverAndActivateInvitation(inserted, 'member_invitation', asAdmin?.beforeMail)
   return {
     sent: true as const,
     id: created.id,
@@ -678,8 +744,13 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
   }
 }
 
-export async function softDeleteMember(teamId: string, userId: string, operatorSub: string) {
-  return withTransaction(async db => {
+export async function softDeleteMember(
+  teamId: string,
+  userId: string,
+  operatorSub: ActingAdmin,
+  db?: DbTransactionClient
+) {
+  const run = async (db: DbTransactionClient) => {
     const result = await db.query(
       `UPDATE team_members
           SET status = 'deleted',
@@ -710,17 +781,22 @@ export async function softDeleteMember(teamId: string, userId: string, operatorS
       })
     }
     return deleted
-  })
+  }
+  return db ? run(db) : withTransaction(run)
 }
 
+/** The open invitations of a member, whose address is `email`. */
 export async function listPendingInvitations(email: string) {
+  const toThisMember = (await hasUnifiedAccounts())
+    ? sameBindingKey('i.email', '$1')
+    : 'i.email = $1'
   const result = await pool.query(
     `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.status, i.purpose, i.created_at, i.expires_at,
             i.accepted_at, i.accepted_user_id,
             t.name AS team_name
        FROM invitations i
   LEFT JOIN teams t ON t.id = i.team_id
-      WHERE i.email = $1
+      WHERE ${toThisMember}
         AND i.status = 'pending'
         AND i.purpose = 'member_invitation'
         AND i.expires_at > NOW()
@@ -763,7 +839,12 @@ export async function listAllPendingInvitationsAdmin() {
   return invitationListResponse(result.rows as InvitationRow[])
 }
 
-export async function resendInvitation(teamId: string | null | undefined, invitationId: string) {
+/** `beforeMail` checks an administrator who is a member account. */
+export async function resendInvitation(
+  teamId: string | null | undefined,
+  invitationId: string,
+  beforeMail?: EffectCheck
+) {
   const normalizedTeamId = String(teamId || '').trim()
   const result = await pool.query(
     `SELECT DISTINCT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at,
@@ -799,6 +880,7 @@ export async function resendInvitation(teamId: string | null | undefined, invita
     {
       purpose: invitation.purpose,
       teamNames: teams.map(team => team.team_name),
+      check: beforeMail,
     }
   )
 
@@ -810,10 +892,11 @@ export async function resendInvitation(teamId: string | null | undefined, invita
 
 export async function revokePendingInvitation(
   teamId: string | null | undefined,
-  invitationId: string
+  invitationId: string,
+  db: Pick<DbClient, 'query'> = pool
 ) {
   const normalizedTeamId = String(teamId || '').trim()
-  const result = await pool.query(
+  const result = await db.query(
     `UPDATE invitations
         SET status = 'revoked'
       WHERE id = $1
@@ -856,7 +939,7 @@ export async function getInvitationByToken(token: string) {
     user = (result.rows[0] as InvitationUserRow | undefined) ?? null
   } else if (invitation.status !== 'accepted') {
     const result = await pool.query(`${account} WHERE email = $1 LIMIT 1`, [
-      invitation.email.toLowerCase(),
+      await storedAddressOf(invitation.email.toLowerCase()),
     ])
     user = (result.rows[0] as InvitationUserRow | undefined) ?? null
   }
@@ -882,9 +965,12 @@ function readInvitationForAcceptance(
 
 function invitationAcceptanceRefusal(
   invitation: InvitationRow,
-  email: string
+  email: string,
+  unifiedAccounts: boolean
 ): InvitationAcceptanceRefusal | null {
-  if (invitation.email.toLowerCase() !== email.toLowerCase()) return 'forbidden'
+  // With unified accounts outer spaces are no part of an address.
+  const spelled = (address: string) => (unifiedAccounts ? address.trim() : address).toLowerCase()
+  if (spelled(invitation.email) !== spelled(email)) return 'forbidden'
   if (invitation.purpose === 'password_reset') return 'not_pending'
   if (invitation.status === 'revoked' || invitation.status === 'draft') return 'not_pending'
   if (invitation.status === 'pending' && invitation.expires_at.getTime() <= Date.now()) {
@@ -923,7 +1009,8 @@ async function acceptInvitationInTransaction(
 ) {
   const candidate = await readInvitationForAcceptance(db, lookup, false)
   if (!candidate) return { error: 'not_found' as const }
-  const candidateRefusal = invitationAcceptanceRefusal(candidate, email)
+  const unifiedAccounts = await hasUnifiedAccounts(db)
+  const candidateRefusal = invitationAcceptanceRefusal(candidate, email, unifiedAccounts)
   if (candidateRefusal) return { error: candidateRefusal }
 
   await db.query(`SAVEPOINT ${ACCEPTANCE_USER_SAVEPOINT}`)
@@ -957,12 +1044,14 @@ async function acceptInvitationInTransaction(
 
   const invitation = await readInvitationForAcceptance(db, lookup, true)
   if (!invitation) return refused('not_found' as const)
-  const refusal = invitationAcceptanceRefusal(invitation, email)
+  const refusal = invitationAcceptanceRefusal(invitation, email, unifiedAccounts)
   if (refusal) return refused(refusal)
 
   const acceptance = await applyInvitationAcceptance(db, invitation, user.id)
   if (acceptance && 'error' in acceptance) return refused(acceptance.error)
-  const replay = acceptance?.replay === true
+  // Both are a success without a session. Only the second has added something.
+  const usedBefore = acceptance?.replay === true
+  const signInRequired = !usedBefore && (await isProtectedAdministrator(db, user.id))
 
   const refreshed = await getInvitationRecordByToken(db, invitation.token)
   if (!refreshed) return refused('not_found' as const)
@@ -975,7 +1064,8 @@ async function acceptInvitationInTransaction(
       accepted: true as const,
       ...payload,
       userId: user.id,
-      ...(replay ? { replay: true as const } : {}),
+      ...(usedBefore || signInRequired ? { replay: true as const } : {}),
+      ...(signInRequired ? { signInRequired: true as const } : {}),
     },
     // Session issuance reuses this locked row instead of locking it again.
     lockedUser: {
@@ -1374,7 +1464,7 @@ export async function createManagedInvitationForUser(
   if ('error' in inserted) return { error: inserted.error }
   const delivered = await deliverAndActivateInvitation(inserted, 'member_invitation')
   return {
-    invitation: externalManagedInvitationResponse(delivered),
+    invitation: invitationWithoutToken(delivered),
   }
 }
 
@@ -1528,6 +1618,75 @@ export async function deleteManagedMemberForUser(
   })
 }
 
+type ManagedRetirementRefusal =
+  | 'not_found'
+  | 'forbidden_uncontrolled_teams'
+  | 'target_is_administrator'
+
+/** Why the manager may not remove the person, or null. The ids are lower-case UUID text. */
+async function managedRetirementRefusal(
+  db: Pick<DbClient, 'query'>,
+  people: { managerId: string; targetId: string; unifiedAccounts: boolean },
+  { lock }: { lock: boolean }
+): Promise<ManagedRetirementRefusal | null> {
+  const { managerId, targetId, unifiedAccounts } = people
+  // Global lock order for team_members rows: (team_id, user_id).
+  // The member writers lock one team's rows ORDER BY user_id, so
+  // the manager's and the target's rows across every team of the
+  // target are locked in one statement in that same order. Two
+  // statements (target rows, then manager rows) can hold a target
+  // row while waiting for a manager row that a member writer holds
+  // while it waits for that target row: a deadlock. The lifecycle
+  // filter keeps the manager filter dev applied; retireDesktopUser
+  // has already refused a target whose lifecycle is not active.
+  // The ids are compared with the database's lower-case UUID text.
+  const found = await db.query(
+    `SELECT tm.team_id::text AS team_id, tm.user_id::text AS user_id, tm.role
+       FROM team_members tm
+       JOIN users u ON u.id = tm.user_id
+      WHERE tm.status = 'active'
+        AND u.lifecycle_state = 'active'
+        AND tm.user_id = ANY($1::uuid[])
+        AND tm.team_id IN (
+          SELECT team_id
+            FROM team_members
+           WHERE user_id = $2
+             AND status = 'active'
+        )
+      ORDER BY tm.team_id, tm.user_id
+      ${lock ? 'FOR UPDATE OF tm' : ''}`,
+    [[managerId, targetId], targetId]
+  )
+  const rows = found.rows as Array<{ team_id: string; user_id: string; role: TeamRole }>
+  const teamIds = rows.filter(row => row.user_id === targetId).map(row => row.team_id)
+  if (teamIds.length === 0) return 'not_found'
+  const managerRoles = new Map(
+    rows.filter(row => row.user_id === managerId).map(row => [row.team_id, row.role])
+  )
+  if (!teamIds.every(teamId => roleCanDeleteMembers(managerRoles.get(teamId)))) {
+    return 'forbidden_uncontrolled_teams'
+  }
+  // Only an administrator removes one. Asked last, so that nobody learns about
+  // a person outside of their teams.
+  if (unifiedAccounts && (await readPerson(db, targetId))?.isAdministrator) {
+    return 'target_is_administrator'
+  }
+  return null
+}
+
+/**
+ * The refusal that a removal by the manager would end with now, asked without a lock.
+ * The person is read last: a removal that commits in between is then seen.
+ */
+async function managedRetirementRefusalNow(
+  people: Parameters<typeof managedRetirementRefusal>[1]
+): Promise<ManagedRetirementRefusal | 'retirement_conflict' | null> {
+  const refusal = await managedRetirementRefusal(pool, people, { lock: false })
+  const person = await readPerson(pool, people.targetId)
+  if (!person) return 'not_found'
+  return person.retired ? 'retirement_conflict' : refusal
+}
+
 export async function deleteManagedUserForUser(
   managerUserId: string,
   targetUserId: string,
@@ -1545,13 +1704,47 @@ export async function deleteManagedUserForUser(
   }
 
   class ManagedRetirementAuthorizationError extends Error {
-    constructor(readonly code: 'not_found' | 'forbidden_uncontrolled_teams') {
+    constructor(readonly code: ManagedRetirementRefusal) {
       super(code)
     }
   }
 
+  // With unified accounts, writes of an administrator take the advisory locks of the
+  // people first, and a removal has to as well. The release floor of the pod chooses the
+  // order, so that nothing is asked while old accounts administer. In the moment between
+  // the switch and the arrival of the floor the old order can still run. The person then
+  // stays as retired all the same (rowMayBeDeleted), and a lost deadlock is answered as
+  // busy. Only the refusal of an administrator, the kind in the grant audit and the end
+  // of an administrator invitation to the person are missing, and nobody meets that: the
+  // switch opens traffic when every pod has read the floor. An unreadable floor does not say that old accounts administer.
+  const floor = await cachedIdentityFloor()
+  const unifiedAccounts = floor === 'unreadable' || floor.authority !== null
+
+  const managerId = normalizedManagerUserId.toLowerCase()
+  const targetId = normalizedTargetUserId.toLowerCase()
+  const people = { managerId, targetId, unifiedAccounts }
+
   try {
-    return await withTransaction(async db => {
+    // The locks of the person also stop what they save for others as an administrator. So
+    // nobody without the rights gets as far as those locks. Only a refusal ends here:
+    // whoever has the rights is asked again under the locks.
+    if (unifiedAccounts && [managerId, targetId].every(id => USER_LOCK_UUID_PATTERN.test(id))) {
+      const refusal = await managedRetirementRefusalNow(people)
+      if (refusal) {
+        // It can be a repeated request, because the person is retired after the first one.
+        const replayed = await readRetirementReceipt(
+          pool,
+          { kind: 'platform_user', desktopUserId: managerId },
+          targetId,
+          retirement.reason,
+          retirement.idempotencyKey
+        )
+        if (!replayed) return { error: refusal }
+        return { deleted: { ok: true as const, id: replayed.id }, outcome: replayed }
+      }
+    }
+
+    const retired = await withTransaction(async db => {
       // Reciprocal retirements must not each lock their own actor before the
       // other request's target. Lock the existing principal pair in the same
       // database UUID order before locking teams.
@@ -1560,17 +1753,27 @@ export async function deleteManagedUserForUser(
       const principalIds = [...new Set([normalizedManagerUserId, normalizedTargetUserId])]
         .filter(id => USER_LOCK_UUID_PATTERN.test(id))
         .map(id => id.toLowerCase())
-      const targetId = normalizedTargetUserId.toLowerCase()
-      const locks = removalLocks(db)
-      if (principalIds.includes(targetId)) await lockMemberAccessWriters(locks, targetId)
-      await locks.query(
-        `SELECT id
-           FROM users
-          WHERE id = ANY($1::uuid[])
-          ORDER BY id
-          FOR UPDATE`,
-        [principalIds]
-      )
+      const isTargetId = principalIds.includes(targetId)
+      if (unifiedAccounts) {
+        await lockPrincipals(db, {
+          population: false,
+          userIds: principalIds,
+          removed: isTargetId
+            ? { userId: targetId, lockAccess: () => lockMemberAccessWriters(db, targetId) }
+            : undefined,
+        })
+      } else {
+        const locks = removalLocks(db)
+        if (isTargetId) await lockMemberAccessWriters(locks, targetId)
+        await locks.query(
+          `SELECT id
+             FROM users
+            WHERE id = ANY($1::uuid[])
+            ORDER BY id
+            FOR UPDATE`,
+          [principalIds]
+        )
+      }
       const outcome = await retireDesktopUser(
         { kind: 'platform_user', desktopUserId: normalizedManagerUserId },
         normalizedTargetUserId,
@@ -1579,51 +1782,17 @@ export async function deleteManagedUserForUser(
         retirement.requestId,
         {
           db,
+          unifiedAccounts,
           authorize: async retirementDb => {
-            // Global lock order for team_members rows: (team_id, user_id).
-            // The member writers lock one team's rows ORDER BY user_id, so
-            // the manager's and the target's rows across every team of the
-            // target are locked in one statement in that same order. Two
-            // statements (target rows, then manager rows) can hold a target
-            // row while waiting for a manager row that a member writer holds
-            // while it waits for that target row: a deadlock. The lifecycle
-            // filter keeps the manager filter dev applied; retireDesktopUser
-            // has already refused a target whose lifecycle is not active.
-            // The ids are compared with the database's lower-case UUID text.
-            const managerId = normalizedManagerUserId.toLowerCase()
-            const locked = await retirementDb.query(
-              `SELECT tm.team_id::text AS team_id, tm.user_id::text AS user_id, tm.role
-                 FROM team_members tm
-                 JOIN users u ON u.id = tm.user_id
-                WHERE tm.status = 'active'
-                  AND u.lifecycle_state = 'active'
-                  AND tm.user_id = ANY($1::uuid[])
-                  AND tm.team_id IN (
-                    SELECT team_id
-                      FROM team_members
-                     WHERE user_id = $2
-                       AND status = 'active'
-                  )
-                ORDER BY tm.team_id, tm.user_id
-                FOR UPDATE OF tm`,
-              [[managerId, targetId], targetId]
-            )
-            const rows = locked.rows as Array<{ team_id: string; user_id: string; role: TeamRole }>
-            const teamIds = rows.filter(row => row.user_id === targetId).map(row => row.team_id)
-            if (teamIds.length === 0) {
-              throw new ManagedRetirementAuthorizationError('not_found')
-            }
-            const managerRoles = new Map(
-              rows.filter(row => row.user_id === managerId).map(row => [row.team_id, row.role])
-            )
-            if (!teamIds.every(teamId => roleCanDeleteMembers(managerRoles.get(teamId)))) {
-              throw new ManagedRetirementAuthorizationError('forbidden_uncontrolled_teams')
-            }
+            const refusal = await managedRetirementRefusal(retirementDb, people, { lock: true })
+            if (refusal) throw new ManagedRetirementAuthorizationError(refusal)
           },
         }
       )
       return { deleted: { ok: true as const, id: outcome.id }, outcome }
     })
+    logRetirement({ kind: 'platform_user', desktopUserId: managerId }, retired.outcome)
+    return retired
   } catch (error) {
     if (error instanceof ManagedRetirementAuthorizationError) {
       return { error: error.code }
@@ -1634,7 +1803,13 @@ export async function deleteManagedUserForUser(
       if (error.code === 'idempotency_conflict') return { error: 'idempotency_conflict' as const }
       return { error: 'retirement_conflict' as const }
     }
-    throw removalError(error)
+    if (unifiedAccounts) throw busyAfterLockWait(error)
+    const refusal = removalError(error)
+    if (refusal instanceof MemberRemovalBusyError && (await currentAuthority()).mode !== 'legacy') {
+      // The switch has happened and the floor has not arrived in the pod.
+      throw new IdentityBusyError(refusal.cause)
+    }
+    throw refusal
   }
 }
 

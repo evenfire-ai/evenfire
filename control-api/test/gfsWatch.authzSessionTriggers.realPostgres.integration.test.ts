@@ -301,6 +301,8 @@ describeRealPostgres('GFS watch authorization and session triggers against real 
       { table: 'gfs_shares', name: 'gfs_authz_changed_notify' },
       { table: 'team_members', name: 'gfs_authz_changed_notify' },
       { table: 'team_members', name: 'gfs_authz_changed_update_notify' },
+      // From 0176_unified_identity_users.
+      { table: 'users', name: 'gfs_authz_changed_update_notify' },
       { table: 'users', name: 'gfs_watch_session_delete_notify' },
       { table: 'users', name: 'gfs_watch_session_update_notify' },
     ])

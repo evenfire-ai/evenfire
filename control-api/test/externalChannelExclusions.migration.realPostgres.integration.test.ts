@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool, type PoolClient } from 'pg'
-import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
+import { initDb } from '../src/db.js'
 import { EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION } from '../src/migrations/externalChannelExclusions.js'
 import { rootLogger } from '../src/observability/logger.js'
 import { readKeyLinkState } from '../src/services/externalChannelExclusions.js'
+import { migrateUpTo } from './helpers/migrationDatabases.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -32,14 +33,6 @@ const ENDED = '2026-01-02T10:00:00Z'
 const CLOSED = { excluded: true, emailLinkBlocked: true }
 const CODE_ONLY = { excluded: false, emailLinkBlocked: true }
 const FREE = { excluded: false, emailLinkBlocked: false }
-
-const migration0172 = () => {
-  const migration = CONTROL_API_MIGRATIONS.find(
-    candidate => candidate.version === EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION
-  )
-  if (!migration) throw new Error('0172 is not registered')
-  return migration
-}
 
 describeRealPostgres('migration 0172 External channel exclusions (real PostgreSQL)', () => {
   let adminPool: Pool
@@ -84,20 +77,10 @@ describeRealPostgres('migration 0172 External channel exclusions (real PostgreSQ
     expect(deleted.rowCount).toBe(1)
   }
 
-  // A database as the previous release leaves it: initDb runs every migration
-  // with 0172's body replaced by nothing, then its receipt is removed so the
-  // next initDb applies the real body.
+  // A database as the previous release leaves it.
   async function databaseBefore0172(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
-    const migration = migration0172()
-    const realApply = migration.apply
-    migration.apply = async () => {}
-    try {
-      await initDb({ connect: () => pool.connect() })
-    } finally {
-      migration.apply = realApply
-    }
-    await forgetReceipt(pool)
+    await migrateUpTo(pool, EXTERNAL_CHANNEL_EXCLUSIONS_MIGRATION)
     const table = await pool.query<{ present: boolean }>(
       `SELECT to_regclass('public.external_channel_exclusions') IS NOT NULL AS present`
     )
@@ -297,6 +280,8 @@ describeRealPostgres('migration 0172 External channel exclusions (real PostgreSQ
           created_by: null,
           reverted_at: null,
           reverted_by: null,
+          created_by_type: null,
+          reverted_by_type: null,
         }))
     )
     for (const { name, key, state } of states) {

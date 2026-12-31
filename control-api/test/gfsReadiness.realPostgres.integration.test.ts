@@ -198,4 +198,48 @@ describeRealPostgres('GFS Phase 0 real PostgreSQL readiness', () => {
       client.release()
     }
   })
+
+  const canonical = `DELETE FROM identity_authority;
+    INSERT INTO identity_authority (singleton, mode, setup_state, deployment_id)
+    VALUES (true, 'canonical', 'initialized', gen_random_uuid())`
+  it.each([
+    ['before the switch', '', true],
+    ['on a schema without the authority record', 'DROP TABLE identity_authority CASCADE', true],
+    ['after the switch', canonical, true],
+    [
+      'before the switch without the administrator columns',
+      'ALTER TABLE users DROP COLUMN admin_authority_generation CASCADE',
+      true,
+    ],
+    [
+      'after the switch without the administrator columns',
+      `ALTER TABLE users DROP COLUMN admin_authority_generation CASCADE; ${canonical}`,
+      false,
+    ],
+    ...[
+      'is_administrator) ON users',
+      'admin_authority_generation) ON users',
+      'canonical_admin_user_id) ON gfs_desktop_operator_links',
+    ].map(
+      column =>
+        [
+          `after the switch without SELECT (${column}`,
+          `${canonical}; REVOKE SELECT (${column} FROM gfs_controller`,
+          false,
+        ] as const
+    ),
+  ] as const)('judges GFSC readiness %s', async (_name, change, ready) => {
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      await client.query(change)
+      await client.query('SET LOCAL ROLE gfs_controller')
+      const probe = probeAs(client)()
+      if (ready) await expect(probe).resolves.toBeUndefined()
+      else await expect(probe).rejects.toThrow(/member administrators/)
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined)
+      client.release()
+    }
+  })
 })

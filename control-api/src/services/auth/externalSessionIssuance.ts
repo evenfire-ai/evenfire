@@ -5,6 +5,7 @@ import {
   type EffectiveUserAccessPolicy,
   compareSemanticVersions,
 } from '../access/userAccessPolicy.js'
+import { sameBindingKey } from '../identity/accountBinding.js'
 import type { ExternalSessionClient } from './externalSessionAuthentication.js'
 import { ExternalSessionIssuanceUnavailableError } from './externalSessionIssuanceError.js'
 import { legacySecurityCutoffRejects } from './legacySecurityCutoff.js'
@@ -179,11 +180,15 @@ export async function exchangeLegacyExternalUserSession(
     policy: EffectiveUserAccessPolicy
     transaction?: SessionTransaction
     onDatabaseFailure?: (error: unknown) => unknown
+    /** What the caller has found out. Outer spaces are then no part of an address. */
+    unifiedAccounts?: boolean
   }
 ): Promise<LegacyExternalSessionExchange> {
+  const { unifiedAccounts = false } = options
+  const spelled = (address: string) => (unifiedAccounts ? address.trim() : address).toLowerCase()
   if (
     input.claims.userId !== input.userId ||
-    input.claims.email.toLowerCase() !== input.email.toLowerCase()
+    spelled(input.claims.email) !== spelled(input.email)
   ) {
     return { status: 'invalid_session' }
   }
@@ -203,7 +208,7 @@ export async function exchangeLegacyExternalUserSession(
          FROM users u
          JOIN team_members tm ON tm.user_id = u.id
         WHERE u.id = $1
-          AND LOWER(u.email) = LOWER($2)
+          AND ${unifiedAccounts ? sameBindingKey('u.email', '$2') : 'LOWER(u.email) = LOWER($2)'}
           AND tm.team_id = $3
           AND tm.status = 'active'
           AND u.lifecycle_state = 'active'

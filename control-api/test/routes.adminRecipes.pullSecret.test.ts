@@ -44,6 +44,10 @@ vi.mock('../src/services/registryClient.js', async importOriginal => ({
 vi.mock('../src/services/registryConnectionDb.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/services/registryConnectionDb.js')>()),
   isRegistryAuthActive: vi.fn(),
+  getRegistryConnection: vi.fn(async () => ({
+    deploymentId: 'fixture-deployment',
+    createdAt: new Date(0),
+  })),
 }))
 
 const REGISTRY_HOST = 'registry.evenfire.ai'

@@ -2,8 +2,13 @@ import { type Request, type Response, Router } from 'express'
 import type { PoolClient } from 'pg'
 import { pool } from '../../../db.js'
 import { asyncHandler } from '../../../http/asyncHandler.js'
+import { fileInParts } from '../../../http/fileInParts.js'
+import { type RunningTransfer, watchAdminTransfer } from '../../../http/runningTransfer.js'
 import type { K8sGateway } from '../../../k8s.js'
+import type { UiAuthedRequest } from '../../../middleware/controlUIAuth.js'
 import { rootLogger } from '../../../observability/logger.js'
+import { adminRoute, beforeAdminEffect } from '../../../services/identity/adminEffect.js'
+import { isAdminRefusal } from '../../../services/identity/adminRefusal.js'
 import { K8sNotFoundError } from '../../../services/resourceService.js'
 import { type WorkflowRunRow, getRun } from '../../../services/workflowRunService.js'
 import type { WorkflowLeaderDto } from '../../../services/workflows/types.js'
@@ -20,7 +25,10 @@ import {
   listWorkflowRunArtifacts,
 } from '../../../services/workflows/workflowRunArtifactService.js'
 import { listCanonicalRuns, mapDbRun } from '../../../services/workflows/workflowRunReadService.js'
-import { requireAdminWorkflowCaller } from '../../workflows/shared/auth.js'
+import {
+  isAdminWorkflowCallerCurrent,
+  requireAdminWorkflowCaller,
+} from '../../workflows/shared/auth.js'
 import { parseLimit } from '../../workflows/shared/validation.js'
 
 const BASE = '/admin/workflows'
@@ -39,14 +47,18 @@ function sendArtifactError(res: Response, err: unknown): void {
   throw err
 }
 
-function sendDownloadResult(
+async function sendDownloadResult(
+  req: UiAuthedRequest,
   res: Response,
+  transfer: RunningTransfer,
   result: Awaited<ReturnType<typeof downloadWorkflowRunArtifact>>
-): void {
+): Promise<void> {
   if (Buffer.isBuffer(result.body)) {
+    await beforeAdminEffect(req)
     res.status(result.status)
     for (const [key, value] of Object.entries(result.headers)) res.setHeader(key, value)
-    res.end(result.body)
+    if (req.adminAuth?.proof) await transfer.send(fileInParts(result.body))
+    else res.end(result.body)
     return
   }
   res.status(result.status).json(result.body)
@@ -114,6 +126,7 @@ export function createAdminWorkflowRunsRoutes(
             acquired_at: null,
             last_query: null,
           }
+          await beforeAdminEffect(req)
           res.json(dto)
           return
         }
@@ -134,8 +147,10 @@ export function createAdminWorkflowRunsRoutes(
           acquired_at: acquiredAt,
           last_query: row.query ?? null,
         }
+        await beforeAdminEffect(req)
         res.json(dto)
       } catch (err) {
+        if (isAdminRefusal(err)) throw err
         logger.error(
           { err: err instanceof Error ? err.message : String(err) },
           'Failed to query WRC leader state'
@@ -164,6 +179,7 @@ export function createAdminWorkflowRunsRoutes(
         await gateway.getResource(WORKFLOW_RECIPE_PLURAL, name, ns)
         const limit = parseLimit(req.query?.limit)
         const items = await listCanonicalRuns(ns, name, limit)
+        await beforeAdminEffect(req)
         res.json({ items, count: items.length })
       } catch (err) {
         if (err instanceof K8sNotFoundError) {
@@ -202,6 +218,7 @@ export function createAdminWorkflowRunsRoutes(
           res.status(404).json({ error: `Workflow run ${runId} not found` })
           return
         }
+        await beforeAdminEffect(req)
         res.json(mapDbRun(row))
       } catch (err) {
         if (err instanceof K8sNotFoundError) {
@@ -227,6 +244,7 @@ export function createAdminWorkflowRunsRoutes(
           recipeName: req.params.name,
           runId: req.params.runId,
         })
+        await beforeAdminEffect(req)
         res.json({ artifacts })
       } catch (err) {
         sendArtifactError(res, err)
@@ -240,6 +258,7 @@ export function createAdminWorkflowRunsRoutes(
       const caller = await requireAdminWorkflowCaller(req, res)
       if (!caller) return
 
+      const transfer = watchAdminTransfer(req, res)
       try {
         const result = await downloadWorkflowRunArtifact({
           gateway,
@@ -248,17 +267,20 @@ export function createAdminWorkflowRunsRoutes(
           recipeName: req.params.name,
           runId: req.params.runId,
           artifactName: req.params.artifactName,
+          signal: transfer.signal,
         })
-        sendDownloadResult(res, result)
+        await sendDownloadResult(req, res, transfer, result)
       } catch (err) {
         sendArtifactError(res, err)
+      } finally {
+        transfer.finished()
       }
     })
   )
 
   router.delete(
     `${BASE}/:ns/:name/runs/:runId/artifacts/:artifactName`,
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('outside', async (req: Request, res: Response) => {
       const caller = await requireAdminWorkflowCaller(req, res)
       if (!caller) return
 
@@ -280,7 +302,7 @@ export function createAdminWorkflowRunsRoutes(
 
   router.delete(
     `${BASE}/:ns/:name/runs/:runId/artifacts`,
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('outside', async (req: Request, res: Response) => {
       const caller = await requireAdminWorkflowCaller(req, res)
       if (!caller) return
 
@@ -360,6 +382,25 @@ export function createAdminWorkflowRunsRoutes(
         logger.debug({ reason }, 'SSE run stream closed')
       }
 
+      /**
+       * Whether the stream may send something more; if not, it is closed. When that
+       * cannot be decided, only the stream of an old account stays open.
+       */
+      const mayGoOn = async (): Promise<boolean> => {
+        try {
+          if (await isAdminWorkflowCallerCurrent(req, caller)) return !closed
+        } catch (err) {
+          logger.warn({ err }, 'Failed to check the session of an SSE run stream')
+          // No answer is not a refusal: the next keep-alive asks again.
+          if (!caller.proof) return !closed
+        }
+        writeEvent('close', { reason: 'reauthorize' })
+        cleanup('reauthorize')
+        return false
+      }
+      // One after the other, so that the check of a run does not change the order.
+      let lastRun = Promise.resolve()
+
       try {
         client = await pool.connect()
         await client.query('LISTEN workflow_run_update')
@@ -378,7 +419,15 @@ export function createAdminWorkflowRunsRoutes(
             const row = result.rows[0]
             if (filterNamespace && row.recipe_namespace !== filterNamespace) return
             if (filterName && row.recipe_name !== filterName) return
-            writeEvent('run', mapDbRun(row))
+            const run = mapDbRun(row)
+            // The session of an old account is only asked for with the keep-alive.
+            if (!caller.proof) {
+              writeEvent('run', run)
+              return
+            }
+            lastRun = lastRun.then(async () => {
+              if (await mayGoOn()) writeEvent('run', run)
+            })
           } catch (err) {
             logger.warn(
               { err: err instanceof Error ? err.message : String(err), runId },
@@ -397,14 +446,28 @@ export function createAdminWorkflowRunsRoutes(
           filter: { namespace: filterNamespace || null, name: filterName || null },
         })
 
-        keepAliveTimer = setInterval(() => {
+        let checking = false
+        const keepAlive = async (): Promise<void> => {
           if (closed) return
+          if (checking) {
+            // Without an answer until now it cannot be decided any more.
+            if (caller.proof) {
+              writeEvent('close', { reason: 'reauthorize' })
+              cleanup('check-overdue')
+            }
+            return
+          }
+          checking = true
+          const goesOn = await mayGoOn()
+          checking = false
+          if (!goesOn) return
           try {
             res.write(`: keep-alive ${Date.now()}\n\n`)
           } catch {
             cleanup('write-failed')
           }
-        }, runsStreamKeepAliveMs)
+        }
+        keepAliveTimer = setInterval(() => void keepAlive(), runsStreamKeepAliveMs)
 
         autoCloseTimer = setTimeout(() => {
           writeEvent('close', { reason: 'auto-close', ttlMs: runsStreamAutoCloseMs })

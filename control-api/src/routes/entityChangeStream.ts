@@ -17,8 +17,8 @@ import { setStreamHeaders } from './streamHeaders.js'
 
 const logger = rootLogger.child({ module: 'entity-change-stream' })
 const MAX_BUFFERED_BYTES = 64 * 1024
-const BACKPRESSURE_TIMEOUT_MS = 5000
-const AUTHORIZATION_RECHECK_MS = 15_000
+export const BACKPRESSURE_TIMEOUT_MS = 5000
+export const AUTHORIZATION_RECHECK_MS = 15_000
 const ZERO_CURSOR = '00000000-0000-0000-0000-000000000000'
 // The only principal left on this stream; kept as a label so existing
 // operator series and dashboard filters stay valid.
@@ -61,13 +61,18 @@ export function parseRequestedEntityChangeCursor(req: Request): string | null | 
 /**
  * The operator entity-change stream. `isAuthorized` resolves false when the
  * session is no longer current and rejects when that cannot be decided.
+ *
+ * The stream of a `memberAccount` ends in a bounded time after it lost its
+ * administrator, also when the client is slow or takes nothing. The stream of
+ * an old account waits for its client.
  */
 export function streamEntityChanges(
   req: Request,
   res: Response,
   initialCursor: string | null,
   isAuthorized: () => Promise<boolean>,
-  principalId: string
+  principalId: string,
+  memberAccount = false
 ): void {
   void (async () => {
     let closed = false
@@ -81,11 +86,13 @@ export function streamEntityChanges(
     let pollTimer: NodeJS.Timeout | null = null
     let heartbeatTimer: NodeJS.Timeout | null = null
     let lifetimeTimer: NodeJS.Timeout | null = null
+    let cutTimer: NodeJS.Timeout | null = null
     let unsubscribeFeedWake: (() => void) | null = null
     let admittedPrincipal: string | null = null
     let shutdown = () => undefined
 
-    const cleanup = () => {
+    /** Nothing is read or written for this stream any more. */
+    const stop = () => {
       if (closed) return
       closed = true
       if (pollTimer) clearInterval(pollTimer)
@@ -93,6 +100,12 @@ export function streamEntityChanges(
       if (lifetimeTimer) clearTimeout(lifetimeTimer)
       unsubscribeFeedWake?.()
       unsubscribeFeedWake = null
+    }
+
+    /** The stream stops, and its connection does not count any more. */
+    const cleanup = () => {
+      stop()
+      if (cutTimer) clearTimeout(cutTimer)
       activeEntityChangeStreams.delete(shutdown)
       if (admittedPrincipal) {
         const count = activeEntityChangeStreamsByPrincipal.get(admittedPrincipal) ?? 0
@@ -159,9 +172,16 @@ export function streamEntityChanges(
       if (closed || closing) return
       closing = true
       entityChangeStreamDisconnectsTotal.inc({ principal_kind: PRINCIPAL_KIND, reason })
+      if (memberAccount) {
+        // end() waits for a client that takes nothing. What such a client has
+        // not taken is dropped, and its connection counts until then.
+        cutTimer = setTimeout(() => res.destroy(), BACKPRESSURE_TIMEOUT_MS)
+        cutTimer.unref()
+      }
       await write({ schemaVersion: 1, type: 'stream.closing', cursor: currentCursor, reason })
       res.end()
-      cleanup()
+      if (memberAccount) stop()
+      else cleanup()
     }
     shutdown = () => void closeForFailure('server_shutdown')
 
@@ -171,7 +191,15 @@ export function streamEntityChanges(
       try {
         const checkpoint = await readEntityChangeCheckpoint(cursor)
         const hasChange = checkpoint.resyncRequired || checkpoint.scopes.length > 0
-        if (hasChange || Date.now() - lastAuthorizationCheck >= AUTHORIZATION_RECHECK_MS) {
+        // A poll can wait for the client, and the next check waits for the poll.
+        // With a check before every write that wait is over before it is due.
+        const writesHeartbeat =
+          memberAccount && Date.now() - lastHeartbeat >= config.entityChangeStreamHeartbeatMs
+        if (
+          hasChange ||
+          writesHeartbeat ||
+          Date.now() - lastAuthorizationCheck >= AUTHORIZATION_RECHECK_MS
+        ) {
           if (Date.now() < authorizationRetryAfter) return
           try {
             if (!(await isAuthorized())) {

@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { config } from '../../config.js'
 import { type DbClient, type DbTransactionClient, pool, withTransaction } from '../../db.js'
-import { asyncHandler } from '../../http/asyncHandler.js'
 import { extractK8sError } from '../../http/k8sError.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import { type ValidationError, validateOAuthEndpointUrl } from '../../http/validateMcpServerSpec.js'
@@ -58,10 +57,19 @@ import {
   remoteCallbackVariant,
 } from '../../oauth/remoteCallback.js'
 import { rootLogger } from '../../observability/logger.js'
+import {
+  adminRoute,
+  beforeAdminEffect,
+  withEffectCheck,
+  writeAsAdmin,
+} from '../../services/identity/adminEffect.js'
+import { isAdminRefusal } from '../../services/identity/adminRefusal.js'
+import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
 import { readLiveMcpServerUid, resourceUidFrom } from '../../services/liveMcpServer.js'
 import { type RegistryEntry, reportInstall } from '../../services/registryClient.js'
 import { K8sNotFoundError } from '../../services/resourceService.js'
 import type { SecretSnapshot } from '../../services/secretRepository.js'
+import type { SecretUpsertRequest } from '../../types.js'
 import { normalizeConfiguredOrigin } from '../external/oauthCallback.js'
 import { getCatalogEntryVersion } from './catalogEntryReads.js'
 import {
@@ -728,6 +736,22 @@ async function waitForDeletion(readCurrent: () => Promise<unknown>, label: strin
 }
 
 /**
+ * Whether the object of a failed delete is gone all the same. A delete that got no
+ * answer in time may have happened: it is not sent again, but a read shows it.
+ */
+async function goneWithoutAnswer(
+  deleteError: unknown,
+  readCurrent: () => Promise<unknown>,
+  label: string
+): Promise<boolean> {
+  if (!(deleteError instanceof KubernetesWriteUnknownError)) return false
+  return waitForDeletion(readCurrent, label).then(
+    () => true,
+    () => false
+  )
+}
+
+/**
  * Injectable dependencies for the DCR saga (test seam). Production leaves them
  * undefined: `db` defaults to the core `pool`, `encryptionKey` is derived from
  * config, and `dcr` uses the real `node:https` pinned transport. Tests inject an
@@ -776,7 +800,7 @@ export function createAdminRemoteMcpRouter(
   // ── POST /admin/mcp-servers/remote/discover — dry-run, no writes ──────────
   router.post(
     `${BASE}/discover`,
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    adminRoute('read', async (req: UiAuthedRequest, res) => {
       let baseUrl: string
       let authorizationServer: string | undefined
       let catalogTarget: CatalogInstallTarget | undefined
@@ -907,11 +931,16 @@ export function createAdminRemoteMcpRouter(
   )
 
   // ── POST /admin/mcp-servers/remote — transactional install saga ───────────
+  // The administrator is checked right before each step forward. The created
+  // McpServer is the point of no return: binding the client to it only completes
+  // the installation. Every compensation runs without a check. A create that got no
+  // answer in time is not compensated: what it may have made needs the rest.
   router.post(
     BASE,
     // Namespace is server-determined; strip/audit any caller-supplied value.
     enforceNamespace(config.mcpServersNamespace),
-    asyncHandler(async (req: UiAuthedRequest, res) => {
+    // Every mode creates the McpServer. Only DCR writes to the database as well.
+    adminRoute('outside', async (req: UiAuthedRequest, res) => {
       let body: InstallBody
       let catalogTarget: CatalogInstallTarget | undefined
       if (isCatalogModeBody(req.body)) {
@@ -1351,6 +1380,7 @@ export function createAdminRemoteMcpRouter(
           redirectUris: [redirectUri],
           scopes,
         })
+        await beforeAdminEffect(req)
         const dcrOutcome = await registerDynamicClient(dcrDeps, registrationEndpoint, dcrRequest)
         if (!dcrOutcome.ok) {
           const dcrError = dcrOutcome.error
@@ -1492,12 +1522,19 @@ export function createAdminRemoteMcpRouter(
         // Claim the name with a PENDING row. ON CONFLICT DO NOTHING NEVER clobbers a
         // live server's credentials (the R3-H1 fix, replacing the old upsert) — a
         // conflict means the name is already owned, and we classify who owns it.
+        const claimName = () =>
+          writeAsAdmin(req, tx =>
+            insertDynamicClientPending(tx ?? db, encryptionKey, { ...dcrCredentials, installId })
+          )
         let owned: boolean
         try {
-          owned = (
-            await insertDynamicClientPending(db, encryptionKey, { ...dcrCredentials, installId })
-          ).inserted
+          owned = (await claimName()).inserted
         } catch (err) {
+          if (isAdminRefusal(err)) {
+            // Nothing was persisted: only the client at the AS is left to undo.
+            await revokeMintedClient()
+            throw err
+          }
           await persistFailed503(err)
           return
         }
@@ -1519,13 +1556,10 @@ export function createAdminRemoteMcpRouter(
               // The row was deleted between our INSERT-conflict and this read (a teardown
               // in the gap). Retry the claim once.
               try {
-                owned = (
-                  await insertDynamicClientPending(db, encryptionKey, {
-                    ...dcrCredentials,
-                    installId,
-                  })
-                ).inserted
+                owned = (await claimName()).inserted
               } catch (err) {
+                // The catch around this block revokes the minted client.
+                if (isAdminRefusal(err)) throw err
                 await persistFailed503(err)
                 return
               }
@@ -1563,15 +1597,18 @@ export function createAdminRemoteMcpRouter(
               }
               // reclaimable: take over the orphan/legacy row only if it is still exactly
               // the one we observed (id + install_id + cr_uid).
-              const reclaim = await reclaimOrphanDynamicClient(
-                encryptionKey,
-                {
-                  key: dynamicClientKey,
-                  newCredentials: dcrCredentials,
-                  newInstallId: installId,
-                  observed: existing,
-                },
-                runInTransaction
+              const observed = existing
+              const reclaim = await writeAsAdmin(req, tx =>
+                reclaimOrphanDynamicClient(
+                  encryptionKey,
+                  {
+                    key: dynamicClientKey,
+                    newCredentials: dcrCredentials,
+                    newInstallId: installId,
+                    observed,
+                  },
+                  tx ? work => work(tx) : runInTransaction
+                )
               )
               if (!reclaim.reclaimed) {
                 // The row changed since we read it: another saga reclaimed it, its owner
@@ -1580,7 +1617,8 @@ export function createAdminRemoteMcpRouter(
                 res.status(409).json({ error: 'install_in_progress' })
                 return
               }
-              // We own the row now. Best-effort revoke the OLD client we superseded.
+              // We own the row now. Best-effort revoke the OLD client we superseded. This
+              // completes the takeover: the row was the last to know its credentials.
               if (reclaim.oldHandle) {
                 await bestEffortRfc7592Delete(
                   dcrDeps,
@@ -1661,6 +1699,20 @@ export function createAdminRemoteMcpRouter(
           : {}),
       })
 
+      /** Says what may exist now. The answer is that of the error handler. */
+      const logOutcomeUnknown = (step: 'secret' | 'mcp_server'): void => {
+        log.warn(
+          {
+            event: 'remote_install_outcome_unknown',
+            serverName,
+            namespace: targetNs,
+            step,
+            admin: req.adminAuth?.sub,
+          },
+          'remote install stopped without an answer from Kubernetes; nothing was removed'
+        )
+      }
+
       // ── Saga step 1: create the client Secret (confidential only) ─────────
       // Fenced rollback (P1): capture the created objects' server identities so
       // every compensating delete is bound to them (the Secret by uid+resourceVersion,
@@ -1671,18 +1723,24 @@ export function createAdminRemoteMcpRouter(
       let createdServerUid: string | undefined
       let createdServer: unknown
       if (effectiveClientMode === 'confidential' && clientSecretName) {
+        const clientSecret: SecretUpsertRequest = {
+          name: clientSecretName,
+          namespace: targetNs,
+          type: 'Opaque',
+          labels: managedLabels,
+          stringData: {
+            client_id: body.clientId as string,
+            client_secret: body.clientSecret as string,
+          },
+        }
         try {
-          createdClientSecretSnapshot = await gateway.createSecret({
-            name: clientSecretName,
-            namespace: targetNs,
-            type: 'Opaque',
-            labels: managedLabels,
-            stringData: {
-              client_id: body.clientId as string,
-              client_secret: body.clientSecret as string,
-            },
-          })
+          createdClientSecretSnapshot = await withEffectCheck(req, check =>
+            check
+              ? gateway.createSecret(clientSecret, undefined, check)
+              : gateway.createSecret(clientSecret)
+          )
         } catch (err) {
+          if (err instanceof KubernetesWriteUnknownError) logOutcomeUnknown('secret')
           const k8sErr = extractK8sError(err)
           // A catalog slot has a single name, so this conflict is either another
           // install of the slot or a leftover the admin must remove by hand. Nothing
@@ -1730,9 +1788,19 @@ export function createAdminRemoteMcpRouter(
 
       // ── Saga step 2: create the McpServer CR (rollback Secret on failure) ──
       try {
+        // Inside of the try: a refusal is compensated like a failed create.
+        await beforeAdminEffect(req)
         createdServer = await gateway.createResource('mcpservers', mcpServerResource, targetNs)
         createdServerUid = resourceUidFrom(createdServer)
       } catch (err) {
+        if (err instanceof KubernetesWriteUnknownError) {
+          // The McpServer may exist, and would then have lost its Secret or its client.
+          // If it does not, a repeated install names the Secret that is left, and takes
+          // over the pending row as soon as that has expired. In catalog mode it names
+          // the Secret only after that time too, and answers `install_in_progress` before.
+          logOutcomeUnknown('mcp_server')
+          throw err
+        }
         if (createdClientSecretSnapshot && clientSecretName) {
           try {
             await gateway.deleteSecret(clientSecretName, targetNs, {
@@ -1794,9 +1862,13 @@ export function createAdminRemoteMcpRouter(
             `McpServer/${serverName}`
           )
           return true
-        } catch {
+        } catch (err) {
           // Best-effort rollback; preserve the reported failure.
-          return false
+          return goneWithoutAnswer(
+            err,
+            () => gateway.getResource('mcpservers', serverName, targetNs),
+            `McpServer/${serverName}`
+          )
         }
       }
 
@@ -1818,8 +1890,12 @@ export function createAdminRemoteMcpRouter(
               uid: createdClientSecretSnapshot.uid,
               resourceVersion: createdClientSecretSnapshot.resourceVersion,
             })
-          } catch {
-            secretRemoved = false
+          } catch (err) {
+            secretRemoved = await goneWithoutAnswer(
+              err,
+              () => gateway.getSecret(clientSecretName, targetNs),
+              `Secret/${clientSecretName}`
+            )
           }
         }
         await rollbackDynamicClient()
@@ -1932,6 +2008,7 @@ export function createAdminRemoteMcpRouter(
           namespace: targetNs,
           clientMode: effectiveClientMode,
           registrationMode: discovery.registrationMode,
+          ...(req.adminAuth?.proof ? { admin: req.adminAuth.sub } : {}),
         },
         'remote oauth mcp server installed'
       )

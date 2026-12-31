@@ -6,6 +6,7 @@ import { config } from '../../src/config.js'
 import { pool } from '../../src/db.js'
 import { clerumErrorHandler } from '../../src/http/errorHandler.js'
 import type { K8sGateway } from '../../src/k8s.js'
+import type { UiAuthedRequest } from '../../src/middleware/controlUIAuth.js'
 import { createAdminResourcesRouter } from '../../src/routes/admin/resources.js'
 import { createUserApprovalRequestsRoutes } from '../../src/routes/mcp-host/user-approval-requests.routes.js'
 import type { RefusedMessagesOverview } from '../../src/services/externalChannelRefusedMessages.js'
@@ -178,6 +179,12 @@ export function refusedMessagesHarness(database: RefusedMessagesDatabase) {
       })
     )
   )
+  // The session of an old administrator, as the middleware of the admin routes
+  // sets it. The routes ask who started a write.
+  app.use((req: UiAuthedRequest, _res, next) => {
+    req.adminAuth = { sub: 'admin-fixture' } as UiAuthedRequest['adminAuth']
+    next()
+  })
   app.use(createAdminResourcesRouter(gateway))
   app.use(clerumErrorHandler)
 

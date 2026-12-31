@@ -2,6 +2,7 @@ import { type Request, type Response, Router } from 'express'
 import { z } from 'zod'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { type BudgetRef, findCostBudgetsPinningModel } from '../../services/budgets/index.js'
+import { adminRoute, writeAsAdmin } from '../../services/identity/adminEffect.js'
 import {
   LlmPriceConflictError,
   createLlmPrice,
@@ -92,14 +93,14 @@ export function createAdminLlmPricesRouter(): Router {
 
   router.post(
     '/admin/llm-prices',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       const parsed = createLlmPriceSchema.safeParse(req.body)
       if (!parsed.success) {
         sendZodError(res, parsed.error)
         return
       }
       try {
-        const price = await createLlmPrice(parsed.data)
+        const price = await writeAsAdmin(req, db => createLlmPrice(parsed.data, db))
         res.status(201).json(price)
       } catch (error) {
         if (handleServiceError(res, error)) return
@@ -110,7 +111,7 @@ export function createAdminLlmPricesRouter(): Router {
 
   router.put(
     '/admin/llm-prices/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -151,7 +152,7 @@ export function createAdminLlmPricesRouter(): Router {
         }
       }
       try {
-        const price = await updateLlmPrice(req.params.id, parsed.data)
+        const price = await writeAsAdmin(req, db => updateLlmPrice(req.params.id, parsed.data, db))
         if (!price) {
           res.status(404).json({ error: 'not_found' })
           return
@@ -166,7 +167,7 @@ export function createAdminLlmPricesRouter(): Router {
 
   router.delete(
     '/admin/llm-prices/:id',
-    asyncHandler(async (req: Request, res: Response) => {
+    adminRoute('database', async (req: Request, res: Response) => {
       if (!isValidId(req.params.id)) {
         res.status(404).json({ error: 'not_found' })
         return
@@ -182,7 +183,7 @@ export function createAdminLlmPricesRouter(): Router {
         const budgets = await findCostBudgetsPinningModel(existing.provider, existing.model)
         if (blockIfPriceInUse(res, budgets)) return
       }
-      const deleted = await deleteLlmPrice(req.params.id)
+      const deleted = await writeAsAdmin(req, db => deleteLlmPrice(req.params.id, db))
       if (!deleted) {
         res.status(404).json({ error: 'not_found' })
         return

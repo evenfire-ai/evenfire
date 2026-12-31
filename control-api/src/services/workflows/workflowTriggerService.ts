@@ -1,5 +1,6 @@
 import type { K8sGateway } from '../../k8s.js'
 import { getMcpHostCallerKey } from '../../utils/auth/mcpHostJwtToken.js'
+import { writeWithProof } from '../identity/adminEffect.js'
 import {
   ApprovalConsumeError,
   type WorkflowTriggerGrantResult,
@@ -18,6 +19,7 @@ import {
 import type { TriggerAllowedActor, TriggerBody, WorkflowRouteCaller } from './types.js'
 import type { WorkflowAuthorityBinding } from './workflowAuthorityBindingService.js'
 import {
+  effectStarterOf,
   getMcpHostWorkflowPrincipalId,
   getTriggerActorForCaller,
   getWorkflowPrincipalId,
@@ -495,24 +497,31 @@ export async function triggerWorkflow(params: {
     }
   }
 
+  const run: Parameters<typeof createRun>[0] = {
+    recipe_namespace: ns,
+    recipe_name: name,
+    actor_type: dbActorType,
+    team_id: teamId,
+    usage_team_id: usageTeamId,
+    actor_id: principalId,
+    ...(caller.kind === 'admin-ui' && caller.actor ? { admin_actor: caller.actor } : {}),
+    idempotency_key: idempotencyKey,
+    trigger_source: triggerSource,
+    inputs: body.inputs ?? {},
+    intermediate_parameters: body.intermediateParameters ?? null,
+    output_overrides: body.outputOverrides ?? null,
+    max_duration_seconds: maxRunDurationSeconds,
+    ttl_seconds_after_finished: ttlSecondsAfterFinished,
+    authority: params.authority,
+    validateCurrentInTransaction: params.validateCurrentInTransaction,
+  }
   try {
-    const result = await createRun({
-      recipe_namespace: ns,
-      recipe_name: name,
-      actor_type: dbActorType,
-      team_id: teamId,
-      usage_team_id: usageTeamId,
-      actor_id: principalId,
-      idempotency_key: idempotencyKey,
-      trigger_source: triggerSource,
-      inputs: body.inputs ?? {},
-      intermediate_parameters: body.intermediateParameters ?? null,
-      output_overrides: body.outputOverrides ?? null,
-      max_duration_seconds: maxRunDurationSeconds,
-      ttl_seconds_after_finished: ttlSecondsAfterFinished,
-      authority: params.authority,
-      validateCurrentInTransaction: params.validateCurrentInTransaction,
-    })
+    // A run that is stored goes on, also when its administrator is demoted a moment
+    // later. Nothing after this is checked.
+    const result =
+      caller.kind === 'admin-ui'
+        ? await writeWithProof(effectStarterOf(caller), db => createRun(run, db))
+        : await createRun(run)
     return { kind: 'run', ...result }
   } catch (err) {
     if (err instanceof WorkflowRunIdempotencyConflictError) {

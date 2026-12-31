@@ -493,6 +493,19 @@ function hasMemberSignIn(): boolean {
  */
 export async function readManifest(db: DbClient, now: Date): Promise<Manifest> {
   const local = await readLocalReadiness(db)
+  return { ...local, ...(await readAttestedState(db, local, now)) }
+}
+
+/**
+ * The part of the manifest that gets old by itself: what was attested for `local`, and
+ * the evidence from the Registry. Whoever holds the locks on all that `local` was read
+ * from asks for this alone to find out whether the manifest is still ready.
+ */
+export async function readAttestedState(
+  db: DbClient,
+  local: LocalReadiness,
+  now: Date
+): Promise<Omit<Manifest, Exclude<keyof LocalReadiness, 'blockers'>>> {
   const newest = local.schemaShape === 'COMPLETE' ? await readAttestation(db) : null
   const recordedAt = newest?.recordedAt.toISOString() ?? ''
   // What an administrator has checked gets old like the evidence from the Registry.
@@ -522,7 +535,6 @@ export async function readManifest(db: DbClient, now: Date): Promise<Manifest> {
   if (registry.trust === 'REGISTRY_EVIDENCE_UNVERIFIED') block('REGISTRY_EVIDENCE_UNVERIFIED')
 
   return {
-    ...local,
     blockers,
     // Without anybody approved there is a blocker as well. This does not rely on it.
     status:
@@ -553,7 +565,7 @@ export type AttestInput = Attestation & { idempotencyKey: string }
 /** What in the statement does not fit the connection that this installation has at `now`. */
 function checkRegistry(facts: Attestation, expected: RegistryExpectation, now: Date): void {
   const isConnected = expected.connection !== 'none'
-  if ('neverConnected' in facts.registry) {
+  if (!('transcript' in facts.registry)) {
     if (isConnected) throw new IdentityMigrationError('registry_connected')
     return
   }
