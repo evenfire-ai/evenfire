@@ -235,7 +235,7 @@ test('Desktop approval UI authorizes an approval-bound sandbox mcp-host workflow
   })
 })
 
-test('Desktop team context can trigger only through the current team grant', async () => {
+test('Desktop triggers a workflow that only a team of the user grants', async () => {
   test.setTimeout(300_000)
   await clearSession()
 
