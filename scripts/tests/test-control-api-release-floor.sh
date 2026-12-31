@@ -2117,6 +2117,48 @@ Deployment/control-postgres
 Service/control-postgres" ] || fail "'-l $label' in the guide selects: $selected"
 pass "the_guide_repairs_control_postgres_without_the_rest_of_the_release"
 
+# The Job for an external database is made from the overlay with two blocks of the
+# guide. It has to see the release floor where control-api does. Without it the
+# migration installs the old accounts in an empty database of a deployment that has
+# unified accounts. The blocks run as written, with the base as the overlay.
+mkdir "$TMP/guide-bin"
+cat >"$TMP/guide-bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  'kustomize <your-overlay>') cat "$BASE_MANIFEST" ;;
+  '--context fixture-context create -f -') cat >"$JOB_FILE" ;;
+  *) echo "unexpected kubectl call: $*" >&2; exit 64 ;;
+esac
+STUB
+chmod +x "$TMP/guide-bin/kubectl"
+ruby -e '
+  text = File.read(ARGV[0], encoding: "UTF-8")
+  blocks = text.scan(/^( *)```bash\n(.*?)^\1```$/m).select { |_, body| body.include?("JOB_API") }
+  abort "#{blocks.size} blocks of the guide make the Job" unless blocks.size == 2
+  # The bash of macOS loses the rest of a longer paste.
+  blocks.each { |_, body| abort "a block has #{body.bytesize} bytes" if body.bytesize >= 1024 }
+  blocks.each { |indent, body| puts body.gsub(/^#{indent}/, "") }
+' "$ROOT/docs/deploy/production.md" >"$TMP/job-blocks.sh" || fail "the guide does not make the Job as expected"
+export JOB_FILE="$TMP/external-job.json" BASE_MANIFEST="$ROOT/deploy/base/control-plane/control-api.yaml"
+PATH="$TMP/guide-bin:$PATH" KCTX=fixture-context "$BASH" -eu "$TMP/job-blocks.sh" >"$TMP/stderr" 2>&1 \
+  || fail "the blocks of the guide make no Job"
+ruby -ryaml -rjson -e '
+  floor = lambda do |name, pod|
+    container = pod["containers"].find { |one| one["name"] == name }
+    volume = (pod["volumes"] || []).find { |one| one.dig("configMap", "name") == "control-api-release-floor" }
+    abort "#{name} has no volume with the release floor" unless volume
+    mount = (container["volumeMounts"] || []).find { |one| one["name"] == volume["name"] }
+    [mount && mount["mountPath"], volume.dig("configMap", "optional")]
+  end
+  base = YAML.load_stream(File.read(ARGV[0])).find { |doc| doc["kind"] == "Deployment" }
+  expected = floor.call("control-api", base.dig("spec", "template", "spec"))
+  job = JSON.parse(File.read(ARGV[1]))
+  found = floor.call("migrate", job.dig("spec", "template", "spec"))
+  abort "the Job has #{found}, and control-api has #{expected}" unless found == expected && expected == [
+    "/etc/evenfire/control-api-release-floor", true]
+' "$BASE_MANIFEST" "$JOB_FILE" 2>"$TMP/stderr" || fail "the Job of the guide does not see the release floor: $(cat "$TMP/stderr")"
+pass "the_job_of_the_guide_for_an_external_database_sees_the_release_floor"
+
 # ---- how long the migration script lets the guard wait for the database ----
 
 guard_wait() { sed -n 's/^kubectl rollout status deployment\/control-postgres .*--timeout=//p' \

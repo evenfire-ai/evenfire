@@ -150,7 +150,8 @@ overlay:
        | $pod.containers[] | select(.name == "control-api") | {
          kctx: $kctx,
          pod: ($pod | {serviceAccountName, imagePullSecrets, nodeSelector, affinity, tolerations,
-           topologySpreadConstraints, priorityClassName, securityContext}),
+           topologySpreadConstraints, priorityClassName, securityContext, volumes: [{name: "floor",
+             configMap: {name: "control-api-release-floor", optional: true}}]}),
          container: {image, imagePullPolicy, envFrom, resources, securityContext,
            env: [.env[] | select(.name != "CONTROL_API_PG_CONNECTION_STRING"
              and .name != "CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE")]}
@@ -159,25 +160,23 @@ overlay:
 
    Go on only if it says `Read. Now create the Job.` The Job has the label of
    control-api, so the network rules that let control-api reach your database count
-   for it too:
+   for it too. It also reads the [release floor](#install-order), as control-api does:
 
    ```bash
    printf '%s' "${JOB_API:?paste the block above first}" |
      jq --arg kctx "${KCTX:?}" 'if .kctx != $kctx then
-         error("KCTX has changed, paste the block above again") else . end | {
-         apiVersion: "batch/v1", kind: "Job",
-         metadata: {name: "control-api-external-db-migrate", namespace: "control-plane"},
-         spec: {backoffLimit: 2, activeDeadlineSeconds: 300, template: {
-           metadata: {labels: {app: "control-api", "clerum.io/component": "control-api-db-migrate"}},
-           spec: (.pod + {restartPolicy: "Never", containers: [.container + {
-             name: "migrate", command: ["node", "dist/migrate.js"],
-             env: (.container.env + [{
-               name: "CONTROL_API_PG_CONNECTION_STRING",
-               valueFrom: {secretKeyRef: {name: "control-api-postgres-owner", key: "connection-string"}}
-             }])
-           }]})
-         }}
-       } | del(.. | nulls)' |
+       error("KCTX has changed, paste the block above again") else . end | {
+       apiVersion: "batch/v1", kind: "Job",
+       metadata: {name: "control-api-external-db-migrate", namespace: "control-plane"},
+       spec: {backoffLimit: 2, activeDeadlineSeconds: 300, template: {
+       metadata: {labels: {app: "control-api", "clerum.io/component": "control-api-db-migrate"}},
+       spec: (.pod + {restartPolicy: "Never", containers: [.container + {
+         name: "migrate", command: ["node", "dist/migrate.js"],
+         volumeMounts: [{name: "floor", mountPath: "/etc/evenfire/control-api-release-floor"}],
+         env: (.container.env + [{name: "CONTROL_API_PG_CONNECTION_STRING", valueFrom:
+           {secretKeyRef: {name: "control-api-postgres-owner", key: "connection-string"}}}])
+       }]})}}
+     } | del(.. | nulls)' |
      kubectl --context "${KCTX:?}" create -f - && unset JOB_API
    ```
 
@@ -193,7 +192,9 @@ overlay:
 
    Go on only if the log says `Database migration complete`. Otherwise solve the
    error that it names, delete the Job, and paste both blocks again. A second run on a
-   migrated database changes nothing.
+   migrated database changes nothing. If it says `authority_unverifiable` and that the
+   database is empty, check first that the connection string names the right database:
+   the release floor says that this deployment has unified accounts already.
 
 4. Delete the Job, the Secret and your file. The last two hold the password of the
    owner:
