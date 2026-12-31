@@ -638,6 +638,9 @@ run_release_floor_guard() {
 check_release_floor() {
   local reason
   if ! reason="$(run_release_floor_guard "$@")"; then
+    if [ "$reason" = floor_not_recorded ]; then
+      die "the migration Job completed, but the schema is incomplete, so no release floor was recorded (floor_not_recorded). Look at the Job log above, and do not roll out this release before a run of this script ends without an error"
+    fi
     die "release floor check refused this release: ${reason:-no reason reported}"
   fi
   log "Release floor: $reason"

@@ -793,17 +793,18 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    | Code                            | Exit | Meaning                                                                                                       |
    | ------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------- |
    | `floor_not_crossed`, `eligible` | 0    | Apply.                                                                                                        |
-   | `floor_missing`                 | 0    | Apply. The database has the new schema and no floor is recorded yet; step 5 records it when it completes.     |
+   | `floor_missing`                 | 0    | Apply. The database has the new schema and no floor names it yet; step 5 records it when it completes.        |
    | `release_below_floor`           | 3    | This release, or the checkout you run it from, is older than the database allows. Use a newer one.            |
    | `pin_missing`                   | 3    | The floor names a service whose image your overlay does not name.                                             |
    | `pin_unreadable`                | 3    | An image label or the capability file of the checkout could not be read. The error above the code says which. |
    | `target_unreadable`             | 3    | The floor, or the database that decides without one, could not be read. The error above the code says which.  |
+   | `floor_not_recorded`            | 3    | Only from step 5: the migration ran, but the new schema is incomplete, so there is nothing to record yet.     |
 
-   A recorded floor decides without the database. Without one, a database that
-   cannot be read does not stop a release that has the new schema, because that
-   release may be what repairs it: the code is `eligible`, with a WARNING. Any
-   other release is refused with `target_unreadable`: bring the database back
-   first, then check again.
+   A recorded floor that names the new schema decides without the database.
+   Without one, a database that cannot be read does not stop a release that has the
+   new schema, because that release may be what repairs it: the code is `eligible`,
+   with a WARNING. Any other release is refused with `target_unreadable`: bring the
+   database back first, then check again.
 
    **When `control-postgres` is deployed but does not start**, the check also
    refuses the apply that would repair it. That can happen on a first install,
@@ -881,7 +882,9 @@ kubectl --context "${KCTX:?set it first}" cluster-info
    The migration script runs the same release-floor check itself, and records
    the floor after a verified migration. If the database cannot be read at that
    moment, the run fails with `target_unreadable`: bring it back, as step 4
-   describes, and run the script again.
+   describes, and run the script again. If it fails with `floor_not_recorded`, the
+   migration left the new schema incomplete: read the log of the migration Job in the
+   output, and do not roll out control-api before a run ends without an error.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).

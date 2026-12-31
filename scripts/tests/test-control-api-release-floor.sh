@@ -304,6 +304,12 @@ cell() {
           expect target_unreadable 3 "$name"
           no_write "$name"
           no_label_read "$name"
+        elif [ "$record" = record ] && [ "$floor/$db" = none/partial ]; then
+          expect floor_not_recorded 3 "$name"
+          no_write "$name"
+          grep -q 'the schema is incomplete, so there is nothing to record yet' "$TMP/stderr" \
+            || fail "$name does not say why nothing was recorded"
+          ! grep -q 'could not write' "$TMP/stderr" || fail "$name blames the ConfigMap"
         else
           expect "$1" "$2" "$name"
           no_write "$name"
@@ -463,6 +469,69 @@ ruby -rjson -e '
 grep -q '^floor-written replace' "$STATE/calls.log" || fail "an existing ConfigMap was not replaced"
 pass "recording_keeps_unrelated_keys"
 
+# A floor that names other services only says nothing about control-api yet: the
+# database decides, as before the first record. The other entries count as ever.
+for others in gfs-controller:identity-canonical \
+  'gfs-controller:identity-canonical,old-control-api:identity-foundation'; do
+  name="a floor without control-api ($others)"
+  other_pins=(--image gfs-controller=example/gfs:new --image old-control-api=example/control-api:new)
+  reset_state; write_floor "$others"
+  publish registry example/gfs:new identity-canonical
+  publish registry example/gfs:old
+
+  database present
+  guard_old "${other_pins[@]}"
+  expect release_below_floor 3 "$name, an old release on the new schema"
+  guard_new "${other_pins[@]}"
+  expect floor_missing 0 "$name, a capable release"
+  no_write "$name"
+  database partial
+  guard_old "${other_pins[@]}"
+  expect release_below_floor 3 "$name, an old release on a part of the schema"
+  database unreadable
+  guard_old "${other_pins[@]}"
+  expect target_unreadable 3 "$name, an old release and an unreadable database"
+  guard_new "${other_pins[@]}"
+  expect eligible 0 "$name, a capable release and an unreadable database"
+  database absent
+  guard_old "${other_pins[@]}"
+  expect floor_not_crossed 0 "$name, an old release without the schema"
+  guard_old "${other_pins[@]/example\/gfs:new/example/gfs:old}"
+  expect release_below_floor 3 "$name, another service that lacks its entry"
+  guard_old
+  expect pin_missing 3 "$name, another service without a pin"
+
+  # The first record adds the entry and keeps the others.
+  database present
+  guard_new "${other_pins[@]}" --record-floor
+  expect floor_recorded 0 "$name, the first record"
+  [ "$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["data"]["requiredCapabilities"]' "$STATE/floor.json")" \
+    = "$others,control-api:identity-foundation" ] || fail "$name: the first record lost an entry"
+  database absent
+  guard_old "${other_pins[@]}"
+  expect release_below_floor 3 "$name, after the first record"
+done
+pass "a_floor_without_control_api_does_not_let_an_old_control_api_through"
+
+# An entry for control-api with only another capability does not name the schema
+# either.
+EARLIER_TOOLING="$TMP/earlier-scripts"
+cp -R "$OLD_TOOLING" "$EARLIER_TOOLING"
+reset_state; database present; write_floor control-api:earlier
+publish registry example/control-api:old earlier
+publish registry example/control-api:new earlier,identity-foundation
+printf '{"capabilities": ["earlier"]}\n' >"$EARLIER_TOOLING/control-api-release-capabilities.json"
+guard "$EARLIER_TOOLING" --image control-api=example/control-api:old
+expect release_below_floor 3 "a floor with another capability of control-api, an old release on the new schema"
+printf '{"capabilities": ["earlier", "identity-foundation"]}\n' >"$EARLIER_TOOLING/control-api-release-capabilities.json"
+guard "$EARLIER_TOOLING" --image control-api=example/control-api:new
+expect floor_missing 0 "a floor with another capability of control-api, a capable release"
+guard "$EARLIER_TOOLING" --image control-api=example/control-api:new --record-floor
+expect floor_recorded 0 "a floor with another capability of control-api, the first record of the schema"
+grep -q '"requiredCapabilities":"control-api:earlier,control-api:identity-foundation"' "$STATE/floor.json" \
+  || fail "the first record of the schema did not add its entry"
+pass "a_floor_that_does_not_name_the_schema_leaves_the_decision_to_the_database"
+
 usage_case() {
   RC=0
   FLOOR_STATE="$STATE" PATH="$BIN:$PATH" "$BASH" "$GUARD" "$@" >"$TMP/usage" 2>&1 || RC=$?
@@ -602,6 +671,17 @@ grep -q 'Release floor: floor_not_crossed' "$TMP/stderr" || fail "the first chec
 [ "$RC" != 0 ] || fail "a verified migration ended as a success without its floor"
 grep -q 'refused this release: target_unreadable' "$TMP/stderr" || fail "the missing floor is not explained"
 no_write "a verified migration over a database that stopped answering"
+
+# The Job leaves only a part of the schema.
+reset_state; database partial
+render example/control-api:new
+migrate "$CAPABLE_TOOLING"
+grep -q '^job-created' "$STATE/calls.log" || fail "the Job did not run"
+[ "$RC" != 0 ] || fail "a migration that left the schema incomplete ended as a success"
+grep -q 'the migration Job completed, but the schema is incomplete' "$TMP/stderr" \
+  || fail "the incomplete schema is not explained"
+! grep -q 'refused this release' "$TMP/stderr" || fail "the release is blamed for an incomplete schema"
+no_write "a migration that left the schema incomplete"
 pass "a_verified_migration_never_ends_quietly_without_its_floor"
 
 reset_state; database absent; : >"$STATE/job-fails"
@@ -1032,6 +1112,20 @@ for path in full-setup deploy-all; do
   schema_without_floor; write_floor control-api:identity-foundation; : >"$STATE/floor-error-once"
   apply_path "$path" local
   keeps_a_good_floor "$path apply over a floor that could not be read at first"
+done
+# The database decides under a floor of another service, and cannot be read.
+for path in full-setup deploy-all reset-full-setup reset-make; do
+  schema_without_floor; : >"$STATE/rollout-error"
+  write_floor workflow-recipes:identity-canonical
+  publish daemon example/control-api:old
+  publish daemon example/workflow-recipes:new identity-canonical
+  render example/control-api:old with-others
+  case "$path" in
+    reset-*) reset_path "${path#reset-}" false ;;
+    *) apply_path "$path" local ;;
+  esac
+  keeps_a_good_floor "$path under a floor of another service, with an unreadable database"
+  ! storage_reset || fail "$path wiped the database"
 done
 pass "a_floor_that_is_in_order_is_never_offered_for_deletion"
 
