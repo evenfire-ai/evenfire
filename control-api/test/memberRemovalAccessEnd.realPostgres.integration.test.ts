@@ -783,7 +783,24 @@ describeRealPostgres('member removal ends the access of the member on real Postg
   describe.each(['member_invitation', 'admin_desktop_access'] as const)(
     'an accepted invitation (%s) whose account was deleted',
     purpose => {
-      it('gives its team to no other member', async () => {
+      it.each([
+        [
+          'by a removal',
+          'revoked',
+          async (userId: string) => {
+            expect(await removeByAdministrator(userId)).toMatchObject({ outcome: 'deleted' })
+          },
+        ],
+        [
+          'by an earlier release',
+          'accepted',
+          // An earlier release deleted the row and left the invitation as it was.
+          async (userId: string) => {
+            const deleted = await testPool.query(`DELETE FROM users WHERE id = $1`, [userId])
+            expect(deleted.rowCount).toBe(1)
+          },
+        ],
+      ] as const)('%s gives its team to no other member', async (_label, status, deleteAccount) => {
         const teamId = await fixture.seedTeam('ended-team')
         const ownTeamId = await fixture.seedTeam('own-team')
         const member = await fixture.seedUser('other-member', 'deleted')
@@ -800,14 +817,12 @@ describeRealPostgres('member removal ends the access of the member on real Postg
           ).rows.map(row => row.team_id)
         expect(await teamsOf(accepted.data.userId)).toEqual([teamId])
 
-        expect(await removeByAdministrator(accepted.data.userId)).toMatchObject({
-          outcome: 'deleted',
-        })
+        await deleteAccount(accepted.data.userId)
         const { rows } = await testPool.query(
           `SELECT status, accepted_user_id FROM invitations WHERE id = $1`,
           [invitationId]
         )
-        expect(rows).toEqual([{ status: 'revoked', accepted_user_id: null }])
+        expect(rows).toEqual([{ status, accepted_user_id: null }])
 
         await updateAdminUserContext(member.id, email, undefined, [])
         expect(await createPasswordSetupInvitationForUser(member.id)).toEqual({

@@ -17,7 +17,7 @@ import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
 // An accepted invitation belongs to the account that accepted it. A row that
-// names no account belongs to the one that existed when it was accepted.
+// names no account belongs to nobody.
 
 const sendInvitation = vi.hoisted(() => vi.fn())
 vi.mock('../src/services/invitationFlowRegistrationService.js', () => ({
@@ -30,6 +30,7 @@ const PASSWORD = 'accepted-invitation-fixture'
 const ACCEPTED_AT = '2026-06-01T12:00:00Z'
 const EARLIER = '2026-05-01T12:00:00Z'
 const LATER = '2026-07-01T12:00:00Z'
+const PURPOSES = ['member_invitation', 'admin_desktop_access'] as const
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -89,13 +90,17 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       `INSERT INTO users (email, created_at, password_hash) VALUES ($1, $2, $3) RETURNING id`,
       [address, createdAt, hash]
     )
-  const invitation = (acceptedUserId: string | null, acceptedAt: string | null = ACCEPTED_AT) =>
+  const invitation = (
+    acceptedUserId: string | null,
+    acceptedAt: string | null = ACCEPTED_AT,
+    purpose: (typeof PURPOSES)[number] = 'member_invitation'
+  ) =>
     insert(
       `INSERT INTO invitations
          (team_id, email, role, status, purpose, accepted_user_id, accepted_at, expires_at)
-       VALUES ($1, $2, 'admin', 'accepted', 'member_invitation', $3, $4, NOW() + INTERVAL '1 day')
+       VALUES ($1, $2, 'admin', 'accepted', $5, $3, $4, NOW() + INTERVAL '1 day')
        RETURNING id`,
-      [teamId, email, acceptedUserId, acceptedAt]
+      [teamId, email, acceptedUserId, acceptedAt, purpose]
     )
   const acceptedBy = async (invitationId: string) =>
     (
@@ -154,15 +159,12 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
     ).rows
 
   describe.each([
-    ['that the invitation names', EARLIER, ACCEPTED_AT, true],
-    ['that the invitation names, created after it', LATER, ACCEPTED_AT, true],
-    ['older than the acceptance', EARLIER, ACCEPTED_AT, false],
-    ['created with the acceptance', ACCEPTED_AT, ACCEPTED_AT, false],
-    ['of an invitation without the time of its acceptance', LATER, null, false],
-  ] as const)('an account %s', (_label, createdAt, acceptedAt, named) => {
+    ['that the invitation names', EARLIER],
+    ['that the invitation names, created after it', LATER],
+  ] as const)('an account %s', (_label, createdAt) => {
     it('replays the link and keeps the invitation', async () => {
       const userId = await account(email, createdAt)
-      const invitationId = await invitation(named ? userId : null, acceptedAt)
+      const invitationId = await invitation(userId)
 
       expect(await acceptInvitationById([], email, invitationId)).toMatchObject({
         data: { accepted: true, replay: true, userId },
@@ -177,7 +179,7 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
 
     it('signs in with the membership of the invitation', async () => {
       const userId = await account(email, createdAt)
-      const invitationId = await invitation(named ? userId : null, acceptedAt)
+      const invitationId = await invitation(userId)
 
       expect(await signIn()).toMatchObject({
         user: { id: userId },
@@ -190,7 +192,7 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
 
     it('is shown at the link of the invitation', async () => {
       const userId = await account(email, createdAt)
-      const invitationId = await invitation(named ? userId : null, acceptedAt)
+      const invitationId = await invitation(userId)
 
       expect(await preview(invitationId)).toMatchObject({
         id: invitationId,
@@ -203,7 +205,7 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
 
     it('is offered the password setup with the teams of the invitation', async () => {
       const userId = await account(email, createdAt, null)
-      await invitation(named ? userId : null, acceptedAt)
+      await invitation(userId)
 
       expect(await passwordSetupOffers(userId)).toEqual([true, true, true])
       expect(await createPasswordSetupInvitationForUser(userId)).toMatchObject({
@@ -218,10 +220,23 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
     })
   })
 
-  describe('an account created after the acceptance', () => {
-    it('is refused at the link and does not get the invitation', async () => {
-      const userId = await account(email, LATER)
-      const invitationId = await invitation(null)
+  describe.each(
+    PURPOSES.flatMap(purpose =>
+      (
+        [
+          ['older than the acceptance', EARLIER, ACCEPTED_AT],
+          ['created with the acceptance', ACCEPTED_AT, ACCEPTED_AT],
+          ['created after the acceptance', LATER, ACCEPTED_AT],
+          ['of an invitation without the time of its acceptance', LATER, null],
+        ] as const
+      ).map(([label, createdAt, acceptedAt]) => ({ purpose, label, createdAt, acceptedAt }))
+    )
+  )('an accepted $purpose that names no account and an account $label', row => {
+    const { purpose, createdAt, acceptedAt } = row
+
+    it('is refused at the link and stays without an account', async () => {
+      const userId = await account(email, createdAt)
+      const invitationId = await invitation(null, acceptedAt, purpose)
 
       expect(await acceptInvitationById([], email, invitationId)).toEqual({ error: 'not_pending' })
 
@@ -229,9 +244,9 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       expect(await accounts()).toEqual([{ id: userId }])
     })
 
-    it('is not shown at the link of the invitation', async () => {
-      await account(email, LATER)
-      const invitationId = await invitation(null)
+    it('does not show the account at the link', async () => {
+      await account(email, createdAt)
+      const invitationId = await invitation(null, acceptedAt, purpose)
 
       expect(await preview(invitationId)).toMatchObject({
         id: invitationId,
@@ -242,44 +257,65 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
       })
     })
 
-    it('is shown at the link of an invitation that is open', async () => {
-      const userId = await account(email, LATER)
-      const invitationId = await insert(
-        `INSERT INTO invitations (team_id, email, role) VALUES ($1, $2, 'admin') RETURNING id`,
-        [teamId, email]
-      )
-
-      expect(await preview(invitationId)).toMatchObject({ status: 'pending', userId })
-    })
-
-    it('signs in without the membership of the invitation', async () => {
-      const userId = await account(email, LATER)
-      const invitationId = await invitation(null)
+    it('gives no membership at the sign-in', async () => {
+      const userId = await account(email, createdAt)
+      const invitationId = await invitation(null, acceptedAt, purpose)
 
       expect(await signIn()).toMatchObject({ user: { id: userId }, membership: { team_id: null } })
 
       expect(await teamMembers()).toEqual([])
       expect(await acceptedBy(invitationId)).toEqual({ status: 'accepted', accepted_user_id: null })
     })
+
+    it('offers and sends no password setup', async () => {
+      const userId = await account(email, createdAt, null)
+      await invitation(null, acceptedAt, purpose)
+
+      expect(await passwordSetupOffers(userId)).toEqual([false, false, false])
+      expect(await createPasswordSetupInvitationForUser(userId)).toEqual({
+        error: 'no_accepted_invitation',
+      })
+      expect(await openInvitations()).toEqual([])
+      expect(sendInvitation).not.toHaveBeenCalled()
+    })
+
+    it('stays without an account when the account sets its first password', async () => {
+      const userId = await account(email, createdAt, null)
+      const invitationId = await invitation(null, acceptedAt, purpose)
+
+      expect(
+        await setInvitationPasswordForUser(userId, email, invitationId, PASSWORD)
+      ).toMatchObject({ data: { passwordUpdated: true } })
+
+      expect(await acceptedBy(invitationId)).toEqual({ status: 'accepted', accepted_user_id: null })
+      expect(await signIn()).toMatchObject({ user: { id: userId }, membership: { team_id: null } })
+    })
+  })
+
+  it('shows the account of the address at the link of an invitation that is open', async () => {
+    const userId = await account(email, LATER)
+    const invitationId = await insert(
+      `INSERT INTO invitations (team_id, email, role) VALUES ($1, $2, 'admin') RETURNING id`,
+      [teamId, email]
+    )
+
+    expect(await preview(invitationId)).toMatchObject({ status: 'pending', userId })
   })
 
   it.each([
-    ['created after the acceptance', LATER, () => invitation(null)],
     [
       'of an invitation that another account accepted',
-      EARLIER,
       async () => invitation(await account(`other-${email}`, EARLIER)),
     ],
     [
       'of an invitation that was revoked',
-      EARLIER,
       async (userId: string) => {
         const id = await invitation(userId)
         await testPool.query(`UPDATE invitations SET status = 'revoked' WHERE id = $1`, [id])
       },
     ],
-  ])('offers no password setup to an account %s', async (_label, createdAt, invite) => {
-    const userId = await account(email, createdAt, null)
+  ])('offers no password setup to an account %s', async (_label, invite) => {
+    const userId = await account(email, EARLIER, null)
     await invite(userId)
 
     expect(await passwordSetupOffers(userId)).toEqual([false, false, false])
@@ -319,28 +355,4 @@ describeRealPostgres('the account of an accepted invitation on real PostgreSQL',
     expect(await accounts()).toEqual([])
     expect(await acceptedBy(invitationId)).toEqual({ status: 'accepted', accepted_user_id: null })
   })
-
-  it.each([
-    ['older than the acceptance keeps', EARLIER, true],
-    ['created after the acceptance does not get', LATER, false],
-  ] as const)(
-    'a first password of an account %s the invitation',
-    async (_label, createdAt, keeps) => {
-      const userId = await account(email, createdAt, null)
-      const invitationId = await invitation(null)
-
-      expect(
-        await setInvitationPasswordForUser(userId, email, invitationId, PASSWORD)
-      ).toMatchObject({ data: { passwordUpdated: true } })
-
-      expect(await acceptedBy(invitationId)).toEqual({
-        status: 'accepted',
-        accepted_user_id: keeps ? userId : null,
-      })
-      expect(await signIn()).toMatchObject({
-        user: { id: userId },
-        membership: { team_id: keeps ? teamId : null },
-      })
-    }
-  )
 })

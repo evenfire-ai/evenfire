@@ -1874,12 +1874,11 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       return passwordLoginData({ email, password: MEMBER_PASSWORD })
     }
 
-    /** An account younger than the acceptance did not accept the invitation; make this one older. */
-    async function makeOlderThanAcceptance(userId: string, invitationId: string): Promise<void> {
+    /** An accepted invitation that names no account belongs to nobody; make it this account's. */
+    async function makeAcceptedBy(userId: string, invitationId: string): Promise<void> {
       const updated = await testPool.query(
-        `UPDATE users SET created_at = accepted.accepted_at - INTERVAL '1 hour'
-           FROM invitations accepted
-          WHERE users.id = $1 AND accepted.id = $2 AND users.created_at > accepted.accepted_at`,
+        `UPDATE invitations SET accepted_user_id = $1
+          WHERE id = $2 AND status = 'accepted' AND accepted_user_id IS NULL`,
         [userId, invitationId]
       )
       expect(updated.rowCount).toBe(1)
@@ -1889,7 +1888,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       const orphan = await orphanedAdminInvitation('recreated-password')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-password')
       // Only the OIDC link refuses the teams then.
-      await makeOlderThanAcceptance(userId, orphan.invitationId)
+      await makeAcceptedBy(userId, orphan.invitationId)
       await setPasswordThroughReset(orphan.email, userId)
 
       const login = await passwordLogin(orphan.email)
@@ -1902,11 +1901,11 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(await membershipsOf(userId)).toEqual([])
       expect(await invitationState(orphan.invitationId)).toEqual({
         status: 'accepted',
-        accepted_user_id: null,
+        accepted_user_id: userId,
       })
     })
 
-    it('control: without an OIDC link, password login heals an account older than the acceptance, not a re-created one', async () => {
+    it('control: without an OIDC link, password login heals the account that accepted the invitation, not a re-created one', async () => {
       // Password login heals an account with no active team.
       const byPassword = await orphanedAdminInvitation('recreated-unlinked-password')
       const passwordUser = await createAdminUser({
@@ -1923,7 +1922,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       })
       expect(await teamRows(byPassword.teamId)).toEqual([])
 
-      await makeOlderThanAcceptance(passwordUser.id, byPassword.invitationId)
+      await makeAcceptedBy(passwordUser.id, byPassword.invitationId)
       const login = await passwordLogin(byPassword.email)
 
       expect(login).toMatchObject({
@@ -1981,6 +1980,8 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
     it('the admin user list does not offer password setup to an account that OIDC sign-in re-created', async () => {
       const orphan = await orphanedAdminInvitation('recreated-admin-list')
       const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-admin-list')
+      // Only the OIDC link refuses the offer then.
+      await makeAcceptedBy(userId, orphan.invitationId)
 
       expect(await listUsers(orphan.email)).toMatchObject([
         { id: userId, email: orphan.email, passwordPendingFromAcceptedInvitation: false },
@@ -2006,6 +2007,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       async list => {
         const orphan = await orphanedAdminInvitation('recreated-managed-list')
         const userId = await recreatedThroughOidc(orphan.email, 'fake-entra-recreated-managed-list')
+        await makeAcceptedBy(userId, orphan.invitationId)
         const managerId = await managedByTeamAdmin(userId, 'recreated-managed-list')
 
         expect(await managedMembers(list, managerId, userId)).toMatchObject([
@@ -2014,7 +2016,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       }
     )
 
-    it('control: without an OIDC link, an account older than the acceptance is offered password setup, not a re-created one, and resend copies the invitation', async () => {
+    it('control: without an OIDC link, the account that accepted the invitation is offered password setup, not a re-created one, and resend copies the invitation', async () => {
       const orphan = await orphanedAdminInvitation('recreated-unlinked-resend')
       const user = await createAdminUser({
         gateway: fakeChannelGateway({ channels: [] }),
@@ -2039,7 +2041,7 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
       expect(await otherInvitations(orphan.email, orphan.invitationId)).toEqual([])
       expect(invitationEmail).not.toHaveBeenCalled()
 
-      await makeOlderThanAcceptance(user.id, orphan.invitationId)
+      await makeAcceptedBy(user.id, orphan.invitationId)
       await expectOffered(true)
       expect(await createPasswordSetupInvitationForUser(user.id)).toMatchObject({
         sent: true,

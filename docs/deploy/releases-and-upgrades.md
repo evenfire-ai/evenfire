@@ -2114,9 +2114,17 @@ access of an administrator invitation. An accepted invitation belongs only to
 the account that accepted it.
 
 **Members removed before.** Their old rows stay, and the upgrade changes none of
-them. The rows give no access, because every check refuses an account that is
-retired or that no longer exists. These rows need no clean-up. Reports that read
-the tables directly can still show them.
+them. The rows give no access: every check refuses an account that is retired or
+that no longer exists, and an accepted invitation without an account gives
+nothing. These rows need no clean-up. Reports that read the tables directly can
+still show them.
+
+**Old accepted invitations.** An invitation that was accepted before the database
+recorded the account of an acceptance (migration
+`0004_invitation_and_user_password_columns`) names no account either. It no
+longer restores a missing team membership at the sign-in, and **Resend invite**
+is not offered for it. Add the person to the team instead. **Forgot password**
+sets a password.
 
 **Open invitations from before.** Open member invitations to the address of a
 member who was hard-deleted, or to a former address of a member, stay valid

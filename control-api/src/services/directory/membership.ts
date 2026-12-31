@@ -9,10 +9,8 @@ import {
   type InvitationTeamRow,
   type InvitationUserRow,
   type InvitationWithTeams,
-  acceptedByAccountSql,
   acceptedInvitationOfAccountSql,
   activateDraftInvitation,
-  claimAcceptedInvitation,
   cleanupStaleDraftInvitations,
   ensureInvitationUser,
   getInvitationRecordById,
@@ -246,11 +244,9 @@ export async function acceptPendingMembershipInvitation(
  * membership write, so a retried acceptance cannot create a second membership
  * or move the acceptance timestamp. The replay is signalled to the caller
  * because a replayed acceptance must not issue a user session: only the
- * transaction that consumed a pending invitation proves the capability. The
- * base's one-time backfill of a legacy accepted row whose accepted_user_id is
- * still null stays conditional and is also a replay, not a new authentication.
- * A different user never inherits an accepted invitation, nor does an account
- * that was created after the acceptance.
+ * transaction that consumed a pending invitation proves the capability. A
+ * different user never inherits an accepted invitation, and one that names no
+ * account is not replayed for anybody.
  */
 async function applyInvitationAcceptance(
   db: Pick<DbClient, 'query'>,
@@ -258,15 +254,8 @@ async function applyInvitationAcceptance(
   userId: string
 ): Promise<{ error: 'forbidden' } | { error: 'not_pending' } | { replay: true } | null> {
   if (invitation.status === 'accepted') {
-    if (invitation.accepted_user_id && invitation.accepted_user_id !== userId) {
-      return { error: 'forbidden' as const }
-    }
-    if (
-      !invitation.accepted_user_id &&
-      !(await claimAcceptedInvitation(db, invitation.id, userId))
-    ) {
-      return { error: 'not_pending' as const }
-    }
+    if (!invitation.accepted_user_id) return { error: 'not_pending' as const }
+    if (invitation.accepted_user_id !== userId) return { error: 'forbidden' as const }
     return { replay: true as const }
   }
   // An upsert acceptance is either accepted or not pending.
@@ -644,8 +633,8 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
     if (user.password_hash) {
       return { error: 'password_already_set' as const }
     }
-    // An OIDC-linked account gets no invitation from accepted ones that match it
-    // by email only (see hasOidcLink).
+    // An OIDC-linked account gets no password setup from the invitations it
+    // accepted (see hasOidcLink).
     if (await hasOidcLink(db, user.id)) {
       return { error: 'oidc_linked' as const }
     }
@@ -846,8 +835,8 @@ export async function revokePendingInvitation(
 
 /**
  * What the page of an invitation link shows: the invitation and its account. An
- * accepted invitation shows only the account that accepted it. An open one,
- * which has no `accepted_at`, shows the account of its address.
+ * accepted invitation shows only the account that accepted it, and an open one
+ * the account of its address.
  */
 export async function getInvitationByToken(token: string) {
   const invitation = await getInvitationRecordByToken(pool, token.trim())
@@ -856,27 +845,20 @@ export async function getInvitationByToken(token: string) {
   if (invitation.status === 'pending' && invitation.expires_at.getTime() <= Date.now()) {
     return null
   }
-  const user = invitation.accepted_user_id
-    ? ((
-        await pool.query(
-          `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
-           FROM users
-          WHERE id = $1
-          LIMIT 1`,
-          [invitation.accepted_user_id]
-        )
-      ).rows[0] as InvitationUserRow | undefined) || null
-    : ((
-        await pool.query(
-          `SELECT u.id, u.email, u.name, u.picture, u.password_hash, u.lifecycle_state, u.lifecycle_version
-           FROM users u
-           JOIN invitations i ON i.id = $2
-          WHERE u.email = $1
-            AND ${acceptedByAccountSql('i', 'u')}
-          LIMIT 1`,
-          [invitation.email.toLowerCase(), invitation.id]
-        )
-      ).rows[0] as InvitationUserRow | undefined) || null
+  const account = `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version
+                     FROM users`
+  let user: InvitationUserRow | null = null
+  if (invitation.accepted_user_id) {
+    const result = await pool.query(`${account} WHERE id = $1 LIMIT 1`, [
+      invitation.accepted_user_id,
+    ])
+    user = (result.rows[0] as InvitationUserRow | undefined) ?? null
+  } else if (invitation.status !== 'accepted') {
+    const result = await pool.query(`${account} WHERE email = $1 LIMIT 1`, [
+      invitation.email.toLowerCase(),
+    ])
+    user = (result.rows[0] as InvitationUserRow | undefined) ?? null
+  }
   const teams = await loadInvitationTeams(pool, invitation.id, invitation)
   return invitationResponse(invitation, user, teams)
 }

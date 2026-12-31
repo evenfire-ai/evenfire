@@ -1,6 +1,5 @@
 import { type DbTransactionClient, withTransaction } from '../../db.js'
 import { verifyMemberPassword } from '../auth/passwordCredentialVerification.js'
-import { acceptedByAccountSql } from './invitationStore.js'
 import type { TeamRole } from './types.js'
 
 type MembershipRow = {
@@ -44,6 +43,10 @@ export async function findFirstActiveMembership(
   )
 }
 
+/**
+ * Restores missing memberships of an account from the invitations that it
+ * accepted itself with its current address.
+ */
 async function healAcceptedInvitationMemberships(
   db: {
     query: (
@@ -64,12 +67,11 @@ async function healAcceptedInvitationMemberships(
                  i.accepted_at,
                  i.created_at
             FROM invitations i
-            JOIN users account ON account.id = $1
        LEFT JOIN invitation_teams it ON it.invitation_id = i.id
         WHERE LOWER(i.email) = LOWER($2)
           AND COALESCE(it.team_id, i.team_id) IS NOT NULL
           AND i.status = 'accepted'
-          AND ${acceptedByAccountSql('i', 'account')}
+          AND i.accepted_user_id = $1
         ORDER BY COALESCE(it.team_id, i.team_id), i.accepted_at DESC NULLS LAST, i.created_at DESC
          ) assignment
        ON CONFLICT (team_id, user_id) DO UPDATE SET
@@ -78,28 +80,6 @@ async function healAcceptedInvitationMemberships(
          updated_at = NOW()
        WHERE team_members.status <> 'deleted'`,
     [userId, email]
-  )
-}
-
-async function linkAcceptedInvitationsToUser(
-  db: {
-    query: (
-      text: string,
-      values?: unknown[]
-    ) => Promise<{ rows: unknown[]; rowCount: number | null }>
-  },
-  userId: string,
-  email: string
-) {
-  await db.query(
-    `UPDATE invitations
-        SET accepted_user_id = account.id
-       FROM users account
-      WHERE account.id = $2
-        AND LOWER(invitations.email) = LOWER($1)
-        AND invitations.status = 'accepted'
-        AND ${acceptedByAccountSql('invitations', 'account')}`,
-    [email, userId]
   )
 }
 
@@ -113,14 +93,13 @@ function teamlessMemberMembership(): MembershipRow {
 
 /**
  * True when the account has signed in with OIDC at least once. Such an account
- * is never healed from, or offered password setup from, accepted invitations
- * matched by email, just as OIDC sign-in itself never heals: the address alone
- * does not say which account accepted them. (The default-team order in
- * findFirstActiveMembership still reads them, read-only, to rank memberships the
- * account already has.) So login does not heal it, and an admin's password setup
- * resend (createPasswordSetupInvitationForUser) refuses it. An unlinked
- * account is healed from the invitations that it accepted itself
- * (acceptedByAccountSql).
+ * is never healed from its accepted invitations, or offered password setup from
+ * them, just as OIDC sign-in itself never heals. So login does not heal it, and
+ * an admin's password setup resend (createPasswordSetupInvitationForUser)
+ * refuses it. An unlinked account is healed from the invitations that it
+ * accepted itself. (The default-team order in findFirstActiveMembership also
+ * reads the accepted invitations to the address of any account, read-only, to
+ * rank memberships the account already has.)
  */
 export async function hasOidcLink(
   db: Pick<DbTransactionClient, 'query'>,
@@ -132,7 +111,7 @@ export async function hasOidcLink(
   return result.rows.length > 0
 }
 
-/** Heals and adopts the address's accepted invitations, unless the account is OIDC-linked. */
+/** Heals the account from its accepted invitations, unless it is OIDC-linked. */
 async function healAcceptedInvitationsUnlessOidcLinked(
   db: Pick<DbTransactionClient, 'query'>,
   userId: string,
@@ -140,7 +119,6 @@ async function healAcceptedInvitationsUnlessOidcLinked(
 ): Promise<void> {
   if (await hasOidcLink(db, userId)) return
   await healAcceptedInvitationMemberships(db, userId, email)
-  await linkAcceptedInvitationsToUser(db, userId, email)
 }
 
 async function currentMemberMembership(

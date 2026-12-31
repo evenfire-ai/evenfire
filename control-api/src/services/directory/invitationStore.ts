@@ -174,56 +174,18 @@ export async function lockInvitationUserForPasswordSetup(
 }
 
 /**
- * SQL condition: `account` (a `users` alias) is the account that accepted
- * `invitation` (an `invitations` alias). An accepted invitation that names no
- * account belongs to the one that existed when it was accepted. An account
- * created after the acceptance did not accept it.
- */
-export function acceptedByAccountSql(invitation: string, account: string): string {
-  return `(
-    ${invitation}.accepted_user_id = ${account}.id
-    OR (
-      ${invitation}.accepted_user_id IS NULL
-      AND (${account}.created_at > ${invitation}.accepted_at) IS NOT TRUE
-    )
-  )`
-}
-
-/**
- * SQL condition: `invitation` is an accepted one that `account` accepted, named
- * by the invitation or found by its address. It tells that an account without a
- * password can still be sent a password setup.
+ * SQL condition: `invitation` (an `invitations` alias) is an accepted one and
+ * `account` (a `users` alias) is the account that accepted it. The address does
+ * not count. Every acceptance records its account, and the deletion of the
+ * account empties the column, so an accepted invitation that names no account
+ * belongs to nobody. It tells that an account without a password can still be
+ * sent a password setup.
  */
 export function acceptedInvitationOfAccountSql(invitation: string, account: string): string {
   return `(
     ${invitation}.status = 'accepted'
-    AND (
-      ${invitation}.accepted_user_id = ${account}.id
-      OR lower(${invitation}.email) = lower(${account}.email)
-    )
-    AND ${acceptedByAccountSql(invitation, account)}
+    AND ${invitation}.accepted_user_id = ${account}.id
   )`
-}
-
-/**
- * Records `userId` on an accepted invitation that names no account. False, and
- * nothing is written, when that account did not accept it.
- */
-export async function claimAcceptedInvitation(
-  db: Pick<DbClient, 'query'>,
-  invitationId: string,
-  userId: string
-): Promise<boolean> {
-  const claimed = await db.query(
-    `UPDATE invitations
-        SET accepted_user_id = account.id
-       FROM users account
-      WHERE invitations.id = $1
-        AND account.id = $2
-        AND ${acceptedByAccountSql('invitations', 'account')}`,
-    [invitationId, userId]
-  )
-  return (claimed.rowCount ?? 0) > 0
 }
 
 /**

@@ -216,8 +216,10 @@ export async function endInvitationsToFormerAddressInTransaction(
 /**
  * Revokes the accepted invitations of an account that is about to be deleted,
  * for both purposes that carry teams: an accepted invitation stands for the
- * membership of its account and ends with it. `accepted_at` stays. A
- * `password_reset` invitation carries no teams and stays as it is. A retired
+ * membership of its account and ends with it. `accepted_at` stays. An accepted
+ * one to its address that names no account gives nothing any more, but an
+ * earlier release that still runs during an update reads it, so it ends as well.
+ * A `password_reset` invitation carries no teams and stays as it is. A retired
  * account keeps its invitations, because every use of one checks the lifecycle
  * of the account.
  */
