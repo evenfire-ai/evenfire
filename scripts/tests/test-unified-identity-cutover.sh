@@ -578,12 +578,15 @@ pass 'the whole run does everything in the order of the guides'
   fail 'Ctrl-C did not reach the program that the switch had started, or it reached the one that writes the switch'
 # Nobody can work from the moment that the ways in are closed until the first sign-in, so
 # all the parts are in that time, also the backup.
-sed -n 's/^  TIME  .*: \([0-9]*\) s$/\1/p' "$LOG" >"$TMP/times"
-[ "$(wc -l <"$TMP/times" | tr -d ' ')" = 8 ] || fail 'the times of the switch are not in the log'
+times_fit() {
+  sed -n 's/^  TIME  .*: \([0-9]*\) s$/\1/p' "$LOG" >"$TMP/times"
+  [ "$(wc -l <"$TMP/times" | tr -d ' ')" = 8 ] || fail 'the times of the switch are not in the log'
+  awk 'NR == 1 { backup = $1 } NR < 8 { sum += $1 } NR == 8 { whole = $1 } END { exit !(backup >= 1 && sum <= whole) }' \
+    "$TMP/times"
+}
+times_fit || fail 'the time without service leaves out the backup or the first sign-in'
 expect_text "$LOG" 'step 3, the backup and its check: ' 'the times'
 expect_text "$LOG" 'without service, from step 3 to the first good sign-in: ' 'the times'
-awk 'NR == 1 { backup = $1 } NR < 8 { sum += $1 } NR == 8 { whole = $1 } END { exit !(backup >= 1 && sum <= whole) }' \
-  "$TMP/times" || fail 'the time without service leaves out the backup or the first sign-in'
 for text in 'a connection to a real plugin registry' 'an image registry that wants a sign-in' 'the wait of 65 minutes' \
   'the rights that were taken away after the backup' 'the schedules of recipes that are gone' \
   'the window of the Desktop app' 'a real identity provider' 'hosted for a customer' \
@@ -592,6 +595,20 @@ for text in 'a connection to a real plugin registry' 'an image registry that wan
 done
 pass 'Ctrl-C is the one of a terminal, times are measured, and the log names what was not checked'
 
+# The line of a step can come right after the times were noted. Here step 3 always does, and
+# the backup, which begins with it, still counts.
+after_step 3 legacy
+cat >"$S/hook" <<'HOOK'
+eval "$(declare -f note_step_times | sed '1s/note_step_times/note_times/')"
+note_step_times() {
+  note_times
+  for ((tries = 0; tries < 100; tries++)); do ! grep -q 'Step 3 of' "$APART_LOG" || return 0; command sleep 0.05; done
+}
+step_5() { :; }; step_6() { :; }; step_7() { :; }; step_8() { :; }; step_9() { :; }
+HOOK
+run --from 4
+expect_status 0 'a step that begins right after a look'
+times_fit || fail 'a step that begins right after a look: the time without service leaves out the backup'
 # A sign-in that fails costs a pause before the next one, and that is not of the switch. So
 # the first one comes when control-api answers, and a pause that is still there is named.
 for lines in 2 '2 and a refused sign-in'; do

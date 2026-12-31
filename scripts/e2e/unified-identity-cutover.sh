@@ -153,7 +153,8 @@ while_apart_runs() { # <seconds> <condition...>
     # First this, so that the last output of a command that has ended counts.
     apart_is_running || is_running=no
     note_step_times
-    ! "$@" || return 0
+    # Once more, because a step can have begun since the line above.
+    ! "$@" || { note_step_times; return 0; }
     [ "$is_running" = yes ] && [ "$SECONDS" -lt "$deadline" ] || return 1
     sleep 0.3
   done
