@@ -1169,10 +1169,17 @@ paste "$ROLES_BLOCK" && shows '^OK: roles restored' 'the roles were not restored
 
 paste "$DATABASE_BLOCK" || true # the lines below judge it
 shows '^STOP: the database is NOT restored' 'a restore that failed is reported as complete'
-shows 'violates check constraint' 'the restore failed for another reason than the constraint'
+! grep -q '@example.com' "$TMP/out" || fail 'the terminal shows an account'
+assert_no_secrets "$TMP/out"
+RESTORE_LOG="$TMP/unrestorable/restore-error.log"
+shows "$RESTORE_LOG" 'the terminal does not say where the error is'
+grep -q 'violates check constraint' "$RESTORE_LOG" && grep -q 'member1@example.com' "$RESTORE_LOG" ||
+  fail 'the error of the restore was not kept'
+[ -z "$(find "$RESTORE_LOG" ! -perm 600)" ] || fail 'the error of the restore is not mode 600'
 
 use_backup "$GOOD"
 paste "$DATABASE_BLOCK" && shows '^OK: the database is restored' 'a second try with a good backup failed'
+[ ! -e "$GOOD/restore-error.log" ] || fail 'a restore without an error leaves a log'
 sed 's/^users_rows=.*/users_rows=4/' "$GOOD/manifest.txt" >"$TMP/unrestorable/manifest.txt"
 use_backup "$TMP/unrestorable"
 paste "$COMPARE_BLOCK" || true # the line below judges it
@@ -1188,7 +1195,7 @@ paste "$ROLES_BLOCK" || true # the lines below judge it
 shows '^STOP: roles NOT restored. Volume pv-new-2, tables: 3' 'a volume with tables is taken for an empty one'
 [ -z "$(model 's["volumes"]["pv-new-2"]["metadata"]["labels"]')" ] || fail 'a volume with tables is labeled as seen empty'
 [ "$(target_sql 'SELECT count(*) FROM users')" = 3 ] || fail 'the restored database was changed by a second paste'
-pass 'step 3 of the restore guide restores a backup and never drops a finished restore'
+pass 'step 3 of the restore guide restores a backup, shows no account and never drops a finished restore'
 
 # ── the first blocks of the guide ──────────────────────────────────────────
 mkdir "$TMP/guide-backup"

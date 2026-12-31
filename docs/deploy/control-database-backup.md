@@ -414,30 +414,36 @@ volume](#go-back-to-the-old-volume).
    The dump creates the database with its grants and settings. This block does
    nothing unless the block before ended with `OK` in this shell and Postgres still has
    the same volume. It never touches the old one. `OK` needs a last line from the pod,
-   so a connection that breaks is not taken for a complete restore:
+   so a connection that breaks is not taken for a complete restore. The errors of
+   `pg_restore` can quote rows with personal data, so they do not go to the terminal but
+   to `restore-error.log` in the backup directory, readable by you only (mode 600):
 
    ```bash
    {
-     : "${KCTX:?set it as in step 1}" "${NS:?set it as in step 1}"
+     : "${KCTX:?}" "${NS:?}" "${BACKUP:?set it as in step 1}"
+     rm -f "$BACKUP/restore-error.log"
      PV=$(kubectl --context "$KCTX" -n "$NS" get pvc control-postgres-data -o jsonpath='{.spec.volumeName}')
      DB_RESTORED=no
      if [ -n "$PV" ] && [ "$ROLES_RESTORED" = "yes $KCTX/$NS/$PV" ] && [ "$PV" != "$OLD_PV" ] &&
        pg 'dropdb --if-exists -U "$POSTGRES_USER" --maintenance-db=postgres "$POSTGRES_DB"' </dev/null &&
-       pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error && echo restore-complete' \
-         <"$BACKUP/database.dump" | grep -Fxq restore-complete; then
-       DB_RESTORED=$ROLES_RESTORED
+       (umask 077 && pg 'pg_restore -U "$POSTGRES_USER" -d postgres --create --exit-on-error && echo restore-complete' \
+         <"$BACKUP/database.dump" 2>"$BACKUP/restore-error.log") | grep -Fxq restore-complete; then
+       DB_RESTORED=$ROLES_RESTORED; rm -f "$BACKUP/restore-error.log"
        echo "OK: the database is restored."
      else
+       [ ! -s "$BACKUP/restore-error.log" ] || echo "Errors of pg_restore: $BACKUP/restore-error.log"
        echo "STOP: the database is NOT restored. Do not go on to step 4. Volume $PV, roles restored: $ROLES_RESTORED"
      fi
    }
    ```
 
-   After `STOP`, repair what the errors name and run this block again, also when there are
-   no errors. It removes what the failed try left. Only if its line does not end with
-   `roles restored: yes` and the name of this volume, run the block before it. If it keeps
-   stopping, begin step 2 again from its first block. After `OK`, compare the database
-   with the manifest, before step 4 changes it:
+   After `STOP`, read the errors above it and, if the line before it names the file,
+   `restore-error.log`. It is as sensitive as the backup: do not paste it into a ticket,
+   and delete it when you are done. Repair what the errors name and run this block
+   again, also when there are no errors. It removes what the failed try left. Only if
+   its line does not end with `roles restored: yes` and the name of this volume, run the
+   block before it. If it keeps stopping, begin step 2 again from its first block. After
+   `OK`, compare the database with the manifest, before step 4 changes it:
 
    ```bash
    {
