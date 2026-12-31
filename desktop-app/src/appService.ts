@@ -5487,13 +5487,17 @@ export class AppService {
     return true
   }
 
-  stopWorkflowNotificationStreamsForOwner(ownerId: number): void {
-    const toStop: string[] = []
-    for (const [streamId, entry] of this.notificationStreams.entries()) {
-      if (entry.ownerId === ownerId) toStop.push(streamId)
-    }
-    for (const streamId of toStop) {
-      this.stopWorkflowNotificationStream(streamId)
+  /** Every stream of a window whose document is gone. Nobody is left to hear a final `closed`. */
+  stopStreamsForOwner(ownerId: number): void {
+    for (const streams of [
+      this.progressStreams,
+      this.hostActivityStreams,
+      this.hostStatusStreams,
+      this.notificationStreams,
+    ]) {
+      for (const entry of [...streams.values()]) {
+        if (entry.ownerId === ownerId) entry.stop({ silent: true })
+      }
     }
   }
 
@@ -6553,16 +6557,6 @@ export class AppService {
     return true
   }
 
-  stopHostStatusStreamsForOwner(ownerId: number): void {
-    const toStop: string[] = []
-    for (const [streamId, entry] of this.hostStatusStreams.entries()) {
-      if (entry.ownerId === ownerId) toStop.push(streamId)
-    }
-    for (const streamId of toStop) {
-      this.stopHostStatusStream(streamId)
-    }
-  }
-
   startHostActivityStream(
     streamId: string,
     ownerId: number,
@@ -6681,16 +6675,6 @@ export class AppService {
     }
     entry.stop()
     return true
-  }
-
-  stopHostActivityStreamsForOwner(ownerId: number): void {
-    const toStop: string[] = []
-    for (const [streamId, entry] of this.hostActivityStreams.entries()) {
-      if (entry.ownerId === ownerId) toStop.push(streamId)
-    }
-    for (const streamId of toStop) {
-      this.stopHostActivityStream(streamId)
-    }
   }
 
   startTaskProgressStream(
@@ -6961,16 +6945,6 @@ export class AppService {
     }
     entry.stop()
     return true
-  }
-
-  stopTaskProgressStreamsForOwner(ownerId: number): void {
-    const toStop: string[] = []
-    for (const [streamId, entry] of this.progressStreams.entries()) {
-      if (entry.ownerId === ownerId) toStop.push(streamId)
-    }
-    for (const streamId of toStop) {
-      this.stopTaskProgressStream(streamId)
-    }
   }
 
   async approveToolCall(

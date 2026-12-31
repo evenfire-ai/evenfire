@@ -36,6 +36,7 @@ import {
   abortZipJob,
   appendZipEntry,
   appendZipEntryStreaming,
+  closeZipJobsOf,
   finishZipJob,
   startZipJob,
 } from './gfs/zipStream.js'
@@ -792,13 +793,44 @@ export function registerGfsDeepLinkListHandler(queue: {
 }
 
 /**
- * The identity of the window that owns a ZIP job (R3-M2). A job is opened by
- * one window and may only be driven by that window: without this, any renderer
- * that got hold of a job id could append to, finish or abort another
- * window's archive.
+ * The identity of the document that owns a ZIP job. A job may only be driven by the document that
+ * opened it: without this, any renderer that got hold of a job id could append to, finish or abort
+ * another one's archive. The window alone is not enough, because its id outlives a reload.
  */
-function zipJobOwnerId(event: IpcMainInvokeEvent): string {
-  return String(event.sender?.id ?? 'unknown')
+function documentIdOf(event: IpcMainInvokeEvent): string {
+  return `${event.sender.id}:${senderFrameTokenOf(event) ?? ''}`
+}
+
+const watchedDocuments = new Set<string>()
+
+/**
+ * Only a document closes its exports and its streams, so main closes those of one that no longer
+ * can: it was replaced, it crashed or its window is gone. Call before opening any.
+ */
+function closeWithDocument(event: IpcMainInvokeEvent, service: AppService): void {
+  const documentId = documentIdOf(event)
+  if (watchedDocuments.has(documentId)) return
+  watchedDocuments.add(documentId)
+  const { sender } = event
+  const token = senderFrameTokenOf(event)
+  const onGone = () => {
+    watchedDocuments.delete(documentId)
+    sender.off('did-navigate', onGone)
+    sender.off('did-stop-loading', onLoadStopped)
+    sender.off('render-process-gone', onGone)
+    sender.off('destroyed', onGone)
+    closeZipJobsOf(documentId)
+    // By window: the next document has not opened any yet.
+    service.stopStreamsForOwner(sender.id)
+  }
+  // A reload that fails leaves an empty window and no `did-navigate`.
+  const onLoadStopped = () => {
+    if (frameTokenOf(sender) !== token) onGone()
+  }
+  sender.on('did-navigate', onGone)
+  sender.on('did-stop-loading', onLoadStopped)
+  sender.on('render-process-gone', onGone)
+  sender.on('destroyed', onGone)
 }
 
 type DesktopNotificationActionInput = {
@@ -836,7 +868,6 @@ export function registerIpcHandlers(
   logout: () => Promise<LogoutResult>,
   getMainWindow: () => BrowserWindow | null = () => null
 ): void {
-  const streamOwnerCleanupRegistered = new Set<number>()
   const activeDesktopNotifications = new Map<string, Notification>()
   registerGfsWatchIpcHandlers(service.gfsWatch)
 
@@ -1199,11 +1230,12 @@ export function registerIpcHandlers(
   //   - the job owns its handle and its temp file until the save completes
   //     (R3-M3).
   //
-  // The job is bound to the window that opened it: another window cannot
-  // append to, finish or abort it.
+  // The job is bound to the document that opened it: another one cannot
+  // append to, finish or abort it, and it closes when that document goes.
   ipcMain.handle('gfs:zipStream:start', async event => {
     assertTrustedSender(event)
-    return { jobId: await startZipJob(zipJobOwnerId(event)) }
+    closeWithDocument(event, service)
+    return { jobId: await startZipJob(documentIdOf(event)) }
   })
   ipcMain.handle(
     'gfs:zipStream:append',
@@ -1219,7 +1251,7 @@ export function registerIpcHandlers(
       }
       const writtenName = await appendZipEntry(
         sanitizeString(payload.jobId),
-        zipJobOwnerId(event),
+        documentIdOf(event),
         name,
         payload.bytes
       )
@@ -1252,10 +1284,11 @@ export function registerIpcHandlers(
       const result = await runWithGfsAbortSignal(requestId, signal =>
         appendZipEntryStreaming(
           sanitizeString(payload.jobId),
-          zipJobOwnerId(event),
+          documentIdOf(event),
           name,
-          async sink => {
-            await service.downloadGfsUriInto(uri, maxBytes, signal, chunk => sink.write(chunk))
+          async (sink, closing) => {
+            const ends = signal ? AbortSignal.any([signal, closing]) : closing
+            await service.downloadGfsUriInto(uri, maxBytes, ends, chunk => sink.write(chunk))
           },
           {}
         )
@@ -1269,14 +1302,14 @@ export function registerIpcHandlers(
       assertTrustedSender(event)
       return finishZipJob(
         sanitizeString(payload.jobId),
-        zipJobOwnerId(event),
+        documentIdOf(event),
         sanitizeString(payload.suggestedName)
       )
     }
   )
   ipcMain.handle('gfs:zipStream:abort', async (event, payload: { jobId: string }) => {
     assertTrustedSender(event)
-    await abortZipJob(sanitizeString(payload.jobId), zipJobOwnerId(event))
+    await abortZipJob(sanitizeString(payload.jobId), documentIdOf(event))
     return { aborted: true }
   })
   ipcMain.handle(
@@ -1615,6 +1648,7 @@ export function registerIpcHandlers(
     assertTrustedSender(event)
     const streamId = randomUUID()
     const ownerId = event.sender.id
+    closeWithDocument(event, service)
 
     service.startWorkflowNotificationStream(
       streamId,
@@ -1627,17 +1661,6 @@ export function registerIpcHandlers(
         }
       }
     )
-
-    if (!streamOwnerCleanupRegistered.has(ownerId)) {
-      streamOwnerCleanupRegistered.add(ownerId)
-      event.sender.once('destroyed', () => {
-        service.stopHostStatusStreamsForOwner(ownerId)
-        service.stopHostActivityStreamsForOwner(ownerId)
-        service.stopTaskProgressStreamsForOwner(ownerId)
-        service.stopWorkflowNotificationStreamsForOwner(ownerId)
-        streamOwnerCleanupRegistered.delete(ownerId)
-      })
-    }
 
     return { streamId }
   })
@@ -1845,6 +1868,7 @@ export function registerIpcHandlers(
         : undefined
       const streamId = randomUUID()
       const ownerId = event.sender.id
+      closeWithDocument(event, service)
 
       service.startHostStatusStream(
         streamId,
@@ -1859,17 +1883,6 @@ export function registerIpcHandlers(
           }
         }
       )
-
-      if (!streamOwnerCleanupRegistered.has(ownerId)) {
-        streamOwnerCleanupRegistered.add(ownerId)
-        event.sender.once('destroyed', () => {
-          service.stopHostStatusStreamsForOwner(ownerId)
-          service.stopHostActivityStreamsForOwner(ownerId)
-          service.stopTaskProgressStreamsForOwner(ownerId)
-          service.stopWorkflowNotificationStreamsForOwner(ownerId)
-          streamOwnerCleanupRegistered.delete(ownerId)
-        })
-      }
 
       return { streamId }
     }
@@ -1897,6 +1910,7 @@ export function registerIpcHandlers(
         : undefined
       const streamId = randomUUID()
       const ownerId = event.sender.id
+      closeWithDocument(event, service)
 
       service.startHostActivityStream(
         streamId,
@@ -1940,6 +1954,7 @@ export function registerIpcHandlers(
         : undefined
       const streamId = randomUUID()
       const ownerId = event.sender.id
+      closeWithDocument(event, service)
 
       service.startTaskProgressStream(
         streamId,
@@ -1955,17 +1970,6 @@ export function registerIpcHandlers(
           }
         }
       )
-
-      if (!streamOwnerCleanupRegistered.has(ownerId)) {
-        streamOwnerCleanupRegistered.add(ownerId)
-        event.sender.once('destroyed', () => {
-          service.stopHostStatusStreamsForOwner(ownerId)
-          service.stopHostActivityStreamsForOwner(ownerId)
-          service.stopTaskProgressStreamsForOwner(ownerId)
-          service.stopWorkflowNotificationStreamsForOwner(ownerId)
-          streamOwnerCleanupRegistered.delete(ownerId)
-        })
-      }
 
       return { streamId }
     }

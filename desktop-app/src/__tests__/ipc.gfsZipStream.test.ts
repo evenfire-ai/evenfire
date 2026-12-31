@@ -5,6 +5,7 @@
  * the REAL handlers with the REAL writer.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -34,8 +35,9 @@ const service = {
   downloadGfsUriInto: vi.fn(async () => ({ resource: {}, bytes: 0 })),
 }
 
-const TRUSTED = { senderFrame: { url: 'file:///app/index.html' }, sender: { id: 7 } }
-const OTHER_WINDOW = { senderFrame: { url: 'file:///app/index.html' }, sender: { id: 9 } }
+const sender = (id: number) => Object.assign(new EventEmitter(), { id })
+const TRUSTED = { senderFrame: { url: 'file:///app/index.html' }, sender: sender(7) }
+const OTHER_WINDOW = { senderFrame: { url: 'file:///app/index.html' }, sender: sender(9) }
 
 const tempRoots: string[] = []
 const openedJobs: Array<{ jobId: string; owner: unknown }> = []
@@ -154,12 +156,12 @@ describe('gfs:zipStream IPC boundary (R3-M1, R3-M2)', () => {
         name: 'stolen.txt',
         bytes: new ArrayBuffer(4),
       })
-    ).rejects.toThrow(/belongs to another window/)
+    ).rejects.toThrow(/belongs to another document/)
     await expect(
       handler('gfs:zipStream:finish')(OTHER_WINDOW, { jobId, suggestedName: 'x.zip' })
-    ).rejects.toThrow(/belongs to another window/)
+    ).rejects.toThrow(/belongs to another document/)
     await expect(handler('gfs:zipStream:abort')(OTHER_WINDOW, { jobId })).rejects.toThrow(
-      /belongs to another window/
+      /belongs to another document/
     )
   })
 

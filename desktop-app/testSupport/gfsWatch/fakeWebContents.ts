@@ -8,6 +8,8 @@ let nextFrame = 0
  * fixture `test/native/gfs-watch-ipc.fixture.ts`):
  * - `mainFrame.frameToken` is a string that changes with every committed
  *   navigation (a reload included), and `did-navigate` is emitted after it changed;
+ * - a reload that fails also replaces the document, by an empty one, and emits no
+ *   `did-navigate`: only `did-stop-loading`;
  * - inside `render-process-gone` the main frame is disposed and reading its
  *   token throws, until the next navigation commits a new document;
  * - `destroyed` is emitted once, after `isDestroyed()` turns true.
@@ -57,6 +59,11 @@ export class FakeWebContents extends EventEmitter {
     this.disposed = false
     this.token = FakeWebContents.newToken()
     this.emit('did-navigate', {}, 'file:///app/index.html', 200, 'OK')
+  }
+
+  failedReload(): void {
+    this.token = FakeWebContents.newToken()
+    this.emit('did-stop-loading')
   }
 
   crash(reason = 'crashed'): void {

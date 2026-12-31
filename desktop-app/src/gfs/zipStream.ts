@@ -57,6 +57,7 @@
  */
 import { dialog } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { unlinkSync } from 'node:fs'
 import { copyFile, open, rename, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -120,8 +121,10 @@ interface DirectoryEntry {
 
 interface ZipStreamJob {
   jobId: string
-  /** The window that opened the job. Only that window may drive it. */
+  /** The document that opened the job. Only that document may drive it. */
   ownerId: string
+  /** Ends the transfer of an entry when the job is closed under it. */
+  closing: AbortController
   tempPath: string
   handle: Awaited<ReturnType<typeof open>>
   /**
@@ -184,7 +187,7 @@ export interface ZipStreamDeps {
 
 /** Concurrent archives this process holds open. */
 export const MAX_ACTIVE_ZIP_JOBS = 8
-/** Concurrent archives ONE window may hold open. */
+/** Concurrent archives ONE document may hold open. */
 export const MAX_ACTIVE_ZIP_JOBS_PER_OWNER = 2
 /** Appends in flight for one job. Each in-flight append holds its payload. */
 export const MAX_CONCURRENT_APPENDS_PER_JOB = 4
@@ -195,9 +198,7 @@ const jobs = new Map<string, ZipStreamJob>()
  * is opened until the job is registered, so two concurrent starts cannot
  * both observe the same free capacity (R3-M2).
  */
-let pendingJobStarts = 0
-/** The same, per window, so one window cannot bypass its own ceiling. */
-const pendingJobStartsByOwner = new Map<string, number>()
+const pendingJobStarts = new Set<{ ownerId: string; closed: boolean }>()
 
 /** The entry name is unsafe: it could escape the extraction directory. */
 export class ZipStreamNameError extends Error {
@@ -229,7 +230,7 @@ function requireJob(jobId: string, ownerId: string): ZipStreamJob {
   const job = jobs.get(jobId)
   if (!job) throw new Error(`Unknown zip job ${jobId}`)
   if (job.ownerId !== ownerId) {
-    throw new Error(`ZIP job ${jobId} belongs to another window`)
+    throw new Error(`ZIP job ${jobId} belongs to another document`)
   }
   return job
 }
@@ -322,24 +323,31 @@ export async function startZipJob(ownerId: string, deps: ZipStreamDeps = {}): Pr
   // The slot is taken BEFORE the first await, so two concurrent starts
   // cannot both observe the same free capacity and collectively exceed the
   // ceiling (R3-M2).
-  const pendingOwned = pendingJobStartsByOwner.get(ownerId) ?? 0
   let owned = 0
-  for (const job of jobs.values()) if (job.ownerId === ownerId) owned += 1
-  if (jobs.size + pendingJobStarts >= MAX_ACTIVE_ZIP_JOBS) {
+  for (const job of [...jobs.values(), ...pendingJobStarts]) {
+    if (job.ownerId === ownerId) owned += 1
+  }
+  if (jobs.size + pendingJobStarts.size >= MAX_ACTIVE_ZIP_JOBS) {
     throw new ZipStreamLimitError('Too many ZIP jobs are already open')
   }
-  if (owned + pendingOwned >= MAX_ACTIVE_ZIP_JOBS_PER_OWNER) {
-    throw new ZipStreamLimitError('This window already has too many ZIP jobs open')
+  if (owned >= MAX_ACTIVE_ZIP_JOBS_PER_OWNER) {
+    throw new ZipStreamLimitError('This document already has too many ZIP jobs open')
   }
-  pendingJobStarts += 1
-  pendingJobStartsByOwner.set(ownerId, pendingOwned + 1)
+  const start = { ownerId, closed: false }
+  pendingJobStarts.add(start)
   try {
     const jobId = randomUUID()
     const tempPath = join(deps.tempDir ?? tmpdir(), `evenfire-zip-${jobId}.part`)
     const handle = await (deps.openFile ?? open)(tempPath, 'w', 0o600)
+    if (start.closed) {
+      await handle.close().catch(() => undefined)
+      await (deps.unlinkFile ?? unlink)(tempPath).catch(() => undefined)
+      throw new Error('The document that opened the ZIP job is gone')
+    }
     jobs.set(jobId, {
       jobId,
       ownerId,
+      closing: new AbortController(),
       tempPath,
       handle,
       lifecycleChain: Promise.resolve(),
@@ -361,10 +369,7 @@ export async function startZipJob(ownerId: string, deps: ZipStreamDeps = {}): Pr
     })
     return jobId
   } finally {
-    pendingJobStarts -= 1
-    const current = pendingJobStartsByOwner.get(ownerId) ?? 1
-    if (current <= 1) pendingJobStartsByOwner.delete(ownerId)
-    else pendingJobStartsByOwner.set(ownerId, current - 1)
+    pendingJobStarts.delete(start)
   }
 }
 
@@ -516,7 +521,7 @@ export async function appendZipEntryStreaming(
   jobId: string,
   ownerId: string,
   rawName: string,
-  produce: (sink: ZipEntrySink) => Promise<void>,
+  produce: (sink: ZipEntrySink, closing: AbortSignal) => Promise<void>,
   deps: ZipStreamDeps = {}
 ): Promise<ZipStreamEntryResult> {
   const job = requireJob(jobId, ownerId)
@@ -560,7 +565,7 @@ export async function appendZipEntryStreaming(
           },
         }
 
-        await produce(sink)
+        await produce(sink, job.closing.signal)
 
         const finalCrc = (crc ^ CRC32_INIT) >>> 0
         const patch = new Uint8Array(12)
@@ -679,6 +684,8 @@ export async function finishZipJob(
     job.byteCount = writeOffset
     await job.handle.close()
     job.closed = true
+    // Nobody is left to choose where an archive goes once its document is gone.
+    if (job.destroyed) throw new Error('The ZIP job was destroyed')
   } catch (error) {
     await destroyJob(job, deps)
     throw error
@@ -720,7 +727,7 @@ export async function abortZipJob(
   const job = jobs.get(jobId)
   if (!job) return
   if (job.ownerId !== ownerId) {
-    throw new Error(`ZIP job ${jobId} belongs to another window`)
+    throw new Error(`ZIP job ${jobId} belongs to another document`)
   }
   // A queued append must not start against a closing handle.
   job.destroyed = true
@@ -729,6 +736,32 @@ export async function abortZipJob(
   await destroyJob(job, deps)
 }
 
+/**
+ * Closes everything a document that is gone left open. The file goes at once, because the app may be quitting
+ * and nothing that waits would run.
+ */
+export function closeZipJobsOf(ownerId: string): void {
+  for (const start of pendingJobStarts) if (start.ownerId === ownerId) start.closed = true
+  for (const job of [...jobs.values()]) {
+    if (job.ownerId !== ownerId) continue
+    jobs.delete(job.jobId)
+    job.destroyed = true
+    job.cleaned = true
+    job.closing.abort(new Error('The ZIP job was destroyed'))
+    try {
+      unlinkSync(job.tempPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.warn('[Desktop] Could not remove the temporary file of a folder zip:', error)
+      }
+    }
+    if (!job.closed) {
+      job.closed = true
+      void job.handle.close().catch(() => undefined)
+    }
+  }
+}
+
 export function activeZipJobCount(): number {
-  return jobs.size
+  return jobs.size + pendingJobStarts.size
 }

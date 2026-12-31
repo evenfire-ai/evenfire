@@ -36,9 +36,10 @@ function makeTrustedEvent(senderId = 77) {
     id: senderId,
     isDestroyed: vi.fn(() => false),
     send: vi.fn(),
-    once: vi.fn((eventName: string, callback: () => void) => {
+    on: vi.fn((eventName: string, callback: () => void) => {
       if (eventName === 'destroyed') destroyedCallbacks.push(callback)
     }),
+    off: vi.fn(),
   }
   return {
     event: {
@@ -117,17 +118,14 @@ describe('ipc host status stream handlers', () => {
     getTokenMetadata: vi.fn(),
     startHostStatusStream: vi.fn(),
     stopHostStatusStream: vi.fn(),
-    stopHostStatusStreamsForOwner: vi.fn(),
+    stopStreamsForOwner: vi.fn(),
     startHostActivityStream: vi.fn(),
     stopHostActivityStream: vi.fn(),
-    stopHostActivityStreamsForOwner: vi.fn(),
     getTaskResult: vi.fn(),
     startTaskProgressStream: vi.fn(),
     stopTaskProgressStream: vi.fn(),
-    stopTaskProgressStreamsForOwner: vi.fn(),
     startWorkflowNotificationStream: vi.fn(),
     stopWorkflowNotificationStream: vi.fn(),
-    stopWorkflowNotificationStreamsForOwner: vi.fn(),
     getWorkflowNotificationStreamStatus: vi.fn(),
     getExternalChannelsSummary: vi.fn(),
     listArtifacts: vi.fn(),
@@ -1473,13 +1471,11 @@ describe('ipc host status stream handlers', () => {
   })
 
   it('cleans up streams when sender is destroyed', async () => {
-    const { event, destroy } = makeTrustedEvent()
+    const { event, destroy } = makeTrustedEvent(501)
     const startHandler = testState.handlers.get('rpc:hostStatusStreamStart')
     await Promise.resolve(startHandler?.(event, { hostRef: 'chatllm', hostRefs: ['chatllm'] }))
     destroy()
-    expect(service.stopHostStatusStreamsForOwner).toHaveBeenCalledWith(77)
-    expect(service.stopHostActivityStreamsForOwner).toHaveBeenCalledWith(77)
-    expect(service.stopWorkflowNotificationStreamsForOwner).toHaveBeenCalledWith(77)
+    expect(service.stopStreamsForOwner).toHaveBeenCalledWith(501)
   })
 
   it('starts and stops host activity stream with owner checks', async () => {
