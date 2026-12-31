@@ -1,9 +1,11 @@
 import type { NextRequest } from 'next/server'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
+import { validateControlAdminInvitation } from '@lib/api'
+import { validateControlAdminInvitationServer } from '@lib/controlAdminPublicServerApi'
 import { AdminInvitationForm } from '../../app/admin-invitations/[token]/AdminInvitationForm'
 import { POST } from '../../app/admin-invitations/[token]/complete/route'
 import AcceptControlAdminInvitationPage from '../../app/admin-invitations/[token]/page'
@@ -31,6 +33,10 @@ const contract = JSON.parse(
 ) as { adminInvitation: Record<string, Answer>; adminPasswordReset: Record<string, Answer> }
 
 const GENERAL = 'We could not complete this request. Try again later.'
+const BUSY =
+  'Nothing was changed. Someone else is changing the administrator you replace, or one of their connectors is being renewed. Try again in a moment.'
+const TIMED_OUT =
+  'Request timed out. Check that Control API and member-registration-service are running.'
 const TOKEN = 'fixture-invitation'
 const FORM = {
   email: 'member@example.com',
@@ -97,6 +103,10 @@ function formRequest(values: Record<string, string>): NextRequest {
   // The routes read nothing else of the request.
   return { formData: async () => formData } as unknown as NextRequest
 }
+
+/** What Node rejects with. The DOMException of jsdom is not an `Error`. */
+const timeoutError = () =>
+  Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' })
 
 const context = { params: Promise.resolve({ token: TOKEN }) }
 
@@ -182,6 +192,7 @@ const refusals: Array<[code: string, field: string | null, answer: Answer, text:
     { status: 409, body: { error: 'duplicate_email' } },
     'That email is already registered.',
   ],
+  ['removal_busy', null, contract.adminInvitation.removal_busy!, BUSY],
 ]
 
 describe('a refused admin invitation', () => {
@@ -336,16 +347,99 @@ describe('a refused admin invitation', () => {
   })
 
   it('without JavaScript, says that the request timed out', async () => {
-    const timeout = Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' })
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(timeout))
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(timeoutError()))
     const query = await submitWithoutJavaScript()
     expect(query).toEqual({ error: 'request_timed_out', username: FORM.username })
     stubControlApi({ status: 500, body: {} })
     await renderPage(query)
-    expectOnlyInvalidField(
-      null,
-      'Request timed out. Check that Control API and member-registration-service are running.'
-    )
+    expectOnlyInvalidField(null, TIMED_OUT)
+  })
+
+  describe('an answer that comes late', () => {
+    const SECOND = 1_000
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      // The real one does not follow the fake timers.
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+        const controller = new AbortController()
+        setTimeout(() => controller.abort(timeoutError()), ms)
+        return controller.signal
+      })
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** Answers `complete` with `answer` after `ms`, unless the page gives up before. */
+    function answerAfter(ms: number, { status, body }: Answer) {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (_url: string, init: RequestInit) =>
+            new Promise<Response>((resolveAnswer, reject) => {
+              setTimeout(
+                () =>
+                  resolveAnswer(
+                    new Response(JSON.stringify(body), { status, statusText: STATUS_CODES[status] })
+                  ),
+                ms
+              )
+              init.signal!.addEventListener('abort', () => reject(init.signal!.reason))
+            })
+        )
+      )
+    }
+
+    const busy = contract.adminInvitation.removal_busy!
+
+    it('reaches the person after 16 seconds with JavaScript', async () => {
+      answerAfter(16 * SECOND, busy)
+      submitWithJavaScript()
+
+      await act(() => vi.advanceTimersByTimeAsync(15.5 * SECOND))
+      expect(screen.queryByText(TIMED_OUT)).not.toBeInTheDocument()
+      await act(() => vi.advanceTimersByTimeAsync(SECOND))
+
+      expectOnlyInvalidField(null, BUSY)
+    })
+
+    it('reaches the person after 16 seconds without JavaScript', async () => {
+      answerAfter(16 * SECOND, busy)
+      const redirect = submitWithoutJavaScript()
+      await vi.advanceTimersByTimeAsync(16 * SECOND)
+      expect(await redirect).toEqual({ error: 'removal_busy', username: FORM.username })
+    })
+
+    it('says after 30 seconds that the request timed out, not that nothing was changed', async () => {
+      answerAfter(31 * SECOND, busy)
+      submitWithJavaScript()
+      await act(() => vi.advanceTimersByTimeAsync(30 * SECOND))
+      expectOnlyInvalidField(null, TIMED_OUT)
+      expect(screen.queryByText(/Nothing was changed/)).not.toBeInTheDocument()
+      cleanup()
+
+      const redirect = submitWithoutJavaScript()
+      await vi.advanceTimersByTimeAsync(30 * SECOND)
+      expect(await redirect).toEqual({ error: 'request_timed_out', username: FORM.username })
+    })
+
+    it.each([
+      ['with JavaScript', () => validateControlAdminInvitation(TOKEN)],
+      ['without JavaScript', () => validateControlAdminInvitationServer(TOKEN)],
+    ])('another request of a signed link still stops after 15 seconds, %s', async (_case, send) => {
+      answerAfter(16 * SECOND, { status: 200, body: { valid: true } })
+      const settled = vi.fn()
+      const request = send().then(settled, settled)
+
+      await vi.advanceTimersByTimeAsync(15 * SECOND - 1)
+      expect(settled).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await request
+
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({ message: TIMED_OUT }))
+    })
   })
 
   it.each(['Your account is locked. Call 555-0100.', 'constructor', 'brand_new_code'])(

@@ -16,6 +16,7 @@ import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TeamRolePermissionEditor } from '@components/TeamRolePermissionEditor'
 import { useToast } from '@components/Toast'
 import { CheckboxField } from '@components/ui'
+import { MEMBER_REMOVAL_ENDS } from '@constants/memberRemoval'
 import { CONTROL_ROUTES } from '@constants/routes'
 import { partitionVisibleAccess } from '@lib/accessVisibility'
 import {
@@ -847,8 +848,7 @@ export default function UserDetailsPage() {
                 Danger zone
               </p>
               <p className="cu-muted" style={{ fontSize: '0.8125rem', marginBottom: '0.75rem' }}>
-                Permanently delete this account with its access to agents and its social channels.
-                Team memberships are removed before the account is deleted.
+                Permanently delete this account. This ends its {MEMBER_REMOVAL_ENDS}.
               </p>
               <button
                 type="button"
@@ -1383,6 +1383,7 @@ export default function UserDetailsPage() {
             </div>
             <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
               This removes <strong>{userName || emailDraft || userId}</strong> and cannot be undone.
+              It ends their {MEMBER_REMOVAL_ENDS}.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>

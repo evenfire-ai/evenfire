@@ -9,12 +9,9 @@ import { fileURLToPath } from 'node:url'
 import { Pool, type PoolClient } from 'pg'
 import request from 'supertest'
 import { config } from '../src/config.js'
+import { auditMutation } from '../src/gfs/grantAudit.js'
 import type { K8sGateway } from '../src/k8s.js'
-import {
-  type GfsSubject,
-  auditMutation,
-  writeGfsGrantBatchInTransaction,
-} from '../src/routes/gfs/grants.js'
+import { type GfsSubject, writeGfsGrantBatchInTransaction } from '../src/routes/gfs/grants.js'
 import { writeGfsShareBatchInTransaction } from '../src/routes/gfs/shares.js'
 import { createRpcAccessUsersRouter } from '../src/routes/rpc-access/users.js'
 import { getCurrentTeam, getTeamAgents, getUserAgents } from '../src/services/directory/index.js'

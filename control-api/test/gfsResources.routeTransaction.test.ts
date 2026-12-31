@@ -110,6 +110,9 @@ vi.mock('../src/routes/gfs/grants.js', () => ({
   driveOf: (value: unknown) => String(value),
   requestIdOf: () => 'request-1',
   checkAccess: async () => state.operator,
+}))
+
+vi.mock('../src/gfs/grantAudit.js', () => ({
   auditMutation: vi.fn(async (db: unknown, params: unknown) => {
     state.auditDb = db
     state.audits.push(params)

@@ -67,6 +67,11 @@ export async function listWorkflowGrants(
   }))
 }
 
+/** The advisory lock name that serializes `setWorkflowGrants` for one recipe. */
+export function workflowUserGrantsLockKey(recipeNamespace: string, recipeName: string): string {
+  return `workflow_user_grants:${recipeNamespace}:${recipeName}`
+}
+
 /**
  * Replace the full set of users authorized to trigger a given workflow recipe.
  *
@@ -97,7 +102,7 @@ export async function setWorkflowGrants(
 
   return withTransaction(async db => {
     await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
-      `workflow_user_grants:${ns}:${name}`,
+      workflowUserGrantsLockKey(ns, name),
     ])
 
     // FOR UPDATE locks rows matching (ns, name) for the duration of this tx.

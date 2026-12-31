@@ -6,6 +6,10 @@ import {
   METADATA_READ_TTL_MS,
 } from '@constants/readRequests'
 import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
+import {
+  COMPLETE_ADMIN_INVITATION_TIMEOUT_MS,
+  PUBLIC_TOKEN_TIMEOUT_MS,
+} from '@constants/requestTimeouts'
 import type {
   ApiRequestError,
   ApiRequestOptions,
@@ -272,6 +276,9 @@ export function formatApiError(res: Response, text: string): Error {
       : throttleSeconds !== undefined
         ? `Too many requests. Try again in ${throttleSeconds} seconds.`
         : 'Too many requests. Try again later.'
+  } else if (errorCode === 'removal_busy') {
+    // control-api sends a sentence for the person; the status adds nothing to it.
+    throttleDetail = friendlyDetail
   } else {
     throttleDetail = `${res.status} ${res.statusText} - ${friendlyDetail}`
   }
@@ -360,9 +367,13 @@ function subscribeMetadataRead(shared: SharedMetadataRead, signal?: AbortSignal)
     })
 }
 
-async function apiPublicPost<T>(path: string, body: unknown): Promise<T> {
+async function apiPublicPost<T>(
+  path: string,
+  body: unknown,
+  timeoutMs: number = PUBLIC_TOKEN_TIMEOUT_MS
+): Promise<T> {
   const controller = new AbortController()
-  const timeoutId = window.setTimeout(() => controller.abort(), 15000)
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
@@ -1140,7 +1151,11 @@ export async function completeControlAdminInvitation(payload: {
   useSameMemberPassword?: boolean
   memberPassword?: string
 }): Promise<{ completed: true; desktopAccessCompleted?: boolean; login: { username: string } }> {
-  return apiPublicPost('/api/v1/admin/auth/control-admin-invitations/complete', payload)
+  return apiPublicPost(
+    '/api/v1/admin/auth/control-admin-invitations/complete',
+    payload,
+    COMPLETE_ADMIN_INVITATION_TIMEOUT_MS
+  )
 }
 
 export async function validateControlAdminEmailConfirmation(token: string): Promise<{

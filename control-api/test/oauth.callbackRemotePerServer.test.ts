@@ -32,6 +32,7 @@ import {
   dcrPilot,
   makeInMemoryDynamicClientsDb,
 } from './fixtures/remoteOAuthDiscovery.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -215,6 +216,7 @@ function harness() {
   const recipeRead = vi.fn(async () => null)
   const deps: CallbackDeps = {
     db,
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader: { read: recipeRead },
     secretReader: {
       async read(name, namespace) {

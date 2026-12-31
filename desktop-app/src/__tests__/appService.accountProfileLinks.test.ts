@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  type NativeCommitTestHarnessOptions,
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
-  type NativeCommitTestHarnessOptions,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 
 /**
@@ -46,11 +46,7 @@ async function signedInSettings(options: NativeCommitTestHarnessOptions) {
   return { harness, service, getInvitationProfile }
 }
 
-async function publish(
-  harness: Harness,
-  rest: string,
-  profileUiBaseUrl: string | null | 'absent'
-) {
+async function publish(harness: Harness, rest: string, profileUiBaseUrl: string | null | 'absent') {
   const discovery = await import('../profileOriginDiscovery.js')
   await discovery.refreshProfileOrigin(rest, {
     client: {

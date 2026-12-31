@@ -368,6 +368,11 @@ describe('ProfileAdminHome — members invitations', () => {
     await waitFor(() => {
       expect(screen.getByRole('checkbox', { name: /Delete empty teams too/ })).toBeInTheDocument()
     })
+    expect(
+      screen.getByText(
+        /This ends their team memberships, social channels, personal connectors, sessions, and access to agents, plugins and EvenDrive files\./
+      )
+    ).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('checkbox', { name: /Delete empty teams too/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))
@@ -411,6 +416,29 @@ describe('ProfileAdminHome — members invitations', () => {
     expect(vi.mocked(deleteAdminUser).mock.calls[1]?.[1]).toEqual(
       vi.mocked(deleteAdminUser).mock.calls[0]?.[1]
     )
+  })
+
+  it('shows why a member could not be removed right now', async () => {
+    const message =
+      'Nothing was changed. Someone else is changing this member, or one of their connectors is being renewed. Try again in a moment.'
+    vi.mocked(deleteAdminUser).mockRejectedValueOnce(
+      formatApiError(
+        new Response(null, { status: 503, statusText: 'Service Unavailable' }),
+        JSON.stringify({ error: 'removal_busy', message })
+      )
+    )
+    renderProfileAdminHome()
+
+    await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete member' }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Delete account' })).toBeEnabled()
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))
+
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(deleteAdminTeam).not.toHaveBeenCalled()
   })
 
   async function openDeleteTeamDialog() {

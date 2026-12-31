@@ -1430,8 +1430,8 @@ realPg('BUG-192 observable password-login regressions on real PostgreSQL', () =>
       await holder.pool.query("INSERT INTO teams(name) VALUES ('Accepted') RETURNING id")
     ).rows[0]
     await holder.pool.query(
-      "INSERT INTO invitations(team_id,email,role,status,accepted_at) VALUES ($1,'member@example.invalid','member','accepted',NOW())",
-      [team.id]
+      "INSERT INTO invitations(team_id,email,role,status,accepted_at,accepted_user_id) VALUES ($1,'member@example.invalid','member','accepted',NOW(),$2)",
+      [team.id, userId]
     )
     const response = await login('member@example.invalid', password)
     expect(response.status).toBe(200)

@@ -16,6 +16,7 @@ import {
   seedAgentHost,
   seedAllowlistedContext,
 } from './fixtures/contextAllowlist.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 import { MockGateway } from './mockGateway.js'
 
 /**
@@ -34,7 +35,13 @@ import { MockGateway } from './mockGateway.js'
 const mockPoolQuery = vi.fn()
 vi.mock('../src/db.js', async importActual => {
   const actual = await importActual<typeof import('../src/db.js')>()
-  return { ...actual, pool: { query: (...args: unknown[]) => mockPoolQuery(...args) } }
+  const pool = { query: (...args: unknown[]) => mockPoolQuery(...args) }
+  return {
+    ...actual,
+    pool,
+    withTransaction: (work: Parameters<ReturnType<typeof transactionOfActiveAccount>>[0]) =>
+      transactionOfActiveAccount(pool)(work),
+  }
 })
 
 vi.mock('../src/services/rateLimiterService.js', () => ({

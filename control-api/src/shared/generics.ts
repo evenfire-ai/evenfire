@@ -54,6 +54,11 @@ function linkedItemSetsEqual(left: string[], right: string[]): boolean {
   return left.every(item => rightSet.has(item))
 }
 
+/** The advisory lock name that serializes `bulkSetLinkedItems` for one `id`. */
+export function linkedItemsLockKey(tableName: string, idColumn: string, id: string): string {
+  return `linked_items:${tableName}:${idColumn}:${id}`
+}
+
 /**
  * Replace all links for `id` in a many-to-many junction table with `items`.
  *
@@ -77,7 +82,7 @@ export async function bulkSetLinkedItems(
 
   return withTransaction(async db => {
     await db.query(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [
-      `linked_items:${tableName}:${idColumn}:${id}`,
+      linkedItemsLockKey(tableName, idColumn, id),
     ])
     // CAS callers need serialization against every writer, including inverse
     // association routes and direct INSERTs that do not share this advisory key.

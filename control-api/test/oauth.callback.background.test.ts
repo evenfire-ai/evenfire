@@ -3,6 +3,7 @@ import { handleOAuthCallback } from '../src/oauth/callback.js'
 import { signOAuthState } from '../src/oauth/state.js'
 import * as store from '../src/oauth/store.js'
 import { renderSuccessHtml } from '../src/routes/external/oauthCallback.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 
 const SECRET = 'x'.repeat(40)
 const recipe = {
@@ -18,8 +19,10 @@ const recipe = {
   },
 }
 function deps(tokenJson: object) {
+  const db = { query: async () => ({ rows: [], rowCount: 0 }) }
   return {
-    db: { query: async () => ({ rows: [] }) } as never,
+    db,
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader: { read: async () => recipe },
     secretReader: { read: async () => ({ 'client-id': 'cid', 'client-secret': 'sec' }) },
     fetchFn: (async () => new Response(JSON.stringify(tokenJson), { status: 200 })) as typeof fetch,
