@@ -894,6 +894,27 @@ grep -qF -- "$(owner_text DELETE_RECIPE_HOSTS)" "$TMP/long-stop" ||
   fail 'the owner command says in other words how the pods of recipes are deleted'
 pass 'a check says yes to its own reason only, and knows the words of the owner command'
 
+# The member starts the workflow and gets a run. When the recipe wants an approval, the
+# answer is the approval instead, and what the recipe does not say comes from the CRD.
+(
+  source "$REPO/scripts/e2e/unified-identity-cutover.sh"
+  SECRETS="$TMP"
+  kc() { cat >"$TMP/recipe.yaml"; }
+  sql() { echo 11111111-1111-4111-8111-111111111111; }
+  ask() { :; }
+  echo member@rehearsal.invalid >"$TMP/member-email"
+  install_workflow
+) >/dev/null || fail 'the recipe of the rehearsal could not be written'
+ruby -ryaml -e '
+  crd, recipe = ARGV.map { |file| YAML.safe_load(File.read(file), aliases: true) }
+  schemas = crd["spec"]["versions"].map { |one| one.dig("schema", "openAPIV3Schema", "properties", "spec") }
+  trigger = schemas.map { |one| one.dig("properties", "triggers", "properties", "onDemand", "properties", "requiresApproval") }.first
+  abort "the CRD does not say whether a start needs an approval" unless trigger
+  abort "a start needs an approval" if recipe["spec"]["triggers"]["onDemand"].fetch("requiresApproval", trigger["default"])
+' "$ROOT/charts/clerum-crds/crds/workflowrecipe.yaml" "$TMP/recipe.yaml" ||
+  fail 'the member would get no run from the recipe of the rehearsal'
+pass 'the workflow of the rehearsal starts without an approval'
+
 # ── Stopping the rehearsal ──────────────────────────────────────────────────
 
 # The signal comes from the stand-in, so that it comes at a certain time.

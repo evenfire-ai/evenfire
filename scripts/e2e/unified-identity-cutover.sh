@@ -368,7 +368,8 @@ make_second_administrator() {
       FROM control_admin_users WHERE username = 'admin'"
 }
 
-# It needs no model: its only step is a snippet.
+# It needs no model: its only step is a snippet. Without the line about the approval a
+# member who starts it gets a request that waits for a yes, and no run.
 install_workflow() {
   local member
   kc apply -f - <<YAML || return 1
@@ -379,7 +380,8 @@ metadata:
   namespace: sandbox-recipes
 spec:
   triggers:
-    onDemand: {}
+    onDemand:
+      requiresApproval: false
   description: Rehearsal of the switch to unified accounts.
   output:
     destination: pvc
