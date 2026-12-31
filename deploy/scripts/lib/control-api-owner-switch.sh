@@ -58,7 +58,7 @@ switch_reason() { # <code>
     manifest_not_ready) echo 'The administrators are not settled. See "What the manifest says" in docs/deploy/identity-migration.md.' ;;
     manifest_changed) echo 'An account of an administrator has changed since the attestation. Do "Write and send it" in docs/deploy/identity-migration.md again.' ;;
     approved_list_differs) echo 'The approved administrators are no longer those of the database. Do "Write and send it" in docs/deploy/identity-migration.md again.' ;;
-    registry_connected | registry_window_not_decided)
+    registry_connected)
       echo 'This installation is connected to the plugin registry. Disconnect it before the switch; connect it again afterwards. See "The plugin registry" in docs/deploy/unified-accounts.md first.'
       ;;
     designated_set_differs) echo 'At the last moment the administrators were not the approved ones. Run the same command again. If it stays, open an issue for Evenfire.' ;;
