@@ -33,6 +33,9 @@ Afterwards:
 - Administrators sign in to Control UI with the e-mail address and the password of their
   member account. Their username does not count any more, and everybody who
   administers signs in again.
+- control-api checks the passwords of administrators and members one after the other, about
+  one in 8 seconds. When several people sign in at once, the page tells some of them to try
+  again in a few seconds.
 - Open invitations of administrators, their links to reset a password or to confirm an
   address, and some older reset links of members are gone. Send new ones. Invitations of
   members stay valid.

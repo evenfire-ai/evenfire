@@ -148,7 +148,7 @@ describe('the sign-in page', () => {
     [answer(400, { error: 'invalid_request' }), 'Enter your email address and your password.'],
     [
       answer(429, { error: 'rate_limited', retryAfterSeconds: 40 }),
-      'Too many attempts. Try again in 40 seconds.',
+      'Evenfire cannot check the password right now. Try again in 40 seconds.',
     ],
     [
       answer(429, { error: 'rate_limited', retryAfterSeconds: 840 }),
@@ -442,7 +442,7 @@ describe('the first setup', () => {
     ],
     [
       answer(429, { error: 'rate_limited', retryAfterSeconds: 40 }),
-      'Too many attempts. Try again in 40 seconds.',
+      'Evenfire cannot check the password right now. Try again in 40 seconds.',
     ],
     [
       answer(503, { error: 'authority_unavailable', retryAfterSeconds: 2 }),

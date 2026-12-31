@@ -43,17 +43,28 @@ function detailsOf(error: unknown): Partial<ApiRequestError> {
   return (error ?? {}) as Partial<ApiRequestError>
 }
 
+// control-api checks one password after the other, so a wait up to a minute can be because of
+// somebody else. Only an account that is locked has to wait longer.
+const LONG_WAIT_SECONDS = 90
+
 /** control-api says it in the body, for a limit and for a check that is not possible now. */
 function whenAgain({ body }: Partial<ApiRequestError>): string {
   const seconds = body?.retryAfterSeconds
   if (typeof seconds !== 'number' || seconds <= 0) return 'later'
-  if (seconds < 90) return `in ${Math.ceil(seconds)} seconds`
+  if (seconds < LONG_WAIT_SECONDS) return `in ${Math.ceil(seconds)} seconds`
   return `in ${Math.ceil(seconds / 60)} minutes`
 }
 
-/** The answers that say nothing about the person, only that nothing can be checked now. */
+const tooManyAttempts = (details: Partial<ApiRequestError>) =>
+  `Too many attempts. Try again ${whenAgain(details)}.`
+
+/** The answers that say nothing about the password, only that it cannot be checked now. */
 function admissionText(details: Partial<ApiRequestError>): string | null {
-  if (details.status === 429) return `Too many attempts. Try again ${whenAgain(details)}.`
+  if (details.status === 429) {
+    return Number(details.body?.retryAfterSeconds) >= LONG_WAIT_SECONDS
+      ? tooManyAttempts(details)
+      : `Evenfire cannot check the password right now. Try again ${whenAgain(details)}.`
+  }
   if (details.status === 503) {
     return `Evenfire cannot check passwords right now. Try again ${whenAgain(details)}.`
   }
@@ -85,7 +96,8 @@ export function signInErrorText(error: unknown): string {
 export function passwordResetErrorText(error: unknown): string {
   const details = detailsOf(error)
   if (details.status === undefined) return NO_ANSWER
-  if (details.status === 429) return admissionText(details)!
+  // No password is checked for this. The limit counts the requests for this address.
+  if (details.status === 429) return tooManyAttempts(details)
   if (details.code === 'authority_unverifiable') return NOT_VERIFIED
   return 'The reset link could not be sent. Try again later.'
 }

@@ -11,6 +11,8 @@ export const FORM_CHANGED = 'form_changed'
 const UNKNOWN_OUTCOME =
   'There was no answer in time, so the account may have been created. Open the invitation link again to see whether it was.'
 
+const PASSWORDS_BUSY = 'Evenfire cannot check passwords right now. Try again in a moment.'
+
 const GENERAL_TEXT = 'We could not complete this request. Try again later.'
 
 /** What the page says with unified accounts, for the `error` code of its address too. */
@@ -59,8 +61,9 @@ const TEXTS = new Map<string, string>([
     'authority_unverifiable',
     'Evenfire cannot verify who administers it right now, so invitations cannot be accepted. Try again later.',
   ],
-  ['authority_unavailable', 'Evenfire cannot check passwords right now. Try again in a moment.'],
-  ['rate_limited', 'Too many attempts. Try again later.'],
+  ['authority_unavailable', PASSWORDS_BUSY],
+  // Also for the first attempt, while the password of somebody else is being checked.
+  ['rate_limited', PASSWORDS_BUSY],
   [REQUEST_TIMED_OUT_CODE, UNKNOWN_OUTCOME],
 ])
 

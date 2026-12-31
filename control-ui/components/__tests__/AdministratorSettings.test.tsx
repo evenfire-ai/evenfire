@@ -138,7 +138,7 @@ describe('the settings of an administrator with a unified account', () => {
     ],
     [
       answer(429, { error: 'rate_limited', retryAfterSeconds: 40 }),
-      'Too many attempts. Try again in 40 seconds.',
+      'Evenfire cannot check the password right now. Try again in 40 seconds.',
     ],
     [
       answer(503, { error: 'authority_unavailable', retryAfterSeconds: 2 }),
