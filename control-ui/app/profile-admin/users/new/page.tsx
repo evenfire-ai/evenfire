@@ -36,7 +36,12 @@ const STEP_DETAILS = [
 function formatCreateMemberError(error: unknown): string {
   const retiredMessage = describeRetiredMemberInvitationError(error)
   if (retiredMessage) return retiredMessage
-  if ((error as { code?: unknown } | null)?.code === 'member_email_exists') {
+  const code = (error as { code?: unknown } | null)?.code
+  // An address of this page from before the switch names an administrator to copy.
+  if (code === 'unified_accounts') {
+    return 'Nothing was created. Administrators are members now, so this person has an account already.'
+  }
+  if (code === 'member_email_exists') {
     return 'A member with this email already exists. Open the existing member and add them to more teams instead.'
   }
   return error instanceof Error ? error.message : 'Failed to create member'

@@ -3,16 +3,22 @@ import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
 import CreateMemberPage from '../../app/profile-admin/users/new/page'
-import { formatApiError, getAdminTeams, inviteAdminTeamMember } from '../../lib/api'
+import {
+  createMemberFromControlAdmin,
+  formatApiError,
+  getAdminTeams,
+  inviteAdminTeamMember,
+} from '../../lib/api'
 import { ToastProvider } from '../Toast'
 
 const mockPush = vi.fn()
+let search = ''
 
 vi.mock('next/navigation', () => ({
   useRouter: () => ({
     push: mockPush,
   }),
-  useSearchParams: () => new URLSearchParams(),
+  useSearchParams: () => new URLSearchParams(search),
 }))
 
 vi.mock('@components/AuthGate', () => ({
@@ -27,6 +33,7 @@ vi.mock('../../lib/api', async () => {
   const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
   return {
     ...actual,
+    createMemberFromControlAdmin: vi.fn(),
     getAdminTeams: vi.fn(),
     inviteAdminTeamMember: vi.fn(),
   }
@@ -39,6 +46,7 @@ function render(children: ReactNode) {
 describe('CreateMemberPage', () => {
   beforeEach(() => {
     mockPush.mockClear()
+    search = ''
     vi.mocked(getAdminTeams).mockResolvedValue({
       items: [
         { id: 'team-1', name: 'Marketing', memberCount: 0 },
@@ -179,6 +187,29 @@ describe('CreateMemberPage', () => {
     })
     expect(screen.queryByText(/409 Conflict/)).not.toBeInTheDocument()
     expect(mockPush).not.toHaveBeenCalled()
+  })
+
+  it('says in a sentence that an administrator with a unified account is a member already', async () => {
+    search = 'adminId=fixture-admin&reusePassword=true&name=Jane&email=jane@example.com'
+    // The answer of control-api/src/routes/admin/controlAdmins.ts.
+    vi.mocked(createMemberFromControlAdmin).mockRejectedValue(
+      formatApiError(
+        new Response(null, { status: 409, statusText: 'Conflict' }),
+        JSON.stringify({ error: 'unified_accounts' })
+      )
+    )
+    render(<CreateMemberPage />)
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(screen.getByLabelText('Teams')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Create member' }))
+
+    expect(
+      await screen.findByText(
+        'Nothing was created. Administrators are members now, so this person has an account already.'
+      )
+    ).toBeInTheDocument()
+    expect(createMemberFromControlAdmin).toHaveBeenCalledTimes(1)
+    expect(screen.queryByText(/unified_accounts/)).toBeNull()
   })
 
   it('does not advance through the step rail when the email is invalid', async () => {
