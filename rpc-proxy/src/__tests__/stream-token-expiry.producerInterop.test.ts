@@ -149,6 +149,7 @@ afterEach(async () => {
   const errors = routeErrors
   vi.useRealTimers()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
   globalThis.fetch = realFetch
   config.upstreamTimeoutMs = realTimeoutMs
   // No end of a stream is an error, whoever ends it.
@@ -480,30 +481,43 @@ describe('the end of the token meets something else', () => {
 })
 
 describe('a client that does not read', () => {
-  const MUCH = `event: llm_in_progress\ndata: {"note":"${'x'.repeat(16_000_000)}"}\n\n`
+  /** More than the system takes for a client that does not read. */
+  const MUCH_BYTES = 16_000_000
+  const much = (event: string) => `event: ${event}\ndata: {"note":"${'x'.repeat(MUCH_BYTES)}"}\n\n`
+  const MUCH = much('llm_in_progress')
+  /** What rpc-proxy wrote and the system has not taken: the end of the stream waits behind it. */
+  const unsentBytes = () => sockets[0]!.writableLength
 
-  /** Fills the socket of a client that stopped reading: it cannot get the end of the stream. */
+  /**
+   * Fills the socket of a client that stopped reading: it cannot get the end of the
+   * stream. All in one event: the activity stream ends itself at the first write that
+   * waits, and the system could still take the rest of a burst of small ones. The
+   * response would then finish, with nothing left to cut.
+   */
   async function fill(stream: StreamName, client: Client): Promise<void> {
+    // The first poll, or the next one could find it on its way and be skipped.
+    if (stream === 'status') await until(() => count(client, 'status') === 1, 'a status')
     client.pause()
-    if (stream === 'progress') say(MUCH)
-    if (stream !== 'activity') return
-    // This stream ends itself at the first write that waits. Little by little, so
-    // that it is the client who is full, and not one burst that would still leave.
-    const frames = `event: activity\ndata: {"note":"${'x'.repeat(1_500)}"}\n\n`.repeat(8)
-    for (let sent = 0; sent < 5_000 && !upstream[0]!.destroyed; sent += 1) {
-      say(frames)
-      await settle(3)
+    if (stream === 'status') {
+      statusServers = 150_000
+      await pass(DATA_EVERY_S)
+    } else {
+      say(much(STREAMS[stream].event))
     }
-    expect(upstream[0]!.destroyed).toBe(true)
+    await until(() => unsentBytes() >= MUCH_BYTES, 'a full client')
+    statusServers = 0
+    if (stream === 'activity') await until(() => upstream[0]!.destroyed, 'the end of the stream')
   }
 
   it.each(ALL)('%s: is disconnected 5 s after its token expires', async stream => {
-    if (stream === 'status') statusServers = 5_000
+    // The largest event that the activity stream relays.
+    vi.stubEnv('MCP_HOST_ACTIVITY_MAX_EVENT_BYTES', String(2 * MUCH_BYTES))
     const client = await open(stream, controlApi.issue('resource', 120))
     await fill(stream, client)
-    for (let at = 0; at < 123; at += DATA_EVERY_S) await pass(DATA_EVERY_S)
+    while (now() < 123) await pass(DATA_EVERY_S)
     await pass(1)
     expect([now(), sockets[0]!.destroyed]).toEqual([124, false])
+    expect(unsentBytes()).toBeGreaterThan(0)
     await pass(1)
     expect(sockets[0]!.destroyed).toBe(true)
     client.resume()
