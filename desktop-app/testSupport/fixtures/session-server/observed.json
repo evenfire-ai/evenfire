@@ -1,0 +1,301 @@
+{
+  "about": "Recorded, not written by hand. How to record it again: testSupport/session/sessionServerConformance.ts",
+  "producer": "edge and control-api on a real PostgreSQL, V2 issuance on",
+  "head": "698f8aff4",
+  "observedAt": "2026-12-30T05:05:28.589Z",
+  "observations": {
+    "oldTokenAfterRenewal": {
+      "renewStatus": 200,
+      "rotated": true,
+      "sameSid": true,
+      "ttl": true,
+      "at9": 200,
+      "at11": 401,
+      "reason": "representation_reuse",
+      "bAfter": 401
+    },
+    "renewalInsideOverlap": {
+      "sameJti": true,
+      "sameExp": true
+    },
+    "endOfOverlap": {
+      "priorIsA": true,
+      "msPart": 0,
+      "windowSecondsFloor": true,
+      "lastValid": 200,
+      "firstInvalid": 401,
+      "reason": "representation_reuse"
+    },
+    "expiredReplacedToken": {
+      "use": 401,
+      "revoked": false,
+      "bStill": 200
+    },
+    "threeRenewalsAtOnce": {
+      "statuses": [200, 200, 200],
+      "oneSuccessor": true,
+      "priorIsA": true,
+      "currentIsSuccessor": true,
+      "aStill": 200
+    },
+    "lateDuplicateRenewal": {
+      "late": 401,
+      "revoked": true,
+      "reason": "representation_reuse"
+    },
+    "slowBody": {
+      "validatedBeforeBody": true,
+      "revokedAfter": false
+    },
+    "logout": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "sessionPresented": true
+      },
+      "reason": "logout",
+      "svDelta": 1,
+      "meAfter": 401,
+      "renewAfter": 401
+    },
+    "logoutAfterRenewal": {
+      "status": 200,
+      "reason": "logout",
+      "meA": 401
+    },
+    "logoutWithExpiredToken": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "sessionPresented": true
+      },
+      "revoked": true,
+      "meLive": 401,
+      "renewAfter": 401
+    },
+    "logoutWithoutEffect": {
+      "again": [
+        200,
+        {
+          "ok": true,
+          "sessionPresented": true
+        }
+      ],
+      "svUnchanged": true,
+      "tampered": [
+        200,
+        {
+          "ok": true,
+          "sessionPresented": true
+        }
+      ],
+      "garbage": [
+        200,
+        {
+          "ok": true,
+          "sessionPresented": true
+        }
+      ],
+      "noToken": [
+        200,
+        {
+          "ok": true,
+          "sessionPresented": false
+        }
+      ],
+      "liveRevoked": false
+    },
+    "logoutWithReplacedToken": {
+      "status": 200,
+      "reason": "logout",
+      "svDelta": 1,
+      "meB": 401,
+      "renewB": 401
+    },
+    "logoutWithReplacedTokenLate": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "sessionPresented": true
+      },
+      "reason": "representation_reuse",
+      "meB": 401
+    },
+    "logoutOfOneOfTwoLogins": {
+      "distinctSids": true,
+      "status": 200,
+      "abortedReason": "logout",
+      "installedRevoked": false,
+      "meInstalled": 200
+    },
+    "credentialRefused": {
+      "renew": {
+        "status": 503,
+        "error": "authority_unavailable",
+        "retryAfter": "2"
+      },
+      "me": {
+        "status": 503,
+        "error": "authority_unavailable",
+        "retryAfter": "2"
+      },
+      "login": {
+        "status": 503,
+        "error": "authority_unavailable",
+        "retryAfter": "2"
+      },
+      "logout": {
+        "status": 503,
+        "error": "authority_unavailable",
+        "retryAfter": "2"
+      },
+      "rotatedUnderFault": false,
+      "revokedByLogout": false,
+      "reason": null,
+      "renewAfter": 200,
+      "protectedRoute": {
+        "status": 503,
+        "error": "authority_unavailable",
+        "retryAfter": "2"
+      }
+    },
+    "minimumVersion": {
+      "renew": {
+        "status": 426,
+        "error": "upgrade_required",
+        "retryAfter": null
+      },
+      "me": {
+        "status": 404,
+        "error": "User not found",
+        "retryAfter": null
+      },
+      "login": {
+        "status": 426,
+        "error": "upgrade_required",
+        "retryAfter": null
+      },
+      "logout": {
+        "status": 200,
+        "error": null,
+        "retryAfter": null
+      },
+      "rotatedUnderFault": false,
+      "revokedByLogout": true,
+      "reason": "logout",
+      "renewAfter": 401,
+      "protectedRoute": {
+        "status": 426,
+        "error": "upgrade_required",
+        "retryAfter": null
+      }
+    },
+    "issuanceOff": {
+      "renew": {
+        "status": 401,
+        "error": "Unauthorized",
+        "retryAfter": null
+      },
+      "me": {
+        "status": 200,
+        "error": null,
+        "retryAfter": null
+      },
+      "login": {
+        "status": 426,
+        "error": "upgrade_required",
+        "retryAfter": null
+      },
+      "logout": {
+        "status": 200,
+        "error": null,
+        "retryAfter": null
+      },
+      "rotatedUnderFault": false,
+      "revokedByLogout": true,
+      "reason": "logout",
+      "renewAfter": 401,
+      "protectedRoute": {
+        "status": 200,
+        "error": null,
+        "retryAfter": null
+      }
+    },
+    "databaseDown": {
+      "renew": {
+        "status": 503,
+        "error": "session_backend_unavailable",
+        "retryAfter": "2"
+      },
+      "me": {
+        "status": 503,
+        "error": "session_backend_unavailable",
+        "retryAfter": "2"
+      },
+      "login": {
+        "status": 503,
+        "error": "authority_unavailable",
+        "retryAfter": "2"
+      },
+      "logout": {
+        "status": 503,
+        "error": "session_backend_unavailable",
+        "retryAfter": "2"
+      },
+      "rotatedUnderFault": false,
+      "revokedByLogout": false,
+      "reason": null,
+      "renewAfter": 200,
+      "protectedRoute": {
+        "status": 503,
+        "error": "session_backend_unavailable",
+        "retryAfter": "2"
+      }
+    },
+    "renewalOfExpiredToken": {
+      "me": {
+        "status": 401,
+        "error": "invalid_session",
+        "retryAfter": null
+      },
+      "renew": 200,
+      "rotated": true,
+      "priorInOverlap": 200,
+      "sameSuccessor": true,
+      "revoked": false
+    },
+    "renewalOfExpiredReplacedToken": {
+      "me": 401,
+      "before": false,
+      "late": {
+        "status": 401,
+        "error": "Unauthorized",
+        "retryAfter": null
+      },
+      "reason": "representation_reuse",
+      "heir": 401
+    },
+    "lifetimeInsideOverlap": {
+      "first": 3600,
+      "againIsLess": true
+    },
+    "logoutWithExpiredReplacedToken": {
+      "status": 200,
+      "reason": "logout",
+      "heir": 401
+    },
+    "logoutWithExpiredReplacedTokenLate": {
+      "status": 200,
+      "body": {
+        "ok": true,
+        "sessionPresented": true
+      },
+      "reason": "representation_reuse"
+    },
+    "logoutWithControlApiDown": {
+      "status": 500,
+      "code": "internal_error",
+      "retryAfter": null
+    }
+  }
+}
