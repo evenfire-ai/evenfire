@@ -6,7 +6,9 @@ import { pool, withTransaction } from '../src/db.js'
 import { upsertOAuthGrant } from '../src/oauth/store.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { redeemDesktopSignInCode } from '../src/services/auth/oidcDesktopSignInRedeem.js'
+import { acceptInvitationById } from '../src/services/directory/membership.js'
 import { slackChannelMediumAdapter } from '../src/services/externalChannelMediumAdapters.js'
+import { recordDecision } from '../src/services/userApprovalRequestService.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
@@ -202,6 +204,8 @@ describeRealPostgres('two changes about the same people at once', () => {
   type Scene = {
     /** Who is removed, and has one of everything. */
     person: MemberWithAccess
+    /** A team that the person has left, and is invited to again. */
+    left: string
     /** Who removes them: a member who administers their teams and the deployment. */
     remover: Administrator
     /** Somebody else who administers the deployment. */
@@ -226,6 +230,7 @@ describeRealPostgres('two changes about the same people at once', () => {
     const generation = await d.generationOf(person.id)
     return {
       person,
+      left: teams.left,
       remover,
       admin,
       remove: () =>
@@ -395,6 +400,54 @@ describeRealPostgres('two changes about the same people at once', () => {
             )
           ).toEqual([])
         }
+      })
+
+      const locked =
+        (table: string): Stop =>
+        (_text, previous) =>
+          new RegExp(`FROM ${table}\\b[\\s\\S]*FOR (NO KEY )?UPDATE`).test(previous)
+      const ACCEPTS = 'the person accepts an invitation'
+      const LEFT_TEAM = 'a team that the person has left is deleted'
+      type Other = { write: (s: Scene) => Promise<object>; stop: Stop; done: object; late: object }
+      const OTHERS: Record<string, Other> = {
+        [ACCEPTS]: {
+          write: ({ person }) => acceptInvitationById([], person.email, person.invitations.pending),
+          stop: locked('invitations'),
+          done: { data: { accepted: true } },
+          late: { error: 'user_retired' },
+        },
+        'the person decides about a request': {
+          write: ({ person }) =>
+            recordDecision(person.approvals.pending, 'deny', { userId: person.id }),
+          stop: locked('workflow_approval_requests'),
+          done: { ok: true },
+          late: { ok: false, error: 'not_pending' },
+        },
+        [LEFT_TEAM]: {
+          write: ({ admin, left }) => d.send(admin, 'delete', `/teams/${left}`),
+          stop: locked('team_members'),
+          done: { status: 200 },
+          late: { status: 200 },
+        },
+      }
+
+      it.each(Object.keys(OTHERS))('%s: no deadlock, in both orders', async name => {
+        const { write, stop, done, late } = OTHERS[name]!
+        const s = await scene(by)
+        const before = await race(() => write(s), s.remove, { stop })
+        expect(before.first).toMatchObject(done)
+        // The person has a new team then, which the team administrator does not control.
+        const mayNot = by === 'a team administrator' && name === ACCEPTS
+        expect(before.second).toEqual(
+          mayNot ? refusal(403, 'forbidden_uncontrolled_teams') : removedAnswer(s.person.id)
+        )
+        if (!mayNot) await expectNothingLeft(s.person)
+
+        const other = await scene(by)
+        const after = await race(other.remove, () => write(other), { meets: name !== LEFT_TEAM })
+        expect(after.first).toEqual(removedAnswer(other.person.id))
+        expect(after.second).toMatchObject(late)
+        await expectNothingLeft(other.person)
       })
 
       it('somebody stores something about the person and then changes them', async () => {
