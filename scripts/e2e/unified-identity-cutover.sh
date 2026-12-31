@@ -703,6 +703,7 @@ step_3() {
   not_covered 'a database outside of the cluster'
 }
 nothing_is_switched() { database_says legacy && command_left_nothing; }
+is_switched() { database_says canonical && command_left_nothing; }
 
 step_4() {
   if database_says canonical; then
@@ -745,7 +746,7 @@ step_5() {
   use_installation
   check 'the migration Job runs once more' change migrate-again run_new_migration
   check 'the workloads are known that are ready' ready_workloads_are_noted
-  check 'every pod is started again' change restart-pods restart_every_pod
+  check 'every pod is started again, but those of Kubernetes itself' change restart-pods restart_every_pod
   check 'every workload is ready again' wait_for 1200 workloads_are_ready_again
   check 'the database and the release floor still say unified accounts' installation_has canonical
   check 'the administrator and the member can sign in' wait_for 300 both_can_sign_in
@@ -863,7 +864,7 @@ step_7() {
     check 'all services run again' wait_for 300 services_run
     check 'both administrators and the member can sign in with the old accounts' everybody_can_sign_in
     check 'a Ctrl-C while the switch is written does not count, and one after it ends the command' stop_after_switch
-    check 'the installation is switched, and no pod is left' command_left_nothing
+    check 'the installation is switched, and no pod is left' is_switched
   fi
   check 'the database and the release floor say unified accounts' installation_has canonical
   check 'the same command finishes the switch' finish_switch
@@ -954,7 +955,7 @@ receipt_is_recorded() {
 step_9() {
   fresh_install
   check 'the installation is emptied: a new volume, and no release floor' change empty-installation empty_installation
-  check 'an install with unified accounts is interrupted while it migrates' interrupt_fresh_install
+  check 'an install with unified accounts is interrupted while the pod of its migration runs' interrupt_fresh_install
   check 'the same command completes it' change fresh-install "${FRESH[@]}"
   check 'the database has unified accounts, and waits for the first setup' setup_is_pending
   check 'the services start on it' change start-fresh start_after_restore

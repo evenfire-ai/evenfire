@@ -903,6 +903,7 @@ floor_says legacy
 floor_says canonical
 database_says legacy
 nothing_is_switched
+is_switched
 command_left_nothing
 services_are_noted
 restore_is_noted
