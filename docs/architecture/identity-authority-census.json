@@ -597,6 +597,7 @@
     {"path":"control-api/src/services/hostApprovalAudit.ts","symbol":"logHostApprovalChange","reads":["administrator session"],"writes":["log line"],"kind":"history","emailLookup":false,"step":null},
     {"path":"control-api/src/services/identity/accountBinding.ts","symbol":"findUserByBinding","reads":["users.email","users.is_administrator","users.admin_authority_generation","users.password_auth_generation","users.lifecycle_state"],"writes":[],"kind":"credential","emailLookup":true,"step":"7"},
     {"path":"control-api/src/services/identity/accountBinding.ts","symbol":"isBindingKeyTaken","reads":["users.email"],"writes":[],"kind":"credential","emailLookup":true,"step":"8"},
+    {"path":"control-api/src/services/identity/accountBinding.ts","symbol":"oldAccountsAreRecorded","reads":["release floor","identity_authority.mode"],"writes":[],"kind":"authority","emailLookup":false,"step":"12"},
     {"path":"control-api/src/services/identity/accountBinding.ts","symbol":"storedAddressOf","reads":["release floor","identity_authority.mode","users.email"],"writes":[],"kind":"credential","emailLookup":false,"step":"7"},
     {"path":"control-api/src/services/identity/accountBinding.ts","symbol":"storedAddressWithUnifiedAccounts","reads":["users.email"],"writes":[],"kind":"credential","emailLookup":false,"step":"19"},
     {"path":"control-api/src/services/identity/accountBinding.ts","symbol":"hasProviderAddress","reads":["identity_authority.mode","users.email"],"writes":[],"kind":"credential","emailLookup":true,"step":"7"},
