@@ -2100,18 +2100,20 @@ If you roll control-api back after the migration, the stored messages stay in
 the database, and the expired ones are deleted only when this release runs
 again.
 
-### Removing a member ends all of their access
+### Removing a member ends their grants and sessions
 
-From this release, removing a member ends everything they were given, in one
-transaction: team memberships, direct agent access, Context membership, workflow
-grants, file grants and shares, personal connector grants, approval requests
-addressed to them, Desktop sign-in codes, sessions, and the draft and pending
-member and password reset invitations to their address. This holds when an
-administrator or a team admin removes the member, and when a new administrator
-replaces the one who invited them. When an account is hard-deleted, the
-invitations that it accepted end with it: a member invitation, and the member
-access of an administrator invitation. An accepted invitation belongs only to
-the account that accepted it.
+From this release, removing a member ends the following in one transaction: team
+memberships, direct agent access, Context membership, workflow grants, file
+grants and shares, personal connector grants, approval requests addressed to
+them, Desktop sign-in codes, sessions, and the draft and pending member and
+password reset invitations to their address. This holds when an administrator or
+a team admin removes the member, and when a new administrator replaces the one
+who invited them. When an account is hard-deleted, the invitations that it
+accepted end with it: a member invitation, and the member access of an
+administrator invitation. An accepted invitation belongs only to the account
+that accepted it. The steps that an administrator does by hand after a removal
+are in
+[Manage users and teams](../how-to/manage-users-and-teams.md#after-you-delete-a-member).
 
 **Members removed before.** Their old rows stay, and the upgrade changes none of
 them. The rows give no access: every check refuses an account that is retired or

@@ -9,6 +9,7 @@ import {
   TableViewport,
   useTableSort,
 } from '@clerum/frontend-components'
+import { MEMBER_REMOVAL_ENDS } from '@constants/memberRemoval'
 import { CONTROL_ROUTES } from '@constants/routes'
 import {
   AdminPendingInvitationListItem,
@@ -1099,7 +1100,7 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
               Permanently delete{' '}
               <strong>{userToDelete.displayName || userToDelete.name || userToDelete.email}</strong>{' '}
               ({userToDelete.email}
-              ). All of their access ends at once.
+              ). This ends their {MEMBER_REMOVAL_ENDS}.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
