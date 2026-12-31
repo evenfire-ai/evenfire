@@ -497,8 +497,8 @@ There is no "deactivate" for members. The options are:
    A restart ends all scheduled tasks of the agent. The other people who had
    some create them again.
 
-   If the person had the remote desktop of an agent open, restart that agent
-   again one hour after you deleted the member.
+   If the person could use the remote desktop of an agent, restart that agent
+   again 90 minutes after you deleted the member.
 
 3. **Pending invitations.** Check **Pending invitations** on the Members tab and
    cancel those that you do not want to keep.
