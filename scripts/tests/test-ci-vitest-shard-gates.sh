@@ -631,11 +631,15 @@ end
 # every part, so a part added without being listed fails here instead of being ignored.
 SHELL_GATE_ID = "shell-syntax-gate".freeze
 SHELL_GATE_NAME = "Shell script syntax (bash -n)".freeze
-SHELL_PART_COUNT = 3
+SHELL_PART_COUNT = 4
 SHELL_PART_NAME = /\AShell script syntax \(part (\d+)\/(\d+)\)\z/
+# The parts that hold one long test and nothing else.
 SHELL_ALONE = {
-  "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh",
-  "Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR" => "TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh"
+  3 => {
+    "Test local Minikube T0/T1/T2 contract" => "bash scripts/tests/test-minikube-t2-contract.sh",
+    "Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR" => "TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh"
+  },
+  4 => { "Test the switch to unified accounts" => "bash scripts/tests/test-control-api-owner-switch.sh" }
 }.freeze
 
 group("shell syntax gate") do |errors|
@@ -672,9 +676,9 @@ group("shell syntax parts") do |errors|
     end
     tests = steps.drop(2).map { |s| s["name"] }
     errors << "#{id} has no steps after its setup" if tests.empty?
-    if k == SHELL_PART_COUNT
-      errors << "#{id} steps are #{tests}, want #{SHELL_ALONE.keys}" unless tests == SHELL_ALONE.keys
-      SHELL_ALONE.each { |name, run| errors << "#{id} '#{name}' runs #{named(steps, name).map { |s| s["run"] }}" unless named(steps, name).map { |s| s["run"] } == [run] }
+    if (alone = SHELL_ALONE[k])
+      errors << "#{id} steps are #{tests}, want #{alone.keys}" unless tests == alone.keys
+      alone.each { |name, run| errors << "#{id} '#{name}' runs #{named(steps, name).map { |s| s["run"] }}" unless named(steps, name).map { |s| s["run"] } == [run] }
     end
   end
   seen.each { |name, ids| errors << "step '#{name}' is in #{ids}, want exactly one part" unless ids.length == 1 }
@@ -1128,13 +1132,14 @@ mutation 'a real Postgres pin dropped' 'PINNED_SUITES is' control-api-migration-
 
 # Shell script syntax: the gate and its parts.
 mutation 'shell gate without if: always()' "if is nil, want '\${{ always() }}'" shell-syntax-gate $'    if: ${{ always() }}\n' ''
-mutation 'shell gate misses a part' 'needs is ["shell-syntax-part-1", "shell-syntax-part-2"]' shell-syntax-gate 'needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]' 'needs: [shell-syntax-part-1, shell-syntax-part-2]'
-mutation 'a fourth shell part the gate does not need' 'the part jobs are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n  shell-syntax-part-4:\n    name: Shell script syntax (part 4/4)\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n      - run: bash scripts/tests/test-new.sh\n'
-mutation 'the shell gate name on a part' "want exactly one job named 'Shell script syntax (bash -n)'" shell-syntax-part-1 'name: Shell script syntax (part 1/3)' 'name: Shell script syntax (bash -n)'
+mutation 'shell gate misses a part' 'needs is ["shell-syntax-part-1", "shell-syntax-part-2", "shell-syntax-part-3"]' shell-syntax-gate 'needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3, shell-syntax-part-4]' 'needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]'
+mutation 'a fifth shell part the gate does not need' 'the part jobs are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n  shell-syntax-part-5:\n    name: Shell script syntax (part 5/5)\n    runs-on: ubuntu-latest\n    timeout-minutes: 20\n    steps:\n      - run: bash scripts/tests/test-new.sh\n'
+mutation 'the shell gate name on a part' "want exactly one job named 'Shell script syntax (bash -n)'" shell-syntax-part-1 'name: Shell script syntax (part 1/4)' 'name: Shell script syntax (bash -n)'
 mutation 'continue-on-error on a shell part' 'shell-syntax-part-2 has continue-on-error' shell-syntax-part-2 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    continue-on-error: true\n'
 mutation 'an if on a shell part' 'shell-syntax-part-3 has an if:' shell-syntax-part-3 $'    timeout-minutes: 20\n' $'    timeout-minutes: 20\n    if: github.event_name == \'push\'\n'
 mutation 'a shell step skipped' 'has an if: false' shell-syntax-part-1 $'      - name: Run bash -n on all .sh files\n' $'      - name: Run bash -n on all .sh files\n        if: false\n'
 mutation 'another step beside the Minikube contract' 'shell-syntax-part-3 steps are' shell-syntax-part-3 $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n' $'        run: bash scripts/tests/test-minikube-t2-contract.sh\n\n      - name: Test the image manifest\n        run: bash scripts/tests/test-images-manifest.sh\n'
+mutation 'another step beside the switch to unified accounts' 'shell-syntax-part-4 steps are' shell-syntax-part-4 $'        run: bash scripts/tests/test-control-api-owner-switch.sh\n' $'        run: bash scripts/tests/test-control-api-owner-switch.sh\n\n      - name: Test something else\n        run: bash scripts/tests/test-images-manifest.sh\n'
 mutation 'the trailing-slash TMPDIR contract step dropped' "shell-syntax-part-3 'Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR' runs []" shell-syntax-part-3 $'      - name: Test local Minikube T0/T1/T2 contract with a trailing-slash TMPDIR\n        # macOS gives TMPDIR a trailing slash, so "${TMPDIR:-/tmp}/x" holds an\n        # interior "//"; run the contract suite in that shape too (#1942).\n        run: TMPDIR=/tmp/ bash scripts/tests/test-minikube-t2-contract.sh\n' ''
 mutation 'a shell part without full history' 'does not start with a full-history checkout' shell-syntax-part-2 'fetch-depth: 0' 'fetch-depth: 1'
 mutation 'shell gate step softened' 'a gate step has continue-on-error' shell-syntax-gate $'      - name: Every part succeeded\n' $'      - name: Every part succeeded\n        continue-on-error: true\n'

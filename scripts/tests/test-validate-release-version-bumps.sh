@@ -385,7 +385,7 @@ else
   fail "ci-public.yml: $depth"
 fi
 
-# Shell script syntax part 1/3 runs the script against the base of the event: the pull
+# Shell script syntax part 1/4 runs the script against the base of the event: the pull
 # request's base, the merge queue's base, or the commit before a push. A merge group has neither
 # of the other two, so without its base the script reads an empty --previous and skips.
 # shellcheck disable=SC2016 # Ruby source.

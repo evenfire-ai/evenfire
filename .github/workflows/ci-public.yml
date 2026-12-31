@@ -1575,17 +1575,19 @@ jobs:
   # that would break `make minikube-*` at runtime. The named script tests assert
   # generated-manifest and gate-orchestration contracts.
   #
-  # The steps run in three jobs, split by measured step time: part 3 holds the
-  # Minikube T0/T1/T2 contract alone (about 6 minutes), parts 1 and 2 the other
-  # steps in their original order (about 4 minutes each). The rehearsal of the
-  # identity migration takes several minutes and is at the end of part 2, the
-  # shorter one of the two. Each part repeats the full-history checkout and
-  # setup-node. `shell-syntax-gate` alone carries the check name `Shell script
+  # The steps run in four jobs, split by measured step time: part 3 holds the
+  # Minikube T0/T1/T2 contract alone (about 6 minutes), part 4 the switch to
+  # unified accounts alone (7 to 18 minutes in a local container, by its load,
+  # and not measured on a runner yet), parts 1 and 2 the other steps in their
+  # original order (about 4 minutes each at the time of that split). The
+  # rehearsal of the identity migration takes several minutes and is at the end
+  # of part 2, the shorter one of the two. Each part repeats the full-history
+  # checkout and setup-node. `shell-syntax-gate` alone carries the check name `Shell script
   # syntax (bash -n)`. It runs with `if: always()`, because GitHub counts a
   # skipped required check as passing, and fails unless every part succeeded. A
   # new part must be added to the gate's `needs`.
   shell-syntax-part-1:
-    name: Shell script syntax (part 1/3)
+    name: Shell script syntax (part 1/4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1762,9 +1764,6 @@ jobs:
       - name: Test the commands that need the login of the database owner
         run: bash scripts/tests/test-control-api-owner-command.sh
 
-      - name: Test the switch to unified accounts
-        run: bash scripts/tests/test-control-api-owner-switch.sh
-
       - name: Test stopping for a restore and starting again
         run: bash scripts/tests/test-control-api-owner-restore.sh
 
@@ -1825,7 +1824,7 @@ jobs:
         run: bash scripts/tests/test-ghcr-render-guard.sh
 
   shell-syntax-part-2:
-    name: Shell script syntax (part 2/3)
+    name: Shell script syntax (part 2/4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1973,7 +1972,7 @@ jobs:
         run: bash scripts/tests/test-identity-migration-rehearsal.sh
 
   shell-syntax-part-3:
-    name: Shell script syntax (part 3/3)
+    name: Shell script syntax (part 3/4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1998,9 +1997,25 @@ jobs:
       - name: Test the rehearsal of the switch to unified accounts
         run: bash scripts/tests/test-unified-identity-cutover.sh
 
+  shell-syntax-part-4:
+    name: Shell script syntax (part 4/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Test the switch to unified accounts
+        run: bash scripts/tests/test-control-api-owner-switch.sh
+
   shell-syntax-gate:
     name: Shell script syntax (bash -n)
-    needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3]
+    needs: [shell-syntax-part-1, shell-syntax-part-2, shell-syntax-part-3, shell-syntax-part-4]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
