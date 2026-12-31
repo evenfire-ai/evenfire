@@ -8,6 +8,7 @@ import {
 } from '../src/oauth/callback.js'
 import { deriveOAuthEncryptionKey } from '../src/oauth/encryption.js'
 import { signOAuthState } from '../src/oauth/state.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 
 /**
  * T5 (E-19.2): a PUBLIC OAuth client (no clientSecretRef) exchanges the auth code
@@ -70,6 +71,7 @@ it('public client: exchanges without reading or sending a client_secret', async 
 
   const deps: CallbackDeps = {
     db: db as unknown as CallbackDeps['db'],
+    runInTransaction: transactionOfActiveAccount(db),
     recipeReader,
     secretReader,
     fetchFn: fetchFn as unknown as typeof fetch,
@@ -141,6 +143,7 @@ describe('confidential client (control) still reads + sends client_secret', () =
     })
     const deps: CallbackDeps = {
       db: db as unknown as CallbackDeps['db'],
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader,
       secretReader,
       fetchFn: fetchFn as unknown as typeof fetch,

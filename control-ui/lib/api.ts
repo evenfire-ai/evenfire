@@ -5,6 +5,11 @@ import {
   METADATA_READ_CACHE_MAX_ENTRIES,
   METADATA_READ_TTL_MS,
 } from '@constants/readRequests'
+import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
+import {
+  COMPLETE_ADMIN_INVITATION_TIMEOUT_MS,
+  PUBLIC_TOKEN_TIMEOUT_MS,
+} from '@constants/requestTimeouts'
 import type {
   ApiRequestError,
   ApiRequestOptions,
@@ -237,9 +242,9 @@ export function formatApiError(res: Response, text: string): Error {
         ? 'That email is already registered.'
         : detail === 'invalid_invitation'
           ? 'This admin invitation is invalid or expired.'
-          : detail === 'member password must be between 8 and 256 characters'
+          : parsedBody?.code === 'invalid_member_password'
             ? 'Desktop App password must be between 8 and 256 characters.'
-            : detail === 'password must be between 8 and 256 characters'
+            : parsedBody?.code === 'invalid_password'
               ? 'Password must be between 8 and 256 characters.'
               : detail === 'precondition_failed'
                 ? 'This item changed since it was loaded. Reload the page, review the latest state, and try again.'
@@ -271,6 +276,9 @@ export function formatApiError(res: Response, text: string): Error {
       : throttleSeconds !== undefined
         ? `Too many requests. Try again in ${throttleSeconds} seconds.`
         : 'Too many requests. Try again later.'
+  } else if (errorCode === 'removal_busy') {
+    // control-api sends a sentence for the person; the status adds nothing to it.
+    throttleDetail = friendlyDetail
   } else {
     throttleDetail = `${res.status} ${res.statusText} - ${friendlyDetail}`
   }
@@ -359,9 +367,13 @@ function subscribeMetadataRead(shared: SharedMetadataRead, signal?: AbortSignal)
     })
 }
 
-async function apiPublicPost<T>(path: string, body: unknown): Promise<T> {
+async function apiPublicPost<T>(
+  path: string,
+  body: unknown,
+  timeoutMs: number = PUBLIC_TOKEN_TIMEOUT_MS
+): Promise<T> {
   const controller = new AbortController()
-  const timeoutId = window.setTimeout(() => controller.abort(), 15000)
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs)
   try {
     const res = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
@@ -415,7 +427,7 @@ async function fetchWithTimeout(
   } catch (error) {
     if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) {
       if (init.signal?.aborted) throw error
-      throw new Error(REQUEST_TIMED_OUT_MESSAGE)
+      throw Object.assign(new Error(REQUEST_TIMED_OUT_MESSAGE), { code: REQUEST_TIMED_OUT_CODE })
     }
     throw error
   } finally {
@@ -1139,7 +1151,11 @@ export async function completeControlAdminInvitation(payload: {
   useSameMemberPassword?: boolean
   memberPassword?: string
 }): Promise<{ completed: true; desktopAccessCompleted?: boolean; login: { username: string } }> {
-  return apiPublicPost('/api/v1/admin/auth/control-admin-invitations/complete', payload)
+  return apiPublicPost(
+    '/api/v1/admin/auth/control-admin-invitations/complete',
+    payload,
+    COMPLETE_ADMIN_INVITATION_TIMEOUT_MS
+  )
 }
 
 export async function validateControlAdminEmailConfirmation(token: string): Promise<{
@@ -1251,6 +1267,11 @@ export type ContextSharedFileSystemRef = {
   name: string
   mountPath: string
 }
+export type ContextGfsMount = {
+  drive: string
+  target: string
+  scopes: string[]
+}
 export type ContextSharedFileSystemStatus = {
   name: string
   mountPath: string
@@ -1266,6 +1287,7 @@ export type ContextSpec = {
   description?: string
   mcpServers: string[]
   sharedFileSystems?: ContextSharedFileSystemRef[]
+  gfs?: { mounts?: ContextGfsMount[] }
 }
 export type ContextResource = {
   metadata?: Metadata
@@ -3907,6 +3929,75 @@ export type RegistryEntry = {
   downloads: number
   installs: number
   created_at: string
+  /**
+   * control-api's verdict on a remote-OAuth entry (`mcp_server_meta.oauth.source:
+   * 'remote'`); absent on every other entry. The UI never re-validates the block:
+   * `valid` decides whether the entry is installable.
+   */
+  remoteOAuth?: RegistryRemoteOAuthResolution
+  /**
+   * Scope that published a remote-OAuth entry not proven to come from the catalog
+   * curator (`@acme`), or null when the name has no parseable scope. Absent on
+   * curator entries, whose presentation metadata is the only one control-api keeps.
+   */
+  publisher?: string | null
+}
+
+export type RegistryRemoteOAuthGrantScope = 'user' | 'context'
+export type RegistryRemoteOAuthRegistration = 'cimd' | 'dcr' | 'pre-registered'
+export type RegistryRemoteOAuthVerificationStatus = 'verified' | 'untested' | 'known-issue'
+
+export type RegistryRemoteOAuthVerification = {
+  status: RegistryRemoteOAuthVerificationStatus
+  checkedAt?: string
+  note?: string
+}
+
+/**
+ * `mcp_server_meta.oauth` of a remote-OAuth entry as control-api serves it: rebuilt
+ * from the validated fields only. `verification`, `setupGuide` and
+ * `providerConsoleUrl` are present only on a valid curator entry; an invalid entry
+ * carries `{ source: 'remote' }` alone.
+ */
+export type RegistryRemoteOAuthBlock = {
+  source: 'remote'
+  allowedGrantScopes: RegistryRemoteOAuthGrantScope[]
+  scopes?: string[]
+  authorizationServerHint?: string
+  expectedRegistration: RegistryRemoteOAuthRegistration
+  providerConsoleUrl?: string
+  setupGuide?: string
+  verification?: RegistryRemoteOAuthVerification
+}
+
+export type RegistryRemoteOAuthResolution = { valid: true } | { valid: false; reason: string }
+
+/** What occupies one install slot (entry × grant scope) of a remote-OAuth entry. */
+export type RegistryRemoteOAuthSlotState =
+  | {
+      kind: 'instance'
+      serverName: string
+      version: string
+      /** False when the CR carries the catalog id under a name other than the slot's. */
+      canonical: boolean
+      /** Being deleted: the slot frees up only once the CR is gone. */
+      terminating: boolean
+    }
+  /** The slot's canonical name is taken by a resource not installed into this slot. */
+  | { kind: 'foreign'; serverName: string }
+
+export type RegistryRemoteOAuthEntrySlots = Partial<
+  Record<RegistryRemoteOAuthGrantScope, RegistryRemoteOAuthSlotState>
+>
+
+/** Keyed by catalog entry name; read it with `getRemoteOAuthSlots`, never by indexing. */
+export type RegistryRemoteOAuthSlots = Record<string, RegistryRemoteOAuthEntrySlots>
+
+/** A remote-OAuth connector installed by URL, outside the Marketplace. */
+export type RegistryManualRemoteOAuthServer = {
+  serverName: string
+  baseUrl: string
+  grantScope: RegistryRemoteOAuthGrantScope
 }
 
 export type CredentialKey = {
@@ -3950,6 +4041,9 @@ export type RegistryInstalledState = {
   serverNames: string[]
   recipeKeys: string[]
   hookKeys?: string[]
+  /** Optional: a control-api older than the Marketplace remote-OAuth lane omits it. */
+  remoteOAuthSlots?: RegistryRemoteOAuthSlots
+  manualRemoteOAuth?: RegistryManualRemoteOAuthServer[]
 }
 export type RegistryCatalogResponse = RegistryEntryListResponse & {
   categories: string[]

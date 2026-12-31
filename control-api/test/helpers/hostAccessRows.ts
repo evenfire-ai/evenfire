@@ -27,18 +27,57 @@ async function writePeople(db: DbClient, state: People): Promise<void> {
   }
 }
 
-// By the production writer, after the grants: retiring decides what it keeps of them.
+const GRANTS_OF_A_USER = ['user_agents', 'user_contexts', 'user_workflow_triggers'] as const
+
+/**
+ * Retires `userId` and leaves their memberships and grants, as releases before a removal ended
+ * them did. An upgrade does not change those rows, so only the state of the account refuses them:
+ * after a retirement of today there is nothing left to refuse. `db` must be in a transaction.
+ */
+export async function retireAsEarlierRelease(
+  db: DbClient,
+  userId: string,
+  operator: string
+): Promise<void> {
+  const teams = await db.query(
+    `SELECT team_id::text AS id FROM team_members WHERE user_id = $1 AND status = 'active'`,
+    [userId]
+  )
+  const grants = new Map<string, unknown[]>()
+  for (const table of GRANTS_OF_A_USER) {
+    const { rows } = await db.query(
+      `SELECT to_jsonb(granted) AS row FROM ${table} granted WHERE user_id = $1`,
+      [userId]
+    )
+    grants.set(
+      table,
+      rows.map(({ row }: { row: unknown }) => row)
+    )
+  }
+  await retireDesktopUserInTransaction(db, {
+    actor: { kind: 'control_admin', controlAdminId: operator },
+    userId,
+    reason: 'access real-pg',
+    idempotencyKey: `retire-${userId}`,
+    requestId: null,
+    retainWithoutLinkHistory: true,
+  })
+  await db.query(
+    `UPDATE team_members SET status = 'active' WHERE user_id = $1 AND team_id = ANY($2::uuid[])`,
+    [userId, teams.rows.map(({ id }: { id: string }) => id)]
+  )
+  for (const [table, rows] of grants) {
+    await db.query(
+      `INSERT INTO ${table} SELECT * FROM jsonb_populate_recordset(NULL::${table}, $1::jsonb)`,
+      [JSON.stringify(rows)]
+    )
+  }
+}
+
 async function retireUsers(db: DbClient, state: People, operator?: string): Promise<void> {
   for (const user of state.users.filter(u => u.lifecycle === 'retired')) {
     if (!operator) throw new Error('retiring a user needs an operator')
-    await retireDesktopUserInTransaction(db, {
-      actor: { kind: 'control_admin', controlAdminId: operator },
-      userId: user.id,
-      reason: 'access real-pg',
-      idempotencyKey: `retire-${user.id}`,
-      requestId: null,
-      retainWithoutLinkHistory: true,
-    })
+    await retireAsEarlierRelease(db, user.id, operator)
   }
 }
 

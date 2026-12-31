@@ -668,12 +668,12 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
   // Users before invitations: a replay waits on the user row without holding
   // the accepted invitation that a user delete (ON DELETE SET NULL) or a first
   // password setup (accepted_user_id backfill) writes after locking the user.
-  // After the delete commits, the replay's locked email read finds no row, so
-  // ensureInvitationUser creates a new user with the same email and the replay
-  // backfills accepted_user_id with it: the same result as a delete followed by
-  // a replay, now reached concurrently as well.
+  // After the delete commits, the replay's locked email read finds no row. The
+  // invitation belongs to the deleted account, so the replay is refused and
+  // creates no user: the same result as a delete followed by a replay, now
+  // reached concurrently as well.
   it(
-    'a replayed acceptance waiting on a user delete recreates the user and backfills the invitation without deadlock',
+    'a replayed acceptance waiting on a user delete is refused and creates no user, without deadlock',
     async () => {
       const user = await seedUser('replay-delete')
       const { flowToken, invitationId } = await seedAcceptedInvitation(user, 'replay-delete')
@@ -692,25 +692,18 @@ describeRealPostgres('session user-row lock mode on real PostgreSQL', () => {
 
         const settled = await acceptance
         if (!('value' in settled)) throw settled.error
-        expect(settled.value.status, JSON.stringify(settled.value.body)).toBe(200)
-        expect(settled.value.body).toMatchObject({
-          accepted: true,
-          userId: expect.any(String),
-          replay: true,
-        })
-        expect(settled.value.body).not.toHaveProperty('token')
-        const newUserId = (settled.value.body as { userId: string }).userId
-        expect(newUserId).not.toBe(user.userId)
-        const state = await databasePool.query<{ accepted_user_id: string | null }>(
-          `SELECT accepted_user_id FROM invitations WHERE id = $1`,
-          [invitationId]
-        )
-        expect(state.rows).toEqual([{ accepted_user_id: newUserId }])
+        expect(settled.value.status, JSON.stringify(settled.value.body)).toBe(400)
+        expect(settled.value.body).toEqual({ error: 'not_pending' })
+        const state = await databasePool.query<{
+          status: string
+          accepted_user_id: string | null
+        }>(`SELECT status, accepted_user_id FROM invitations WHERE id = $1`, [invitationId])
+        expect(state.rows).toEqual([{ status: 'accepted', accepted_user_id: null }])
         const users = await databasePool.query<{ id: string }>(
           `SELECT id::text AS id FROM users WHERE email = $1`,
           [user.email]
         )
-        expect(users.rows).toEqual([{ id: newUserId }])
+        expect(users.rows).toEqual([])
       } finally {
         await settle([gate], pending)
       }

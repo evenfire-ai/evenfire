@@ -1,6 +1,6 @@
 import { type NextFunction, type Request, type Response, Router } from 'express'
 import { config } from '../../config.js'
-import { pool } from '../../db.js'
+import { pool, withTransaction } from '../../db.js'
 import { K8sGateway } from '../../k8s.js'
 import {
   type CallbackDeps,
@@ -72,6 +72,7 @@ export function buildOAuthCallbackDeps(gateway: K8sGateway): CallbackDeps {
 
   return {
     db: { query: (text, values) => pool.query(text, values) },
+    runInTransaction: work => withTransaction(work),
     recipeReader,
     secretReader,
     mcpSecretReader: mcpServerSecretReader(secretReader),

@@ -3,6 +3,7 @@ import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
+import { revokeAllUserSessions } from '../auth/userSessionService.js'
 import { lockExternalChannelIdentityKeys } from '../externalChannelIdentityKeyLock.js'
 import { disableExternalChannelIdentityKey } from '../externalChannelIdentityService.js'
 import {
@@ -15,6 +16,15 @@ import {
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
+import { acceptedInvitationOfAccountSql } from './invitationStore.js'
+import {
+  endAcceptedInvitationsInTransaction,
+  endInvitationsToFormerAddressInTransaction,
+  endMemberGrantsInTransaction,
+  endMemberRequestsInTransaction,
+  lockMemberAccessWriters,
+} from './memberAccessEnd.js'
+import { removalError, removalLocks } from './memberRemovalBusy.js'
 import {
   type NewUserChannelGrantsGateway,
   grantOpenChannelAgentsToNewUser,
@@ -221,11 +231,7 @@ const ADMIN_USER_SELECT = `SELECT u.id,
             EXISTS (
               SELECT 1
                 FROM invitations i
-               WHERE i.status = 'accepted'
-                 AND (
-                   i.accepted_user_id = u.id
-                   OR LOWER(i.email) = LOWER(u.email)
-                 )
+               WHERE ${acceptedInvitationOfAccountSql('i', 'u')}
                  AND u.password_hash IS NULL
                  -- Password setup resend refuses an OIDC-linked account, so it is never offered.
                  AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
@@ -286,8 +292,7 @@ export async function createAdminUser(input: {
 /**
  * The Control UI user list. By default it lists active users only: that is
  * for the Users page roster (the host detail bundle uses the default too),
- * because a retired user keeps its team_members rows, so listing it would
- * show a removed member with their teams. `includeRetired` is for `GET /admin/users` without
+ * which shows the people who have access. `includeRetired` is for `GET /admin/users` without
  * `active=true`, whose callers resolve stored user ids to names, and for the invitation guard: a
  * retired row still holds its address, and an invitation to it could never be
  * accepted. Each item carries its `lifecycleState`, so the guard can tell a
@@ -348,6 +353,10 @@ export async function getAdminUserContext(userId: string) {
   }
 }
 
+/**
+ * Saves the address, the name and the channels of a member. A new address
+ * revokes the open invitations to the former one.
+ */
 export async function updateAdminUserContext(
   userId: string,
   email: string,
@@ -364,18 +373,22 @@ export async function updateAdminUserContext(
   const nextName = hasName ? normalizedName || null : null
 
   return withTransaction(async db => {
-    const userResult = await db.query(
+    const before = await db.query(`SELECT email FROM users WHERE id = $1 FOR UPDATE`, [userId])
+    const formerEmail = (before.rows[0] as { email: string } | undefined)?.email
+    if (formerEmail === undefined) return null
+
+    await db.query(
       `UPDATE users
           SET email = $2,
               email_set_at = CASE WHEN email IS DISTINCT FROM $2 THEN now() ELSE email_set_at END,
               name = CASE WHEN $3 THEN $4 ELSE name END,
               updated_at = NOW()
-        WHERE id = $1
-    RETURNING id`,
+        WHERE id = $1`,
       [userId, normalizedEmail, hasName, nextName]
     )
-    if ((userResult.rowCount ?? 0) === 0) {
-      return null
+    const formerAddress = formerEmail.trim().toLowerCase()
+    if (formerAddress !== normalizedEmail) {
+      await endInvitationsToFormerAddressInTransaction(db, formerAddress)
     }
 
     await db.query(
@@ -504,7 +517,8 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
 }
 
 /**
- * Retire a Desktop user under one caller-owned transaction.
+ * Retire a Desktop user under one caller-owned transaction, and end all of the
+ * member's access with it (memberAccessEnd.ts, which also names the lock order).
  *
  * A user with operator-link or OIDC-link history is retained as a lifecycle
  * tombstone, and so is every user removed while OIDC member sign-in is on.
@@ -512,6 +526,7 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
  * its durable operation row makes retries safe even after the user row is
  * gone. Every non-terminal failure throws so the transaction rolls back the
  * pending operation, governed events, link state, and user mutation together.
+ * One that cannot get its locks ends with a MemberRemovalBusyError.
  */
 export async function retireDesktopUser(
   actorInput: DesktopUserRetirementActor,
@@ -545,7 +560,8 @@ export async function retireDesktopUser(
     actor.kind === 'control_admin' ? 'actor_control_admin_id' : 'actor_desktop_user_id'
 
   const run = async (db: DbClient): Promise<RetireDesktopUserResult> => {
-    const claim = await db.query(
+    const locks = removalLocks(db)
+    const claim = await locks.query(
       `INSERT INTO desktop_user_retirement_operations(
          operation,
          actor_type,
@@ -583,7 +599,7 @@ export async function retireDesktopUser(
     )
 
     if ((claim.rowCount ?? 0) === 0) {
-      const existing = await db.query(
+      const existing = await locks.query(
         `SELECT id::text AS id,
                 request_fingerprint,
                 status,
@@ -621,7 +637,8 @@ export async function retireDesktopUser(
       )
     }
 
-    const userResult = await db.query(
+    await lockMemberAccessWriters(locks, targetUserId)
+    const userResult = await locks.query(
       `SELECT id::text AS id, lifecycle_state, lifecycle_version
          FROM users
         WHERE id = $1::uuid
@@ -641,7 +658,7 @@ export async function retireDesktopUser(
       )
     }
     const lifecycleVersion = requireLifecycleVersion(user.lifecycle_version)
-    await options.authorize?.(db)
+    await options.authorize?.(locks)
 
     const history = await db.query(
       `SELECT EXISTS(
@@ -664,9 +681,13 @@ export async function retireDesktopUser(
     // RESTRICT): the member is retained as a retired row, never purged.
     const hasLinkHistory = hasOperatorLinkHistory || historyRow?.has_oidc_link === true
 
+    await disableWorkflowApprovalMedium(locks, targetUserId)
+    await endMemberRequestsInTransaction(locks, targetUserId)
+
     if (!hasLinkHistory && options.retainWithoutLinkHistory !== true && !memberSignInConfigured()) {
-      await disableWorkflowApprovalMedium(db, targetUserId)
-      const deleted = await db.query(
+      await endAcceptedInvitationsInTransaction(locks, targetUserId)
+      await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
+      const deleted = await locks.query(
         `DELETE FROM users
           WHERE id = $1::uuid
             AND lifecycle_state = 'active'
@@ -730,9 +751,9 @@ export async function retireDesktopUser(
       )
     }
 
-    await disableWorkflowApprovalMedium(db, targetUserId)
+    await endMemberGrantsInTransaction(db, { userId: targetUserId, actor, requestId })
 
-    const transitioned = await db.query(
+    const transitioned = await locks.query(
       `UPDATE users
           SET lifecycle_state = 'retired',
               retired_at = NOW(),
@@ -768,6 +789,15 @@ export async function retireDesktopUser(
     const nextLifecycleVersion = requireLifecycleVersion(
       (transitioned.rows[0] as { lifecycle_version?: unknown } | undefined)?.lifecycle_version
     )
+    // With the version of the update above: the revocation checks it and does
+    // not advance the lifecycle a second time.
+    await revokeAllUserSessions(
+      targetUserId,
+      'member_removed',
+      locks,
+      undefined,
+      nextLifecycleVersion
+    )
     const completed = await db.query(
       `UPDATE desktop_user_retirement_operations
           SET status = 'completed',
@@ -793,7 +823,11 @@ export async function retireDesktopUser(
       replayed: false,
     }
   }
-  return options.db ? run(options.db) : withTransaction(run)
+  try {
+    return await (options.db ? run(options.db) : withTransaction(run))
+  } catch (error) {
+    throw removalError(error)
+  }
 }
 
 export type RetireDesktopUserInTransactionInput = {

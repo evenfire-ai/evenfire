@@ -12,7 +12,7 @@ import {
   createSilentPasswordResetInvitation,
   requestProfilePasswordReset,
 } from '../src/services/directory/passwordResetInvitations.js'
-import { retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
@@ -162,6 +162,31 @@ realPg('password reset issuance ownership on PostgreSQL 16', () => {
       resent.expires_at.toISOString(),
       { purpose: 'member_invitation', teamNames: [] }
     )
+  })
+
+  it('sends the password setup to the address that the account has now', async () => {
+    const user = await principal()
+    const formerAddress = user.email
+    await local.query(
+      `INSERT INTO invitations
+         (email, invitee_name, role, status, purpose, accepted_at, accepted_user_id, expires_at)
+       VALUES ($1, 'Captured display name', 'member', 'accepted', 'member_invitation', NOW(), $2,
+               NOW() + INTERVAL '1 day')`,
+      [formerAddress, user.id]
+    )
+    const address = `${randomBytes(8).toString('hex')}@example.invalid`
+    await updateAdminUserContext(user.id, address, undefined, [])
+
+    expect(await createPasswordSetupInvitationForUser(user.id)).toMatchObject({
+      sent: true,
+      email: address,
+    })
+
+    expect(await rows(address)).toEqual([
+      expect.objectContaining({ status: 'pending', invitee_name: 'Captured display name' }),
+    ])
+    expect(await rows(formerAddress)).toEqual([expect.objectContaining({ status: 'accepted' })])
+    expect(sender.mock.calls.map(call => call[0])).toEqual([address])
   })
 
   it('uses the same real lock/insert in silent mode without dispatch', async () => {

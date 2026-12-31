@@ -282,17 +282,22 @@ describeRealPostgres('V2 user session scenarios', () => {
     expect(w.claimsOf(again.body.token).jti).toBe(after!.current_jti)
   })
 
-  it('may renew for a user retired while it waited for the row, with a token no route accepts', async () => {
+  it('retires a user after the renewal that already waits for the row, whose token no route accepts', async () => {
     const s = await session()
     const hold = await w.holdRows(s.u.userId)
     let over = false
     const q = w.send('renew', s.a)
     void q.reply.finally(() => (over = true))
     expect(await w.parked(q.flow, () => over)).toBe('lock')
-    await w.retire(s.u.userId, true)
+    const flow = w.newFlow()
+    let done = false
+    const retirement = w.run(flow, () => w.retire(s.u.userId, true)).finally(() => (done = true))
+    expect(await w.parked(flow, () => done)).toBe('lock')
     await hold.release()
     const r = await q.reply
     expect(r.status).toBe(200)
+    await retirement
+    expect(await reason(s.u, s.sid)).toBe('member_removed')
     for (const route of ['use', 'renew', 'logout'] as const) {
       expect((await ask(route, r.body.token)).status, route).toBe(401)
     }

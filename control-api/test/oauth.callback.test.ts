@@ -11,6 +11,7 @@ import {
 } from '../src/oauth/callback.js'
 import { deriveOAuthEncryptionKey } from '../src/oauth/encryption.js'
 import { signOAuthState } from '../src/oauth/state.js'
+import { transactionOfActiveAccount } from './helpers/personalGrantConsent.js'
 
 const STATE_SECRET = 'test-state-hmac-secret-32-bytes-padding'
 const ENCRYPTION_KEY = deriveOAuthEncryptionKey(
@@ -114,6 +115,7 @@ function buildDeps(opts: {
   return {
     deps: {
       db: db as unknown as CallbackDeps['db'],
+      runInTransaction: transactionOfActiveAccount(db),
       recipeReader,
       secretReader,
       fetchFn: fetchFn as unknown as typeof fetch,

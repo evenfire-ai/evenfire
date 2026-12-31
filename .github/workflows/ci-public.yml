@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # The merge commit and its parents: the version step below reads HEAD^1.
+          # The merge commit and its parents: the version and style-rules steps below read HEAD^1.
           fetch-depth: 2
       - name: No superpowers docs may be tracked
         # docs/superpowers/ holds per-developer working artifacts (brainstorm
@@ -109,6 +109,24 @@ jobs:
       # blocks the merge.
       - name: Test the push failure notification
         run: bash scripts/tests/test-notify-push-failure.sh
+      # Also here because the ruleset requires this job: this test pins the retry script that
+      # every step installing from the runner's Ubuntu mirror runs through, so a step that drops
+      # it, or a new install step without it, blocks the merge.
+      - name: Test the package install retry
+        run: bash scripts/tests/test-retry-package-install.sh
+      # The next three are also here because the ruleset requires this job. Their own tests pin
+      # them. They run on the runner's own Node when the pull request is not into dev. The root
+      # postinstall only sets up git hooks.
+      - name: Install the root dependencies
+        run: npm ci --ignore-scripts
+      - name: Test the style rules
+        run: node scripts/tests/run-node-test-files.mjs scripts/style-rules/*.test.mjs
+      # Fails on an error of any rule, or on a decision by error text that the change adds to
+      # HEAD^1, the base it merges into. Not into main: everything dev has accumulated would
+      # count as new there, and it already passed this step on its way into dev.
+      - name: Check the style rules against the merge base
+        if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.base_ref != 'main' && github.base_ref != 'master')
+        run: node scripts/style-rules/run-all.mjs --base HEAD^1 --format github
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one
@@ -155,7 +173,7 @@ jobs:
       # node-gyp requires libsecret development metadata on Linux.
       - name: Install Desktop native build prerequisite
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libsecret-1-dev
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" bash -c 'sudo apt-get update && sudo apt-get install --yes libsecret-1-dev'
 
       - name: Install dependencies
         working-directory: desktop-app
@@ -198,7 +216,7 @@ jobs:
 
       - name: Install Playwright Chromium
         working-directory: desktop-app
-        run: npx playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" npx playwright install --with-deps chromium
 
       - name: Test subscription login privacy
         if: matrix.shard == 1
@@ -321,6 +339,41 @@ jobs:
 
       # The mcp-host images ship these faces, and the tests that set Arabic,
       # Hebrew and Han text in a PDF fail in CI instead of skipping without them.
+      # The packages come from the Actions cache when it holds them, and from the
+      # apt mirror otherwise. A cache entry belongs to the ref that saved it. Runs
+      # read their own ref's entries and main's, and a pull request also reads
+      # its base branch's (nothing saves on dev). So main's entry serves every
+      # pull request and merge queue run. A pull request saves an entry for its
+      # own later runs. A merge queue run saves none, because its ref is used
+      # once. The key names the runner's Ubuntu release, its architecture and the
+      # package list, but not the image version. An image update does not change
+      # these archive packages, and the image changes about weekly while main gets
+      # pushes less often, so a key with the image version would leave main's
+      # entry unused.
+      - name: Name the mcp-host font cache
+        id: font-cache-key
+        run: |
+          set -euo pipefail
+          test -n "$ImageOS"
+          packages="fonts-dejavu-core fonts-noto-core fonts-noto-cjk"
+          echo "key=mcp-host-fonts-v1-$ImageOS-$RUNNER_ARCH-${packages// /+}" >>"$GITHUB_OUTPUT"
+
+      - name: Restore the mcp-host font packages
+        id: font-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        env:
+          # A stalled cache download ends after 1 minute instead of 10 and counts
+          # as a miss, so the install step downloads from the mirror instead.
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
+        with:
+          path: ${{ runner.temp }}/mcp-host-fonts
+          key: ${{ steps.font-cache-key.outputs.key }}
+
+      # On a cache hit, dpkg installs the cached .deb files without the mirror,
+      # and dpkg must then report each package installed. A cached install that
+      # fails warns and falls back to the download, so the fonts are never
+      # skipped. On a miss, the step downloads the packages and keeps the
+      # downloaded files for the save step.
       # A mirror connection can trickle (fonts-noto-cjk is 61 MB; three shards
       # fetched it at under 80 kB/s and hit the 20-minute job limit). apt
       # neither times out nor retries a slow transfer, so each download attempt
@@ -329,9 +382,27 @@ jobs:
       # All three fonts come from Ubuntu. A third-party feed on the runner can fail
       # during apt-get update even when the Ubuntu archives are healthy.
       - name: Install the mcp-host image fonts
+        id: fonts
         timeout-minutes: 10
+        env:
+          FONT_CACHE_HIT: ${{ steps.font-cache.outputs.cache-hit }}
+          FONT_DEBS: ${{ runner.temp }}/mcp-host-fonts
         run: |
           set -euo pipefail
+          # Succeeds when dpkg reports every font package installed.
+          fonts_installed() {
+            local pkg
+            for pkg in fonts-dejavu-core fonts-noto-core fonts-noto-cjk; do
+              [ "$(dpkg-query -W -f='${Status}' "$pkg")" = "install ok installed" ] || { echo "$pkg is not installed."; return 1; }
+            done
+          }
+          if [ "$FONT_CACHE_HIT" = true ]; then
+            if sudo dpkg -i "$FONT_DEBS"/*.deb && fonts_installed; then
+              echo "Installed the fonts from the Actions cache, without the apt mirror."
+              exit 0
+            fi
+            echo "::warning::The cached font packages did not install. Downloading them from the apt mirror instead."
+          fi
           ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
           if [ ! -s "$ubuntu_sources" ]; then
             echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
@@ -339,6 +410,8 @@ jobs:
           fi
           apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
           sudo apt-get update "${apt_sources[@]}" --error-on=any --no-list-cleanup
+          # Empty apt's archive directory, so that it holds only what this step downloads.
+          sudo apt-get clean
           for attempt in 1 2 3; do
             status=0
             sudo timeout -k 10 150 apt-get install "${apt_sources[@]}" -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
@@ -355,6 +428,25 @@ jobs:
             echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
           done
           sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+          # A miss keeps what it downloaded for the save step. A failed cached
+          # install keeps nothing: its key already has an entry. Nothing is kept
+          # when the runner image already has every package.
+          if [ "$FONT_CACHE_HIT" != true ]; then
+            shopt -s nullglob
+            downloaded=(/var/cache/apt/archives/*.deb)
+            if [ "${#downloaded[@]}" -gt 0 ]; then
+              mkdir -p "$FONT_DEBS"
+              cp "${downloaded[@]}" "$FONT_DEBS"/
+              echo "save=true" >>"$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Save the mcp-host font packages
+        if: steps.fonts.outputs.save == 'true' && github.event_name != 'merge_group'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/mcp-host-fonts
+          key: ${{ steps.font-cache-key.outputs.key }}
 
       # Host's native HTTP admission test imports each proxy server. Install the
       # existing locked proxy dependencies on every shard of this otherwise
@@ -546,6 +638,12 @@ jobs:
       - name: Validate declared test inputs
         if: matrix.shard == 1
         run: node scripts/ci/certification-inputs.mjs check --scope matrix --service control-api
+
+      # The seed loads control-api's TypeScript sources with Node itself (type
+      # stripping), so this also fails if those modules stop being erasable.
+      - name: Test remote-OAuth catalog seed (hermetic)
+        if: matrix.shard == 1
+        run: node scripts/tests/run-node-test-files.mjs scripts/registry/seed-remote-oauth.test.mjs
 
       - name: Build
         if: matrix.shard == 1
@@ -840,7 +938,7 @@ jobs:
         if: matrix.service == 'external-rest-api'
         working-directory: tests/e2e/playwright
         timeout-minutes: 15
-        run: npx playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" npx playwright install --with-deps chromium
 
       - name: Run Profile UI recovery browser journeys
         if: matrix.service == 'external-rest-api'
@@ -1643,6 +1741,17 @@ jobs:
       - name: Test single-writer validator fails loud on an absent local deploy
         run: bash scripts/tests/test-postgres-single-writer-strategy.sh
 
+      - name: Test the control-api release-floor guard
+        run: bash scripts/tests/test-control-api-release-floor.sh
+
+      - name: Test the control database backup and restore drill
+        run: |
+          # The test uses the plain image name; without this Docker would pull it
+          # from Docker Hub, which limits anonymous pulls.
+          docker pull -q mirror.gcr.io/library/postgres:16-alpine
+          docker tag mirror.gcr.io/library/postgres:16-alpine postgres:16-alpine
+          bash scripts/tests/test-control-database-backup.sh
+
       - name: Test control-api migration bounds and Job ownership contract
         run: bash scripts/tests/test-control-api-migration-bounds.sh
 
@@ -1976,6 +2085,15 @@ jobs:
       - name: Only minikube overlays let a loopback profile-ui base through
         run: |
           bash scripts/tests/test-profile-ui-loopback-flag-render.sh \
+            base=/tmp/clerum-base.yaml \
+            minikube=/tmp/clerum-minikube.yaml \
+            minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
+            minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
+            minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
+
+      - name: Only minikube overlays refuse an owner connection to Postgres
+        run: |
+          bash scripts/tests/test-restricted-db-role-flag-render.sh \
             base=/tmp/clerum-base.yaml \
             minikube=/tmp/clerum-minikube.yaml \
             minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \

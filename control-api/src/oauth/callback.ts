@@ -1,4 +1,4 @@
-import type { DbClient } from '../db.js'
+import type { DbClient, DbTransactionClient } from '../db.js'
 import type { PinnedTransport } from '../http/pinnedFetch.js'
 import { pinnedFetch } from '../http/pinnedFetch.js'
 import type { DnsResolver } from '../http/validateMcpServerSpec.js'
@@ -34,7 +34,9 @@ import type { OAuthMcpStateClaims } from './state.js'
 import { signOAuthState, verifyOAuthStateSignature } from './state.js'
 import {
   type OAuthGrantKey,
+  type UpsertOAuthGrantInput,
   bootstrapSharedOAuthGrant,
+  lockPersonalGrantOfActiveAccount,
   setUserGrantBackground,
   upsertOAuthGrant,
 } from './store.js'
@@ -208,10 +210,11 @@ export interface McpServerOAuthSubject {
   decl: OAuthClientDecl
   grantScope: 'user' | 'context'
   /**
-   * metadata.uid of the McpServer CR the subject was read from. The callback seals
-   * the grant it writes with it and fences the DCR credential read by it; the
-   * authorize-url mint carries it too but never persists a grant. Absent only when
-   * the CR carried no uid.
+   * metadata.uid of the McpServer CR the subject was read from. The authorize-url
+   * mint signs it into the state and refuses to mint without it; the callback
+   * requires it to equal the signed one, then seals the grant it writes with it
+   * and fences the DCR credential read by it. Absent only when the CR carried no
+   * uid.
    */
   crUid?: string
   /** The grant coordinate of the same CR (`resolveServerOAuth`); keys the grant written. */
@@ -284,6 +287,13 @@ export interface CallbackInput {
 
 export interface CallbackDeps {
   db: DbClient
+  /**
+   * Runs the write of a personal grant in one transaction with the check of its
+   * account. The route wires `withTransaction` from db.ts; it is injected because
+   * config.ts reaches this module through tokenHelper.ts, so a value import of
+   * db.ts here would be circular.
+   */
+  runInTransaction: <T>(work: (db: DbTransactionClient) => Promise<T>) => Promise<T>
   recipeReader: RecipeReader
   secretReader: SecretReader
   /** Reads the client credentials of an mcp subject. Defaults to `secretReader`. */
@@ -382,10 +392,12 @@ export type CallbackResult =
     }
   | { kind: 'invalid_state'; reason: string }
   /**
-   * A validly signed mcp state for a `grantScope='context'` server that names no
-   * Context: it was minted before states carried one, so there is no Context to
-   * create the grant for. Refused before the code is exchanged; the user starts
-   * the consent again.
+   * A validly signed mcp state that no longer describes the live server: it
+   * carries no CR uid, its uid is not the live CR's (the server was reinstalled
+   * under the same name after the consent started), the live CR has no uid, or a
+   * `grantScope='context'` server's state names no Context. Refused before the
+   * code is exchanged and before any grant is written; the user starts the
+   * consent again.
    */
   | { kind: 'oauth_state_outdated' }
   /**
@@ -421,6 +433,10 @@ export type CallbackResult =
    *     `spec.mcpServers` allowlist.
    * Also returned when the reader for that flavor is not wired. Fail closed →
    * 403, no code exchange, no persist.
+   *
+   * A personal grant (recipe or mcp subject) whose account is not active any more
+   * gets the same answer. That is known only in the transaction that would store
+   * the grant, after the exchange: nothing is stored, and the tokens are dropped.
    */
   | { kind: 'context_membership_denied' }
   /**
@@ -436,6 +452,39 @@ export type CallbackResult =
 const BINDING_MISMATCH = { kind: 'invalid_state', reason: 'binding_mismatch' } as const
 
 type SharedGrantKey = Extract<OAuthGrantKey, { grantKind: 'shared' }>
+
+type PersonalGrantInput = Extract<UpsertOAuthGrantInput, { grantKind: 'user' }>
+
+/**
+ * Store the personal grant of a consent, for an active account only. Returns
+ * `false`, with nothing stored, when the account is retired or does not exist.
+ */
+async function storePersonalGrant(
+  deps: CallbackDeps,
+  grant: PersonalGrantInput,
+  options: { background: boolean }
+): Promise<boolean> {
+  const stored = await deps.runInTransaction(async db => {
+    if (!(await lockPersonalGrantOfActiveAccount(db, grant))) return false
+    await upsertOAuthGrant(db, deps.encryptionKey, grant)
+    if (options.background) await setUserGrantBackground(db, grant, true)
+    return true
+  })
+  if (!stored) {
+    log.info(
+      {
+        event: 'oauth_personal_grant_refused',
+        ownerKind: grant.ownerKind ?? 'recipe',
+        recipeNamespace: grant.recipeNamespace,
+        recipeName: grant.recipeName,
+        oauthClientId: grant.oauthClientId,
+        userId: grant.userId,
+      },
+      'personal oauth grant not stored because its account is not active'
+    )
+  }
+  return stored
+}
 
 /**
  * Run the full callback flow. Pure relative to its `CallbackDeps` so tests
@@ -536,17 +585,6 @@ export async function handleOAuthCallback(
       accessTokenExpiresInSec: parsed.expiresIn,
     })
   } else {
-    await upsertOAuthGrant(deps.db, deps.encryptionKey, {
-      grantKind: 'user',
-      recipeNamespace: recipeNamespace,
-      recipeName: recipeName,
-      userId,
-      oauthClientId: oauthClientId,
-      provider,
-      accessToken: parsed.accessToken,
-      refreshToken: parsed.refreshToken,
-      accessTokenExpiresInSec: parsed.expiresIn,
-    })
     // Background consent: only enable when the provider actually returned a
     // refresh token — without one the broker could not sustain access. A plain
     // (non-background) connect never touches the flag, so re-connecting does
@@ -555,30 +593,36 @@ export async function handleOAuthCallback(
     // NOTE — the reverse direction is also intentional: an interactive
     // (non-background) reconnect intentionally preserves any existing
     // background=true grant. The only downgrade paths are an explicit
-    // user-initiated revoke (DELETE /external/oauth/grants/…) or an admin
-    // force-revoke — both delete the row entirely.
-    if (backgroundRequested && parsed.refreshToken) {
-      await setUserGrantBackground(
-        deps.db,
-        {
-          recipeNamespace: recipeNamespace,
-          recipeName: recipeName,
-          userId,
-          oauthClientId: oauthClientId,
-        },
-        true
-      )
-      backgroundEnabled = true
-    }
+    // user-initiated revoke (DELETE /external/oauth/grants/…), an admin
+    // force-revoke and the removal of the user — all delete the row entirely.
+    backgroundEnabled = backgroundRequested && Boolean(parsed.refreshToken)
+    const stored = await storePersonalGrant(
+      deps,
+      {
+        grantKind: 'user',
+        recipeNamespace: recipeNamespace,
+        recipeName: recipeName,
+        userId,
+        oauthClientId: oauthClientId,
+        provider,
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+        accessTokenExpiresInSec: parsed.expiresIn,
+      },
+      { background: backgroundEnabled }
+    )
+    if (!stored) return { kind: 'context_membership_denied' }
   }
 
   return { kind: 'ok', provider, userId, grantKind, backgroundRequested, backgroundEnabled }
 }
 
 /**
- * mcp-subject callback (U5). The signed state binds the initiating `userId` and
- * the `mcpServerName`; the server's OAuth declaration + grant-scope routing are
- * recovered fresh from the CR (authoritative), NOT from the state or any body.
+ * mcp-subject callback (U5). The signed state binds the initiating `userId`, the
+ * `mcpServerName` and the `crUid` of the CR the consent was started on (which
+ * must still be the live CR, else `oauth_state_outdated`); the server's OAuth
+ * declaration + grant-scope routing are recovered fresh from the CR
+ * (authoritative), NOT from the state or any body.
  *
  * Access is re-checked BEFORE the code exchange, by flavor:
  *   - `grantScope='user'`    → some Context the signed user reaches (directly, or
@@ -590,7 +634,8 @@ export async function handleOAuthCallback(
  *     (`oauth_state_outdated`).
  *
  * Persistence connects to the U1 store primitives (no reimplementation):
- *   - `grantScope='user'`    → `upsertOAuthGrant` `(mcpserver, ns, name, userId)`.
+ *   - `grantScope='user'`    → `upsertOAuthGrant` `(mcpserver, ns, name, userId)`,
+ *     through `storePersonalGrant`, for an active account only.
  *   - `grantScope='context'` → `bootstrapSharedOAuthGrant` keyed by
  *     `buildMcpServerGrantKey` with the signed Context, bootstrapper = the signed
  *     `userId` (the first consent wins, keeping the Context's credential and
@@ -620,6 +665,15 @@ async function handleMcpOAuthCallback(
   // client id bound in the signed state. Checked against `claims.oauthClientId`
   // because on the remote callbacks the URL carries no client id at all.
   if (subject.decl.id !== claims.oauthClientId) return BINDING_MISMATCH
+
+  // The state must have been minted on this very installation. A same-name
+  // reinstall keeps the name (and, for CIMD or a shared pre-registered app, the
+  // client id and redirect URI), so only the uid tells a consent started on the
+  // old CR from one started on the live CR. A missing uid on either side is
+  // refused too: two absent values must never compare as a match.
+  if (!claims.crUid || !subject.crUid || claims.crUid !== subject.crUid) {
+    return { kind: 'oauth_state_outdated' }
+  }
 
   // A context-scope grant is created for the Context signed into the state at
   // mint time, never for anything the request carries now. A state without one
@@ -733,21 +787,26 @@ async function handleMcpOAuthCallback(
       crUid: sharedKey.crUid,
     })
   } else {
-    await upsertOAuthGrant(deps.db, deps.encryptionKey, {
-      grantKind: 'user',
-      ownerKind: 'mcpserver',
-      recipeNamespace: subject.namespace,
-      recipeName: claims.mcpServerName,
-      userId: claims.userId,
-      // See the shared-grant branch: coordinate is `oauth.id`, not the URL segment.
-      oauthClientId: subject.decl.id,
-      provider,
-      accessToken: parsed.accessToken,
-      refreshToken: parsed.refreshToken,
-      accessTokenExpiresInSec: parsed.expiresIn,
-      // Seal to this installation so a same-name reinstall's teardown never purges it.
-      crUid: subject.crUid,
-    })
+    const stored = await storePersonalGrant(
+      deps,
+      {
+        grantKind: 'user',
+        ownerKind: 'mcpserver',
+        recipeNamespace: subject.namespace,
+        recipeName: claims.mcpServerName,
+        userId: claims.userId,
+        // See the shared-grant branch: coordinate is `oauth.id`, not the URL segment.
+        oauthClientId: subject.decl.id,
+        provider,
+        accessToken: parsed.accessToken,
+        refreshToken: parsed.refreshToken,
+        accessTokenExpiresInSec: parsed.expiresIn,
+        // Seal to this installation so a same-name reinstall's teardown never purges it.
+        crUid: subject.crUid,
+      },
+      { background: false }
+    )
+    if (!stored) return { kind: 'context_membership_denied' }
   }
 
   return {

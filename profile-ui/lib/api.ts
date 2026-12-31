@@ -256,6 +256,10 @@ function bodyOf({ status, statusText, text }: Omit<Reply, 'body'>): unknown {
         'A verification code could not be created right now. Try again in a moment.'
       )
     }
+    // control-api sends a sentence for the person; the status adds nothing to it.
+    if (publicError.code === 'removal_busy') {
+      throw new ProfileApiError(status, publicError.code, detail)
+    }
     throw new ProfileApiError(
       status,
       publicError.code ?? null,
