@@ -146,6 +146,11 @@ describe('resolveDefaultModel', () => {
     expect(resolveDefaultModel('claude', withDefault)).toBe(claudeDefault)
   })
 
+  it('mirrors the current Google defaults instead of the retired gemini-2.5 models', () => {
+    expect(LLM_DEFAULT_MODEL_BY_PROVIDER.vertex).toBe('gemini-3.8-flash')
+    expect(LLM_DEFAULT_MODEL_BY_PROVIDER.gemini).toBe('gemini-3.8-flash')
+  })
+
   it('falls back to the first enabled model when the default is not allowed', () => {
     // 'gpt-5.4-mini' (the static openai default) is intentionally absent here.
     expect(resolveDefaultModel('openai', ['gpt-5.4', 'gpt-5.1-codex'])).toBe('gpt-5.4')

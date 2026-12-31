@@ -223,6 +223,19 @@ describe('createLLMProvider — fail-safe (§5.7)', () => {
   })
 })
 
+describe('Google provider default models', () => {
+  // Google retired gemini-2.5-pro and gemini-2.5-flash on Vertex AI on
+  // 2026-10-20, and since 2026-12-01 the Gemini API reroutes both to Gemini 3
+  // models. A default that names a retired model fails every request that does
+  // not pin a model, so keep these off the retired 2.5 line.
+  it.each([
+    ['vertex', 'gemini-3.8-flash'],
+    ['gemini', 'gemini-3.8-flash'],
+  ] as const)('%s defaults to %s', (provider, model) => {
+    expect(descriptorFor(provider).defaultModel).toBe(model)
+  })
+})
+
 describe('codex-subscription zero-slot broker', () => {
   it('exposes oauth-broker/dynamic metadata with no slots or defaultModel', () => {
     expect(descriptorFor('codex-subscription')).toMatchObject({

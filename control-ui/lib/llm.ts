@@ -151,11 +151,11 @@ export const LLM_DEFAULT_MODEL_BY_PROVIDER: Partial<Record<LlmProvider, string>>
   claude: 'claude-sonnet-4-6',
   zai: 'glm-5.1',
   bailian: 'qwen3-coder-plus',
-  vertex: 'gemini-2.5-pro',
+  vertex: 'gemini-3.8-flash',
   bedrock: 'anthropic.claude-sonnet-4-6-v1:0',
   // OpenAI-compatible additions (mirror registryCore.defaultModel).
   openrouter: 'anthropic/claude-sonnet-latest',
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-3.8-flash',
   deepseek: 'deepseek-v4-flash',
   groq: 'llama-3.3-70b-versatile',
   together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
