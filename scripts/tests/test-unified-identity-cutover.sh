@@ -175,9 +175,12 @@ FAKE
 cat >"$TMP/migration" <<'FAKE'
 #!/bin/bash
 S=@STATE@
+# Read before the call is written down, because the pod is killed as soon as that is there.
+killed=no
+[ ! -e "$S/killed" ] || killed=yes
 echo "$CONTEXT $ALLOWED_CONTEXTS" | tr ' ' '\n' >>"$S/contexts"
 echo "migration ${*#--overlay }" | sed 's#--overlay [^ ]*#--overlay#; s#@REPO@[^ ]*##' >>"$S/calls"
-if [ ! -e "$S/killed" ]; then
+if [ "$killed" = no ]; then
   while :; do /bin/sleep 0.05; done
 fi
 echo canonical >"$S/mode"
