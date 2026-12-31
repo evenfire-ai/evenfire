@@ -741,6 +741,9 @@ usage "${L[@]}" --idempotency-key '' classify
 usage "${L[@]}" --idempotency-key abc plans
 client plans --payload "$TMP/payload.json"
 expect_code 2 'a payload for a command that takes none'
+CLOSED='2>&-' usage "${L[@]}" unknown
+CLOSED='<&-' usage "${L[@]}" plans
+expect_error 'The password is missing.' 'a closed standard input'
 pass 'a wrong call ends with 2 before anything is sent'
 
 run --help

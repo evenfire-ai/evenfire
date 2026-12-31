@@ -92,7 +92,7 @@ HELP
 }
 
 wrong_usage() {
-  printf '%s\nRun with --help to see the usage.\n' "$*" >&2
+  printf '%s\nRun with --help to see the usage.\n' "$*" >&2 || true
   exit 2
 }
 
@@ -199,6 +199,8 @@ key_pattern='^[A-Za-z0-9._:-]*$'
 [[ "$idempotency_key" =~ $key_pattern ]] && [ "${#idempotency_key}" -le 256 ] ||
   wrong_usage 'The idempotency key may have up to 256 letters, digits and . _ : -'
 
+# read leaves it unset when the standard input is closed.
+password=''
 if [ -t 0 ]; then
   printf 'Password of %s: ' "$login" >&2
   IFS= read -rs password || true
