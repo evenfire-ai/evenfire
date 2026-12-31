@@ -476,7 +476,7 @@ OLD=(--command start --old-database)
 back_on_the_old_volume
 INPUT='' run "${OLD[@]}"
 nothing_started 5 'the old volume without an id' 'the release floor names no deployment' 'ends no session' '--command start --old-database --deployment <id>$' \
-  'Run this again when the reason above is gone: .*--command start --old-database$'
+  'release-floor.json next to a backup from after the switch has it' 'Run this again when the reason above is gone: .*--command start --old-database$'
 not_said 'the old volume without an id' 'prepare-reopen'
 changed_nothing 'the old volume without an id'
 INPUT='' run "${OLD[@]}" --deployment d-2

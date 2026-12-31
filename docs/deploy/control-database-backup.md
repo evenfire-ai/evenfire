@@ -793,9 +793,9 @@ restore is only there.
 
      `prepare-reactivation` has shown this id in the restore. It is also the `deploymentId`
      in the `release-floor.json` that you [keep next to a
-     backup](#what-the-backup-does-not-cover). Do not copy the one that the script now shows
-     for the database: only an id from another place proves that this is not the database of
-     another installation.
+     backup](#what-the-backup-does-not-cover) from after the switch. Do not copy the one that
+     the script now shows for the database: only an id from another place proves that this is
+     not the database of another installation.
 
    - If you use the Global File System, and the restore had come as far as step 6, run the
      block of step 6 afterwards: the Secrets may have newer passwords than the old database.

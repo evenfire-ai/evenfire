@@ -357,8 +357,8 @@ write_floor_of_old_database() {
     die 5 "the release floor names no deployment, and this database does. Nothing was started." \
       "Name the id of the installation, and it is written there again. This ends no session:" \
       "  $(again start) --old-database --deployment <id>" \
-      "prepare-reactivation has shown it, and release-floor.json next to a backup has it. Do not take" \
-      "it from the lines above: that is the id of this database, and it may be that of another installation."
+      "prepare-reactivation has shown it, and release-floor.json next to a backup from after the switch has it." \
+      "Do not take it from the lines above: that is the id of this database, and it may be that of another installation."
   write_what_is_missing
 }
 
