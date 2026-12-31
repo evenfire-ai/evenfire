@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, rm, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { Client, Pool } from 'pg'
+import { Pool } from 'pg'
 import { GfsError } from './api/errors'
 import { GfsServingHandler } from './api/serve'
 import { createGfsAuthorityCheckpointer } from './auth/actionAuthority'
@@ -14,7 +14,7 @@ import {
   createIdentityMigrationPool,
   startIdentityMigrationDiagnostic,
 } from './authz/identityMigrationDiagnostic'
-import { InvalidationListener, ListenClient } from './authz/invalidation'
+import { startInvalidation } from './authz/invalidation'
 import { DbAuditSink, PermissionClient } from './authz/permissionClient'
 import { createPermissionStoreProbe } from './authz/storeProbe'
 import { resolveAuthzContext } from './authz/subjectResolver'
@@ -31,10 +31,6 @@ import { GfsServer, ReadinessDeps } from './server'
 import { BlobStore } from './storage/blobStore'
 import { createGfsUploadFinalizer } from './upload/uploadFinalizer'
 import { GfsUploadSessionService, uploadCapabilities } from './upload/uploadSession'
-
-function errMsg(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
 
 async function assertUploadV2Ready(
   pool: Pool,
@@ -73,74 +69,6 @@ async function assertUploadV2Ready(
       await probe.close().catch(() => undefined)
       await rm(probePath, { force: true }).catch(() => undefined)
     }
-  }
-}
-
-/**
- * Adapt a pg Client to the narrow ListenClient surface. The only real
- * impedance is `connect()`: @types/pg resolves it to the client, while the
- * LISTEN contract wants `Promise<void>` — so it is awaited and discarded.
- */
-function asListenClient(client: Client): ListenClient {
-  return {
-    connect: async () => {
-      await client.connect()
-    },
-    query: (sql, values) => client.query(sql, values),
-    on: (event: 'notification' | 'error' | 'end', listener: (arg: never) => void) =>
-      (client.on as (e: string, l: (arg: never) => void) => Client)(event, listener),
-  }
-}
-
-/**
- * Wire the Postgres LISTEN/NOTIFY invalidation fan-out with a bounded
- * reconnect. The cache enters BYPASS the instant the LISTEN connection is
- * unhealthy (InvalidationListener.degrade) and is re-enabled only after a
- * healthy re-LISTEN — so a reader that cannot hear revocations serves nothing.
- * A dropped connection reconnects after a delay rather than disabling caching
- * forever.
- */
-function startInvalidation(
-  pgConnectionString: string,
-  cache: DecisionCache
-): { stop: () => Promise<void> } {
-  const RECONNECT_MS = 2000
-  let current: Client | null = null
-  let stopped = false
-
-  const connect = async (): Promise<void> => {
-    if (stopped) return
-    const client = new Client({ connectionString: pgConnectionString })
-    current = client
-    const reconnect = (): void => {
-      if (stopped) return
-      client.end().catch(err => console.error(`[gfsc] listen client close error: ${errMsg(err)}`))
-      const timer = setTimeout(() => void connect(), RECONNECT_MS)
-      timer.unref()
-    }
-    const listener = new InvalidationListener({
-      client: asListenClient(client),
-      cache,
-      onDegraded: reconnect,
-    })
-    try {
-      await listener.start()
-      console.log('[gfsc] permission-invalidation LISTEN active (decision cache enabled)')
-    } catch (err) {
-      // Cache is left bypassed (fail-closed); retry so caching can recover.
-      console.error(
-        `[gfsc] invalidation LISTEN failed (cache stays bypassed), retrying: ${errMsg(err)}`
-      )
-      reconnect()
-    }
-  }
-
-  void connect()
-  return {
-    stop: async () => {
-      stopped = true
-      if (current) await current.end().catch(() => undefined)
-    },
   }
 }
 
@@ -187,10 +115,9 @@ async function main(): Promise<void> {
   if (config.publicKey.trim() !== '') {
     const verificationKey = loadVerificationKey(config.publicKey)
 
-    // Short-TTL decision cache, started BYPASSED (fail-closed) until the
-    // LISTEN/NOTIFY fan-out is confirmed healthy below.
+    // Short-TTL decision cache. startInvalidation keeps it BYPASSED (fail-closed)
+    // until the LISTEN/NOTIFY fan-out is confirmed healthy.
     const cache = new DecisionCache({ ttlMs: config.decisionCacheTtlMs })
-    cache.setBypassed(true)
     invalidation = startInvalidation(config.pgConnectionString, cache)
 
     const audit = new DbAuditSink(pool)

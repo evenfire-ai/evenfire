@@ -204,7 +204,7 @@ export function createPermissionStoreProbe(opts: StoreProbeOptions): () => Promi
     "or 0074_gfs_runtime_role_exact_contract grants drifted?";
   // @types/pg resolves Client.connect() to Promise<Client>; the probe contract
   // wants Promise<void> — awaited and discarded (same adaptation as the LISTEN
-  // client in index.ts). connectionTimeoutMillis is belt-and-suspenders under
+  // client in invalidation.ts). connectionTimeoutMillis is belt-and-suspenders under
   // the probe-level withTimeout bound (which also covers the query).
   const clientFactory =
     opts.clientFactory ??
