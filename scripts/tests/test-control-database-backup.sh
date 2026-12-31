@@ -559,7 +559,7 @@ paste() { # <block> [<placeholder>=<value>...]
       . ./shell
       . ./block
       rc=$?
-      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|ROLES_RESTORED|DB_RESTORED|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV|REASON|SCHEDULE|SCHEDULE_NS)="; declare -f pg || true; } >shell
+      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|ROLES_RESTORED|DB_RESTORED|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV|DEPLOYMENT|REASON|SCHEDULE|SCHEDULE_NS)="; declare -f pg || true; } >shell
       exit $rc'
   ) >"$TMP/out" 2>&1
 }
@@ -724,7 +724,9 @@ MIGRATE_BLOCK="$(guide_block "run-control-api-db-migration.sh --overlay '<your-o
 ROLES_LOGIN_BLOCK="$(guide_block 'provision-control-api-runtime-roles.sh')"
 START_BLOCK="$(guide_block $'--command start\n')"
 CONTROL_UI_BLOCK="$(guide_block 'port-forward')"
-OLD_DATABASE_BLOCK="$(guide_block '--command start --old-database')"
+OLD_DATABASE_BLOCK="$(guide_block $'--command start --old-database\n')"
+OLD_ID_BLOCK="$(guide_block "DEPLOYMENT='<id of the installation>'")"
+OLD_DATABASE_ID_BLOCK="$(guide_block '--deployment "${DEPLOYMENT:?}"')"
 new_volume scripts
 script_stand_ins
 paste "$MIGRATE_BLOCK" '<your-overlay>=overlay' || fail 'step 4 does not run the migration script'
@@ -739,7 +741,10 @@ paste "$CONTROL_UI_BLOCK" || fail 'step 7 opens no way to Control UI'
   'control-plane port-forward --address 127.0.0.1 service/control-ui 13080:3000' ] ||
   fail 'step 7 opens another way, or one for other computers too'
 paste "$OLD_DATABASE_BLOCK" || fail 'the way back does not start the services'
-scripts_ran 'the way back' 'run-control-api-owner-command   --context fixture-context --command start --old-database'
+! paste "$OLD_DATABASE_ID_BLOCK" || fail 'the way back with an id runs without the id'
+paste "$OLD_ID_BLOCK" '<id of the installation>=fixture-id' && paste "$OLD_DATABASE_ID_BLOCK" || fail 'the way back cannot name the installation'
+scripts_ran 'the way back' 'run-control-api-owner-command   --context fixture-context --command start --old-database' \
+  'run-control-api-owner-command   --context fixture-context --command start --old-database --deployment fixture-id'
 pass 'steps 4 to 7 of the restore guide run for the target of step 1'
 
 # ── the restore guide gives the GFS roles their login back ─────────────────

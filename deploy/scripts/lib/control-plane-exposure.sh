@@ -17,13 +17,13 @@
 # another namespace. In a cluster that enforces NetworkPolicies, the base
 # policy `control-ui-network` lets only the cloudflared pod in `ingress` reach
 # Control UI; an overlay can admit more.
-control_plane_exposure() {
-  local context="$1" dir status=0
-  dir="$(mktemp -d)" || return 2
-  _control_plane_exposure "$context" "$dir" || status=2
-  rm -rf "$dir"
-  return "$status"
-}
+control_plane_exposure() (
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/control-plane-exposure.XXXXXXXX")" || exit 2
+  # A shell of its own, so that the files go after Ctrl-C too.
+  trap 'rm -rf "$dir"' EXIT
+  trap 'exit 2' HUP INT QUIT TERM
+  _control_plane_exposure "$1" "$dir" || exit 2
+)
 
 _control_plane_exposure() {
   local context="$1" dir="$2"

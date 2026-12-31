@@ -305,6 +305,12 @@ cluster 'c["services"] = [{ "metadata" => { "namespace" => "control-plane", "nam
 INPUT="$ALL_YES" run --command start
 nothing_started 1 'a start with an open way in' 'Close what is listed above'
 cluster 'c["services"] = []'
+# The lists of the cluster are temporary files. The function `run` looks for them.
+for key in INT QUIT; do
+  fault signal 'get services --all-namespaces' "$key"; INPUT="$ALL_YES" run --command start
+  nothing_started "$([ "$key" = INT ] && echo 130 || echo 131)" "a key while it looks at the ways in ($key)" 'What is true now: Services are stopped'
+  not_said "a key while it looks at the ways in ($key)" 'the cluster could not be read'
+done
 INPUT=$'yes\n' run --command start
 expect 1 'logins that nobody has confirmed' 'Do step 6 of the restore' 'the logins of the Global File System are not confirmed'
 [ "$(counts)" = '0 3 0 0 1 2' ] || fail "after the first question the services run as $(counts)"
