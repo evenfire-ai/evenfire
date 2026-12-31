@@ -13,6 +13,10 @@ import type { UiAuthedRequest } from '../src/middleware/controlUIAuth.js'
 import { correlationIdMiddleware } from '../src/middleware/correlationId.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
 import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import {
+  MemberRemovalBusyError,
+  REPLACED_ADMIN_BUSY,
+} from '../src/services/directory/memberRemovalBusy.js'
 import { ResourceService } from '../src/services/resourceService.js'
 import { SecretService } from '../src/services/secretService.js'
 import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
@@ -34,6 +38,20 @@ const contract = JSON.parse(
 >
 
 const pendingDesktopInvitation = vi.hoisted(() => vi.fn())
+const completeInvitation = vi.hoisted(() => vi.fn())
+vi.mock('../src/services/adminAuthService.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/adminAuthService.js')>()),
+  completeControlAdminInvitation: completeInvitation,
+}))
+vi.mock('../src/services/controlAdminInvitationRegistrationService.js', async importOriginal => ({
+  ...(await importOriginal<
+    typeof import('../src/services/controlAdminInvitationRegistrationService.js')
+  >()),
+  validateControlAdminInvitationToken: async () => ({
+    email: 'invitee@example.com',
+    invitationUuid: 'fixture-invitation-id',
+  }),
+}))
 vi.mock('../src/services/directory/index.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/services/directory/index.js')>()),
   getPendingMemberInvitationForEmail: pendingDesktopInvitation,
@@ -484,11 +502,27 @@ describe('the refusals of the public admin forms that carry a code', () => {
     invalid_member_password: { useSameMemberPassword: false, memberPassword: 'fixture' },
   }
 
+  const { removal_busy: removalBusy, ...invalidForms } = contract.adminInvitation
+
   it('has a form for every refusal of the contract', () => {
-    expect(Object.keys(invalidInvitations)).toEqual(Object.keys(contract.adminInvitation))
+    expect(Object.keys(invalidInvitations)).toEqual(Object.keys(invalidForms))
   })
 
-  it.each(Object.entries(contract.adminInvitation))('invitation: %s', async (code, expected) => {
+  it('invitation: removal_busy', async () => {
+    pendingDesktopInvitation.mockResolvedValue(null)
+    completeInvitation.mockRejectedValueOnce(
+      new MemberRemovalBusyError(new Error('fixture lock failure'), REPLACED_ADMIN_BUSY)
+    )
+    const res = await request(app())
+      .post('/admin/auth/control-admin-invitations/complete')
+      .set('x-correlation-id', String(removalBusy!.body.correlationId))
+      .send(INVITATION)
+    expect(completeInvitation).toHaveBeenCalledTimes(1)
+    expect({ status: res.status, body: res.body }).toEqual(removalBusy)
+    expect(res.headers['retry-after']).toBe('5')
+  })
+
+  it.each(Object.entries(invalidForms))('invitation: %s', async (code, expected) => {
     pendingDesktopInvitation.mockResolvedValue({ id: 'desktop-invitation', teams: [] })
     const res = await request(app())
       .post('/admin/auth/control-admin-invitations/complete')

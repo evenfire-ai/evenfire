@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { type Mock, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import type { DbClient } from '../src/db.js'
 
@@ -15,6 +15,11 @@ const mocks = vi.hoisted(() => {
       async <T>(work: (db: DbClient) => Promise<T>): Promise<T> => work({ query: txQuery })
     ),
     retireParentInTransaction: vi.fn(),
+    lockMemberAccessWriters: vi.fn(),
+    endMemberRequestsInTransaction: vi.fn(),
+    endAcceptedInvitationsInTransaction: vi.fn(),
+    endMemberGrantsInTransaction: vi.fn(),
+    revokeAllUserSessions: vi.fn(),
   }
 })
 
@@ -40,6 +45,36 @@ vi.mock('../src/services/gfsDesktopOperatorLinkService.js', () => {
     },
   }
 })
+
+// The end of the access and the session revocation have their own suites. Here
+// only their calls count, so the statements below are those of users.ts.
+vi.mock('../src/services/directory/memberAccessEnd.js', () => ({
+  lockMemberAccessWriters: mocks.lockMemberAccessWriters,
+  endMemberRequestsInTransaction: mocks.endMemberRequestsInTransaction,
+  endAcceptedInvitationsInTransaction: mocks.endAcceptedInvitationsInTransaction,
+  endMemberGrantsInTransaction: mocks.endMemberGrantsInTransaction,
+}))
+
+vi.mock('../src/services/auth/userSessionService.js', () => ({
+  revokeAllUserSessions: mocks.revokeAllUserSessions,
+}))
+
+const accessEnd = [
+  mocks.lockMemberAccessWriters,
+  mocks.endMemberRequestsInTransaction,
+  mocks.endAcceptedInvitationsInTransaction,
+  mocks.endMemberGrantsInTransaction,
+]
+
+/** When the only call of a mock ran, or the call of `txQuery` with this index. */
+function orderOf(mock: Mock, index?: number): number {
+  if (index === undefined) expect(mock).toHaveBeenCalledOnce()
+  return mock.mock.invocationCallOrder[index ?? 0]!
+}
+
+function expectAscending(orders: number[]): void {
+  expect(orders).toEqual([...orders].sort((a, b) => a - b))
+}
 
 function hash(value: string): string {
   return createHash('sha256').update(value).digest('hex')
@@ -69,6 +104,8 @@ describe('retireDesktopUser', () => {
   beforeEach(() => {
     mocks.txQuery.mockReset()
     mocks.retireParentInTransaction.mockReset()
+    for (const mock of accessEnd) mock.mockReset()
+    mocks.revokeAllUserSessions.mockReset()
     mocks.withTransaction.mockReset()
     mocks.withTransaction.mockImplementation(
       async <T>(work: (db: DbClient) => Promise<T>): Promise<T> => work({ query: mocks.txQuery })
@@ -148,6 +185,50 @@ describe('retireDesktopUser', () => {
       OPERATION_ID,
       1,
     ])
+
+    const db = expect.objectContaining({ query: mocks.txQuery })
+    // The client for the locks runs its statements in the same transaction.
+    const locks = expect.objectContaining({ query: expect.any(Function) })
+    expect(mocks.lockMemberAccessWriters).toHaveBeenCalledWith(locks, USER_ID)
+    expect(mocks.endMemberRequestsInTransaction).toHaveBeenCalledWith(locks, USER_ID)
+    expect(mocks.endMemberGrantsInTransaction).toHaveBeenCalledWith(db, {
+      userId: USER_ID,
+      actor: { kind: 'control_admin', controlAdminId: ADMIN_ID },
+      requestId: 'request-admin-1',
+    })
+    // With the version of the transition, so that it does not advance again.
+    expect(mocks.revokeAllUserSessions).toHaveBeenCalledWith(
+      USER_ID,
+      'member_removed',
+      locks,
+      undefined,
+      2
+    )
+    expectAscending([
+      orderOf(mocks.txQuery, 0), // the operation claim
+      orderOf(mocks.lockMemberAccessWriters),
+      orderOf(mocks.txQuery, 1), // the user FOR UPDATE
+      orderOf(authorize),
+      orderOf(mocks.txQuery, 7), // the last statement for approval media
+      orderOf(mocks.endMemberRequestsInTransaction),
+      orderOf(mocks.retireParentInTransaction),
+      orderOf(mocks.endMemberGrantsInTransaction),
+      orderOf(mocks.txQuery, 8), // the user transition
+      orderOf(mocks.revokeAllUserSessions),
+      orderOf(mocks.txQuery, 9), // the completion
+    ])
+    const statements = mocks.txQuery.mock.calls.length
+    for (const client of [
+      mocks.lockMemberAccessWriters.mock.calls[0]![0],
+      mocks.endMemberRequestsInTransaction.mock.calls[0]![0],
+      mocks.revokeAllUserSessions.mock.calls[0]![2],
+    ] as DbClient[]) {
+      await client.query('SELECT $1', ['fixture'])
+      expect(mocks.txQuery).toHaveBeenLastCalledWith('SELECT $1', ['fixture'])
+    }
+    expect(mocks.txQuery).toHaveBeenCalledTimes(statements + 3)
+    expect(String(mocks.txQuery.mock.calls[9]?.[0])).toContain("outcome = 'retired'")
+    expect(mocks.endAcceptedInvitationsInTransaction).not.toHaveBeenCalled()
   })
 
   it('keeps a platform-user actor distinct from a Control Admin', async () => {
@@ -191,6 +272,10 @@ describe('retireDesktopUser', () => {
       OPERATION_ID,
       1,
     ])
+    expect(mocks.endMemberGrantsInTransaction).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ actor: { kind: 'platform_user', desktopUserId: MANAGER_ID } })
+    )
   })
 
   it('returns the stored terminal outcome for an identical idempotency retry without re-emitting events', async () => {
@@ -223,6 +308,8 @@ describe('retireDesktopUser', () => {
     })
     expect(mocks.retireParentInTransaction).not.toHaveBeenCalled()
     expect(authorize).not.toHaveBeenCalled()
+    for (const mock of accessEnd) expect(mock).not.toHaveBeenCalled()
+    expect(mocks.revokeAllUserSessions).not.toHaveBeenCalled()
     expect(String(mocks.txQuery.mock.calls[0]?.[0])).toContain('ON CONFLICT DO NOTHING')
     expect(String(mocks.txQuery.mock.calls[1]?.[0])).toContain('FOR UPDATE')
   })
@@ -286,6 +373,22 @@ describe('retireDesktopUser', () => {
     expect(mocks.retireParentInTransaction).not.toHaveBeenCalled()
     expect(String(mocks.txQuery.mock.calls[8]?.[0])).toContain('DELETE FROM users')
     expect(String(mocks.txQuery.mock.calls[9]?.[0])).toContain("outcome = 'deleted'")
+    expect(mocks.endMemberGrantsInTransaction).toHaveBeenCalledWith(expect.anything(), {
+      userId: USER_ID,
+      actor: { kind: 'control_admin', controlAdminId: ADMIN_ID },
+      requestId: 'request-delete-1',
+    })
+    expectAscending([
+      orderOf(mocks.lockMemberAccessWriters),
+      orderOf(mocks.txQuery, 1), // the user FOR UPDATE
+      orderOf(mocks.txQuery, 7), // the last statement for approval media
+      orderOf(mocks.endMemberRequestsInTransaction),
+      orderOf(mocks.endAcceptedInvitationsInTransaction),
+      orderOf(mocks.endMemberGrantsInTransaction),
+      orderOf(mocks.txQuery, 8), // the DELETE
+    ])
+    // The session rows go with the user row.
+    expect(mocks.revokeAllUserSessions).not.toHaveBeenCalled()
   })
 
   it('retires a user after the Control UI already revoked the operator generation', async () => {
@@ -344,6 +447,13 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
+      // The user's active identities, read before and again under the key locks,
+      // then the lock of the user's account rows.
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 })
     mocks.retireParentInTransaction.mockRejectedValueOnce(new Error('audit unavailable'))
 
     await expect(
@@ -359,8 +469,12 @@ describe('retireDesktopUser', () => {
     expect(mocks.txQuery.mock.calls.map(([sql]) => String(sql))).not.toContainEqual(
       expect.stringContaining("lifecycle_state = 'retired'")
     )
-    // The operation claim, the user FOR UPDATE and the history read ran, and nothing after them.
-    expect(mocks.txQuery).toHaveBeenCalledTimes(3)
+    // The operation claim, the user FOR UPDATE, the history read and the five
+    // statements for approval media ran, and nothing after them.
+    expect(mocks.txQuery).toHaveBeenCalledTimes(8)
+    expect(mocks.endMemberRequestsInTransaction).toHaveBeenCalledOnce()
+    expect(mocks.endMemberGrantsInTransaction).not.toHaveBeenCalled()
+    expect(mocks.revokeAllUserSessions).not.toHaveBeenCalled()
   })
 
   it('fails closed on a stale lifecycle row version and does not complete the outcome record', async () => {
@@ -390,6 +504,8 @@ describe('retireDesktopUser', () => {
     ).rejects.toMatchObject({ code: 'retirement_conflict' })
     expect(mocks.txQuery).toHaveBeenCalledTimes(9)
     expect(String(mocks.txQuery.mock.calls[8]?.[0])).toContain('lifecycle_version = $8')
+    expect(mocks.endMemberGrantsInTransaction).toHaveBeenCalledOnce()
+    expect(mocks.revokeAllUserSessions).not.toHaveBeenCalled()
   })
 
   it('rejects an actor with the wrong typed identity field before opening a transaction', async () => {

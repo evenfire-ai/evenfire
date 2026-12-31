@@ -12,7 +12,8 @@
  *     order the scheduler picked is the order Postgres saw. Transactions are not
  *     gated: one that waited on the scheduler while holding row locks could
  *     deadlock against Postgres. Only their BEGIN joins the release order,
- *     because it fixes the `now()` a refresh stamps on the row.
+ *     because it fixes the `now()` a refresh stamps on the row. The write of a
+ *     personal grant is one of them; the model applies it when Postgres ran it.
  *   - The apiserver is the in-memory `MockGateway`; reads and writes of
  *     Contexts, Hosts, McpServers and Secrets wait on the scheduler first.
  *   - The provider token endpoint (`globalThis.fetch`) is the only network stub.
@@ -802,6 +803,11 @@ describeRealPostgres(
     ): void {
       const sql = text.replace(/\s+/g, ' ')
       try {
+        // A consent stores a personal grant in the transaction that checks its account.
+        if (classify(text) === 'userUpsert') {
+          recordStatement({ seq: ++H.seq, req, cls: 'userUpsert', values, result })
+          return
+        }
         if (/UPDATE oauth_grants/.test(sql)) {
           const shared = /grant_kind = 'shared'/.test(sql)
           if (shared && (result.rowCount ?? 0) > 0) {

@@ -1,8 +1,5 @@
 import { dirname, join } from 'node:path'
-import {
-  isLocalOnlyProfileUiOrigin,
-  normalizeProfileUiOrigin,
-} from '@clerum/desktop-app-links'
+import { isLocalOnlyProfileUiOrigin, normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
 import { parseVerifierMaterial } from '@clerum/jwt-key-policy'
 import { readDevVerifierMaterial, resolveDevKeyStoreDir } from '@clerum/jwt-key-policy/dev-store'
 

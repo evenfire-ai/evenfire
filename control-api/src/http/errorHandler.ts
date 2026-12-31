@@ -8,6 +8,7 @@ import {
   PasswordMutationInternalError,
   passwordMutationCauseKind,
 } from '../services/auth/passwordAdmissionError.js'
+import { MemberRemovalBusyError, sqlStateOf } from '../services/directory/memberRemovalBusy.js'
 import { memberRegistrationErrorResponse } from '../services/memberRegistrationErrors.js'
 import { sendPublicApiError } from './publicApiError.js'
 
@@ -147,6 +148,7 @@ export function safeErrorLogStack(err: unknown): string | undefined {
  *
  * Exported (rather than an inline closure in createApp) so it can be unit-tested
  * in isolation. Behavior:
+ *   - a member removal that could not get its locks → 503 `removal_busy`;
  *   - typed member-registration failures → their mapped status (spec §8.6);
  *   - any error carrying a 4xx status (via `.status` / `.statusCode` / `.code` /
  *     `.response.*`) is FORWARDED with a sanitized message — this is FIX-B: raw
@@ -197,6 +199,17 @@ export function clerumErrorHandler(
       'A session could not be issued right now. Try again in two seconds.',
       true
     )
+    return
+  }
+
+  if (err instanceof MemberRemovalBusyError) {
+    log.warn(
+      { event: err.code, sqlState: sqlStateOf(err.cause), correlationId },
+      'member removal could not get its locks'
+    )
+    res.setHeader('Retry-After', '5')
+    res.setHeader('Cache-Control', 'no-store')
+    res.status(503).json({ error: err.code, message: err.message, correlationId })
     return
   }
 

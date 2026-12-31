@@ -1,4 +1,4 @@
-import type { DbClient } from '../db.js'
+import type { DbClient, DbTransactionClient } from '../db.js'
 import { decryptOAuthSecret, encryptOAuthSecret } from './encryption.js'
 
 /**
@@ -495,8 +495,18 @@ function installIdentityFence(
 }
 
 /**
- * Read one grant row, decrypting tokens. Returns null when no row exists, or when
- * an mcp-server row belongs to a different installation than `input.crUid`.
+ * Whether the account of a personal grant row is active. `user_id` is text
+ * without a foreign key, so the comparison is made as text.
+ */
+const GRANT_OF_ACTIVE_ACCOUNT = `EXISTS (
+  SELECT 1 FROM users account
+   WHERE account.id::text = oauth_grants.user_id AND account.lifecycle_state = 'active')`
+
+/**
+ * Read one grant row, decrypting tokens. Returns null when no row exists, when an
+ * mcp-server row belongs to a different installation than `input.crUid`, or when
+ * a recipe asks for the grant of an account that is not active. The brokers of
+ * mcp-server grants check the account before they read (`hostAccessForUser`).
  */
 export async function getOAuthGrant(
   db: DbClient,
@@ -514,7 +524,7 @@ export async function getOAuthGrant(
            WHERE owner_kind = $1 AND recipe_namespace = $2 AND recipe_name = $3
              AND user_id = $4 AND oauth_client_id = $5 AND grant_kind = 'user'${
                input.requireBackground ? ' AND background = true' : ''
-             }${fence.sql}`,
+             }${ownerKind === 'recipe' ? ` AND ${GRANT_OF_ACTIVE_ACCOUNT}` : ''}${fence.sql}`,
           [
             ownerKind,
             input.recipeNamespace,
@@ -703,6 +713,83 @@ export async function deleteOAuthGrantsForServer(
     [coords.recipeNamespace, coords.recipeName, coords.crUid]
   )
   return result.rowCount ?? 0
+}
+
+/**
+ * Lock every personal grant of one user until the transaction ends. A refresh in
+ * flight holds the row of its grant while it calls the provider, so this can wait
+ * for as long as that call takes. Take it before any lock that others share.
+ */
+export async function lockUserOAuthGrantsForUser(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<void> {
+  await db.query(
+    `SELECT id
+       FROM oauth_grants
+      WHERE grant_kind = 'user' AND user_id = $1
+      ORDER BY id
+      FOR UPDATE`,
+    [userId]
+  )
+}
+
+/**
+ * Lock what a personal grant is written under: the stored row of its key, if
+ * there is one, and then the account, which must be active. Returns `false` for
+ * an account that is retired or does not exist; the caller then writes nothing.
+ *
+ * The removal of a member takes the same two locks in the same order
+ * (`lockMemberAccessWriters`, then the `users` row). So a removal either deletes
+ * the grant written here, or is seen here.
+ */
+export async function lockPersonalGrantOfActiveAccount(
+  txClient: DbTransactionClient,
+  key: Extract<OAuthGrantKey, { grantKind: 'user' }>
+): Promise<boolean> {
+  await lockOAuthGrantForRefresh(txClient, key)
+  const account = await txClient.query(
+    `SELECT 1 FROM users
+      WHERE id::text = $1 AND lifecycle_state = 'active'
+      FOR SHARE`,
+    [key.userId]
+  )
+  return (account.rowCount ?? 0) > 0
+}
+
+/** A personal grant removed by {@link deleteUserOAuthGrantsForUser}. */
+export interface DeletedUserOAuthGrant {
+  ownerKind: string
+  recipeNamespace: string
+  recipeName: string
+}
+
+/**
+ * Delete every personal (`grant_kind = 'user'`) grant of one user, across owner
+ * domains and installations, and return the rows removed. Used when the user is
+ * removed.
+ *
+ * `shared` grants are left alone: they belong to their Context, and
+ * `bootstrapped_by_user_id` is audit only. `service` grants carry no user.
+ * The caller locked the rows with {@link lockUserOAuthGrantsForUser} before.
+ */
+export async function deleteUserOAuthGrantsForUser(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<DeletedUserOAuthGrant[]> {
+  const result = await db.query(
+    `DELETE FROM oauth_grants
+      WHERE grant_kind = 'user' AND user_id = $1
+      RETURNING owner_kind, recipe_namespace, recipe_name`,
+    [userId]
+  )
+  return (
+    result.rows as Array<{ owner_kind: string; recipe_namespace: string; recipe_name: string }>
+  ).map(row => ({
+    ownerKind: row.owner_kind,
+    recipeNamespace: row.recipe_namespace,
+    recipeName: row.recipe_name,
+  }))
 }
 
 /**
@@ -934,6 +1021,7 @@ export async function listUserGrantsForServer(
 /**
  * List the userIds with a background-consented user grant for (recipe, client).
  * SEC-6: scoped to one recipe + client; returns opaque platform user ids only.
+ * An account that is not active is left out.
  */
 export async function listBackgroundUserGrants(
   db: DbClient,
@@ -943,6 +1031,7 @@ export async function listBackgroundUserGrants(
     `SELECT user_id FROM oauth_grants
      WHERE owner_kind = 'recipe' AND recipe_namespace = $1 AND recipe_name = $2
        AND oauth_client_id = $3 AND grant_kind = 'user' AND background = true
+       AND ${GRANT_OF_ACTIVE_ACCOUNT}
      ORDER BY user_id`,
     [key.recipeNamespace, key.recipeName, key.oauthClientId]
   )
@@ -1028,8 +1117,8 @@ function remoteGrantKeyFromRow(row: RemoteGrantWindowDbRow): OAuthGrantKey {
  * expiry in `(now+Br, now+Bp]`, and `grant_kind='shared' OR (grant_kind='user' AND
  * background=true)` (SEC-5: unattended use only — non-background user grants are
  * excluded here as a first line of defense, `requireBackground:true` being the
- * second), sealed to an installation (`cr_uid IS NOT NULL`). Returns the flavored
- * keys; tokens are never read.
+ * second) of an active account, sealed to an installation (`cr_uid IS NOT NULL`).
+ * Returns the flavored keys; tokens are never read.
  */
 export async function listRemoteGrantsInProactiveWindow(
   db: DbClient,
@@ -1044,7 +1133,8 @@ export async function listRemoteGrantsInProactiveWindow(
         AND access_token_expires_at IS NOT NULL
         AND access_token_expires_at > NOW() + ($1::bigint * INTERVAL '1 millisecond')
         AND access_token_expires_at <= NOW() + ($2::bigint * INTERVAL '1 millisecond')
-        AND (grant_kind = 'shared' OR (grant_kind = 'user' AND background = true))
+        AND (grant_kind = 'shared'
+             OR (grant_kind = 'user' AND background = true AND ${GRANT_OF_ACTIVE_ACCOUNT}))
         -- An unsealed (legacy) row has no installation the sweep could check it
         -- against: the key built from it would match nothing in the fenced reader.
         -- The fenced reader serves an unsealed row only to a baked key of the same

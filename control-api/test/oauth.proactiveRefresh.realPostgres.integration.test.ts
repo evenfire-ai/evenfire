@@ -32,6 +32,7 @@ import {
 } from '../src/oauth/store.js'
 import { getAccessToken } from '../src/oauth/tokenHelper.js'
 import { type McpServerResource, normalizeMcpServerOwnerDecl } from '../src/routes/mcpOauth.js'
+import { seedActiveMember } from './fixtures/contextAllowlist.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { MockGateway } from './mockGateway.js'
 
@@ -257,8 +258,8 @@ describeRealPostgres('oauth proactive refresh — enumeration + claim (real Post
     await seedShared('e-shared-reactive', 'ctx-r', 'remote', REACTIVE_SEC)
     await seedShared('e-shared-nullexp', 'ctx-n', 'remote', undefined)
     await seedShared('e-shared-baked', 'ctx-b', 'google', IN_WINDOW_SEC) // non-remote
-    await seedUser('e-user-bg', 'u-bg', true, IN_WINDOW_SEC)
-    await seedUser('e-user-nobg', 'u-nobg', false, IN_WINDOW_SEC)
+    await seedUser('e-user-bg', await seedActiveMember(db, {}), true, IN_WINDOW_SEC)
+    await seedUser('e-user-nobg', await seedActiveMember(db, {}), false, IN_WINDOW_SEC)
     // Recipe-domain grant in-window: must never be touched by the mcpserver sweep.
     await upsertOAuthGrant(db, KEY, {
       grantKind: 'user',
