@@ -1,4 +1,5 @@
 import { expect } from '@playwright/test'
+import { adminLogin } from '../../../../tests/e2e/helpers/adminLogin'
 import {
   cleanupWorkflowQuadrantRuntimeResidues,
   cleanupWorkflowRuntimeResources,
@@ -63,18 +64,24 @@ async function adminFetch(input: string, init: RequestInit): Promise<Response> {
   throw new Error('admin fetch retry loop exhausted')
 }
 
-async function adminLogin(): Promise<string> {
-  const response = await adminFetch(`${CONTROL_API}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: ADMIN_USERNAME, password: requireAdminPassword() }),
+async function signInAdmin(): Promise<string> {
+  const { cookie } = await adminLogin({
+    baseUrl: CONTROL_API,
+    username: ADMIN_USERNAME,
+    password: requireAdminPassword(),
+    send: async ({ method, url, body }) => {
+      const response = await adminFetch(url, {
+        method,
+        ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body }),
+      })
+      return {
+        status: response.status,
+        setCookies: response.headers.getSetCookie(),
+        body: await response.text(),
+      }
+    },
   })
-  const { status, body } = await readResponse(response)
-  expect(status, body).toBe(200)
-
-  const parsed = JSON.parse(body) as { token?: string }
-  expect(parsed.token, 'admin login must return a token').toBeTruthy()
-  return parsed.token as string
+  return cookie
 }
 
 function parseResponseEnvelope(body: string): Record<string, unknown> {
@@ -86,10 +93,10 @@ function parseResponseEnvelope(body: string): Record<string, unknown> {
 }
 
 export async function adminCreateTeamForUser(name: string, userId: string): Promise<string> {
-  const token = await adminLogin()
+  const cookie = await signInAdmin()
   const response = await adminFetch(`${CONTROL_API}/api/v1/admin/teams`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ name }),
   })
   const result = await readResponse(response)
@@ -102,7 +109,7 @@ export async function adminCreateTeamForUser(name: string, userId: string): Prom
   // POST /admin/teams creates the team only; membership is a separate call.
   const memberResponse = await adminFetch(`${CONTROL_API}/api/v1/admin/teams/${id}/members`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
     body: JSON.stringify({ userId, role: 'admin' }),
   })
   const memberResult = await readResponse(memberResponse)
@@ -145,12 +152,12 @@ export async function grantTeamThroughAdminRoute(
   name: string,
   teamId: string
 ): Promise<void> {
-  const token = await adminLogin()
+  const cookie = await signInAdmin()
   const response = await adminFetch(
     `${CONTROL_API}/api/v1/admin/workflows/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/team-grants`,
     {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ teamIds: [teamId] }),
     }
   )
@@ -167,12 +174,12 @@ export async function allowTeamApprovalThroughAdminRoute(
   name: string,
   teamId: string
 ): Promise<void> {
-  const token = await adminLogin()
+  const cookie = await signInAdmin()
   const response = await adminFetch(
     `${CONTROL_API}/api/v1/admin/workflow-recipes/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/allowed-teams/${encodeURIComponent(teamId)}`,
     {
       method: 'PUT',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Cookie: cookie },
     }
   )
   const result = await readResponse(response)
@@ -195,12 +202,12 @@ export async function setUserWorkflowGrantsThroughAdminRoute(
   name: string,
   userIds: string[]
 ): Promise<void> {
-  const token = await adminLogin()
+  const cookie = await signInAdmin()
   const grantResponse = await adminFetch(
     `${CONTROL_API}/api/v1/admin/workflows/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/grants`,
     {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
       body: JSON.stringify({ userIds }),
     }
   )
@@ -213,7 +220,7 @@ export async function setUserWorkflowGrantsThroughAdminRoute(
 
   const listResponse = await adminFetch(
     `${CONTROL_API}/api/v1/admin/workflows/${encodeURIComponent(namespace)}/${encodeURIComponent(name)}/grants`,
-    { headers: { Authorization: `Bearer ${token}` } }
+    { headers: { Cookie: cookie } }
   )
   const list = await readResponse(listResponse)
   expect(list.status, list.body).toBe(200)

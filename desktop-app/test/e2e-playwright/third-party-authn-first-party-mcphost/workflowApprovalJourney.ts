@@ -1,5 +1,6 @@
 import { expect } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { adminLogin } from '../../../../tests/e2e/helpers/adminLogin'
 import { EXT_API, K8S_CONTEXT, RECIPE_NS, apiRequest } from '../workflowUi'
 import {
   TELEGRAM_CHANNEL_NAME,
@@ -84,19 +85,13 @@ function requireAdminPassword(): string {
   return password
 }
 
-async function adminLogin(): Promise<string> {
-  const response = await fetch(`${CONTROL_API}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: ADMIN_USERNAME, password: requireAdminPassword() }),
+async function signInAdmin(): Promise<string> {
+  const { cookie } = await adminLogin({
+    baseUrl: CONTROL_API,
+    username: ADMIN_USERNAME,
+    password: requireAdminPassword(),
   })
-  const body = await response.text()
-  expect(response.status, body).toBe(200)
-  const sessionCookie = (response.headers.get('set-cookie') ?? '').split(';', 1)[0]
-  expect(sessionCookie, 'admin login must set the HttpOnly session cookie').toMatch(
-    /^control_ui_admin_session=/
-  )
-  return sessionCookie
+  return cookie
 }
 
 export function buildWorkflowRecipe(name: string, marker: string): string {
@@ -169,7 +164,7 @@ export async function grantWorkflowRecipeToUsers(
   recipeName: string,
   userIds: string[]
 ): Promise<void> {
-  const sessionCookie = await adminLogin()
+  const sessionCookie = await signInAdmin()
   const response = await fetch(
     `${CONTROL_API}/api/v1/admin/workflows/${encodeURIComponent(RECIPE_NS)}/${encodeURIComponent(recipeName)}/grants`,
     {

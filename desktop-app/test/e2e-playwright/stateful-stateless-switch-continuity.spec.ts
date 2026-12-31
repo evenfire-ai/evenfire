@@ -18,7 +18,7 @@
  * - `CONTROL_API_BASE_URL` (or `E2E_CONTROL_API_URL`) and the admin password
  *   (`E2E_ADMIN_PASSWORD` / `ADMIN_PASSWORD` / `ADMIN_PASS` /
  *   `TEST_ADMIN_PASSWORD`) are required; `TEST_ADMIN_USERNAME` defaults to
- *   `admin`.
+ *   `admin`. With unified accounts `ADMIN_EMAIL` is required instead.
  * - `EXTERNAL_REST_API_BASE_URL` and `RPC_PROXY_BASE_URL` (aliases and
  *   defaults in `qa-recorder-helpers.ts`) are the Desktop targets. All three
  *   URLs must be loopback and healthy; `assertAllowedTarget` waives both
@@ -37,6 +37,7 @@ import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import nodePath from 'node:path'
 import { promisify } from 'node:util'
+import { adminLogin } from '../../../tests/e2e/helpers/adminLogin'
 import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
 import { assertBranchProfileContext } from './helpers/branchProfileContext'
 import {
@@ -76,7 +77,6 @@ async function expectCheckoutBuild(app: ElectronApplication): Promise<void> {
 const HOST_NAMESPACE = 'mcp-host'
 const WORKSPACE_PATH = '/workspace'
 const POD_READY_TIMEOUT_MS = 300_000
-const ADMIN_SESSION_COOKIE = 'control_ui_admin_session'
 
 // E2E_GUARDIAN_IPC_FLOW: Desktop sends RPC through Electron's main process,
 // which page.waitForResponse cannot observe. The business signals are the
@@ -142,22 +142,13 @@ class AdminApi {
       process.env.ADMIN_PASS,
       process.env.TEST_ADMIN_PASSWORD,
     ])
-    const response = await fetch(`${origin}/api/v1/admin/auth/login`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+    const { cookie } = await adminLogin({
+      baseUrl: origin,
+      username,
+      usernameVariable: 'TEST_ADMIN_USERNAME',
+      password,
     })
-    if (!response.ok) {
-      throw new Error(`admin login returned HTTP ${response.status}: ${await response.text()}`)
-    }
-    const pair = response.headers
-      .getSetCookie()
-      .map(value => value.split(';')[0].trim())
-      .find(p => p.startsWith(`${ADMIN_SESSION_COOKIE}=`))
-    if (!pair || pair === `${ADMIN_SESSION_COOKIE}=`) {
-      throw new Error(`admin login did not set ${ADMIN_SESSION_COOKIE}`)
-    }
-    return new AdminApi(origin, pair)
+    return new AdminApi(origin, cookie)
   }
 
   private async call(

@@ -1,4 +1,5 @@
 import { type Page, expect } from '@playwright/test'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import { watchdogStep } from './e2eTestUtils'
 import {
   CHANNELS_NS,
@@ -36,7 +37,7 @@ function externalChannelsNav(page: Page) {
 }
 
 function loginUsernameInput(page: Page) {
-  return page.getByLabel(/Username(?: or email)?/i)
+  return page.locator('#cu-login-user')
 }
 
 async function controlUiWatchdogStep<T>(
@@ -92,7 +93,7 @@ async function loginControlUi(page: Page, baseUrl: string): Promise<void> {
     timeout: 30_000,
   })
   if (await usernameInput.isVisible().catch(() => false)) {
-    await usernameInput.fill(ADMIN_USERNAME)
+    await usernameInput.fill(await adminSignInNameOn(page, ADMIN_USERNAME))
     await page.getByLabel('Password').fill(requireAdminPassword())
     const signInButton = page.getByRole('button', { name: /^Sign in$/ })
     await expect(signInButton).toBeEnabled({ timeout: 10_000 })

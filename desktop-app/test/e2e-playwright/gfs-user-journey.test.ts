@@ -22,6 +22,7 @@ import {
   seedGfsFileFixture,
   uniqueGfsFixtureName,
 } from '../../../tests/e2e/gfsUiFixtures'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import { openResourcesNavItem } from './navigationHelpers'
 import { launchAndLogin } from './workflowUi'
 
@@ -59,7 +60,7 @@ async function expectedShortGfsResourceName(name: string): Promise<string> {
 async function loginControlUi(page: Page): Promise<void> {
   await page.goto(CONTROL_UI)
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible({ timeout: 15_000 })
-  await page.getByLabel('Username or email').fill(ADMIN_USER)
+  await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USER))
   await page.getByLabel(/password/i).fill(ADMIN_PASS)
   await page.getByRole('button', { name: 'Sign in' }).last().click()
   await expect(page.getByRole('navigation', { name: 'Main sections' })).toBeVisible({

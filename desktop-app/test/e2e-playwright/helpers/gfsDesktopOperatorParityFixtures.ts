@@ -21,6 +21,7 @@ import {
   sqlLiteral,
 } from '../../../../tests/e2e/gfsFixtureCore'
 import { cleanupGfsFixture } from '../../../../tests/e2e/gfsResourceFixtures'
+import { AdminLoginError, adminSetup } from '../../../../tests/e2e/helpers/adminLogin'
 import {
   GFS_OPERATOR_SETUP_PATH,
   type GfsOperatorGenerationChainExpectation,
@@ -388,39 +389,32 @@ export class GfsDesktopOperatorJourney {
   }
 
   async bootstrapInitialAdmin(): Promise<{ controlAdminId: string }> {
-    // The service base remains root-scoped so the global setup can probe
-    // /health; application routes are mounted under the production /api/v1
-    // prefix and must use that supported path explicitly.
-    const response = await fetch(`${this.controlApiUrl}${GFS_OPERATOR_SETUP_PATH}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        email: this.operatorEmail,
-        username: this.operatorUsername,
-        password: this.operatorPassword,
-        seedDesktopPassword: true,
-      }),
-      signal: AbortSignal.timeout(30_000),
-    })
-    const body = (await response.json().catch(() => ({}))) as {
-      error?: string
-      me?: { id?: string; email?: string; username?: string }
-    }
-    if (response.status === 409) {
-      throw new Error(
-        `[GFS-OPERATOR-E2E] ${GFS_OPERATOR_SETUP_PATH} returned 409. This one-shot journey requires a fresh, branch-owned profile whose bootstrap has not been consumed; no database reset or link insertion is performed by the suite.`
-      )
-    }
-    if (response.status !== 200 || !UUID_RE.test(body.me?.id ?? '')) {
-      throw new Error(
-        `[GFS-OPERATOR-E2E] ${GFS_OPERATOR_SETUP_PATH} returned HTTP ${response.status}: ${body.error ?? JSON.stringify(body)}`
-      )
-    }
-    expect(body.me).toMatchObject({
+    const { mode, me } = await adminSetup({
+      baseUrl: this.controlApiUrl,
       email: this.operatorEmail,
       username: this.operatorUsername,
+      name: this.operatorUsername,
+      password: this.operatorPassword,
+      seedDesktopPassword: true,
+    }).catch((error: unknown) => {
+      if (error instanceof AdminLoginError && error.status === 409) {
+        throw new Error(
+          `[GFS-OPERATOR-E2E] ${GFS_OPERATOR_SETUP_PATH} returned 409. This one-shot journey requires a fresh, branch-owned profile whose bootstrap has not been consumed; no database reset or link insertion is performed by the suite.`
+        )
+      }
+      throw new Error(`[GFS-OPERATOR-E2E] ${(error as Error).message}`)
     })
-    return { controlAdminId: body.me!.id! }
+    if (!UUID_RE.test(me?.id ?? '')) {
+      throw new Error(
+        `[GFS-OPERATOR-E2E] ${GFS_OPERATOR_SETUP_PATH} returned no administrator: ${JSON.stringify(me)}`
+      )
+    }
+    expect(me).toMatchObject({
+      email: this.operatorEmail,
+      // With unified accounts the address is the username.
+      username: mode === 'canonical' ? this.operatorEmail : this.operatorUsername,
+    })
+    return { controlAdminId: me.id }
   }
 
   readOperatorLink(): OperatorLinkRow | null {
@@ -769,8 +763,8 @@ export class GfsDesktopOperatorJourney {
     this.controlPage = await this.controlContext.newPage()
     const page = this.requiredControlPage()
     await page.goto('/')
-    await expect(page.getByLabel('Username or email')).toBeVisible({ timeout: 20_000 })
-    await page.getByLabel('Username or email').fill(this.operatorEmail)
+    await expect(page.locator('#cu-login-user')).toBeVisible({ timeout: 20_000 })
+    await page.locator('#cu-login-user').fill(this.operatorEmail)
     await page.getByLabel(/password/i).fill(this.operatorPassword)
     await page.getByRole('button', { name: 'Sign in', exact: true }).click()
     await expect(page.getByRole('navigation', { name: 'Main sections' })).toBeVisible({

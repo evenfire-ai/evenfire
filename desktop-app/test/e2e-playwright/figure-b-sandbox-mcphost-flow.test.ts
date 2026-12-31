@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import type { WorkflowRunArtifact, WorkflowRunListItem } from '../../src/types'
 import {
   adminCreateTeamForUser,
@@ -332,7 +333,7 @@ async function controlUiLogin(page: Page): Promise<void> {
   await page.goto(CONTROL_UI)
 
   const workflowNav = page.getByRole('button', { name: /Workflow Recipes/i })
-  const usernameField = page.getByLabel('Username')
+  const usernameField = page.locator('#cu-login-user')
   const passwordField = page.getByLabel('Password')
   const signInButton = page.getByRole('button', { name: /^Sign in$/ })
   await expect
@@ -355,7 +356,7 @@ async function controlUiLogin(page: Page): Promise<void> {
 
   await expect(usernameField).toBeVisible()
   await expect(passwordField).toBeVisible()
-  await usernameField.fill(ADMIN_USERNAME)
+  await usernameField.fill(await adminSignInNameOn(page, ADMIN_USERNAME))
   await passwordField.fill(password)
   await expect(signInButton).toBeEnabled()
   await signInButton.click()

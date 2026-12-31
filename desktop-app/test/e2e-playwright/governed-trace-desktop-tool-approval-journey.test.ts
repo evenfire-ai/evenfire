@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import { expect, test } from './fixtures.js'
 import {
   type TerminalApproval,
@@ -40,7 +41,7 @@ async function loginControlUi(page: Page): Promise<void> {
   const authenticatedNav = page.getByRole('navigation', { name: 'Main sections' })
   await expect(signIn.or(authenticatedNav)).toBeVisible({ timeout: 20_000 })
   if (await signIn.isVisible()) {
-    await page.getByLabel('Username or email').fill(ADMIN_USER)
+    await page.locator('#cu-login-user').fill(await adminSignInNameOn(page, ADMIN_USER))
     await page.getByLabel('Password').fill(ADMIN_PASSWORD)
     await expect(signIn).toBeEnabled()
     await signIn.click()

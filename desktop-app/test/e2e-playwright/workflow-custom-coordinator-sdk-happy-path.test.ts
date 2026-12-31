@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import {
   E2E_EMAIL,
   EXT_API,
@@ -638,11 +639,11 @@ async function waitForDesktopTriggerSuccess(page: Page): Promise<void> {
 async function controlUiLogin(page: Page): Promise<string> {
   const password = requireAdminPassword()
   await page.goto(CONTROL_UI)
-  const usernameInput = page.getByLabel('Username')
+  const usernameInput = page.locator('#cu-login-user')
   const passwordInput = page.getByLabel('Password')
   await expect(usernameInput).toBeVisible({ timeout: 20_000 })
   await expect(passwordInput).toBeVisible({ timeout: 20_000 })
-  await usernameInput.fill(ADMIN_USERNAME)
+  await usernameInput.fill(await adminSignInNameOn(page, ADMIN_USERNAME))
   await passwordInput.fill(password)
   const signInButton = page.getByRole('button', { name: /^Sign in$/ })
   await expect(signInButton).toBeEnabled({ timeout: 10_000 })

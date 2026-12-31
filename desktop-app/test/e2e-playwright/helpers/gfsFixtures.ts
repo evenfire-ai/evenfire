@@ -21,6 +21,7 @@ import {
   sqlLiteral,
   uniqueGfsFixtureName,
 } from '../../../../tests/e2e/gfsUiFixtures'
+import { adminLogin } from '../../../../tests/e2e/helpers/adminLogin'
 import { seedIssue797SourceShare } from './gfsAclShareFixtures'
 import {
   type ManagedGfsAgent,
@@ -230,28 +231,15 @@ export async function revokeGfsGrantViaControlApi(grantId: string): Promise<void
       process.env.ADMIN_PASS ||
       process.env.TEST_ADMIN_PASSWORD ||
       'admin123!'
-    const login = await api.post('/api/v1/admin/auth/login', {
-      data: { username, password },
-    })
-    if (!login.ok()) {
-      throw new Error(
-        `audited GFS revoke admin login failed with HTTP ${login.status()}: ${await login.text()}`
-      )
-    }
     // The admin session cookie is issued Secure; Playwright's cookie jar
     // rightly refuses to send Secure cookies over the http:// port-forward, so
     // API-only consumers send the captured value as an explicit Cookie header
     // (same pattern as the root suite's adminSessionCookieHeader helper).
-    const sessionCookie = (await api.storageState()).cookies.find(
-      cookie => cookie.name === 'control_ui_admin_session'
-    )
-    if (!sessionCookie?.value) {
-      throw new Error('audited GFS revoke admin login did not set control_ui_admin_session')
-    }
+    const { cookie } = await adminLogin({ baseUrl: base.origin, username, password })
     const response = await api.delete(`/api/v1/gfs/grants/${encodeURIComponent(grantId)}`, {
       headers: {
         'X-Request-Id': `e2e-797-revoke-${Date.now()}`,
-        cookie: `${sessionCookie.name}=${sessionCookie.value}`,
+        cookie,
       },
     })
     if (!response.ok()) {

@@ -5,7 +5,7 @@
  * user-side trigger with custom inputs and real-time progress visibility.
  * Validates the full chain:
  *
- *   control-api (admin JWT)
+ *   control-api (admin session cookie)
  *     → POST /admin/recipes                 (canonical sandbox-recipes ns)
  *     → wait status=Active + pods Ready
  *     → PUT /admin/workflows/:ns/:name/grants   (grant test@clerum.io)
@@ -21,7 +21,7 @@
  *     → fill custom values (industry, competitors, focus_areas)
  *     → click Trigger + observe success toast + new run row
  *     → watch run phase Pending → Running → (terminal)
- *   legacy control-api artifact check (admin JWT; not Desktop acceptance)
+ *   legacy control-api artifact check (admin session cookie; not Desktop acceptance)
  *     → GET /admin/workflows/:ns/:name/runs/:runId/artifacts/:file/download
  *     → verify PDF content (%PDF magic bytes + size > 0)
  *
@@ -45,7 +45,8 @@
  * -------------
  *  - clerum-test cluster with port-forwards on :8090, :8091, :8094.
  *  - ZAI_API_KEY present in mcp-host-secrets (verified in the setup phase).
- *  - ADMIN_PASSWORD env var (default 'changeme123!') valid for admin auth.
+ *  - ADMIN_PASSWORD env var (default 'changeme123!') valid for admin auth;
+ *    with unified accounts also ADMIN_EMAIL.
  *  - test@clerum.io seeded via scripts/minikube/seed-test-data.sh.
  */
 import { expect, test } from '@playwright/test'
@@ -53,6 +54,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { adminLogin } from '../../../tests/e2e/helpers/adminLogin'
 import {
   E2E_EMAIL,
   EXT_API,
@@ -83,7 +85,7 @@ function requireAdminPassword(): string {
   const value = process.env.E2E_ADMIN_PASSWORD || process.env.ADMIN_PASSWORD
   if (!value) {
     throw new Error(
-      'E2E_ADMIN_PASSWORD is required to acquire an admin JWT for recipe ' +
+      'E2E_ADMIN_PASSWORD is required to sign in the administrator for recipe ' +
         'creation + grants. Set it in .env.e2e or the command-line env.'
     )
   }
@@ -101,19 +103,14 @@ const WEB_SEARCH_PUBLIC_WEB_EGRESS_BINDINGS = [{ egressClass: 'public-web' }]
 // failure instead of waiting out the full timeout.
 const TERMINAL_PHASES = new Set(['Succeeded', 'Failed', 'Canceled'])
 
-async function adminLogin(): Promise<string> {
-  const password = requireAdminPassword()
-  const { status, body } = await apiRequest(
-    'POST',
-    `${CONTROL_API}/api/v1/admin/auth/login`,
-    JSON.stringify({ username: ADMIN_USERNAME, password })
-  )
-  if (status !== 200) {
-    throw new Error(`admin login failed (HTTP ${status}): ${body}`)
-  }
-  const parsed = JSON.parse(body) as { token?: string }
-  if (!parsed.token) throw new Error('admin login missing token')
-  return parsed.token
+async function signInAdmin(): Promise<string> {
+  const { cookie } = await adminLogin({
+    baseUrl: CONTROL_API,
+    username: ADMIN_USERNAME,
+    usernameVariable: 'E2E_ADMIN_USERNAME',
+    password: requireAdminPassword(),
+  })
+  return cookie
 }
 
 function buildRecipeSpec(name: string): Record<string, unknown> {
@@ -217,24 +214,24 @@ function buildRecipeSpec(name: string): Record<string, unknown> {
   }
 }
 
-async function apiCreateRecipe(adminToken: string, name: string): Promise<void> {
+async function apiCreateRecipe(adminCookie: string, name: string): Promise<void> {
   const { status, body } = await apiRequest(
     'POST',
     `${CONTROL_API}/api/v1/admin/recipes`,
     JSON.stringify(buildRecipeSpec(name)),
-    { Authorization: `Bearer ${adminToken}` }
+    { Cookie: adminCookie }
   )
   if (status !== 201) {
     throw new Error(`POST /admin/recipes failed (HTTP ${status}): ${body}`)
   }
 }
 
-async function apiGrantRecipe(adminToken: string, name: string, userId: string): Promise<void> {
+async function apiGrantRecipe(adminCookie: string, name: string, userId: string): Promise<void> {
   const { status, body } = await apiRequest(
     'PUT',
     `${CONTROL_API}/api/v1/admin/workflows/${RECIPE_NS}/${name}/grants`,
     JSON.stringify({ userIds: [userId] }),
-    { Authorization: `Bearer ${adminToken}` }
+    { Cookie: adminCookie }
   )
   if (status !== 200) {
     throw new Error(`PUT /grants failed (HTTP ${status}): ${body}`)
@@ -320,7 +317,7 @@ async function assertExternalWorkflowRead(
   return readBody as Record<string, unknown>
 }
 
-async function waitForRecipeReady(adminToken: string, name: string): Promise<void> {
+async function waitForRecipeReady(adminCookie: string, name: string): Promise<void> {
   // CRD status.phase is lowercase per workflow-recipes/src/types.ts:RecipePhase
   // enum. Happy path: candidate -> deploying -> active. `failed` is terminal
   // and should abort the test instead of timing out.
@@ -332,7 +329,7 @@ async function waitForRecipeReady(adminToken: string, name: string): Promise<voi
       'GET',
       `${CONTROL_API}/api/v1/admin/workflows/${RECIPE_NS}/${name}`,
       undefined,
-      { Authorization: `Bearer ${adminToken}` }
+      { Cookie: adminCookie }
     )
     if (status === 200) {
       const parsed = JSON.parse(body) as { status?: { phase?: string } }
@@ -350,7 +347,7 @@ async function waitForRecipeReady(adminToken: string, name: string): Promise<voi
 }
 
 async function downloadRunArtifactViaAdmin(
-  adminToken: string,
+  adminCookie: string,
   ns: string,
   name: string,
   runId: string,
@@ -361,7 +358,7 @@ async function downloadRunArtifactViaAdmin(
   // proves the artifact belongs to the run triggered through Desktop App.
   const res = await fetch(
     `${CONTROL_API}/api/v1/admin/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}/download`,
-    { headers: { Authorization: `Bearer ${adminToken}` } }
+    { headers: { Cookie: adminCookie } }
   )
   if (res.status !== 200) {
     const text = await res.text().catch(() => '')
@@ -485,15 +482,15 @@ test.describe('Desktop App — competitive-intel happy path', () => {
 
   test('creates, grants, triggers from Desktop App with custom inputs, observes progress, and validates run-scoped PDF artifact', async () => {
     // ── Setup A: admin creates recipe via control-api ─────────────────────
-    const adminToken = await adminLogin()
-    await apiCreateRecipe(adminToken, RECIPE_NAME)
+    const adminCookie = await signInAdmin()
+    await apiCreateRecipe(adminCookie, RECIPE_NAME)
 
     // ── Setup B: wait for reconciliation (coordinator + mcp-host + web-search Ready)
-    await waitForRecipeReady(adminToken, RECIPE_NAME)
+    await waitForRecipeReady(adminCookie, RECIPE_NAME)
 
     // ── Setup C: grant recipe to test@clerum.io ────────────────────────────
     const { userId, userToken } = await loginAs(E2E_EMAIL)
-    await apiGrantRecipe(adminToken, RECIPE_NAME, userId)
+    await apiGrantRecipe(adminCookie, RECIPE_NAME, userId)
 
     // Cross-check grant landed via external list (same path Desktop App uses).
     const listResponse = await apiRequest('GET', `${EXT_API}/api/v1/workflows`, undefined, {
@@ -609,7 +606,7 @@ test.describe('Desktop App — competitive-intel happy path', () => {
       expect(lastPhase, `run ${newRun!.id} reached terminal phase ${lastPhase}`).toBe('Succeeded')
 
       const pdf = await downloadRunArtifactViaAdmin(
-        adminToken,
+        adminCookie,
         RECIPE_NS,
         RECIPE_NAME,
         newRun!.id,

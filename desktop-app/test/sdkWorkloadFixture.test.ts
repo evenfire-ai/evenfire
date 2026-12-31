@@ -24,13 +24,15 @@ type GrantRequest = {
 }
 
 const originalAdminPassword = process.env.E2E_ADMIN_PASSWORD
+const SESSION_COOKIE = 'control_ui_admin_session=synthetic-admin-session'
 
-function response(body: unknown): Response {
-  return new Response(JSON.stringify(body), { status: 200 })
+// The first two requests ask how the administrator signs in, and do it.
+function grantCalls() {
+  return vi.mocked(fetch).mock.calls.slice(2)
 }
 
 function capturedGrantRequests(): GrantRequest[] {
-  const requests = vi.mocked(fetch).mock.calls.slice(1)
+  const requests = grantCalls()
   return requests.map(([, init]) => JSON.parse(String(init?.body)) as GrantRequest)
 }
 
@@ -39,7 +41,15 @@ describe('createSdkWorkloadGrants', () => {
     process.env.E2E_ADMIN_PASSWORD = 'test-only-password'
     vi.stubGlobal(
       'fetch',
-      vi.fn(() => Promise.resolve(response({ token: 'test-admin-token' })))
+      vi.fn((url: string) =>
+        Promise.resolve(
+          url.endsWith('/admin/auth/capabilities')
+            ? new Response(JSON.stringify({ identityMode: 'legacy', setup: 'done' }))
+            : new Response('{}', {
+                headers: { 'Set-Cookie': `${SESSION_COOKIE}; Path=/; HttpOnly` },
+              })
+        )
+      )
     )
   })
 
@@ -52,6 +62,11 @@ describe('createSdkWorkloadGrants', () => {
   it('uses the default SDK caller for every applicable grant', async () => {
     await createSdkWorkloadGrants('recipe-default', 'user-default')
 
+    // The grant routes read the session from the cookie only.
+    expect(grantCalls().map(([, init]) => new Headers(init?.headers).get('cookie'))).toEqual([
+      SESSION_COOKIE,
+      SESSION_COOKIE,
+    ])
     expect(capturedGrantRequests()).toEqual([
       {
         recipeNamespace: 'sandbox-recipes',

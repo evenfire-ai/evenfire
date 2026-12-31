@@ -1,5 +1,6 @@
 import { type Locator, type Page, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import { profilesSql, sqlLiteral } from './workflow-approval-quadrants/cluster'
 import { CONTROL_API, WORKFLOW_RECIPE_NS } from './workflow-approval-quadrants/constants'
 import { applyRecipe, cleanupRecipe } from './workflow-approval-quadrants/recipes'
@@ -435,7 +436,7 @@ async function loginControlUi(page: Page): Promise<void> {
   await page.goto(CONTROL_UI)
   await expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible({ timeout: 20_000 })
   const inputs = page.locator('input')
-  await inputs.nth(0).fill(ADMIN_USER)
+  await inputs.nth(0).fill(await adminSignInNameOn(page, ADMIN_USER))
   await inputs.nth(1).fill(ADMIN_PASSWORD)
   await page.getByRole('button', { name: 'Sign in' }).last().click()
   await expect(page.getByRole('link', { name: 'Plugins' })).toBeVisible({

@@ -2,6 +2,7 @@ import { expect } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { adminLogin } from '../../../../tests/e2e/helpers/adminLogin'
 import {
   kubectl,
   profilesSql,
@@ -54,19 +55,13 @@ function requireAdminPassword(): string {
   return password
 }
 
-async function adminLogin(): Promise<string> {
-  const username = process.env.E2E_ADMIN_USERNAME || process.env.ADMIN_USER || 'admin'
-  const response = await fetch(`${CONTROL_API}/api/v1/admin/auth/login`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password: requireAdminPassword() }),
+async function signInAdmin(): Promise<string> {
+  const { cookie } = await adminLogin({
+    baseUrl: CONTROL_API,
+    username: process.env.E2E_ADMIN_USERNAME || process.env.ADMIN_USER || 'admin',
+    password: requireAdminPassword(),
   })
-  const body = await response.text()
-  expect(response.status, body).toBe(200)
-  const parsed = JSON.parse(body) as { token?: string; o?: { token?: string } }
-  const token = parsed.token || parsed.o?.token
-  expect(token, 'admin login must return a token').toBeTruthy()
-  return token as string
+  return cookie
 }
 
 export function makeScopedSdkRecipeName(marker: string): string {
@@ -134,9 +129,8 @@ export async function createSdkWorkloadGrants(
   allowedCallers = [WORKLOAD_ID],
   includePromptBridge = true
 ): Promise<void> {
-  const token = await adminLogin()
   const headers = {
-    Authorization: `Bearer ${token}`,
+    Cookie: await signInAdmin(),
     'Content-Type': 'application/json',
   }
 

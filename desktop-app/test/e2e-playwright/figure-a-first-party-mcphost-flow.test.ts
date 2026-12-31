@@ -22,6 +22,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { adminSignInNameOn } from '../../../tests/e2e/helpers/adminLogin'
 import type { WorkflowRunArtifact, WorkflowRunListItem } from '../../src/types'
 import { fleetAgentSelector } from './helpers/agentIdentity.js'
 import { openAgentsPage } from './navigationHelpers.js'
@@ -270,7 +271,7 @@ async function controlUiLogin(page: Page): Promise<void> {
   const password = requireAdminPassword()
   await page.goto(CONTROL_UI)
   const pluginsNav = page.getByRole('link', { name: 'Plugins', exact: true })
-  const usernameField = page.getByLabel('Username')
+  const usernameField = page.locator('#cu-login-user')
   const passwordField = page.getByLabel('Password')
   const signInButton = page.getByRole('button', { name: /^Sign in$/ })
   await expect
@@ -289,7 +290,7 @@ async function controlUiLogin(page: Page): Promise<void> {
     .toMatch(/^(authenticated|login)$/)
   if (await pluginsNav.isVisible().catch(() => false)) return
 
-  await usernameField.fill(ADMIN_USERNAME)
+  await usernameField.fill(await adminSignInNameOn(page, ADMIN_USERNAME))
   await passwordField.fill(password)
   await expect(signInButton).toBeEnabled()
   await signInButton.click()

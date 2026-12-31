@@ -11,7 +11,7 @@ vi.mock('node:child_process', () => ({
 }))
 
 describe('discoverManagedGfsAgents', () => {
-  const context = 'clerum-codex-gfs-fixture-test'
+  const context = 'clerum-gfs-fixture-test-0123abcd'
   let secretRows: string
 
   beforeEach(() => {
