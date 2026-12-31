@@ -28,6 +28,8 @@ export type RenewalRequest = (signal: AbortSignal) => Promise<RenewalReply>
 export type RenewalFailure = {
   /** `refused` is a 401; `unanswered`, no answer to the last attempt; `failed`, any other one. */
   kind: 'refused' | 'unanswered' | 'failed'
+  /** Whether the server answered any attempt: the last one may be the only one that it did not. */
+  answered: boolean
   status?: number
   retryAfterMs?: number
 }
@@ -75,15 +77,15 @@ function attemptOnce(clock: SessionClock, request: RenewalRequest): Promise<Atte
   })
 }
 
-function resultOf(attempt: Attempt, renewed: SessionCredential): RenewalResult {
-  if (typeof attempt === 'string') return { kind: 'unanswered' }
+function resultOf(attempt: Attempt, renewed: SessionCredential, answered: boolean): RenewalResult {
+  if (typeof attempt === 'string') return { kind: 'unanswered', answered }
   const { status, retryAfterMs } = attempt
-  if (status === 401) return { kind: 'refused', status }
-  if (status !== 200) return { kind: 'failed', status, retryAfterMs }
+  if (status === 401) return { kind: 'refused', answered, status }
+  if (status !== 200) return { kind: 'failed', answered, status, retryAfterMs }
   const credential = readSessionCredential(attempt.token)
   return credential?.sid === renewed.sid && credential.userId === renewed.userId
     ? { kind: 'renewed', credential }
-    : { kind: 'failed', status }
+    : { kind: 'failed', answered, status }
 }
 
 export async function renewWithRetries(
@@ -94,15 +96,17 @@ export async function renewWithRetries(
   // On the wall clock, which goes on while the machine sleeps, like the server's 10 s.
   const firstSentAt = clock.now()
   let mayHaveRenewed = false
+  let answered = false
   for (let attempts = 1; ; attempts += 1) {
     const attempt = await attemptOnce(clock, request)
     if (typeof attempt === 'string') mayHaveRenewed = true
+    else answered = true
     if (attempts === MAX_ATTEMPTS || !worthRetrying(attempt, mayHaveRenewed))
-      return { result: resultOf(attempt, credential), attempts }
+      return { result: resultOf(attempt, credential, answered), attempts }
     if (attempt !== 'timeout')
       await new Promise<void>(resolve => clock.setTimeout(resolve, RETRY_PAUSE_MS))
     if (clock.now() - firstSentAt >= RETRY_WINDOW_MS)
-      return { result: resultOf(attempt, credential), attempts }
+      return { result: resultOf(attempt, credential, answered), attempts }
   }
 }
 
@@ -118,6 +122,8 @@ function worthRetrying(attempt: Attempt, mayHaveRenewed: boolean): boolean {
 const FIRST_STEP_MS = 30_000
 const MAX_STEP_MS = 5 * 60_000
 const OUTDATED_CLIENT_WAIT_MS = 5 * 60_000
+/** The least between a renewal that nobody answered and the next one. */
+const UNANSWERED_WAIT_MS = 5_000
 
 type Hold = {
   sid: string
@@ -127,6 +133,8 @@ type Hold = {
   /** How long the next failure without a longer reason waits. */
   stepMs: number
   outdated: boolean
+  /** On the monotonic clock, when the last renewal ended, if the server answered none of it. */
+  unansweredAt: number | null
 }
 
 /**
@@ -155,6 +163,17 @@ export class RenewalHold {
     return Math.ceil(Math.max(0, Math.min(byWall, byMonotonic)))
   }
 
+  /**
+   * What is left until the wait gives way to a user who needs the session now, or to a machine that
+   * woke up. The wait spares a server that said no, and then it never does. When nobody answered it
+   * was the network, and that may come back at any moment.
+   */
+  yieldsInMs(sid: string): number {
+    const since = this.of(sid)?.unansweredAt ?? null
+    if (since === null) return Infinity
+    return Math.max(0, UNANSWERED_WAIT_MS - (this.clock.monotonic() - since))
+  }
+
   /** When to try again: the end of the wait, or a new one if it is over. */
   nextTryMs(sid: string): number {
     return this.leftMs(sid) || (this.of(sid)?.stepMs ?? FIRST_STEP_MS)
@@ -168,8 +187,18 @@ export class RenewalHold {
     return this.of(sid)?.outdated ?? false
   }
 
-  start(sid: string, failure: RenewalFailure): void {
+  /** `early`: the renewal went out before the end of the wait, because it yielded. */
+  start(sid: string, failure: RenewalFailure, early = false): void {
     const previous = this.of(sid)
+    const unansweredAt = failure.answered ? null : this.clock.monotonic()
+    if (early && previous && unansweredAt !== null) {
+      // It changes nothing: who insists without a network must not lengthen the wait of the rest.
+      // It only keeps the least distance to the renewal that comes at the end of that wait.
+      const lengthMs = Math.max(this.leftMs(sid), UNANSWERED_WAIT_MS)
+      const until = this.clock.now() + lengthMs
+      this.hold = { ...previous, until, armedAt: unansweredAt, lengthMs, unansweredAt }
+      return
+    }
     const step = previous?.stepMs ?? FIRST_STEP_MS
     const tooOld = failure.status === 426
     const lengthMs = tooOld ? OUTDATED_CLIENT_WAIT_MS : Math.max(failure.retryAfterMs ?? 0, step)
@@ -180,6 +209,7 @@ export class RenewalHold {
       lengthMs,
       stepMs: tooOld ? step : Math.min(MAX_STEP_MS, step * 2),
       outdated: tooOld || (previous?.outdated ?? false),
+      unansweredAt,
     }
   }
 

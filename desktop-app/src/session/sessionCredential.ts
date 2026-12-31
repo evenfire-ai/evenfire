@@ -13,7 +13,10 @@ export type SessionCredential = Readonly<{
   expiresAtMs: number
 }>
 
-/** A V2 token takes about 1 KB, and servers refuse headers from some 8 KB on. */
+/**
+ * Only keeps something absurd out of a header. A V2 token takes about 1 KB, and it is for the server
+ * to refuse one that it finds too long: today, more than 4096 characters.
+ */
 const MAX_TOKEN_LENGTH = 8 * 1024
 /**
  * Three base64url parts and nothing else. Anything looser, such as a line break in the signature,

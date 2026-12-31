@@ -19,6 +19,8 @@ const DEADLINE_TICK_MS = 5 * 60_000
 const FIRST_STEP_MS = 30_000
 const MAX_STEP_MS = 5 * 60_000
 export const OUTDATED_WAIT_MS = 5 * 60_000
+/** The least after a renewal that no server answered. */
+export const UNANSWERED_WAIT_MS = 5_000
 
 export const renewAt = (credential: { expiresAtMs: number }) =>
   credential.expiresAtMs - RENEW_MARGIN_MS
@@ -95,6 +97,14 @@ const lastOf = <T>(list: T[], matches: (item: T, i: number, all: T[]) => boolean
   list[lastIndex(list, matches)]
 
 const isLarge = (r: RequestRecord) => r.bodyBytes >= LARGE_BODY_BYTES
+/** The wait after a renewal without successor: `ms` from `since`, by whichever clock goes further. */
+type Wait = { since: Instant; ms: number; answered: boolean }
+/** A jump of the clock may share its millisecond with something else; `order` tells them apart. */
+type Instant = { at: number; order: number }
+const endOf = (e: RenewalEpisode): Instant => ({ at: e.endedAt!, order: e.endedOrder! })
+/** A user who needs the session, or a machine that woke up. */
+const mayGoEarly = ({ trigger }: RenewalEpisode) => trigger === 'use' || trigger === 'wake'
+
 const renewed = (e: RenewalEpisode | undefined) => e?.endedAt !== undefined && e.status === 200
 
 export class SessionOracle {
@@ -661,13 +671,10 @@ export class SessionOracle {
   private renewalViolations(): string[] {
     const out: string[] = []
     for (const desktop of this.world.processes) {
-      const last = new Map<string, RenewalEpisode>()
       const perToken = new Map<string, number>()
       const seen = new Set<string>()
       for (const e of desktop.episodes) {
-        const before = last.get(e.sid)
-        last.set(e.sid, e)
-        const tooSoon = this.renewedTooSoon(desktop, before, e)
+        const tooSoon = this.renewedTooSoon(desktop, e)
         if (tooSoon) out.push(tooSoon)
         if (!seen.has(e.jti)) {
           seen.add(e.jti)
@@ -736,23 +743,89 @@ export class SessionOracle {
     return this.sinceRenewal(desktop.process.id, token, until) < RENEWAL_FLOOR_MS - 1
   }
 
-  private renewedTooSoon(
-    desktop: ModelDesktop,
-    before: RenewalEpisode | undefined,
-    e: RenewalEpisode
-  ): string | null {
+  private renewedTooSoon(desktop: ModelDesktop, e: RenewalEpisode): string | null {
     if ((e.trigger === 'deadline' || e.trigger === 'refusal') && this.underFloor(desktop, e))
       return `renewed (${e.trigger}) within 30 s of the renewal that brought the token`
-    if (before?.endedAt === undefined || renewed(before)) return null
+    const own = desktop.episodes.slice(0, desktop.episodes.indexOf(e))
+    const wait = this.waitAfter(own.filter(x => x.sid === e.sid))
     // Each call of a restore may renew once, and a jump of the clock may end the wait.
-    if (e.trigger === 'restore' || e.trigger === undefined) return null
-    if (this.jumpedBetween(before.endedAt, e.startedAt)) return null
-    const wait =
-      before.status === 426 ? OUTDATED_WAIT_MS : Math.max(FIRST_STEP_MS, waitAsked(before))
-    const gap = e.startedAt - before.endedAt
-    return gap < wait - 1_000
-      ? `renewed ${gap} ms after a failure (${before.status ?? 'no answer'}), before ${wait}`
-      : null
+    if (!wait || e.trigger === 'restore' || e.trigger === undefined) return null
+    if (this.jumpedBetween(wait.since.at, e.startedAt)) return null
+    const left = this.leftOf(wait, this.startOf(e))
+    if (left <= 1) return null
+    if (mayGoEarly(e) && !wait.answered) {
+      const since = this.awakeBetween(wait.since.at, e.startedAt)
+      if (since > UNANSWERED_WAIT_MS - 1) return null
+      return `renewed ${since} ms after a renewal that nobody answered`
+    }
+    return `renewed (${e.trigger}) ${left} ms before the end of its wait of ${wait.ms} ms`
+  }
+
+  /** Whether the client got an answer to any attempt of `e`. */
+  private wasAnswered(e: RenewalEpisode): boolean {
+    return e.attempts.some(tag => this.log.find(l => l.tag === tag)!.answeredAt !== undefined)
+  }
+
+  /** The wait that `episodes`, all of one session, leave behind. Null after a renewal that worked. */
+  private waitAfter(episodes: RenewalEpisode[]): Wait | null {
+    let step = FIRST_STEP_MS
+    let wait: Wait | null = null
+    for (const e of episodes) {
+      if (e.endedAt === undefined) continue
+      if (renewed(e)) {
+        step = FIRST_STEP_MS
+        wait = null
+        continue
+      }
+      const answered = this.wasAnswered(e)
+      const early: boolean =
+        wait !== null && !wait.answered && mayGoEarly(e) && this.leftOf(wait, this.startOf(e)) > 0
+      if (early && !answered) {
+        // Neither the end of the wait nor the length of the next one moves.
+        const ms: number = Math.max(this.leftOf(wait!, endOf(e)), UNANSWERED_WAIT_MS)
+        wait = { since: endOf(e), ms, answered }
+      } else if (e.status === 426) wait = { since: endOf(e), ms: OUTDATED_WAIT_MS, answered }
+      else {
+        wait = { since: endOf(e), ms: Math.max(step, waitAsked(e)), answered }
+        step = Math.min(MAX_STEP_MS, step * 2)
+      }
+    }
+    return wait
+  }
+
+  /** The wall clock counts a sleep, and the monotonic one does not go back. */
+  private leftOf({ since, ms }: Wait, until: Instant): number {
+    const wall = ({ at, order }: Instant) =>
+      at + (lastOf(this.world.skews, s => s.order <= order)?.skewMs ?? 0)
+    return ms - Math.max(wall(until) - wall(since), this.awakeBetween(since.at, until.at))
+  }
+
+  private startOf(e: RenewalEpisode): Instant {
+    return { at: e.startedAt, order: this.log.find(l => l.tag === e.attempts[0])!.order }
+  }
+
+  /**
+   * Whether a request must work now: every server answers, the session is alive, and what stopped
+   * the last renewal, if anything did, was the lack of an answer more than 5 s ago.
+   */
+  mustServe(): boolean {
+    const { world } = this
+    const { desktop, network, store, clock } = world
+    const credential = desktop.core.credential
+    if (!credential || !world.serverAlive(credential.sid)) return false
+    const { refusingRoutes, policyOff, ...outages } = network.faults
+    if (policyOff !== null || refusingRoutes.size > 0) return false
+    if (network.down || Object.values(outages).some(Boolean)) return false
+    if (network.stallNext || network.slowNext || network.refuseNext || store.slowMs > 0)
+      return false
+    // An expired token that this clock sees fresh is found out by its refusal, which has to wait.
+    if (clock.clientSkewMs < 0 || world.asleep || desktop.queueDepth > 0) return false
+    if (this.log.some(l => isLarge(l) && l.endedAt === undefined)) return false
+    this.findExcuses()
+    if (this.isExcused(credential.sid)) return false
+    const own = desktop.episodes.filter(e => e.sid === credential.sid)
+    const wait = this.waitAfter(own)
+    return wait === null || !wait.answered
   }
 
   /**
@@ -892,7 +965,10 @@ export class SessionOracle {
       .filter(
         l => !mine.some(r => r.route === 'renew' && (r.answeredAt ?? Infinity) >= l.answeredAt!)
       )
-      .filter(l => !this.wasWaiting(desktop, credential.sid, l.answeredAt!))
+      .filter(
+        l =>
+          !this.wasWaiting(desktop, credential.sid, { at: l.answeredAt!, order: l.answeredOrder! })
+      )
       .filter(l => !mine.some(m => this.closesCheckDuring(desktop, m, l.answeredOrder!)))
       .filter(l => {
         const until = { at: l.answeredAt!, order: l.answeredOrder! }
@@ -915,24 +991,12 @@ export class SessionOracle {
   }
 
   /** Whether an earlier failure kept the session from renewing at `at`. */
-  private wasWaiting(desktop: ModelDesktop, sid: string, at: number): boolean {
-    let step = FIRST_STEP_MS
-    let wait: { since: number; ms: number } | null = null
-    for (const e of desktop.episodes) {
-      if (e.sid !== sid || e.endedAt === undefined || e.endedAt > at) continue
-      if (renewed(e)) {
-        step = FIRST_STEP_MS
-        wait = null
-      } else if (e.status === 426) wait = { since: e.endedAt, ms: OUTDATED_WAIT_MS }
-      else {
-        wait = { since: e.endedAt, ms: Math.max(step, waitAsked(e)) }
-        step = Math.min(MAX_STEP_MS, step * 2)
-      }
-    }
-    if (!wait) return false
-    // With the clock set back only the monotonic one ends the wait, and it stops with the machine.
-    const { since, ms } = wait
-    return (this.clockWentBack(since, at) ? this.awakeBetween(since, at) : at - since) <= ms
+  private wasWaiting(desktop: ModelDesktop, sid: string, at: Instant): boolean {
+    const own = desktop.episodes.filter(
+      e => e.sid === sid && (e.endedOrder ?? Infinity) <= at.order
+    )
+    const wait = this.waitAfter(own)
+    return wait !== null && this.leftOf(wait, at) >= 0
   }
 
   /** Whether `token` could still be the current one of its session. For messages. */

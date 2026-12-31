@@ -6,7 +6,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { cleanupNativeCommitTestHarness } from '../../testSupport/appService.nativeCommitTestHarness.js'
+import {
+  cleanupNativeCommitTestHarness,
+  createNativeCommitTestHarness,
+} from '../../testSupport/appService.nativeCommitTestHarness.js'
 import {
   type AppSession,
   type AppSessionOptions,
@@ -20,7 +23,7 @@ import {
   outcomeOf,
   settledOutcome,
 } from '../../testSupport/session/appServiceSession.js'
-import { sessionUuid } from '../../testSupport/sessionTokens.js'
+import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import type { AppService } from '../appService.js'
 import type { EditorWorkspaceFence } from '../gfs/editorAuthority.js'
 import { SESSION_UNCONFIRMED_TEXT } from '../sessionUnconfirmed.js'
@@ -817,6 +820,10 @@ describe('the state that the window shows', () => {
       authenticated: true,
       sessionRenewal: 'unrenewed',
     })
+    // The first one asks for a renewal, which nobody answers. The rest are told at once.
+    const first = outcomeOf(listFiles(session.app))
+    await session.advance(3_000)
+    expect(await first).toBe(UNCONFIRMED)
     const sent = session.requests().length
     session.internals.workflowTeamByKey.set('recipes/daily', TEAM.id)
     for (const operation of [
@@ -1026,7 +1033,9 @@ describe('the editor', () => {
     session.setOffline(true)
     await session.advance(TOKEN_LIFE_MS + 60_000)
     const sent = session.count(SAVE)
-    expect(await session.save()).toEqual({ kind: 'no_launch', reason: 'session_unconfirmed' })
+    const saving = session.save()
+    await session.advance(3_000)
+    expect(await saving).toEqual({ kind: 'no_launch', reason: 'session_unconfirmed' })
     expect(await session.resolve()).toEqual(retryable)
     expect(await session.read()).toEqual(retryable)
     expect(session.count(SAVE)).toBe(sent)
@@ -1168,4 +1177,132 @@ it('decides an approval ahead of a logout asked for right after', async () => {
   await leaving
   expect(session.requests().at(-1)).toMatchObject({ route, token, status: 200 })
   expect(session.internals.sessionToken).toBeNull()
+})
+
+describe('the network after an outage', () => {
+  /** Everything of the app that may ask for the session, every `everyMs` for `ms`. */
+  async function insist(session: AppSession, ms: number, everyMs = 1_000) {
+    for (let passed = 0; passed < ms; passed += everyMs) {
+      void outcomeOf(listFiles(session.app))
+      session.app.onWake()
+      await session.advance(everyMs)
+    }
+  }
+  const renewalsAt = async (session: AppSession, ms: number) => {
+    const from = session.renewals()
+    await insist(session, ms)
+    return session.renewals() - from
+  }
+  /** The machine wakes up without network, with a token that expired meanwhile. */
+  async function awakeOffline() {
+    const session = await signedIn()
+    session.clock.sleep(TOKEN_LIFE_MS + 60_000)
+    session.setOffline(true)
+    session.app.onWake()
+    await session.advance(3_000)
+    return session
+  }
+
+  it('serves the first request, however long it was away', async () => {
+    const session = await awakeOffline()
+    await session.advance(12 * 60_000)
+    expect(session.renewalStates).toEqual(['unrenewed'])
+    session.setOffline(false)
+    expect(await settledOutcome(session, listFiles(session.app))).toBeTypeOf('object')
+    expect(session.renewalStates).toEqual(['unrenewed', 'ok'])
+    expect(session.server.reuses).toEqual([])
+  })
+
+  it('is not asked more than once every 5 s while it is away', async () => {
+    const session = await awakeOffline()
+    // An episode without network has four attempts, 500 ms apart.
+    expect(await renewalsAt(session, 60_000)).toBeLessThanOrEqual((60 / 5) * 4)
+    expect(session.sessionCleared).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['a 503 with `Retry-After`', { status: 503, headers: { 'retry-after': '100' } }, 100_000],
+    ['a 429', { status: 429 }, 60_000],
+    ['a 426', { status: 426 }, 5 * 60_000],
+  ])('after %s nobody asks before its time', async (_what, answer, wait) => {
+    const session = await awakeOffline()
+    session.setOffline(false)
+    session.overrides.set(RENEW, answer)
+    await insist(session, 7_000)
+    const from = session.renewals()
+    expect(await renewalsAt(session, wait - 10_000)).toBe(0)
+    session.overrides.delete(RENEW)
+    await session.advance(20_000)
+    expect(session.renewals()).toBe(from + 1)
+    expect(session.renewalStates.at(-1)).toBe('ok')
+  })
+})
+
+it('tells a click on a location that the session could not be confirmed', async () => {
+  const session = await signedIn()
+  session.server.faults.refusingRoutes = new Set(['GET /api/v1/me/gfs/resolve'])
+  expect(await session.app.resolveGfsUriForNavigation(`gfs://main/${RID}`)).toEqual({
+    status: 'session_unconfirmed',
+  })
+})
+
+/** The rest of this file brings its own clock. */
+describe('the clock and the timers that the app uses', () => {
+  const soonExpired = () =>
+    testSessionToken('own clock', { exp: Math.ceil(Date.now() / 1000) + 60 })
+
+  type WithToken = { sessionToken: string | null } & Pick<AppService, 'onWake'>
+
+  async function withOwnClock() {
+    const { service } = await createNativeCommitTestHarness()
+    const renewals = vi.fn(async (): Promise<Response> => {
+      throw new TypeError('fetch failed')
+    })
+    vi.stubGlobal('fetch', async (url: string) =>
+      String(url).endsWith('/auth/session/renew') ? renewals() : new Response('{}', { status: 503 })
+    )
+    return { service: service as unknown as WithToken, renewals }
+  }
+
+  it('wait on a clock that a change of the date does not move', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    try {
+      const { service, renewals } = await withOwnClock()
+      service.sessionToken = soonExpired()
+      await vi.advanceTimersByTimeAsync(3_000)
+      const tried = renewals.mock.calls.length
+      expect(tried).toBeGreaterThan(0)
+
+      // 5 s must pass before another try, and only the date says that they did.
+      vi.setSystemTime(Date.now() + 10_000)
+      service.onWake()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(renewals).toHaveBeenCalledTimes(tried)
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(renewals.mock.calls.length).toBeGreaterThan(tried)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('do not keep the process alive, and go away with the session', async () => {
+    const { service } = await withOwnClock()
+    const armed: NodeJS.Timeout[] = []
+    const real = globalThis.setTimeout
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: () => void,
+      ms: number
+    ) => {
+      const timer = real(fn, ms)
+      if (ms === 5 * 60_000) armed.push(timer)
+      return timer
+    }) as typeof setTimeout)
+    service.sessionToken = testSessionToken('own timers')
+    spy.mockRestore()
+    expect(armed).toHaveLength(1)
+    expect(armed[0]!.hasRef()).toBe(false)
+    const cleared = vi.spyOn(globalThis, 'clearTimeout')
+    service.sessionToken = null
+    expect(cleared).toHaveBeenCalledWith(armed[0])
+  })
 })

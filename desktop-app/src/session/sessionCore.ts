@@ -132,6 +132,8 @@ const RENEW_MARGIN_MS = 6 * 60_000
 const RENEWAL_FLOOR_MS = 30_000
 /** The deadline looks at the wall clock again at least this often, in case it was corrected. */
 const DEADLINE_TICK_MS = 5 * 60_000
+/** Who may renew before the end of a wait that yields. The rest are timers and echoes. */
+const EARLY_TRIGGERS: ReadonlySet<RenewalTrigger> = new Set(['use', 'wake'])
 /** With the wall clock an hour ahead every token looks expired: the request goes with the last. */
 const MAX_GATE_TURNS = 3
 /** The longest that a restore keeps the commit queue, and a sign-in behind it, for `/me`. */
@@ -188,6 +190,11 @@ export class SessionCore {
   private environment: SessionEnvironment | null = null
   private renewal: Promise<RenewalOutcome> | null = null
   private deadline: unknown = null
+  /**
+   * The machine woke up less than 5 s after a renewal that nobody answered. The deadline comes when
+   * they are over and stands for that wake-up, unless something renews before.
+   */
+  private wakeWaits = false
   private readonly hold: RenewalHold
   /** What the last renewal brought, and the instant before which no deadline renews it. */
   private floor: { token: string; until: number } | null = null
@@ -436,19 +443,26 @@ export class SessionCore {
   /** Renews when `leftMs`, read again at every tick, runs out. There is only one deadline. */
   private armWhen(leftMs: () => number): void {
     this.disarm()
-    const left = () => Math.max(this.floorLeftMs(), leftMs())
+    const left = () => Math.min(this.wakeLeftMs(), Math.max(this.floorLeftMs(), leftMs()))
     const wait = () => {
       const ms = Math.min(DEADLINE_TICK_MS, Math.ceil(Math.max(0, left())))
       this.deadline = this.deps.clock.setTimeout(() => {
         this.deadline = null
         if (left() > 0) wait()
-        else void this.renew('deadline')
+        // A renewal on its way is what the wake-up asked for: it joins that one as a deadline.
+        else void this.renew(this.wakeWaits && !this.renewal ? 'wake' : 'deadline')
       }, ms)
     }
     wait()
   }
 
+  /** What is left for the wake-up that waits, if there is one. */
+  private wakeLeftMs(): number {
+    return this.wakeWaits && this.current ? this.hold.yieldsInMs(this.current.sid) : Infinity
+  }
+
   private armDeadline(credential: SessionCredential, at = this.renewAt(credential)): void {
+    this.wakeWaits = false
     this.armWhen(() => at - this.deps.clock.now())
   }
 
@@ -522,16 +536,23 @@ export class SessionCore {
     if (trigger === 'refusal' && refusedToken !== credential.token) return 'superseded'
 
     // `/me` is being asked about the last refusal; or the session has to wait.
-    if (this.refusal || this.hold.leftMs(credential.sid) > 0) {
+    const mustWait = this.hold.leftMs(credential.sid) > 0
+    const yieldsInMs = this.hold.yieldsInMs(credential.sid)
+    const early = mustWait && EARLY_TRIGGERS.has(trigger) && yieldsInMs === 0
+    if (this.refusal || (mustWait && !early)) {
+      if (trigger === 'wake' && yieldsInMs !== Infinity) this.wakeWaits = true
       this.armNextTry(credential)
       this.suspendIfExpired(credential)
       return 'held'
     }
-    const early = this.tooEarly(credential, trigger)
-    if (early) return early
+    const notYet = this.tooEarly(credential, trigger)
+    if (notYet) return notYet
 
     const overLargeBody = this.largeBodies.has(credential.jti)
-    const result = await this.requestSuccessor(credential, environment, trigger, overLargeBody)
+    const result = await this.requestSuccessor(credential, environment, trigger, {
+      overLargeBody,
+      early,
+    })
     if (this.current !== credential) return 'superseded'
     if (result.kind === 'renewed') {
       await this.installSuccessor(result.credential, environment)
@@ -583,8 +604,9 @@ export class SessionCore {
     credential: SessionCredential,
     { restBaseUrl }: SessionEnvironment,
     trigger: RenewalTrigger,
-    overLargeBody = false
+    { overLargeBody = false, early = false } = {}
   ): Promise<RenewalResult> {
+    this.wakeWaits = false
     const { result, attempts } = await renewWithRetries(credential, this.deps.clock, signal =>
       this.deps.requestRenewal(credential.token, restBaseUrl, signal)
     )
@@ -595,7 +617,7 @@ export class SessionCore {
         until: this.deps.clock.monotonic() + RENEWAL_FLOOR_MS,
       }
     } else {
-      this.hold.start(credential.sid, result)
+      this.hold.start(credential.sid, result, early)
     }
     this.emit({
       type: 'renewal',

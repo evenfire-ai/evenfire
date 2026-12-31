@@ -597,6 +597,7 @@ export class AppDesktop implements ModelDesktop {
     episode.overLargeBody = event.overLargeBody
     episode.endedAt = this.world.clock.serverNow()
     episode.endedAtClientClock = this.world.clock.clientNow()
+    episode.endedOrder = this.world.network.nextOrder()
   }
 
   private noteInstalled(credential: SessionCredential, via: Installed['via']): void {

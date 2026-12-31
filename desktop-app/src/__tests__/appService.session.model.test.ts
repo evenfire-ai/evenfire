@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { cleanupNativeCommitTestHarness } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import {
@@ -10,6 +10,7 @@ import {
   loadAppModel,
 } from '../../testSupport/session/appDesktop.js'
 import { oldKindOfToken } from '../../testSupport/session/appServiceSession.js'
+import { FifoScheduler } from '../../testSupport/session/fifoScheduler.js'
 import {
   type Command,
   advance,
@@ -20,6 +21,8 @@ import {
   databaseDown,
   endElsewhere,
   failureOf,
+  networkReturns,
+  outageAtExpiry,
   policyOff,
   refusingRoutes,
   request,
@@ -32,7 +35,7 @@ import {
   step,
   wake,
 } from '../../testSupport/session/sessionModel.js'
-import type { SessionWorld } from '../../testSupport/session/sessionWorld.js'
+import { SessionWorld } from '../../testSupport/session/sessionWorld.js'
 import type { StepScheduler } from '../../testSupport/session/simNetwork.js'
 import { readSessionCredential } from '../session/sessionCredential.js'
 
@@ -181,6 +184,8 @@ function commandsOfApp(faults: boolean): fc.Arbitrary<AppCommand>[] {
     ...Array<fc.Arbitrary<AppCommand>>(3).fill(always(startAfter(2 * 60 * MIN, false, -90 * MIN))),
     ...Array<fc.Arbitrary<AppCommand>>(2).fill(always(endElsewhere)),
     onOff(on => appCommand(`network ${on ? 'down' : 'up'}`, w => (w.network.down = on))),
+    networkReturns,
+    outageAtExpiry(1, 12),
     onOff(credentialRefused),
     onOff(databaseDown),
     oneOf(['issuance' as const, 'acceptance' as const, null, null], policyOff),
@@ -245,3 +250,30 @@ describe('AppService against the reference servers', () => {
     3_600_000
   )
 })
+
+/** Its streams connect again by themselves, on their own timers, which only this world moves. */
+it.each([1, 12, 40])(
+  'comes back by itself within 25 s of the network, after %i min without it',
+  async minutes => {
+    await model.reset()
+    const world = new SessionWorld<AppDesktop>(new FifoScheduler(), { createApp: appWorld(model) })
+    world.login('u1')
+    await world.settle()
+    const { desktop } = world
+    desktop.startNotifications()
+    await world.settle()
+    await world.sleep(70 * MIN)
+    world.network.down = true
+    world.wake()
+    await world.run(minutes * MIN)
+    expect(desktop.core.renewalState).toBe('unrenewed')
+
+    world.network.down = false
+    const from = world.clock.monoNow()
+    while (desktop.core.renewalState !== 'ok' && world.clock.monoNow() - from < 5 * MIN)
+      await world.advance(500)
+    expect(world.clock.monoNow() - from).toBeLessThanOrEqual(25_000)
+    await world.run(20_000)
+    expect(desktop.notifications.open).not.toBeNull()
+  }
+)

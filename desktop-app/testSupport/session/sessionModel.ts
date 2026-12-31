@@ -93,6 +93,52 @@ export const slowCheck = (ms: number, recheck: boolean) =>
       await w.advance(ms - 8_000)
     }
   )
+/** `wake twice`: also without the network, less than 5 s before, so the second one has to wait. */
+type WayBack = 'request' | 'wake' | 'wake twice'
+const waysBack: WayBack[] = ['request', 'wake', 'wake twice']
+
+/** The network is back, and what the user or the machine does next brings the session back. */
+const networkIsBack = async (world: SessionWorld<ModelDesktop>, way: WayBack) => {
+  const lastTryEnds = async () => {
+    await world.settle()
+    for (let s = 0; world.desktop.renewing && s < 20; s += 1) await world.advance(1_000)
+  }
+  if (way === 'wake twice') {
+    world.wake()
+    await lastTryEnds()
+  }
+  world.network.down = false
+  await lastTryEnds()
+  if (way !== 'wake twice') await world.advance(5_000)
+  const oracle = new SessionOracle(world)
+  if (!oracle.mustServe()) return
+  const fail = (what: string) => {
+    throw new Error(`with the network back, ${what}\n  ${oracle.describe()}`)
+  }
+  if (way !== 'request') {
+    world.wake()
+    // A request here would ask for the renewal itself.
+    await world.run(way === 'wake' ? 5_000 : 10_000)
+    if (oracle.isSuspended()) fail(`the session stayed suspended after a ${way}`)
+  }
+  let outcome = 'pending'
+  void world.desktop.send().then(value => (outcome = value))
+  await world.run(20_000)
+  if (outcome !== 'ok') fail(`a request was ${outcome}`)
+}
+export const networkReturns = fc
+  .constantFrom(...waysBack)
+  .map(way => command(`the network returns: ${way}`, world => networkIsBack(world, way)))
+/** One of `minutes` without network, from the expiry of the token. */
+export const outageAtExpiry = (...minutes: number[]) =>
+  fc.tuple(fc.constantFrom(...minutes), fc.constantFrom(...waysBack)).map(([min, way]) =>
+    command(`${min} min without network from the expiry, and back: ${way}`, async world => {
+      await advanceTo('exp', 0).run({}, world)
+      world.network.down = true
+      await world.advance(min * MIN)
+      await networkIsBack(world, way)
+    })
+  )
 export const restart = (quit: boolean) =>
   command(quit ? 'quit and start' : 'crash and start', w => w.restart(quit))
 export const step = (n: number) =>
@@ -192,6 +238,15 @@ export function commandsOf({ faults, uploads }: ModelOptions): fc.Arbitrary<SimC
   const withFaults = [
     always(endElsewhere),
     onOff(on => simCommand(`network ${on ? 'down' : 'up'}`, w => (w.network.down = on))),
+    networkReturns,
+    outageAtExpiry(1, 5, 12),
+    // Shorter than any wait: only the wall clock counts it.
+    always(
+      simCommand('sleep 10 s and wake', async w => {
+        await w.sleep(10_000)
+        w.wake()
+      })
+    ),
     onOff(on =>
       simCommand(`control-api ${on ? 'down' : 'up'}`, w => w.fault({ controlApiDown: on }))
     ),

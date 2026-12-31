@@ -45,6 +45,7 @@ export type RenewalEpisode = {
   startedAtClientClock: number
   endedAt?: number
   endedAtClientClock?: number
+  endedOrder?: number
   /** Answer to the last attempt; undefined when there was none. */
   status?: number
   retryAfterMs?: number
@@ -312,6 +313,7 @@ export class SimDesktop {
     episode.overLargeBody = event.overLargeBody
     episode.endedAt = this.clock.serverNow()
     episode.endedAtClientClock = this.clock.clientNow()
+    episode.endedOrder = this.network.nextOrder()
   }
 
   private noteInstalled(credential: SessionCredential, via: Installed['via']): void {

@@ -357,7 +357,7 @@ describe('an attempt without a useful answer', () => {
     await s.toDeadline(1_600) // the server has renewed; its answer is on its way
     await s.world.sleep(30 * MIN)
     s.world.wake()
-    await s.world.advance(20_000)
+    await s.world.advance(4_900)
     expect(s.count('renew')).toBe(1)
   })
 
@@ -509,7 +509,7 @@ describe('after a renewal without a new token', () => {
       setTimeout: () => null,
       clearTimeout: () => undefined,
     })
-    hold.start('sid', { kind: 'unanswered' })
+    hold.start('sid', { kind: 'unanswered', answered: false })
     wall -= 10_000 // only the monotonic clock ends the wait now
     monotonic = 30_000 - 0.00003
     expect(hold.leftMs('sid')).toBeGreaterThan(0)
@@ -527,6 +527,317 @@ describe('after a renewal without a new token', () => {
     expect(s.count('me')).toBe(1)
     expect(s.core.renewalState).toBe('unrenewed')
     expect(s.oracle.atRest()).toEqual([])
+  })
+})
+
+describe('after a renewal that nobody answered', () => {
+  const tryIsOver = async (s: SessionScenario) => {
+    while (s.desktop.renewing) await s.world.advance(100)
+  }
+  /** The token expired in a sleep, and `ms` have passed since the first try without network. */
+  async function offline(ms = 0) {
+    const s = await signedIn()
+    await s.world.sleep(LIFE + MIN)
+    s.world.network.down = true
+    s.world.wake()
+    await flush()
+    await tryIsOver(s)
+    await s.world.advance(ms)
+    return s
+  }
+  const answerTo = async (s: SessionScenario) => {
+    const sent = outcomeOf(s.desktop.send())
+    await s.world.settle()
+    return sent.value
+  }
+  const startsOf = (s: SessionScenario) => s.desktop.episodes.map(e => e.startedAt)
+  const waitsOf = (s: SessionScenario) =>
+    s.desktop.episodes.slice(1).map((e, i) => e.startedAt - s.desktop.episodes[i]!.endedAt!)
+
+  it.each([
+    ['a request', (s: SessionScenario) => void s.desktop.send()],
+    ['waking up', (s: SessionScenario) => s.world.wake()],
+  ])('the network is back and %s brings the session back', async (_what, act) => {
+    const s = await offline(12 * MIN)
+    expect(s.core.renewalState).toBe('unrenewed')
+    s.world.network.down = false
+    act(s)
+    await s.world.settle()
+    expect(s.core.renewalState).toBe('ok')
+    expect(await answerTo(s)).toBe('ok')
+    expect(s.oracle.atTheEnd()).toEqual([])
+  })
+
+  it('the request that asks for it waits, and the ones behind it join', async () => {
+    const s = await offline(12 * MIN)
+    s.world.network.down = false
+    const before = s.count('renew')
+    const sent = [s.desktop.send(), s.desktop.send(), s.desktop.send()].map(outcomeOf)
+    await s.world.settle()
+    expect(sent.map(o => o.value)).toEqual(['ok', 'ok', 'ok'])
+    expect(s.count('renew') - before).toBe(1)
+  })
+
+  it('whoever insists tries every 5 s, and moves neither the end of the wait nor the next one', async () => {
+    const quiet = await offline()
+    const insisted = await offline()
+    const [first] = startsOf(insisted)
+    for (let i = 0; i < 130; i += 1) {
+      void insisted.desktop.send()
+      await Promise.all([insisted.world.advance(1_000), quiet.world.advance(1_000)])
+    }
+    await insisted.world.settle()
+    expect(Math.min(...waitsOf(insisted))).toBeGreaterThanOrEqual(5_000)
+    expect(insisted.desktop.episodes.filter(e => e.trigger === 'use').length).toBeGreaterThan(5)
+    // As for a session that nobody uses, but for the 5 s after a try of that moment.
+    const byDeadline = (s: SessionScenario) =>
+      s.desktop.episodes.filter(e => e.trigger === 'deadline').map(e => e.startedAt)
+    const [expected, got] = [byDeadline(quiet), byDeadline(insisted)].map(starts =>
+      starts.map(at => at - first!).filter(at => at > 0)
+    )
+    expect(expected!.length).toBe(2)
+    expect(got!.length).toBe(2)
+    for (const [i, at] of got!.entries()) {
+      expect(at).toBeGreaterThanOrEqual(expected![i]! - 1_000)
+      expect(at).toBeLessThan(expected![i]! + 25_000)
+    }
+    expect(insisted.oracle.atRest()).toEqual([])
+  })
+
+  it.each([
+    ['ends 2 s before the end of the wait', 30_000 - 2_000, false],
+    ['is still trying when the wait ends', 30_000 - 1_000, true],
+  ])('a try that %s puts the deadline 5 s after it, no more', async (_what, endsAt, overtaken) => {
+    const s = await offline()
+    const [first] = s.desktop.episodes
+    // Without a network a try lasts always the same.
+    const lasts = first!.endedAt! - first!.startedAt
+    await s.world.advance(overtaken ? endsAt : endsAt - lasts)
+    void s.desktop.send()
+    await flush()
+    await tryIsOver(s)
+    const early = s.desktop.episodes.at(-1)!
+    const waitEnds = first!.endedAt! + 30_000
+    expect(early.trigger).toBe('use')
+    if (overtaken) expect(early.endedAt!).toBeGreaterThan(waitEnds)
+    else expect(waitEnds - early.endedAt!).toBeGreaterThanOrEqual(1_900)
+
+    await s.world.advance(4_990)
+    expect(s.desktop.episodes).toHaveLength(2)
+    await s.world.advance(20)
+    await tryIsOver(s)
+    const deadline = s.desktop.episodes.at(-1)!
+    expect(deadline).toMatchObject({ trigger: 'deadline', startedAt: early.endedAt! + 5_000 })
+    // The step did not grow with the early one: 60 s come after 30.
+    await s.world.advance(59_000)
+    expect(s.desktop.episodes).toHaveLength(3)
+    await s.world.advance(1_100)
+    expect(s.desktop.renewing).toBe(true)
+    await tryIsOver(s)
+    expect(s.oracle.atRest()).toEqual([])
+  })
+
+  it('counts the 5 s awake, whatever the wall clock says', async () => {
+    const s = await offline()
+    const again = async () => {
+      void s.desktop.send()
+      await s.world.settle()
+      return s.desktop.episodes.length
+    }
+    await s.world.sleep(10_000)
+    expect(await again()).toBe(1)
+    await s.world.advance(4_990)
+    expect(await again()).toBe(1)
+    await s.world.advance(20)
+    expect(await again()).toBe(2)
+  })
+
+  describe('waking up again before 5 s', () => {
+    /** Suspended for 12 min; it wakes up, nobody answers, and 3 s later it wakes up again. */
+    async function wokenTwice() {
+      const s = await offline(12 * MIN)
+      s.world.wake()
+      await flush()
+      await tryIsOver(s)
+      await s.world.advance(3_000)
+      s.world.wake()
+      await s.world.settle()
+      return { s, tries: s.desktop.episodes.length, failedAt: s.desktop.episodes.at(-1)!.endedAt! }
+    }
+
+    it('tries when they are over, without anybody using the app', async () => {
+      const { s, tries, failedAt } = await wokenTwice()
+      s.world.network.down = false
+      expect(s.desktop.episodes).toHaveLength(tries)
+      await s.world.advance(1_990)
+      expect(s.desktop.episodes).toHaveLength(tries)
+      await s.world.run(3_000)
+      expect(s.desktop.episodes.at(-1)).toMatchObject({
+        trigger: 'wake',
+        startedAt: failedAt + 5_000,
+      })
+      expect(s.core.renewalState).toBe('ok')
+      expect(s.oracle.atTheEnd()).toEqual([])
+    })
+
+    it('does not wait for the 30 s of a token that was renewed just before the machine slept', async () => {
+      const s = await signedIn()
+      await s.toDeadline()
+      await s.world.settle()
+      expect(s.desktop.episodes).toHaveLength(1)
+      await s.world.sleep(LIFE + MIN)
+      s.world.network.down = true
+      s.world.wake()
+      await flush()
+      await tryIsOver(s)
+      s.world.network.down = false
+      s.world.wake()
+      await s.world.run(5_000)
+      expect(s.core.renewalState).toBe('ok')
+    })
+
+    it('tries once, and leaves the end of the wait where it was', async () => {
+      const quiet = await offline(12 * MIN)
+      quiet.world.wake()
+      await flush()
+      await tryIsOver(quiet)
+      const { s, tries, failedAt } = await wokenTwice()
+      const next = async (x: SessionScenario, count: number) => {
+        while (x.desktop.episodes.length <= count) await x.world.advance(100)
+        return x.desktop.episodes[count]!
+      }
+      await next(s, tries)
+      await tryIsOver(s)
+      const own = await next(s, tries + 1)
+      await tryIsOver(s)
+      const expected = await next(quiet, quiet.desktop.episodes.length)
+      expect(own.trigger).toBe('deadline')
+      expect(own.startedAt - failedAt).toBe(
+        expected.startedAt - quiet.desktop.episodes.at(-2)!.endedAt!
+      )
+      expect(s.oracle.atRest()).toEqual([])
+    })
+
+    it.each([
+      ['a request held meanwhile does not drop it', 1_000, 1],
+      ['a request that renews first takes its place', 2_000, 1],
+    ])('%s', async (_what, after, more) => {
+      const { s, tries } = await wokenTwice()
+      await s.world.advance(after)
+      void s.desktop.send()
+      await s.world.advance(20_000)
+      expect(s.desktop.episodes).toHaveLength(tries + more)
+      expect(s.oracle.atRest()).toEqual([])
+    })
+
+    it('joins a request that is waiting for the queue when the 5 s are over', async () => {
+      const { s, tries } = await wokenTwice()
+      const release = await s.holdQueue()
+      void s.desktop.send()
+      await s.world.advance(3_000)
+      release()
+      await flush()
+      await tryIsOver(s)
+      expect(s.desktop.episodes.slice(tries).map(e => e.trigger)).toEqual(['use'])
+      // Nobody is left who asks for another.
+      await s.world.advance(20_000)
+      expect(s.desktop.episodes).toHaveLength(tries + 1)
+    })
+
+    it('goes away with the session', async () => {
+      const { s, tries } = await wokenTwice()
+      s.world.network.down = false
+      s.world.logout()
+      await s.world.settle()
+      s.world.login('u2')
+      await s.world.run(20_000)
+      expect(s.desktop.episodes).toHaveLength(tries)
+      expect(s.oracle.atRest()).toEqual([])
+    })
+  })
+
+  it('an early one does not forget that the server asked for a newer app', async () => {
+    const s = await signedIn()
+    await s.world.sleep(LIFE + MIN)
+    s.world.fault({ minimumVersion: true })
+    s.world.wake()
+    await s.world.settle()
+    expect(s.core.renewalState).toBe('upgrade')
+    s.world.network.down = true
+    await s.world.advance(5 * MIN)
+    await tryIsOver(s)
+    await s.world.advance(5_000)
+    void s.desktop.send()
+    await flush()
+    await tryIsOver(s)
+    expect(s.desktop.episodes.map(e => [e.trigger, e.status])).toEqual([
+      ['wake', 426],
+      ['deadline', undefined],
+      ['use', undefined],
+    ])
+    expect(s.core.renewalState).toBe('upgrade')
+    expect(s.desktop.states.map(x => x.state)).toEqual(['upgrade'])
+    expect(s.oracle.atRest()).toEqual([])
+  })
+
+  it('a refusal does not shorten the wait', async () => {
+    const s = await signedIn()
+    await s.toDeadline(-1_000)
+    s.world.network.down = true
+    await s.world.advance(1_000)
+    await tryIsOver(s)
+    s.world.network.down = false
+    expect(s.desktop.episodes).toHaveLength(1)
+    const before = s.count('renew')
+    s.world.fault({ refusingRoutes: new Set(['protected']) })
+    await s.world.run(10_000)
+    expect(await answerTo(s)).toBe('refused')
+    expect(s.count('renew')).toBe(before)
+  })
+
+  it.each([
+    ['a 503', { databaseDown: true }, MIN],
+    ['a 426', { minimumVersion: true }, 5 * MIN],
+    ['a 401', { policyOff: 'issuance' as const }, MIN],
+  ])('%s is an answer: nobody goes before the end of the wait', async (_what, fault, wait) => {
+    const s = await offline()
+    s.world.network.down = false
+    s.world.fault(fault)
+    await s.world.advance(5_000)
+    s.world.wake()
+    await flush()
+    await tryIsOver(s)
+    const answered = s.desktop.episodes.at(-1)!
+    expect(answered.status).toBeGreaterThan(400)
+    const count = s.desktop.episodes.length
+    for (let ms = 0; ms < wait - 2_000; ms += 2_000) {
+      void s.desktop.send()
+      s.world.wake()
+      await s.world.advance(2_000)
+    }
+    expect(s.desktop.episodes).toHaveLength(count)
+    expect(s.oracle.atRest()).toEqual([])
+  })
+
+  it('one lost attempt after an answer does not make it a renewal without one', async () => {
+    const s = await signedIn()
+    const [server] = s.world.network.servers
+    const renew = server.renew
+    server.renew = () => ({ status: 500, body: {}, headers: {} })
+    await s.toDeadline(-1)
+    await s.world.advance(1)
+    for (let i = 0; s.requests('renew')[0]?.answeredAt === undefined && i < 100; i += 1)
+      await s.world.advance(50)
+    s.world.network.down = true
+    await tryIsOver(s)
+    await s.world.advance(6_000)
+    expect(s.desktop.episodes).toHaveLength(1)
+    expect(s.desktop.episodes[0]!.status).toBeUndefined()
+    server.renew = renew
+    s.world.network.down = false
+    s.world.wake()
+    await s.world.settle()
+    expect(s.desktop.episodes).toHaveLength(1)
   })
 })
 
