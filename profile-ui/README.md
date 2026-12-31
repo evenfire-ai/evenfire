@@ -9,7 +9,7 @@
 - Social channel connections and verification at `/channels/[network]` (`telegram`, `slack`, or `teams`), with account status and record actions
 - Authenticated settings at `/settings` (redirects to `/settings/profile`) for editing your profile and changing your password; approval preferences and the plugin notification fallback control (off by default) live at `/settings/approval-channels`
 - Compatibility redirects preserve existing `/settings/social` and `/settings/social/[network]` links; `/approval-channels` redirects to `/settings/approval-channels`
-- Authenticated member invitation route at `/members/invite`, which posts to `external-rest-api /api/v1/members/invite`
+- Authenticated member invitation route at `/members/invite`, which posts to `external-rest-api /api/v1/members/invite`. Everything below `/members` is hidden for an administrator, who manages teams in `control-ui`
 - Invitation confirmation route at `/invitations/[token]`
 - Desktop app authorization route at `/desktop-setup`
 - Desktop app link handoff routes at `/open/apps/<namespace>/<name>` (shared app links) and `/open/files?uri=…` (shared EvenDrive links)

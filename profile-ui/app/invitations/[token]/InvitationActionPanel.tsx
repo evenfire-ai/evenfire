@@ -33,6 +33,7 @@ type InvitationActionPanelProps =
       downloadUrl: string
       isPasswordReset: boolean
     }
+  | { mode: 'sign-in-required'; loginHref: string; downloadUrl: string }
   | {
       mode: 'used'
       loginHref: string
@@ -139,6 +140,18 @@ export function InvitationActionPanel(props: InvitationActionPanelProps) {
               Download Evenfire
             </a>
           ) : null}
+        </div>
+      )
+    case 'sign-in-required':
+      return (
+        <div className="stack">
+          <p className="body-copy">Sign in with your usual account to continue.</p>
+          <a className="cu-btn cu-btn--primary" href={props.loginHref}>
+            Sign in
+          </a>
+          <a className="cu-btn" href={props.downloadUrl} target="_blank" rel="noreferrer">
+            Download Evenfire
+          </a>
         </div>
       )
     case 'used':

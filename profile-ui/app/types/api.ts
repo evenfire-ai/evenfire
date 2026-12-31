@@ -29,9 +29,11 @@ export type AcceptInvitationResponse = {
   userId: string | null
   passwordPending: boolean
   email: string
-  // Set by the edge when the invitation was already accepted: the answer is a
-  // success without a session, so no session cookie was set.
+  // The answer is a success without a session, so no session cookie was set: the
+  // invitation was already accepted, or an administrator accepts it.
   replay?: true
+  // An administrator has just accepted it: the teams were added, and they sign in as always.
+  signInRequired?: true
 }
 
 export type DesktopAuthorizationResponse = {

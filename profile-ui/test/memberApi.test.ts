@@ -100,24 +100,35 @@ test('createDesktopAuthorization posts an empty body to the desktop authorizatio
   }
 })
 
-test('deleteManagedUser shows the text of a removal that is busy', async () => {
-  const previousFetch = globalThis.fetch
-  const message = 'Nothing was changed. Try again in a moment.'
-  globalThis.fetch = (async () =>
-    new Response(JSON.stringify({ error: 'removal_busy', message }), {
-      status: 503,
-      statusText: 'Service Unavailable',
-      headers: { 'content-type': 'application/json' },
-    })) as typeof fetch
-  try {
-    await assert.rejects(deleteManagedUser(USER_ID), error => {
-      assert.ok(error instanceof ProfileApiError)
-      assert.equal(error.status, 503)
-      assert.equal(error.code, 'removal_busy')
-      assert.equal(error.message, message)
-      return true
-    })
-  } finally {
-    globalThis.fetch = previousFetch
-  }
-})
+for (const { body, message } of [
+  {
+    body: { error: 'removal_busy', message: 'Nothing was changed. Try again in a moment.' },
+    message: 'Nothing was changed. Try again in a moment.',
+  },
+  {
+    body: { error: 'identity_busy' },
+    message:
+      'Nothing was changed. Someone else is changing the same accounts. Try again in a moment.',
+  },
+]) {
+  test(`deleteManagedUser says why a removal cannot start: ${body.error}`, async () => {
+    const previousFetch = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify(body), {
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch
+    try {
+      await assert.rejects(deleteManagedUser(USER_ID), error => {
+        assert.ok(error instanceof ProfileApiError)
+        assert.equal(error.status, 503)
+        assert.equal(error.code, body.error)
+        assert.equal(error.message, message)
+        return true
+      })
+    } finally {
+      globalThis.fetch = previousFetch
+    }
+  })
+}

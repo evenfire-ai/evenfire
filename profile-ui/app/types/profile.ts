@@ -17,6 +17,11 @@ export type Me = {
   role: Role | null
   teamId: string | null
   teamName: string | null
+  /**
+   * Only there for an administrator, who manages teams in Control UI. What it hides here is
+   * no protection, and a control-api from before this field does not send it.
+   */
+  isAdministrator?: true
   profile: { displayName: string; channels: Channels }
 }
 

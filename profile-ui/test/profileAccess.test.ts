@@ -215,6 +215,11 @@ test('profile access authorization derives from role or manageable-team access',
   assert.equal(canManageMembersForAccess(null, []), false)
 })
 
+test('an administrator manages members in Control UI, whatever their role in a team', () => {
+  assert.equal(canManageMembersForAccess('admin', [team('team-1')], true), false)
+  assert.equal(canManageMembersForAccess('admin', [team('team-1')], false), true)
+})
+
 test('profile access errors without prior data remain fail-closed', () => {
   const previous = {
     approvalTargets: [],

@@ -15,6 +15,7 @@ export type InvitationPageProps = {
 export type InvitationPanelMode =
   | 'link-error'
   | 'password-updated'
+  | 'sign-in-required'
   | 'outcome-unknown'
   | 'terminal'
   | 'used'

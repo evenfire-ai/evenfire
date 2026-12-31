@@ -47,6 +47,7 @@ const PROVIDER_SIGN_IN_MODES: ReadonlySet<InvitationPanelMode> = new Set([
   'accept',
   'expired',
   'used',
+  'sign-in-required',
 ])
 
 function offersProviderSignIn(mode: InvitationPanelMode, isPasswordReset: boolean): boolean {
@@ -94,6 +95,15 @@ function statusForInvitation(invitation: InvitationPreview): string {
   return `Accept your Evenfire invitation for ${teamLabel}.`
 }
 
+/** What an administrator got from the invitation, which gives them teams only. */
+function statusWithoutSession(teams: InvitationPreview['teams'], teamName: string | null): string {
+  const added = teams?.length ?? (teamName ? 1 : 0)
+  if (added === 0) return 'The invitation was accepted.'
+  return added === 1
+    ? 'The team was added to your account.'
+    : 'The teams were added to your account.'
+}
+
 function isAmbiguousRecoveryOutcome(value: unknown): boolean {
   if (!(value instanceof Error)) return true
   if (value instanceof TypeError || value.name === 'SyntaxError') return true
@@ -120,6 +130,7 @@ export function InvitationClient({
   const [confirmPassword, setConfirmPassword] = useState('')
   const [submitting, setSubmitting] = useState<'accept' | 'password' | null>(null)
   const [passwordPhase, setPasswordPhase] = useState<PasswordPhase>('editing')
+  const [signInRequired, setSignInRequired] = useState(false)
   const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>(null)
   const actionInFlightRef = useRef(false)
 
@@ -136,6 +147,7 @@ export function InvitationClient({
 
   useEffect(() => {
     setPasswordPhase('editing')
+    setSignInRequired(false)
   }, [invitationToken])
 
   const invitationExpired = useMemo(() => {
@@ -180,6 +192,7 @@ export function InvitationClient({
     !passwordUpdated &&
     !recoveryOutcomeUnknown &&
     !passwordTerminal &&
+    !signInRequired &&
     !invitationUsed &&
     !invitationExpired &&
     ((isPasswordReset && invitation.status === 'pending') ||
@@ -194,7 +207,7 @@ export function InvitationClient({
     ? 'Your password has been updated.'
     : passwordTerminal
       ? 'Sign in to continue with your account.'
-      : invitationUsed
+      : invitationUsed && !signInRequired
         ? 'This invitation has already been used.'
         : status || (error ? 'We could not open this invitation.' : 'Invitation loaded.')
   const panelMode: InvitationPanelMode = !invitation
@@ -205,13 +218,15 @@ export function InvitationClient({
         ? 'outcome-unknown'
         : passwordTerminal
           ? 'terminal'
-          : invitationUsed
-            ? 'used'
-            : invitationExpired
-              ? 'expired'
-              : showPasswordSetup
-                ? 'password-setup'
-                : 'accept'
+          : signInRequired
+            ? 'sign-in-required'
+            : invitationUsed
+              ? 'used'
+              : invitationExpired
+                ? 'expired'
+                : showPasswordSetup
+                  ? 'password-setup'
+                  : 'accept'
   const providerSignInOffered = offersProviderSignIn(panelMode, isPasswordReset)
   // Kept from the first render: only a page that opens on one of those panels asks for the
   // configuration, so a password reset whose preview loaded, or the password panel, makes no
@@ -273,6 +288,9 @@ export function InvitationClient({
       if (value.code === 'password_already_set') {
         return 'This account already has a password. Sign in instead.'
       }
+      if (value.code === 'target_is_administrator') {
+        return 'An administrator cannot set a password with an invitation. Use "Forgot password" on the sign-in page.'
+      }
     }
     const message = value.message.replace(/^\d{3}\s+[A-Za-z ]+\s+-\s+/, '')
     if (message === 'invalid_password') return 'Password must be between 8 and 256 characters.'
@@ -322,6 +340,10 @@ export function InvitationClient({
         status: response.status || 'accepted',
         passwordPending: response.passwordPending ?? true,
       })
+      if (response.signInRequired) {
+        setSignInRequired(true)
+        setStatus(statusWithoutSession(response.teams, response.teamName))
+      }
     } catch (nextError) {
       applyInvitationUpdate(previousInvitation)
       setError(friendlyInvitationError(nextError))
@@ -504,6 +526,12 @@ export function InvitationClient({
             mode="terminal"
             loginHref={profileLoginHref}
             forgotPasswordHref={forgotPasswordHref}
+          />
+        ) : panelMode === 'sign-in-required' ? (
+          <InvitationActionPanel
+            mode="sign-in-required"
+            loginHref={profileLoginHref}
+            downloadUrl={downloadUrl}
           />
         ) : panelMode === 'used' ? (
           <InvitationActionPanel

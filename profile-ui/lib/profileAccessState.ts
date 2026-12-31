@@ -13,8 +13,10 @@ export type ProfileAccessDataState = {
 
 export function canManageMembersForAccess(
   role: Role | null | undefined,
-  manageableTeams: ManageableTeam[]
+  manageableTeams: ManageableTeam[],
+  isAdministrator = false
 ): boolean {
+  if (isAdministrator) return false
   return role === 'admin' || role === 'inviter' || manageableTeams.length > 0
 }
 

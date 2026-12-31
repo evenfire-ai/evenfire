@@ -11,6 +11,7 @@ export const TERMINAL_PASSWORD_ERROR_CODES: ReadonlySet<string> = new Set([
   'not_found',
   'expired',
   'password_already_set',
+  'target_is_administrator',
 ])
 
 export function isTerminalPasswordError(value: unknown): value is ProfileApiError {

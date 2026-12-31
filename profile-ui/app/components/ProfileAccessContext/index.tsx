@@ -34,6 +34,7 @@ const ProfileAccessContext = createContext<ProfileAccessContextValue | null>(nul
 export function ProfileAccessProvider({ children }: { children: ReactNode }) {
   const { authState } = useAuth()
   const userId = authState.me?.id || ''
+  const isAdministrator = authState.me?.isAdministrator === true
   const [accessState, setAccessState] = useState<ProfileAccessDataState & { userId: string }>(
     () => ({
       userId,
@@ -131,11 +132,13 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
       approvalTargetsLoading: currentAccessState.approvalTargetsLoading,
       canManageMembers: canManageMembersForAccess(
         authState.me?.role,
-        currentAccessState.manageableTeams
+        currentAccessState.manageableTeams,
+        isAdministrator
       ),
       manageableTeams: currentAccessState.manageableTeams,
       manageableTeamsError: currentAccessState.manageableTeamsError,
-      manageableTeamsLoading: currentAccessState.manageableTeamsLoading,
+      // Nothing is about to appear for an administrator, so the sidebar shows no placeholder.
+      manageableTeamsLoading: !isAdministrator && currentAccessState.manageableTeamsLoading,
       refreshApprovalTargets,
       refreshManageableTeams,
     }),
@@ -147,6 +150,7 @@ export function ProfileAccessProvider({ children }: { children: ReactNode }) {
       currentAccessState.manageableTeams,
       currentAccessState.manageableTeamsError,
       currentAccessState.manageableTeamsLoading,
+      isAdministrator,
       refreshApprovalTargets,
       refreshManageableTeams,
     ]
