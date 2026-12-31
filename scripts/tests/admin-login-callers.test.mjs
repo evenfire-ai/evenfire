@@ -34,6 +34,10 @@ const ALLOWED = {
     1,
     'operators copy this one file; it runs before the switch only, with the old accounts',
   ],
+  'scripts/e2e/unified-identity-cutover.sh': [
+    1,
+    'wants the refusal: the helper sends no password while the accounts cannot be verified',
+  ],
 
   // They answer the request, or compare what was recorded.
   'scripts/tests/admin-login-helper.test.mjs': [2, 'tests the helper'],

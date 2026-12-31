@@ -630,7 +630,8 @@ administration_is_closed() {
   local body
   ask control-api nobody GET /api/v1/admin/auth/capabilities 200 || return 1
   answer_text | jq -e '.identityMode == "unavailable"' >/dev/null || return 1
-  # sign_in_admin asks the same first, and then sends no password. This one sends it.
+  # admin_login asks the same first, and then sends no password. Only a request of its own
+  # shows that the sign-in itself refuses. It has what both kinds of accounts sign in with.
   body="$(jq -Rsc --rawfile email "$SECRETS/admin-email" '{email: $email, username: $email, password: .}' \
     <"$SECRETS/password")" || return 1
   after_a_pause ask control-api nobody POST /api/v1/admin/auth/login 503 "$body" || return 1
