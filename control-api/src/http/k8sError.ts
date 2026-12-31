@@ -34,6 +34,25 @@ export function extractK8sError(err: unknown): { status: number; message: string
 }
 
 /**
+ * The machine-readable `reason` of the metav1.Status in a failed K8s call (`NotFound`,
+ * `AlreadyExists`, `Conflict`...), or null when the answer carries none. The status alone
+ * does not tell the cause: a 409 is an `AlreadyExists` or a `Conflict`.
+ */
+export function extractK8sReason(err: unknown): string | null {
+  let status = (err as { body?: unknown } | null | undefined)?.body
+  if (typeof status === 'string') {
+    try {
+      status = JSON.parse(status)
+    } catch {
+      // A proxy or a plain-text answer: there is no metav1.Status to read.
+      return null
+    }
+  }
+  const reason = (status as { reason?: unknown } | null | undefined)?.reason
+  return typeof reason === 'string' && reason ? reason : null
+}
+
+/**
  * Client-safe reason for a failed K8s call, for text that leaves the process (response
  * bodies, warnings). Unlike `extractK8sError` it never falls back to `err.message`: a
  * client-node `ApiException` builds that message from the full apiserver response,

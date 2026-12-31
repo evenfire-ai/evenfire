@@ -4,56 +4,32 @@
 # docs/testing/dependency-scanning.md.
 vulnerabilities:
   - id: CVE-2026-109383
-    # undici@7.29.0, undici@7.29.1
+    # undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
-      - "app/profile-ui/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into control-ui's runtime image with its full npm ci tree (profile-ui prunes dev dependencies); not loaded by next start. Clears by pruning dev dependencies from control-ui's runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-109829
-    # undici@7.29.0, undici@7.29.1
+    # undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
-      - "app/profile-ui/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into control-ui's runtime image with its full npm ci tree (profile-ui prunes dev dependencies); not loaded by next start. Clears by pruning dev dependencies from control-ui's runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-109869
-    # undici@7.29.0, undici@7.29.1
+    # undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
-      - "app/profile-ui/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
-  - id: CVE-2026-112366
-    # picomatch@4.0.7
-    paths:
-      - "app/control-ui/node_modules/picomatch/package.json"
-      - "app/profile-ui/node_modules/picomatch/package.json"
-    expired_at: 2027-02-28
-    statement: "devDependency (vitest, vite) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into control-ui's runtime image with its full npm ci tree (profile-ui prunes dev dependencies); not loaded by next start. Clears by pruning dev dependencies from control-ui's runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-112942
     # vite@8.3.0
     paths:
       - "app/control-ui/node_modules/vite/package.json"
-      - "app/profile-ui/node_modules/vite/package.json"
     expired_at: 2027-02-28
-    statement: "devDependency (vitest) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
-  - id: CVE-2026-19534
-    # undici@7.29.0
-    paths:
-      - "app/profile-ui/node_modules/undici/package.json"
-    expired_at: 2027-02-28
-    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
-  - id: CVE-2026-84961
-    # undici@7.29.0
-    paths:
-      - "app/profile-ui/node_modules/undici/package.json"
-    expired_at: 2027-02-28
-    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (vitest) copied into control-ui's runtime image with its full npm ci tree (profile-ui prunes dev dependencies); not loaded by next start. Clears by pruning dev dependencies from control-ui's runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
   - id: CVE-2026-87018
-    # undici@7.29.0, undici@7.29.1
+    # undici@7.29.1
     paths:
       - "app/control-ui/node_modules/undici/package.json"
-      - "app/profile-ui/node_modules/undici/package.json"
     expired_at: 2027-02-28
-    statement: "devDependency (jsdom) copied into the runtime image with the full npm ci tree; not loaded by next start. Clears by pruning dev dependencies from the runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"
+    statement: "devDependency (jsdom) copied into control-ui's runtime image with its full npm ci tree (profile-ui prunes dev dependencies); not loaded by next start. Clears by pruning dev dependencies from control-ui's runtime stage. https://github.com/evenfire-ai/evenfire/issues/1431"

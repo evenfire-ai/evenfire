@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createAdminRouter as createAuthenticatedAdminRouter } from '../src/routes/admin/index.js'
+import { MemberRemovalBusyError } from '../src/services/directory/memberRemovalBusy.js'
 
 const svc = vi.hoisted(() => ({
   adminDeleteTeam: vi.fn(),
@@ -549,6 +551,16 @@ describe('routes/profileAdmin', () => {
       .set('Idempotency-Key', 'admin-delete-conflict')
       .send({ reason: 'policy retirement' })
       .expect(409, { error: 'idempotency_conflict' })
+
+    const busy = new MemberRemovalBusyError(new Error('fixture lock failure'))
+    svc.retireDesktopUser.mockRejectedValueOnce(busy)
+    const refused = await request(app.use(clerumErrorHandler))
+      .delete(`/admin/users/${USER_1}`)
+      .set('Idempotency-Key', 'admin-delete-busy')
+      .send({ reason: 'policy retirement' })
+      .expect(503)
+    expect(refused.headers['retry-after']).toBe('5')
+    expect(refused.body).toMatchObject({ error: 'removal_busy', message: busy.message })
   })
 
   it('keeps the Users page roster active-only: the overview lists users with the default filter', async () => {

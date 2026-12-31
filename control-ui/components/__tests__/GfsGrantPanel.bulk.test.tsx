@@ -724,6 +724,25 @@ describe('GfsGrantPanel bulk access', () => {
     expect(screen.queryByRole('button', { name: 'Access role for selected recipients' })).toBeNull()
   })
 
+  it('shows the message of a client timeout, not its code', async () => {
+    const actual = await vi.importActual<typeof import('@lib/api')>('@lib/api')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    )
+    mockPutGfsGrant.mockImplementation(actual.putGfsGrant)
+    try {
+      renderPanel()
+      await chooseSubjects('Ada Lovelace')
+      selectPermission('Read')
+      await submit('Share')
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(actual.REQUEST_TIMED_OUT_MESSAGE)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('does not duplicate the machine code when the server message matches it', async () => {
     mockPutGfsGrant.mockRejectedValue(
       Object.assign(new Error('400 subjects_invalid'), {

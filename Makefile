@@ -438,6 +438,13 @@ minikube-deploy-all-body:
 	@# patch; write it for THIS profile before image-mode.sh copies deploy/.
 	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
 		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
+	@# Refuse an older release before anything is applied, the GFS writer
+	@# Secret below included. The render dir is the one the overlay apply
+	@# further down resolves again.
+	@render_dir="$$(bash scripts/minikube/image-mode.sh --render-dir)" && \
+	image_source="$$(bash scripts/minikube/image-mode.sh --image-source)" && \
+	bash scripts/minikube/preflight-release-floor.sh \
+		--context $(MINIKUBE_PROFILE) --overlay "$$render_dir" --image-source "$$image_source"
 	@# Upgrade path: adopt/validate writer and stage reader before HCC cutover.
 	@if [ "$(MINIKUBE_GFS_MUTATION)" != "true" ]; then echo "[minikube-deploy-all] GFS mutation disabled for this non-T2 sync"; fi
 	@if [ "$(MINIKUBE_GFS_MUTATION)" = "true" ]; then \
@@ -630,7 +637,26 @@ minikube-deploy-service-body:
 	@$(if $(MINIKUBE_DEPLOY_NAMESPACE),:,echo "ERROR: NS required. Usage: make minikube-deploy-service SVC=mcp-host NS=mcp-host [DEPLOYMENT=chatllm]"; exit 1)
 	@$(if $(MINIKUBE_EFFECTIVE_DEPLOYMENT),:,echo "ERROR: effective DEPLOYMENT could not be resolved from SVC"; exit 1)
 	@echo "Deploying image selector $(MINIKUBE_DEPLOY_SERVICE) to deployment/$(MINIKUBE_EFFECTIVE_DEPLOYMENT) in namespace $(MINIKUBE_DEPLOY_NAMESPACE)"
+	@# A control-api of an older checkout must not start on a newer database. Before
+	@# the build only the deploy tooling can be judged, and after it the image. This
+	@# target always builds the image that the plain minikube overlay pins, so that
+	@# overlay is checked, whatever images the profile runs.
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "control-api" ]; then \
+		$(MAKE) --no-print-directory minikube-detect-k8s-api-ip; \
+	fi
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "control-api" ]; then \
+		bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+			--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube && \
+		bash scripts/minikube/preflight-release-floor.sh --context $(MINIKUBE_PROFILE) \
+			--overlay deploy/overlays/minikube --image-source unbuilt --before restart; \
+	fi
 	@MINIKUBE_PROFILE="$(MINIKUBE_PROFILE)" scripts/minikube/build-images.sh --only=$(MINIKUBE_DEPLOY_SERVICE)
+	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "control-api" ]; then \
+		bash scripts/minikube/preflight-release-floor.sh --context $(MINIKUBE_PROFILE) \
+			--overlay deploy/overlays/minikube --image-source local --before restart || { \
+			echo "ERROR: control-api was not restarted. On a profile with local images, a new control-api pod would start the image that was just built and not accepted. Check out a branch that the check accepts and run this again." >&2; exit 1; \
+		}; \
+	fi
 	@if [ "$(MINIKUBE_DEPLOY_SERVICE)" = "rpc-proxy" ]; then \
 		bash scripts/minikube/rollout-rpc-proxy-edge-protocol.sh restart-targets \
 			--context "$(MINIKUBE_PROFILE)" --restart-proxy; \
@@ -1249,6 +1275,12 @@ minikube-db-reset-body:
 	@# stops here, with its PVC intact, instead of after the reset.
 	@bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
 		--context $(MINIKUBE_PROFILE) --overlay-dir deploy/overlays/minikube
+	@# Likewise for a release the profile's recorded release floor refuses. The
+	@# overlay and the local image source are the ones the steps below use.
+	@$(MAKE) --no-print-directory minikube-detect-k8s-api-ip
+	@bash scripts/minikube/preflight-release-floor.sh \
+		--context $(MINIKUBE_PROFILE) --overlay deploy/overlays/minikube --image-source local \
+		--before database-reset
 	@reset_args="--expected-pvc-uid $(CONTROL_DB_RESET_PVC_UID)"; \
 	 if [ "$(CONTROL_DB_RESET_PVC_UID)" = "none" ]; then reset_args="--expect-no-pvc"; fi; \
 	 if [ "$(CONTROL_DB_RESET_RESUME)" = "true" ]; then reset_args="$$reset_args --resume"; fi; \
@@ -1259,6 +1291,7 @@ minikube-db-reset-body:
 	@$(KC) wait --for=condition=Available deploy/control-postgres -n control-plane --timeout=90s
 	@T2_PROJECT_DIR="$(CURDIR)" T2_PROFILE="$(MINIKUBE_PROFILE)" T2_CONTEXT="$(MINIKUBE_PROFILE)" \
 		T2_SKIP_LOCK=true T2_LOCK_TOKEN="$(T2_LOCK_TOKEN)" CONTEXT=$(MINIKUBE_PROFILE) \
+		CONTROL_API_IMAGE_LABEL_SOURCE=docker \
 		bash deploy/scripts/converge-control-db-after-reset.sh \
 		  --overlay deploy/overlays/minikube --job-name control-api-db-migrate-reset
 	@echo "DB reset complete. First-time admin setup is available again."

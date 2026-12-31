@@ -691,7 +691,7 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
     expect(await adminStatus(inviter.id)).toBe('disabled')
   })
 
-  it('denies the retired inviter team-granted host access although its team rows stay active', async () => {
+  it('denies the retired inviter team-granted host access, also through a team row an earlier release left active', async () => {
     const inviter = await seedAdmin('rpc-ops')
     const inviterDesktopId = await seedDesktopUser(inviter.email)
     const team = await seedTeam('Rpc')
@@ -735,13 +735,19 @@ describeRealPostgres('control admin replace-inviter invitations on real PostgreS
     })
     if ('error' in completed) throw new Error(completed.error)
 
-    // Retirement, like every other retirement path, keeps team_members; the
-    // users.lifecycle_state filter of the access query is what closes team access.
+    // Retirement, like every other retirement path, marks team_members deleted.
     const rows = await testPool.query(
       `SELECT status FROM team_members WHERE team_id = $1::uuid AND user_id = $2::uuid`,
       [team, inviterDesktopId]
     )
-    expect(rows.rows).toEqual([{ status: 'active' }])
+    expect(rows.rows).toEqual([{ status: 'deleted' }])
+    // Fixture: a member whom an earlier release removed still has an active
+    // row; the users.lifecycle_state filter of the access query closes team
+    // access then.
+    await testPool.query(
+      `UPDATE team_members SET status = 'active' WHERE team_id = $1::uuid AND user_id = $2::uuid`,
+      [team, inviterDesktopId]
+    )
     await expect(getCurrentTeam(inviterDesktopId, team)).resolves.toBeNull()
     await expect(
       authorizeRpcHostAccess(gateway, claims, inviterDesktopId, hostRef, testPool)

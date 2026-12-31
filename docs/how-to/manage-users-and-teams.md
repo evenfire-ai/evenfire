@@ -100,6 +100,10 @@ cannot talk to an agent in Slack, Teams or Telegram either.
 Pending member invitations appear on the Members tab, where you can resend or
 cancel them. Member invitations expire after **7 days**.
 
+When you change the email address of a member, the open member and password
+reset invitations to the old address are revoked, so invite the person again at
+the new address if they still need an invitation.
+
 ### Invitations need a registration service
 
 Invitation emails are not sent by control-api itself. control-api hands them
@@ -454,11 +458,17 @@ There is no "deactivate" for members. The options are:
 
 - **Remove from a team** (team detail → member row → **Remove member**). This
   ends that one membership. The account stays.
-- **Delete member** (Members tab or member detail). Team memberships are
-  removed first. If the member was the only person on some teams, you can tick
-  **Delete empty teams too**. The account is hard-deleted, or kept as a
-  retired record if it was ever linked to a control admin. Its linked accounts
-  are disabled either way. A hard delete also deletes the person's
+- **Delete member** (Members tab or member detail). This ends the member's team
+  memberships, direct agent access, Context membership, workflow grants, file
+  grants and shares, personal connector sign-ins, open approval requests and
+  sessions, and the open member and password reset invitations to their address.
+  If one of these cannot be ended, nothing changes and you can try again. Then
+  do the steps in [After you delete a member](#after-you-delete-a-member). If
+  the member was the only person on some teams, you can tick **Delete empty
+  teams too**. The account is hard-deleted, or kept as a retired record if it was
+  ever linked to a control admin, if the person ever signed in through OIDC, or
+  if OIDC member sign-in is on. Its linked accounts are disabled either way. A
+  hard delete also deletes the person's
   [exclusions](#agent-access-through-external-channels): if you invite them
   again, exclude them again.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
@@ -472,6 +482,35 @@ There is no "deactivate" for members. The options are:
   and any pending paired Desktop invitations. The record is kept as `disabled`
   for audit and is hidden from the list. You cannot delete your own admin
   account. Deleting an admin does not delete a member account they also hold.
+
+### After you delete a member
+
+**Delete member** does not do these steps. Do them by hand:
+
+1. **Email channels.** Take the person's address off every email channel. The
+   Control UI has no field for it. Edit `spec.email[].emails` of the channel:
+
+   ```bash
+   kubectl -n channels edit communicationchannel <channel>
+   ```
+
+2. **Agents.** Restart each agent on which the person had scheduled tasks. An
+   agent shows everybody only their own tasks, so if you are not sure, restart
+   the agents that the person used:
+
+   ```bash
+   kubectl -n mcp-host rollout restart deployment/<agent>
+   ```
+
+   A restart ends all scheduled tasks of the agent. The other people who had
+   some create them again.
+
+3. **Pending invitations.** Check **Pending invitations** on the Members tab and
+   cancel those that you do not want to keep.
+4. **Administrator account.** If the person also has an administrator account,
+   delete it on the Admins tab.
+5. **Connector providers.** Evenfire deletes the person's connector sign-ins on
+   its side only. If the access has to end at the provider too, end it there.
 
 ## Related
 

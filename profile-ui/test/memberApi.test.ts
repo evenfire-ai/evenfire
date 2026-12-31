@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EXTERNAL_REST_API_BASE_URL } from '../app/constants/api'
-import { createDesktopAuthorization, deleteManagedUser } from '../lib/api'
+import { ProfileApiError, createDesktopAuthorization, deleteManagedUser } from '../lib/api'
 
 const USER_ID = '11111111-1111-4111-8111-111111111111'
 const CORRELATION_ID = '22222222-2222-4222-8222-222222222222'
@@ -95,6 +95,28 @@ test('createDesktopAuthorization posts an empty body to the desktop authorizatio
     )
     // The signed-in session is the only authority, so the body names nothing.
     assert.equal(capturedRequest.init?.body, '{}')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('deleteManagedUser shows the text of a removal that is busy', async () => {
+  const previousFetch = globalThis.fetch
+  const message = 'Nothing was changed. Try again in a moment.'
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: 'removal_busy', message }), {
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: { 'content-type': 'application/json' },
+    })) as typeof fetch
+  try {
+    await assert.rejects(deleteManagedUser(USER_ID), error => {
+      assert.ok(error instanceof ProfileApiError)
+      assert.equal(error.status, 503)
+      assert.equal(error.code, 'removal_busy')
+      assert.equal(error.message, message)
+      return true
+    })
   } finally {
     globalThis.fetch = previousFetch
   }

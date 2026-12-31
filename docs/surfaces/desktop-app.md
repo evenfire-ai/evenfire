@@ -318,6 +318,40 @@ config file. Adding and switching environments, the invitation setup path, and
 how a packaged app surfaces a **required** update are covered in
 [Desktop setup & updates](../how-to/desktop-setup-and-updates.md).
 
+### Profile UI origin
+
+EvenDrive share links, **Forgot password**, profile settings (Account and the
+social-channel **Manage** buttons), and a copied sandbox app link need the
+Profile UI that belongs to the connected server.
+The app asks that server's `GET /api/v1/desktop/environment` for
+`profileUiBaseUrl` and remembers the answer in
+`<userData>/runtime-configs/profile-origins.json` (one entry per External
+REST API address, file mode `0600`, `version` 1). Sign-in and startup do not
+wait for the request. It asks at startup, after a password or Google
+sign-in, after an environment is saved, selected (including a Profile UI
+handoff) or deleted, and after desktop setup finishes. A sign-in that
+returns through `evenfire://desktop-login` does not ask again on its own.
+
+All of these actions resolve the origin the same way. An explicit
+`PROFILE_UI_BASE_URL` applies only when it is paired with the active External
+REST API. Otherwise the action uses the remembered origin. With neither, the
+origin is derived from the External REST API host: a host that starts with
+`api.` is rewritten to `profile.`, and a loopback REST uses port 3001. If that
+derivation fails, the action fails visibly instead of opening another
+environment's Profile UI. None of them asks the invitation service. The
+desktop setup flow still takes its origin from the invitation and only
+refreshes the remembered origin after it saves the environment.
+
+The app does not ask a plain `http` server that is not on loopback. A
+response that omits `profileUiBaseUrl` (an older server) leaves the
+remembered origin in place. `null`, or a value the app will not put in a
+shared link, drops it. A file that cannot be read, or whose `version` is not
+1, is left on disk for that session; the app keeps the origin in memory and
+does not replace the file. With `CLERUM_DESKTOP_CONFIG_PATH`, or in the
+onboarding preview, the file is neither read nor written. The server setting
+and the trust rules are in
+[How users reach the platform](../deploy/production.md#how-users-reach-the-platform).
+
 Two variables **do** apply to a packaged build, read from the environment or
 the bundled `.env.prod`: `MEMBER_REGISTRATION_SERVICE_BASE_URL` — left unset
 (or empty) it falls back to `https://registration.evenfire.ai`, the hosted

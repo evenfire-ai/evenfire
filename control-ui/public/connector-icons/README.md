@@ -22,6 +22,10 @@ The friendly-name mapping covers 55 distinct registry identifiers from the
 CoinGecko, Etherscan and DeFiLlama SVGs were supplied by the user on
 2026-11-26 and are preserved unchanged.
 
+ClickUp and Vercel: Dashboard Icons, downloaded on 2026-12-29 for the remote OAuth
+connectors of `scripts/registry/remote-oauth-catalog.json`. The entries of that
+list without a brand icon use the Model Context Protocol mark.
+
 HeyReach uses the user-provided HeyReach_Icon-Primary-Dark.svg, preserved unchanged.
 
 Playwright uses the user-provided playwright-logo.svg, preserved unchanged.

@@ -43,6 +43,10 @@ export async function findFirstActiveMembership(
   )
 }
 
+/**
+ * Restores missing memberships of an account from the invitations that it
+ * accepted itself with its current address.
+ */
 async function healAcceptedInvitationMemberships(
   db: {
     query: (
@@ -67,6 +71,7 @@ async function healAcceptedInvitationMemberships(
         WHERE LOWER(i.email) = LOWER($2)
           AND COALESCE(it.team_id, i.team_id) IS NOT NULL
           AND i.status = 'accepted'
+          AND i.accepted_user_id = $1
         ORDER BY COALESCE(it.team_id, i.team_id), i.accepted_at DESC NULLS LAST, i.created_at DESC
          ) assignment
        ON CONFLICT (team_id, user_id) DO UPDATE SET
@@ -75,25 +80,6 @@ async function healAcceptedInvitationMemberships(
          updated_at = NOW()
        WHERE team_members.status <> 'deleted'`,
     [userId, email]
-  )
-}
-
-async function linkAcceptedInvitationsToUser(
-  db: {
-    query: (
-      text: string,
-      values?: unknown[]
-    ) => Promise<{ rows: unknown[]; rowCount: number | null }>
-  },
-  userId: string,
-  email: string
-) {
-  await db.query(
-    `UPDATE invitations
-        SET accepted_user_id = COALESCE(accepted_user_id, $2)
-      WHERE LOWER(email) = LOWER($1)
-        AND status = 'accepted'`,
-    [email, userId]
   )
 }
 
@@ -107,17 +93,13 @@ function teamlessMemberMembership(): MembershipRow {
 
 /**
  * True when the account has signed in with OIDC at least once. Such an account
- * is never healed from, or offered password setup from, accepted invitations
- * matched by email, just as OIDC sign-in itself never heals. (The default-team
- * order in findFirstActiveMembership still reads them, read-only, to rank
- * memberships the account already has.) OIDC sign-in creates an account for
- * an address whose earlier holder may have been hard-deleted, and that holder's
- * accepted invitations outlive them with `accepted_user_id` set to NULL. Healing by
- * email would hand the new account the removed member's teams and roles, so
- * login does not heal it, and an admin's password setup resend
- * (createPasswordSetupInvitationForUser) refuses it rather than copy those
- * teams and roles into a new invitation. An unlinked account is healed as
- * before.
+ * is never healed from its accepted invitations, or offered password setup from
+ * them, just as OIDC sign-in itself never heals. So login does not heal it, and
+ * an admin's password setup resend (createPasswordSetupInvitationForUser)
+ * refuses it. An unlinked account is healed from the invitations that it
+ * accepted itself. (The default-team order in findFirstActiveMembership also
+ * reads the accepted invitations to the address of any account, read-only, to
+ * rank memberships the account already has.)
  */
 export async function hasOidcLink(
   db: Pick<DbTransactionClient, 'query'>,
@@ -129,7 +111,7 @@ export async function hasOidcLink(
   return result.rows.length > 0
 }
 
-/** Heals and adopts the address's accepted invitations, unless the account is OIDC-linked. */
+/** Heals the account from its accepted invitations, unless it is OIDC-linked. */
 async function healAcceptedInvitationsUnlessOidcLinked(
   db: Pick<DbTransactionClient, 'query'>,
   userId: string,
@@ -137,7 +119,6 @@ async function healAcceptedInvitationsUnlessOidcLinked(
 ): Promise<void> {
   if (await hasOidcLink(db, userId)) return
   await healAcceptedInvitationMemberships(db, userId, email)
-  await linkAcceptedInvitationsToUser(db, userId, email)
 }
 
 async function currentMemberMembership(

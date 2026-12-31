@@ -73,8 +73,9 @@ of agents and connectors you plan to run, then measure.
 
 Base runs one Postgres Deployment (`control-postgres` in `control-plane`):
 `postgres:16-alpine`, one replica, `strategy: Recreate`, one 5Gi RWO PVC with no
-`storageClassName` set. It has no replication, no failover and no backup job.
-Back it up yourself.
+`storageClassName` set. It has no replication, no failover and no scheduled
+backup job. Back it up yourself, with the
+[backup and restore scripts](control-database-backup.md).
 
 Moving to an external Postgres is **not** one connection string. Several
 services read their own Secret, and the provisioning scripts assume the
@@ -96,6 +97,219 @@ in-cluster Deployment:
 - `control-api-config` in base also carries a default DSN with the
   `postgres:postgres` credentials. The Secret-sourced env var above takes
   precedence, but do not leave the default credentials in place.
+
+### Serve with the restricted logins
+
+The migrations connect as the Postgres owner. control-api and workflow-recipes
+do not need that login: `provision-control-api-runtime-roles.sh` gives them
+`control_api_runtime` and `workflow_recipes_runtime`, which can read and write
+rows but cannot change the schema or the audit triggers.
+
+With `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` set to `"true"`, both services
+refuse to start when their login is a superuser, owns `public.users` or has the
+rights of its owner, and when they cannot find that out. Base leaves it unset,
+and then they only log a warning. `"false"` means the same as unset. Any other
+value, such as `"yes"`, stops the start.
+
+The check looks at nothing else. It does not see:
+
+- other rights of the login, such as `CREATEROLE`, `REPLICATION`, `BYPASSRLS`
+  or a membership in a `pg_*` role;
+- the separate connections that control-api opens when you set
+  `TRACING_INGEST_PG_CONNECTION_STRING` or `TRACING_READ_PG_CONNECTION_STRING`.
+  Base sets neither. If you do, use a restricted login there too.
+
+Set the flag in your overlay, once per service:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-api # and the same for workflow-recipes
+  namespace: control-plane
+spec:
+  template:
+    spec:
+      containers:
+        - name: control-api # workflow-recipes
+          env:
+            - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
+              value: "true"
+```
+
+Do not put it in `control-api-config`. The migration Job reads that ConfigMap
+too, and it has to connect as the owner.
+
+**On an installation that already runs, check the logins first.** A service
+that still connects as the owner stops starting when you set the flag. This
+command connects once with the settings of each running service and asks
+Postgres about the login. It changes nothing. It prints role names, `true` or
+`false`, or an error code, and never a password, a host or a connection string:
+
+```bash
+for app in control-api workflow-recipes; do
+  echo "$app"
+  kubectl --context "${KCTX:?set it first}" -n control-plane exec "deployment/$app" -c "$app" -- node -e '
+    process.env.LOG_LEVEL = "silent"
+    const finish = (error, row) => {
+      console.log(JSON.stringify(row || { error: (error && error.code) || "no code" }))
+      process.exit()
+    }
+    process.on("uncaughtException", error => finish(error))
+    const db = require("./dist/db")
+    const settings = db.pool
+      ? db.pool.options
+      : db.createPoolConfig(require("./dist/config").loadConfig().db)
+    const client = new (require("pg").Client)(settings)
+    client.on("error", finish)
+    client.connect()
+      .then(() => client.query(
+        `SELECT session_user, current_user, bool_or(r.rolsuper) AS superuser,
+                bool_or(pg_has_role(r.oid, t.relowner, $1)) AS owner_rights
+           FROM pg_roles r LEFT JOIN pg_class t ON t.oid = to_regclass($2)
+          WHERE r.rolname IN (session_user, current_user)`,
+        ["MEMBER", "public.users"]))
+      .then(result => finish(null, result.rows[0]))'
+done
+```
+
+Both services must answer `"superuser":false` and `"owner_rights":false`:
+
+```text
+control-api
+{"session_user":"control_api_runtime","current_user":"control_api_runtime","superuser":false,"owner_rights":false}
+workflow-recipes
+{"session_user":"workflow_recipes_runtime","current_user":"workflow_recipes_runtime","superuser":false,"owner_rights":false}
+```
+
+`"owner_rights":null` means that this database has no `public.users`. An
+`error` means that the check got no answer about the login. It gives the
+Postgres or network error code; `no code` is usually a timeout.
+
+The answer is about the running pods, and a pod keeps the login that it started
+with. If its Secret changed later, the next pod can use another login. This
+prints only times, and only for the pods of the Deployment, not for the pod of
+the migration Job:
+
+```bash
+for app in control-api workflow-recipes; do
+  echo "$app"
+  kubectl --context "${KCTX:?set it first}" -n control-plane get secret "$app-postgres-runtime" \
+    -o jsonpath='{range .metadata.managedFields[*]}Secret changed {.time}{"\n"}{end}'
+  kubectl --context "$KCTX" -n control-plane get pods -l "app=$app,pod-template-hash" \
+    -o jsonpath='{range .items[*]}Pod started {.status.startTime}{"\n"}{end}'
+done
+```
+
+If a Secret changed after its pod started, restart that Deployment while the
+flag is still unset, and run the login check again.
+
+The logs show the same after an upgrade, while the flag is still unset: a
+service that connects as the owner logs `serving_role_is_owner` once at start.
+
+**To move to the restricted logins**, find out first which database the
+services use. The two scripts of [install step 5](#install-order) work only on
+the in-cluster `control-postgres`. Used with an external database, they can
+leave the services on an empty one.
+
+1. Ask each Secret whether it points to the in-cluster database. This prints
+   only `1` or `0`:
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     for secret in control-api-postgres-runtime workflow-recipes-postgres-runtime trace-maintenance-postgres-runtime; do
+       echo "$secret"
+       kubectl --context "$KCTX" -n control-plane get secret "$secret" -o jsonpath='{.data.connection-string}' |
+         base64 -d | grep -Ec '@control-postgres\.control-plane\.svc\.cluster\.local:5432/profiles$'
+     done
+   }
+   ```
+
+   `1` means the in-cluster database, unless you changed the Service
+   `control-postgres` to point elsewhere. `0` means another host, port or
+   database name, a connection string with options, or an empty Secret. Find
+   out which of these it is before you go on.
+
+2. Save the current values, in a folder that is not in a git checkout. Each file is
+   named `<secret>.<context>.json`, so that a value from one cluster is never used for
+   another. A `/` in the context becomes `_`. A value that is already saved is kept.
+   The files contain passwords: delete them when all services run again.
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     for secret in control-api-postgres-runtime workflow-recipes-postgres-runtime trace-maintenance-postgres-runtime; do
+       file="$secret.${KCTX//\//_}.json"
+       test -s "$file" || (umask 077 && kubectl --context "$KCTX" -n control-plane get secret "$secret" -o go-template='{{with .data}}{{with index . "connection-string"}}{"data":{"connection-string":"{{.}}"}}{{end}}{{end}}' > "$file")
+       test -s "$file" && echo "saved: $file" || echo "NOT saved: $secret has no value, or the error above"
+     done
+   }
+   ```
+
+   This puts a value back. Write the name of the Secret into the block before you
+   paste it, and stay in the same folder:
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     name='<name of the Secret to put back>'
+     file="$name.${KCTX//\//_}.json"
+     if test -s "$file"; then
+       kubectl --context "$KCTX" -n control-plane patch secret "$name" --type=merge --patch-file "$file"
+     else
+       echo "STOP: nothing was changed. This folder has no $file."
+     fi
+   }
+   ```
+
+3. **In-cluster database:** run both scripts of install step 5, then restart
+   control-api, workflow-recipes and trace-maintenance-worker. If
+   `provision-control-api-runtime-roles.sh` stops with
+   `contains an invalid runtime DSN`, the Secret it names holds another login,
+   host, database or password format. Only if that Secret answered `1` in step
+   1, remove the value and run the script again. Write the name of that Secret
+   into the block before you paste it. Without the saved file of step 2 the block
+   removes nothing, because the value could then not be put back:
+
+   ```bash
+   {
+     : "${KCTX:?set it first}"
+     name='<name of the Secret that the script named>'
+     file="$name.${KCTX//\//_}.json"
+     if test -s "$file"; then
+       kubectl --context "$KCTX" -n control-plane patch secret "$name" \
+         --type=json -p '[{"op":"remove","path":"/data/connection-string"}]'
+     else
+       echo "STOP: nothing was removed. This folder has no $file: go to the folder of step 2, or do step 2 first."
+     fi
+   }
+   ```
+
+4. **External database, or another database name:** do not run the two scripts,
+   and do not remove anything from the Secrets. The control-api migrations
+   create the three roles with their rights, but without a password. Set one for
+   each in your database, in `psql` as the owner:
+
+   ```text
+   \password control_api_runtime
+   \password workflow_recipes_runtime
+   \password trace_maintenance_runtime
+   ```
+
+   If a role is missing, the migrations have not run in that database. Then
+   write the new connection strings yourself into the key `connection-string`
+   of `control-api-postgres-runtime`, `workflow-recipes-postgres-runtime` and
+   `trace-maintenance-postgres-runtime`, and restart control-api,
+   workflow-recipes and trace-maintenance-worker. Use a patch file, as in step
+   2, so that the passwords do not end up in your shell history.
+
+5. Run the login check above again before you set the flag.
+
+| Start error or warning    | Meaning                                                                                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serving_role_is_owner`   | The login is a superuser, owns `public.users`, or has the rights of its owner. The message names the login and the reason.                                                      |
+| `serving_role_unreadable` | The check could not be made. The message gives the Postgres or network error code or `timeout`, or says that `public.users` is missing because the migrations have not run yet. |
 
 ## How users reach the platform
 
@@ -159,15 +373,24 @@ is no longer available: see
 
 host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
 `control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
-create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
-`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
-value: whatever consumes them in the pod must treat a local-only origin, one that only reaches the machine
-opening the link, as unconfigured unless that flag reaches it. That covers more than the obvious hosts: for
-example any `*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
-`localhost`. Do not set
-those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
-rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
-recreates the eager Plugin Workload SDK mcp-host pods once.
+create (`MCP_HOST_PROFILE_UI_BASE_URL`). Alongside it they forward a loopback flag only from
+`HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` / `WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube
+overlays set, as `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`. workflow-recipes also forwards the same origin
+to a coordinator that publishes to EvenDrive, as `EVENFIRE_WORKFLOW_PROFILE_UI_BASE_URL`, and the
+loopback flag as `EVENFIRE_WORKFLOW_ALLOW_LOOPBACK_PROFILE_UI` only when
+`WRC_ALLOW_LOOPBACK_PROFILE_UI` is exactly `true`. A coordinator without `spec.gfs.publishTargets`
+does not receive either variable. The controllers validate neither value: whatever consumes them in
+the pod must treat a local-only origin, one that only reaches the machine opening the link, as
+unconfigured unless that flag reaches it. That covers more than the obvious hosts: for example any
+`*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
+`localhost`. Do not set those flags in your overlay; set the profile-ui URL instead. Because base
+ships a loopback value, the first rollout of a host-context-controller and workflow-recipes that
+forward it restarts every Host pod, recreates the eager Plugin Workload SDK mcp-host pods, and
+recreates a coordinator whose spec gains the origin.
+
+After a publish, that coordinator logs `Workflow outputs published to EvenDrive` (the file is not
+written onto the WorkflowRecipe status). See
+[Global File System (`spec.gfs`)](../crds/workflowrecipe.md#320-global-file-system-specgfs).
 
 In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
 host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`.
@@ -181,9 +404,10 @@ was set.
 
 Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
 restarts them when `control-api-config` changes. After changing that key later (for example, a new
-domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
-value. That restart in turn restarts every Host pod and recreates the eager Plugin Workload SDK mcp-host
-pods, because the value is part of their pod spec.
+domain), restart host-context-controller and workflow-recipes, or the mcp-host pods — and any
+coordinator that publishes to EvenDrive — keep receiving the old value. That restart in turn restarts
+every Host pod and recreates the eager Plugin Workload SDK mcp-host pods and those coordinators,
+because the value is part of their pod spec.
 
 Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` and `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`
 to the same public origin, with no path or trailing slash. If you use OAuth
@@ -204,11 +428,12 @@ Setting a public `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` is the fix.
 key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
 from another namespace. It **must** be the same origin as
 `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, and nothing in your overlay keeps
-the two in sync for you. If they diverge, the Desktop App opens share links on
-the Profile UI of `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`, while the
-links that control-api (invitations, EvenDrive links), the agents' mcp-host
-pods and workflow recipes build point at the one in `control-api-config`, so
-the same user lands on two different Profile UIs. If you also set
+the two in sync for you. If they diverge, the Desktop App opens share links and
+Account and social-channel links on the Profile UI of
+`EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`, while the links that
+control-api (invitations, EvenDrive links), the agents' mcp-host pods and
+workflow recipes build point at the one in `control-api-config`, so the same
+user lands on two different Profile UIs. If you also set
 `CLERUM_PROFILE_UI_URL` in `clerum-channel-reader-config` (namespace
 `channels`, optional: the link in the notice sent to an unverified Slack
 sender), use that same origin too. On a local Minikube branch profile the
@@ -219,12 +444,27 @@ Deployment right after each overlay apply, together with
 `EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`
 for the branch's forwarded ports). external-rest-api publishes it as
 `profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
-uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
-the response carries `profileUiBaseUrl: null` silently; any other value that is
-not an `http(s)` origin without credentials, path, query or fragment also
-publishes `null` and logs one warning at startup. With `null` the Desktop App
-keeps resolving Profile UI on its
-own.
+uses it for EvenDrive share links, **Forgot password**, profile settings
+(Account and the social-channel **Manage** buttons), and sandbox app links.
+The app stores the origin it accepts in
+`<userData>/runtime-configs/profile-origins.json` and does not wait on the
+request. Base leaves the variable unset. Unset or blank, an `https` public REST
+host that starts with `api.` is published as `profile.` plus the remainder of
+that host, with the same port and no path (`https://api.example.com` publishes
+`https://profile.example.com`). Hosted dev and prod follow that convention.
+A loopback public REST, a plain `http`
+public REST, and any host that does not start with `api.` still publish
+`profileUiBaseUrl: null`. Any other explicit value that is not an `http(s)`
+origin without credentials, path, query or fragment also publishes `null` and
+logs one warning at startup; that invalid value is not replaced by the
+`api.` rewrite. Set the variable explicitly when Profile UI is not on
+`profile.` plus the REST host. A published `null`, or a value the Desktop App
+refuses, drops the stored origin. With no stored origin, the Desktop App
+derives the same `api.` rewrite for the server it is connected to. It does not
+open a Profile UI origin stored for that email on the registration hub, and it
+does not substitute another environment's hostname. A response that omits the
+field (an older server during a rollout) leaves the stored origin in place. See
+[Profile UI origin](../surfaces/desktop-app.md#profile-ui-origin).
 
 The server accepts any `http(s)` origin, but the Desktop App keeps only the
 ones it can safely put in a shared link, and treats any other value as `null`
@@ -320,6 +560,7 @@ minikube's choices.
 | `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` (HCC)                                        | unset (no Secret) | Name your pull Secret in `mcp-host` if your workspace-files-controller image needs one; without it that Deployment ends in `ImagePullBackOff` on a private registry.                                                                                           |
 | `CONTEXT_MAPPER_ENFORCE_IMAGE_ALLOWLIST` (HCC)                                      | `"false"` (audit) | Set `"true"`, and narrow `CONTEXT_MAPPER_ALLOWED_IMAGE_PREFIXES` (base includes `clerum/`).                                                                                                                                                                    |
 | `CONTROL_API_ENFORCE_IMAGE_ALLOWLIST` (control-api)                                 | `"false"` (audit) | Set `"true"` so control-api refuses non-allowlisted connector images up front, not only HCC at reconcile.                                                                                                                                                      |
+| `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` (control-api and workflow-recipes)         | unset (warning)   | Set `"true"` on both containers, so that neither serves with an owner login. See [Serve with the restricted logins](#serve-with-the-restricted-logins).                                                                                                        |
 
 For a read-only check of API-server and DNS egress before you rely on
 enforcement, see [`deploy/scripts/np-enforce-preflight.sh`](../../deploy/scripts/np-enforce-preflight.sh).
@@ -393,7 +634,9 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
     and repair those first, see
     [Per-Host channel-reader RBAC](releases-and-upgrades.md#per-host-channel-reader-rbac).
     Before HCC rolls out, in this order:
-    1. Apply the CRDs, so the CommunicationChannel schema keeps `status`:
+    1. Run the release-floor check of [step 4](#install-order) below. Only if
+       it exits 0, apply the CRDs, so the CommunicationChannel schema keeps
+       `status`:
 
        ```bash
        kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
@@ -660,16 +903,26 @@ command; do not rely on your kubeconfig's current context. The examples use
 `KCTX`, and the same value goes into each script's `CONTEXT`:
 
 ```bash
-KCTX=<your-context>
-kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
+KCTX='<your-context>'
+```
+
+Confirm that this is the cluster you mean:
+
+```bash
+kubectl --context "${KCTX:?set it first}" cluster-info
 ```
 
 1. **CRDs.**
 
    ```bash
-   helm --kube-context "$KCTX" install clerum-crds ./charts/clerum-crds
-   # After chart upgrades, re-apply the CRD YAML (Helm 3 does not upgrade crds/):
-   kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+   helm --kube-context "${KCTX:?set it first}" install clerum-crds ./charts/clerum-crds
+   ```
+
+   Helm 3 does not upgrade `crds/`, so on every upgrade apply the CRD YAML
+   yourself, after the release-floor check of step 4 has exited 0:
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" apply -f ./charts/clerum-crds/crds/
    ```
 
 2. **Namespaces.** The key scripts write into existing namespaces, so create
@@ -728,13 +981,129 @@ kubectl --context "$KCTX" cluster-info   # confirm this is the cluster you mean
    - Secrets for LLM keys and channel credentials are separate; see
      [LLM providers (operator guide)](llm-providers.md).
 
-4. **Apply your overlay** (`kubectl --context "$KCTX" apply -k <your-overlay>`), with the
-   ghcr component pinned to one release tag.
+4. **Check the release floor, then apply your overlay**, with the ghcr
+   component pinned to one release tag. Run the check before every apply,
+   the first install and each upgrade, from the checkout of the release you
+   are about to apply. On an upgrade, run it before you apply the CRDs too:
+
+   ```bash
+   CONTEXT="$KCTX" ALLOWED_CONTEXTS="$KCTX" bash deploy/scripts/run-control-api-db-migration.sh \
+     --check-release-floor --overlay <your-overlay>
+   ```
+
+   It renders your overlay, reads the control-api, workflow-recipes and
+   gfs-controller image references from it, and applies nothing. Apply only if
+   it exits 0:
+
+   ```bash
+   kubectl --context "$KCTX" apply -k <your-overlay>
+   ```
+
+   The check needs `kubectl`, `ruby` and
+   [`crane`](https://github.com/google/go-containerregistry/tree/main/cmd/crane),
+   with read access to your image registry. `crane` is called only when a floor
+   is recorded, or the database already has the new schema or cannot be read. The
+   check prints one reason code:
+
+   | Code                            | Exit | Meaning                                                                                                       |
+   | ------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------- |
+   | `floor_not_crossed`, `eligible` | 0    | Apply.                                                                                                        |
+   | `floor_missing`                 | 0    | Apply. The database has the new schema and no floor names it yet; step 5 records it when it completes.        |
+   | `release_below_floor`           | 3    | This release, or the checkout you run it from, is older than the database allows. Use a newer one.            |
+   | `pin_missing`                   | 3    | The floor names a service whose image your overlay does not name.                                             |
+   | `pin_unreadable`                | 3    | An image label or the capability file of the checkout could not be read. The error above the code says which. |
+   | `target_unreadable`             | 3    | The floor, or the database that decides without one, could not be read. The error above the code says which.  |
+   | `floor_not_recorded`            | 3    | Only from step 5: the migration ran, but the new schema is incomplete, so there is nothing to record yet.     |
+
+   A recorded floor that names the new schema decides without the database.
+   Without one, a database that cannot be read does not stop a release that has the
+   new schema, because that release may be what repairs it: the code is `eligible`,
+   with a WARNING. Any other release is refused with `target_unreadable`: bring the
+   database back first, then check again.
+
+   **When `control-postgres` is deployed but does not start**, the check also
+   refuses the apply that would repair it. That can happen on a first install,
+   for example when your overlay names a StorageClass that the cluster does not
+   have. Repair the database on its own first, in this order:
+
+   1. Find out why it does not start. `kubectl describe` on the claim and the pod
+      that this lists says more:
+
+      ```bash
+      kubectl --context "${KCTX:?set it first}" -n control-plane get pvc,pods -l app=control-postgres
+      ```
+
+      If nothing in your overlay is wrong, repair the cause and go on with 4.
+
+   2. Only when the claim has to change, for example its StorageClass: Kubernetes
+      does not allow that on an existing claim. This deletes a claim that is still
+      `Pending`, so it never had a volume, and leaves every other one alone:
+
+      ```bash
+      if [ "$(kubectl --context "${KCTX:?set it first}" -n control-plane \
+        get pvc control-postgres-data -o jsonpath='{.status.phase}')" = Pending ]; then
+        kubectl --context "$KCTX" -n control-plane delete pvc control-postgres-data
+      else
+        echo 'Not deleted: the claim is not Pending, so it can hold your database.'
+      fi
+      ```
+
+   3. Correct your overlay and apply only its claim, Deployment and Service of
+      `control-postgres`. No control-api is in them, so this does not need the
+      check. On an upgrade, use the checkout and the overlay of the release that is
+      running, not the new one:
+
+      ```bash
+      kubectl --context "${KCTX:?set it first}" apply -k <your-overlay> -l app=control-postgres
+      ```
+
+   4. Wait until the database runs:
+
+      ```bash
+      kubectl --context "${KCTX:?set it first}" -n control-plane \
+        rollout status deployment/control-postgres --timeout=180s
+      ```
+
+   5. Run the check at the top of this step again. When it exits 0, apply the whole
+      overlay and go on with step 5 of the install. On an upgrade, go on with the
+      CRDs.
+
+   **Going back to a release below a recorded floor is not supported.** The
+   floor is the ConfigMap `control-api-release-floor` in `control-plane`. Do not
+   delete it to get an older release through. A restored backup from before the
+   floor still needs the newer release.
+
+   **A damaged floor** refuses every release with `target_unreadable`, the right one
+   too: its `requiredCapabilities` is empty or malformed. Put the recorded value
+   back, for example the one you [kept next to your
+   backup](control-database-backup.md#what-the-backup-does-not-cover):
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" -n control-plane patch configmap control-api-release-floor \
+     --type merge -p '{"data":{"requiredCapabilities":"<recorded value>"}}'
+   ```
+
+   If you do not have it, delete the ConfigMap. The check then asks the database, and
+   step 5 records the floor again when the release has the new schema:
+
+   ```bash
+   kubectl --context "${KCTX:?set it first}" -n control-plane delete configmap control-api-release-floor
+   ```
 
 5. **Database migrations and roles.** Run
    [`run-control-api-db-migration.sh`](../../deploy/scripts/run-control-api-db-migration.sh)
    `--overlay <your-overlay>`, then
    [`provision-control-api-runtime-roles.sh`](../../deploy/scripts/provision-control-api-runtime-roles.sh).
+   The second script writes the
+   [restricted logins](#serve-with-the-restricted-logins) into the Secrets of
+   control-api and workflow-recipes. Until then their pods wait with
+   `CreateContainerConfigError`.
+   The migration script runs the same release-floor check itself, and records
+   the floor after a verified migration. If the database cannot be read at that
+   moment, the run fails with `target_unreadable`: bring it back, as step 4
+   describes, and run the script again. If it fails with `floor_not_recorded`, the
+   migration left the new schema incomplete: read the log of the migration Job in the
+   output, and do not roll out control-api before a run ends without an error.
    If you use the Global File System, follow
    [GFS permission-store credential lifecycle](gfs-permission-store.md)
    (`provision-gfs-db.sh`, `provision-gfs-runtime.sh`).
@@ -791,8 +1160,11 @@ must send both a non-empty `reason` and an `Idempotency-Key`.
 
 ## Upgrades
 
-Back up Postgres, apply the CRDs from the new checkout, then roll out every
-image from the same release tag. The full order and the feature-specific
+[Back up Postgres and verify the backup](control-database-backup.md), run the
+release-floor check of [install step 4](#install-order) from the new checkout,
+apply the CRDs from it, then roll out every image from the same release tag.
+The check comes before the CRDs, because a refused release must not leave its
+older CRDs under the newer pods that keep running. The full order and the feature-specific
 runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
 
 - [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)
@@ -813,6 +1185,10 @@ runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
   (`WRC_ENABLE_CUSTOM_COORDINATOR_IMAGE=false`). If you turn them on, keep
   `WRC_REQUIRE_COORDINATOR_IMAGE_DIGEST=true` (the default), which requires a
   sha256 digest.
+- Let control-api and workflow-recipes serve with their restricted Postgres
+  logins only: set
+  [`CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE=true`](#serve-with-the-restricted-logins)
+  on both.
 - Replace every development default: the `postgres:postgres` database
   credentials, the minikube `rpc-proxy-config` secrets, and any placeholder
   key or hash.
@@ -833,7 +1209,9 @@ runbooks are in [releases and upgrades](releases-and-upgrades.md#upgrade-notes):
   (Azure OpenAI takes `AZURE_OPENAI_ENDPOINT`), and agent egress excludes
   private address ranges. A model server on your private network is not
   reachable as shipped.
-- **Highly available Postgres or backups.** Base runs one Postgres replica.
+- **Highly available Postgres or scheduled backups.** Base runs one Postgres
+  replica. Backups are [taken on demand](control-database-backup.md); you
+  schedule, encrypt and store them.
 - **The member-registration service.** Use hosted mode or run your own.
 - **Turnkey cloud-vendor guides.**
 

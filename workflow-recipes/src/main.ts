@@ -11,11 +11,15 @@
  */
 import * as k8s from '@kubernetes/client-node'
 import { OperatorConfig, loadConfig, registryUrlStartupWarning } from './config'
+import { getPool } from './db'
 import { WorkflowRecipeProvider, createWorkflowRecipeProvider } from './k8sClient'
 import { ClerumMcpServer } from './mcp/server'
+import { createLogger } from './observability/logger'
 import { startPr2ReadinessReporter } from './pr2ReadinessReporter'
+import { assertServingRoleIsRestricted } from './servingRole'
 import { assertInternalControlJwtHmacSecret } from './utils/internalControlSigner'
 
+const log = createLogger('wrc', 'main')
 let provider: WorkflowRecipeProvider | null = null
 let mcpServer: ClerumMcpServer | null = null
 let isShuttingDown = false
@@ -26,7 +30,7 @@ async function shutdown(signal: string): Promise<void> {
   isShuttingDown = true
   stopReadinessReporter?.()
 
-  console.log(`\n[Clerum] Received ${signal} — shutting down`)
+  log.info('Shutting down', { signal })
 
   if (mcpServer) {
     await mcpServer.stop()
@@ -36,7 +40,7 @@ async function shutdown(signal: string): Promise<void> {
     await provider.stop()
   }
 
-  console.log('[Clerum] Shutdown complete')
+  log.info('Shutdown complete')
   process.exit(0)
 }
 
@@ -76,29 +80,26 @@ async function validateInfrastructure(config: OperatorConfig, kc: k8s.KubeConfig
     )
   }
 
-  console.log(
-    `[Clerum] Infrastructure validated: namespace="${config.sandboxNamespace}", WRC public key OK`
-  )
+  log.info('Infrastructure validated: WRC public key OK', { namespace: config.sandboxNamespace })
 }
 
 async function main(): Promise<void> {
   const config = loadConfig()
 
-  console.log('─────────────────────────────────────────')
-  console.log('  Clerum Operator v0.1.0')
-  console.log(`  Mode: ${config.devMode ? 'DEV' : 'PRODUCTION'}`)
-  console.log(`  Port: ${config.port}`)
-  console.log(`  McpServer namespace: ${config.namespace}`)
-  console.log(`  WorkflowRecipe namespace: ${config.sandboxNamespace}`)
-  console.log(`  Registry URL: ${config.registryUrl || '(unset)'}`)
-  console.log(`  NetworkPolicy enforcement mode: ${config.networkPolicyEnforcementMode}`)
-  console.log(`  NetworkPolicy enforcement confirmed: ${config.networkPolicyEnforcementConfirmed}`)
-  console.log('─────────────────────────────────────────')
+  log.info('Workflow recipes controller starting', {
+    mode: config.devMode ? 'development' : 'production',
+    port: config.port,
+    mcpServerNamespace: config.namespace,
+    workflowRecipeNamespace: config.sandboxNamespace,
+    registryUrl: config.registryUrl || '(unset)',
+    networkPolicyEnforcementMode: config.networkPolicyEnforcementMode,
+    networkPolicyEnforcementConfirmed: config.networkPolicyEnforcementConfirmed,
+  })
 
   // A registry URL the platform-registry predicate cannot use disables pull-credential
   // injection for every workload, silently. Say so once, loudly, at startup.
   const registryWarning = registryUrlStartupWarning(config.registryUrl)
-  if (registryWarning) console.warn(registryWarning)
+  if (registryWarning) log.warn(registryWarning)
 
   // Initialize K8s client (shared for validation + MCP server)
   const kc = new k8s.KubeConfig()
@@ -109,6 +110,10 @@ async function main(): Promise<void> {
 
   // Start provider
   provider = createWorkflowRecipeProvider()
+  // The provider has opened no connection yet. start() begins the watches, the
+  // leader election and the LISTEN sessions. Development mode has no database.
+  if (!config.devMode)
+    await assertServingRoleIsRestricted(getPool(), config.requireRestrictedDbRole, log)
   await provider.start()
 
   // Start MCP server
@@ -133,10 +138,10 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => shutdown('SIGTERM'))
   process.once('SIGINT', () => shutdown('SIGINT'))
 
-  console.log('[Clerum] Operator ready')
+  log.info('Workflow recipes controller ready')
 }
 
 main().catch(error => {
-  console.error('[Clerum] Fatal error:', error)
+  log.error('Startup failed', { err: error })
   process.exit(1)
 })
