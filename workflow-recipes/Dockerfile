@@ -64,6 +64,8 @@ COPY --from=builder /app/workflow-recipes/dist ./dist
 
 USER node
 
+# What this release can do, by name: see deploy/scripts/check-control-api-release-floor.sh.
+LABEL ai.evenfire.capabilities="identity-canonical"
 EXPOSE 8082
 
 CMD ["node", "dist/main.js"]

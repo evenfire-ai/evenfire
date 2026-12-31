@@ -16,8 +16,8 @@ function toolingCapabilities(): string[] {
 }
 
 /** The names in the label of the image that ships: labels of earlier stages are lost. */
-function imageCapabilities(): string[] {
-  const finalStage = read('control-api/Dockerfile')
+function imageCapabilities(service = 'control-api'): string[] {
+  const finalStage = read(`${service}/Dockerfile`)
     .split(/^FROM /m)
     .at(-1)!
   const labels = [...finalStage.matchAll(/^LABEL ai\.evenfire\.capabilities="([^"]*)"$/gm)]
@@ -44,4 +44,13 @@ describe('control-api release capabilities', () => {
     expect(imageCapabilities().includes('identity-foundation')).toBe(migrates)
     expect(toolingCapabilities().includes('identity-foundation')).toBe(migrates)
   })
+
+  // With member accounts as administrators the floor names all three, and refuses a
+  // release in which one of them would still ask the old accounts.
+  it.each(['control-api', 'gfs-controller', 'workflow-recipes'])(
+    'the image of %s says that it can work with unified accounts',
+    service => {
+      expect(imageCapabilities(service)).toContain('identity-canonical')
+    }
+  )
 })

@@ -1334,7 +1334,7 @@ bootstrap administrator. The first administrator is a member account that you cr
 yourself, once, before anything outside the cluster can reach Control UI or Control
 API: until then whoever comes first becomes the administrator.
 
-**No release can be installed like this yet.** Its images need the capability
+The images of control-api, gfs-controller and workflow-recipes need the capability
 `identity-canonical`. Without it the script of step 2 refuses with
 `release_below_floor` and applies nothing. These steps are for the in-cluster
 `control-postgres`.

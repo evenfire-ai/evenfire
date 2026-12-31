@@ -2193,7 +2193,7 @@ page changes.
   These are the ones from before the accounts were unified, and those that somebody
   asks for while the keys are missing altogether. Once row and keys agree on unified
   accounts, such a link is refused, and the person asks for a new one. Other members
-  are not affected otherwise. The pod stays healthy. No deployment has these keys yet.
+  are not affected otherwise. The pod stays healthy.
 - **If your overlay replaces the control-api Deployment**, take over the volume
   `release-floor` and its mount from the base. The volume is optional: a
   deployment without the ConfigMap starts and works as before.

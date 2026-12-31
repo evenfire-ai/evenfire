@@ -39,6 +39,8 @@ RUN addgroup -g 1001 -S nodejs && \
 
 USER nodejs
 
+# What this release can do, by name: see deploy/scripts/check-control-api-release-floor.sh.
+LABEL ai.evenfire.capabilities="identity-canonical"
 EXPOSE 8087
 
 CMD ["node", "dist/index.js"]
