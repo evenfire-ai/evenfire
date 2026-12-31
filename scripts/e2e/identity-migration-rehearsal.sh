@@ -208,6 +208,10 @@ use_work_directory() {
   export CACHE_ROOT="$WORK/profiles" CLERUM_PROFILE_CACHE_ROOT="$WORK/profiles"
   export T2_LOCK_ROOT="$WORK/locks"
   export E2E_DISABLE_CANONICAL_DOTENV=true
+  # The longest that scripts/minikube/docker-cli-env.sh allows for one image. Its
+  # own ten minutes are too short for the largest ones on a slow connection, and a
+  # stop in step 1 costs the cluster.
+  export MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=3600
 }
 
 is_in_git_checkout() {

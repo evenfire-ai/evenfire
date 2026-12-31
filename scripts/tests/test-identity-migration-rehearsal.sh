@@ -904,6 +904,7 @@ expect_no_text "$S/setup-environment" callers- 'the cluster of the caller'
 port="$(cat "$S/seed-port")"
 [[ "$port" =~ ^2[0-9]{4}$ ]] || fail 'the seed did not get a port of its own'
 expect_text "$S/setup-environment" "CONTROL_API_LOCAL_PORT=$port" 'the port of the seed that the setup starts'
+expect_text "$S/setup-environment" MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=3600 'the time for a large image on a slow connection'
 expect_text "$S/attested" 'not run yet' 'the attestation says what was not checked'
 pass 'no secret, address or path gets into the log or a process list, and nothing of the caller is used'
 
