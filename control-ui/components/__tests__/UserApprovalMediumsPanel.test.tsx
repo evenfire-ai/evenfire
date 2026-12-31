@@ -205,12 +205,12 @@ describe('UserApprovalMediumsPanel identities without a conversation', () => {
     {
       identity: slackIdentity,
       message:
-        'Remove this Slack identity? This ends every link this member has in Slack workspace TFIXTURE01 and excludes them from it until an administrator reverts the exclusion.',
+        'Remove this Slack identity? This ends every link this member has in Slack workspace TFIXTURE01 and excludes them from it until an administrator reverts the exclusion through the API.',
     },
     {
       identity: teamsIdentity,
       message:
-        'Remove this Microsoft Teams identity? This ends every link this member has in Microsoft Teams tenant 3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f and excludes them from it until an administrator reverts the exclusion.',
+        'Remove this Microsoft Teams identity? This ends every link this member has in Microsoft Teams tenant 3f2e1d0c-9b8a-4c7d-8e6f-5a4b3c2d1e0f and excludes them from it until an administrator reverts the exclusion through the API.',
     },
   ])(
     'says that removing a $identity.medium identity excludes the member',
@@ -677,7 +677,7 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1))
       expect(mocks.confirm).toHaveBeenCalledWith({
         title: 'Revoke Slack Account',
-        message: `Revoke the Slack account of ${shown} (UFIXTURE01)? This ends every link this member has in Slack workspace TFIXTURE01 and excludes them from it until an administrator reverts the exclusion.`,
+        message: `Revoke the Slack account of ${shown} (UFIXTURE01)? This ends every link this member has in Slack workspace TFIXTURE01 and excludes them from it until an administrator reverts the exclusion through the API.`,
         confirmLabel: 'Revoke',
         tone: 'danger',
       })
@@ -691,14 +691,14 @@ describe('UserApprovalMediumsPanel reload after an applied action', () => {
       workspace: 'tenant-fixture-1',
       provider: 'Microsoft Teams',
       effect:
-        'This ends every link this member has in Microsoft Teams tenant tenant-fixture-1 and excludes them from it until an administrator reverts the exclusion.',
+        'This ends every link this member has in Microsoft Teams tenant tenant-fixture-1 and excludes them from it until an administrator reverts the exclusion through the API.',
     },
     {
       medium: 'telegram',
       workspace: null,
       provider: 'Telegram',
       effect:
-        'This ends every link this member has in Telegram and excludes them from it until an administrator reverts the exclusion.',
+        'This ends every link this member has in Telegram and excludes them from it until an administrator reverts the exclusion through the API.',
     },
     {
       medium: 'slack',

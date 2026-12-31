@@ -42,7 +42,7 @@ function removalEffect({
     slack: `Slack workspace ${providerWorkspaceId}`,
     teams: `Microsoft Teams tenant ${providerWorkspaceId}`,
   }[medium]
-  return `This ends every link this member has in ${scope} and excludes them from it until an administrator reverts the exclusion.`
+  return `This ends every link this member has in ${scope} and excludes them from it until an administrator reverts the exclusion through the API.`
 }
 
 type Props = {
