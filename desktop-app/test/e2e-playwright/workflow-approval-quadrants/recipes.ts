@@ -64,7 +64,7 @@ async function adminFetch(input: string, init: RequestInit): Promise<Response> {
   throw new Error('admin fetch retry loop exhausted')
 }
 
-async function signInAdmin(): Promise<string> {
+async function signIn(): Promise<string> {
   const { cookie } = await adminLogin({
     baseUrl: CONTROL_API,
     username: ADMIN_USERNAME,
@@ -82,6 +82,20 @@ async function signInAdmin(): Promise<string> {
     },
   })
   return cookie
+}
+
+let session: Promise<string> | undefined
+
+/**
+ * One sign-in for everything that a worker does here. With unified accounts control-api
+ * checks one password in about 8 seconds, so a sign-in for every call would be refused.
+ */
+function signInAdmin(): Promise<string> {
+  session ??= signIn().catch(error => {
+    session = undefined
+    throw error
+  })
+  return session
 }
 
 function parseResponseEnvelope(body: string): Record<string, unknown> {

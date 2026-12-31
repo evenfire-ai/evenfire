@@ -1,7 +1,7 @@
 // tests/e2e/helpers/adminLogin.ts against a server that records what it gets.
 // scripts/tests/test-admin-login-helper.sh has the same cases for the shell helper.
 import assert from 'node:assert/strict'
-import { afterEach, beforeEach, test } from 'node:test'
+import { afterEach, beforeEach, mock, test } from 'node:test'
 import {
   AdminLoginError,
   adminLogin,
@@ -182,6 +182,67 @@ test('reports a refusal with its status, and an answer without a session', async
   )
   plan = { mode: 'legacy', answer: 'no-session' }
   await assert.rejects(adminLogin(account), refusal(/gave no session/))
+})
+
+const busy = retryAfterSeconds => ({
+  status: 429,
+  setCookies: [],
+  body: JSON.stringify({ error: 'fixture_busy', retryAfterSeconds }),
+})
+const accepted = {
+  status: 200,
+  setCookies: [`control_ui_admin_session=${SESSION}; Path=/`],
+  body: '{"me":{}}',
+}
+
+/** Signs in against these answers to the password. The waits are noted, and not waited for. */
+async function signInAgainst(...answers) {
+  const waits = []
+  const passwords = []
+  const timer = mock.method(globalThis, 'setTimeout', (done, ms) => {
+    waits.push(ms)
+    queueMicrotask(done)
+  })
+  try {
+    const result = await adminLogin({
+      ...account,
+      send: async ({ method, body }) => {
+        if (method === 'GET') {
+          return { status: 200, setCookies: [], body: '{"identityMode":"canonical"}' }
+        }
+        passwords.push(JSON.parse(body).password)
+        return answers.shift()
+      },
+    }).catch(error => error)
+    assert.deepEqual(new Set(passwords), new Set([password]))
+    return { result, waits, attempts: passwords.length }
+  } finally {
+    timer.mock.restore()
+  }
+}
+
+test('waits as long as a 429 says, and sends the password again', async () => {
+  const once = await signInAgainst(busy(8), accepted)
+  assert.equal(once.result.session, SESSION)
+  assert.deepEqual([once.waits, once.attempts], [[8000], 2])
+
+  const twice = await signInAgainst(busy(60), busy(8), accepted)
+  assert.equal(twice.result.session, SESSION)
+  assert.deepEqual([twice.waits, twice.attempts], [[60_000, 8000], 3])
+})
+
+test('reports a 429 after two waits, and at once when waiting would take too long', async () => {
+  for (const [name, answers, waits] of [
+    ['three in a row', [busy(8), busy(8), busy(8), accepted], [8000, 8000]],
+    ['longer than the limit together', [busy(60), busy(60), accepted], [60_000]],
+    ['a locked account', [busy(900), accepted], []],
+    ['no time in the answer', [busy(undefined), accepted], []],
+    ['no time that can be waited', [busy(-1), accepted], []],
+  ]) {
+    const seen = await signInAgainst(...answers)
+    refusal(/was refused \(HTTP 429: fixture_busy\)/, 429)(seen.result)
+    assert.deepEqual([seen.waits, seen.attempts], [waits, waits.length + 1], name)
+  }
 })
 
 test('sends through a Playwright context, without its error text', async () => {

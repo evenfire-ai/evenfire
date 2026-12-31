@@ -44,6 +44,12 @@ export const ADMIN_SESSION_COOKIE = 'control_ui_admin_session'
 
 const REQUEST_TIMEOUT_MS = 30_000
 
+// With unified accounts control-api checks one password after the other, about one in 8
+// seconds in the whole installation, and five a minute from one source. A refused request
+// counts too, so this does not try often. An account that is locked says 15 minutes.
+const MAX_WAITS = 2
+const MAX_WAITING_MS = 75_000
+
 /** `status` is the HTTP status of a refusal, and undefined when nothing was asked or answered. */
 export class AdminLoginError extends Error {
   readonly status: number | undefined
@@ -210,11 +216,21 @@ async function sendPassword(
   body: Record<string, unknown> & { password: string }
 ): Promise<AdminSession> {
   if (!body.password) throw new AdminLoginError('the password of the administrator is not set')
-  const answer = await ask(send, {
+  const request: AdminRequest = {
     method: 'POST',
     url: urlOf(baseUrl, path),
     body: JSON.stringify(body),
-  })
+  }
+  let answer = await ask(send, request)
+  for (let waits = 0, waitedMs = 0; answer.status === 429 && waits < MAX_WAITS; waits += 1) {
+    const seconds = parseObject(answer.body)?.retryAfterSeconds
+    if (typeof seconds !== 'number' || seconds < 0) break
+    const waitMs = seconds * 1000
+    if (waitedMs + waitMs > MAX_WAITING_MS) break
+    await new Promise(resolve => setTimeout(resolve, waitMs))
+    waitedMs += waitMs
+    answer = await ask(send, request)
+  }
   const parsed = parseObject(answer.body)
   if (answer.status !== 200) {
     const reason = typeof parsed?.error === 'string' ? `: ${parsed.error}` : ''
@@ -233,7 +249,8 @@ async function sendPassword(
 
 /**
  * Signs in. Do it once and keep the session: with unified accounts every sign-in
- * counts for the limits that a member has too.
+ * counts for the limits that a member has too. When control-api says that it cannot
+ * check the password yet, this waits and sends it again, for 75 seconds at most.
  */
 export async function adminLogin(
   account: AdminAccount & { password: string }

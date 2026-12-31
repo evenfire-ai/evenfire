@@ -4,12 +4,26 @@
  * Tests the login/logout lifecycle of the Clerum Control UI.
  * Prerequisites: make minikube-pf-all
  */
-import { expect, test } from '@playwright/test'
+import { type Cookie, type Page, expect, test } from '@playwright/test'
 import { adminSignInNameOn } from '../../helpers/adminLogin.js'
+import { awaitPasswordPace } from '../helpers/password-pace'
 import { CUI_AUTH, CUI_DASHBOARD } from '../helpers/selectors'
 
 const ADMIN_USERNAME = process.env.TEST_ADMIN_USERNAME ?? 'admin'
 const ADMIN_PASSWORD = process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!'
+
+// The session of the sign-in here. The sign-out ends this one, and never the session of the
+// global setup, which the other files use.
+let session: Cookie[] = []
+
+async function signIn(page: Page) {
+  await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, ADMIN_USERNAME))
+  await page.fill(CUI_AUTH.PASSWORD_INPUT, ADMIN_PASSWORD)
+  await awaitPasswordPace()
+  await page.click(CUI_AUTH.SIGN_IN_BUTTON)
+  await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible({ timeout: 15_000 })
+  session = await page.context().cookies()
+}
 
 test.describe('Control UI — Auth', () => {
   test.beforeEach(async ({ page }) => {
@@ -51,8 +65,10 @@ test.describe('Control UI — Auth', () => {
   })
 
   test('shows error on invalid credentials', async ({ page }) => {
+    test.setTimeout(60_000)
     await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, 'admin'))
     await page.fill(CUI_AUTH.PASSWORD_INPUT, 'wrong-password-12345')
+    await awaitPasswordPace()
     await page.click(CUI_AUTH.SIGN_IN_BUTTON)
     await expect(page.locator(CUI_AUTH.ERROR_MESSAGE)).toBeVisible({
       timeout: 10_000,
@@ -60,14 +76,9 @@ test.describe('Control UI — Auth', () => {
   })
 
   test('logs in with valid credentials and shows dashboard', async ({ page }) => {
-    await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, ADMIN_USERNAME))
-    await page.fill(CUI_AUTH.PASSWORD_INPUT, ADMIN_PASSWORD)
-    await page.click(CUI_AUTH.SIGN_IN_BUTTON)
-
-    // Dashboard heading appears
-    await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible({
-      timeout: 15_000,
-    })
+    test.setTimeout(60_000)
+    // Waits for the heading of the dashboard.
+    await signIn(page)
 
     // All main tabs visible
     await expect(page.locator(CUI_DASHBOARD.TAB_AGENTS)).toBeVisible()
@@ -91,13 +102,17 @@ test.describe('Control UI — Auth', () => {
   })
 
   test('logs out and returns to login form', async ({ page }) => {
-    // Login first
-    await page.fill(CUI_AUTH.USERNAME_INPUT, await adminSignInNameOn(page, ADMIN_USERNAME))
-    await page.fill(CUI_AUTH.PASSWORD_INPUT, ADMIN_PASSWORD)
-    await page.click(CUI_AUTH.SIGN_IN_BUTTON)
-    await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible({
-      timeout: 15_000,
-    })
+    test.setTimeout(60_000)
+    // With the session of the test above. Alone, or after a failure, it signs in itself.
+    if (session.length > 0) {
+      await page.context().addCookies(session)
+      session = []
+      // E2E_GUARDIAN_NAVIGATION: root-entry — the same first page, now with the session
+      await page.goto('/')
+      await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible({ timeout: 15_000 })
+    } else {
+      await signIn(page)
+    }
 
     // Logout
     await page.click(CUI_DASHBOARD.SETTINGS_MENU_BUTTON)

@@ -8,6 +8,7 @@
  */
 import { type Browser, type Page, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { awaitPasswordPace } from '../helpers/password-pace'
 import { CUI_AUTH, CUI_DASHBOARD } from '../helpers/selectors'
 
 const ADMINISTRATOR = {
@@ -33,6 +34,7 @@ async function signIn(page: Page, { email, password }: typeof MEMBER) {
   await expect(page.getByLabel('Email')).toHaveAttribute('id', 'cu-login-user')
   await page.fill(CUI_AUTH.USERNAME_INPUT, email)
   await page.fill(CUI_AUTH.PASSWORD_INPUT, password)
+  await awaitPasswordPace()
   const answer = page.waitForResponse(response => response.url().endsWith(`${API}/auth/login`))
   await page.click(CUI_AUTH.SIGN_IN_BUTTON)
   return (await answer).status()
@@ -92,7 +94,8 @@ test.describe('Control UI — administrators with unified accounts', () => {
   )
 
   test('an administrator invites, promotes and demotes', async ({ page, browser }) => {
-    test.setTimeout(120_000)
+    // Four sign-ins, with 13 seconds before each of them.
+    test.setTimeout(240_000)
     const invited = `e2e-invited-${randomUUID()}@example.test`
 
     expect(await signIn(page, ADMINISTRATOR)).toBe(200)

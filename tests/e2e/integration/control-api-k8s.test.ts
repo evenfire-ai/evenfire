@@ -36,16 +36,12 @@ beforeAll(async () => {
     return
   }
 
-  // Try admin login (first-time setup or existing admin)
-  try {
-    const { cookie } = await adminLogin({
-      ...ADMIN,
-      password: process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!',
-    })
-    adminCookie = cookie
-  } catch (error) {
-    console.log(`[control-api-k8s] ${(error as Error).message} — resource tests will be skipped`)
-  }
+  // Without a session most tests here have nothing to check, and would pass. So this fails.
+  const { cookie } = await adminLogin({
+    ...ADMIN,
+    password: process.env.TEST_ADMIN_PASSWORD ?? 'changeme123!',
+  })
+  adminCookie = cookie
 })
 
 describe('control-api — /health', () => {
@@ -62,7 +58,7 @@ describe('control-api — admin auth', () => {
   it('the sign-in returns a session on valid credentials', async () => {
     if (!controlApiUp) return
 
-    expect(typeof adminCookie === 'string').toBe(true)
+    expect(adminCookie).toMatch(/^control_ui_admin_session=./)
   })
 
   it('the sign-in returns 401 on wrong password', async () => {
@@ -72,9 +68,9 @@ describe('control-api — admin auth', () => {
       (error: unknown) => error
     )
     expect(refusal).toBeInstanceOf(AdminLoginError)
-    // 401 when admin exists but password is wrong
-    // 400, or 409 with unified accounts, when in first-time setup mode (no admin created yet)
-    expect([400, 401, 403, 409]).toContain((refusal as AdminLoginError).status)
+    // The administrator exists, because the sign-in above gave a session. A 429 would say
+    // nothing about the password: adminLogin waits and sends it again.
+    expect((refusal as AdminLoginError).status).toBe(401)
   })
 })
 
