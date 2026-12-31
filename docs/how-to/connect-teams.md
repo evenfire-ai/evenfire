@@ -214,6 +214,15 @@ or a screenshot.
 
 ## Install the app in Teams
 
+**For a channel or a group chat, add the two permissions first.** The bot answers in a
+channel only when the app has `ChannelMessage.Read.Group`, and in a group chat only
+when it has `ChatMessage.Read.Chat`. Add them to the manifest as described in
+[Let the bot receive messages that do not mention it](#let-the-bot-receive-messages-that-do-not-mention-it).
+If you install the app without them, you have to publish a new version later. Then
+someone in each team and group chat has to accept the update or, when Teams does
+not offer or allow it, remove the app and upload it again. A 1:1 chat does not
+need them.
+
 Open the install link, add the app, and optionally add it to a channel.
 
 **A freshly created app is not in the catalog yet.** Teams publishes it on its
@@ -233,8 +242,8 @@ teams app package download YOUR_CLIENT_ID
 
 Then in Teams: **Apps > Manage your apps > Upload an app > Upload a custom
 app**, pick the generated `.zip`, and choose the channel during install rather
-than adding it afterwards. Build the package _after_ the `supportsFiles` update
-above, so the uploaded manifest already carries it.
+than adding it afterwards. Build the package _after_ the `supportsFiles` update and
+the permissions above, so the uploaded manifest already carries them.
 
 ## Any cluster (CRD path)
 
@@ -401,6 +410,8 @@ the email nor a code links them again until an administrator
 ## Talk to the agent
 
 Message the bot in a 1:1 chat, or mention it in a channel or a group chat. In a
+channel or a group chat it answers only when the app has
+[the permission for it](#let-the-bot-receive-messages-that-do-not-mention-it). In a
 channel the reply arrives in a thread. Tool progress appears as the agent works, and a failed tool renders as a short sentence rather than a raw
 error, for example
 `GitHub search unavailable (authentication problem). Ask your administrator.`
@@ -417,7 +428,8 @@ The full error goes to the logs, not to chat.
 
 Only a mention of this bot counts. A message that mentions a person, a team or
 another bot does not address it. The agent reads those other names as `@Name`.
-When you quote a message, the agent gets what you typed, not the quoted text.
+When you quote a message, the agent also gets the quoted text; see
+[What the agent reads before it answers](#what-the-agent-reads-before-it-answers).
 A message that holds only the bot's mention does not reach the agent. The bot
 answers it with "Tell me what you need in the same message as the mention.", at
 most once a minute per conversation.
@@ -452,24 +464,83 @@ The bot does not follow a group chat. Each message there needs a mention or a
 quote.
 
 Replies without a mention, and quotes in a group chat, reach the bot only after
-you add the permissions of the next section. Without them Teams delivers only
-1:1 messages, messages that mention the bot, and button presses.
+you add the permissions of
+[the section below](#let-the-bot-receive-messages-that-do-not-mention-it).
+Without them Teams delivers only 1:1 messages, messages that mention the bot, and
+button presses.
+
+### What the agent reads before it answers
+
+When the bot answers in a channel or a group chat, `channel-reader` first reads the
+conversation around your message from Microsoft Graph and gives it to the model as
+context, with the name of who wrote each message. Your message stays the only
+request.
+
+| Where you write          | What the agent reads                                                                               |
+| ------------------------ | -------------------------------------------------------------------------------------------------- |
+| Channel, a new post      | The newest posts of the channel, without their replies.                                            |
+| Channel, inside a thread | The first post and the newest replies, also when you reply without a mention in a followed thread. |
+| Group chat               | The newest messages of the chat.                                                                   |
+| 1:1 chat                 | Only your message, and the messages it quotes.                                                     |
+
+- **How much.** At most the newest `CLERUM_TEAMS_CONTEXT_MAX_MESSAGES` messages, set
+  on `channel-reader` (default 200, maximum 500; any other value stops the service
+  at startup). Your message and the first post of a thread are not counted. The newest
+  are passed up to 256,000 characters in all, and the model is told that earlier ones
+  are missing.
+- **Whose messages.** People linked to an Evenfire user, full members of your
+  organization who are still in the conversation, this bot and the other Evenfire
+  bots of the tenant. Messages of guests who are not linked, of people outside the
+  organization and of other apps are left out, and the model gets only their number.
+  One read checks at most 50 people who are not linked; the rest are left out, and so
+  is anyone whom Teams could not confirm at that moment.
+- **Who asks.** The model gets the name that your messages have in that conversation,
+  so it knows which ones are yours. In a 1:1 chat it gets your name only when you
+  quote one of your own messages. Without a name it gets your Teams id.
+- **What of each message.** Its title and its text, with the address of each web link whose text is
+  something else. Files, images, cards and forwarded messages are
+  not read.
+- **Quotes.** A quote inside those messages, or in your own message, is shown when
+  its author is one of the above; otherwise the model is told that there is a quote
+  it cannot see. In a 1:1 chat only quotes of the bot or of your own messages are
+  shown. Teams can cut a long quoted text.
+
+Evenfire does not save the messages it reads. When a question waits for an approval,
+the name of the person who asked is saved with it. Slack has its own rules; see
+[Connect Slack](connect-slack.md#what-the-app-reads-before-it-answers).
+
+**When the conversation cannot be read, the agent does not run.** The bot answers
+with a text that says why:
+
+| The text says                                     | What to do                                                                                                                                                                                                                                                           |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The bot does not have permission to read messages | Accept the app's update in Teams. If there is none, or Teams refuses it, check that the published version has [the permissions](#let-the-bot-receive-messages-that-do-not-mention-it). If it does, remove the app from that team or chat and upload the new package. |
+| `rate_limited`                                    | Microsoft limits reads to about one per second for each conversation. Send the question again a little later.                                                                                                                                                        |
+| `conversation_not_found`                          | Microsoft Graph does not find the thread, channel or chat. It may have been deleted.                                                                                                                                                                                 |
+| `team_unknown`                                    | Teams did not say which team the channel is in, or `workflow-approval-request-reader` is older than `channel-reader`; see [Upgrade order](#upgrade-order).                                                                                                           |
+| `teams_unavailable`                               | Microsoft did not answer as expected, or the bot reconnected during the read. The reason is in the log of `channel-reader`, event `teams_context_read_failed`.                                                                                                       |
+| `sender_check_unavailable`, `host_upgrading`      | Evenfire could not check who may be included. If it lasts, check `mcp-host` and control-api, and the [upgrade order](#upgrade-order).                                                                                                                                |
 
 ### Let the bot receive messages that do not mention it
 
 Two resource-specific application permissions make Teams deliver the messages
-that do not mention the bot. Each one applies only to a team or chat where the
-app is installed and where someone accepted it:
+that do not mention the bot, and let the bot read the conversation it is asked
+in. **In a channel or a group chat the bot needs them to answer**: without them it
+answers a mention with a text that says the permission is missing. A 1:1 chat
+does not need them. Each one applies only to a team or chat where the app is
+installed and where someone accepted it:
 
-| Permission                  | What the app receives                                    |
+| Permission                  | What the app receives and can read                       |
 | --------------------------- | -------------------------------------------------------- |
 | `ChannelMessage.Read.Group` | Every message people write in the channels of that team. |
 | `ChatMessage.Read.Chat`     | Every message people write in that group chat.           |
 
 Teams does not deliver messages that other bots write. The first permission also
 lets control-api ask Microsoft Graph who wrote the first message of a thread,
-which is how the bot recognizes a thread under its own post. Messages that do
-not address the bot are not sent to the agent.
+which is how the bot recognizes a thread under its own post. A message that does
+not address the bot does not start an answer. The agent can read it later, when
+someone asks it something in the same conversation; see
+[What the agent reads before it answers](#what-the-agent-reads-before-it-answers).
 
 **Add them only after the release that supports them is deployed on every
 service.** See [Upgrade order](#upgrade-order). An older reader takes a mention
@@ -509,8 +580,14 @@ messages meant for others.
 3. **In each team and in each group chat, someone there accepts the update.**
    Microsoft lets a team owner or member accept for a team and a chat member
    accept for a chat, unless a policy of your organization restricts it. Until
-   someone accepts, that team or chat keeps working as before: only messages
-   that mention the bot arrive.
+   someone accepts, only messages that mention the bot arrive from that team or
+   chat, and the bot answers them with a text that says the permission is missing.
+
+   **If Teams offers no update, or refuses the new version, remove the app from that
+   team or chat and upload the new package there.** We saw this once, with an app
+   that had been installed without `webApplicationInfo`: Teams said that the new
+   version changes the app's Microsoft Entra app id, and asked to remove the
+   current app first.
 
 After that, `webhook-proxy` receives every message of those teams and chats, and
 its limits count them all. For busy teams, read
@@ -571,6 +648,12 @@ a team or chat has already accepted the permissions, `channel-reader` and
 `mcp-host` go before the reader here too. The reasons, and how to check that
 every Host has rolled, are in
 [Teams thread follow-ups rollout order](../deploy/releases-and-upgrades.md#teams-thread-follow-ups-rollout-order).
+
+The release after that one, which lets the agent
+[read the conversation](#what-the-agent-reads-before-it-answers), has another
+order: control-api and `mcp-host`, then the reader, then `channel-reader`. Deploy it
+once your teams and chats have accepted the permissions. See
+[Teams conversation context rollout order](../deploy/releases-and-upgrades.md#teams-conversation-context-rollout-order).
 
 A Teams channel stored with `replyOnlyWhenMentioned: false` ("All messages")
 follows the same rule as every other channel (see

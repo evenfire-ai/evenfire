@@ -50,6 +50,7 @@ import {
   handleSlackContextSendersRoute,
   handleStatusRoute,
   handleTaskResultRoute,
+  handleTeamsContextSendersRoute,
   handleTelegramWorkflowApprovalVerificationRoute,
   handleWorkflowApprovalMediumEnrollmentRoute,
   handleWorkflowApprovalNotificationClaimRoute,
@@ -84,6 +85,7 @@ import type {
   SlackContextSendersHandler,
   StatusHandler,
   TaskResultHandler,
+  TeamsContextSendersHandler,
   TelegramWorkflowApprovalVerificationHandler,
   WorkflowApprovalMediumEnrollmentHandler,
   WorkflowApprovalNotificationClaimHandler,
@@ -363,6 +365,7 @@ export class RPCServer {
   private providerWorkflowResultRequestHandler: ProviderWorkflowResultRequestHandler | null = null
   private providerMessageAuthorizationHandler: ProviderMessageAuthorizationHandler | null = null
   private slackContextSendersHandler: SlackContextSendersHandler | null = null
+  private teamsContextSendersHandler: TeamsContextSendersHandler | null = null
   private channelAttachmentIngestHandler: ChannelAttachmentIngestHandler | null = null
   private workflowApprovalNotificationClaimHandler: WorkflowApprovalNotificationClaimHandler | null =
     null
@@ -584,6 +587,14 @@ export class RPCServer {
       runtimeEdgeGuard(['channel-reader']),
       async (req, res) => {
         await handleSlackContextSendersRoute(req, res, this.routeDeps())
+      }
+    )
+
+    this.app.post(
+      '/v1/runtime/provider-messages/teams-context-senders',
+      runtimeEdgeGuard(['channel-reader']),
+      async (req, res) => {
+        await handleTeamsContextSendersRoute(req, res, this.routeDeps())
       }
     )
 
@@ -1046,6 +1057,10 @@ export class RPCServer {
     this.slackContextSendersHandler = handler
   }
 
+  onTeamsContextSenders(handler: TeamsContextSendersHandler): void {
+    this.teamsContextSendersHandler = handler
+  }
+
   onChannelAttachmentIngest(handler: ChannelAttachmentIngestHandler): void {
     this.channelAttachmentIngestHandler = handler
   }
@@ -1175,6 +1190,7 @@ export class RPCServer {
       providerWorkflowResultRequestHandler: this.providerWorkflowResultRequestHandler,
       providerMessageAuthorizationHandler: this.providerMessageAuthorizationHandler,
       slackContextSendersHandler: this.slackContextSendersHandler,
+      teamsContextSendersHandler: this.teamsContextSendersHandler,
       channelAttachmentIngestHandler: this.channelAttachmentIngestHandler,
       workflowApprovalNotificationClaimHandler: this.workflowApprovalNotificationClaimHandler,
       workflowApprovalNotificationTerminalHandler: this.workflowApprovalNotificationTerminalHandler,

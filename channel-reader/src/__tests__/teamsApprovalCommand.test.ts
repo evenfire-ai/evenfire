@@ -9,6 +9,7 @@ import {
   channelAdapterKey,
   channelCredentials,
 } from '../testSupport/channelAdapterBinding'
+import { emptyTeamsRead, noTeamsSenderCheck } from '../testSupport/emptyTeamsRead'
 import type { ChannelAdapter, SendMessageOptions } from '../types'
 
 vi.hoisted(() => {
@@ -72,6 +73,7 @@ const CONVERSATIONS = {
     providerConversationId: `${CHANNEL_ID};messageid=${ROOT_ID}`,
     providerThreadRootId: ROOT_ID,
     providerChannelType: 'channel',
+    providerTeamGroupId: '00000000-0000-4000-8000-0000000000d1',
   },
   groupChat: {
     providerChannelId: '19:group-fixture@thread.v2',
@@ -145,10 +147,12 @@ async function harness() {
     getCronResults: vi.fn(async () => []),
     acknowledgeCronResult: vi.fn(async () => undefined),
     authorizeProviderMessage: vi.fn(async () => ({ authorized: true })),
+    teamsContextSenders: noTeamsSenderCheck,
   }
   const posts: Array<{ content: string; options?: SendMessageOptions }> = []
   const edits: Array<{ content: string; options?: SendMessageOptions }> = []
   const adapter: ChannelAdapter = {
+    ...emptyTeamsRead,
     channelType: 'teams',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),

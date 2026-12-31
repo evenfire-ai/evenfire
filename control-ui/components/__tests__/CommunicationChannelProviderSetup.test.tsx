@@ -35,7 +35,7 @@ const SLACK_MENTION_RULE_CLAUSES = [
  * The Teams mention rule, one sentence per clause: channel and group chat
  * (mention), group chat (quote), a thread the bot follows alone, another bot
  * named there, typed approval commands against buttons, a one-to-one chat, and
- * the app permissions the unmentioned messages need.
+ * the app permissions that channels and group chats need.
  */
 const TEAMS_MENTION_RULE_CLAUSES = [
   'In a channel or a group chat, mention the bot.',
@@ -44,7 +44,8 @@ const TEAMS_MENTION_RULE_CLAUSES = [
   'A reply there that names another bot is answered only if it also mentions this bot, and the thread becomes shared: each reply then needs a mention.',
   "Typed approval commands need the bot's name in every channel and group chat; the approval buttons do not.",
   'A one-to-one chat needs no mention.',
-  'Quotes and replies without a mention reach the bot only when the Teams app has the permissions ChatMessage.Read.Chat and ChannelMessage.Read.Group.',
+  'In a channel the bot answers only when the Teams app has the permission ChannelMessage.Read.Group, and in a group chat only when it has ChatMessage.Read.Chat.',
+  'Without them, quotes and replies without a mention do not reach the bot.',
   'Add them only after every Evenfire service is upgraded.',
 ]
 

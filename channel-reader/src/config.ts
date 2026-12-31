@@ -3,6 +3,10 @@
  */
 import { logCaughtError } from './safeLog'
 import { MAX_SLACK_CONTEXT_MAX_MESSAGES } from './slackContextRead'
+import {
+  DEFAULT_TEAMS_CONTEXT_MAX_MESSAGES,
+  MAX_TEAMS_CONTEXT_MAX_MESSAGES,
+} from './teamsContextTypes'
 import { CommunicationChannelSpec } from './types'
 
 export interface Config {
@@ -69,6 +73,12 @@ export interface Config {
    * counted (CLERUM_SLACK_CONTEXT_MAX_MESSAGES; default and maximum 1000).
    */
   slackContextMaxMessages: number
+
+  /**
+   * N, the number of newest entries one Teams context read holds, every author
+   * counted (CLERUM_TEAMS_CONTEXT_MAX_MESSAGES; default 200, maximum 500).
+   */
+  teamsContextMaxMessages: number
 }
 
 function getEnv(key: string, defaultValue?: string): string | undefined {
@@ -275,5 +285,10 @@ export const config: Config = {
     'CLERUM_SLACK_CONTEXT_MAX_MESSAGES',
     DEFAULT_SLACK_CONTEXT_MAX_MESSAGES,
     MAX_SLACK_CONTEXT_MAX_MESSAGES
+  ),
+  teamsContextMaxMessages: getPositiveIntWithDefault(
+    'CLERUM_TEAMS_CONTEXT_MAX_MESSAGES',
+    DEFAULT_TEAMS_CONTEXT_MAX_MESSAGES,
+    MAX_TEAMS_CONTEXT_MAX_MESSAGES
   ),
 }

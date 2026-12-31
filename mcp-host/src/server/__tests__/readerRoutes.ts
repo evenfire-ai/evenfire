@@ -48,6 +48,10 @@ export const READER_ROUTES: Record<string, ReaderRoute> = {
     callers: ['channel-reader'],
     kind: 'other',
   },
+  'POST /v1/runtime/provider-messages/teams-context-senders': {
+    callers: ['channel-reader'],
+    kind: 'other',
+  },
   // A workflow approval is decided by control-api, not in the Host approval map.
   'POST /v1/runtime/workflow-approvals/decide': {
     callers: ['channel-reader', 'workflow-approval-request-reader'],

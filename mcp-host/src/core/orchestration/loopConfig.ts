@@ -141,8 +141,8 @@ export interface LoopConfig {
   skipContextManager?: boolean
 
   /**
-   * Model-only input (the rendered Slack channel context block, or the text
-   * about names and mentions on a Slack turn without one). On every
+   * Model-only input (the rendered Slack or Teams context block or, on a turn
+   * without one, the text about names and mentions). On every
    * iteration the loop projects it onto a copy of one user message in the
    * messages it hands to the reasoning call; the loop's own `messages`, the
    * saved approval context and stored history never carry it. The context

@@ -224,7 +224,10 @@ import {
 } from './workflow/channelIdentity'
 import { getOutputDir, setOutputDirHostAccessor } from './workflow/internalTools'
 import { loadPersistedWorkflowControlToken } from './workflow/mcpHostJwtState'
-import { forwardSlackContextSenders } from './workflow/providerSlackContextSendersClient'
+import {
+  forwardSlackContextSenders,
+  forwardTeamsContextSenders,
+} from './workflow/providerSlackContextSendersClient'
 import { submitProviderWorkflowApprovalDecision } from './workflow/providerWorkflowApprovalDecisionClient'
 import { confirmProviderWorkflowApprovalMediumEnrollment } from './workflow/providerWorkflowApprovalMediumEnrollmentClient'
 import {
@@ -3574,6 +3577,7 @@ async function startRPCServer(): Promise<void> {
   wireWorkflowApprovalRuntimeRoutes(rpcServer, {
     providerMessageAuthorization: handleProviderMessageAuthorization,
     slackContextSenders: input => forwardSlackContextSenders(input),
+    teamsContextSenders: input => forwardTeamsContextSenders(input),
     providerWorkflowApprovalDecision: handleProviderWorkflowApprovalDecision,
     providerWorkflowApprovalResolve: handleProviderWorkflowApprovalResolve,
     workflowApprovalNotificationClaim: handleWorkflowApprovalNotificationClaim,
@@ -4508,6 +4512,7 @@ async function main(): Promise<void> {
       wireWorkflowApprovalRuntimeRoutes(rpcServer, {
         providerMessageAuthorization: handleProviderMessageAuthorization,
         slackContextSenders: input => forwardSlackContextSenders(input),
+        teamsContextSenders: input => forwardTeamsContextSenders(input),
         providerWorkflowApprovalDecision: handleProviderWorkflowApprovalDecision,
         providerWorkflowApprovalResolve: handleProviderWorkflowApprovalResolve,
         workflowApprovalNotificationClaim: handleWorkflowApprovalNotificationClaim,

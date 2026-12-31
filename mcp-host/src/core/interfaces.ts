@@ -316,8 +316,8 @@ export interface ContextManageOptions {
   systemPrompt?: string
 
   /**
-   * Model-only text the loop projects onto the next request (the Slack channel
-   * context block or, on a Slack turn without one, the text about names and
+   * Model-only text the loop projects onto the next request (the Slack or Teams
+   * context block or, on a turn without one, the text about names and
    * mentions). Like `systemPrompt` it is not part of `messages` yet shares the
    * request cap, so pressure counts it the same way.
    */

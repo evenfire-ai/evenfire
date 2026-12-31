@@ -18,6 +18,7 @@ export function makeHandlers(
     providerWorkflowResultRequestHandler: null,
     providerMessageAuthorizationHandler: null,
     slackContextSendersHandler: null,
+    teamsContextSendersHandler: null,
     workflowApprovalNotificationClaimHandler: null,
     workflowApprovalNotificationTerminalHandler: null,
     workflowApprovalMediumEnrollmentHandler: null,

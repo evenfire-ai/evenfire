@@ -7,6 +7,7 @@ describe('wireWorkflowApprovalRuntimeRoutes', () => {
     const server = {
       onProviderMessageAuthorization: vi.fn(),
       onSlackContextSenders: vi.fn(),
+      onTeamsContextSenders: vi.fn(),
       onProviderWorkflowApprovalDecision: vi.fn(),
       onProviderWorkflowApprovalResolve: vi.fn(),
       onWorkflowApprovalNotificationClaim: vi.fn(),
@@ -17,6 +18,7 @@ describe('wireWorkflowApprovalRuntimeRoutes', () => {
     const handlers = {
       providerMessageAuthorization: vi.fn(),
       slackContextSenders: vi.fn(),
+      teamsContextSenders: vi.fn(),
       providerWorkflowApprovalDecision: vi.fn(),
       providerWorkflowApprovalResolve: vi.fn(),
       workflowApprovalNotificationClaim: vi.fn(),
@@ -31,6 +33,7 @@ describe('wireWorkflowApprovalRuntimeRoutes', () => {
       handlers.providerMessageAuthorization
     )
     expect(server.onSlackContextSenders).toHaveBeenCalledWith(handlers.slackContextSenders)
+    expect(server.onTeamsContextSenders).toHaveBeenCalledWith(handlers.teamsContextSenders)
     expect(server.onProviderWorkflowApprovalDecision).toHaveBeenCalledWith(
       handlers.providerWorkflowApprovalDecision
     )
