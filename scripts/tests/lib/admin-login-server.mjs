@@ -60,16 +60,22 @@ const CAPABILITIES = {
 /**
  * `plan.mode` is a key of CAPABILITIES, or another word for no answer at all.
  * `plan.answer` is the status for a request with the password, a key of COOKIES, or
- * `no-session`; without it, the request signs in. In the file they are two words.
+ * `no-session`; without it, the request signs in. `plan.seconds` is the time that a refusal
+ * names, such as a 429. In the file they are words with a space between.
  */
 export function answerTo(plan, method, url) {
   // Control UI passes `/control-api` on.
   const asked = url.replace(/^\/control-api(?=\/)/, '')
-  if (asked === '/api/v1/admin/auth/capabilities' && method === 'GET') return CAPABILITIES[plan.mode]
+  if (asked === '/api/v1/admin/auth/capabilities' && method === 'GET')
+    return CAPABILITIES[plan.mode]
   if (method === 'GET') return json(200, { fixture: true })
   if (plan.answer === 'no-session') return json(200, { me: LEGACY_ME })
   const cookies = COOKIES[plan.answer]
-  if (plan.answer && !cookies) return json(Number(plan.answer), { error: 'Unauthorized' })
+  if (plan.answer && !cookies) {
+    if (!plan.seconds) return json(Number(plan.answer), { error: 'Unauthorized' })
+    const retryAfterSeconds = JSON.parse(plan.seconds)
+    return json(Number(plan.answer), { error: 'rate_limited', retryAfterSeconds })
+  }
   return signedIn(plan.mode.startsWith('canonical') ? CANONICAL_ME : LEGACY_ME, cookies)
 }
 
@@ -106,10 +112,10 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const file = name => path.join(folder, name)
   const server = await startServer({
     plan: () => {
-      const [mode, answer] = existsSync(file('plan'))
+      const [mode, answer, seconds] = existsSync(file('plan'))
         ? readFileSync(file('plan'), 'utf8').split(' ')
         : []
-      return { mode, answer }
+      return { mode, answer, seconds }
     },
     record: request => appendFileSync(file('requests'), `${JSON.stringify(request)}\n`),
   })

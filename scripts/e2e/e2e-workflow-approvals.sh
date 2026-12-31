@@ -444,7 +444,7 @@ log "Phase 1: password-login"
 password_login() {
   local email="$1"
   local body; body=$(printf '{"email":"%s","password":"%s"}' "$email" "$ADMIN_PASSWORD")
-  http_request POST "${EXT_URL}/api/v1/auth/password-login" "$body"
+  admin_login_in_turn HTTP_STATUS HTTP_BODY http_request POST "${EXT_URL}/api/v1/auth/password-login" "$body"
   [[ "$HTTP_STATUS" == "200" ]] || fail "password-login $email (HTTP $HTTP_STATUS): $HTTP_BODY"
   local token; token=$(json_field "$HTTP_BODY" "o.token")
   local uid;   uid=$(json_field "$HTTP_BODY" "o.me && o.me.id")
@@ -1142,7 +1142,7 @@ if [[ -z "$APPROVER_TEAM_ID" ]]; then
     pg_psql "INSERT INTO workflow_recipe_allowed_teams (recipe_namespace, recipe_name, team_id) VALUES ('${RECIPE_NS}', '${RECIPE_NAME}', '${APPROVER_TEAM_ID}') ON CONFLICT DO NOTHING;" >/dev/null 2>&1 || true
     detail "Seeded team allowlist for recipe ${RECIPE_NS}/${RECIPE_NAME}"
     # Re-login so the session reflects the new team membership
-    http_request POST "${EXT_URL}/api/v1/auth/password-login" "{\"email\":\"${APPROVER_EMAIL}\",\"password\":\"${ADMIN_PASSWORD}\"}"
+    admin_login_in_turn HTTP_STATUS HTTP_BODY http_request POST "${EXT_URL}/api/v1/auth/password-login" "{\"email\":\"${APPROVER_EMAIL}\",\"password\":\"${ADMIN_PASSWORD}\"}"
     if [[ "$HTTP_STATUS" == "200" ]]; then
       APPROVER_TOKEN=$(json_field "$HTTP_BODY" "o.token")
       [[ -z "$APPROVER_TOKEN" ]] && APPROVER_TOKEN=$(json_field "$HTTP_BODY" "o.accessToken")

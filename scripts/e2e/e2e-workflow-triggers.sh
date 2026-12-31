@@ -348,7 +348,7 @@ log "Phase 1: password-login"
 dev_login() {
   local email="$1"
   local body; body=$(printf '{"email":"%s","password":"%s"}' "$email" "$ADMIN_PASSWORD")
-  http_request POST "${EXT_URL}/api/v1/auth/password-login" "$body"
+  admin_login_in_turn HTTP_STATUS HTTP_BODY http_request POST "${EXT_URL}/api/v1/auth/password-login" "$body"
   [[ "$HTTP_STATUS" == "200" ]] || fail "password-login $email (HTTP $HTTP_STATUS): $HTTP_BODY"
   local token; token=$(json_field "$HTTP_BODY" "o.token")
   local uid;   uid=$(json_field "$HTTP_BODY" "o.me && o.me.id")

@@ -46,9 +46,9 @@ sign_in_admin() {
 
 user_login() {
   HTTP_HEADERS=()
-  http POST "${EXT_BASE}/api/v1/auth/password-login" \
+  admin_login_in_turn HTTP_CODE HTTP_BODY http POST "${EXT_BASE}/api/v1/auth/password-login" \
     "$(DEV_PASSWORD="$DEV_PASSWORD" jq -cn --arg e "$DEV_EMAIL" '{email:$e,password:env.DEV_PASSWORD}')" || true
-  [ "$HTTP_CODE" = 200 ] || { fail "password login for ${DEV_EMAIL} returned ${HTTP_CODE} (a 429 means the lockout window; wait, do not retry blindly)"; return 1; }
+  [ "$HTTP_CODE" = 200 ] || { fail "password login for ${DEV_EMAIL} returned ${HTTP_CODE} (a 429 that stays means too many attempts: wait up to a quarter of an hour, do not retry blindly)"; return 1; }
   SESSION_TOKEN="$(jq -er '.token' <<<"$HTTP_BODY")" || { fail 'password login returned no token'; return 1; }
 }
 

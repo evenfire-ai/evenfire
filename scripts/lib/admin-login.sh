@@ -20,8 +20,10 @@
 # only: which one, control-api says first.
 #
 # Sign in once and keep the session. With unified accounts every sign-in counts
-# for the limits that a member has too. Do not call admin_login in $( ), because
-# its results would stay in there.
+# for the limits that a member has too, and a sign-in right after another one has
+# to wait. admin_login waits by itself. For the sign-in of a member, which a script
+# sends by itself, there is admin_login_in_turn. Do not call admin_login in $( ),
+# because its results would stay in there.
 #
 # The password and the session reach other programs on a descriptor only. The
 # arguments of a program show in a process list, and bash writes here-documents
@@ -175,6 +177,36 @@ admin_login_request() { # <method> <path> <body>
   [ "$answer" = "$line" ] || ADMIN_LOGIN_BODY="${answer#*$'\n'}"
 }
 
+# control-api checks one password every 7.5 seconds for the whole installation, and
+# lets nobody queue: it refuses the others with 429 and says how long to wait.
+ADMIN_LOGIN_USUAL_WAIT=8
+# In seconds, for all waits of one sign-in. Five attempts a minute from one address
+# are over after at most 60. After too many wrong passwords it is up to 900, which is
+# nothing to wait for.
+ADMIN_LOGIN_LONGEST_WAIT=75
+
+# Runs a command that sends a password. After a 429 it waits as long as the answer
+# says and runs the command again, twice at most, because a refused attempt counts
+# towards the five a minute too. The caller looks at the status as without it: it is
+# still 429 when the waits were not enough. Fails only when the command does.
+#   admin_login_in_turn HTTP_STATUS HTTP_BODY http_request POST "$url" "$body"
+admin_login_in_turn() { # <name of the variable with the status> <of the one with the body> <command...>
+  local admin_login_status_in="$1" admin_login_body_in="$2" admin_login_repeats=2
+  local admin_login_left="$ADMIN_LOGIN_LONGEST_WAIT" admin_login_wait
+  shift 2
+  while :; do
+    "$@" || return
+    [ "${!admin_login_status_in:-}" = 429 ] && [ "$admin_login_repeats" -gt 0 ] || return 0
+    admin_login_wait="$(printf '%s' "${!admin_login_body_in:-}" |
+      jq -r '.retryAfterSeconds | numbers | select(. > 0) | [ceil, 9999] | min' 2>/dev/null)" || admin_login_wait=''
+    [ -n "$admin_login_wait" ] || admin_login_wait="$ADMIN_LOGIN_USUAL_WAIT"
+    [ "$admin_login_wait" -le "$admin_login_left" ] || return 0
+    printf 'control-api takes no other sign-in yet (HTTP 429). Trying again in %s seconds.\n' "$admin_login_wait" >&2
+    sleep "$admin_login_wait"
+    admin_login_left=$((admin_login_left - admin_login_wait)) admin_login_repeats=$((admin_login_repeats - 1))
+  done
+}
+
 # Asks which accounts the installation has. Sets ADMIN_LOGIN_MODE and
 # ADMIN_LOGIN_SETUP. Anything but a clear answer is a failure, and nobody guesses:
 # the password would go out in the wrong shape, and a wrong attempt counts
@@ -237,7 +269,8 @@ admin_login_send_password() { # <what it is, for messages> <path> <name of the p
     admin_login_problem "the request for $admin_login_what could not be written"
     return 1
   fi
-  admin_login_request POST "$admin_login_path" "$admin_login_body" || return 1
+  admin_login_in_turn ADMIN_LOGIN_STATUS ADMIN_LOGIN_BODY \
+    admin_login_request POST "$admin_login_path" "$admin_login_body" || return 1
   if [ "$ADMIN_LOGIN_STATUS" != 200 ]; then
     ADMIN_LOGIN_SESSION=''
     admin_login_reason="$(printf '%s' "$ADMIN_LOGIN_BODY" |

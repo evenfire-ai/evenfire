@@ -732,12 +732,8 @@ ensure_external_rest_api_reachable() {
   return 1
 }
 
-obtain_desktop_session_token() {
-  local email=$1 password=$2 response body token
-  if ! command -v curl >/dev/null 2>&1; then
-    return 1
-  fi
-  ensure_external_rest_api_reachable || return 1
+send_desktop_login() { # <email address> <password>
+  local email=$1 password=$2 response
   response="$(
     printf '%s\0%s' "$email" "$password" \
       | jq -Rs 'split("\u0000") | {email: .[0], password: .[1]}' \
@@ -748,9 +744,17 @@ obtain_desktop_session_token() {
         2>/dev/null || true
   )"
   ADMIN_CURL_HTTP_STATUS="$(printf '%s' "$response" | tail -n1)"
-  body="$(printf '%s' "$response" | sed '$d')"
-  token="$(printf '%s' "$body" | jq -r '.token // empty' 2>/dev/null || true)"
-  ADMIN_CURL_BODY="$body"
+  ADMIN_CURL_BODY="$(printf '%s' "$response" | sed '$d')"
+}
+
+obtain_desktop_session_token() {
+  local token
+  if ! command -v curl >/dev/null 2>&1; then
+    return 1
+  fi
+  ensure_external_rest_api_reachable || return 1
+  admin_login_in_turn ADMIN_CURL_HTTP_STATUS ADMIN_CURL_BODY send_desktop_login "$1" "$2"
+  token="$(printf '%s' "$ADMIN_CURL_BODY" | jq -r '.token // empty' 2>/dev/null || true)"
   if [ "$ADMIN_CURL_HTTP_STATUS" != "200" ] || [ -z "$token" ]; then
     return 1
   fi

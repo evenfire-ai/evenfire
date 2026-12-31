@@ -1091,7 +1091,8 @@ answer_text() { jq -r .text "$ANSWER"; }
 # control-api checks one password in 7.5 seconds, whoever asks, and five in a minute for
 # one address. The next one is refused at once with a 429. So this waits until 13 seconds
 # after the last one, and that keeps both limits. The time is in a file, because a part of
-# these commands runs in a subshell. See docs/operations/password-admission.md.
+# these commands runs in a subshell. See docs/operations/password-admission.md. Should a
+# 429 come all the same, admin_login waits by itself, and ADMIN_LOGIN_LONGEST_WAIT ends that.
 after_a_pause() { # <command that has a password checked once>
   local file="$PRIVATE/last-password-check" passed=13 status=0
   [ ! -s "$file" ] || passed=$(($(date +%s) - $(cat "$file")))

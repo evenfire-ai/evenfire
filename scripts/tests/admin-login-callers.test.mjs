@@ -133,6 +133,28 @@ test('no browser test types a fixed username into the sign-in form', () => {
   assert.deepEqual(found, [], 'type `await adminSignInNameOn(page, username)` instead')
 })
 
+// A script that signs in the administrator and a member too. control-api checks one
+// password every few seconds for the whole installation, so the second one is refused when
+// it comes right after the first.
+const MEMBER_ROUTE = /\bauth\/password-login\b/
+// The second one is the pause of the rehearsals between two sign-ins.
+const IN_TURN = /\badmin_login_in_turn\s+[A-Z_a-z]|\bafter_a_pause\s+\w/
+
+const codeLines = (text, pattern) =>
+  text.split('\n').filter(line => pattern.test(line) && !COMMENT.test(line)).length
+
+test('a script that loads the helper sends the sign-in of a member in turn too', () => {
+  const signIn = files
+    .filter(file => file.endsWith('.sh') && !file.startsWith('scripts/tests/'))
+    .map(file => [file, read(file)])
+    .filter(([, text]) => text.split('\n').some(line => loads(line, 'admin-login.sh')))
+    .map(([file, text]) => [file, codeLines(text, MEMBER_ROUTE), codeLines(text, IN_TURN)])
+    .filter(([, sent]) => sent > 0)
+  assert.ok(signIn.length >= 6, `only ${signIn.length} scripts sign in both`)
+  const found = signIn.filter(([, sent, inTurn]) => inTurn < sent).map(([file]) => file)
+  assert.deepEqual(found, [], 'send it with admin_login_in_turn of scripts/lib/admin-login.sh')
+})
+
 // The helper turns the trace of `bash -x` off, from the line on that loads it. A script
 // that has a password before that line has to do it by itself, before the password.
 const TRACE_OFF = '{ set +x; } 2>/dev/null'

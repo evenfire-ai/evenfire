@@ -47,6 +47,16 @@ while [ "$1" != -- ]; do shift; done
 shift
 exec "$@"
 STUB
+# A wait takes no time here. It is recorded, and after it the server answers as the next
+# line of `later` says.
+cat >"$TMP/bin/sleep" <<STUB
+#!/bin/bash
+printf '%s\n' "\$1" >>"$TMP/waits"
+[ -s "$TMP/later" ] || exit 0
+head -n 1 "$TMP/later" | tr -d '\n' >"$TMP/plan"
+sed 1d "$TMP/later" >"$TMP/later.new"
+mv "$TMP/later.new" "$TMP/later"
+STUB
 chmod +x "$TMP"/bin/*
 
 node "$ROOT/scripts/tests/lib/admin-login-server.mjs" "$TMP" 2>"$TMP/server.log" &
@@ -71,7 +81,11 @@ CAPABILITIES='GET /api/v1/admin/auth/capabilities'
 LOGIN='POST /api/v1/admin/auth/login'
 SETUP='POST /api/v1/admin/auth/setup'
 
-plan() { printf '%s' "$*" >"$TMP/plan"; : >"$TMP/requests"; }
+plan() { printf '%s' "$*" >"$TMP/plan"; : >"$TMP/requests"; : >"$TMP/waits"; : >"$TMP/later"; }
+later() { printf '%s\n' "$@" >"$TMP/later"; } # <plan after the first wait> <after the second...>
+waited() { # <what> <seconds of every wait>
+  [ "$(tr '\n' ' ' <"$TMP/waits")" = "${2:+$2 }" ] || fail "$1: it waited '$(tr '\n' ' ' <"$TMP/waits")'"
+}
 requests() { jq -r '"\(.method) \(.url)"' "$TMP/requests"; }
 expect_requests() { # <what> <request...>
   local what="$1"
@@ -181,6 +195,54 @@ CASES
   plan legacy no-session
   STATUS=200 refused "$way, no session" '*gave no session' admin_login user email password
 
+  # control-api checks one password at a time. It refuses the others, and says for how long.
+  too_many='the administrator sign-in was refused (HTTP 429: rate_limited)'
+  plan canonical 429 8
+  later 'canonical 429 3' canonical
+  admin_login user email password 2>"$TMP/err" || fail "$way, two waits: $ADMIN_LOGIN_PROBLEM"
+  waited "$way, two waits" '8 3'
+  expect_requests "$way, two waits" "$CAPABILITIES" "$LOGIN" "$LOGIN" "$LOGIN"
+  sent_is "$way, two waits" '{email: "admin@example.test", password: $password}'
+  [ "$ADMIN_LOGIN_STATUS $ADMIN_LOGIN_SESSION" = "200 $SESSION" ] || fail "$way, two waits: other results"
+  grep -qF '8 seconds' "$TMP/err" || fail "$way: it does not say that it waits"
+  plan legacy-setup 429 2.5
+  later legacy-setup
+  admin_setup user email person password 2>"$TMP/err" || fail "$way, setup after a wait: $ADMIN_LOGIN_PROBLEM"
+  waited "$way, setup after a wait" 3
+  expect_requests "$way, setup after a wait" "$CAPABILITIES" "$SETUP" "$SETUP"
+  pass "$way: waits as long as a 429 says, and sends the password again"
+
+  plan legacy 429 8
+  STATUS=429 refused "$way, always too early" "$too_many" admin_login user email password
+  waited "$way, always too early" '8 8'
+  expect_requests "$way, always too early" "$CAPABILITIES" "$LOGIN" "$LOGIN" "$LOGIN"
+  # Too many wrong passwords: nobody waits for a quarter of an hour.
+  plan legacy 429 900
+  STATUS=429 refused "$way, locked" "$too_many" admin_login user email password
+  waited "$way, locked" ''
+  expect_requests "$way, locked" "$CAPABILITIES" "$LOGIN"
+  # Both waits together have a limit too.
+  plan legacy 429 60
+  STATUS=429 refused "$way, two long waits" "$too_many" admin_login user email password
+  waited "$way, two long waits" 60
+  # Each of these says no time that can be used.
+  for seconds in '' '"8"' 0 -5 null; do
+    plan "legacy 429${seconds:+ $seconds}"
+    later legacy
+    admin_login user email password 2>"$TMP/err" || fail "$way, 429 with '$seconds': $ADMIN_LOGIN_PROBLEM"
+    waited "$way, 429 with '$seconds'" 8
+  done
+  plan legacy 429 1e30
+  STATUS=429 refused "$way, 429 with 1e30" "$too_many" admin_login user email password
+  waited "$way, 429 with 1e30" ''
+  plan legacy 429 8
+  later 'legacy 401'
+  STATUS=401 refused "$way, wrong password after a wait" '*(HTTP 401: Unauthorized)' admin_login user email password
+  plan legacy 503 2
+  STATUS=503 refused "$way, no 429" '*(HTTP 503: rate_limited)' admin_login user email password
+  waited "$way, no 429" ''
+  pass "$way: sends it at most twice more, inside a time limit, and after a 429 only"
+
   # shellcheck disable=SC2329 # the helper calls it
   before_request() { asked=$((asked + 1)); [ "$asked" -lt "$stop_at" ]; }
   ADMIN_LOGIN_BEFORE_REQUEST=before_request
@@ -191,9 +253,29 @@ CASES
   plan legacy
   refused "$way, stopped by the caller" 'the request to control-api was not sent' admin_login user email password
   expect_requests "$way, stopped by the caller" "$CAPABILITIES"
+  asked=0 stop_at=3
+  plan legacy 429 8
+  refused "$way, stopped after a wait" 'the request to control-api was not sent' admin_login user email password
+  expect_requests "$way, stopped after a wait" "$CAPABILITIES" "$LOGIN"
   ADMIN_LOGIN_BEFORE_REQUEST=''
   pass "$way: asks the caller right before every request, and keeps what was refused"
 done
+
+# A member's sign-in has the same limits. The script sends it by itself.
+send_member() { printf 'sent: %s\n' "$*" >>"$TMP/requests"; read -r member_status member_body <"$TMP/plan" || true; }
+plan 429 '{"error":"rate_limited","retryAfterSeconds":5}'
+later '200 {"token":"fixture"}'
+admin_login_in_turn member_status member_body send_member one 'two words' 2>"$TMP/err" || fail 'a member: it failed'
+[ "$member_status $member_body" = '200 {"token":"fixture"}' ] || fail "a member: the answer is $member_status $member_body"
+waited 'a member' 5
+[ "$(cat "$TMP/requests")" = $'sent: one two words\nsent: one two words' ] || fail 'a member: other requests than expected'
+plan 429 '<html></html>'
+admin_login_in_turn member_status member_body send_member 2>"$TMP/err" || fail 'a member who is refused: it failed'
+[ "$member_status" = 429 ] || fail 'a member who is refused: the status is not the one of the answer'
+waited 'a member who is refused' '8 8'
+not_sent() { return 3; }
+if admin_login_in_turn member_status member_body not_sent; then fail 'a member, not sent: it went on'; fi
+pass 'a script can send the sign-in of a member in the same way'
 
 admin_login_use_curl "$BASE"
 [ -z "$ADMIN_LOGIN_SESSION" ] || fail 'the session of an earlier sign-in is still there'

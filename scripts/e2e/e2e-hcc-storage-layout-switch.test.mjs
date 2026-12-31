@@ -197,6 +197,50 @@ sign_in_admin && user_login && echo "OK $ADMIN_COOKIE $SESSION_TOKEN"
   }
 })
 
+test('user_login waits when it comes too early after another sign-in', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'e2e-825-turn-'))
+  try {
+    const run = bash(
+      `
+fail() { echo "FAIL — $*"; }
+sleep() { echo "waited $1"; }
+# In a subshell of the caller, so the count is in a file.
+curl() {
+  cat >/dev/null
+  echo >>"$DIR/requests"
+  if [ "$(wc -l <"$DIR/requests")" -gt "$REFUSALS" ]; then
+    printf '{"token":"t1"}\\n200'
+  else
+    printf '{"error":"rate_limited","retryAfterSeconds":7}\\n429'
+  fi
+}
+source "$ADMIN_LOGIN_LIB"
+SCRATCH="$DIR" EXT_BASE=http://127.0.0.1:2 HTTP_HEADERS=() DEV_EMAIL=dev@example.test DEV_PASSWORD=fixture-password
+${helper('http')}
+${helper('user_login')}
+for REFUSALS in 1 9; do
+  : >"$DIR/requests"
+  SESSION_TOKEN=
+  user_login || true
+  echo "$(wc -l <"$DIR/requests" | tr -d ' ') requests, token '$SESSION_TOKEN'"
+done
+`,
+      { DIR: dir, ADMIN_LOGIN_LIB }
+    )
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(run.stdout.trim().split('\n'), [
+      'waited 7',
+      "2 requests, token 't1'",
+      'waited 7',
+      'waited 7',
+      'FAIL — password login for dev@example.test returned 429 (a 429 that stays means too many attempts: wait up to a quarter of an hour, do not retry blindly)',
+      "3 requests, token ''",
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('main_evidence_ok accepts only a passing main log of the same HEAD', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'e2e-825-upgrade-evidence-'))
   try {

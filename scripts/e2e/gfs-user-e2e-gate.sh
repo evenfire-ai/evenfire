@@ -272,8 +272,14 @@ if [[ -n "${TEST_USER_PASSWORD:-}" ]]; then
 else
   test_user_password="$(operator_admin_password)" || die "test user credential is required: set TEST_USER_PASSWORD or ADMIN_PASSWORD in the canonical .env"
 fi
-resp="$(user_login "$TEST_USER_EMAIL" "$test_user_password")"
-[[ "$(http_status "$resp")" == "200" ]] || die "user password-login failed: $resp"
+sign_in_user() {
+  resp="$(user_login "$TEST_USER_EMAIL" "$test_user_password")" || return
+  # shellcheck disable=SC2034 # admin_login_in_turn gets the names of both.
+  login_status="$(http_status "$resp")" login_body="$(http_body "$resp")"
+}
+# The operator signed in a moment ago, with unified accounts as a member too.
+admin_login_in_turn login_status login_body sign_in_user || die "no answer to the user password-login"
+[[ "$login_status" == "200" ]] || die "user password-login failed: $resp"
 USER_TOKEN="$(http_body "$resp" | jq -r '.token')"
 [[ -n "$USER_TOKEN" && "$USER_TOKEN" != "null" ]] && ok "user logged in (session token)" \
   || die "no bearer token in login response (in-pod exposure gate?): $resp"
