@@ -1,0 +1,34 @@
+# control-api and workflow-recipes refuse to start with an owner connection to
+# Postgres. Every minikube path runs provision-control-api-runtime-roles.sh
+# after the migrations, which gives both services their restricted logins.
+#
+# deploy/base leaves the flag unset, which only warns. Set it on the two
+# serving containers, never in control-api-config: the migration Job reads that
+# ConfigMap too, and it connects as the owner.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: control-api
+  namespace: control-plane
+spec:
+  template:
+    spec:
+      containers:
+        - name: control-api
+          env:
+            - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
+              value: "true"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workflow-recipes
+  namespace: control-plane
+spec:
+  template:
+    spec:
+      containers:
+        - name: workflow-recipes
+          env:
+            - name: CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE
+              value: "true"

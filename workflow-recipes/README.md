@@ -59,6 +59,11 @@ Coordinator Pod (for workflow recipes with steps[])
 | `WRC_PROFILE_UI_BASE_URL`       | unset              | Profile UI origin for EvenDrive web links. In `deploy/base` this is `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`. Forwarded to a publishing coordinator as `EVENFIRE_WORKFLOW_PROFILE_UI_BASE_URL`, and to recipe mcp-host pods as `MCP_HOST_PROFILE_UI_BASE_URL`. Empty means those pods get neither variable. |
 | `WRC_ALLOW_LOOPBACK_PROFILE_UI` | off                | Only the exact string `true` lets those pods build a web link from a local-only origin. The minikube overlay sets it; leave it unset anywhere else. The coordinator sees `EVENFIRE_WORKFLOW_ALLOW_LOOPBACK_PROFILE_UI`.                                                                                      |
 
+`CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` (default unset): `true` refuses to
+start when the Postgres login is an owner login; unset logs one warning.
+control-api reads the same variable. See
+[Serve with the restricted logins](../docs/deploy/production.md#serve-with-the-restricted-logins).
+
 ## Local Development
 
 ```bash
