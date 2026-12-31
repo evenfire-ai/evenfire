@@ -10,7 +10,7 @@ const requiredTestTitles = [
   'J2 recovery link clears the logout fence, revokes the prior session, and leads to login',
   'J3 logout returns to login and the previous session is rejected',
   'J4 two tabs with an expired token renew it once and both keep the session',
-  'J4 signing out and closing the tab at once still ends the session',
+  'J4 signing out ends the session with a request sent in the click itself',
   'J4 a sign-in waits for the renewal of another account and keeps its own session',
   'J4 an invited person whose token expired still sets the password',
   'negative routes show an explicit error and never issue a session',

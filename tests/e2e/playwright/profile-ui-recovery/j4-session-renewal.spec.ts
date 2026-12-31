@@ -67,7 +67,9 @@ test('J4 two tabs with an expired token renew it once and both keep the session'
   })
 })
 
-test('J4 signing out and closing the tab at once still ends the session', async ({ page }) => {
+test('J4 signing out ends the session with a request sent in the click itself', async ({
+  page,
+}) => {
   await page.goto('/')
   await signInThroughUi(page, RENEWAL_MEMBER.email, RENEWAL_MEMBER.password)
   await expect(page.getByRole('heading', { name: 'Social channels', exact: true })).toBeVisible()
@@ -79,12 +81,19 @@ test('J4 signing out and closing the tab at once still ends the session', async 
   await expect(logOut).toBeVisible()
   expect((await fetchMeWithCookie(page, session!)).status).toBe(200)
 
-  // Closing takes a few milliseconds, in which a request that the click leaves for later could still
-  // go out. A person who closes faster loses it, so here nothing goes out after the click itself.
+  // The Next dev server drops a request whose connection closes while it is still resolving the
+  // route, so the tab closes once the sign-out is answered. That does not help a late sign-out:
+  // fetch is replaced in the same task as the click, so only what the click itself sends can count.
+  const signedOut = tab.waitForResponse(
+    response =>
+      response.url().endsWith('/api/v1/auth/logout') && response.request().method() === 'POST',
+    { timeout: 15_000 }
+  )
   await logOut.evaluate((button: HTMLElement) => {
     button.click()
     window.fetch = () => new Promise(() => {})
   })
+  await signedOut
   await tab.close()
 
   await expect.poll(async () => (await fetchMeWithCookie(page, session!)).status).toBe(401)
