@@ -289,7 +289,9 @@ answer="$(printf '{"a":1}' | admin_session_curl -fsS -X POST -H 'Content-Type: a
   "control_ui_admin_session=$SESSION null {\"a\":1}" ] || fail 'the session is not sent as the cookie'
 pass 'sends the session as the cookie, and leaves the standard input free'
 
-# The server is the proxy too: a request that came through it has a whole address.
+# The server is the proxy too: a request that came through it has a whole address. It does
+# not listen on ::1. So a request to that address reaches it through the proxy only, and
+# otherwise fails, as it should here.
 cat >"$TMP/proxy.sh" <<'PROXY'
 set -euo pipefail
 source "$1/scripts/lib/admin-login.sh"
@@ -300,8 +302,7 @@ for address in "$2" "http://127.0.0.1:$3" "http://[::1]:$3"; do admin_session_cu
 # Some scripts send the session by themselves.
 curl -sS -H "Cookie: fixture=1" "$2/own"
 for host in elsewhere excluded; do
-  admin_session_curl -sS --resolve "$host.example.test:$3:127.0.0.1" --resolve "$host.example.test:$3:::1" \
-    "http://$host.example.test:$3/$host"
+  admin_session_curl -sS --resolve "$host.example.test:$3:127.0.0.1" "http://$host.example.test:$3/$host"
 done
 PROXY
 port="${BASE##*:}"
@@ -312,7 +313,9 @@ for name in no_proxy NO_PROXY; do
   through_proxy="$(requests | grep -F ' http:' || true)"
   [ "$through_proxy" = "GET http://elsewhere.example.test:$port/elsewhere" ] ||
     fail "$name: these requests went through the proxy: $through_proxy"
-  requests | grep -qxF 'GET /session' && requests | grep -qxF 'GET /own' && requests | grep -qxF 'GET /excluded' ||
+  # One for localhost and one for 127.0.0.1.
+  [ "$(requests | grep -cxF 'GET /session')" = 2 ] &&
+    requests | grep -qxF 'GET /own' && requests | grep -qxF 'GET /excluded' ||
     fail "$name: a request is missing"
 done
 plan legacy

@@ -103,7 +103,9 @@ export async function startServer({ plan, record }) {
       res.end(answer.body)
     })
   })
-  await new Promise(resolve => server.listen(0, 'localhost', resolve))
+  // Not `localhost`: that can be ::1 alone, which not every program finds under that name on
+  // a computer without an IPv6 address of its own.
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   return server
 }
 
