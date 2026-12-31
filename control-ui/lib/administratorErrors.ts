@@ -1,5 +1,9 @@
 import { REQUEST_TIMED_OUT_CODE } from '@constants/requestErrors'
-import { ACCOUNTS_BUSY } from './administratorSignInErrors'
+import {
+  ACCOUNTS_BUSY,
+  ADMINISTRATORS_UNVERIFIABLE,
+  ENTER_VALID_ADDRESS,
+} from './administratorSignInErrors'
 import { saysIdentityCapabilitiesChanged } from './identityCapabilities'
 
 const NOBODY_CAN_TELL =
@@ -7,9 +11,6 @@ const NOBODY_CAN_TELL =
 
 const MODE_CHANGED =
   'Nothing was changed. The accounts of administrators work differently since this page was loaded. Reload the page.'
-
-const CANNOT_VERIFY =
-  'Nothing was changed. Evenfire cannot verify right now who is an administrator. Try again in a moment.'
 
 const LINK_CHANGED =
   'Nothing was changed. This link was changed in the meantime. Check it and confirm again.'
@@ -53,7 +54,7 @@ const TEXTS = new Map<string, string>([
     'own_address_needs_confirmation',
     'Nothing was changed. Your own email address changes only after you confirm it by email.',
   ],
-  ['email must be valid', 'Enter a valid email address.'],
+  ['email must be valid', ENTER_VALID_ADDRESS],
   ['email is required', 'Enter an email address.'],
   [
     'retirement_conflict',
@@ -92,8 +93,8 @@ const TEXTS = new Map<string, string>([
   ],
   ['oidc_linked', 'No email was sent. This person signs in with an identity provider.'],
   ['identity_busy', ACCOUNTS_BUSY],
-  ['admin_proof_unverifiable', CANNOT_VERIFY],
-  ['authority_unverifiable', CANNOT_VERIFY],
+  ['admin_proof_unverifiable', ADMINISTRATORS_UNVERIFIABLE],
+  ['authority_unverifiable', ADMINISTRATORS_UNVERIFIABLE],
   ['unified_accounts', MODE_CHANGED],
   ['unified_accounts_required', MODE_CHANGED],
   ['not_available_with_unified_accounts', MODE_CHANGED],

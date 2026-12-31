@@ -69,7 +69,7 @@ describe('the link that confirms a new address', () => {
       ],
       [
         refused(503, 'authority_unverifiable'),
-        'Evenfire cannot verify who administers it right now, so nothing was changed. Try again later.',
+        'Nothing was changed. Evenfire cannot verify right now who is an administrator. Try again in a moment.',
       ],
       [refused(429, 'rate_limited'), 'Too many attempts. Try again later.'],
       [

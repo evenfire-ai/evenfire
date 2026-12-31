@@ -150,7 +150,7 @@ describe('the settings of an administrator with a unified account', () => {
     ],
     [
       UNVERIFIABLE,
-      'Evenfire cannot verify who administers it right now, so nothing was changed. Try again later.',
+      'Nothing was changed. Evenfire cannot verify right now who is an administrator. Try again in a moment.',
     ],
     [
       'lost' as const,
@@ -197,7 +197,7 @@ describe('the settings of an administrator with a unified account', () => {
     const dialog = screen.getByRole('dialog', { name: 'Change email' })
     expect(
       await within(dialog).findByText(
-        'Evenfire cannot verify who administers it right now, so nothing was changed. Try again later.'
+        'Nothing was changed. Evenfire cannot verify right now who is an administrator. Try again in a moment.'
       )
     ).toBeInTheDocument()
     expect(sent.at(-1)).toEqual({ request: NEW_ADDRESS, body: { email: 'new@example.test' } })

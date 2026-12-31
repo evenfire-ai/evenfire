@@ -16,7 +16,9 @@ export const SETUP_DONE_BEFORE =
 
 /** For `authority_unverifiable`. control-api writes nothing when it answers that. */
 export const ADMINISTRATORS_UNVERIFIABLE =
-  'Evenfire cannot verify who administers it right now, so nothing was changed. Try again later.'
+  'Nothing was changed. Evenfire cannot verify right now who is an administrator. Try again in a moment.'
+
+export const ENTER_VALID_ADDRESS = 'Enter a valid email address.'
 
 /**
  * For `identity_busy`, only where control-api changes nothing but the database, in one
@@ -132,7 +134,7 @@ export function ownAddressErrorText(error: unknown): string {
 }
 
 const SETUP_FIELDS = new Map<string, { field: FirstSetupField | null; text: string }>([
-  ['email must be valid', { field: 'email', text: 'Enter a valid email address.' }],
+  ['email must be valid', { field: 'email', text: ENTER_VALID_ADDRESS }],
   [
     'name must be 1 to 120 characters without control characters',
     { field: 'name', text: 'Name must be 1 to 120 characters without line breaks.' },
