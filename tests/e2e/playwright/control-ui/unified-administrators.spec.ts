@@ -1,10 +1,31 @@
 /**
- * Control UI — administrators with unified accounts: sign in, invite, promote, demote.
+ * Control UI — administrators with unified accounts: sign in, promote, demote, invite.
  *
- * Needs an installation that has unified accounts and can send mail, an administrator
- * (ADMIN_EMAIL, TEST_ADMIN_PASSWORD) and a member who is none (E2E_PROMOTED_EMAIL,
- * E2E_PROMOTED_PASSWORD). It changes who administers, so it runs only when all four are
- * given. Afterwards the member is an ordinary member again.
+ * It changes who administers, so it runs only when all four are given: an administrator
+ * (ADMIN_EMAIL, TEST_ADMIN_PASSWORD) and a member with a password who is none
+ * (E2E_PROMOTED_EMAIL, E2E_PROMOTED_PASSWORD). Afterwards the member is an ordinary member
+ * again.
+ *
+ * 1. "promotes and demotes" needs an installation with unified accounts, and no mail.
+ * 2. "invites" also needs the member registration service, which sends the mail. control-api
+ *    does not say whether that is there. Set E2E_NO_MAIL=1 where it is not. Without that the
+ *    test runs, and fails when the invitation cannot be sent.
+ *
+ * A cluster of scripts/e2e/unified-identity-cutover.sh cannot send mail. After its last step,
+ * when it was started with --keep, this runs the first test there. WORK is its --work-dir and
+ * PROFILE its --profile. Each port-forward needs a terminal of its own.
+ *
+ *   kubectl --kubeconfig "$WORK/kubeconfig" --context "$PROFILE" -n control-plane \
+ *     port-forward service/control-ui 3000:3000
+ *   kubectl --kubeconfig "$WORK/kubeconfig" --context "$PROFILE" -n control-plane \
+ *     port-forward deployment/control-api 8090:8090
+ *
+ *   cd tests/e2e/playwright
+ *   ADMIN_EMAIL="$(cat "$WORK/private/secrets/admin-email")" \
+ *   TEST_ADMIN_PASSWORD="$(cat "$WORK/private/secrets/password")" \
+ *   E2E_PROMOTED_EMAIL="$(cat "$WORK/private/secrets/member-email")" \
+ *   E2E_PROMOTED_PASSWORD="$(cat "$WORK/private/secrets/password")" \
+ *   E2E_NO_MAIL=1 npx playwright test --project=control-ui unified-administrators
  */
 import { type Browser, type Page, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
@@ -72,12 +93,9 @@ async function confirmChange(page: Page, change: 'promote' | 'demote') {
   await expect(question).toBeHidden()
 }
 
-/** Whatever went wrong before: no test member stays an administrator, no invitation stays open. */
-async function cleanUp(page: Page, invited: string) {
-  const { admins, invitations } = await readAdministrators(page)
-  for (const { id } of invitations.filter(({ email }) => email === invited)) {
-    await page.request.delete(`${API}/control-admin-invitations/${id}`)
-  }
+/** Whatever went wrong before: the test member does not stay an administrator. */
+async function demoteAgain(page: Page) {
+  const { admins } = await readAdministrators(page)
   for (const { id, adminGeneration } of admins.filter(({ email }) => email === MEMBER.email)) {
     const answer = await page.request.post(`${API}/users/${id}/demote`, {
       headers: { 'Idempotency-Key': randomUUID() },
@@ -87,16 +105,32 @@ async function cleanUp(page: Page, invited: string) {
   }
 }
 
+/** And no invitation stays open. */
+async function cancelInvitation(page: Page, invited: string) {
+  const { invitations } = await readAdministrators(page)
+  for (const { id } of invitations.filter(({ email }) => email === invited)) {
+    const answer = await page.request.delete(`${API}/control-admin-invitations/${id}`)
+    expect(answer.status(), 'the invitation must not stay open').toBe(200)
+  }
+}
+
+/** Playwright's list says that a test was skipped, and not why. Before the browser starts. */
+function skipWhen(condition: boolean, reason: string) {
+  test.beforeEach(() => {
+    if (condition) console.log(`[skipped] ${test.info().title}: ${reason}`)
+    test.skip(condition, reason)
+  })
+}
+
 test.describe('Control UI — administrators with unified accounts', () => {
-  test.skip(
+  skipWhen(
     !ADMINISTRATOR.email || !ADMINISTRATOR.password || !MEMBER.email || !MEMBER.password,
     'needs ADMIN_EMAIL, TEST_ADMIN_PASSWORD, E2E_PROMOTED_EMAIL and E2E_PROMOTED_PASSWORD'
   )
 
-  test('an administrator invites, promotes and demotes', async ({ page, browser }) => {
+  test('an administrator promotes and demotes', async ({ page, browser }) => {
     // Four sign-ins, with 13 seconds before each of them.
     test.setTimeout(240_000)
-    const invited = `e2e-invited-${randomUUID()}@example.test`
 
     expect(await signIn(page, ADMINISTRATOR)).toBe(200)
     await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
@@ -106,23 +140,6 @@ test.describe('Control UI — administrators with unified accounts', () => {
       const before = await signInElsewhere(browser, MEMBER)
       expect(before.status).toBe(401)
       await expect(before.page.getByRole('alert')).toHaveText(NO_ADMINISTRATOR)
-
-      // Invite an address that nobody has.
-      await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
-      await page.getByRole('tab', { name: /^Admins/ }).click()
-      await page.getByRole('button', { name: 'Invite admin' }).click()
-      const lookup = page.waitForResponse(response => response.url().endsWith('/lookup'))
-      await page.getByRole('textbox', { name: 'Email' }).fill(invited)
-      await page.getByRole('button', { name: 'Continue' }).click()
-      expect(await (await lookup).json()).toMatchObject({ kind: 'new_account' })
-      const invitation = page.waitForResponse(response =>
-        response.url().endsWith('/control-admin-invitations')
-      )
-      await page.getByRole('button', { name: /^Send invit/ }).click()
-      expect((await invitation).status()).toBe(201)
-      expect((await readAdministrators(page)).invitations.map(({ email }) => email)).toContain(
-        invited
-      )
 
       // Promote the member. They sign in with the password that they have already.
       await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
@@ -140,7 +157,43 @@ test.describe('Control UI — administrators with unified accounts', () => {
       await expect(promoted.page.locator(CUI_AUTH.USERNAME_INPUT)).toBeVisible()
       expect((await signInElsewhere(browser, MEMBER)).status).toBe(401)
     } finally {
-      await cleanUp(page, invited)
+      await demoteAgain(page)
     }
+  })
+
+  test.describe('with mail', () => {
+    skipWhen(process.env.E2E_NO_MAIL === '1', 'E2E_NO_MAIL=1 says that nothing can send mail here')
+
+    test('an administrator invites an address that nobody has', async ({ page }) => {
+      // One sign-in, with 13 seconds before it.
+      test.setTimeout(90_000)
+      const invited = `e2e-invited-${randomUUID()}@example.test`
+
+      expect(await signIn(page, ADMINISTRATOR)).toBe(200)
+      await expect(page.locator(CUI_DASHBOARD.HEADING)).toBeVisible()
+
+      try {
+        await page.click(CUI_DASHBOARD.TAB_USERS_TEAMS)
+        await page.getByRole('tab', { name: /^Admins/ }).click()
+        await page.getByRole('button', { name: 'Invite admin' }).click()
+        const lookup = page.waitForResponse(response => response.url().endsWith('/lookup'))
+        await page.getByRole('textbox', { name: 'Email' }).fill(invited)
+        await page.getByRole('button', { name: 'Continue' }).click()
+        expect(await (await lookup).json()).toMatchObject({ kind: 'new_account' })
+        const invitation = page.waitForResponse(response =>
+          response.url().endsWith('/control-admin-invitations')
+        )
+        await page.getByRole('button', { name: /^Send invit/ }).click()
+        expect(
+          (await invitation).status(),
+          'the invitation was not sent. Set E2E_NO_MAIL=1 where nothing can send mail'
+        ).toBe(201)
+        expect((await readAdministrators(page)).invitations.map(({ email }) => email)).toContain(
+          invited
+        )
+      } finally {
+        await cancelInvitation(page, invited)
+      }
+    })
   })
 })
