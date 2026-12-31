@@ -38,7 +38,13 @@ import {
 } from '../../services/identity/adminEffect.js'
 import { isAdminRefusal } from '../../services/identity/adminRefusal.js'
 import { KubernetesWriteUnknownError } from '../../services/identity/adminWriteLimit.js'
-import { createKey, listImages, listKeys, revokeKey } from '../../services/orgApiKeyClient.js'
+import {
+  type CreatedOrgApiKey,
+  createKey,
+  listImages,
+  listKeys,
+  revokeKey,
+} from '../../services/orgApiKeyClient.js'
 import type { RegistryEntry } from '../../services/registryClient.js'
 import {
   RegistryProxyError,
@@ -5118,6 +5124,35 @@ export function createAdminRegistryRouter(
     })
   )
 
+  /**
+   * Revokes a key that nobody has seen. The person who asked for it may be no
+   * administrator any more, so this is work of the system and passes no check. The token
+   * of that person is used all the same, because only an owner can revoke a key. False
+   * when the key may still exist.
+   */
+  async function revokeUnseenKey(
+    { admin, orgName }: { admin: RegistryAdmin; orgName: string },
+    { id }: CreatedOrgApiKey
+  ): Promise<boolean> {
+    const key = { keyId: id, org: orgName, adminId: admin.id }
+    try {
+      await revokeKey(admin, orgName, id)
+    } catch (err) {
+      if ((err as { status?: unknown }).status !== 404) {
+        log.error(
+          { event: 'registry_key_not_revoked', ...key, err: registryErrorLogFields(err) },
+          'a new Registry key was not shown to anybody and could not be revoked, so it may still exist'
+        )
+        return false
+      }
+    }
+    log.warn(
+      { event: 'registry_key_revoked_unseen', ...key },
+      'a new Registry key was revoked, because whoever asked for it could not be checked again'
+    )
+    return true
+  }
+
   router.post(
     '/admin/registry/keys',
     keysRateLimit,
@@ -5133,6 +5168,24 @@ export function createAdminRegistryRouter(
         const created = await withEffectCheck(req, (...check) =>
           createKey(ctx.admin, ctx.orgName, input, ...check)
         )
+        try {
+          // The effect is the key in the hands of the person, and the Registry took a while.
+          await beforeAdminEffect(req)
+        } catch (refusal) {
+          if (await revokeUnseenKey(ctx, created)) throw refusal
+          // Not a 401: Control UI would leave the page, and nobody would read this.
+          res.status(502).json({
+            error: 'registry_key_may_exist',
+            keyId: created.id,
+            keyPrefix: created.key_prefix,
+            message:
+              'The new key was not shown, because it could not be confirmed that you still are ' +
+              `an administrator. It could not be revoked, so the key with the prefix ` +
+              `${created.key_prefix} (id ${created.id}) may still exist. An owner of the ` +
+              'organization has to revoke it.',
+          })
+          return
+        }
         res.status(201).json(created)
       } catch (err) {
         handleKeysError(err, res, next, ctx.orgName)

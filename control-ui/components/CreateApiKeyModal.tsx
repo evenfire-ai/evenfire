@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CreateRegistryApiKeyInput } from '../lib/api'
+import { registryKeyMayExist } from '../lib/registryKeyErrors'
 import { Button, CheckboxField, Field, TextInput } from './ui'
 
 const SCOPES: { id: string; label: string; help: string; danger?: boolean }[] = [
@@ -103,7 +104,7 @@ export default function CreateApiKeyModal({
                 ? 'Invalid expiry.'
                 : code === 'too_many_keys'
                   ? 'You have reached the 100-key limit. Revoke an unused key first.'
-                  : 'Could not create the key. Please try again.'
+                  : (registryKeyMayExist(e) ?? 'Could not create the key. Please try again.')
         )
       }
     } finally {

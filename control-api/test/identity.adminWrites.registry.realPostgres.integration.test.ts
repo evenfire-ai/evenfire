@@ -912,7 +912,9 @@ describeRealPostgres('what administrators do with the Registry', () => {
     return names.reduce((position, name) => steps.indexOf(name, position) + 1, 0)
   }
 
-  it.each(WRITE_NAMES)('%s to the end although the person is demoted after it', async name => {
+  // A new key is the exception: it is shown to somebody, see "a key minted during a demotion".
+  const COMPLETED = WRITE_NAMES.filter(name => name !== 'a key is created')
+  it.each(COMPLETED)('%s to the end although the person is demoted after it', async name => {
     const write: Write = WRITES[name]
     const last = write.effects.at(-1)!.sends.at(-1)!
     const admin = await ready(write)
@@ -1307,6 +1309,82 @@ describeRealPostgres('what administrators do with the Registry', () => {
     const [first, repeated, last] = usedTokens()
     expect(repeated).toBe(first)
     expect(last).not.toBe(first)
+  })
+
+  // ── The key that the Registry gives back ──────────────────────────────────
+
+  describe('a key minted during a demotion', () => {
+    const CREATE = WRITES['a key is created']
+    const MINTED = 'POST registry/org/acme/keys'
+    const REVOKED = 'DELETE registry/org/acme/keys/key'
+    let log: ReturnType<typeof capturePinoOutput>
+    beforeEach(() => {
+      log = capturePinoOutput()
+    })
+    afterEach(() => log.restore())
+
+    /** Creates a key as usual, and one while `act` happens during the work of the Registry. */
+    async function mintedDuring(act: (admin: Who) => Promise<unknown>) {
+      const admin = await ready(CREATE)
+      expect(await send(CREATE, admin)).toMatchObject({
+        status: 201,
+        body: { id: 'key', key: 'fixture-key' },
+      })
+      expect(sent()).toEqual([...EXCHANGE.sends, MINTED])
+      steps = []
+
+      after = { step: MINTED, act: () => act(admin) }
+      const answer = await send(CREATE, admin)
+      expect(after).toBeUndefined()
+      expect(sent()).toEqual([MINTED, REVOKED])
+      expect(JSON.stringify(answer.body)).not.toContain('fixture-key')
+      expect(log.lines.join('\n')).not.toContain('fixture-key')
+      return answer
+    }
+    const said = (event: string) => log.records().filter(record => record.event === event)
+    const databaseIsGone = async () => {
+      before = {
+        step: CHECK_BEGINS,
+        act: async () => {
+          throw new Error('Connection terminated unexpectedly')
+        },
+      }
+    }
+
+    it.each([
+      ['a demotion', demote, STALE],
+      ['a sign-out', signOut, STALE],
+      ['a check that fails', databaseIsGone, expect.objectContaining({ status: 500 })],
+    ] as const)('is not shown and is revoked: %s', async (_name, act, answer) => {
+      expect(await mintedDuring(act)).toEqual(answer)
+      expect(said('registry_key_revoked_unseen')).toMatchObject([{ keyId: 'key', org: 'acme' }])
+      expect(said('registry_key_not_revoked')).toEqual([])
+    })
+
+    it('that is gone already needs no word about it', async () => {
+      registry.answersOnce.set(REVOKED, [404, { error: 'not_found' }])
+      expect(await mintedDuring(demote)).toEqual(STALE)
+      expect(said('registry_key_not_revoked')).toEqual([])
+    })
+
+    it.each([
+      ['the Registry refuses', 500],
+      ['its answer is lost', 0],
+    ])('is named when it cannot be revoked: %s', async (_name, status) => {
+      registry.answersOnce.set(REVOKED, [status, { error: 'internal' }])
+      expect(await mintedDuring(demote)).toMatchObject({
+        status: 502,
+        body: {
+          error: 'registry_key_may_exist',
+          keyId: 'key',
+          keyPrefix: 'fix',
+          message: expect.stringMatching(/not shown.*may still exist/) as unknown,
+        },
+      })
+      expect(said('registry_key_not_revoked')).toMatchObject([
+        { level: 50, keyId: 'key', org: 'acme' },
+      ])
+    })
   })
 
   // ── The credential for images ─────────────────────────────────────────────

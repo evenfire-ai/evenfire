@@ -228,6 +228,21 @@ describe('RegistryApiKeysPanel', () => {
     expect(await screen.findByText(/100-key limit/i)).toBeInTheDocument()
   })
 
+  it('create failure with registry_key_may_exist → the sentence of control-api in modal', async () => {
+    vi.mocked(api.listRegistryApiKeys).mockResolvedValue({ org: 'acme', keys: [] })
+    vi.mocked(api.createRegistryApiKey).mockRejectedValue(
+      Object.assign(new Error('x'), {
+        status: 502,
+        code: 'registry_key_may_exist',
+        detail: 'The key with the prefix efrk_x may still exist.',
+      })
+    )
+    render(<RegistryApiKeysPanel />)
+    fireEvent.click(await screen.findByRole('button', { name: /create key/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /^create key$/i }))
+    expect(await screen.findByText(/prefix efrk_x may still exist/)).toBeInTheDocument()
+  })
+
   it('consumes an external create signal once across error to ready transitions', async () => {
     vi.mocked(api.listRegistryApiKeys)
       .mockResolvedValueOnce({ org: 'acme', keys: [] })

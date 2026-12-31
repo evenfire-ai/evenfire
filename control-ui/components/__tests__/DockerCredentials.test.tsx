@@ -92,6 +92,20 @@ describe('DockerCredentialsPanel', () => {
     expect(await screen.findByText(/key limit/i)).toBeInTheDocument()
   })
 
+  it('registry_key_may_exist → the sentence of control-api', async () => {
+    vi.mocked(api.listRegistryApiKeys).mockResolvedValue({ org: 'acme', keys: [] })
+    vi.mocked(api.createRegistryApiKey).mockRejectedValue(
+      Object.assign(new Error('x'), {
+        status: 502,
+        code: 'registry_key_may_exist',
+        detail: 'The key with the prefix efrk_x may still exist.',
+      })
+    )
+    render(<DockerCredentialsPanel orgScope="acme" />)
+    fireEvent.click(await screen.findByRole('button', { name: /generate push credential/i }))
+    expect(await screen.findByText(/prefix efrk_x may still exist/)).toBeInTheDocument()
+  })
+
   it('registry_self_service_unavailable → inline error', async () => {
     vi.mocked(api.listRegistryApiKeys).mockResolvedValue({ org: 'acme', keys: [] })
     vi.mocked(api.createRegistryApiKey).mockRejectedValue(

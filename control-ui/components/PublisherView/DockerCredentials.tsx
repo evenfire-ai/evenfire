@@ -11,6 +11,7 @@ import {
   listRegistryApiKeys,
   revokeRegistryApiKey,
 } from '../../lib/api'
+import { registryKeyMayExist } from '../../lib/registryKeyErrors'
 import { useConfirmDialog } from '../ConfirmDialog'
 import { SectionLoadingSkeleton } from '../SectionLoadingSkeleton'
 import { TableHeaderRow } from '../TableHeaderRow'
@@ -56,7 +57,7 @@ function generateErrorMessage(err: unknown): string {
   if (code === 'too_many_keys') return 'You have reached the key limit. Revoke an unused key first.'
   if (code === 'registry_self_service_unavailable')
     return 'Push credentials are not available on this deployment.'
-  return 'Could not generate the credential. Please try again.'
+  return registryKeyMayExist(err) ?? 'Could not generate the credential. Please try again.'
 }
 
 export function DockerCredentialsPanel({ orgScope }: { orgScope: string }) {

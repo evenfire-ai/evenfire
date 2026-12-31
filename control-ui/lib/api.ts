@@ -4941,10 +4941,12 @@ async function registryCodedRequest(
   if (!res.ok) {
     let code = ''
     let org: string | undefined
+    let detail: string | undefined
     try {
-      const parsed = (await res.json()) as { error?: string; org?: string }
+      const parsed = (await res.json()) as { error?: string; org?: string; message?: string }
       code = parsed?.error ?? ''
       org = parsed?.org
+      detail = parsed?.message
     } catch {
       /* no body */
     }
@@ -4959,10 +4961,12 @@ async function registryCodedRequest(
       status?: number
       code?: string
       org?: string
+      detail?: string
     }
     error.status = res.status
     error.code = code
     if (org !== undefined) error.org = org
+    if (detail !== undefined) error.detail = detail
     throw error
   }
   if (res.status === 204) return undefined

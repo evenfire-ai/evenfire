@@ -6,6 +6,7 @@ import {
   revokeRegistryApiKey,
   setGlobalAuthErrorHandler,
 } from '../api'
+import { registryKeyMayExist } from '../registryKeyErrors'
 
 function makeRes(status: number, body?: unknown): Response {
   return {
@@ -35,6 +36,17 @@ describe('registry keys api', () => {
     const err = await createRegistryApiKey({}).catch(e => e)
     expect(err.status).toBe(409)
     expect(err.code).toBe('too_many_keys')
+  })
+
+  it('says which key may exist although its creation has failed, and only then', async () => {
+    const message = 'The key with the prefix efrk_x (id k1) may still exist.'
+    fetchMock.mockResolvedValueOnce(makeRes(502, { error: 'registry_key_may_exist', message }))
+    const err = await createRegistryApiKey({}).catch(e => e)
+    expect(err.status).toBe(502)
+    expect(registryKeyMayExist(err)).toBe(message)
+
+    fetchMock.mockResolvedValueOnce(makeRes(502, { error: 'registry_integration_error' }))
+    expect(registryKeyMayExist(await createRegistryApiKey({}).catch(e => e))).toBeNull()
   })
 
   it('attaches .org from a 403 forbidden body', async () => {
