@@ -11,7 +11,8 @@ import { type McpHostRuntimeAuth, refreshWithRecovery } from './userApprovalRequ
  * it because the pod still reports ready.
  *
  * This scheduler refreshes the chain a margin BEFORE the refresh token expires,
- * keeping an idle pod alive indefinitely. When the chain becomes unrecoverable,
+ * and also before the short-lived access token expires. An idle pod otherwise
+ * keeps its access token until some client receives 401. When the chain becomes unrecoverable,
  * the repeated failures flow through refreshWithRecovery into
  * runtimeAuthHealth; after the degraded threshold the readiness probe
  * (/v1/runtime/health) returns 503, the pod goes NotReady, and HCC rolls it.
@@ -50,21 +51,41 @@ export function proactiveRefreshConfig(): ProactiveRefreshConfig {
   }
 }
 
+function delayUntilExpiry(
+  token: string,
+  nowMs: number,
+  cfg: ProactiveRefreshConfig,
+  leadSec: number
+): number {
+  const minMs = cfg.minIntervalSec * 1000
+  const expSec = getJwtExpiry(token)
+  if (expSec == null) return Math.max(cfg.fallbackSec * 1000, minMs)
+  const targetMs = expSec * 1000 - leadSec * 1000
+  return Math.max(targetMs - nowMs, minMs)
+}
+
 /**
- * Pure: ms until the next proactive refresh, derived from the refresh token's
- * `exp`. Refreshes `marginSec` before expiry, clamped to `minIntervalSec` so a
- * past-due or undecodable token retries promptly rather than hot-looping.
+ * Pure: ms until the next proactive refresh. Uses the earlier of the refresh
+ * token's expiry minus `marginSec` and, when an access token is supplied, that
+ * token's expiry minus `minIntervalSec`. The access-token lead is the minimum
+ * interval, not `marginSec`: that margin is sized for the long-lived refresh
+ * token and is as long as the access token itself, so subtracting it would
+ * refresh on every minimum interval. Clamped to `minIntervalSec` so a past-due
+ * or undecodable token retries promptly rather than hot-looping.
  */
 export function computeNextRefreshDelayMs(
   refreshToken: string,
   nowMs: number,
-  cfg: ProactiveRefreshConfig
+  cfg: ProactiveRefreshConfig,
+  accessToken?: string
 ): number {
-  const minMs = cfg.minIntervalSec * 1000
-  const expSec = getJwtExpiry(refreshToken)
-  if (expSec == null) return Math.max(cfg.fallbackSec * 1000, minMs)
-  const targetMs = expSec * 1000 - cfg.marginSec * 1000
-  return Math.max(targetMs - nowMs, minMs)
+  const refreshDelay = delayUntilExpiry(refreshToken, nowMs, cfg, cfg.marginSec)
+  if (!accessToken) return refreshDelay
+  if (getJwtExpiry(accessToken) == null) {
+    return Math.min(refreshDelay, cfg.minIntervalSec * 1000)
+  }
+  const accessDelay = delayUntilExpiry(accessToken, nowMs, cfg, cfg.minIntervalSec)
+  return Math.min(refreshDelay, accessDelay)
 }
 
 type SchedulerDeps = {
@@ -112,11 +133,15 @@ export function startRuntimeAuthProactiveRefresh(
       }
       // Success: reschedule from the rotated token's fresh expiry. Failure: retry
       // soon so consecutive failures reach the degraded threshold quickly.
-      arm(ok ? computeNextRefreshDelayMs(auth.refreshToken, now(), cfg) : cfg.minIntervalSec * 1000)
+      arm(
+        ok
+          ? computeNextRefreshDelayMs(auth.refreshToken, now(), cfg, auth.accessToken)
+          : cfg.minIntervalSec * 1000
+      )
     })()
   }
 
-  arm(computeNextRefreshDelayMs(auth.refreshToken, now(), cfg))
+  arm(computeNextRefreshDelayMs(auth.refreshToken, now(), cfg, auth.accessToken))
 }
 
 /** Stop the proactive refresh loop. Idempotent; used on shutdown and in tests. */

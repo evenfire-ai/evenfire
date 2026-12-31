@@ -7,6 +7,7 @@ import {
   governedRunGapsTotal,
 } from './governedRunMetrics.js'
 import {
+  GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS,
   type GovernedRunEvent,
   GovernedRunReporter,
   LlmUsageEvent,
@@ -458,7 +459,7 @@ describe('GovernedRunReporter', () => {
     const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
       const events = JSON.parse(String(init?.body)).events as Array<{ sourceEventId: string }>
       const rejected = events.some(event => event.sourceEventId === 'poison')
-      return new Response('', { status: rejected ? 403 : 200 })
+      return new Response('', { status: rejected ? 400 : 200 })
     }) as unknown as typeof fetch
     const reporter = new GovernedRunReporter({
       baseUrl: 'http://control',
@@ -488,6 +489,78 @@ describe('GovernedRunReporter', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(3)
     expect(reporter.bufferSize()).toBe(0)
     expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('sourceEventId=poison'))
+    consoleSpy.mockRestore()
+    reporter.stop()
+  })
+
+  it('refreshes once on 403 and keeps the batch when the retry is accepted', async () => {
+    let token = 'stale'
+    const refreshOnUnauthorized = vi.fn(async () => {
+      token = 'fresh'
+    })
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const authorization = (init?.headers as { authorization?: string } | undefined)?.authorization
+      return new Response('', { status: authorization?.endsWith('fresh') ? 200 : 403 })
+    }) as unknown as typeof fetch
+    const reporter = new GovernedRunReporter({
+      baseUrl: 'http://control',
+      getAccessToken: () => token,
+      refreshOnUnauthorized,
+      fetchImpl,
+      flushIntervalMs: 10,
+    })
+    reporter.enqueue({
+      sourceEventId: 'run-1',
+      occurredAt: '2026-07-11T10:00:00.000Z',
+      eventType: 'run_end',
+      runId: '11111111-1111-4111-8111-111111111111',
+      hostRef: 'mcp-host/demo',
+      origin: 'api',
+    })
+
+    await vi.advanceTimersByTimeAsync(10)
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(reporter.bufferSize()).toBe(0)
+    const secondAuth = (vi.mocked(fetchImpl).mock.calls[1]?.[1] as RequestInit | undefined)?.headers
+    expect(secondAuth).toMatchObject({ authorization: 'Bearer fresh' })
+    reporter.stop()
+  })
+
+  it('refreshes a persistent 403 on the backoff and then drops the event', async () => {
+    const refreshOnUnauthorized = vi.fn(async () => {})
+    const fetchImpl = vi.fn(
+      async () => new Response('', { status: 403 })
+    ) as unknown as typeof fetch
+    const reporter = new GovernedRunReporter({
+      baseUrl: 'http://control',
+      getAccessToken: () => 'runtime-access',
+      refreshOnUnauthorized,
+      fetchImpl,
+      flushIntervalMs: GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS,
+    })
+    reporter.enqueue({
+      sourceEventId: 'stuck',
+      occurredAt: '2026-07-11T10:00:00.000Z',
+      eventType: 'run_end',
+      runId: '11111111-1111-4111-8111-111111111111',
+      hostRef: 'mcp-host/demo',
+      origin: 'api',
+    })
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await vi.advanceTimersByTimeAsync(GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS)
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(1)
+    expect(reporter.bufferSize()).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS)
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(2)
+    expect(reporter.bufferSize()).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(GOVERNED_FORBIDDEN_REFRESH_BACKOFF_MS)
+    expect(refreshOnUnauthorized).toHaveBeenCalledTimes(3)
+    expect(reporter.bufferSize()).toBe(0)
+    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('sourceEventId=stuck'))
     consoleSpy.mockRestore()
     reporter.stop()
   })

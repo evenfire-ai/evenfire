@@ -129,6 +129,14 @@ const ERROR_DEFINITIONS: Record<GovernedTraceOperationalErrorReason, ErrorDefini
     value: () => null,
     action: 'Inspect capture association and bounded-size outcomes without logging prompt content.',
   },
+  unauthenticated: {
+    message: 'Tracing request bearer could not be verified.',
+    severity: 'info',
+    setting: () => null,
+    value: () => null,
+    action:
+      'The producer should refresh its access token and retry. A sustained rate means credentials are not rotating.',
+  },
 }
 
 function lastOccurredAt(

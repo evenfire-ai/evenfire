@@ -185,18 +185,21 @@ describe('tracing submitter auth', () => {
       const response = await request(makeGuardApp(guard, property))
         .post('/test')
         .set('Authorization', `Bearer ${scopedGenericToken}`)
-      expect(response.status).toBe(403)
+      expect(response.status).toBe(guard === requireAgentRunEventSubmitter ? 401 : 403)
     }
   })
 
-  it('rejects missing credentials and an exact subject with the wrong audience as 403', async () => {
+  it('rejects a missing credential and a wrong-audience token as 401', async () => {
     const app = makeGuardApp(requireAgentRunEventSubmitter, 'agentRunEventSubmitter')
-    expect((await request(app).post('/test')).status).toBe(403)
+    const missing = await request(app).post('/test')
+    expect(missing.status).toBe(401)
+    expect(missing.body).toEqual({ error: 'Unauthorized' })
 
     const wrongAudience = signInternalControl('wrc', { audience: 'other-service' })
     const response = await request(app)
       .post('/test')
       .set('Authorization', `Bearer ${wrongAudience}`)
-    expect(response.status).toBe(403)
+    expect(response.status).toBe(401)
+    expect(response.body).toEqual({ error: 'Unauthorized' })
   })
 })

@@ -147,6 +147,11 @@ function denySubmission(res: Response): void {
   res.status(403).json({ error: 'tracing_submission_forbidden' })
 }
 
+function denyUnauthenticated(req: Request, res: Response): void {
+  recordTracingRejection(req, 'unauthenticated')
+  res.status(401).json({ error: 'Unauthorized' })
+}
+
 function bearerToken(req: Request): string | null {
   const token = extractBearerToken(req)
   return token && token.length <= 4096 ? token : null
@@ -236,7 +241,7 @@ export function requireAgentRunEventSubmitter(
 ): void {
   const token = bearerToken(req)
   if (!token) {
-    denySubmission(res)
+    denyUnauthenticated(req, res)
     return
   }
 
@@ -269,7 +274,15 @@ export function requireAgentRunEventSubmitter(
     return
   }
 
-  denySubmission(res)
+  // A verified internal principal with no agent-run authority (HCC) stays 403.
+  // Anything neither verifier accepts, including an expired access token, is 401
+  // so the producer refreshes instead of dropping the events.
+  if (internalClaims) {
+    denySubmission(res)
+    return
+  }
+
+  denyUnauthenticated(req, res)
 }
 
 export function requireAdministrativeEventSubmitter(

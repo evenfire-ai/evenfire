@@ -211,10 +211,11 @@ describe('approval prompt history route', () => {
       sourceKind: 'mcp_host_runtime',
     })
 
-    await request(app)
+    const missing = await request(app)
       .post('/api/v1/internal/tracing/approval-prompt-history')
       .send(body)
-      .expect(403)
+    expect(missing.status).toBe(401)
+    expect(missing.body).toEqual({ error: 'Unauthorized' })
     expect(capture).toHaveBeenCalledTimes(1)
   })
 })
