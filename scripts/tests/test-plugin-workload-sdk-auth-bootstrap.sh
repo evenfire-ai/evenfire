@@ -7,6 +7,7 @@ SCRIPT="$ROOT_DIR/scripts/e2e/e2e-plugin-workload-sdk.sh"
 E2E_LIB="$ROOT_DIR/scripts/e2e/e2e-lib.sh"
 DOTENV_LIB="$ROOT_DIR/scripts/e2e/load-dotenv.sh"
 ADMIN_CREDENTIAL_LIB="$ROOT_DIR/scripts/e2e/admin-credentials.sh"
+ADMIN_LOGIN_LIB="$ROOT_DIR/scripts/lib/admin-login.sh"
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -17,6 +18,8 @@ source "$E2E_LIB"
 source "$DOTENV_LIB"
 # shellcheck source=../e2e/admin-credentials.sh
 source "$ADMIN_CREDENTIAL_LIB"
+# shellcheck source=../lib/admin-login.sh
+source "$ADMIN_LOGIN_LIB"
 
 unset E2E_DISABLE_CANONICAL_DOTENV
 
@@ -88,6 +91,51 @@ if declare -F is_local_default_operator_context >/dev/null; then
     fi
   done
 fi
+
+# The sign-in of the production block against a pod that answers like control-api.
+assert_operator_sign_in() { # <legacy|canonical> <the body that has to arrive> <email address>
+  local accounts=$1 expected=$2 sent="$TMP_ROOT/sign-in-$1" result
+  result="$(
+    reset_auth_environment
+    set_test_context 'clerum-test'
+    # shellcheck disable=SC2030,SC2034 # read by the production block
+    RESOLVED_ADMIN_PASSWORD='007d8 fixture"$value\!' ADMIN_EMAIL=$3 CONTROL_NS=control-plane E2E_ADMIN_USERNAME=''
+    # shellcheck disable=SC2329
+    control_api_pod() { printf 'control-api-fixture'; }
+    # shellcheck disable=SC2329
+    kctl() {
+      local asked
+      asked="$(cat)"
+      printf '%s\n' "$*" >>"$sent.arguments"
+      # The opening parentheses are for bash 3.2, which otherwise ends "$( )" at the first one.
+      case "$(jq -r '.method + " " + .url' <<<"$asked")" in
+        ('GET http://localhost:8090/api/v1/admin/auth/capabilities')
+          printf '200 \n{"identityMode":"%s","setup":"done"}' "$accounts"
+          ;;
+        ('POST http://localhost:8090/api/v1/admin/auth/login')
+          jq -cS '.body | fromjson' <<<"$asked" >"$sent"
+          printf '200 fixture-session\n{"me":{}}'
+          ;;
+        (*) return 1 ;;
+      esac
+    }
+    ensure_operator_session 2>&1 && printf '%s' "$E2E_ADMIN_TOKEN"
+  )"
+  if [[ "$result" == fixture-session && "$(cat "$sent")" == "$expected" ]]; then
+    pass "the operator signs in with $accounts accounts, and the password arrives unchanged"
+  else
+    fail "the operator sign-in with $accounts accounts: got '$result'"
+  fi
+  if grep -Fq 'exec -i control-api-fixture -n control-plane -- node -e' "$sent.arguments" &&
+     ! grep -Fq 007d8 "$sent.arguments"; then
+    pass "the password is in no argument of kubectl with $accounts accounts"
+  else
+    fail "the arguments of kubectl with $accounts accounts are not the expected ones"
+  fi
+}
+
+assert_operator_sign_in legacy '{"password":"007d8 fixture\"$value\\!","username":"admin"}' ''
+assert_operator_sign_in canonical '{"email":"admin@example.test","password":"007d8 fixture\"$value\\!"}' admin@example.test
 
 if declare -F operator_session_gate >/dev/null; then
   # shellcheck disable=SC2329
@@ -272,44 +320,8 @@ assert_missing_canonical_dotenv_is_optional() {
   fi
 }
 
-assert_nul_credential_transport() {
-  local result
-  result="$(
-    e2e_write_nul_credentials 'fixture-admin' '007d8-fixture-value!' |
-      node --no-warnings -e '
-        const chunks = []
-        process.stdin.on("data", chunk => chunks.push(Buffer.from(chunk)))
-        process.stdin.on("end", () => {
-          const input = Buffer.concat(chunks)
-          const separator = input.indexOf(0)
-          const secondSeparator = input.indexOf(0, separator + 1)
-          const username = input.subarray(0, separator).toString("utf8")
-          const password = input.subarray(separator + 1).toString("utf8")
-          process.stdout.write(
-            separator > 0 && secondSeparator === -1 &&
-            username === "fixture-admin" && password === "007d8-fixture-value!"
-              ? "ok"
-              : "invalid"
-          )
-        })
-      '
-  )"
-  if [[ "$result" == 'ok' ]]; then
-    pass 'admin login handoff preserves exact credentials with one NUL delimiter'
-  else
-    fail 'admin login handoff corrupted the NUL-delimited credential payload'
-  fi
-}
-
 assert_admin_resolution_contract
 assert_missing_canonical_dotenv_is_optional
-assert_nul_credential_transport
-
-if grep -Fq 'e2e_write_nul_credentials "$admin_username" "$admin_password"' "$SCRIPT"; then
-  pass 'Plugin Workload SDK login uses the shared NUL-safe transport helper'
-else
-  fail 'Plugin Workload SDK login bypasses the shared NUL-safe transport helper'
-fi
 
 if grep -Fq 'ADMIN_PASSWORD="${E2E_ADMIN_PASSWORD:-changeme123!}"' "$ROOT_DIR/scripts/minikube/full-setup.sh"; then
   fail 'full-setup still overwrites the canonical admin password with the fallback'

@@ -87,7 +87,10 @@ spec:
           value: clerum/nginx-egress-proxy:0.1.0
         # control-api→gfsc proxy fetch timeout (ms). Homologous with the browser
         # client and the control-ui server proxy (all 300s). Raise all three
-        # together or none. Guards large GFS uploads from a premature cut.
+        # together or none, and with them CONTROL_API_TRANSFER_IDLE_TIMEOUT_MS
+        # (300s in code, not set here): it ends an administrator's write that
+        # waits longer for its answer. Guards large GFS uploads from a
+        # premature cut.
         - name: CONTROL_API_GFSC_PROXY_TIMEOUT_MS
           value: "300000"
         - name: CONTROL_API_PG_CONNECTION_STRING
@@ -128,6 +131,10 @@ spec:
           failureThreshold: 3
           successThreshold: 1
           timeoutSeconds: 1
+        volumeMounts:
+        - name: release-floor
+          mountPath: /etc/evenfire/control-api-release-floor
+          readOnly: true
         resources:
           limits:
             cpu: 300m
@@ -154,6 +161,15 @@ spec:
           runAsGroup: 10001
           seccompProfile:
             type: RuntimeDefault
+      volumes:
+      # Says which accounts administer this deployment. It outlives a restore of
+      # the database, so control-api compares the two. Most deployments have no
+      # such keys, and a new one has no ConfigMap when its first pod starts. A
+      # volume and not env: the pod has to see it appear.
+      - name: release-floor
+        configMap:
+          name: control-api-release-floor
+          optional: true
 ---
 apiVersion: v1
 kind: Service

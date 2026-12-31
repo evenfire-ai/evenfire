@@ -32,10 +32,11 @@ pass() { printf 'PASS: %s\n' "$*"; }
 # ── The checkout ────────────────────────────────────────────────────────────
 
 git_repo() { git -C "$REPO" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
-mkdir -p "$REPO/scripts/e2e" "$REPO/scripts/minikube" "$REPO/deploy/scripts" "$REPO/deploy/minikube" \
+mkdir -p "$REPO/scripts/e2e" "$REPO/scripts/lib" "$REPO/scripts/minikube" "$REPO/deploy/scripts" "$REPO/deploy/minikube" \
   "$REPO/deploy/components/ghcr-images" "$REPO/control-api/src/migrations"
 cp "$SCRIPT" "$REPO/scripts/e2e/identity-migration-rehearsal.sh"
 cp "$ROOT/scripts/minikube/context-identity.sh" "$REPO/scripts/minikube/"
+cp "$ROOT/scripts/lib/admin-login.sh" "$REPO/scripts/lib/"
 # The real client, so that its exit codes and its messages are the real ones.
 cp "$ROOT/deploy/scripts/identity-migration-client.sh" "$REPO/deploy/scripts/"
 IMAGES='control-api external-rest-api gfs-controller host-context-controller workflow-recipes'
@@ -381,14 +382,33 @@ request() {
   asked="$(cat)"
   method="$(printf '%s' "$asked" | jq -r .method)"
   url="$(printf '%s' "$asked" | jq -r .url)"
+  # The sign-in of scripts/lib/admin-login.sh writes the body as text, and wants the
+  # status, the session and the text back.
+  local sign_in
+  sign_in="$(printf '%s' "$asked" | jq 'has("cookie")')"
+  [ "$sign_in" = false ] || asked="$(printf '%s' "$asked" | jq -c '.body |= if . == "" then null else fromjson end')"
   printf 'request %s %s\n' "$method" "${url#*/api/}" >>"$S/calls"
-  reply() { jq -n --argjson status "$1" --arg text "$2" --arg cookie "${3:-}" '{$status, cookies: [$cookie], $text}'; }
+  reply() {
+    if [ "$sign_in" = true ]; then
+      printf '%s %s\n%s' "$1" "${3:-}" "$2"
+      return
+    fi
+    jq -n --argjson status "$1" --arg text "$2" '{$status, $text}'
+  }
   has() { printf '%s' "$asked" | jq -e "$1" >/dev/null; }
   case "$url" in
+    # The old release is from before this route.
+    */admin/auth/capabilities)
+      case "$(cat "$S/images/control-api")" in
+        ghcr.io/*) reply 404 '{}' ;;
+        *) reply 200 '{"identityMode":"legacy","setup":"done"}' ;;
+      esac
+      return
+      ;;
     */auth/*)
       has "$(printf '.body.password == "%s"' "$(cat "$S/password")")" || { reply 401 '{}'; return; }
       case "$url" in
-        */admin/auth/login) reply 200 '{}' control_ui_admin_session=fixture-admin-session ;;
+        */admin/auth/login) has '.body.username == "admin"' && reply 200 '{}' fixture-admin-session || reply 401 '{}' ;;
         *) [ "$(printf '%s' "$asked" | jq -r .body.email)" = "$(cat "$S/member-email")" ] &&
           reply 200 '{"token":"fixture-member-session"}' || reply 401 '{}' ;;
       esac

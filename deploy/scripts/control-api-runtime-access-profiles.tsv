@@ -1,4 +1,5 @@
 # public relation<TAB>control_api_runtime access profile
+admin_operation_receipts	append
 administrative_events	append
 agent_run_events	append
 entity_change_feed	none
@@ -41,6 +42,8 @@ governed_run_attribution_bindings	append
 governed_approval_prompt_history	append
 host_heartbeats	legacy_dml
 host_wake_generations	legacy_dml
+identity_admin_mappings	read
+identity_authority	read
 identity_migration_journal	append
 identity_migration_plans	upsert
 infrastructure_cost_daily	read

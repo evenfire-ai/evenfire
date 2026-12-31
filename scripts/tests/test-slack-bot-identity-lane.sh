@@ -43,9 +43,9 @@ fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
 # (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43
 # S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 admission admission-red admission-silent
-# admission-harness); the other checks always run. An unknown name
+# admission-harness admission-canonical); the other checks always run. An unknown name
 # is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 admission admission-red admission-silent admission-harness '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S39f S39g S39h S39i S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 S54 S55 S56 S57 admission admission-red admission-silent admission-harness admission-canonical '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -228,7 +228,9 @@ run_case() {
   fi
 }
 
-mkdir "$WORK/lane-copy"
+# Both copies of the lane below find the sign-in at ../lib.
+mkdir "$WORK/lib" "$WORK/lane-copy"
+cp "$ROOT/scripts/lib/admin-login.sh" "$WORK/lib/"
 cp "$LANE" "$ROOT/scripts/e2e/e2e-lib.sh" "$ROOT/scripts/e2e/load-dotenv.sh" \
   "$ROOT/scripts/e2e/admin-credentials.sh" "$WORK/lane-copy/"
 cp -R "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/lane-copy/fake-slack-provider"
@@ -481,6 +483,7 @@ L_DB_USER_ID="${L_PSQL}SELECT id FROM users WHERE lower(email) = lower('admin@ev
 L_DB_LINK="${L_PSQL}SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id WHERE i.medium = 'slack' AND i.provider_scope_id = 'T00000001' AND i.provider_account_id = 'U00000001' AND i.disabled_at IS NULL AND lower(u.email) = lower('admin@evenfire.local')"
 L_DB_CLEANUP="${L_PSQL}DELETE FROM external_channel_identities WHERE provider_scope_id = 'T00000001'; DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = 'T00000001'; DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = 'T00000001' AND projected"
 L_ADMIN='-n control-plane exec deployment/control-api -i -c control-api -- node -'
+L_SIGN_IN="${L_ADMIN}e <program>"
 L_DB_GRANTS="${L_PSQL}DELETE FROM user_agents WHERE agent_name = 'chatllm' AND created_at >= '2026-12-21 21:55:33.674092+00'; DELETE FROM user_contexts WHERE context_id = 'context1' AND created_at >= '2026-12-21 21:55:33.674092+00'"
 L_DB_MEMBER="${L_PSQL}SELECT origin FROM external_channel_identities WHERE medium = 'slack' AND provider_scope_id = 'T00000001' AND provider_account_id = 'U00000002' AND user_id = '00000000-0000-4000-8000-000000000002' AND disabled_at IS NULL"
 # The texts of the four access checks, and the lane's bound of each wait.
@@ -507,7 +510,8 @@ ADMIN_FIXTURE=fixture-admin-password
 # stub_case <shell> <name> <mode> <state json> [action lines...]
 # Runs the lane once against the stateful stub. Mode C takes its files from the
 # case of the same name, or from MODE_C_FILES. The admin password is a fixture one
-# and the developer's .env is not read. Sets CASE (its directory),
+# and the developer's .env is not read. CASE_ADMIN_EMAIL is the ADMIN_EMAIL of the
+# lane, empty unless a case sets it. Sets CASE (its directory),
 # CASE_RC, CASE_SECS, CALLS (the stub log without the context) and CLEANUP_LOG.
 stub_case() {
   local shell="$1" name="$2" mode="$3" state="$4" action start rc=0 runs
@@ -524,7 +528,7 @@ stub_case() {
   env -i HOME="$HOME" PATH="$WORK/sbin:$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" \
     SLACK_LANE_STUB_TABLE="$PROBE_TABLE" SLACK_LANE_STUB_MODE="$mode" SLACK_LANE_STUB_IMAGE="$fake_image" \
     KUBECONTEXT="$CONTEXT" MINIKUBE_PROFILE="$CONTEXT" T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 \
-    E2E_DISABLE_CANONICAL_DOTENV=true ADMIN_PASSWORD="$ADMIN_FIXTURE" TMPDIR="$CASE/tmp/" \
+    E2E_DISABLE_CANONICAL_DOTENV=true ADMIN_PASSWORD="$ADMIN_FIXTURE" ADMIN_EMAIL="${CASE_ADMIN_EMAIL:-}" TMPDIR="$CASE/tmp/" \
     SLACK_LANE_EVIDENCE_DIR="$CASE/evidence" "$shell" "$LANE" </dev/null >"$CASE/out.txt" 2>&1 || rc=$?
   CASE_RC=$rc
   CASE_SECS=$((SECONDS - start))
@@ -1497,6 +1501,7 @@ for shell in $shells; do
     check 'S53b LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S53b the access checks do not run' verdict_has 'ADMISSION NOT RUN: a scenario or the email link is red'
     check 'S53b no admin call' count_is 0 "$CALLS" "start $L_ADMIN"
+    check 'S53b no sign-in' count_is 0 "$CALLS" "start $L_SIGN_IN"
     check 'S53b email-link.txt records code' email_link_is code
     check 'S53b witness: the email-link read ran more than once' count_at_least 2 "$CALLS" "done $L_DB_LINK"
     check 'S53b cleanup deleted the team rows once' count_is 1 "$CALLS" "done $L_DB_CLEANUP"
@@ -1520,6 +1525,29 @@ for shell in $shells; do
     check 'witness: four messages were sent' messages_sent_is 4
     check 'witness: the identity was read' count_is 1 "$CALLS" "done $L_DB_MEMBER"
     admission_cleanup_checks
+    case_end
+  fi
+
+  # With unified accounts the administrator signs in with the address, and the lane
+  # says so when it is missing.
+  if want_case admission-canonical; then
+    CASE_ADMIN_EMAIL=admin@evenfire.local
+    admission_case "$shell" admission-canonical ',"identityMode":"canonical"'
+    CASE_ADMIN_EMAIL=''
+    check 'exit 0' exit_is 0
+    check 'witness: two requests signed in' count_is 2 "$CALLS" "done $L_SIGN_IN"
+    check 'witness: four messages were sent' messages_sent_is 4
+    admission_cleanup_checks
+    case_end
+
+    admission_case "$shell" admission-canonical-no-email ',"identityMode":"canonical"'
+    check 'exit 2' exit_is 2
+    check 'the harness line names ADMIN_EMAIL' has "$CASE/out.txt" \
+      'ADMISSION HARNESS FAIL: the admin login on control-api failed: ADMIN_EMAIL is not set.'
+    check 'witness: the capabilities were asked, and nothing else' count_is 1 "$CALLS" "done $L_SIGN_IN"
+    check 'no admin operation' admission_is operations undefined
+    check 'no secret is kept' no_secret_kept
+    check 'RESTORED' restored yes
     case_end
   fi
 
@@ -1564,10 +1592,10 @@ ROWS
     case_end
   fi
 
-  # The admin API refuses the restriction (the fifth admin call: login, two saves
-  # and the user create come first). The lane exits 2 and still removes the person.
+  # The admin API refuses the restriction (the sixth admin call: the two requests of
+  # the sign-in, two saves and the user create come first). The lane exits 2 and still removes the person.
   if want_case admission-harness; then
-    admission_case "$shell" admission-harness-save '' "fail=1 5 exec deployment/control-api -i"
+    admission_case "$shell" admission-harness-save '' "fail=1 6 exec deployment/control-api -i"
     check 'exit 2' exit_is 2
     check 'the harness line' verdict_has "ADMISSION HARNESS FAIL: $ADMISSION_2: cannot save lane-slack-a"
     check 'LANE_EXIT=2' verdict_has 'LANE_EXIT=2'
@@ -1576,8 +1604,8 @@ ROWS
     admission_cleanup_checks
     case_end
 
-    # The retire call of cleanup (the eighth admin call) fails: cleanup says so.
-    admission_case "$shell" admission-harness-retire '' "fail=1 8 exec deployment/control-api -i"
+    # The retire call of cleanup (the ninth admin call) fails: cleanup says so.
+    admission_case "$shell" admission-harness-retire '' "fail=1 9 exec deployment/control-api -i"
     check 'exit 2' exit_is 2
     check 'witness: the person is still there' has "$CASE/stub/state.json" '"member" : "slack-lane-member-'
     check 'cleanup names the person' has "$CLEANUP_LOG" 'cleanup: cannot confirm that the user slack-lane-member-'

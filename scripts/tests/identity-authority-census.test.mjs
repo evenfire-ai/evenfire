@@ -511,6 +511,18 @@ test('only the schema module may use a migration; any file may read its name', t
   assert.deepEqual(violations(repository(t, { 'control-api/src/app.ts': name }), census()), [])
 })
 
+test('a file may use the part of a migration that is named for it, and no other', t => {
+  const path = 'control-api/src/services/identity/authorityRecord.ts'
+  const using = names =>
+    repository(t, { [path]: `import { ${names} } from '../../migrations/a.js'\n` })
+  assert.deepEqual(violations(using('createAuthorityTable'), census()), [])
+  assertOne(violations(using('createAuthorityTable, applyThing'), census()), path, 'left out')
+  const other = {
+    'control-api/src/app.ts': "import { createAuthorityTable } from './migrations/a.js'\n",
+  }
+  assertOne(violations(repository(t, other), census()), 'control-api/src/app.ts', 'left out')
+})
+
 test('a step that does not exist fails', t => {
   assertOne(violations(repository(t), census({ rows: [row({ step: '99' })] })), LISTED, '"99"')
   assertOne(violations(repository(t), census({ rows: [row({ step: 3 })] })), LISTED, 'step')

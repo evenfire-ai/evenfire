@@ -28,6 +28,7 @@ usage() {
   cat <<'EOF'
 Usage:
   deploy/scripts/run-control-api-db-migration.sh --overlay <path> [--job-name <name>] [--timeout <duration>]
+    [--fresh-install <deploymentId>]
   deploy/scripts/run-control-api-db-migration.sh --check-release-floor --overlay <path>
 
 Options:
@@ -38,6 +39,24 @@ Options:
                Only check the overlay's images against the target's release
                floor: apply nothing and create no Job. Prints the reason code
                and exits 0 (may apply) or 3 (refused).
+  --fresh-install <deploymentId>
+               Install with unified accounts: no bootstrap administrator is
+               created, and first setup creates the first account. The id is
+               yours to choose and stays: pass the same one on every later
+               run. Refused with
+                 fresh_install_not_empty  the database or the release floor
+                                          belongs to another installation
+                 authority_unverifiable   this deployment was set up before,
+                                          and its database is empty now; or the
+                                          identity keys of the release floor
+                                          are damaged or unknown. Without this
+                                          option an empty database is refused
+                                          with the same code when the floor has
+                                          identity keys
+                 ingress_open             first setup is not done, and Control
+                                          UI or Control API can be reached from
+                                          outside the cluster. Apply the
+                                          ingress after setup
 
 Environment:
   CONTEXT      Required target kubectl context
@@ -406,6 +425,9 @@ delete_terminal_job_by_uid() {
 
 OVERLAY=""
 CHECK_RELEASE_FLOOR_ONLY=false
+FRESH_INSTALL=""
+# What the release floor says about the accounts: none, canonical or damaged.
+FLOOR_AUTHORITY=none
 load_migration_policy
 
 JOB_NAME="${JOB_NAME:-control-api-db-migrate}"
@@ -433,6 +455,13 @@ while [ $# -gt 0 ]; do
       CHECK_RELEASE_FLOOR_ONLY=true
       shift
       ;;
+    --fresh-install)
+      FRESH_INSTALL="${2:-}"
+      # migrate.js and the release-floor guard accept the same ids.
+      [[ "$FRESH_INSTALL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || \
+        die "--fresh-install needs a deployment id of letters, digits, dots, dashes and underscores"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -453,13 +482,16 @@ TIMEOUT_SECONDS="$(duration_seconds "$TIMEOUT")" || die "unsupported timeout dur
   exit 1
 }
 [ -d "$OVERLAY" ] || die "overlay directory not found: $OVERLAY"
+[ -z "$FRESH_INSTALL" ] || [ "$CHECK_RELEASE_FLOOR_ONLY" = false ] || \
+  die "--fresh-install cannot be combined with --check-release-floor"
 context_is_allowed || die "CONTEXT=$CONTEXT is not in ALLOWED_CONTEXTS"
 
 JOB_NAME="$(build_effective_job_name "$JOB_NAME")"
 
 RENDERED_MANIFEST_FILE="$(mktemp)"
+FLOOR_AUTHORITY_FILE="$(mktemp)"
 cleanup() {
-  rm -f "$RENDERED_MANIFEST_FILE"
+  rm -f "$RENDERED_MANIFEST_FILE" "$FLOOR_AUTHORITY_FILE"
 }
 trap cleanup EXIT
 
@@ -654,6 +686,152 @@ check_release_floor() {
   log "Release floor: $reason"
 }
 
+# What a release with unified accounts needs, on every image that decides who an
+# administrator is.
+CANONICAL_ENTRIES=(
+  --record-entry control-api:identity-canonical
+  --record-entry gfs-controller:identity-canonical
+  --record-entry workflow-recipes:identity-canonical
+)
+
+refuse_fresh_install() {
+  die "fresh install refused: $1: $2"
+}
+
+# Sets FLOOR_RECEIPT to the receipt id in the release floor.
+check_fresh_install_floor() {
+  local floor keys damaged deployment
+  floor="$(kctl get configmap control-api-release-floor -n control-plane --ignore-not-found -o json)" || \
+    die "the release floor could not be read"
+  # The rule for damage is that of readIdentityFloor
+  # (control-api/src/services/identity/authorityMode.ts).
+  keys="$(printf '%s' "$floor" | ruby -rjson -e '
+    text = STDIN.read
+    data = text.empty? ? {} : (JSON.parse(text)["data"] || {})
+    authority, deployment, receipt = %w[identityAuthority deploymentId identityReceiptId].map do |key|
+      data[key].to_s.strip if data.key?(key)
+    end
+    damaged = authority.nil? ? (deployment || receipt) :
+      (authority != "canonical" || deployment == "" || receipt == "")
+    puts damaged ? "damaged" : "", deployment.to_s, receipt.to_s
+  ')" || die "the release floor could not be read"
+  { IFS= read -r damaged; IFS= read -r deployment; IFS= read -r FLOOR_RECEIPT; } <<<"$keys"$'\n\n'
+  [ -z "$damaged" ] || refuse_fresh_install authority_unverifiable \
+    "the identity keys of the release floor are damaged or unknown. Repair them first"
+  [ -z "$deployment" ] || [ "$deployment" = "$FRESH_INSTALL" ] || \
+    refuse_fresh_install fresh_install_not_empty "the release floor belongs to deployment $deployment"
+}
+
+# Prints `empty`, `history`, or the record as <mode>|<setup state>|<deployment id>.
+# `empty` means the same as in decideAuthority (control-api/src/services/identity/authorityRecord.ts).
+fresh_install_database() {
+  local tables record versions
+  tables="$(db_query "/* fresh-install tables */
+    SELECT (to_regclass('public.identity_authority') IS NOT NULL)::text || '|' ||
+           (to_regclass('public.schema_migrations') IS NOT NULL)::text || '|' ||
+           (EXISTS (
+             SELECT 1 FROM pg_class c
+              WHERE c.relnamespace = 'public'::regnamespace
+                AND c.relname NOT IN ('schema_migrations', 'schema_migrations_pkey')
+                AND NOT EXISTS (
+                  SELECT 1 FROM pg_depend d
+                   WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+                )
+           ))::text;")" || return 1
+  case "$tables" in
+    true\|*)
+      record="$(db_query "/* fresh-install record */
+        SELECT mode || '|' || setup_state || '|' || coalesce(deployment_id, '')
+          FROM public.identity_authority;")" || return 1
+      printf '%s' "${record:-history}"
+      ;;
+    false\|true\|false)
+      versions="$(db_query "/* fresh-install history */ SELECT count(*) FROM public.schema_migrations;")" || return 1
+      if [ "$versions" = 0 ]; then printf 'empty'; else printf 'history'; fi
+      ;;
+    false\|false\|false) printf 'empty' ;;
+    false\|*\|true) printf 'history' ;;
+    *) return 1 ;;
+  esac
+}
+
+# Decides about <database>, as fresh_install_database printed it.
+judge_fresh_install() {
+  local openings
+  check_fresh_install_floor
+  case "$1" in
+    # Setup is done, so the installation may be open.
+    "canonical|initialized|$FRESH_INSTALL") return 0 ;;
+    "canonical|setup_pending|$FRESH_INSTALL") ;;
+    empty)
+      [ -z "$FLOOR_RECEIPT" ] || refuse_fresh_install authority_unverifiable \
+        "this deployment was set up before (receipt $FLOOR_RECEIPT), and its database is empty now. Restore the database"
+      ;;
+    *) refuse_fresh_install fresh_install_not_empty "the database already belongs to an installation" ;;
+  esac
+  # shellcheck source=deploy/scripts/lib/control-plane-exposure.sh
+  source "${SCRIPT_DIR}/lib/control-plane-exposure.sh"
+  openings="$(control_plane_exposure "$CONTEXT")" || \
+    refuse_fresh_install ingress_open "the cluster could not be asked what exposes Control UI and Control API"
+  [ -z "$openings" ] || refuse_fresh_install ingress_open \
+    "first setup is not done, and these make Control UI or Control API reachable: ${openings//$'\n'/, }. Remove them, and apply the ingress after setup"
+}
+
+# What can be known before anything is applied. The database may not run yet, or
+# need this deploy to run again; then this fails, and admit_migration is the
+# first to see it.
+deployed_database() {
+  [ -n "$(kctl get deployment control-postgres -n control-plane --ignore-not-found -o name)" ] && \
+    fresh_install_database 2>/dev/null
+}
+
+precheck_fresh_install() {
+  local database
+  check_fresh_install_floor
+  if database="$(deployed_database)"; then judge_fresh_install "$database"; fi
+  check_release_floor "${CANONICAL_ENTRIES[@]}" --dry-run
+}
+
+# Without --fresh-install an empty database gets the bootstrap administrator of
+# the old accounts. A floor that names unified accounts outlived the database of
+# this deployment, and would keep that administrator out.
+refuse_lost_database() {
+  [ "$1" = empty ] || return 0
+  if [ "$FLOOR_AUTHORITY" = damaged ]; then
+    die "authority_unverifiable: the database is empty, and the identity keys of the release floor are damaged or unknown. Repair them first"
+  fi
+  die "authority_unverifiable: the release floor says that this deployment has unified accounts, and its database is empty. Restore the database. If first setup was never done, pass --fresh-install with the deployment id of the floor"
+}
+
+# The check of an ordinary run. It asks about the database only when the floor
+# says something about the accounts, which no floor of an old deployment does.
+precheck_ordinary_run() {
+  local database
+  check_release_floor --authority-file "$FLOOR_AUTHORITY_FILE"
+  FLOOR_AUTHORITY="$(cat "$FLOOR_AUTHORITY_FILE")"
+  [ "$FLOOR_AUTHORITY" != none ] || return 0
+  if database="$(deployed_database)"; then refuse_lost_database "$database"; fi
+  [ "$FLOOR_AUTHORITY" != damaged ] || \
+    log "WARNING: the identity keys of the release floor are damaged or unknown. control-api keeps administration closed until they are repaired"
+}
+
+# The last step before a migration Job. The release floor names the new
+# authority only for a database that is empty or already has it: for any other
+# one it would close the administration of a working deployment.
+admit_migration() {
+  local database reason
+  [ -n "$FRESH_INSTALL" ] || [ "$FLOOR_AUTHORITY" != none ] || return 0
+  database="$(fresh_install_database)" || die "the database could not be read. Nothing was migrated"
+  if [ -z "$FRESH_INSTALL" ]; then
+    refuse_lost_database "$database"
+    return 0
+  fi
+  judge_fresh_install "$database"
+  reason="$(run_release_floor_guard "${CANONICAL_ENTRIES[@]}" --record-deployment "$FRESH_INSTALL")" || \
+    die "the release floor could not be recorded (${reason:-no reason reported}). Nothing was migrated; fix the error above, then run this script again"
+  log "Release floor: $reason"
+}
+
 build_job_manifest() {
   ruby -ryaml -rjson -rdigest -e "$JOB_IDENTITY_RUBY" -e '
     # Canonical form for the configuration digest is JOB_IDENTITY_RUBY, shared
@@ -661,6 +839,7 @@ build_job_manifest() {
     # verify_active_job_identity still compares the normalized contracts
     # directly, which keeps it significant.
     job_name = ENV.fetch("JOB_NAME")
+    fresh_install = ARGV.fetch(1)
     docs = []
     YAML.load_stream(File.read(ARGV[0])) do |doc|
       next unless doc.is_a?(Hash)
@@ -752,7 +931,8 @@ build_job_manifest() {
                 "name" => "migrate",
                 "image" => container["image"],
                 "imagePullPolicy" => container.fetch("imagePullPolicy", "IfNotPresent"),
-                "command" => ["node", "dist/migrate.js"],
+                "command" => ["node", "dist/migrate.js"] +
+                  (fresh_install.empty? ? [] : ["--fresh-install", fresh_install]),
                 "env" => migration_env,
                 "envFrom" => container.fetch("envFrom", []),
                 "resources" => container["resources"],
@@ -774,7 +954,7 @@ build_job_manifest() {
       Digest::SHA256.hexdigest(JSON.generate(deep_sort(configuration_contract)))
 
     puts JSON.generate(job)
-  ' "$RENDERED_MANIFEST_FILE"
+  ' "$RENDERED_MANIFEST_FILE" "$FRESH_INSTALL"
 }
 
 db_query() {
@@ -1584,7 +1764,11 @@ if [ "$CHECK_RELEASE_FLOOR_ONLY" = true ]; then
   run_release_floor_guard || floor_status=$?
   exit "$floor_status"
 fi
-check_release_floor
+if [ -n "$FRESH_INSTALL" ]; then
+  precheck_fresh_install
+else
+  precheck_ordinary_run
+fi
 log "Applying migration prerequisites from $OVERLAY"
 ensure_postgres_pvc
 extract_prereqs | kctl apply -f -
@@ -1620,16 +1804,19 @@ if job_exists; then
   read -r job_state terminal_job_uid <<<"$job_state"
   if [ "$job_state" = "nonterminal" ]; then
     verify_active_job_identity || die "active migration Job identity does not match the current deployment"
+    admit_migration
     log "Migration job $JOB_NAME is queued or active; waiting for the existing run"
   elif [ "$job_state" = "terminal" ] && [ -n "$terminal_job_uid" ]; then
     log "Deleting previous terminal migration job $JOB_NAME (uid $terminal_job_uid)"
     delete_terminal_job_by_uid "$terminal_job_uid"
+    admit_migration
     log "Starting migration job $JOB_NAME"
     create_job
   else
     die "could not determine existing migration Job status"
   fi
 else
+  admit_migration
   log "Starting migration job $JOB_NAME"
   create_job
 fi
@@ -1656,5 +1843,7 @@ fi
 log "Migration job completed successfully"
 kctl logs "job/$JOB_NAME" -n control-plane --all-containers=true || true
 verify_db_migration_state
+# In a fresh install the floor has entries since before the Job. They stay, and
+# the schema entry is added.
 check_release_floor --record-floor
 log "Runtime role Secrets must contain connection-string before control-api and trace-maintenance rollout"

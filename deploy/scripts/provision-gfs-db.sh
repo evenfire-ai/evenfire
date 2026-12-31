@@ -220,13 +220,37 @@ SELECT (
       FROM information_schema.columns
      WHERE table_schema = 'public'
        AND table_name = 'gfs_desktop_operator_links'
-       AND column_name NOT IN ('id', 'lineage_id', 'generation', 'user_id', 'control_admin_id', 'state', 'source')
+       AND column_name NOT IN ('id', 'lineage_id', 'generation', 'user_id', 'control_admin_id', 'state', 'source', 'canonical_admin_user_id')
        AND has_column_privilege(:'role_name', 'gfs_desktop_operator_links', column_name, 'SELECT')
+  )
+  -- The column of 0181_unified_identity_operator_links, asked for if it exists.
+  AND NOT EXISTS (
+    SELECT 1
+      FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'gfs_desktop_operator_links'
+       AND column_name = 'canonical_admin_user_id'
+       AND NOT has_column_privilege(:'role_name', 'gfs_desktop_operator_links', column_name, 'SELECT')
   )
   AND NOT has_any_column_privilege(:'role_name', 'gfs_desktop_operator_links',
     'INSERT,UPDATE,REFERENCES')
   AND NOT has_table_privilege(:'role_name', 'gfs_desktop_operator_links',
     'DELETE,TRUNCATE,TRIGGER')
+  -- The table of 0175_unified_identity_authority: only `mode` is readable. Its
+  -- name comes from the row, because a privilege function fails for a missing
+  -- table and a database that has not run the migration has no row here.
+  AND NOT EXISTS (
+    SELECT 1
+      FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'identity_authority'
+       AND (
+         has_column_privilege(:'role_name', table_name::text, column_name, 'SELECT')
+           <> (column_name = 'mode')
+         OR has_any_column_privilege(:'role_name', table_name::text, 'INSERT,UPDATE,REFERENCES')
+         OR has_table_privilege(:'role_name', table_name::text, 'DELETE,TRUNCATE,TRIGGER')
+       )
+  )
   AND NOT has_table_privilege(:'role_name', 'team_members', 'SELECT')
   AND has_column_privilege(:'role_name', 'team_members', 'team_id', 'SELECT')
   AND has_column_privilege(:'role_name', 'team_members', 'user_id', 'SELECT')

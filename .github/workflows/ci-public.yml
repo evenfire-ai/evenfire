@@ -1756,6 +1756,18 @@ jobs:
       - name: Test the control-api release-floor guard
         run: bash scripts/tests/test-control-api-release-floor.sh
 
+      - name: Test what counts as an exposed control plane
+        run: bash scripts/tests/test-control-plane-exposure.sh
+
+      - name: Test the commands that need the login of the database owner
+        run: bash scripts/tests/test-control-api-owner-command.sh
+
+      - name: Test the switch to unified accounts
+        run: bash scripts/tests/test-control-api-owner-switch.sh
+
+      - name: Test stopping for a restore and starting again
+        run: bash scripts/tests/test-control-api-owner-restore.sh
+
       - name: Test the identity migration client
         run: bash scripts/tests/test-identity-migration-client.sh
 
@@ -1769,6 +1781,9 @@ jobs:
 
       - name: Test control-api migration bounds and Job ownership contract
         run: bash scripts/tests/test-control-api-migration-bounds.sh
+
+      - name: Test the installation with unified accounts
+        run: bash scripts/tests/test-control-api-fresh-install.sh
 
       - name: Test GCP deploy scripts (migration and runtime access contracts)
         run: bash scripts/tests/test-gcp-scripts.sh
@@ -1929,6 +1944,18 @@ jobs:
 
       - name: Test that the E2E seeds talk to their own port-forward only
         run: bash scripts/tests/test-e2e-seed-port-forward.sh
+
+      - name: Test how scripts and tests sign in as the administrator
+        run: |
+          bash scripts/tests/test-admin-login-helper.sh
+          node scripts/tests/run-node-test-files.mjs \
+            scripts/tests/admin-login-helper.test.mjs \
+            scripts/tests/admin-login-callers.test.mjs
+
+      - name: Test that E2E scripts and tests refuse other clusters and addresses
+        run: |
+          bash scripts/tests/test-e2e-safe-target.sh
+          node scripts/tests/run-node-test-files.mjs scripts/tests/e2e-safe-target.test.mjs
 
       - name: Test the workflow-trigger E2E team helper adds the member
         run: bash scripts/tests/test-e2e-workflow-triggers-team-helper.sh

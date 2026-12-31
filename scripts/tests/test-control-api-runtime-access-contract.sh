@@ -32,6 +32,9 @@ sentinels=(
   $'pr2_readiness_evidence\tupsert'
   $'identity_migration_journal\tappend'
   $'identity_migration_plans\tupsert'
+  $'identity_authority\tread'
+  $'identity_admin_mappings\tread'
+  $'admin_operation_receipts\tappend'
 )
 missing_sentinels=()
 for sentinel in "${sentinels[@]}"; do

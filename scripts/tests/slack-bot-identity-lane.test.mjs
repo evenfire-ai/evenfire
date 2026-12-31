@@ -940,7 +940,7 @@ test('the outcome of a message is read only from the lines after its own Provide
 // runAdminOperation: the program the lane pipes into `node -` of the control-api
 // pod, run the same way against `answer(request)`, an HTTP stand-in for
 // control-api. Returns the requests, the output and the status.
-async function runAdminOperation(operation, input, secret, answer) {
+async function runAdminOperation(operation, input, session, answer) {
   const requests = []
   const api = http.createServer((req, res) => {
     let body = ''
@@ -954,10 +954,9 @@ async function runAdminOperation(operation, input, secret, answer) {
     })
   })
   await new Promise(resolve => api.listen(0, 'localhost', resolve))
-  const args = [path.join(laneDir, 'admin-operations.cjs'), 'program', operation, String(api.address().port)]
-  if (input) args.push(JSON.stringify(input))
+  const args = [path.join(laneDir, 'admin-operations.cjs'), 'program', operation, String(api.address().port), JSON.stringify(input)]
   try {
-    const program = spawnSync(process.execPath, args, { input: secret, encoding: 'utf8' })
+    const program = spawnSync(process.execPath, args, { input: session, encoding: 'utf8' })
     assert.equal(program.status, 0, program.stderr)
     const child = spawn(process.execPath, ['-'], { stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''
@@ -976,25 +975,6 @@ async function runAdminOperation(operation, input, secret, answer) {
 const SESSION = 'fixture-admin-session'
 const MEMBER_ID = '00000000-0000-4000-8000-000000000002'
 const callsOf = requests => requests.map(({ method, path: url }) => `${method} ${url.replace('/api/v1/admin', '')}`)
-
-test('the admin login sends the credentials in the body and prints the session cookie', async () => {
-  const secret = 'fixture-admin "password" \\ with $signs'
-  const ok = await runAdminOperation('login', null, `admin\0${secret}`, () => ({
-    headers: { 'set-cookie': `control_ui_admin_session=${SESSION}; Path=/; HttpOnly` },
-    json: { me: {} },
-  }))
-  assert.equal(ok.status, 0, ok.stderr)
-  assert.equal(ok.stdout, `${SESSION}\n`)
-  assert.deepEqual(callsOf(ok.requests), ['POST /auth/login'])
-  assert.deepEqual(ok.requests[0].body, { username: 'admin', password: secret })
-  const refused = await runAdminOperation('login', null, `admin\0${secret}`, () => ({
-    status: 401,
-    json: { error: 'Unauthorized' },
-  }))
-  assert.equal(refused.status, 1)
-  assert.equal(refused.stdout, '')
-  assert.equal(refused.stderr, 'admin-operations: POST /api/v1/admin/auth/login: HTTP 401 Unauthorized\n')
-})
 
 // channelApi: a stand-in for the channel routes that stores what the PUT asks for,
 // by the server's rules: `members` replaces the list, `workspace` keeps it.
@@ -2433,9 +2413,10 @@ test('a signal during the access checks still removes the person, the grants and
     'fake-slack-provider.log': fake,
   }
   const adminLine = '-n control-plane exec deployment/control-api -i -c control-api -- node -'
-  // The user create is the fourth admin call; the second message comes after it.
+  // The user create is the fifth admin call: the sign-in is two. The second message
+  // comes after it.
   const points = [
-    ['TERM during the user create', 'SIGTERM', `block=3 4 ${adminLine}`],
+    ['TERM during the user create', 'SIGTERM', `block=3 5 ${adminLine}`],
     ['INT during the second message', 'SIGINT', 'block=3 2 node /app/server.cjs admission'],
   ]
   const subtests = shells.flatMap(shell =>

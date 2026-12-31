@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Keeps docs/architecture/identity-authority-census.json complete: the list of
-// every place that reads or writes administrator identity. The move of the
-// administrators into `users` works through that list, so a place that is not
-// on it would be forgotten.
+// every place that reads or writes administrator identity. Until the old accounts
+// are gone, each place has to know both kinds, so one that is not on the list
+// would be forgotten.
 //
 // The check fails when
 //   - a production file contains one of SEARCH_TERMS and the census does not name
@@ -100,6 +100,32 @@ export const NOT_A_READER = {
     'names of errors',
   'control-api/src/services/gfsDesktopOperatorLinkService.ts: gfsDesktopOperatorLinkService: gfsDesktopOperatorLinkService':
     'the service itself, whose methods have rows',
+  'control-api/src/services/gfsDesktopOperatorLinkService.ts: ACTIVE_LINK_KEYS: gfs_desktop_operator_links':
+    'names of indexes, to say which side of a link is taken',
+  'control-api/src/gfs/externalAuthority.ts: resolvedLink: GfsDesktopOperatorLinkError':
+    'turns errors of the link service into answers',
+  'control-api/src/routes/admin/canonicalOperatorLinks.ts: STATUS: GfsDesktopOperatorLinkErrorCode':
+    'the status code of each error',
+  'control-api/src/routes/admin/canonicalOperatorLinks.ts: answered: GfsDesktopOperatorLinkError':
+    'turns errors of the link service into answers',
+  'control-api/src/routes/admin/oidcSignIn.ts: rateLimits: control_admin_':
+    'names of rate limits, which count sign-in attempts and addresses of the network',
+  'control-api/src/services/directory/membership.ts: ManagedRetirementRefusal: is_administrator':
+    'names of refusals; the function that finds them has a row',
+  'external-rest-api/src/services/invitationPasswordService.ts: invitationPasswordDomainError: is_administrator':
+    'the name of a refusal of control-api; the function that decides it has a row',
+  'external-rest-api/src/services/invitationPasswordService.ts: setupInvitationPassword: is_administrator':
+    'the name of a refusal of control-api; the function that decides it has a row',
+  'external-rest-api/src/routes/invitations.ts: sendInvitationPasswordError: is_administrator':
+    'the answer for a refusal of control-api; the function that decides it has a row',
+  'external-rest-api/src/routes/invitations.ts: administratorAcceptedResponse: is_administrator':
+    'the answer for a refusal of control-api; the function that decides it has a row',
+  'profile-ui/app/invitations/[token]/InvitationClient.tsx: InvitationClient: is_administrator':
+    'the name of a refusal of control-api; the function that decides it has a row',
+  'profile-ui/lib/invitationErrors.ts: TERMINAL_PASSWORD_ERROR_CODES: is_administrator':
+    'the name of a refusal of control-api; the function that decides it has a row',
+  'control-api/src/services/identity/canonicalConstraints.ts: LEGACY_SEAL: control_admin_':
+    'the name of a constraint; what reads and publishes it has rows',
 }
 const ROUTE_FILES = /^control-api\/src\/routes\/(?:(?:admin|gfs|workflows)\/|registry\.ts$)/
 const ADMIN_PATH = /['"`]\/admin(?:\/|['"`])/
@@ -134,6 +160,11 @@ const LEFT_OUT = [
 const MIGRATIONS = LEFT_OUT.at(-2)
 const MIGRATION_CALLER = 'control-api/src/db.ts'
 const MIGRATION_NAME = /^[A-Z0-9_]+_MIGRATION$/
+// What other files use of a migration, by name. Each of these has a row of its own.
+const MIGRATION_PARTS = {
+  // An empty database gets the authority record before its first migration.
+  'control-api/src/services/identity/authorityRecord.ts': ['createAuthorityTable'],
+}
 
 const KINDS = new Set(['authority', 'history', 'credential', 'ordinary'])
 const KINDS_WITH_STEP = new Set(['authority', 'credential'])
@@ -213,7 +244,8 @@ function importsOfLeftOutFiles(path, text) {
         .split(',')
         .filter(Boolean)
       if (path === MIGRATION_CALLER) continue
-      if (names.length > 0 && names.every(name => MIGRATION_NAME.test(name))) continue
+      const isAllowed = name => MIGRATION_NAME.test(name) || MIGRATION_PARTS[path]?.includes(name)
+      if (names.length > 0 && names.every(isAllowed)) continue
     }
     found.push(
       `${path}: line ${lineAt(text, match.index)} uses ${target}, which the census search has left out`

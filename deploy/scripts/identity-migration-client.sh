@@ -44,6 +44,12 @@ Commands:
   attest           Record what you have checked. Needs --payload. Shows which
                    entry of the access log you confirm with it.
   manifest         Print whether the installation is ready, and what is missing.
+  registry-disconnect
+                   End the connection of a self-hosted installation to the
+                   Registry, before the switch to unified accounts. It says what
+                   is lost and asks for the name of the organization: in a
+                   terminal, or as the second line of the standard input. If
+                   there is no connection it says so, and that is no error.
 
 Options:
   --base-url <url>         The address of Control UI with /control-api at the
@@ -63,7 +69,8 @@ Exit codes:
   3  manifest only: not ready, see "blockers"
   4  resolve, classify and attest only: nobody knows whether it was recorded, or
      it was recorded and the answer could not be printed; the key to repeat the
-     call is on stderr
+     call is on stderr. registry-disconnect: nobody knows whether the connection
+     has ended; run the same command again
   129, 130, 143  stopped by a signal; if a write was sent, its key is on stderr
 
 "gfsIdentitySchema" in the attestation
@@ -132,7 +139,8 @@ case "$command" in
   classify) ;;
   resolve | attest) needs_payload=yes ;;
   plans | manifest | registry-status) method=GET ;;
-  *) wrong_usage 'Give one of the commands classify, plans, resolve, registry-status, attest or manifest.' ;;
+  registry-disconnect) method=DELETE ;;
+  *) wrong_usage 'Give one of the commands classify, plans, resolve, registry-status, attest, manifest or registry-disconnect.' ;;
 esac
 [ -n "$base_url" ] || wrong_usage '--base-url is missing.'
 [ -n "$login" ] || wrong_usage '--login is missing.'
@@ -190,7 +198,7 @@ fi
 
 # Before the sign-in nobody can say what became of a call that is repeated.
 is_repeated="$idempotency_key"
-if [ "$method" = GET ]; then
+if [ "$method" != POST ]; then
   [ -z "$idempotency_key" ] || wrong_usage "$command takes no --idempotency-key."
 elif [ -z "$idempotency_key" ]; then
   idempotency_key="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
@@ -256,6 +264,10 @@ refuse() { # <code> [HTTP status]
 }
 
 how_to_repeat() {
+  if [ "$command" = registry-disconnect ]; then
+    say 'Run the same command again. It says whether there still is a connection.'
+    return 0 # In a trap bash 5.2 takes the exit code of the run without the number.
+  fi
   say 'Run the same command with the same payload and' "  --idempotency-key $idempotency_key" \
     'It is recorded once only.'
 }
@@ -286,7 +298,11 @@ finish() {
   local exit_code="$?"
   trap - EXIT
   if [ -n "$in_flight" ]; then
-    say 'Nobody knows whether this was recorded.'
+    if [ "$command" = registry-disconnect ]; then
+      say 'Nobody knows whether the connection has ended.'
+    else
+      say 'Nobody knows whether this was recorded.'
+    fi
     how_to_repeat
   fi
   sign_out
@@ -299,6 +315,9 @@ trap '' PIPE
 
 # ── Sign in ─────────────────────────────────────────────────────────────────
 
+# Not through scripts/lib/admin-login.sh, because this file is copied alone to an
+# operator. It needs no other form of the sign-in: it works on an installation with
+# the old administrator accounts only, and those have a username.
 # Once only, because every wrong attempt counts towards a lock of the account.
 body="$(printf '%s' "$password" |
   jq -Rsj --arg username "$login" '{username: $username, password: .} | tojson')"
@@ -344,6 +363,121 @@ code_of() { # <answer>
     printf unexpected_answer
   fi
 }
+
+# ── The connection to the Registry ──────────────────────────────────────────
+
+connection_path='/api/v1/admin/registry/connect'
+
+# Sets `connection` and `organization`, or fails and leaves the reason in `problem`.
+read_connection() {
+  connection='' organization='' problem=no_answer
+  send GET "$connection_path" '' || return 1
+  http_status="${raw: -3}"
+  answer="${raw%????}"
+  if [ "$http_status" != 200 ]; then
+    problem="$(code_of "$answer") (HTTP $http_status)"
+    return 1
+  fi
+  problem='unexpected_answer (HTTP 200)'
+  connection="$(printf '%s' "$answer" | jq -r '.state | strings' 2>/dev/null)" || return 1
+  organization="$(printf '%s' "$answer" | jq -r '.org // .requestedOrgName | strings' 2>/dev/null)" || return 1
+  case "$connection" in
+    disconnected | pending | connecting | approved | rejected | connected) ;;
+    *) return 1 ;;
+  esac
+  case "$organization" in *[[:cntrl:]]*) return 1 ;; esac
+  problem=''
+}
+
+# Leaves the answer in `pretty`. Ends the run when the connection stays, or when nobody
+# knows whether it does.
+disconnect() {
+  local word typed='' pause refusal=''
+  if ! read_connection; then
+    case "$problem" in
+      not_self_hosted*)
+        say 'REGISTRY_CONNECTION_MODE of Control API is not self-hosted. If there is a connection, it' \
+          'comes from the configuration: CONTROL_API_REGISTRY_VOUCHER_PRIVATE_KEY and' \
+          'CONTROL_API_REGISTRY_VOUCHER_KID. Whoever manages the configuration ends it there.'
+        ;;
+      registry_signing_material_unavailable*)
+        say 'Control API cannot read the key of the connection. After a change of its encryption key,' \
+          'set the earlier one again. Otherwise end the connection in Control UI: Marketplace, Connect,' \
+          'Start over. That deletes it for good, as this command does.'
+        ;;
+      registry_url_not_configured*) say 'Set CLERUM_REGISTRY_URL for Control API again first.' ;;
+    esac
+    say 'Nothing was changed.'
+    refuse "$problem"
+  fi
+  if [ "$connection" = disconnected ]; then
+    say 'This installation has no connection to the Registry. Nothing was changed.'
+    pretty='{"status": "NOT_CONNECTED"}'
+    return
+  fi
+
+  word="${organization:-disconnect}"
+  say "This installation is connected to the Registry, as the organization \"$organization\"." \
+    'To disconnect deletes the key and the credentials of this connection, and cannot be undone:' \
+    '- The name of the organization stays taken. To connect again makes a new one with another name.' \
+    '- Nobody can reach the earlier organization from here any more, nor change what it has published.'
+  [ "$connection" = connected ] || say "The connection is not finished: $connection."
+  # Nobody can confirm what was not shown. In a process of its own, as in `say`.
+  if ! (
+    exec >&2 || exit
+    printf 'To disconnect, type %s\n' "$word"
+  ); then
+    refuse not_confirmed
+  fi
+  IFS= read -r typed || true
+  if [ "$typed" != "$word" ]; then
+    say 'Something else was typed. Nothing was changed.'
+    refuse not_confirmed
+  fi
+
+  in_flight=yes
+  body=''
+  if send DELETE "$connection_path" ''; then
+    http_status="${raw: -3}"
+    answer="${raw%????}"
+    refusal="$(code_of "$answer")"
+    # An answer of Control API that it did not do it.
+    if [[ "$http_status" = 4?? ]] && [ "$refusal" != unexpected_answer ]; then
+      in_flight=''
+      say 'Nothing was changed.'
+      refuse "$refusal" "$http_status"
+    fi
+  fi
+  # Whatever the answer was, only a look says that it is gone. Another pod of Control API
+  # can remember the connection for 15 seconds.
+  for pause in 2 5 10 last; do
+    if read_connection && [ "$connection" = disconnected ]; then
+      in_flight=''
+      say 'This installation is disconnected from the Registry.'
+      pretty="$(jq -n --arg organization "$word" '{status: "DISCONNECTED", organization: $organization}')"
+      return
+    fi
+    [ "$pause" = last ] || sleep "$pause"
+  done
+  say "unknown: ${problem:-the connection is still there}"
+  exit 4
+}
+
+if [ "$command" = registry-disconnect ]; then
+  pretty=''
+  disconnect
+  sign_out
+  if ! printf '%s\n' "$pretty" 2>/dev/null; then
+    # bash 3.2 keeps the start of it for whatever is printed next.
+    printf '\n' >/dev/null || true
+    say 'The answer could not be printed.'
+    how_to_repeat
+    exit 4
+  fi
+  exit 0
+fi
+
+# ── One request ─────────────────────────────────────────────────────────────
 
 # After a server error or without an answer nobody knows whether it was done.
 # The same key makes it safe to ask again, and a new one could do it twice.

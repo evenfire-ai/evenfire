@@ -34,9 +34,9 @@ export function validateFixtureReceipt(record, binding) {
     return { hostRef: item.hostRef, hostUid: item.hostUid, budgetId: item.budgetId, connectionKey: item.connectionKey, connectionId: item.connectionId }
   })
   assert(new Set(hosts.map(item => item.budgetId)).size === 2 && typeof value.operatorUsername === 'string' && /^[A-Za-z0-9_.-]{3,64}$/.test(value.operatorUsername), 'FIXTURE_OPERATOR_OR_BUDGET_INVALID')
-  if (value.operatorDesktopUserId !== undefined) assert(uuid(value.operatorDesktopUserId) && value.operatorDesktopUserId !== value.operatorId && value.operatorLink?.status === 'active', 'FIXTURE_DESKTOP_OPERATOR_ID_INVALID')
+  if (value.operatorDesktopUserId !== undefined) assert(uuid(value.operatorDesktopUserId) && (value.operatorDesktopUserId !== value.operatorId || value.operatorLink?.unifiedAccount === true) && value.operatorLink?.status === 'active', 'FIXTURE_DESKTOP_OPERATOR_ID_INVALID')
   return { worktreeId: record.source.worktreeId, clusterFingerprint: record.source.clusterFingerprint, hosts, parentRid: value.gfs.parentRid,
-    parentResourceId: value.gfs.parentResourceId, operatorUser: value.operatorUsername, operatorDesktopUserId: value.operatorDesktopUserId, contextUid: value.context.uid, seedPodUid: record.podUid }
+    parentResourceId: value.gfs.parentResourceId, operatorUser: value.operatorUsername, operatorEmail: value.operatorEmail, operatorDesktopUserId: value.operatorDesktopUserId, contextUid: value.context.uid, seedPodUid: record.podUid }
 }
 export function parseOptions(args, env = process.env) {
   const fields = {}, flags = new Set(['inspect-plan', 'include-legacy-gfs', 'prepare-fixtures'])
@@ -94,17 +94,23 @@ async function command(binary, args, { env = process.env, timeoutMs = 180000, ma
     child.once('close', (code, signal) => { clearTimeout(timer); if (code !== 0 || timedOut || size > maxBytes) reject(new Error(`COMMAND_FAILED_${binary.toUpperCase()}_${code ?? 'SIGNAL'}`)); else resolve(Buffer.concat(chunks).toString()) })
   })
 }
+// The program runs in a pod without this checkout, so what it imports comes with it.
+const ADMIN_LOGIN_IMPORT = /^import .* from '\.\.\/\.\.\/\.\.\/tests\/e2e\/helpers\/adminLogin\.ts'\n/m
+function withAdminLogin(source) {
+  assert(ADMIN_LOGIN_IMPORT.test(source), 'ADMIN_LOGIN_IMPORT_NOT_FOUND')
+  return fs.readFileSync(path.join(ROOT, 'tests/e2e/helpers/adminLogin.ts'), 'utf8') + source.replace(ADMIN_LOGIN_IMPORT, '')
+}
 export function buildAuthorizeMemorySeederBundle(prepareGfsImages) {
   const source = fs.readFileSync(path.join(ROOT, 'scripts/tests/lib/control-api-authorize-memory-seeder.ts'), 'utf8')
   const action = prepareGfsImages ? `const gfsFixtureAction = ${prepareGfsImages.toString()};\n` : ''
   assert(!prepareGfsImages || typeof prepareGfsImages === 'function', 'GFS_FIXTURE_ACTION_SOURCE_REQUIRED')
-  return stripTypeScriptTypes(source).replace(/^export /gm, '') + '\n' + action + (prepareGfsImages ? 'await runSeedCompanion({prepareGfsImages:gfsFixtureAction})\n' : 'await runSeedCompanion()\n')
+  return stripTypeScriptTypes(withAdminLogin(source)).replace(/^export /gm, '') + '\n' + action + (prepareGfsImages ? 'await runSeedCompanion({prepareGfsImages:gfsFixtureAction})\n' : 'await runSeedCompanion()\n')
 }
 export function buildAuthorizeMemoryCompanionBundle() {
   const dir = path.join(ROOT, 'scripts/tests/lib')
   const inspector = fs.readFileSync(path.join(dir, 'control-api-authorize-memory-inspector.mjs'), 'utf8').replace(/^export /gm, '')
   const source = fs.readFileSync(path.join(dir, 'control-api-authorize-memory-companion.ts'), 'utf8').replace(/^import .* from '\.\/control-api-authorize-memory-inspector\.mjs'\n/m, '')
-  const companion = stripTypeScriptTypes(source).replace(/^export /gm, '')
+  const companion = stripTypeScriptTypes(withAdminLogin(source)).replace(/^export /gm, '')
   return `${inspector}\n${companion}\nawait runCompanion()\n`
 }
 export class Channel {
@@ -267,7 +273,7 @@ export async function run(options, privateSeedOptions, privateFixtureWork) {
     try {
       const resumed = !options.prepareFixtures && readOwnedJson(options.publicArguments['fixtures-receipt']).fixtures
       report.fixtures = await channel.call({ kind: options.prepareFixtures ? 'prepare' : 'resume',
-        options: { runId: options.runId, hostNamespace: options.hostNamespace, operatorUser: options.operatorUser, ...privateMaterial },
+        options: { runId: options.runId, hostNamespace: options.hostNamespace, operatorUser: options.operatorUser, operatorEmail: options.fixtureBinding?.operatorEmail ?? process.env.ADMIN_EMAIL, ...privateMaterial },
         ...(resumed ? { input: { fixtures: resumed } } : {}) })
       if (privateFixtureWork) {
         // Only the actual session's private command interface is passed out.
@@ -355,7 +361,7 @@ export async function run(options, privateSeedOptions, privateFixtureWork) {
       }
       const sample = async () => { const value = await channel.call({ kind: 'sample' }); row.samples.push(value); assert(value.cgroup.peak * 1.25 <= value.cgroup.limit && value.cgroup.events.oom === row.baseline.cgroup.events.oom && value.cgroup.events.oom_kill === row.baseline.cgroup.events.oom_kill, 'MEMORY_MARGIN_OR_OOM_FAILED'); return value }
       try {
-        row.baseline = await channel.call({ kind: 'hello', options: { candidate: options.candidate, inspectorPort: options.inspectorPort, runId: trialId, hostNamespace: options.hostNamespace, fixtureRunId: options.runId, bindings, operatorUser: options.operatorUser, ...privateMaterial, gfsParentRid: options.parentRid } })
+        row.baseline = await channel.call({ kind: 'hello', options: { candidate: options.candidate, inspectorPort: options.inspectorPort, runId: trialId, hostNamespace: options.hostNamespace, fixtureRunId: options.runId, bindings, operatorUser: options.operatorUser, operatorEmail: options.fixtureBinding?.operatorEmail ?? process.env.ADMIN_EMAIL, ...privateMaterial, gfsParentRid: options.parentRid } })
         row.bindings = row.baseline.bindings
         assert(row.baseline.server.applicationProcesses === 1 && row.baseline.server.nodeProcessesIncludingAuxiliary === 2 && row.baseline.cgroup.events.oom === 0 && row.baseline.cgroup.events.oom_kill === 0 && row.baseline.auxiliary.inputHighWaterMark <= 65536, 'CLIENT_RETAINER_BOUND_INVALID')
         row.warmup = await execute(requestFixture('visual-35mib', row.bindings[0], true), row.bindings[0])

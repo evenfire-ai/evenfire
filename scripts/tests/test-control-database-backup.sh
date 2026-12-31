@@ -132,12 +132,14 @@ export SRC POD_NAMESPACE=fixture-namespace POD_CONTAINER=postgres PATH="$BIN:$PA
 # Step 2 of the guide, run as written over a stub cluster in which a claim in
 # deletion goes with its last pod, and its volume with it unless that is Retain.
 GUIDE="$ROOT/docs/deploy/control-database-backup.md"
+# Steps 4, 5 and 7 of the restore send the reader to this page.
+AFTER_GUIDE="$ROOT/docs/deploy/control-database-daily-backup.md"
 guide_block() { # <text only this block contains>
   ruby -e '
     blocks = File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m)
     found = blocks.select { |_, body| body.include?(ARGV[1]) }
     abort("#{found.size} blocks of the guide contain #{ARGV[1]}") unless found.size == 1
-    File.write(ARGV[2], "#{blocks.index(found[0])}\n", mode: "a")
+    File.write(ARGV[2], "#{File.basename(ARGV[0])} #{blocks.index(found[0])}\n", mode: "a")
     puts found[0][1].gsub(/^#{found[0][0]}/, "")
   ' "$GUIDE" "$1" "$TMP/used-blocks"
 }
@@ -145,20 +147,26 @@ KEEP_BLOCK="$(guide_block '"persistentVolumeReclaimPolicy":"Retain"')"
 STOP_BLOCK="$(guide_block '>claim.new')"
 DELETE_BLOCK="$(guide_block 'delete pvc control-postgres-data')"
 RESUME_BLOCK="$(guide_block 'NEW_CLAIM=no')"
-# macOS bash 3.2 reads a paste through a terminal queue of 1024 bytes and loses
-# the rest of a longer block. Copied from the file, a block has its indentation.
-too_long="$(ruby -e '
-  File.binread(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m) do |_, body|
-    puts "#{body.bytesize} bytes: #{body.strip.lines[0, 3].join(" ").tr("\n", " ")}" if body.bytesize >= 1024
+# People paste the blocks one by one, so each has to be complete. macOS bash 3.2 reads a
+# paste through a terminal queue of 1024 bytes and loses the rest of a longer block.
+# Copied from the file, a block has its indentation. An interactive zsh, the default on
+# macOS, takes a # behind a command as a word. An assignment before it is lost, and the
+# block goes on without it.
+unfit="$(ruby -ropen3 -e '
+  shell = ARGV.shift
+  ARGV.each do |file|
+    blocks = File.read(file, encoding: "UTF-8").scan(/^( *)```bash\n(.*?)^\1```$/m)
+    puts "#{file} has no blocks" if blocks.empty?
+    blocks.each do |indent, body|
+      name = "#{File.basename(file)}: #{body.strip.lines.first(2).join.inspect}"
+      puts "#{name} has #{body.bytesize} bytes, and a terminal can cut it off" if body.bytesize >= 1024
+      puts "#{name} has a comment behind a command" if body.lines.any?(/\S[ \t]+#[ \t]/)
+      _, error, status = Open3.capture3(shell, "-n", stdin_data: body.gsub(/^#{indent}/, ""))
+      puts "#{name} is not complete: #{error}" unless status.success?
+    end
   end
-' "$GUIDE")"
-[ -z "$too_long" ] || fail "blocks of the guide that a terminal can cut off: $too_long"
-# An interactive zsh, the default on macOS, takes a # behind a command as a word.
-# An assignment before it is lost, and the block goes on without it.
-commented="$(ruby -e '
-  File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m) { |_, body| puts body.lines.grep(/\S[ \t]+#[ \t]/) }
-' "$GUIDE")"
-[ -z "$commented" ] || fail "comments behind a command in blocks of the guide: $commented"
+' "$BASH" "$GUIDE" "$AFTER_GUIDE")"
+[ -z "$unfit" ] || fail "blocks of the restore guides that cannot be pasted: $unfit"
 
 mkdir "$TMP/cluster-bin"
 cat >"$TMP/cluster-bin/kubectl" <<'STUB'
@@ -394,12 +402,15 @@ bound = lambda: state["claim"] and state["claim"]["status"]["phase"] == "Bound"
 
 
 def running(name):
-    if name == os.environ.get("MODEL_POD_STAYS"):
-        return True
     return state["replicas"].get(name, 0) and (name != "control-postgres" or bound())
 
 
 
+if what == "workflowrecipes.clerum.io" and verb == "get":
+    done("".join("%s\n" % name for name in state["recipes"]))
+if verb == "port-forward":
+    state["after"].append([namespace] + args)
+    done()
 if verb == "exec":
     if not running(args[2].split("/")[1]) or "GUIDE_PG" not in os.environ:
         done(code=1, error="error: unable to upgrade connection: no pod")
@@ -429,10 +440,6 @@ if verb == "get" and what == "pvc":
         done() if "--ignore-not-found" in args else done(code=1, error="Error from server (NotFound)")
     output(state["claim"])
 if "configmap" in args[:2] and args[2] == "control-api-release-floor":
-    if verb == "create":
-        key, value = args[3].split("=", 2)[1:]
-        state["floor"] = {"data": {key: value}}
-        done()
     output(state["floor"]) if state.get("floor") else done()
 if verb == "delete" and CLAIM in line:
     if state["claim"] is None:
@@ -446,6 +453,12 @@ if verb == "delete" and CLAIM in line:
     done()
 if verb == "delete" and what == "pv":
     del volumes[args[2]]
+    done()
+if verb == "create" and json.load(open(args[2]))["kind"] == "ConfigMap":
+    floor = json.load(open(args[2]))
+    if state.get("floor") or floor["metadata"] != {"name": "control-api-release-floor", "namespace": "control-plane"}:
+        done(code=1, error="this is not a new release floor: " + json.dumps(floor))
+    state["floor"] = floor
     done()
 if verb == "create":
     if state["claim"]:
@@ -529,6 +542,7 @@ old = {
 }
 names = "host-context-controller control-api workflow-recipes trace-maintenance-worker gfsc-writer gfsc-reader"
 state = {"volumes": {"pv-old": old}, "claim": claim, "calls": [], "next": 0, "place": None}
+state["recipes"], state["after"] = [], []
 state["replicas"] = dict.fromkeys(names.split() + ["control-postgres"], 1)
 json.dump(state, open(sys.argv[1], "w"))
 PY
@@ -545,7 +559,7 @@ paste() { # <block> [<placeholder>=<value>...]
       . ./shell
       . ./block
       rc=$?
-      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|ROLES_RESTORED|DB_RESTORED|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV)="; declare -f pg || true; } >shell
+      { set | grep -E "^(KCTX|NS|BACKUP|OLD_[A-Z_]*|ROLES_RESTORED|DB_RESTORED|CLAIM_FREE|OWN_PLACE|GO_BACK[A-Z_]*|NEW_GONE|DELETE_PV|REASON|SCHEDULE|SCHEDULE_NS)="; declare -f pg || true; } >shell
       exit $rc'
   ) >"$TMP/out" 2>&1
 }
@@ -592,37 +606,61 @@ shows 'GO_BACK_SIZE: set it first' 'the missing size is not named'
 [ ! -e "$WORK_DIR/control-postgres-old-claim.json" ] || fail 'a claim without a size was written'
 pass 'the way back gives the old volume a claim with the size of the first one'
 
-# The recorded floor is kept next to the backup and created in a new cluster.
+# All keys of the recorded floor are kept next to the backup and created in a new
+# cluster. Without the identity keys control-api would close administration there.
 READ_FLOOR_BLOCK="$(guide_block 'get configmap control-api-release-floor')"
-CREATE_FLOOR_BLOCK="$(guide_block 'create configmap control-api-release-floor')"
+CREATE_FLOOR_BLOCK="$(guide_block 'create -f "$BACKUP/release-floor.json"')"
 new_cluster floor
+echo "BACKUP='$WORK_DIR'" >>"$WORK_DIR/shell"
+! paste "$READ_FLOOR_BLOCK" '<kube-context>=other-context' || fail 'a cluster that does not answer gives no error'
+[ ! -e "$WORK_DIR/release-floor.json" ] || fail 'a floor that could not be read was saved'
 paste "$READ_FLOOR_BLOCK" '<kube-context>=fixture-context' || fail 'a cluster without a floor gives an error'
-[ ! -s "$TMP/out" ] || fail 'a floor is shown although none is recorded'
-paste "$CREATE_FLOOR_BLOCK" '<new-context>=fixture-context' '<recorded value>=control-api:identity-foundation' ||
-  fail 'the floor cannot be created'
+[ ! -s "$TMP/out" ] && [ ! -s "$WORK_DIR/release-floor.json" ] || fail 'a floor is shown although none is recorded'
+set_model 's["floor"] = { "apiVersion" => "v1", "kind" => "ConfigMap",
+  "metadata" => { "name" => "control-api-release-floor", "namespace" => "control-plane", "uid" => "u-1", "resourceVersion" => "7" },
+  "data" => { "requiredCapabilities" => "control-api:identity-foundation", "identityAuthority" => "canonical",
+    "deploymentId" => "fixture-1", "identityReceiptId" => "fixture-receipt" } }'
+recorded="$(model 's["floor"]["data"].sort')"
 paste "$READ_FLOOR_BLOCK" '<kube-context>=fixture-context' || fail 'the floor cannot be read'
-[ "$(cat "$TMP/out")" = control-api:identity-foundation ] || fail 'the floor of the new cluster is another one'
+[ "$(cat "$TMP/out")" = "$(printf '%s\n' deploymentId identityAuthority identityReceiptId requiredCapabilities)" ] ||
+  fail 'not every key of the floor is named'
+set_model 's["floor"] = nil'
+paste "$CREATE_FLOOR_BLOCK" '<new-context>=fixture-context' || fail 'the floor cannot be created'
+[ "$(model 's["floor"]["data"].sort')" = "$recorded" ] || fail 'the floor of the new cluster is another one'
 
-# Step 1 stops the services, and the host-context-controller before the others,
-# which it could start again.
+# The scripts of the checkout have tests of their own. Here each one only writes down how
+# the guide calls it.
+script_stand_ins() {
+  local script
+  mkdir -p "$WORK_DIR/deploy/scripts"
+  for script in run-control-api-db-migration provision-control-api-runtime-roles run-control-api-owner-command; do
+    printf '#!/bin/sh\necho "%s $CONTEXT $ALLOWED_CONTEXTS $*" >>scripts.log\nexit ${SCRIPT_FAILS:-0}\n' "$script" \
+      >"$WORK_DIR/deploy/scripts/$script.sh"
+    chmod 755 "$WORK_DIR/deploy/scripts/$script.sh"
+  done
+}
+scripts_ran() { # <what> <line>...: exactly these calls, and forgets them
+  local what="$1"
+  shift
+  [ "$(cat "$WORK_DIR/scripts.log" 2>/dev/null)" = "$(printf '%s\n' "$@")" ] ||
+    fail "$what calls the scripts in another way: $(cat "$WORK_DIR/scripts.log" 2>/dev/null)"
+  rm -f "$WORK_DIR/scripts.log"
+}
+
+# Step 1 stops the services with the script.
 TARGET_BLOCK="$(guide_block "export KCTX='<kube-context>'")"
-COUNTS_BLOCK="$(guide_block 'get deployment gfsc-writer gfsc-reader')"
-STOP_SERVICES_BLOCK="$(guide_block 'deployment/control-api deployment/workflow-recipes deployment/trace-maintenance-worker')"
-STOP_GFS_BLOCK="$(guide_block 'deployment/gfsc-writer deployment/gfsc-reader')"
+STOP_SERVICES_BLOCK="$(guide_block '--command stop')"
 OVERLAY_BLOCK="$(guide_block "apply -k '<your-overlay>'")"
 new_cluster walk
+script_stand_ins
 : >"$WORK_DIR/shell"
 ! paste "$STOP_SERVICES_BLOCK" || fail 'the services were stopped without a target'
 shows 'KCTX: set it as in step 1' 'a new terminal is not told to set the target'
-[ "$(model 's["calls"].size')" = 0 ] || fail 'a block without a target reached the cluster'
+[ ! -e "$WORK_DIR/scripts.log" ] || fail 'a block without a target reached the cluster'
 paste "$TARGET_BLOCK" '<kube-context>=fixture-context' "<backup directory>=$TMP/good" || fail 'the target cannot be set'
-paste "$COUNTS_BLOCK" && shows '^workflow-recipes 1' 'the replica counts are not shown'
-MODEL_POD_STAYS=host-context-controller paste "$STOP_SERVICES_BLOCK" || true # the line below judges it
-shows '^STOP' 'a host-context-controller that stays is not reported'
-[ "$(model 's["replicas"]["control-api"]')" = 1 ] || fail 'control-api was stopped while the host-context-controller runs'
-paste "$STOP_SERVICES_BLOCK" && shows '^OK: the services are at 0' 'the services are not stopped'
-paste "$STOP_GFS_BLOCK" || fail 'the GFS controllers cannot be stopped'
-[ "$(model 's["replicas"].select { |_, n| n > 0 }.keys')" = control-postgres ] || fail 'step 1 leaves a service running'
+paste "$STOP_SERVICES_BLOCK" || fail 'the services cannot be stopped'
+scripts_ran 'step 1' 'run-control-api-owner-command   --context fixture-context --command stop'
+set_model 's["replicas"].each_key { |n| s["replicas"][n] = 0 unless n == "control-postgres" }'
 
 # The claim is gone before step 2 could save it.
 set_model 's["claim"] = nil; s["volumes"]["pv-old"]["status"]["phase"] = "Released"
@@ -630,7 +668,7 @@ set_model 's["claim"] = nil; s["volumes"]["pv-old"]["status"]["phase"] = "Releas
 paste "$OVERLAY_BLOCK" '<your-overlay>=overlay' && shows 'successfully rolled out' 'Postgres does not run from the overlay'
 [ "$(model 's["volumes"].keys.join(" ")')" = 'pv-old pv-new-1' ] || fail 'the overlay did not give Postgres a new volume'
 [ "$(model 's["replicas"].select { |_, n| n > 0 }.keys')" = control-postgres ] || fail 'the overlay started a service'
-pass 'step 1 of the restore guide stops the services in order, and a claim that is gone is replaced'
+pass 'step 1 of the restore guide stops the services, and a claim that is gone is replaced'
 
 # The new volume may be the old directory, and a volume is deleted only when it
 # certainly is another one.
@@ -681,36 +719,28 @@ paste "$DELETE_FAILED_BLOCK" && shows "^STOP: nothing deleted: 'Released'" 'a vo
 [ "$(model 's["volumes"].size')" = 2 ] || fail 'a volume that did not fail was deleted'
 pass 'the guide deletes only a released volume that is certainly another one'
 
-# Steps 4 and 5 hand the target to the scripts of the checkout.
+# Steps 4 to 7 hand the target to the scripts of the checkout.
 MIGRATE_BLOCK="$(guide_block "run-control-api-db-migration.sh --overlay '<your-overlay>'")"
-START_API_BLOCK="$(guide_block 'provision-control-api-runtime-roles.sh &&')"
+ROLES_LOGIN_BLOCK="$(guide_block 'provision-control-api-runtime-roles.sh')"
+START_BLOCK="$(guide_block $'--command start\n')"
+CONTROL_UI_BLOCK="$(guide_block 'port-forward')"
+OLD_DATABASE_BLOCK="$(guide_block '--command start --old-database')"
 new_volume scripts
-mkdir -p "$WORK_DIR/deploy/scripts"
-for script in run-control-api-db-migration provision-control-api-runtime-roles; do
-  printf '#!/bin/sh\necho "%s $CONTEXT $ALLOWED_CONTEXTS $*" >>scripts.log\nexit ${SCRIPT_FAILS:-0}\n' "$script" \
-    >"$WORK_DIR/deploy/scripts/$script.sh"
-  chmod 755 "$WORK_DIR/deploy/scripts/$script.sh"
-done
-set_model 's["replicas"]["control-api"] = 0'
+script_stand_ins
 paste "$MIGRATE_BLOCK" '<your-overlay>=overlay' || fail 'step 4 does not run the migration script'
-! SCRIPT_FAILS=1 paste "$START_API_BLOCK" "'<count>'=1" || fail 'a failure of the roles script is hidden'
-[ "$(model 's["replicas"]["control-api"]')" = 0 ] || fail 'control-api was started without the role passwords'
-paste "$START_API_BLOCK" "'<count>'=1" && shows 'successfully rolled out' 'step 5 does not start control-api'
-[ "$(cat "$WORK_DIR/scripts.log")" = 'run-control-api-db-migration fixture-context fixture-context --overlay overlay
-provision-control-api-runtime-roles fixture-context fixture-context 
-provision-control-api-runtime-roles fixture-context fixture-context ' ] ||
-  fail "steps 4 and 5 call the scripts with another target: $(cat "$WORK_DIR/scripts.log")"
-# Step 7 starts the host-context-controller last, because it can start the others.
-START_REST_BLOCK="$(guide_block "scale --replicas='<count>' deployment/workflow-recipes")"
-set_model '%w[workflow-recipes trace-maintenance-worker host-context-controller].each { |n| s["replicas"][n] = 0 }
-  s["calls"] = []'
-paste "$START_REST_BLOCK" "'<count>'=2" || fail 'step 7 does not start the services'
-[ "$(model 's["calls"].grep(/^scale --replicas=2 /).map { |c| c.split("/").last }.join(" ")')" = \
-  'workflow-recipes trace-maintenance-worker host-context-controller' ] ||
-  fail 'step 7 starts the services in another order'
-[ "$(model 's["replicas"].values_at("workflow-recipes", "trace-maintenance-worker", "host-context-controller").join(" ")')" = '2 2 2' ] ||
-  fail 'step 7 does not give the services their replica counts'
-pass 'steps 4, 5 and 7 of the restore guide run for the target of step 1, and the host-context-controller starts last'
+scripts_ran 'step 4' 'run-control-api-db-migration fixture-context fixture-context --overlay overlay'
+paste "$ROLES_LOGIN_BLOCK" && paste "$START_BLOCK" || fail 'step 5 does not run the scripts'
+scripts_ran 'step 5' 'provision-control-api-runtime-roles fixture-context fixture-context ' \
+  'run-control-api-owner-command   --context fixture-context --command start'
+! SCRIPT_FAILS=1 paste "$ROLES_LOGIN_BLOCK" || fail 'a failure of the roles script is hidden'
+rm "$WORK_DIR/scripts.log"
+paste "$CONTROL_UI_BLOCK" || fail 'step 7 opens no way to Control UI'
+[ "$(model 's["after"].map { |call| call.join(" ") }')" = \
+  'control-plane port-forward --address 127.0.0.1 service/control-ui 13080:3000' ] ||
+  fail 'step 7 opens another way, or one for other computers too'
+paste "$OLD_DATABASE_BLOCK" || fail 'the way back does not start the services'
+scripts_ran 'the way back' 'run-control-api-owner-command   --context fixture-context --command start --old-database'
+pass 'steps 4 to 7 of the restore guide run for the target of step 1'
 
 # ── the restore guide gives the GFS roles their login back ─────────────────
 # Step 6 with the real provision-gfs-db.sh over a model of the two Secrets, the
@@ -718,7 +748,9 @@ pass 'steps 4, 5 and 7 of the restore guide run for the target of step 1, and th
 PG_FUNCTION="$(guide_block 'pg() {')"
 GFS_NOLOGIN_BLOCK="$(guide_block 'ALTER ROLE gfs_controller NOLOGIN')"
 GFS_PASSWORD_BLOCK="$(guide_block 'LOGIN PASSWORD')"
-GFS_START_BLOCK="$(guide_block 'scale --replicas='\''<count>'\'' deployment/gfsc-writer')"
+# What the script of step 5 has done when it asks for step 6.
+GFS_START='kubectl --context "$KCTX" -n gfs scale --replicas=1 deployment/gfsc-writer &&
+  kubectl --context "$KCTX" -n gfs scale --replicas=1 deployment/gfsc-reader'
 GFS_LOGIN_BLOCK="$(guide_block 'provision-gfs-db.sh stage-writer')"
 
 mkdir "$TMP/gfs-bin"
@@ -882,7 +914,7 @@ PY
 paste_gfs() { # <block>
   (cd "$ROOT" && PATH="$TMP/gfs-bin:$PATH" KCTX=fixture-context NS=control-plane \
     "$BASH" -c "$PG_FUNCTION
-${1//\'<count>\'/1}") >>"$TMP/out" 2>&1
+$1") >>"$TMP/out" 2>&1
 }
 gfs_roles() {
   ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["roles"].to_json' "$GFS_MODEL"
@@ -893,7 +925,7 @@ gfs_states() {
 : >"$TMP/out"
 : >"$GFS_MODEL.slow"
 paste_gfs "$GFS_NOLOGIN_BLOCK" || true # judged by what the next blocks can do
-paste_gfs "$GFS_START_BLOCK" || true
+paste_gfs "$GFS_START" || true
 ! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'a rollout that timed out was reported as success'
 [ "$(gfs_states)" = 'rollout-running ready' ] || fail "the first run left the Secrets in: $(gfs_states)"
 before="$(gfs_roles)"
@@ -950,7 +982,7 @@ for state in rollout-running pending applying -; do
   : >"$TMP/out"
   paste_gfs "$GFS_PASSWORD_BLOCK" || true # the line below judges it
   [ "$(cat "$TMP/out")" = OK ] || fail "Secret $state: the block with the passwords shows something else than OK"
-  paste_gfs "$GFS_START_BLOCK" || fail "Secret $state: the controllers cannot be started"
+  paste_gfs "$GFS_START" || fail "Secret $state: the controllers cannot be started"
   paste_gfs "$GFS_LOGIN_BLOCK" || fail "Secret $state: the script does not go on after the block with the passwords"
   [ "$(gfs_states)" = 'ready ready' ] || fail "Secret $state: the script left the Secrets in: $(gfs_states)"
 done
@@ -960,14 +992,14 @@ pass 'a second restore gives the GFS roles their login back from every state of 
 secret_state rollout-running
 behind_the_secrets old
 : >"$TMP/out"
-paste_gfs "$GFS_START_BLOCK" && paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the script does not go on with the old database'
+paste_gfs "$GFS_START" && paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the script does not go on with the old database'
 [ "$(gfs_states)" = 'ready ready' ] || fail "the old database leaves the Secrets in: $(gfs_states)"
 # A Secret that was rotated since then does not fit the old database.
 gfs_model 's["committed"].transform_values! { SecureRandom.hex(24) }'
 behind_the_secrets restored
 secret_state ready
 : >"$TMP/out"
-paste_gfs "$GFS_START_BLOCK"
+paste_gfs "$GFS_START"
 ! paste_gfs "$GFS_LOGIN_BLOCK" || fail 'expected a login that is rejected'
 grep -q 'authentication rejected' "$TMP/out" || fail 'the script does not say what the guide waits for'
 paste_gfs "$GFS_PASSWORD_BLOCK" && paste_gfs "$GFS_LOGIN_BLOCK" || fail 'the way out of a rejected login does not work'
@@ -1239,6 +1271,36 @@ shows '^STOP: the database is NOT restored.*roles restored: no$' 'a new terminal
 untouched 'the database block in a new terminal'
 pass 'step 3 of the restore guide restores a backup, shows no account and never drops a finished restore'
 
+# ── the steps after a restore, on the restored database ────────────────────
+after_block() { GUIDE="$AFTER_GUIDE" guide_block "$1"; }
+REASON_BLOCK="$(after_block "REASON='")"
+REOPEN_BLOCK="$(after_block '--command prepare-reopen')"
+REACTIVATION_BLOCK="$(after_block '--command prepare-reactivation')"
+SCHEDULES_BLOCK="$(after_block 'SELECT recipe_namespace')"
+RECIPES_BLOCK="$(after_block 'get workflowrecipes.clerum.io -A
+')"
+SCHEDULE_NAME_BLOCK="$(after_block "SCHEDULE='<recipe>'")"
+DELETE_SCHEDULE_BLOCK="$(after_block 'DELETE FROM workflow_schedules')"
+
+set_model 's["recipes"] = ["daily-report"]'
+script_stand_ins
+! paste "$REOPEN_BLOCK" || fail 'the command runs without a reason'
+paste "$REASON_BLOCK" '<reason, 1 to 500 characters>=a fixture reason'
+paste "$REOPEN_BLOCK" && paste "$REACTIVATION_BLOCK" || fail 'the commands for a restored database cannot be run'
+scripts_ran 'the page about a restore' \
+  'run-control-api-owner-command   --context fixture-context --command prepare-reopen --reason a fixture reason --list' \
+  'run-control-api-owner-command   --context fixture-context --command prepare-reactivation'
+
+target_sql "CREATE TABLE workflow_schedules (recipe_namespace text, recipe_name text);
+  INSERT INTO workflow_schedules VALUES ('fixture-recipes', 'daily-report'), ('fixture-recipes', 'deleted-report')" >/dev/null
+paste "$SCHEDULES_BLOCK" && shows 'fixture-recipes *| *daily-report' 'the schedules are not listed' &&
+  shows 'fixture-recipes *| *deleted-report' 'the schedule of a deleted recipe is not listed'
+paste "$RECIPES_BLOCK" && shows '^daily-report$' 'the recipes are not listed'
+paste "$SCHEDULE_NAME_BLOCK" '<namespace>=fixture-recipes' '<recipe>=deleted-report'
+paste "$DELETE_SCHEDULE_BLOCK" && shows '^DELETE 1$' 'the schedule of a deleted recipe is not deleted'
+[ "$(target_sql 'SELECT recipe_name FROM workflow_schedules')" = daily-report ] || fail 'another schedule was deleted'
+pass 'the steps after a restore call the script, and delete only the schedule that is named'
+
 # ── step 6 of the restore guide, on the restored database ──────────────────
 # The server asks for the password over TCP, as it does for the GFS controllers.
 "$REAL_DOCKER" exec "$TARGET" sh -c \
@@ -1359,13 +1421,15 @@ tenant_block="${tenant_block//<slug>/fixture}"
 
 # Every block has a test above, so a new one needs one too.
 unused="$(ruby -e '
-  used = File.readlines(ARGV[1]).map(&:to_i)
-  File.read(ARGV[0]).scan(/^( *)```bash\n(.*?)^\1```$/m).each_with_index do |(_, body), index|
-    puts body.strip.lines.first(2).join unless used.include?(index)
+  used = File.readlines(ARGV.shift, chomp: true)
+  ARGV.each do |file|
+    File.read(file).scan(/^( *)```bash\n(.*?)^\1```$/m).each_with_index do |(_, body), index|
+      puts body.strip.lines.first(2).join unless used.include?("#{File.basename(file)} #{index}")
+    end
   end
-' "$GUIDE" "$TMP/used-blocks")"
-[ -z "$unused" ] || fail "no test runs these blocks of the guide: $unused"
-pass 'every block of the guide is run by a test'
+' "$TMP/used-blocks" "$GUIDE" "$AFTER_GUIDE")"
+[ -z "$unused" ] || fail "no test runs these blocks of the restore guides: $unused"
+pass 'every block of the restore guides is run by a test'
 
 # ── one moment for the facts and the dump ──────────────────────────────────
 # A writer commits after the snapshot was exported and before the facts are read:

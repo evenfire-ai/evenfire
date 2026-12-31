@@ -1506,10 +1506,10 @@ test-e2e-sharedfilesystem-rwo: ## Run SharedFileSystem RWO default + truthful st
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-sharedfilesystem-rwo.sh
 
 .PHONY: test-e2e-registry-decoupling
-test-e2e-registry-decoupling: ## Run registry-decoupling E2E suite (minikube: needs control-api + registry PFs; GKE: set REGISTRY_API)
+test-e2e-registry-decoupling: ## Run registry-decoupling E2E suite (minikube: needs control-api + registry PFs; GKE: set REGISTRY_API and E2E_ALLOW_REMOTE=1)
 	@echo "Running registry-decoupling E2E suite..."
 	@echo "Prereqs: minikube → make minikube-setup + PFs on :8090 (control-api) + :8085 (registry-api)"
-	@echo "         GKE     → control-api PF + REGISTRY_API=https://example.com"
+	@echo "         GKE     → control-api PF + REGISTRY_API=https://example.com E2E_ALLOW_REMOTE=1"
 	KUBECONTEXT=$(E2E_KUBECONTEXT) bash scripts/e2e/e2e-registry-decoupling.sh
 
 .PHONY: test-e2e-workflow-backend-compat

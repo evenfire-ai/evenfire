@@ -3,8 +3,9 @@
 # POST /admin/teams creates the team only, so the helper must make the user a member in
 # a second call, as scripts/e2e/seed-e2e-data.sh does.
 #
-# Hermetic: the helper and its two pure dependencies are extracted from the script, and
-# http_request is a stub that records each call and answers from a queue.
+# Hermetic: the helper and its two dependencies are extracted from the script, and
+# http_request is a stub that records each call and answers from a queue. Before the
+# method it records which curl sends the call: the one with the administrator's session.
 set -u
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,7 +24,7 @@ trap 'rm -rf "$WORK"' EXIT
 extract_function() {
   awk -v start="^$1\\\\(\\\\) \\\\{" '$0 ~ start { on = 1 } on { print } on && /^}/ { exit }' "$SCRIPT"
 }
-for fn in admin_create_team_for_user json_field authz_header; do
+for fn in admin_create_team_for_user json_field admin_request; do
   extract_function "$fn" >>"$WORK/functions.sh"
   if grep -q "^${fn}() {" "$WORK/functions.sh"; then
     pass "extracted ${fn}"
@@ -40,7 +41,7 @@ run_helper() {
   (
     fail() { echo "HELPER_FAIL: $*" >&2; exit 1; }
     http_request() {
-      printf '%s %s %s\n' "$1" "$2" "$3" >>"$log"
+      printf '%s %s %s %s%s\n' "${HTTP_CURL:-curl}" "$1" "$2" "$3" "${4:+ $4}" >>"$log"
       local n reply
       n="$(wc -l <"$log" | tr -d ' ')"
       reply="$(sed -n "${n}p" "$queue")"
@@ -50,7 +51,6 @@ run_helper() {
       HTTP_BODY="${reply#* }"
     }
     export CONTROL_URL="http://capi.test"
-    export ADMIN_TOKEN="admin-token"
     # shellcheck source=/dev/null
     . "$WORK/functions.sh"
     admin_create_team_for_user "e2e team" "$USER_ID"
@@ -64,8 +64,8 @@ status=$?
 [ "$output" = "$TEAM_ID" ] && pass "prints only the team id" || check_fail "printed '$output'"
 first_call="$(sed -n 1p "$WORK/calls.log")"
 second_call="$(sed -n 2p "$WORK/calls.log")"
-expected_first="POST http://capi.test/api/v1/admin/teams {\"name\":\"e2e team\"}"
-expected_second="POST http://capi.test/api/v1/admin/teams/${TEAM_ID}/members {\"userId\":\"${USER_ID}\",\"role\":\"admin\"}"
+expected_first="admin_session_curl POST http://capi.test/api/v1/admin/teams {\"name\":\"e2e team\"}"
+expected_second="admin_session_curl POST http://capi.test/api/v1/admin/teams/${TEAM_ID}/members {\"userId\":\"${USER_ID}\",\"role\":\"admin\"}"
 [ "$first_call" = "$expected_first" ] && pass "creates the team with its name only" || check_fail "first call: $first_call"
 [ "$second_call" = "$expected_second" ] && pass "adds the user as an admin member" || check_fail "second call: $second_call"
 [ "$(wc -l <"$WORK/calls.log" | tr -d ' ')" = "2" ] && pass "makes exactly two calls" || check_fail "calls: $(cat "$WORK/calls.log")"

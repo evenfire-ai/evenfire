@@ -71,7 +71,9 @@
 #   log, notices  the channel-reader lines and the fake provider lines added by the
 #                 messages sent so far
 #   operations    the admin operations done, in order, without their secrets
-# A test may set `admissionOutcome`
+# `identityMode` (default "legacy") is the kind of accounts control-api names; with
+# "canonical" the login takes the address admin@evenfire.local instead of the
+# username. A test may set `admissionOutcome`
 # ({"<number>": "admitted|refused|read-failed|none"}) to give
 # a message another answer than the one its state asks for, `admissionNotice`
 # ({"<number>": true|false}) to do the same for its notice, and
@@ -120,6 +122,15 @@ my $image = $ENV{SLACK_LANE_STUB_IMAGE} // fatal('SLACK_LANE_STUB_IMAGE is not s
 fatal("SLACK_LANE_STUB_MODE must be A, B or C, not '$mode'")
   unless $mode eq 'A' || $mode eq 'B' || $mode eq 'C';
 
+# The sign-in of scripts/lib/admin-login.sh passes its program as an argument. The
+# call log has one line per call, so the program is written as `<program>` there,
+# after a look that the password is not in it.
+for (@ARGV) {
+  next unless /\n/;
+  fatal('the admin password is in a kubectl argument')
+    if ($ENV{ADMIN_PASSWORD} // '') ne '' && index($_, $ENV{ADMIN_PASSWORD}) >= 0;
+  $_ = '<program>';
+}
 my @argv = @ARGV;
 if (@argv >= 2 && $argv[0] eq '--context') {
   splice @argv, 0, 2;
@@ -270,7 +281,8 @@ if ($line eq 'create -f -') {
   $stdin = <STDIN> // '';
 }
 my $control_api_exec = '-n control-plane exec deployment/control-api -i -c control-api -- node -';
-if ($line eq $control_api_exec) {
+my $sign_in_exec = "${control_api_exec}e <program>";
+if ($line eq $control_api_exec || $line eq $sign_in_exec) {
   local $/;
   $stdin = <STDIN> // '';
 }
@@ -357,6 +369,27 @@ sub resource_of {
   fatal("no resource name for kind '$kind'");
 }
 
+# What control-api answers to one request of the sign-in, as the program of
+# scripts/lib/admin-login.sh prints it: status, session, new line, body.
+sub sign_in_answer {
+  my ($state, $asked) = @_;
+  my $admission = $state->{admission} //= {};
+  my $json = JSON::PP->new->canonical;
+  my $accounts = $state->{identityMode} // 'legacy';
+  my ($path) = $asked->{url} =~ m{^http://localhost:\d+/api/v1/admin/auth/(\w+)$}
+    or fatal("unknown address of the sign-in '$asked->{url}'");
+  return qq(200 \n{"identityMode":"$accounts","setup":"done"}) if "$asked->{method} $path" eq 'GET capabilities';
+  fatal("unknown request of the sign-in '$asked->{method} $path'") unless "$asked->{method} $path" eq 'POST login';
+  my %expected = (
+    ($accounts eq 'legacy' ? (username => 'admin') : (email => 'admin@evenfire.local')),
+    password => $ENV{ADMIN_PASSWORD} // '',
+  );
+  return qq(401 \n{"error":"Unauthorized"})
+    unless $json->encode($json->decode($asked->{body})) eq $json->encode(\%expected);
+  push @{ $admission->{operations} }, 'login';
+  return qq(200 fixture-admin-session\n{"me":{}});
+}
+
 # What the program of admin-operations.cjs prints in the control-api pod for one
 # operation, from the state: (stdout, message of a failure).
 sub admin_answer {
@@ -364,12 +397,6 @@ sub admin_answer {
   my $admission = $state->{admission} //= {};
   my ($operation, $input) = @$call{qw(operation input)};
   my $session = 'fixture-admin-session';
-  if ($operation eq 'login') {
-    return ('', 'POST /api/v1/admin/auth/login: HTTP 401 Unauthorized')
-      unless $input->{username} eq 'admin' && $input->{password} eq ($ENV{ADMIN_PASSWORD} // '');
-    push @{ $admission->{operations} }, 'login';
-    return ("$session\n", '');
-  }
   return ('', "$operation: HTTP 401 Unauthorized") unless ($call->{session} // '') eq $session;
   my $json = JSON::PP->new->canonical;
   if ($operation eq 'set-access' && $input->{channel} eq 'lane-slack-a') {
@@ -622,6 +649,8 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   $db->{laneIdentities} = 0;
   $db->{laneUnmatched} = 0;
   $state->{db} = $db;
+} elsif ($mode eq 'C' && $line eq $sign_in_exec) {
+  $out = sign_in_answer($state, JSON::PP->new->decode($stdin));
 } elsif ($mode eq 'C' && $line eq $control_api_exec) {
   # `kubectl exec -i` runs `node -` with the lane's stdin as its program; only the
   # first line of that program differs between calls. When the remote command ends

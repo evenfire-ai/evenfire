@@ -8,12 +8,14 @@ import http from 'node:http'
 import { createRequire } from 'node:module'
 import { randomBytes, createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { ADMIN_SESSION_COOKIE, adminLogin, adminSetup, readAdminCapabilities, type AdminRequest } from '../../../tests/e2e/helpers/adminLogin.ts'
 
-type SeedOptions = { runId: string; hostNamespace: string; operatorUser: string; operatorPassword?: string; cookie?: string }
+type SeedOptions = { runId: string; hostNamespace: string; operatorUser: string; operatorEmail?: string; operatorPassword?: string; cookie?: string }
 const seedAssert = (condition: unknown, code: string) => { if (!condition) throw new Error(code) }
-export function validateDesktopOperatorLink(controlAdminId: string, link: any) {
+/** With unified accounts the administrator is the Desktop user, so both ids are the same. */
+export function validateDesktopOperatorLink(controlAdminId: string, link: any, unified = false) {
   const uuid = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
-  seedAssert(uuid(controlAdminId) && link?.controlAdminId === controlAdminId && uuid(link.desktopUserId) && link.desktopUserId !== controlAdminId && link.gfsOperatorLinkStatus === 'active', 'SEED_DESKTOP_OPERATOR_LINK_UNPROVED')
+  seedAssert(uuid(controlAdminId) && (unified ? link?.canonicalAdminUserId : link?.controlAdminId) === controlAdminId && uuid(link.desktopUserId) && (link.desktopUserId === controlAdminId) === unified && link.gfsOperatorLinkStatus === 'active', 'SEED_DESKTOP_OPERATOR_LINK_UNPROVED')
   return { desktopUserId: link.desktopUserId, gfsOperatorLinkStatus: link.gfsOperatorLinkStatus, generation: link.generation, rowVersion: link.rowVersion }
 }
 /** Credentials remain private fields in the in-pod process. The public request
@@ -21,17 +23,18 @@ export function validateDesktopOperatorLink(controlAdminId: string, link: any) {
  */
 export class PrivateCookieSession {
   #port: number; #db: any; #bootstrap: string; #runId: string; #operator: string
-  #password?: string; #cookie?: string
+  #email: string; #password?: string; #cookie?: string
   constructor(config: any, db: any, options: SeedOptions) {
     this.#port = config.port; this.#db = db; this.#bootstrap = config.adminBootstrapUsername
     this.#runId = options.runId; this.#operator = options.operatorUser
+    this.#email = options.operatorEmail ?? ''
     this.#password = options.operatorPassword; this.#cookie = options.cookie
   }
   async #raw(method: string, route: string, body?: unknown, binary = false, anonymous = false): Promise<any> {
     seedAssert(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && (route.startsWith('/api/v1/admin/') || route.startsWith('/api/v1/gfs/')), 'SEED_REQUEST_OUTSIDE_API_BOUNDARY')
     return new Promise((resolve, reject) => {
       const req = http.request({ hostname: '127.0.0.1', port: this.#port, method, path: route,
-        headers: { 'content-type': 'application/json', ...(!anonymous && this.#cookie ? { cookie: `control_ui_admin_session=${this.#cookie}` } : {}) } }, res => {
+        headers: { 'content-type': 'application/json', ...(!anonymous && this.#cookie ? { cookie: `${ADMIN_SESSION_COOKIE}=${this.#cookie}` } : {}) } }, res => {
         const chunks: Buffer[] = []; let bytes = 0
         res.on('data', chunk => { bytes += chunk.length; if (bytes > (binary ? 8 * 1024 * 1024 : 65536)) req.destroy(new Error('SEED_RESPONSE_BOUND')); else chunks.push(chunk) })
         res.on('end', () => { try { const data = Buffer.concat(chunks); resolve({ status: res.statusCode, headers: res.headers, ...(binary ? { bytes: data } : { json: bytes ? JSON.parse(data.toString()) : null }) }) } catch { reject(new Error('SEED_RESPONSE_INVALID')) } })
@@ -41,38 +44,49 @@ export class PrivateCookieSession {
       if (body) req.write(JSON.stringify(body)); req.end()
     })
   }
-  #takeSession(response: any) {
-    const value = (response.headers['set-cookie'] ?? []).find((item: string) => item.startsWith('control_ui_admin_session='))
-    seedAssert(response.status === 200 && value, 'SEED_LOGIN_OR_SETUP_REFUSED')
-    this.#cookie = value.split(';')[0].slice('control_ui_admin_session'.length + 1)
+  /** The username is a label with unified accounts, where the address signs in. */
+  #account(email: string) {
+    return { baseUrl: `http://127.0.0.1:${this.#port}`, username: this.#operator, email, password: this.#password ?? '',
+      send: async ({ method, url, body }: AdminRequest) => {
+        const answer = await this.#raw(method, new URL(url).pathname, body === undefined ? undefined : JSON.parse(body), false, true)
+        return { status: answer.status, setCookies: answer.headers['set-cookie'] ?? [], body: JSON.stringify(answer.json) }
+      } }
   }
   async authenticate() {
     let setupPerformed = false
+    // Only codes of this file may leave the process, so what a refusal says stays here.
+    const refused = () => { throw new Error('SEED_LOGIN_OR_SETUP_REFUSED') }
+    const { mode, setup } = await readAdminCapabilities(this.#account(this.#email)).catch(refused)
+    const unified = mode === 'canonical'
     if (!this.#cookie) {
       seedAssert(typeof this.#password === 'string' && this.#password.length >= 8, 'SEED_PRIVATE_OPERATOR_MATERIAL_REQUIRED')
       const bootstrap = await this.#db.pool.query(`SELECT id::text, username, status, last_login_at FROM control_admin_users WHERE username = $1`, [this.#bootstrap])
       const active = await this.#db.pool.query("SELECT COUNT(*)::int AS count FROM control_admin_users WHERE status = 'active'")
-      const eligible = bootstrap.rows.length === 1 && bootstrap.rows[0].status === 'active' && bootstrap.rows[0].last_login_at === null && active.rows[0].count === 1
+      const eligible = unified ? setup === 'pending' : bootstrap.rows.length === 1 && bootstrap.rows[0].status === 'active' && bootstrap.rows[0].last_login_at === null && active.rows[0].count === 1
       if (eligible) {
         seedAssert(this.#operator === `${this.#runId}-operator`, 'SEED_FIRST_RUN_OPERATOR_MUST_BE_OWNED')
-        const collision = await this.#db.pool.query('SELECT COUNT(*)::int AS count FROM control_admin_users WHERE username = $1 OR lower(email) = lower($2)', [this.#operator, `${this.#runId}@example.invalid`])
+        this.#email = `${this.#runId}@example.invalid`
+        const collision = unified
+          ? await this.#db.pool.query('SELECT COUNT(*)::int AS count FROM users WHERE lower(email) = lower($1)', [this.#email])
+          : await this.#db.pool.query('SELECT COUNT(*)::int AS count FROM control_admin_users WHERE username = $1 OR lower(email) = lower($2)', [this.#operator, this.#email])
         seedAssert(collision.rows[0].count === 0, 'SEED_INITIAL_OPERATOR_IDENTITY_COLLISION')
-        this.#takeSession(await this.#raw('POST', '/api/v1/admin/auth/setup', { username: this.#operator, email: `${this.#runId}@example.invalid`, password: this.#password, seedDesktopPassword: true }, false, true))
+        this.#cookie = (await adminSetup({ ...this.#account(this.#email), name: this.#operator, seedDesktopPassword: true }).catch(refused)).session
         setupPerformed = true
       } else {
-        this.#takeSession(await this.#raw('POST', '/api/v1/admin/auth/login', { username: this.#operator, password: this.#password }, false, true))
+        seedAssert(!unified || this.#email, 'SEED_ADMIN_EMAIL_REQUIRED')
+        this.#cookie = (await adminLogin(this.#account(this.#email)).catch(refused)).session
       }
       this.#password = undefined
     }
     const me = await this.#raw('GET', '/api/v1/admin/auth/me')
-    seedAssert(me.status === 200 && me.json?.me?.username === this.#operator && me.json.me.role === 'admin', 'SEED_OPERATOR_IDENTITY_MISMATCH')
+    seedAssert(me.status === 200 && (unified ? this.#email && me.json?.me?.email?.toLowerCase() === this.#email.toLowerCase() : me.json?.me?.username === this.#operator) && me.json.me.role === 'admin', 'SEED_OPERATOR_IDENTITY_MISMATCH')
     const link = await this.#raw('GET', `/api/v1/admin/control-admins/${me.json.me.id}/gfs-operator-link`)
     seedAssert(link.status === 200, 'SEED_DESKTOP_OPERATOR_LINK_UNAVAILABLE')
-    const identity = await this.#db.pool.query('SELECT email FROM control_admin_users WHERE id = $1', [me.json.me.id])
+    const identity = await this.#db.pool.query(`SELECT email FROM ${unified ? 'users' : 'control_admin_users'} WHERE id = $1`, [me.json.me.id])
     seedAssert(identity.rows.length === 1 && typeof identity.rows[0].email === 'string' &&
       /^[^\s@]+@[^\s@]+$/.test(identity.rows[0].email), 'SEED_OPERATOR_EMAIL_UNPROVED')
-    return { id: me.json.me.id, username: me.json.me.username, email: identity.rows[0].email,
-      setupPerformed, ...validateDesktopOperatorLink(me.json.me.id, link.json) }
+    return { id: me.json.me.id, username: this.#operator, email: identity.rows[0].email,
+      setupPerformed, ...validateDesktopOperatorLink(me.json.me.id, link.json, unified) }
   }
   async request(input: { method: string; path: string; body?: unknown; binary?: boolean }) {
     const value = await this.#raw(input.method, input.path, input.body, input.binary === true)
@@ -397,7 +411,7 @@ export async function runSeedCompanion(actions: { prepareGfsImages?: (input: any
     phase = 'complete'
     return { fixtureCredentialState: 'opaque-qa-not-real-G8', upstreamDispatch: 'NOT_RUN', operatorUsername: operator.username, operatorEmail: operator.email,
       operatorId: operator.id, operatorDesktopUserId: operator.desktopUserId,
-      operatorLink: { status: operator.gfsOperatorLinkStatus, generation: operator.generation, rowVersion: operator.rowVersion }, setupPerformed: operator.setupPerformed,
+      operatorLink: { status: operator.gfsOperatorLinkStatus, generation: operator.generation, rowVersion: operator.rowVersion, unifiedAccount: operator.desktopUserId === operator.id }, setupPerformed: operator.setupPerformed,
       context: { name: 'context1', namespace: context.body.metadata.namespace, uid: context.body.metadata.uid, resourceVersion: context.body.metadata.resourceVersion, mcpServers: [] }, bindings,
       gfs: { drive: 'main', rootRid: root.body.rid, rootResourceId: root.body.resourceId, parentRid: directory.body.data.rid, parentResourceId: directory.body.data.resourceId, name: options.runId, createStatus: 201, durableReadStatus: 200 },
       budgetCache: { definitionsTtlMs: 5000, strategy: 'benchmark-requires-new-actual-api-pod-before-first-authorize', resetHelperCalled: false },

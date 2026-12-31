@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { once } from 'node:events'
 import { connectInspector, parseCgroup } from './control-api-authorize-memory-inspector.mjs'
+import { ADMIN_SESSION_COOKIE, adminLogin, readAdminCapabilities, type AdminRequest } from '../../../tests/e2e/helpers/adminLogin.ts'
 
 type CleanupRow = { id: string; invocation_id: string; host_ref: string; request_hash: string; connection_id: string; status: string; ticket_status: string; ticket_expired: boolean; reservation_id: string | null; reservation_host_ref: string | null; budget_id: string | null }
 type ConfirmedAttempt = { invocationId: string; hostRef: string; requestHash: string }
@@ -40,7 +41,7 @@ export async function runCompanion(): Promise<void> {
   const emit = (value: unknown) => output(JSON.stringify(value) + '\n')
   const sockets = new Map<string, any>(), created = new Map<string, any>(), confirmed = new Map<string, ConfirmedAttempt>()
   let releasedReservationRows = 0
-  const cookieName = 'control_ui_admin_session'
+  const cookieName = ADMIN_SESSION_COOKIE
   const knownErrors = new Set(['authorize_capacity_exceeded', 'payload_too_large', 'invalid_request', 'request_timeout', 'authorize_timeout', 'unauthorized', 'Unauthorized', 'disabled', 'insufficient_scope', 'no_grant', 'model_not_allowed', 'unassigned_connection', 'connection_unavailable', 'budget_denied', 'host_binding_mismatch', 'provider_unavailable', 'stale_generation', 'idempotency_conflict'])
   let options: any, inspector: any, prod: any, lockClient: any
   const require = createRequire(path.join(process.cwd(), 'package.json'))
@@ -121,15 +122,21 @@ export async function runCompanion(): Promise<void> {
       if (owner.pid !== server.pid || owner.inFlight !== 0) throw new Error('pressure baseline is not quiescent')
       return { pressureOnly: true, bindings: options.bindings.map((binding: any) => ({ hostRef: binding.hostRef, hostUid: binding.hostUid })), policy: prod.policy, serverPid: server.pid, owner, compiledPolicySha256: hash(fs.readFileSync('./dist/middleware/llmProviderAttemptAdmissionLimits.js')) }
     }
+    const account = { baseUrl: `http://127.0.0.1:${prod.config.port}`, username: options.operatorUser, email: options.operatorEmail ?? '',
+      send: async ({ method, url, body }: AdminRequest) => {
+        const answer = await ordinary(method, new URL(url).pathname, body === undefined ? undefined : JSON.parse(body), '')
+        return { status: answer.status, setCookies: answer.headers['set-cookie'] ?? [], body: JSON.stringify(answer.body) }
+      } }
+    const { mode } = await readAdminCapabilities(account)
     if (!options.cookie) {
       if (!options.operatorPassword || !options.operatorUser) throw new Error('operator material unavailable')
-      const login = await ordinary('POST', '/api/v1/admin/auth/login', { username: options.operatorUser, password: options.operatorPassword }, '')
-      const raw = (login.headers['set-cookie'] ?? []).find((value: string) => value.startsWith(`${cookieName}=`))
-      if (login.status !== 200 || !raw) throw new Error('operator login refused')
-      options.cookie = raw.split(';')[0].slice(cookieName.length + 1); options.operatorPassword = undefined
+      options.cookie = (await adminLogin({ ...account, password: options.operatorPassword })).session; options.operatorPassword = undefined
     }
     const me = await ordinary('GET', '/api/v1/admin/auth/me')
-    if (me.status !== 200 || me.body?.me?.username !== options.operatorUser) throw new Error('operator identity mismatch')
+    const isOperator = mode === 'canonical'
+      ? Boolean(options.operatorEmail) && me.body?.me?.email?.toLowerCase() === options.operatorEmail.toLowerCase()
+      : me.body?.me?.username === options.operatorUser
+    if (me.status !== 200 || !isOperator) throw new Error('operator identity mismatch')
     const parent = await ordinary('GET', `/api/v1/gfs/proxy/v1/resources/${options.gfsParentRid}`)
     if (parent.status !== 200 || parent.body?.ok !== true || parent.body.data.kind !== 'directory' || !parent.body.data.name.includes(options.fixtureRunId)) throw new Error('GFS parent ownership unproved')
     options.gfsParentResourceId = parent.body.data.resourceId

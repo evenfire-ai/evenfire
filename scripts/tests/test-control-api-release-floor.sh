@@ -132,6 +132,8 @@ case "$args" in
     body="$(cat)"
     if [[ "$body" == *'"kind":"ConfigMap"'* ]]; then
       [ ! -e "$S/floor-write-error" ] || { echo 'Error from server (Forbidden): cannot create configmaps' >&2; exit 1; }
+      [ ! -e "$S/other-writer.json" ] || mv "$S/other-writer.json" "$S/floor.json"
+      [ ! -e "$S/floor.json" ] || { echo 'Error from server (AlreadyExists): configmaps already exists' >&2; exit 1; }
       printf '%s' "$body" >"$S/floor.json"
       printf 'floor-written create\n' >>"$S/calls.log"
     else
@@ -142,7 +144,12 @@ case "$args" in
     ;;
   'replace -f -'*)
     [ ! -e "$S/floor-write-error" ] || { echo 'Error from server (Conflict): the object has been modified' >&2; exit 1; }
-    cat >"$S/floor.json"
+    [ ! -e "$S/other-writer.json" ] || mv "$S/other-writer.json" "$S/floor.json"
+    cat >"$S/replacement.json"
+    version='print JSON.parse(File.read(ARGV[0])).dig("metadata", "resourceVersion").to_s'
+    [ "$(ruby -rjson -e "$version" "$S/replacement.json")" = "$(ruby -rjson -e "$version" "$S/floor.json")" ] \
+      || { echo 'Error from server (Conflict): the object has been modified' >&2; exit 1; }
+    mv "$S/replacement.json" "$S/floor.json"
     printf 'floor-written replace\n' >>"$S/calls.log"
     ;;
   'wait --for=condition=complete '*)
@@ -527,6 +534,427 @@ guard_new
 expect floor_missing 0 "a plain check when the floor cannot be written"
 pass "a_floor_that_cannot_be_written_has_its_own_code"
 
+# ---- recording given entries ----
+
+# A release whose three images and tooling have both capabilities.
+CANONICAL_TOOLING="$TMP/canonical-tooling"
+mkdir -p "$CANONICAL_TOOLING"
+printf '{"capabilities": ["identity-foundation", "identity-canonical"]}\n' \
+  >"$CANONICAL_TOOLING/control-api-release-capabilities.json"
+THREE_ENTRIES=(--record-entry control-api:identity-canonical
+  --record-entry gfs-controller:identity-canonical --record-entry workflow-recipes:identity-canonical)
+THREE_ENTRIES_VALUE=control-api:identity-canonical,gfs-controller:identity-canonical,workflow-recipes:identity-canonical
+publish_canonical() {
+  publish registry example/control-api:canonical identity-foundation,identity-canonical
+  publish registry example/gfs-controller:canonical identity-canonical
+  publish registry example/workflow-recipes:canonical identity-canonical
+}
+guard_canonical() {
+  guard "$CANONICAL_TOOLING" --image control-api=example/control-api:canonical \
+    --image gfs-controller=example/gfs-controller:canonical \
+    --image workflow-recipes=example/workflow-recipes:canonical "$@"
+}
+# floor_data_is <JSON object>: the whole data of the ConfigMap, nothing more.
+floor_data_is() {
+  ruby -rjson -e 'exit(JSON.parse(File.read(ARGV[0]))["data"] == JSON.parse(ARGV[1]))' \
+    "$STATE/floor.json" "$1" || fail "$2: the floor holds $(cat "$STATE/floor.json")"
+}
+
+for db in not_deployed empty absent; do
+  reset_state; database "$db"; publish_canonical
+  guard_canonical "${THREE_ENTRIES[@]}"
+  expect floor_recorded 0 "given entries, no floor, database=$db"
+  grep -q '^floor-written create' "$STATE/calls.log" || fail "the first write is not a create ($db)"
+  floor_data_is "{\"requiredCapabilities\":\"$THREE_ENTRIES_VALUE\"}" "given entries, database=$db"
+done
+pass "given_entries_are_recorded_into_an_absent_floor"
+
+reset_state; database present; publish_canonical
+printf '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"control-api-release-floor","namespace":"control-plane","resourceVersion":"41","labels":{"keep":"me"}},"data":{"other":"kept","identityReceiptId":"r-1","requiredCapabilities":"control-api:identity-foundation, control-api:identity-canonical"}}\n' \
+  >"$STATE/floor.json"
+guard_canonical "${THREE_ENTRIES[@]}"
+expect floor_recorded 0 "given entries, existing floor"
+grep -q '^floor-written replace' "$STATE/calls.log" || fail "an existing floor was not replaced"
+no_database_read "given entries over a recorded floor"
+floor_data_is '{"other":"kept","identityReceiptId":"r-1","requiredCapabilities":"control-api:identity-foundation,control-api:identity-canonical,gfs-controller:identity-canonical,workflow-recipes:identity-canonical"}' \
+  "given entries, existing floor"
+ruby -rjson -e '
+  metadata = JSON.parse(File.read(ARGV[0]))["metadata"]
+  exit(metadata["resourceVersion"] == "41" && metadata["labels"] == { "keep" => "me" })
+' "$STATE/floor.json" || fail "the metadata of an existing floor was not kept"
+: >"$STATE/calls.log"
+guard_canonical "${THREE_ENTRIES[@]}"
+expect eligible 0 "given entries that are all recorded"
+no_write "a second run with the same entries"
+pass "given_entries_are_merged_into_an_existing_floor"
+
+for existing in none recorded; do
+  reset_state; database absent; publish_canonical
+  [ "$existing" = none ] || write_floor control-api:identity-foundation
+  guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1 --dry-run
+  expect eligible 0 "a dry run ($existing floor)"
+  no_write "a dry run ($existing floor)"
+done
+pass "a_dry_run_checks_and_writes_nothing"
+
+# The database may need the run that this check comes before.
+reset_state; database unreadable; publish_canonical
+guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1 --dry-run
+expect eligible 0 "a dry run, database unreadable"
+no_write "a dry run, database unreadable"
+grep -q 'WARNING: the database could not be read' "$TMP/stderr" || fail "a dry run says nothing of the database"
+guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1
+expect target_unreadable 3 "entries for a database that cannot be read"
+no_write "entries for a database that cannot be read"
+publish registry example/control-api:canonical identity-canonical
+guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1 --dry-run
+expect release_below_floor 3 "a dry run, database unreadable, release without its schema"
+pass "a_dry_run_does_not_need_the_database"
+
+# lacks <description> <reason> <guard arguments>: refused, and nothing written.
+lacks() {
+  local name="$1" reason="$2" floor
+  shift 2
+  for floor in none recorded; do
+    reset_state; database absent; publish_canonical
+    publish registry example/gfs-controller:old other
+    [ "$floor" = none ] || write_floor control-api:identity-foundation
+    guard "$@" "${THREE_ENTRIES[@]}"
+    expect "$reason" 3 "$name (floor=$floor)"
+    no_write "$name (floor=$floor)"
+    guard "$@" "${THREE_ENTRIES[@]}" --dry-run
+    expect "$reason" 3 "$name (floor=$floor, dry run)"
+  done
+}
+CONTROL_PIN=(--image control-api=example/control-api:canonical)
+GFS_PIN=(--image gfs-controller=example/gfs-controller:canonical)
+RECIPES_PIN=(--image workflow-recipes=example/workflow-recipes:canonical)
+lacks "one image without a given entry" release_below_floor "$CANONICAL_TOOLING" \
+  "${CONTROL_PIN[@]}" --image gfs-controller=example/gfs-controller:old "${RECIPES_PIN[@]}"
+lacks "tooling without a given entry" release_below_floor "$CAPABLE_TOOLING" \
+  "${CONTROL_PIN[@]}" "${GFS_PIN[@]}" "${RECIPES_PIN[@]}"
+lacks "a given entry without its pin" pin_missing "$CANONICAL_TOOLING" \
+  "${CONTROL_PIN[@]}" "${GFS_PIN[@]}"
+lacks "a given entry with an unreadable pin" pin_unreadable "$CANONICAL_TOOLING" \
+  "${CONTROL_PIN[@]}" "${GFS_PIN[@]}" --image workflow-recipes=example/workflow-recipes:gone
+reset_state; database absent; publish_canonical; write_floor control-api:runtime-role-login
+guard_canonical "${THREE_ENTRIES[@]}"
+expect release_below_floor 3 "a release that lacks what the floor already requires"
+no_write "a release that lacks what the floor already requires"
+reset_state; database absent; publish_canonical; : >"$STATE/floor-error"
+guard_canonical "${THREE_ENTRIES[@]}"
+expect target_unreadable 3 "given entries, unreadable floor"
+no_write "given entries, unreadable floor"
+pass "a_release_that_lacks_a_given_entry_is_refused_and_nothing_is_written"
+
+# Once the floor names the schema, the database is not asked any more, and until
+# then it is. So a write adds the entry that its schema demands.
+for db in present partial; do
+  reset_state; database "$db"; publish_canonical; write_floor gfs-controller:identity-canonical
+  guard_canonical "${THREE_ENTRIES[@]}"
+  expect floor_recorded 0 "given entries, a schema that the floor does not name ($db)"
+  floor_data_is '{"requiredCapabilities":"gfs-controller:identity-canonical,control-api:identity-foundation,control-api:identity-canonical,workflow-recipes:identity-canonical"}' \
+    "given entries, a schema that the floor does not name ($db)"
+  reset_state; database "$db"; publish_canonical
+  guard_canonical "${THREE_ENTRIES[@]}"
+  expect floor_recorded 0 "given entries over a schema without a floor ($db)"
+  floor_data_is "{\"requiredCapabilities\":\"control-api:identity-foundation,$THREE_ENTRIES_VALUE\"}" \
+    "given entries over a schema without a floor ($db)"
+  reset_state; database "$db"; publish_canonical
+  publish registry example/control-api:canonical identity-canonical
+  guard_canonical "${THREE_ENTRIES[@]}"
+  expect release_below_floor 3 "given entries, image without the schema ($db)"
+  no_write "given entries, image without the schema ($db)"
+done
+reset_state; database unreadable; publish_canonical
+guard_canonical "${THREE_ENTRIES[@]}"
+expect target_unreadable 3 "given entries, no floor, unreadable database"
+no_write "given entries, no floor, unreadable database"
+write_floor gfs-controller:identity-canonical
+guard_canonical "${THREE_ENTRIES[@]}"
+expect target_unreadable 3 "given entries, a floor without the schema, unreadable database"
+no_write "given entries, a floor without the schema, unreadable database"
+pass "given_entries_never_hide_a_schema_that_has_no_floor_yet"
+
+reset_state; database absent; publish_canonical
+guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1
+expect floor_recorded 0 "a deployment id, no floor"
+[ "$(grep -c '^floor-written' "$STATE/calls.log")" = 1 ] || fail "entries and identity are not one write"
+floor_data_is "{\"requiredCapabilities\":\"$THREE_ENTRIES_VALUE\",\"identityAuthority\":\"canonical\",\"deploymentId\":\"d-1\"}" \
+  "a deployment id, no floor"
+: >"$STATE/calls.log"
+guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1
+expect eligible 0 "the same deployment id again"
+no_write "the same deployment id again"
+guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-2
+expect deployment_mismatch 3 "another deployment id"
+no_write "another deployment id"
+floor_data_is "{\"requiredCapabilities\":\"$THREE_ENTRIES_VALUE\",\"identityAuthority\":\"canonical\",\"deploymentId\":\"d-1\"}" \
+  "another deployment id"
+pass "a_deployment_id_is_written_once_and_with_its_entries"
+
+# An authority without what it needs closes the administration of a deployment
+# whose release does not know it.
+publish_new() {
+  publish registry example/control-api:canonical identity-foundation
+  publish registry example/gfs-controller:canonical other
+  publish registry example/workflow-recipes:canonical other
+}
+for existing in none recorded; do
+  reset_state; database present; publish_new
+  [ "$existing" = none ] || write_floor control-api:identity-foundation
+  guard_canonical --record-entry control-api:identity-foundation --record-deployment d-1
+  [ "$RC" = 2 ] || fail "a deployment id without its entries ($existing floor): exit $RC"
+  no_write "a deployment id without its entries ($existing floor)"
+  guard_canonical "${THREE_ENTRIES[@]:0:4}" --record-deployment d-1
+  [ "$RC" = 2 ] && grep -q 'needs the entry workflow-recipes:identity-canonical' "$TMP/stderr" \
+    || fail "a deployment id with two of three entries ($existing floor)"
+  no_write "a deployment id with two of three entries ($existing floor)"
+done
+reset_state; database absent; publish_canonical
+write_floor control-api:identity-canonical,gfs-controller:identity-canonical
+guard_canonical --record-entry workflow-recipes:identity-canonical --record-deployment d-1
+expect floor_recorded 0 "a deployment id, two entries recorded and one given"
+floor_data_is "{\"requiredCapabilities\":\"$THREE_ENTRIES_VALUE\",\"identityAuthority\":\"canonical\",\"deploymentId\":\"d-1\"}" \
+  "a deployment id, two entries recorded and one given"
+pass "a_deployment_id_needs_every_entry_of_its_authority"
+
+# control-api reads such a floor as unreadable. Nobody repairs it by guessing.
+for data in '"identityAuthority":"legacy"' '"identityAuthority":"later","deploymentId":"d-1"' \
+  '"identityAuthority":""' '"deploymentId":"d-1"' '"identityReceiptId":"r-1"' \
+  '"identityAuthority":"canonical","deploymentId":" "'; do
+  reset_state; database absent; publish_canonical
+  printf '{"kind":"ConfigMap","data":{%s}}\n' "$data" >"$STATE/floor.json"
+  cp "$STATE/floor.json" "$TMP/damaged.json"
+  guard_canonical "${THREE_ENTRIES[@]}" --record-deployment d-1
+  expect target_unreadable 3 "a floor with $data"
+  no_write "a floor with $data"
+  cmp -s "$TMP/damaged.json" "$STATE/floor.json" || fail "a floor with $data was changed"
+done
+pass "a_damaged_or_unknown_authority_is_never_overwritten"
+
+# The migration script learns this way, without a request of its own, whether the
+# floor of an ordinary deploy names unified accounts.
+authority_is() { # <expected> <data of the floor, or empty for none>
+  local without
+  reset_state; database absent; publish_canonical
+  [ -z "$2" ] || printf '{"kind":"ConfigMap","data":{%s}}\n' "$2" >"$STATE/floor.json"
+  guard_canonical
+  cp "$STATE/calls.log" "$TMP/calls-without.log"
+  without="$REASON/$RC"
+  : >"$STATE/calls.log"
+  guard_canonical --authority-file "$TMP/authority"
+  [ "$(cat "$TMP/authority")" = "$1" ] || fail "a floor with '$2' says $(cat "$TMP/authority"), expected $1"
+  [ "$REASON/$RC" = "$without" ] || fail "a floor with '$2': $REASON/$RC, without the option $without"
+  cmp -s "$TMP/calls-without.log" "$STATE/calls.log" || fail "a floor with '$2': other requests"
+}
+authority_is none ''
+authority_is none '"requiredCapabilities":"control-api:identity-foundation"'
+authority_is canonical '"identityAuthority":"canonical","deploymentId":"d-1"'
+authority_is canonical '"identityAuthority":"canonical","deploymentId":"d-1","identityReceiptId":"r-1"'
+authority_is damaged '"identityAuthority":"later","deploymentId":"d-1"'
+authority_is damaged '"identityAuthority":"","deploymentId":"d-1"'
+authority_is damaged '"deploymentId":"d-1"'
+pass "the_authority_of_the_floor_is_told_without_another_request"
+
+# ---- the identity keys by themselves ----
+
+# The switch to unified accounts writes them right after its COMMIT, so nothing but
+# the floor may be asked: a registry or a database that does not answer must not keep
+# them away.
+keys() { # <write|remove|remove-receipt|check> [arguments]
+  RC=0
+  REASON="$(FLOOR_STATE="$STATE" PATH="$BIN:$PATH" "$BASH" "$GUARD" --context test-context \
+    --namespace control-plane --identity-keys "$@" 2>"$TMP/stderr")" || RC=$?
+  no_label_read "--identity-keys $1"
+  no_database_read "--identity-keys $1"
+}
+# identity_floor <JSON members of data>: with a label and a key that have to stay.
+identity_floor() {
+  printf '{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"control-api-release-floor","namespace":"control-plane","resourceVersion":"41","labels":{"keep":"me"}},"data":{"other":"kept"%s}}\n' \
+    "${1:+,$1}" >"$STATE/floor.json"
+}
+ENTRIES_KEY="\"requiredCapabilities\":\"$THREE_ENTRIES_VALUE\""
+CANONICAL_KEYS='"identityAuthority":"canonical","deploymentId":"d-1"'
+SWITCHED_KEYS="$CANONICAL_KEYS,\"identityReceiptId\":\"r-1\""
+# unchanged_by <description>: the floor is the one of before, and there was no write.
+unchanged_by() {
+  no_write "$1"
+  cmp -s "$TMP/before.json" "$STATE/floor.json" || fail "$1 changed the floor"
+}
+no_registry_and_database() {
+  reset_state; database unreadable
+  rm -rf "$STATE/registry" "$STATE/daemon"
+}
+
+for before in '' "$CANONICAL_KEYS"; do
+  no_registry_and_database
+  identity_floor "$ENTRIES_KEY${before:+,$before}"
+  keys write --deployment d-1 --receipt r-1
+  expect identity_keys_written 0 "the three keys over '$before'"
+  [ "$(grep -c '^floor-written' "$STATE/calls.log")" = 1 ] || fail "the three keys are not one write"
+  floor_data_is "{\"other\":\"kept\",$ENTRIES_KEY,$SWITCHED_KEYS}" "the three keys over '$before'"
+  ruby -rjson -e '
+    metadata = JSON.parse(File.read(ARGV[0]))["metadata"]
+    exit(metadata["resourceVersion"] == "41" && metadata["labels"] == { "keep" => "me" })
+  ' "$STATE/floor.json" || fail "the metadata of the floor was not kept"
+  : >"$STATE/calls.log"
+  keys write --deployment d-1 --receipt r-1
+  expect identity_keys_unchanged 0 "the same three keys again"
+  no_write "the same three keys again"
+done
+pass "the_three_identity_keys_are_one_write_that_asks_only_the_floor"
+
+# refused_keys <reason> <data of the floor> <arguments>
+refused_keys() {
+  local reason="$1" data="$2"
+  shift 2
+  no_registry_and_database
+  identity_floor "$data"
+  cp "$STATE/floor.json" "$TMP/before.json"
+  keys "$@"
+  expect "$reason" 3 "--identity-keys $* over '$data'"
+  unchanged_by "--identity-keys $* over '$data'"
+}
+# control-api closes the old accounts by these keys, so the floor has to keep every
+# release without unified accounts away first.
+refused_keys entries_missing '' write --deployment d-1 --receipt r-1
+refused_keys entries_missing '"requiredCapabilities":"control-api:identity-canonical,gfs-controller:identity-canonical"' \
+  write --deployment d-1 --receipt r-1
+refused_keys deployment_mismatch "$ENTRIES_KEY,$CANONICAL_KEYS" write --deployment d-2 --receipt r-1
+refused_keys receipt_mismatch "$ENTRIES_KEY,$SWITCHED_KEYS" write --deployment d-1 --receipt r-2
+reset_state; database absent
+keys write --deployment d-1 --receipt r-1
+expect entries_missing 3 "the three keys without a ConfigMap"
+no_write "the three keys without a ConfigMap"
+pass "the_identity_keys_of_something_else_are_never_replaced"
+
+no_registry_and_database
+identity_floor "$ENTRIES_KEY,$SWITCHED_KEYS"
+keys remove --deployment d-1
+expect identity_keys_removed 0 "all keys removed"
+[ "$(grep -c '^floor-written' "$STATE/calls.log")" = 1 ] || fail "the removal is not one write"
+floor_data_is "{\"other\":\"kept\",$ENTRIES_KEY}" "all keys removed"
+: >"$STATE/calls.log"
+keys remove --deployment d-1
+expect identity_keys_unchanged 0 "all keys removed again"
+no_write "all keys removed again"
+identity_floor "$ENTRIES_KEY,$SWITCHED_KEYS"
+keys remove-receipt --deployment d-1
+expect identity_keys_removed 0 "the receipt removed"
+floor_data_is "{\"other\":\"kept\",$ENTRIES_KEY,$CANONICAL_KEYS}" "the receipt removed"
+: >"$STATE/calls.log"
+keys remove-receipt --deployment d-1
+expect identity_keys_unchanged 0 "the receipt removed again"
+no_write "the receipt removed again"
+for action in remove remove-receipt; do
+  refused_keys deployment_mismatch "$ENTRIES_KEY,$SWITCHED_KEYS" "$action" --deployment d-2
+done
+# Then nobody knows which deployment is about to do its first setup.
+refused_keys identity_keys_missing "$ENTRIES_KEY" remove-receipt --deployment d-1
+pass "the_identity_keys_go_and_the_requirements_stay"
+
+for data in '"identityAuthority":"legacy"' '"identityAuthority":""' '"deploymentId":"d-1"' \
+  '"identityReceiptId":"r-1"' '"identityAuthority":"canonical","deploymentId":" "' \
+  "$CANONICAL_KEYS,\"identityReceiptId\":\"\""; do
+  refused_keys target_unreadable "$ENTRIES_KEY,$data" write --deployment d-1 --receipt r-1
+  refused_keys target_unreadable "$ENTRIES_KEY,$data" remove --deployment d-1
+  refused_keys target_unreadable "$ENTRIES_KEY,$data" remove-receipt --deployment d-1
+  refused_keys target_unreadable "$ENTRIES_KEY,$data" check --deployment d-1 --receipt r-1
+done
+pass "damaged_identity_keys_are_never_written_or_removed"
+
+# The last step of a switch and of a restore: the floor says what the database says.
+# checked <reason> <code> <data of the floor> [arguments]
+checked() {
+  local reason="$1" code="$2" data="$3"
+  shift 3
+  no_registry_and_database
+  identity_floor "$data"
+  cp "$STATE/floor.json" "$TMP/before.json"
+  keys check "$@"
+  expect "$reason" "$code" "--identity-keys check $* over '$data'"
+  unchanged_by "--identity-keys check $*"
+}
+checked identity_keys_match 0 "$ENTRIES_KEY,$SWITCHED_KEYS" --deployment d-1 --receipt r-1
+checked identity_keys_match 0 "$ENTRIES_KEY,$CANONICAL_KEYS" --deployment d-1
+checked identity_keys_match 0 "$ENTRIES_KEY"
+checked identity_keys_missing 3 "$ENTRIES_KEY" --deployment d-1 --receipt r-1
+checked identity_keys_unexpected 3 "$ENTRIES_KEY,$SWITCHED_KEYS"
+checked deployment_mismatch 3 "$ENTRIES_KEY,$SWITCHED_KEYS" --deployment d-2 --receipt r-1
+checked receipt_mismatch 3 "$ENTRIES_KEY,$SWITCHED_KEYS" --deployment d-1 --receipt r-2
+# control-api serves with this one, as after a first setup, and with none of the others.
+checked receipt_missing 3 "$ENTRIES_KEY,$CANONICAL_KEYS" --deployment d-1 --receipt r-1
+checked receipt_mismatch 3 "$ENTRIES_KEY,$SWITCHED_KEYS" --deployment d-1
+pass "the_floor_is_compared_with_what_the_database_says"
+
+for action in write remove remove-receipt; do
+  arguments=(--deployment d-1)
+  [ "$action" != write ] || arguments+=(--receipt r-1)
+  data="$ENTRIES_KEY,$SWITCHED_KEYS"
+  [ "$action" != write ] || data="$ENTRIES_KEY"
+  no_registry_and_database; identity_floor "$data"; : >"$STATE/floor-write-error"
+  keys "$action" "${arguments[@]}"
+  expect floor_write_failed 3 "$action, a floor that cannot be written"
+  no_registry_and_database; identity_floor "$data"; : >"$STATE/floor-error"
+  keys "$action" "${arguments[@]}"
+  expect target_unreadable 3 "$action, a floor that cannot be read"
+  no_registry_and_database; identity_floor "$data"
+  printf '{"kind":"ConfigMap","metadata":{"resourceVersion":"42"},"data":{"other":"writer"}}\n' >"$STATE/other-writer.json"
+  keys "$action" "${arguments[@]}"
+  expect floor_write_failed 3 "$action, a second writer"
+  floor_data_is '{"other":"writer"}' "$action, a second writer"
+done
+pass "a_failed_write_of_the_identity_keys_is_never_a_success"
+
+# After a switch every path that deploys goes on as before, and none of them can take
+# a key away or bring back a release that does not know unified accounts.
+no_registry_and_database
+mkdir -p "$STATE/registry"; publish_canonical
+identity_floor "\"requiredCapabilities\":\"control-api:identity-foundation,$THREE_ENTRIES_VALUE\",$SWITCHED_KEYS"
+cp "$STATE/floor.json" "$TMP/before.json"
+for mode in '' --record-floor; do
+  guard_canonical ${mode:+"$mode"}
+  expect eligible 0 "the running release after a switch ${mode:-without a write}"
+  unchanged_by "the running release after a switch ${mode:-without a write}"
+done
+for service in control-api gfs-controller workflow-recipes; do
+  publish_canonical
+  publish registry "example/$service:canonical" identity-foundation
+  for mode in '' --record-floor; do
+    guard_canonical ${mode:+"$mode"}
+    expect release_below_floor 3 "$service without unified accounts after a switch ${mode:-}"
+    unchanged_by "$service without unified accounts after a switch ${mode:-}"
+  done
+done
+# The first record of the schema is the one write that --record-floor makes here.
+reset_state; database present; publish_canonical
+identity_floor "$ENTRIES_KEY,$SWITCHED_KEYS"
+guard_canonical --record-floor
+expect floor_recorded 0 "the first record of the schema after a switch"
+floor_data_is "{\"other\":\"kept\",\"requiredCapabilities\":\"$THREE_ENTRIES_VALUE,control-api:identity-foundation\",$SWITCHED_KEYS}" \
+  "the first record of the schema after a switch"
+pass "a_later_deploy_keeps_the_identity_keys_and_refuses_older_images"
+
+# Another writer records something between the read and the write.
+for existing in none recorded; do
+  reset_state; database absent; publish_canonical
+  [ "$existing" = none ] || write_floor control-api:identity-foundation
+  printf '{"kind":"ConfigMap","metadata":{"resourceVersion":"8"},"data":{"requiredCapabilities":"control-api:runtime-role-login"}}\n' \
+    >"$STATE/other-writer.json"
+  guard_canonical "${THREE_ENTRIES[@]}"
+  expect floor_write_failed 3 "a second writer ($existing floor)"
+  no_write "a second writer ($existing floor)"
+  floor_data_is '{"requiredCapabilities":"control-api:runtime-role-login"}' "a second writer ($existing floor)"
+done
+reset_state; database present
+printf '{"kind":"ConfigMap","metadata":{"resourceVersion":"8"},"data":{"requiredCapabilities":"control-api:runtime-role-login"}}\n' \
+  >"$STATE/other-writer.json"
+guard_new --record-floor
+expect floor_write_failed 3 "a second writer (--record-floor)"
+floor_data_is '{"requiredCapabilities":"control-api:runtime-role-login"}' "a second writer (--record-floor)"
+pass "two_writers_never_overwrite_each_other"
+
 # A floor that names other services only says nothing about control-api yet: the
 # database decides, as before the first record. The other entries count as ever.
 for others in gfs-controller:identity-canonical \
@@ -606,6 +1034,41 @@ usage_case
   usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" $A_PIN --label-source both
   usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" $A_PIN --unknown
 }
+for entry in '' identity-canonical control-api: 'control-api:identity-canonical,x:y' 'control-api:Identity'; do
+  usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+    --image control-api=example/control-api:old --record-entry "$entry"
+done
+for id in '' ' ' 'a b' '-d' 'a,b' "$(printf 'a\nb')"; do
+  usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+    --image control-api=example/control-api:old --record-entry control-api:x --record-deployment "$id"
+done
+usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+  --image control-api=example/control-api:old --record-deployment d-1
+usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+  --image control-api=example/control-api:old --record-entry control-api:x --record-floor
+usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+  --image control-api=example/control-api:old --dry-run
+KEYS_CALL=(--context c --namespace n --identity-keys)
+usage_case "${KEYS_CALL[@]}"
+usage_case "${KEYS_CALL[@]}" other --deployment d-1
+usage_case "${KEYS_CALL[@]}" write --deployment d-1
+usage_case "${KEYS_CALL[@]}" write --receipt r-1
+usage_case "${KEYS_CALL[@]}" remove
+usage_case "${KEYS_CALL[@]}" remove-receipt
+usage_case "${KEYS_CALL[@]}" remove --deployment d-1 --receipt r-1
+usage_case "${KEYS_CALL[@]}" check --receipt r-1
+for id in '' ' ' 'a b' '-d' 'a,b' "$(printf 'a\nb')"; do
+  usage_case "${KEYS_CALL[@]}" write --deployment "$id" --receipt r-1
+  usage_case "${KEYS_CALL[@]}" write --deployment d-1 --receipt "$id"
+done
+# These belong to a release, and nothing of a release is looked at here.
+usage_case "${KEYS_CALL[@]}" remove --deployment d-1 --image control-api=example/control-api:old
+usage_case "${KEYS_CALL[@]}" remove --deployment d-1 --tooling-dir "$OLD_TOOLING"
+usage_case "${KEYS_CALL[@]}" remove --deployment d-1 --record-floor
+usage_case "${KEYS_CALL[@]}" remove --deployment d-1 --record-entry control-api:x
+usage_case "${KEYS_CALL[@]}" remove --deployment d-1 --dry-run
+usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING" \
+  --image control-api=example/control-api:old --deployment d-1
 usage_case --context c --namespace n --tooling-dir "$OLD_TOOLING"
 grep -q 'no --image was given' "$TMP/usage" || fail "a call without an image does not say what is wrong"
 # The second value of a repeated service must not be dropped in silence.

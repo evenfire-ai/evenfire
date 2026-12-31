@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createRequire, stripTypeScriptTypes } from 'node:module'
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import os from 'node:os'
 import { spawnSync } from 'node:child_process'
@@ -12,6 +13,7 @@ import { buildAuthorizeFixture, buildRejectedFixture, buildGfsFixture, MIB } fro
 import { InspectorClient, parseCgroup } from './lib/control-api-authorize-memory-inspector.mjs'
 import { ownedIssuedCleanupPlan } from './lib/control-api-authorize-memory-companion.ts'
 import { assertQaBudget, PrivateCookieSession } from './lib/control-api-authorize-memory-seeder.ts'
+import { answerTo, SESSION } from './lib/admin-login-server.mjs'
 
 const require = createRequire(import.meta.url)
 const grok = require('../../packages/grok-provider-attempt-contract/index.cjs')
@@ -282,10 +284,71 @@ test('actual QA budget definitions must reserve200 within100 danger zone; unbudg
   const session=new PrivateCookieSession({port:1,adminBootstrapUsername:'unit-bootstrap'},{},{runId:'unit',hostNamespace:'unit',operatorUser:'unit',cookie:'unit-cookie',operatorPassword:'unit-pw'})
   assert.equal(JSON.stringify(session),'{}')
 })
+// Answers of the three admin routes that the seeder reads after its sign-in. The
+// operator link has the shape of control-api/src/routes/admin/controlAdmins.ts.
+async function withOperatorApi(mode, me, work) {
+  const requests=[]
+  const link=mode.startsWith('canonical')
+    ? {gfsOperatorLinkStatus:'active',canonicalAdminUserId:me.id,desktopUserId:me.id}
+    : {gfsOperatorLinkStatus:'active',controlAdminId:me.id,desktopUserId:'00000000-0000-4000-8000-000000000002',generation:1,rowVersion:1}
+  const server=http.createServer((req,res)=>{
+    let body='';req.on('data',part=>{body+=part});req.on('end',()=>{
+      requests.push({call:`${req.method} ${req.url.replace('/api/v1/admin/','')}`,cookie:req.headers.cookie,...(body?{body:JSON.parse(body)}:{})})
+      const answer=req.url.endsWith('/auth/me')?{status:200,headers:{},body:JSON.stringify({me})}
+        : req.url.endsWith('/gfs-operator-link')?{status:200,headers:{},body:JSON.stringify(link)}
+          : answerTo({mode},req.method,req.url)
+      res.writeHead(answer.status,answer.headers);res.end(answer.body)
+    })
+  })
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve))
+  try {await work(server.address().port,requests)} finally {server.closeAllConnections();server.close()}
+}
+test('the seeder signs in and sets up the first administrator with either kind of accounts', async () => {
+  const id='00000000-0000-4000-8000-000000000001',runId='unit-run',operatorUser=`${runId}-operator`
+  const operatorPassword='fixture "quoted" $value'
+  const db=email=>({pool:{queries:[],async query(sql){
+    this.queries.push(sql)
+    if(sql.includes('last_login_at'))return {rows:[{id,username:'unit-bootstrap',status:'active',last_login_at:this.used?'2026-01-01':null}]}
+    if(sql.startsWith('SELECT COUNT(*)'))return {rows:[{count:sql.includes("status = 'active'")?1:0}]}
+    return {rows:[{email}]}
+  }}})
+  const own=`${runId}@example.invalid`,existing='admin@example.test'
+  for(const {mode,used,email,sent,tables} of [
+    {mode:'legacy',used:true,email:existing,sent:['POST auth/login',{username:operatorUser,password:operatorPassword}],tables:/ FROM control_admin_users /},
+    {mode:'legacy',used:false,email:own,sent:['POST auth/setup',{username:operatorUser,email:own,password:operatorPassword,seedDesktopPassword:true}],tables:/ FROM control_admin_users /},
+    {mode:'canonical',used:true,email:existing,sent:['POST auth/login',{email:existing,password:operatorPassword}],tables:/ FROM users /},
+    {mode:'canonical-setup',used:false,email:own,sent:['POST auth/setup',{email:own,name:operatorUser,password:operatorPassword}],tables:/ FROM users /},
+  ]) {
+    const unified=mode.startsWith('canonical'),database=db(email);database.pool.used=used
+    const me={id,username:unified?email:operatorUser,email,role:'admin'}
+    await withOperatorApi(mode,me,async(port,requests)=>{
+      const session=new PrivateCookieSession({port,adminBootstrapUsername:'unit-bootstrap'},database,{runId,hostNamespace:'unit',operatorUser,operatorEmail:used?existing:undefined,operatorPassword})
+      const operator=await session.authenticate()
+      // The seeder asks which accounts there are, and the helper asks again.
+      assert.deepEqual([requests[2].call,requests[2].body],sent)
+      assert.deepEqual(requests.map(item=>item.call),['GET auth/capabilities','GET auth/capabilities',sent[0],'GET auth/me',`GET control-admins/${id}/gfs-operator-link`])
+      assert(requests.slice(3).every(item=>item.cookie===`control_ui_admin_session=${SESSION}`))
+      assert.equal(operator.username,operatorUser);assert.equal(operator.email,email);assert.equal(operator.setupPerformed,!used)
+      assert.equal(operator.desktopUserId===id,unified);assert.match(database.pool.queries.at(-1),tables)
+    })
+  }
+  // The address is needed with unified accounts, and nothing is sent without it.
+  await withOperatorApi('canonical',{id},async(port,requests)=>{
+    const session=new PrivateCookieSession({port,adminBootstrapUsername:'unit-bootstrap'},db(existing),{runId,hostNamespace:'unit',operatorUser,operatorPassword})
+    await assert.rejects(()=>session.authenticate(),/^Error: SEED_ADMIN_EMAIL_REQUIRED$/)
+    assert.deepEqual(requests.map(item=>item.call),['GET auth/capabilities'])
+  })
+  await withOperatorApi('unavailable',{id},async(port,requests)=>{
+    const session=new PrivateCookieSession({port,adminBootstrapUsername:'unit-bootstrap'},db(existing),{runId,hostNamespace:'unit',operatorUser,operatorEmail:existing,operatorPassword})
+    await assert.rejects(()=>session.authenticate(),/^Error: SEED_LOGIN_OR_SETUP_REFUSED$/)
+    assert.deepEqual(requests.map(item=>item.call),['GET auth/capabilities'])
+  })
+})
 test('complete companion/seeder bundles parse as native Node24 modules without executing production config or runtime', () => {
   for(const source of [buildAuthorizeMemoryCompanionBundle(),buildAuthorizeMemorySeederBundle(),buildAuthorizeMemorySeederBundle(async function prepareGfsImages(){return {unit:true}})]) {
     const parsed=spawnSync(process.execPath,['--input-type=module','--check'],{input:source,encoding:'utf8',timeout:5000})
     assert.equal(parsed.status,0,parsed.stderr)
+    assert.match(source,/async function adminLogin\(/);assert.doesNotMatch(source,/adminLogin\.ts'/)
   }
 })
 class UnitServerReadSocket extends UnitOwnerSocket {

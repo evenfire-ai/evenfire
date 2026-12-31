@@ -119,7 +119,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(step[0], step[1])
         self.answer(200, '{"status":"RECORDED"}')
 
-    do_GET = do_POST = handle_request
+    do_GET = do_POST = do_DELETE = handle_request
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 with open(os.path.join(state, "port.tmp"), "w") as file:
@@ -155,6 +155,8 @@ if mode == "terminal":
         usual_signals()
         os.execvp(command[0], command)
     shown, answered = b"", False
+    # What somebody types after "type ", as the client asks for it.
+    name = os.environ.get("TYPED", "")
     while select.select([terminal], [], [], 20)[0]:
         try:
             part = os.read(terminal, 4096)
@@ -167,13 +169,17 @@ if mode == "terminal":
             answered = True
             time.sleep(0.2)
             os.write(terminal, secret.encode() + b"\n")
+        if name and b"To disconnect, type " in shown:
+            time.sleep(0.2)
+            os.write(terminal, name.encode() + b"\n")
+            name = ""
     sys.stdout.buffer.write(shown)
     sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
 
 running = subprocess.Popen(command, stdin=subprocess.PIPE, start_new_session=True, preexec_fn=usual_signals)
-running.stdin.write(secret.encode() + b"\n")
+running.stdin.write(secret.encode() + b"\n" + os.environ.get("TYPED", "").encode() + b"\n")
 running.stdin.close()
-wait_for("/identity-migration/")
+wait_for(os.environ.get("WAIT_FOR", "/identity-migration/"))
 os.killpg(running.pid, getattr(signal, mode))
 wait_for("/logout")
 # Whoever is impatient does it again.
@@ -666,6 +672,129 @@ TABLE
 rm -f "$STATE/answers"
 pass 'a lost answer is asked for again with the same key, and then said to be unknown'
 
+# ── Disconnect from the Registry ────────────────────────────────────────────
+
+CONNECT=/api/v1/admin/registry/connect
+at_registry() { jq -cn --arg text "$1" '[200, $text]'; }
+connected="$(at_registry '{"state":"connected","deploymentId":"d","org":"fixture-org","authEnabled":true}')"
+no_connection="$(at_registry '{"state":"disconnected","authEnabled":false}')"
+disconnect() { # <what is typed> <answers>
+  answers "[$2]"
+  # Not in front of the call: there it would go to the environment of every program.
+  INPUT="$SIGN_IN"$'\n'"$1"
+  client registry-disconnect
+  unset INPUT
+  expect_silent 'a disconnect'
+  expect_session_ended 'a disconnect'
+}
+said() { [ "$(jq -r .status "$TMP/out")" = "$1" ] || fail "$2: the answer is not $1"; }
+nothing_changed() { # <what>
+  expect_code 1 "$1"
+  expect_error 'Nothing was changed.' "$1"
+  [ ! -s "$TMP/out" ] || fail "$1: something is on stdout"
+}
+
+disconnect fixture-org "$connected,[204,\"\"],$no_connection"
+expect_code 0 'a disconnect'
+expect_sent "$ALL_PATHS" "GET $CONNECT,DELETE $CONNECT,GET $CONNECT" 'a disconnect'
+expect_sent '[.[1:-1][].key] | unique | map(tostring) | join(" ")' null 'a disconnect'
+expect_error 'as the organization "fixture-org"' 'a disconnect'
+expect_error 'The name of the organization stays taken' 'a disconnect'
+expect_error 'Nobody can reach the earlier organization from here any more' 'a disconnect'
+said DISCONNECTED 'a disconnect'
+[ "$(jq -r .organization "$TMP/out")" = fixture-org ] || fail 'a disconnect: the answer does not name the organization'
+# One that is not finished has to end as well, and its name is the one that was asked for.
+disconnect wanted-org "$(at_registry '{"state":"connecting","requestedOrgName":"wanted-org"}'),[204,\"\"],$no_connection"
+expect_code 0 'a connection that is not finished'
+expect_error 'The connection is not finished: connecting.' 'a connection that is not finished'
+answers "[$connected,[204,\"\"],$no_connection]"
+TYPED=fixture-org drive terminal registry-disconnect
+expect_code 0 'a disconnect on a terminal'
+grep -qF '"status": "DISCONNECTED"' "$TMP/out" || fail 'a disconnect on a terminal: there is no answer'
+pass 'a disconnect says what is lost, asks for the name and looks afterwards'
+
+for typed in '' fixture-or 'fixture-org ' yes; do
+  disconnect "$typed" "$connected"
+  nothing_changed "the name '$typed'"
+  expect_error 'refused: not_confirmed' "the name '$typed'"
+  expect_sent "$ALL_PATHS" "GET $CONNECT" "the name '$typed'"
+done
+disconnect '' "$no_connection"
+expect_code 0 'no connection'
+said NOT_CONNECTED 'no connection'
+expect_error 'has no connection to the Registry. Nothing was changed.' 'no connection'
+expect_sent "$ALL_PATHS" "GET $CONNECT" 'no connection'
+disconnect fixture-org '[409,"{\"error\":\"not_self_hosted\"}"]'
+nothing_changed 'a connection from the configuration'
+expect_error 'comes from the configuration: CONTROL_API_REGISTRY_VOUCHER_PRIVATE_KEY' 'a connection from the configuration'
+expect_error 'refused: not_self_hosted (HTTP 409)' 'a connection from the configuration'
+expect_sent "$ALL_PATHS" "GET $CONNECT" 'a connection from the configuration'
+disconnect fixture-org '[409,"{\"error\":\"registry_url_not_configured\"}"]'
+nothing_changed 'no address of the Registry'
+expect_error 'Set CLERUM_REGISTRY_URL' 'no address of the Registry'
+disconnect fixture-org '[409,"{\"error\":\"registry_signing_material_unavailable\"}"]'
+nothing_changed 'a key that nobody can read'
+expect_error 'Start over. That deletes it for good' 'a key that nobody can read'
+for answer in '"drop"' '[500,"{}"]' '[200,"{}"]' '[200,"<html>"]' "$(at_registry '{"state":"something"}')" \
+  "$(at_registry '{"state":"connected","org":"a\u001b[31m"}')"; do
+  disconnect fixture-org "$answer"
+  nothing_changed "the first answer $answer"
+  ! grep -q not_confirmed "$TMP/err" || fail "the first answer $answer: the name is asked for all the same"
+  expect_sent "$ALL_PATHS" "GET $CONNECT" "the first answer $answer"
+done
+disconnect fixture-org "$connected,[401,\"{\\\"error\\\":\\\"unauthorized\\\"}\"]"
+nothing_changed 'a disconnect that is refused'
+expect_error 'refused: unauthorized (HTTP 401)' 'a disconnect that is refused'
+pass 'without the name, a connection or a clear answer nothing is disconnected'
+
+# Another pod of Control API can remember the connection for some seconds.
+disconnect fixture-org "$connected,[204,\"\"],$connected,$connected,$no_connection"
+expect_code 0 'a pod that remembers the connection'
+said DISCONNECTED 'a pod that remembers the connection'
+for answer in '"drop"' '[502,""]' '[404,"<html>"]' '[200,"{}"]'; do
+  # The look afterwards says it, whatever became of the answer.
+  disconnect fixture-org "$connected,$answer,$no_connection"
+  expect_code 0 "disconnected after $answer"
+  said DISCONNECTED "disconnected after $answer"
+done
+for look in "$connected" '"drop"' '[500,"{}"]' '[200,"<html>"]'; do
+  for answer in '[204,""]' '"drop"'; do
+    disconnect fixture-org "$connected,$answer,$look,$look,$look,$look"
+    expect_code 4 "looks that say $look"
+    [ ! -s "$TMP/out" ] || fail "looks that say $look: something is on stdout"
+    expect_error 'unknown: ' "looks that say $look"
+    expect_error 'Nobody knows whether the connection has ended.' "looks that say $look"
+    expect_error 'Run the same command again.' "looks that say $look"
+    ! grep -qE 'idempotency|is disconnected from' "$TMP/err" || fail "looks that say $look: stderr says something else"
+    expect_sent '[.[] | select(.method == "DELETE")] | length' 1 "looks that say $look"
+  done
+done
+[ "$(grep '^sleep ' "$STATE/processes" | cut -d' ' -f2 | jq -s add)" -gt 15 ] || fail 'the looks end before every pod has forgotten the connection'
+printf 1 >"$STATE/logout-delay"
+answers "[$connected,\"wait\"]"
+TYPED=fixture-org WAIT_FOR='"DELETE"' drive SIGINT registry-disconnect
+expect_code 130 'a disconnect that is stopped'
+expect_error 'Nobody knows whether the connection has ended.' 'a disconnect that is stopped'
+expect_session_ended 'a disconnect that is stopped'
+rm -f "$STATE/answers" "$STATE/logout-delay"
+pass 'a disconnect counts only when a look says so'
+
+for output in closed closed-directly unread ignored; do
+  OUTPUT="$output" disconnect fixture-org "$connected,[204,\"\"],$no_connection"
+  expect_code 4 "a disconnect that is $output"
+  expect_error 'This installation is disconnected from the Registry.' "a disconnect that is $output"
+  expect_error 'The answer could not be printed.' "a disconnect that is $output"
+  expect_error 'Run the same command again.' "a disconnect that is $output"
+  ! grep -q '[{}]' "$TMP/err" || fail "a disconnect that is $output: some of the answer is on stderr"
+done
+# What is lost was not shown, so nobody can have agreed to it.
+CLOSED='2>&-' disconnect fixture-org "$connected,[204,\"\"],$no_connection"
+expect_code 1 'a disconnect with a closed stderr'
+expect_sent "$ALL_PATHS" "GET $CONNECT" 'a disconnect with a closed stderr'
+[ ! -s "$TMP/out" ] || fail 'a disconnect with a closed stderr: something is on stdout'
+rm -f "$STATE/answers"
+pass 'a disconnect that nobody sees is no success, and without the question there is none'
+
 # ── An answer that cannot be printed ────────────────────────────────────────
 
 OUTPUT=watched client plans
@@ -739,6 +868,8 @@ for file in list two path broken empty; do usage "${L[@]}" --payload "$TMP/$file
 usage "${L[@]}" --idempotency-key 'a b' classify
 usage "${L[@]}" --idempotency-key '' classify
 usage "${L[@]}" --idempotency-key abc plans
+usage "${L[@]}" --idempotency-key abc registry-disconnect
+usage "${L[@]}" --payload "$TMP/payload.json" registry-disconnect
 client plans --payload "$TMP/payload.json"
 expect_code 2 'a payload for a command that takes none'
 CLOSED='2>&-' usage "${L[@]}" unknown

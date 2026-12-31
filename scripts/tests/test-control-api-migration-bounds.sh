@@ -239,6 +239,9 @@ ruby -rjson -e '
   abort unless job.dig("spec", "backoffLimit") == 2
   abort unless job.dig("spec", "ttlSecondsAfterFinished") == 600
   abort unless job.dig("spec", "template", "spec", "restartPolicy") == "Never"
+  # --fresh-install adds to this command: see test-control-api-fresh-install.sh.
+  containers = job.dig("spec", "template", "spec", "containers")
+  abort unless containers.map { |container| container["command"] } == [["node", "dist/migrate.js"]]
   annotations = job.dig("metadata", "annotations") || {}
   abort unless annotations.keys.sort == %w[
     clerum.io/migration-configuration-sha256 clerum.io/migration-policy-sha256
