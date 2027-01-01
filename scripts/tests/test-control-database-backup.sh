@@ -818,9 +818,10 @@ if line.startswith("get pods "):
     for name in ("gfsc-writer", "gfsc-reader"):
         role = name.split("-")[1]
         if state["deployments"][name] and ("gfsc-role" not in line or "gfsc-role=" + role in line):
-            # The pods are new, and not ready before a rollout has finished.
+            # The pods are newer than every rotation of this test, which has the real time of
+            # its run, and not ready before a rollout has finished.
             ready = "True" if name in state["ready"] else "False"
-            fields = [name + "-rs", "2027-01-01T00:00:00Z", ready, ""]
+            fields = [name + "-rs", "2099-01-01T00:00:00Z", ready, ""]
             rows += "|".join([name + "-pod"] + fields[1:] + fields[:1] if "gfsc-role" in line else fields) + "\n"
     done(rows)
 if line.startswith("rollout restart "):
