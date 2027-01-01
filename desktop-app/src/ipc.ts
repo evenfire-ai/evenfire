@@ -40,6 +40,7 @@ import {
   finishZipJob,
   startZipJob,
 } from './gfs/zipStream.js'
+import type { MainWindowDocument } from './mainWindowDocument.js'
 import { assertSafeRouteSegment } from './pathSafety.js'
 import {
   PLUGIN_SDK_CAPABILITIES_CHANNEL,
@@ -49,6 +50,7 @@ import {
   PLUGIN_SDK_REQUEST_CHANNEL,
 } from './pluginSdkProtocol.js'
 import { CATALOG_HIDE_BATCH_MAX, codePointLength } from './sessionCatalogLimits.js'
+import { shownNotifications } from './shownNotifications.js'
 import {
   type CatalogHideRejectionCode,
   type CatalogSessionsQuery,
@@ -868,9 +870,9 @@ export type NextEnvironment = { externalRestApiBaseUrl: string; appName: string 
 export function registerIpcHandlers(
   service: AppService,
   logout: (nextEnvironment?: NextEnvironment) => Promise<unknown>,
-  getMainWindow: () => BrowserWindow | null = () => null
+  getMainWindow: () => BrowserWindow | null = () => null,
+  mainDocument?: Pick<MainWindowDocument, 'refresh'>
 ): void {
-  const activeDesktopNotifications = new Map<string, Notification>()
   registerGfsWatchIpcHandlers(service.gfsWatch)
 
   // Producer-side cancellation for cancellable GFS reads (folder-zip walk,
@@ -899,6 +901,17 @@ export function registerIpcHandlers(
     })
   }
 
+  /**
+   * Call it once a session has begun or the environment has changed. The document that asked tells the
+   * user, unless it is gone, and the one in its place asked main before.
+   */
+  const refreshIfGone = (event: IpcMainInvokeEvent): (() => void) => {
+    const isCurrent = currentMainDocument(event, getMainWindow)
+    return () => {
+      if (!isCurrent()) mainDocument?.refresh()
+    }
+  }
+
   ipcMain.handle('auth:getSessionState', async (event, payload?: { restore?: unknown }) => {
     assertTrustedSender(event)
     return service.getSessionState({ restore: payload?.restore !== false })
@@ -917,7 +930,10 @@ export function registerIpcHandlers(
   })
   ipcMain.handle('auth:selectRuntimeConfig', async (event, payload: { optionId: string }) => {
     assertTrustedSender(event)
-    return service.selectRuntimeConfig(sanitizeString(payload?.optionId))
+    // A change that fails may have moved the environment all the same.
+    return service
+      .selectRuntimeConfig(sanitizeString(payload?.optionId))
+      .finally(refreshIfGone(event))
   })
   ipcMain.handle(
     'auth:selectRuntimeConfigForHandoff',
@@ -933,13 +949,14 @@ export function registerIpcHandlers(
       }
       return service.selectRuntimeConfigForHandoff(
         sanitizeString(payload?.optionId),
-        expectedSessionGeneration
+        expectedSessionGeneration,
+        refreshIfGone(event)
       )
     }
   )
   ipcMain.handle('auth:clearRuntimeConfigSelection', async event => {
     assertTrustedSender(event)
-    return service.clearRuntimeConfigSelection()
+    return service.clearRuntimeConfigSelection().finally(refreshIfGone(event))
   })
   ipcMain.handle(
     'auth:saveRuntimeConfig',
@@ -959,24 +976,30 @@ export function registerIpcHandlers(
         rpcProxyBaseUrl: sanitizeString(payload?.rpcProxyBaseUrl),
         appName: sanitizeString(payload?.appName),
       }
-      if (rawExpectedSessionGeneration === undefined) {
-        return service.saveRuntimeConfig(runtimeConfig)
-      }
-      return service.saveRuntimeConfig(runtimeConfig, rawExpectedSessionGeneration)
+      return service.saveRuntimeConfig(
+        runtimeConfig,
+        rawExpectedSessionGeneration as number | undefined,
+        refreshIfGone(event)
+      )
     }
   )
   ipcMain.handle('auth:deleteRuntimeConfig', async (event, payload: { optionId: string }) => {
     assertTrustedSender(event)
-    return service.deleteRuntimeConfig(sanitizeString(payload?.optionId))
+    return service
+      .deleteRuntimeConfig(sanitizeString(payload?.optionId))
+      .finally(refreshIfGone(event))
   })
   ipcMain.handle(
     'auth:passwordLogin',
     async (event, payload: { email: string; password: string }) => {
       assertTrustedSender(event)
-      return service.passwordLogin(
+      const signedIn = refreshIfGone(event)
+      const result = await service.passwordLogin(
         sanitizeString(payload?.email).toLowerCase(),
         String(payload?.password || '')
       )
+      signedIn()
+      return result
     }
   )
   // Browser sign-in (design §10.1). Start takes nothing from the renderer: the service reads the
@@ -1052,7 +1075,8 @@ export function registerIpcHandlers(
       assertTrustedSender(event)
       return service.completeDesktopSetup(
         sanitizeString(payload?.email).toLowerCase(),
-        sanitizeString(payload?.authorizationToken)
+        sanitizeString(payload?.authorizationToken),
+        refreshIfGone(event)
       )
     }
   )
@@ -1089,6 +1113,8 @@ export function registerIpcHandlers(
     if (!Notification.isSupported()) return { supported: false, id: '' }
 
     const id = sanitizeString(payload?.id) || randomUUID()
+    // From a document that is on its way out, once an exit has taken the others away.
+    if (!service.getCachedUserId()) return { supported: true, id }
     const title = sanitizeString(payload?.title) || 'Evenfire'
     const body = String(payload?.body || '').trim()
     const actions = sanitizeDesktopNotificationActions(payload?.actions)
@@ -1113,12 +1139,14 @@ export function registerIpcHandlers(
       timeoutType: actions.length > 0 ? 'never' : 'default',
     })
 
-    activeDesktopNotifications.set(id, notification)
+    const sessionGoesOn = shownNotifications.add(notification)
     notification.on('click', () => {
+      if (!sessionGoesOn()) return
       focusOwner()
       sendToRenderer('notifications:click', { id })
     })
     notification.on('action', (details, actionIndex) => {
+      if (!sessionGoesOn()) return
       focusOwner()
       const index =
         typeof details.actionIndex === 'number'
@@ -1131,11 +1159,7 @@ export function registerIpcHandlers(
         sendToRenderer('notifications:action', { id, action })
       }
     })
-    notification.on('close', () => {
-      activeDesktopNotifications.delete(id)
-    })
     notification.on('failed', (_event, error) => {
-      activeDesktopNotifications.delete(id)
       sendToRenderer('notifications:failed', { id, error: String(error || 'Notification failed') })
     })
     notification.show()

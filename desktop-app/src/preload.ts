@@ -821,6 +821,11 @@ const clerum = Object.freeze({
       ipcRenderer.invoke('editor:closePrompt', { promptId }) as Promise<{
         kind: 'resolve' | 'cancelled'
       }>,
+    onEditorCloseRefused: (callback: () => void) => {
+      const listener = () => callback()
+      ipcRenderer.on('editor:closeRefused', listener)
+      return () => ipcRenderer.off('editor:closeRefused', listener)
+    },
     cancelEditorClosePrompt: (promptId: string) =>
       ipcRenderer.invoke('editor:cancelClosePrompt', { promptId }) as Promise<boolean>,
     onVisibilityChange: (callback: (state: { visible: boolean; focused: boolean }) => void) => {

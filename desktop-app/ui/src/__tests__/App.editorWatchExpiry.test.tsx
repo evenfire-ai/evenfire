@@ -671,10 +671,15 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
     () => 0
   )
   expect(recoveredInput?.accept(1, 'fresh input after recovery')).toBe(true)
-  disposeCloseGuard = installEditorCloseGuard(window, owner)
+  let refuseClose!: () => void
+  disposeCloseGuard = installEditorCloseGuard(window, owner, ask => {
+    refuseClose = ask
+    return () => undefined
+  })
   const nativeClose = new Event('beforeunload', { cancelable: true })
   act(() => window.dispatchEvent(nativeClose))
   expect(nativeClose.defaultPrevented).toBe(true)
+  act(() => refuseClose())
   await waitFor(() => expect(bridge.window.showEditorClosePrompt).toHaveBeenCalledTimes(3))
   await act(async () => resolveEditorClosePrompt?.({ kind: 'resolve' }))
   expect(await screen.findByText(/Unsaved work in first\.md/)).toBeTruthy()

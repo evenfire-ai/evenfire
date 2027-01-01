@@ -69,11 +69,21 @@ it('vetoes a cancelable document close while the document owner retains editor w
   })
   const requested = vi.fn()
   window.addEventListener('editor:close-resolution-requested', requested)
-  dispose = installEditorCloseGuard(window, owner)
+  let closeRefused!: () => void
+  const unsubscribe = vi.fn()
+  dispose = installEditorCloseGuard(window, owner, ask => {
+    closeRefused = ask
+    return unsubscribe
+  })
   const clean = new Event('beforeunload', { cancelable: true })
   window.dispatchEvent(clean)
   expect(clean.defaultPrevented).toBe(true)
+  // Main may have wanted to reload the window, and then the user is asked nothing.
+  expect(requested).not.toHaveBeenCalled()
+  closeRefused()
   expect(requested).toHaveBeenCalledOnce()
+  dispose()
+  expect(unsubscribe).toHaveBeenCalledOnce()
   window.removeEventListener('editor:close-resolution-requested', requested)
   input.dispose()
 })
@@ -81,7 +91,7 @@ it('vetoes a cancelable document close while the document owner retains editor w
 it('keeps an open editor decision in the close guard after its work is otherwise clean', () => {
   owner = new EditorDocumentOwner()
   const hold = owner.holdCloseDecision()
-  dispose = installEditorCloseGuard(window, owner)
+  dispose = installEditorCloseGuard(window, owner, () => () => undefined)
   const pending = new Event('beforeunload', { cancelable: true })
   window.dispatchEvent(pending)
   expect(pending.defaultPrevented).toBe(true)

@@ -35,6 +35,8 @@ export class SessionExits {
       document: Pick<MainWindowDocument, 'beginExit'>
       /** The window waits for an exit, or no longer does and stays as it was. */
       onLeaving: (leaving: boolean) => void
+      /** Takes away what main itself shows of the user who left. */
+      retire: () => void
     }
   ) {}
 
@@ -45,6 +47,7 @@ export class SessionExits {
       ended: (details, envKeys) => {
         if (!exit.isOpen()) return
         this.tell(details, envKeys)
+        this.deps.retire()
         exit.done()
       },
       calledOff: () => {

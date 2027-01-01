@@ -66,6 +66,7 @@ import {
 import { notifySandboxUiHostResumed } from './sandboxUiSessionRefresh.js'
 import { SessionExits } from './sessionExit.js'
 import { wireHostDesktopShortcutRouting } from './shortcutRouter.js'
+import { shownNotifications } from './shownNotifications.js'
 import { installAdaptiveSystemIcon, resolveSystemIconPath } from './systemIcon.js'
 import {
   TokenStore,
@@ -105,11 +106,10 @@ const mainWindowDocument = new MainWindowDocument()
 const sandboxUiDeepLinkQueue = new SandboxUiDeepLinkQueue()
 const sessionExits = new SessionExits({
   document: mainWindowDocument,
-  onLeaving: leaving => {
-    if (!mainWindow || mainWindow.isDestroyed()) return
-    mainWindow.webContents.send('auth:signingOut', leaving)
-    if (!leaving) deliverHeldLinks(mainWindow)
+  onLeaving: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) tellWhetherItStays(mainWindow)
   },
+  retire: () => shownNotifications.closeAll(),
 })
 /**
  * Where the links that came after each desktop-setup link begin, by the token of that link. A setup
@@ -364,7 +364,17 @@ function drainPendingMessages(): void {
   mcpOauthCompletionQueue.drain()
 }
 
-/** The exit that held them did not happen. The renderer skips a link that it already has. */
+/**
+ * Says whether an exit waits to take the document away, and gives the window what was held for the next
+ * one if nothing does. Also after a refresh that the document refused: the exit that began before it may
+ * have been called off while it was pending.
+ */
+function tellWhetherItStays(window: BrowserWindow): void {
+  window.webContents.send('auth:signingOut', mainWindowDocument.isLeaving())
+  if (!mainWindowDocument.isBeingReplaced()) deliverHeldLinks(window)
+}
+
+/** The renderer skips a link that it already has. */
 function deliverHeldLinks(window: BrowserWindow): void {
   for (const link of sandboxUiDeepLinkQueue.list()) {
     window.webContents.send('sandboxUi:deepLink', link)
@@ -765,10 +775,14 @@ async function createWindow(): Promise<void> {
     webContents: window.webContents,
     isCurrentWindow: () => mainWindow === window,
     document: mainWindowDocument,
-    // Electron has accepted the renderer's synchronous close veto. Keep its
-    // native prompt behavior intact, but restore the current main window so a
-    // resolution left behind the native prompt remains reachable.
-    onUnloadVetoed: focusMainWindow,
+    onUnloadVetoed: wanted => {
+      if (wanted === 'refresh') return tellWhetherItStays(window)
+      // Electron has accepted the renderer's synchronous close veto. Keep its
+      // native prompt behavior intact, but restore the current main window so a
+      // resolution left behind the native prompt remains reachable.
+      focusMainWindow()
+      window.webContents.send('editor:closeRefused')
+    },
     sandboxUi: appService,
   })
 
@@ -825,7 +839,7 @@ if (gotSingleInstanceLock) {
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService, logoutFromWindow, () => mainWindow)
+      registerIpcHandlers(appService, logoutFromWindow, () => mainWindow, mainWindowDocument)
       registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()

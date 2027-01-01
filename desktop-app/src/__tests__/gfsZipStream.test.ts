@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process'
 import { constants, existsSync, readdirSync } from 'node:fs'
 import { mkdtemp, open, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { ZIP32_MAX_ENTRIES, ZIP_MAX_ENTRIES, ZIP_MAX_TOTAL_BYTES } from '../gfs/zipLimits.js'
 import type { ZipStreamDeps } from '../gfs/zipStream.js'
@@ -915,12 +915,12 @@ describe('gfs zipStream — a document that is gone', () => {
   })
 
   it('leaves no file of an archive that was still being created', async () => {
-    const handles: Array<Awaited<ReturnType<typeof open>>> = []
+    const handles = new Map<string, Awaited<ReturnType<typeof open>>>()
     const opening = deferred<void>()
     const deps = await makeDeps(join(tmpdir(), 'unused.zip'), {
       openFile: async (...args) => {
         const handle = await open(...args)
-        handles.push(handle)
+        handles.set(basename(String(args[0])), handle)
         await opening.promise
         return handle
       },
@@ -934,9 +934,12 @@ describe('gfs zipStream — a document that is gone', () => {
 
     await expect(starting).rejects.toThrow('The document that opened the ZIP job is gone')
     // The one that another document was creating at the same time goes on.
-    expect(await tempFilesIn(deps.tempDir)).toEqual([`evenfire-zip-${await other}.part`])
+    const kept = `evenfire-zip-${await other}.part`
+    expect(await tempFilesIn(deps.tempDir)).toEqual([kept])
     expect(activeZipJobCount()).toBe(1)
-    expect(handles.map(handle => handle.fd < 0)).toEqual([true, false])
+    expect(handles.size).toBe(2)
+    for (const [name, handle] of handles)
+      expect([name, handle.fd < 0]).toEqual([name, name !== kept])
   })
 
   it('ends the transfer of an entry, and leaves no file behind it', async () => {

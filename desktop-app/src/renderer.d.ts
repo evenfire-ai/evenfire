@@ -823,6 +823,8 @@ declare global {
         toggleMaximize: () => Promise<void>
         close: () => Promise<void>
         showEditorClosePrompt: (promptId: string) => Promise<{ kind: 'resolve' | 'cancelled' }>
+        /** The user wanted to close the window, and its document refused. */
+        onEditorCloseRefused: (callback: () => void) => () => void
         cancelEditorClosePrompt: (promptId: string) => Promise<boolean>
         onVisibilityChange: (
           callback: (state: { visible: boolean; focused: boolean }) => void

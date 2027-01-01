@@ -6,10 +6,10 @@ export function wireMainWindowRendererReadiness(input: {
   isCurrentWindow: () => boolean
   document: Pick<
     MainWindowDocument,
-    'onCommitted' | 'onLoadStopped' | 'onProcessGone' | 'ignoresUnloadVeto'
+    'onCommitted' | 'onLoadStopped' | 'onProcessGone' | 'ignoresUnloadVeto' | 'onUnloadVetoed'
   >
-  /** The document refused to unload, and it stays. */
-  onUnloadVetoed: () => void
+  /** The document refused to unload, and it stays: the user keeps the window, or main gave up a refresh. */
+  onUnloadVetoed: (wanted: 'close' | 'refresh') => void
   // The service itself rather than a closure, so the release reason chosen here
   // cannot be dropped on the way.
   sandboxUi: { closeSandboxUi(options: { reason: 'renderer_replaced' }): Promise<void> }
@@ -46,7 +46,7 @@ export function wireMainWindowRendererReadiness(input: {
     if (!isCurrentWindow()) return
     // Preventing the default of this event is what lets the document unload.
     if (document.ignoresUnloadVeto()) event.preventDefault()
-    else onUnloadVetoed()
+    else onUnloadVetoed(document.onUnloadVetoed())
   })
 
   webContents.on('render-process-gone', (_event, details) => {

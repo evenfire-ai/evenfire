@@ -47,6 +47,7 @@ export const world = {
   windows: [] as FakeWindow[],
   docs: [] as Doc[],
   notifications: [] as FakeNotification[],
+  clicked: null as FakeNotification | null,
   service: null as any,
   /** What broke, as it breaks. */
   broken: [] as string[],
@@ -55,6 +56,8 @@ export const world = {
   /** Reloads that exits justify: those before the pending one arrives share it. */
   justified: 0,
   owed: false,
+  /** A session ended, and its document is still there. */
+  toGo: false,
   crashes: 0,
   /** Good logins whose document was gone when main finished them. */
   orphanLogins: 0,
@@ -169,7 +172,8 @@ export const world = {
     'saved session after a crossed restore': 0,
     'barrier up after a change that did not happen': 0,
     'barrier up after a login crossed in vain': 0,
-    'window that does not know what the one before it asked for': 0,
+    'window that unsaved text keeps as it was': 0,
+    'reload after a change that did not happen': 0,
     'window lost in its first load': 0,
     'warning of a token that a change of environment removed': 0,
   },
@@ -193,6 +197,7 @@ export const broke = (what: string) => {
 }
 let config: any
 let zipStream: any
+let plugins: any
 let root = ''
 export const temporaryFiles = () =>
   fs.readdirSync(path.join(root, 'tmp')).filter(name => name.endsWith('.part'))
@@ -285,6 +290,8 @@ export class Doc {
   signingOut = false
   toldOfExits = false
   unsavedText = false
+  /** A reload wanted to take it, and its unsaved text did not let it: it goes on with what it knew. */
+  kept = false
   said: string[] = []
   view: any = { attemptId: null, phase: 'idle' }
   private handledAttempt = 0
@@ -551,6 +558,11 @@ export class Doc {
         broke(`I6 ${channel} went to a document while a session was ending`)
       once[channel]()
     }
+    if (/^notifications:(click|action)$|^pluginSdk:notificationClicked$/.test(channel)) {
+      const { owner } = world.clicked!
+      if (currentSession() && owner !== currentSession() && !world.replaced.has(owner ?? ''))
+        broke(`C5 a click on a notification of ${owner} went to ${currentSession()}`)
+    }
     if (channel === 'notifications:action' && this.handlers.has(payload.id))
       void this.invoke('approvals:decide', {
         approvalId: `ap-${payload.id}`,
@@ -622,11 +634,15 @@ export class FakeWebContents extends Emitter {
       if (!current()) return
       if (this.doc?.alive && this.doc.unsavedText) {
         let allowed = false
+        // It stays unless main says otherwise, and main may send to it from there.
+        this.pendingReload = false
         this.emit('will-prevent-unload', { preventDefault: () => (allowed = true) })
         if (!allowed) {
-          this.pendingReload = false
+          this.doc.kept = true
+          if (world.toGo) broke('I4 unsaved text kept the window of a session that ended')
           return stop()
         }
+        this.pendingReload = reload
       }
       if (this.doc) this.doc.alive = false
       this.crashed = false
@@ -638,6 +654,7 @@ export class FakeWebContents extends Emitter {
         return stop()
       }
       const doc = (this.doc = new Doc(this.window))
+      world.toGo = false
       this.emit('did-navigate')
       void doc.boot().catch(error => broke(`boot ${error.message}`))
       await step(`load ${navigation} stops`, null)
@@ -741,6 +758,11 @@ export class FakeNotification extends Emitter {
   show() {
     this.shown = true
     this.emit('show')
+  }
+  /** On itself or on its first button. */
+  click(event: 'click' | 'action') {
+    world.clicked = this
+    this.emit(event, { actionIndex: 0 }, 0)
   }
   close() {
     if (!this.shown) return
@@ -1109,6 +1131,7 @@ export async function startMain() {
   for (const name of ['two', 'one'] as const) await saveEnvironment(name)
   await config.selectDesktopRuntimeConfigOption(optionOf('one'))
   zipStream = await import('../../src/gfs/zipStream.js')
+  plugins = await import('../../src/pluginSdkRuntime.js')
   const { AppService } = await import('../../src/appService.js')
   const proto = AppService.prototype as any
   // Files of interrupted uploads: no part in an exit, and a disk the scheduler cannot order.
@@ -1174,6 +1197,7 @@ export async function startMain() {
     world.leaving = false
     if (!world.dead) {
       world.exits.push(how.reason)
+      world.toGo = true
       const [session, last] = [...world.ended].at(-1) ?? []
       // An exit is of the session that has just ended, or of nobody.
       const ofThis = last && !last.finished ? last : null
@@ -1291,6 +1315,20 @@ export async function savedSessionReturns(settle: () => Promise<void>) {
   await settle()
   return currentSession() === session
 }
+/** A plugin of the session that is inside. Its view, and so its request, does not outlive the next one. */
+export async function pluginNotifies() {
+  const session = currentSession()
+  if (!session) return
+  await step(`a plugin of ${session} notifies`, null)
+  if (currentSession() && currentSession() !== session) return
+  await clicked.run({ token: session, what: 'plugin' }, () =>
+    plugins.tryGetPluginSdkRuntime().showNotification({
+      pluginId: 'ns/plugin',
+      pluginTitle: 'Plugin',
+      title: `for ${session}`,
+    })
+  )
+}
 /** A link that the system hands to the app. */
 export function openUrl(url: string) {
   observe()
@@ -1363,11 +1401,13 @@ export async function restart() {
   world.docs = world.docs.filter(d => d.alive)
   Object.assign(world, {
     notifications: [],
+    clicked: null,
     broken: [],
     exits: [],
     reloads: 0,
     justified: 0,
     owed: false,
+    toGo: false,
     crashes: 0,
     orphanLogins: 0,
     slept: 0,
@@ -1420,7 +1460,8 @@ export async function restart() {
       'saved session after a crossed restore': 0,
       'barrier up after a change that did not happen': 0,
       'barrier up after a login crossed in vain': 0,
-      'window that does not know what the one before it asked for': 0,
+      'window that unsaved text keeps as it was': 0,
+      'reload after a change that did not happen': 0,
       'window lost in its first load': 0,
       'warning of a token that a change of environment removed': 0,
     },

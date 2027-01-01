@@ -644,7 +644,11 @@ describe('App sidebar GFS resource menu', () => {
       const version = producer.server.current()
 
       let releaseRead: (() => void) | undefined
-      const disposeGuard = installEditorCloseGuard(window, owner)
+      let refuseClose!: () => void
+      const disposeGuard = installEditorCloseGuard(window, owner, ask => {
+        refuseClose = ask
+        return () => undefined
+      })
       try {
         if (holdBeforeDiscard) {
           let producerFinished!: () => void
@@ -669,6 +673,7 @@ describe('App sidebar GFS resource menu', () => {
         const beforeUnload = new Event('beforeunload', { cancelable: true })
         act(() => window.dispatchEvent(beforeUnload))
         expect(beforeUnload.defaultPrevented).toBe(true)
+        act(() => refuseClose())
         const dialog = await screen.findByRole('dialog', {
           name: 'Resolve editor work before closing',
         })

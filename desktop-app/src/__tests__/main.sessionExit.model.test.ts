@@ -22,6 +22,7 @@ import {
   openExports,
   openUrl,
   otherEnvironment,
+  pluginNotifies,
   quit,
   restart,
   savedSessionForgotten,
@@ -152,7 +153,9 @@ const actions: Record<string, (m: Model) => void> = {
     go(d.invoke('notifications:show', { id, title: 'needs approval', actions }))
   },
   /** Also one that main has just taken away: the click may have been on its way. */
-  clickNotification: () => world.notifications.at(-1)?.emit('action', { actionIndex: 0 }, 0),
+  clickNotification: () => world.notifications.at(-1)?.click('action'),
+  clickOnNotification: () => world.notifications.at(-1)?.click('click'),
+  pluginNotify: () => go(pluginNotifies()),
   /** An action whose answer makes the document ask for more. */
   approve() {
     const d = doc()
@@ -211,6 +214,9 @@ function always() {
       for (const seen of d.saw)
         if (seen !== session && !world.replaced.has(seen))
           broke(`I1 a document with ${seen} is alive with ${session} inside`)
+  for (const { shown, owner } of world.notifications)
+    if (shown && session && owner !== session && !world.replaced.has(owner ?? ''))
+      broke(`C5 a notification of ${owner} is shown to ${session}`)
   // Told in the very step in which main is asked, and again to a document that boots meanwhile.
   const d = doc()
   if (world.logouts > 0 && d?.alive && d.toldOfExits && !d.signingOut)
@@ -242,8 +248,13 @@ async function signInAsAna(d: NonNullable<ReturnType<typeof doc>>) {
 async function atRest() {
   if (world.dead) return [...new Set(world.broken)]
   const problems = [...new Set(world.broken), ...exitProblems()]
-  // One reload each at most: an exit and a crash.
-  if (world.reloads > world.justified + world.crashes)
+  // One reload each at most: an exit, a crash, and a login or an environment that outlived who asked for it.
+  const orphaned = world.orphanLogins + world.orphanChanges.size
+  const extra = world.reloads - world.justified - world.crashes - orphaned
+  // Main does not look whether the change that a window left behind did happen.
+  if (extra > 0 && extra <= world.vainChanges.size)
+    world.excused['reload after a change that did not happen'] += 1
+  else if (extra > 0)
     problems.push(
       `I5/I7 ${world.reloads} reloads for ${world.justified} exits, ${world.crashes} crashes`
     )
@@ -265,11 +276,19 @@ async function atRest() {
     problems.push(
       `I9 ${keptStreams()} streams kept, ${open.length} open; the window has ${streaming}`
     )
-  // Main finished a login or a change of environment for a window that had fallen, and the one that
-  // took its place does not know until the user opens another.
-  const outlived = world.orphanLogins + world.orphanChanges.size + world.vainChanges.size > 0
-  if (outlived) world.excused['window that does not know what the one before it asked for'] += 1
-  if (!window || blank || outlived) {
+  // Main finished something for a window that had fallen, and the one in its place has unsaved text. It
+  // goes on as it was, and receives what comes, until the user closes it.
+  const kept = Boolean(window?.webContents.doc?.kept)
+  if (kept) {
+    world.excused['window that unsaved text keeps as it was'] += 1
+    for (const [token, times] of world.setups)
+      if (!times)
+        problems.push(`I6 the setup link ${token} never arrived to the window that stayed`)
+    for (const [url, times] of world.handoffs)
+      if (!times)
+        problems.push(`I6 the environment link ${url} never arrived to the window that stayed`)
+  }
+  if (!window || blank || kept) {
     // The user opens it again.
     window?.destroy()
     await drain(always)
@@ -312,6 +331,9 @@ async function atRest() {
     problems.push('I4 it says Signed in. with nobody inside')
   if (d.screen === 'shell' && d.bootedSignedIn && d.notice)
     problems.push('C3 the reason of an exit is told with someone inside')
+  for (const { shown, owner } of world.notifications)
+    if (shown && owner !== session && !world.replaced.has(owner ?? ''))
+      problems.push(`C5 a notification of ${owner} is still shown`)
   for (const [token, times] of world.setups)
     if (times !== 1) problems.push(`I6 the setup link ${token} arrived ${times} times`)
   for (const [url, times] of world.handoffs)

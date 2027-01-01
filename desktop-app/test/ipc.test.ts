@@ -829,11 +829,15 @@ describe('ipc host status stream handlers', () => {
       })
     )
 
-    expect(service.saveRuntimeConfig).toHaveBeenCalledWith({
-      externalRestApiBaseUrl: 'https://example.com',
-      rpcProxyBaseUrl: 'https://example.com',
-      appName: 'Production',
-    })
+    expect(service.saveRuntimeConfig).toHaveBeenCalledWith(
+      {
+        externalRestApiBaseUrl: 'https://example.com',
+        rpcProxyBaseUrl: 'https://example.com',
+        appName: 'Production',
+      },
+      undefined,
+      expect.any(Function)
+    )
     expect(result).toMatchObject({ configured: true, activeOptionId: 'prod-1' })
   })
 
@@ -855,7 +859,8 @@ describe('ipc host status stream handlers', () => {
         rpcProxyBaseUrl: 'https://rpc.example.com',
         appName: 'Production',
       },
-      7
+      7,
+      expect.any(Function)
     )
   })
 

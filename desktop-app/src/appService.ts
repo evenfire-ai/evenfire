@@ -3299,25 +3299,33 @@ export class AppService {
     return (await this.selectRuntimeConfigWithGeneration(optionId)).runtimeConfigState
   }
 
+  /**
+   * `onSettled`: the environment is the one it will be, also after a failure. Not called if the
+   * session has moved meanwhile, because then nothing begins.
+   */
   async selectRuntimeConfigForHandoff(
     optionId: string,
-    expectedSessionGeneration: number
+    expectedSessionGeneration: number,
+    onSettled?: () => void
   ): Promise<DesktopRuntimeConfigHandoffSelection> {
     if (!Number.isSafeInteger(expectedSessionGeneration) || expectedSessionGeneration < 0) {
       throw new Error('invalid_session_generation')
     }
-    return this.selectRuntimeConfigWithGeneration(optionId, expectedSessionGeneration)
+    return this.selectRuntimeConfigWithGeneration(optionId, expectedSessionGeneration, onSettled)
   }
 
   private async selectRuntimeConfigWithGeneration(
     optionId: string,
-    expectedSessionGeneration?: number
+    expectedSessionGeneration?: number,
+    onSettled?: () => void
   ): Promise<DesktopRuntimeConfigHandoffSelection> {
+    let begun = false
     return this.withNativeAuthEnvironmentCommit(async () => {
       if (expectedSessionGeneration !== undefined) {
         this.assertSessionGeneration(expectedSessionGeneration)
         this.assertProfileHandoffSessionIsSignedOut()
       }
+      begun = true
       const state = getDesktopRuntimeConfigState()
       const selected = state.options.find(option => option.id === String(optionId || '').trim())
       const nextEnvKey = selected
@@ -3346,7 +3354,7 @@ export class AppService {
         runtimeConfigState: getDesktopRuntimeConfigState(),
         sessionGeneration: this.sessionGeneration,
       }
-    })
+    }).finally(() => begun && onSettled?.())
   }
 
   async clearRuntimeConfigSelection() {
@@ -3356,7 +3364,13 @@ export class AppService {
     })
   }
 
-  async saveRuntimeConfig(next: DesktopRuntimeConfig, expectedSessionGeneration?: number) {
+  /** `onSettled`: as in `selectRuntimeConfigForHandoff`. What follows it only waits for the server. */
+  async saveRuntimeConfig(
+    next: DesktopRuntimeConfig,
+    expectedSessionGeneration?: number,
+    onSettled?: () => void
+  ) {
+    let begun = false
     await this.withNativeAuthEnvironmentCommit(async () => {
       if (expectedSessionGeneration !== undefined) {
         if (!Number.isSafeInteger(expectedSessionGeneration) || expectedSessionGeneration < 0) {
@@ -3365,6 +3379,7 @@ export class AppService {
         this.assertSessionGeneration(expectedSessionGeneration)
         this.assertProfileHandoffSessionIsSignedOut()
       }
+      begun = true
       const nextEnvKey = resolveEnvKey(next.externalRestApiBaseUrl, next.rpcProxyBaseUrl || '')
       const sameUploadBoundary =
         nextEnvKey === getActiveEnvKey() &&
@@ -3375,7 +3390,7 @@ export class AppService {
         this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
       } else await this.applyRuntimeEnvironmentChange(() => saveDesktopRuntimeConfig(next))
       this.refreshActiveProfileOrigin()
-    })
+    }).finally(() => begun && onSettled?.())
     await this.resolveRuntimeConfigIfNeeded().catch(() => undefined)
     return getDesktopRuntimeConfigState()
   }
@@ -3522,7 +3537,8 @@ export class AppService {
     }
   }
 
-  async completeDesktopSetup(email: string, authorizationToken: string) {
+  /** `onSettled`: as in `selectRuntimeConfigForHandoff`. */
+  async completeDesktopSetup(email: string, authorizationToken: string, onSettled?: () => void) {
     const normalizedEmail = email.trim().toLowerCase()
     if (!normalizedEmail || !authorizationToken.trim()) {
       throw new Error('email and authorization token are required')
@@ -3549,8 +3565,10 @@ export class AppService {
         throw new Error('desktop setup configuration mismatch')
       }
 
+      let begun = false
       const committedGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
         this.assertSessionGeneration(setupGeneration)
+        begun = true
         // Links that came before any environment was set up are for this one.
         const hadEnvironment = isDesktopRuntimeConfigured()
         const previousBaseUrl = activeRestBaseUrl()
@@ -3571,7 +3589,7 @@ export class AppService {
         }
         this.refreshActiveProfileOrigin()
         return this.sessionGeneration
-      })
+      }).finally(() => begun && onSettled?.())
       const shouldResolve = await this.withNativeAuthEnvironmentCommit(
         async () => this.sessionGeneration === committedGeneration
       )
@@ -7685,6 +7703,7 @@ export class AppService {
     const targetHostRef = String(hostRef || '').trim()
     if (!server) throw new Error('mcpServerName is required')
     if (!targetHostRef) throw new Error('hostRef is required')
+    const sessionEpoch = this.sandboxUiSessionEpoch
     const ctx = contextId ? String(contextId).trim() || undefined : undefined
     if (options?.confirmShared) {
       const confirmed = await this.confirmSharedConnectorAction('connect', server)
@@ -7708,6 +7727,8 @@ export class AppService {
         throw error
       }
     }
+    // The authorize URL binds the grant to the session that fetched it.
+    this.assertSandboxUiSessionEpoch(sessionEpoch)
     await openExternalDataUrl(result.authorizeUrl, { requireHttps: true })
   }
 
@@ -7793,7 +7814,8 @@ export class AppService {
    * background-consent dialog of {@link requestSandboxUiOauthAuthorize}. The
    * `shared` copy names the Context blast radius; every disconnect carries the
    * revocation-latency note (D-5 — no immediate push; eviction is by idle
-   * timeout). Returns true iff the user confirmed.
+   * timeout). Returns true iff the user confirmed
+   * and is still signed in, in the same environment.
    */
   private async confirmSharedConnectorAction(
     action: 'connect' | 'disconnect',
@@ -7827,7 +7849,11 @@ export class AppService {
       message,
       detail,
     }
+    const askedBy = this.getCachedUserId()
+    const askedIn = getActiveEnvKey()
     const result = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+    // The dialog outlives a session, and what follows would go out as whoever is signed in by now.
+    if (this.getCachedUserId() !== askedBy || getActiveEnvKey() !== askedIn) return false
     return result.response === 1
   }
 

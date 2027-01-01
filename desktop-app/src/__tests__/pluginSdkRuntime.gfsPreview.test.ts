@@ -18,7 +18,11 @@ describe('PluginSdkRuntime GFS preview handoff', () => {
     vi.restoreAllMocks()
   })
 
-  it('includes the resolved resource version in the renderer IPC payload', async () => {
+  it.each([
+    ['ana', true],
+    ['bea', false],
+    [null, false],
+  ])('shows what ana opened with %s signed in when it is found: %s', async (by, opened) => {
     const userDataDir = await mkdtemp(path.join(os.tmpdir(), 'evenfire-plugin-preview-'))
     tempDirs.push(userDataDir)
     const send = vi.fn()
@@ -33,8 +37,14 @@ describe('PluginSdkRuntime GFS preview handoff', () => {
       version: 8,
       bytes: 80,
     }
+    let inside: string | null = 'ana'
     const service = {
-      resolveGfsUri: vi.fn().mockResolvedValue(resource),
+      getTokenMetadata: () => ({ hasSession: inside !== null }),
+      getCachedUserId: () => inside,
+      resolveGfsUri: async () => {
+        inside = by
+        return resource
+      },
     } as unknown as AppService
     const runtimeModule = await import('../pluginSdkRuntime.js')
     const runtime = new runtimeModule.PluginSdkRuntime({
@@ -43,10 +53,18 @@ describe('PluginSdkRuntime GFS preview handoff', () => {
       userDataDir,
     })
 
-    await expect(runtime.openGfsResource(resource.gfsUri)).resolves.toEqual({ opened: true })
-    expect(send).toHaveBeenCalledWith(
-      'pluginSdk:openGfsResource',
-      expect.objectContaining({ gfsUri: resource.gfsUri, version: 8 })
+    expect(await runtime.openGfsResource(resource.gfsUri)).toEqual(
+      opened ? { opened } : { opened, reason: 'unavailable' }
+    )
+    expect(send.mock.calls).toEqual(
+      opened
+        ? [
+            [
+              'pluginSdk:openGfsResource',
+              expect.objectContaining({ gfsUri: resource.gfsUri, version: 8 }),
+            ],
+          ]
+        : []
     )
   })
 })

@@ -189,7 +189,11 @@ describe('useAppController desktop environment handoff', () => {
 
   it('goes on in the next window, which says first that the saved token stayed', async () => {
     const { app, handoff, native, targetOptionId } = await openSwitchConfirmation()
-    const exits = new SessionExits({ document: new MainWindowDocument(), onLeaving() {} })
+    const exits = new SessionExits({
+      document: new MainWindowDocument(),
+      onLeaving() {},
+      retire() {},
+    })
     Object.assign(native.service, { beginSessionExit: () => exits.begin() })
     native.service.tokenStore.clearSessionToken.mockRejectedValueOnce(
       new Error('secure storage unavailable')

@@ -18,6 +18,7 @@ import {
   openExports,
   openUrl,
   otherEnvironment,
+  pluginNotifies,
   restart,
   startMain,
   temporaryFiles,
@@ -46,7 +47,12 @@ async function letAll(but = /^$/) {
     await let_(new RegExp(`^${next.label.replace(/[^\w ]/g, '.')}$`))
   }
 }
-beforeAll(startMain, 60_000)
+let getDesktopRuntimeConfigState: typeof import('../config.js').getDesktopRuntimeConfigState
+beforeAll(async () => {
+  const clean = await startMain()
+  ;({ getDesktopRuntimeConfigState } = await import('../config.js'))
+  return clean
+}, 60_000)
 beforeEach(async () => {
   // A test that failed half way leaves main waiting for a step.
   await letAll()
@@ -557,9 +563,13 @@ it('a setup that the window asked for just before a logout is dropped, and the n
   await letAll(/^setup /)
   openUrl('evenfire://logout')
   // The logout moved the generation, so main refuses the answer when it comes.
+  await letAll(/^setup /)
+  const next = doc()
   await letAll()
   expect(activeEnvironment()).not.toContain('two')
   expect(doc()!.shows).toBe(activeEnvironment())
+  // Nothing changed, and somebody may be typing there.
+  expect(doc()).toBe(next)
 })
 
 it('a window whose first load falls is given up, as in Electron, and the next one starts well', async () => {
@@ -774,8 +784,7 @@ it('the environment that Ana accepted is the one offered, although a link to ano
       isAuthenticated: false,
     }),
     getSessionGeneration: async () => world.service.getSessionGeneration(),
-    refreshRuntimeConfigState: async () =>
-      (await import('../config.js')).getDesktopRuntimeConfigState(),
+    refreshRuntimeConfigState: async () => getDesktopRuntimeConfigState(),
     handleSelectRuntimeConfig: async () => null,
     onSessionNeedsLoad: async () => undefined,
     requestEnvironmentSwitchConfirmation: async () => true,
@@ -857,4 +866,194 @@ it('an environment that changes although its choice could not be saved ends the 
     shows: 'https://api-two.example.test',
     ana: expect.stringMatching(/^dan/),
   })
+})
+
+it('the renderer falls during a login, and the document that replaces it ends up in the session', async () => {
+  void signIn('ana')
+  await let_(/asks auth:passwordLogin/)
+  doc()!.window.webContents.crash()
+  await letAll(/^login of/)
+  expect(doc()!.screen).toBe('login')
+  await letAll()
+  expect(currentSession()).toMatch(/^ana/)
+  expect(doc()!.screen).toBe('shell')
+  expect(world.reloads).toBe(2)
+})
+
+it('a login that fails for a window that fell leaves the next one as it is', async () => {
+  void doc()!
+    .invoke('auth:passwordLogin', { email: 'ana@example.test', password: 'bad' })
+    .catch(() => undefined)
+  await let_(/asks auth:passwordLogin/)
+  doc()!.window.webContents.crash()
+  await letAll(/^login of/)
+  const next = doc()
+  await letAll()
+  expect(doc()).toBe(next)
+  expect(world.reloads).toBe(1)
+})
+
+it.each([
+  ['selected', 'auth:selectRuntimeConfig', () => ({ optionId: otherEnvironment() })],
+  [
+    'selected from a link',
+    'auth:selectRuntimeConfigForHandoff',
+    () => ({
+      optionId: otherEnvironment(),
+      expectedSessionGeneration: world.service.getSessionGeneration(),
+    }),
+  ],
+  [
+    'saved',
+    'auth:saveRuntimeConfig',
+    () => ({
+      externalRestApiBaseUrl: 'https://api-two.example.test',
+      rpcProxyBaseUrl: '',
+      appName: 'two',
+    }),
+  ],
+  ['cleared', 'auth:clearRuntimeConfigSelection', () => undefined],
+  [
+    'deleted',
+    'auth:deleteRuntimeConfig',
+    () => ({ optionId: getDesktopRuntimeConfigState().activeOptionId }),
+  ],
+])(
+  'an environment %s by a window that falls is the one that the next window shows',
+  async (_, channel, payload) => {
+    const goOn = turnTaken()
+    ask(channel, payload())
+    await let_(new RegExp(`asks ${channel}$`))
+    doc()!.window.webContents.crash()
+    await letAll()
+    const next = doc()!
+    expect(next.shows).toBe('https://api.example.test')
+    goOn()
+    // Its file goes in a real disk.
+    await vi.waitFor(() => expect(activeEnvironment()).not.toBe('https://api.example.test'))
+    // At once: what the service goes on to ask the server may take long.
+    await letAll(/says of itself/)
+    expect(next.alive).toBe(false)
+    expect(doc()!.shows).toBe(activeEnvironment())
+    expect(activeEnvironment()).not.toBe('https://api.example.test')
+    await letAll()
+    expect(world.reloads).toBe(2)
+  }
+)
+
+it('a setup that outlives its window is shown by the next one, before its server answers', async () => {
+  world.saved.clear()
+  setup(forTwo)
+  await let_(/asks auth:completeDesktopSetup/)
+  doc()!.window.webContents.crash()
+  await letAll(/^setup /)
+  const next = doc()!
+  expect(next.shows).toBe('https://api.example.test')
+  await letAll(/says of itself/)
+  expect({ alive: next.alive, shows: doc()!.shows }).toEqual({
+    alive: false,
+    shows: 'https://api-two.example.test',
+  })
+})
+
+it('a window with unsaved text stays when a login outlives the one before it, and receives links', async () => {
+  void signIn('ana')
+  await let_(/asks auth:passwordLogin/)
+  doc()!.window.webContents.crash()
+  await letAll(/^login of/)
+  // Somebody gets in there meanwhile, and writes.
+  const d = doc()!
+  d.screen = 'shell'
+  d.unsavedText = true
+  await letAll(/^load \d+ commits/)
+  expect(world.reloads).toBe(2)
+  setup(forTwo)
+  expect(world.setups.get(forTwo)).toBe(0)
+  const asked = vi.spyOn(d, 'receive')
+  await letAll()
+  expect({ alive: d.alive, kept: d.kept, same: doc() === d }).toEqual({
+    alive: true,
+    kept: true,
+    same: true,
+  })
+  expect(world.setups.get(forTwo)).toBe(1)
+  // The user is asked about the text only for a close of their own.
+  const closesRefused = () =>
+    asked.mock.calls.filter(([channel]) => channel === 'editor:closeRefused').length
+  expect(closesRefused()).toBe(0)
+  world.windows[0]!.close()
+  expect({ closesRefused: closesRefused(), windows: world.windows.length }).toEqual({
+    closesRefused: 1,
+    windows: 1,
+  })
+
+  // An exit does not ask.
+  ask('auth:logout')
+  await letAll()
+  expect({ alive: d.alive, screen: doc()!.screen }).toEqual({ alive: false, screen: 'login' })
+  expect(world.broken).toEqual([])
+})
+
+it('an exit that comes while a window may still stay takes it all the same', async () => {
+  void signIn('ana')
+  await let_(/asks auth:passwordLogin/)
+  doc()!.window.webContents.crash()
+  await letAll(/^login of/)
+  const d = doc()!
+  d.screen = 'shell'
+  d.unsavedText = true
+  await letAll(/^load \d+ commits/)
+  openUrl('evenfire://logout')
+  // The exit is over when the document is asked.
+  await letAll(/^load \d+ commits/)
+  expect({ alive: d.alive, exits: world.exits }).toEqual({
+    alive: true,
+    exits: ['password_updated'],
+  })
+  await letAll()
+  expect({ alive: d.alive, session: currentSession(), screen: doc()!.screen }).toEqual({
+    alive: false,
+    session: null,
+    screen: 'login',
+  })
+})
+
+it('a click on a notification of Ana, on its way while she leaves, does nothing for Bea', async () => {
+  await inside('ana')
+  ask('notifications:show', { id: 'n', title: 't', actions: [{ action: 'approve', title: 'Yes' }] })
+  void pluginNotifies()
+  await letAll()
+  expect(world.notifications.map(({ shown }) => shown)).toEqual([true, true])
+  ask('auth:logout')
+  await letAll()
+  expect(world.notifications.map(({ shown }) => shown)).toEqual([false, false])
+  await inside('bea')
+  const received = vi.spyOn(doc()!, 'receive')
+  for (const notification of world.notifications) {
+    notification.click('click')
+    notification.click('action')
+  }
+  expect(received).not.toHaveBeenCalled()
+})
+
+it('a window that stays after an exit was called off neither says that it is signing out nor takes the focus', async () => {
+  void signIn('ana')
+  await let_(/asks auth:passwordLogin/)
+  doc()!.window.webContents.crash()
+  await letAll(/^login of/)
+  const d = doc()!
+  d.screen = 'shell'
+  d.unsavedText = true
+  const exit = world.service.beginSessionExit()
+  expect(d.signingOut).toBe(true)
+  await letAll(/^load \d+ commits/)
+  exit.calledOff()
+  const focus = vi.spyOn(world.windows[0]!, 'focus')
+  await letAll()
+  expect({ kept: d.kept, signingOut: d.signingOut, same: doc() === d }).toEqual({
+    kept: true,
+    signingOut: false,
+    same: true,
+  })
+  expect(focus).not.toHaveBeenCalled()
 })

@@ -12,12 +12,15 @@ export interface ReplaceableWindow {
  * - `idle`: nothing pending.
  * - `waiting`: a load is running. Reloading over the first one rejects `loadURL`, and `createWindow`
  *   then destroys the window, so the reload waits for the load to stop.
- * - `reloading`: the reload was asked for and its document has not arrived.
+ * - `reloading`: the reload was asked for and its document has not arrived, or refused to go.
  */
 export class MainWindowDocument {
   private window: ReplaceableWindow | null = null
   private replacement: 'idle' | 'waiting' | 'reloading' = 'idle'
-  private ready = false
+  /** The replacement is given up if the document refuses to unload. */
+  private mayStay = false
+  /** The document said that it can receive messages, which it does only once. */
+  private announced = false
   /**
    * The exits from a session that were asked for and are not over. Each one takes away only itself:
    * one that does not happen says nothing of another that waits behind it. They outlive the window,
@@ -52,44 +55,58 @@ export class MainWindowDocument {
 
   /** Whoever asks while a replacement is pending shares it. */
   replace(): void {
-    if (!this.window) return
-    this.ready = false
-    if (this.replacement !== 'idle') return
-    if (this.window.isLoading()) this.replacement = 'waiting'
-    else this.reload()
+    this.mayStay = false
+    this.begin()
+  }
+
+  /**
+   * What this document shows is no longer so, and nobody told it: the one that asked for the change is
+   * gone. No session ended, so text that the user has not saved keeps the document.
+   */
+  refresh(): void {
+    if (this.replacement === 'idle') this.mayStay = true
+    this.begin()
+  }
+
+  /** The document refused to unload, and it stays. Answers what wanted it gone. */
+  onUnloadVetoed(): 'close' | 'refresh' {
+    if (this.replacement !== 'reloading') return 'close'
+    this.replacement = 'idle'
+    return 'refresh'
   }
 
   /** A new document took the place of the previous one. */
   onCommitted(): void {
-    this.ready = false
+    this.announced = false
     if (this.replacement === 'reloading') this.replacement = 'idle'
   }
 
   onLoadStopped(): void {
     if (this.replacement === 'waiting') this.reload()
-    // The reload failed or its renderer crashed: nothing is pending, and whoever asks next may try again.
-    else this.replacement = 'idle'
+    else if (this.replacement === 'reloading') {
+      // It failed or its renderer crashed, and the window is empty. Whoever asks next may try again.
+      this.announced = false
+      this.replacement = 'idle'
+    }
   }
 
   /** The renderer process is gone, and with it any document it had. */
   onProcessGone(options: { restart: boolean }): void {
-    this.ready = false
+    this.announced = false
     if (options.restart) this.replace()
   }
 
-  /**
-   * The document says that it can receive messages. Refused to one that is about to be replaced or
-   * was already: a message to it would be lost.
-   */
+  /** The document says that it can receive messages. Refused to one that was already replaced. */
   onReady(documentToken: string | null): boolean {
-    if (!this.window || this.replacement !== 'idle') return false
-    if (documentToken === null || documentToken !== this.window.documentToken()) return false
-    this.ready = true
+    if (!this.window || documentToken === null) return false
+    if (documentToken !== this.window.documentToken()) return false
+    this.announced = true
     return true
   }
 
+  /** A message to a document that is about to be replaced would be lost. */
   isReady(): boolean {
-    return this.ready && this.exits.size === 0
+    return this.announced && !this.isBeingReplaced()
   }
 
   isLeaving(): boolean {
@@ -107,7 +124,13 @@ export class MainWindowDocument {
    * covered, so the user could not save what it holds.
    */
   ignoresUnloadVeto(): boolean {
-    return this.isBeingReplaced()
+    return this.isLeaving() || (this.replacement !== 'idle' && !this.mayStay)
+  }
+
+  private begin(): void {
+    if (!this.window || this.replacement !== 'idle') return
+    if (this.window.isLoading()) this.replacement = 'waiting'
+    else this.reload()
   }
 
   private reload(): void {
@@ -117,6 +140,6 @@ export class MainWindowDocument {
 
   private reset(): void {
     this.replacement = 'idle'
-    this.ready = false
+    this.announced = false
   }
 }

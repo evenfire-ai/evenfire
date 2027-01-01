@@ -16,14 +16,15 @@ function mainWindow() {
   document.attach({ isLoading: () => false, reload, documentToken: () => 'document' })
   document.onReady('document')
   const onLeaving = vi.fn()
-  const exits = new SessionExits({ document, onLeaving })
+  const retire = vi.fn()
+  const exits = new SessionExits({ document, onLeaving, retire })
   /** The document that the reload brings, once it has booted. */
   const nextDocument = () => {
     document.onCommitted()
     document.onLoadStopped()
     return document.onReady('document')
   }
-  return { document, exits, reload, onLeaving, nextDocument }
+  return { document, exits, reload, onLeaving, retire, nextDocument }
 }
 
 describe('SessionExits', () => {

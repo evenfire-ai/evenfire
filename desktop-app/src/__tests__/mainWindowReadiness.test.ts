@@ -93,7 +93,8 @@ describe('the document of the main window', () => {
     window.crash()
     expect(document.isReady()).toBe(false)
     expect(window.reloads).toBe(1)
-    expect(document.onReady(token)).toBe(false)
+    document.onReady(token)
+    expect(document.isReady()).toBe(false)
     const next = window.commit()
     window.stop()
     expect(document.onReady(next)).toBe(true)
@@ -107,7 +108,8 @@ describe('the document of the main window', () => {
     expect(window.reloads).toBe(0)
     // Its load goes on in another process, but this document is to be replaced.
     const passing = window.commit()
-    expect(document.onReady(passing)).toBe(false)
+    document.onReady(passing)
+    expect(document.isReady()).toBe(false)
     window.stop()
     expect(window.reloads).toBe(1)
     const next = window.commit()
@@ -171,11 +173,52 @@ describe('the document of the main window', () => {
     expect(closes()).toBe(true)
     exit.calledOff()
     expect(closes()).toBe(false)
-    expect(onUnloadVetoed).toHaveBeenCalledOnce()
+    expect(onUnloadVetoed.mock.calls).toEqual([['close']])
     // Over, with its reload waiting for a load to stop.
     window.startLoad()
     document.beginExit().done()
     expect(closes()).toBe(true)
+  })
+
+  it('may refuse a refresh, and is then ready again, also if it only started meanwhile', () => {
+    const { window, document, onUnloadVetoed } = openReady()
+    window.vetoes = true
+    document.refresh()
+    expect(onUnloadVetoed).toHaveBeenLastCalledWith('refresh')
+    expect([document.isReady(), document.isBeingReplaced()]).toEqual([true, false])
+
+    const starting = open()
+    starting.window.startLoad()
+    const token = starting.window.commit()
+    starting.document.refresh()
+    starting.window.vetoes = true
+    starting.document.onReady(token)
+    expect(starting.document.isReady()).toBe(false)
+    starting.window.stop()
+    expect(starting.onUnloadVetoed).toHaveBeenLastCalledWith('refresh')
+    expect(starting.document.isReady()).toBe(true)
+  })
+
+  it('may not refuse once somebody else needs it gone, and takes a refresh without unsaved text', () => {
+    const { window, document, onUnloadVetoed } = openReady()
+    window.startLoad()
+    document.refresh()
+    document.replace()
+    window.vetoes = true
+    window.stop()
+    expect(onUnloadVetoed).not.toHaveBeenCalled()
+    expect(window.reloads).toBe(1)
+    window.commit()
+    window.stop()
+
+    window.vetoes = false
+    document.refresh()
+    document.refresh()
+    expect(window.reloads).toBe(2)
+    const next = window.commit()
+    window.stop()
+    expect(document.onReady(next)).toBe(true)
+    expect(document.isReady()).toBe(true)
   })
 
   it('is reloaded again when its reload crashed or failed', () => {

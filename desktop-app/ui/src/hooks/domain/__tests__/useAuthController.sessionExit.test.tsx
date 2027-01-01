@@ -50,7 +50,11 @@ afterEach(cleanup)
 
 /** Main's own answer to the window that follows these exits. */
 function mainAfter(...exits: SessionExit[]) {
-  const sessionExits = new SessionExits({ document: new MainWindowDocument(), onLeaving() {} })
+  const sessionExits = new SessionExits({
+    document: new MainWindowDocument(),
+    onLeaving() {},
+    retire() {},
+  })
   exits.forEach(exit => sessionExits.begin().ended(exit, ['acme']))
   main.mockImplementation(async () => structuredClone(sessionExits.lastFor(signedInUserId)))
 }

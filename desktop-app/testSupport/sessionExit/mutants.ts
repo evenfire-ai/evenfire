@@ -67,15 +67,15 @@ export const mutants: Record<string, Mutant> = {
   },
   twoReloadsPending: {
     file: window,
-    find: "    if (this.replacement !== 'idle') return\n",
-    replace: '',
+    find: "    if (!this.window || this.replacement !== 'idle') return\n",
+    replace: '    if (!this.window) return\n',
     cause: /I7/,
   },
   // What arrives from the moment the exit is asked for is for the next window.
   linkToDyingDocument: {
     file: window,
-    find: 'return this.ready && this.exits.size === 0',
-    replace: 'return this.ready',
+    find: 'return this.announced && !this.isBeingReplaced()',
+    replace: 'return this.announced',
     cause: lateMessage,
   },
   logoutAnnouncedInQueue: {
@@ -114,14 +114,15 @@ export const mutants: Record<string, Mutant> = {
   },
   calledOffKeepsLinks: {
     file: main,
-    find: '    if (!leaving) deliverHeldLinks(mainWindow)\n',
-    replace: '',
+    find: '    if (mainWindow && !mainWindow.isDestroyed()) tellWhetherItStays(mainWindow)\n',
+    replace:
+      "    mainWindow?.webContents.send('auth:signingOut', mainWindowDocument.isLeaving())\n",
     cause: /an environment that does not change after all/,
     by: 'scenarios',
   },
   signingOutUnsaid: {
     file: main,
-    find: "    mainWindow.webContents.send('auth:signingOut', leaving)\n",
+    find: '    if (mainWindow && !mainWindow.isDestroyed()) tellWhetherItStays(mainWindow)\n',
     replace: '',
     cause: /I4 the window does not say/,
   },
@@ -168,14 +169,14 @@ export const mutants: Record<string, Mutant> = {
   },
   vetoStopsReload: {
     file: window,
-    find: 'ignoresUnloadVeto(): boolean {\n    return this.isBeingReplaced()',
-    replace: 'ignoresUnloadVeto(): boolean {\n    return false',
-    cause: appOfAna,
+    find: "return this.isLeaving() || (this.replacement !== 'idle' && !this.mayStay)",
+    replace: 'return false',
+    cause: /I4 unsaved text kept/,
   },
   vetoKeepsLeavingWindowOpen: {
     file: window,
-    find: 'ignoresUnloadVeto(): boolean {\n    return this.isBeingReplaced()',
-    replace: "ignoresUnloadVeto(): boolean {\n    return this.replacement !== 'idle'",
+    find: "return this.isLeaving() || (this.replacement !== 'idle' && !this.mayStay)",
+    replace: "return this.replacement !== 'idle' && !this.mayStay",
     cause: /a window with unsaved text closes/,
     by: 'scenarios',
   },
@@ -200,8 +201,8 @@ export const mutants: Record<string, Mutant> = {
   },
   exitClearsLateLinks: {
     file: main,
-    find: '  onLeaving: leaving => {\n',
-    replace: '  onLeaving: leaving => {\n    setTimeout(() => sandboxUiDeepLinkQueue.clear())\n',
+    find: '  onLeaving: () => {\n',
+    replace: '  onLeaving: () => {\n    setTimeout(() => sandboxUiDeepLinkQueue.clear())\n',
     cause: /I6 offered/,
   },
   emptyExitClearsLinks: {
@@ -456,6 +457,222 @@ export const mutants: Record<string, Mutant> = {
     find: '            this.invalidateSandboxUiSession({ cause: { setupToken: authorizationToken } })\n',
     replace: '            void 0\n',
     cause: /I6 offered|I2 (ns|gfs)/,
+  },
+  // What main shows of the user who left.
+  exitKeepsNotifications: {
+    file: main,
+    find: '  retire: () => shownNotifications.closeAll(),\n',
+    replace: '  retire: () => undefined,\n',
+    cause: /C5 a notification/,
+  },
+  lateNotification: {
+    file: 'src/ipc.ts',
+    find: '    if (!service.getCachedUserId()) return { supported: true, id }\n',
+    replace: '',
+    cause: /C5 a notification/,
+  },
+  pluginNotificationKept: {
+    file: 'src/pluginSdkRuntime.ts',
+    find: 'const sessionGoesOn = shownNotifications.add(notification)',
+    replace: 'const sessionGoesOn = () => true',
+    cause: /C5 a notification/,
+  },
+  latePluginNotification: {
+    file: 'src/pluginSdkRuntime.ts',
+    find: "    if (!this.currentUserId()) return { delivered: false, reason: 'failed' }\n",
+    replace: '',
+    cause: /C5 a notification|shows nothing once/,
+    by: 'src/__tests__/pluginSdkRuntime.notificationDelivery.test.ts',
+  },
+  clickOutlivesSession: {
+    file: 'src/shownNotifications.ts',
+    find: 'return () => this.exits === exits',
+    replace: 'return () => true',
+    cause: /C5 a click/,
+  },
+  'dialogOutlivesSession:user': {
+    file: service,
+    find: 'if (this.getCachedUserId() !== askedBy || getActiveEnvKey() !== askedIn)',
+    replace: 'if (getActiveEnvKey() !== askedIn)',
+    cause: /connects nothing with/,
+    by: 'src/__tests__/appService.mcpConnectorDisconnect.test.ts',
+  },
+  'dialogOutlivesSession:environment': {
+    file: service,
+    find: 'if (this.getCachedUserId() !== askedBy || getActiveEnvKey() !== askedIn)',
+    replace: 'if (this.getCachedUserId() !== askedBy)',
+    cause: /the same user in another environment/,
+    by: 'src/__tests__/appService.mcpConnectorDisconnect.test.ts',
+  },
+  authorizeUrlOutlivesSession: {
+    file: service,
+    find: '    // The authorize URL binds the grant to the session that fetched it.\n    this.assertSandboxUiSessionEpoch(sessionEpoch)\n',
+    replace: '',
+    cause: /is not opened with somebody else/,
+    by: 'src/__tests__/appService.mcpConnectorDisconnect.test.ts',
+  },
+  pluginFileOutlivesSession: {
+    file: 'src/pluginSdkRuntime.ts',
+    find: "    if (this.currentUserId() !== userId || getActiveEnvKey() !== envKey)\n      return { opened: false, reason: 'unavailable' }\n",
+    replace: '',
+    cause: /shows what ana opened with (bea|null)/,
+    by: 'src/__tests__/pluginSdkRuntime.gfsPreview.test.ts',
+  },
+  auditBlamesTheNext: {
+    file: 'src/pluginSdkBroker.ts',
+    find: "{ code: 'unauthenticated' }, asker)",
+    replace: "{ code: 'unauthenticated' })",
+    cause: /gives nothing to a request whose user left/,
+    by: 'src/__tests__/pluginSdkBroker.test.ts',
+  },
+  earlierNotificationsStay: {
+    file: 'src/shownNotifications.ts',
+    find: '      Notification.removeAll?.()\n',
+    replace: '',
+    cause: /those of an earlier run/,
+    by: 'src/__tests__/shownNotifications.test.ts',
+  },
+  bannerTakenForClosed: {
+    file: 'src/shownNotifications.ts',
+    find: "if (details?.reason !== 'timedOut') this",
+    replace: 'this',
+    cause: /closes what is still there/,
+    by: 'src/__tests__/shownNotifications.test.ts',
+  },
+  ...Object.fromEntries(
+    (
+      [
+        [
+          'pluginCacheCrossesUsers',
+          '[grantKey.envKey, userId, capability, params]',
+          '[capability, params]',
+          /the cached answer of another/,
+        ],
+        [
+          'pluginCacheKeepsWhatCrossed',
+          ' && this.invalidations === invalidations',
+          '',
+          /an answer that an invalidation crossed/,
+        ],
+        [
+          'pluginAsksAsTheNext',
+          '    if (!isStillTheirs()) return this.refuseWhoLeft(surface, capability, grantKey)\n\n    const cacheKey',
+          '    const cacheKey',
+          /asks nothing in the name of/,
+        ],
+        [
+          'pluginAnswersWhoLeft',
+          '    if (!isStillTheirs()) return this.refuseWhoLeft(surface, capability, grantKey)\n\n    const serialized',
+          '    const serialized',
+          /gives nothing to a request whose user left/,
+        ],
+      ] as const
+    ).map(([name, find, replace, cause]): [string, Mutant] => [
+      name,
+      {
+        file: 'src/pluginSdkBroker.ts',
+        find,
+        replace,
+        cause,
+        by: 'src/__tests__/pluginSdkBroker.test.ts',
+      },
+    ])
+  ),
+  // What outlives the document that asked for it.
+  orphanLogin: {
+    file: 'src/ipc.ts',
+    find: '      signedIn()\n',
+    replace: '',
+    cause: /the renderer falls during a login/,
+    by: 'scenarios',
+  },
+  'orphanEnvironmentChange:setup': {
+    file: service,
+    find: '        return this.sessionGeneration\n      }).finally(() => begun && onSettled?.())',
+    replace: '        return this.sessionGeneration\n      })',
+    cause: /a setup that outlives its window/,
+    by: 'scenarios',
+  },
+  ...Object.fromEntries(
+    (
+      [
+        ['selected', '.selectRuntimeConfig(sanitizeString(payload?.optionId))\n      '],
+        ['cleared', 'service.clearRuntimeConfigSelection()'],
+        ['deleted', '.deleteRuntimeConfig(sanitizeString(payload?.optionId))\n      '],
+      ] as const
+    ).map(([how, call]): [string, Mutant] => [
+      `orphanEnvironmentChange:${how}`,
+      {
+        file: 'src/ipc.ts',
+        find: `${call}.finally(refreshIfGone(event))`,
+        replace: call,
+        cause: new RegExp(`an environment ${how} by a window that falls`),
+        by: 'scenarios',
+      },
+    ])
+  ),
+  'orphanEnvironmentChange:selected from a link': {
+    file: service,
+    find: '        sessionGeneration: this.sessionGeneration,\n      }\n    }).finally(() => begun && onSettled?.())',
+    replace: '        sessionGeneration: this.sessionGeneration,\n      }\n    })',
+    cause: /an environment selected from a link by a window that falls/,
+    by: 'scenarios',
+  },
+  refusedSetupReloads: {
+    file: service,
+    find: '        return this.sessionGeneration\n      }).finally(() => begun && onSettled?.())',
+    replace: '        return this.sessionGeneration\n      }).finally(() => onSettled?.())',
+    cause: /just before a logout is dropped/,
+    by: 'scenarios',
+  },
+  'orphanEnvironmentChange:saved': {
+    file: service,
+    find: '      this.refreshActiveProfileOrigin()\n    }).finally(() => begun && onSettled?.())',
+    replace: '      this.refreshActiveProfileOrigin()\n    })',
+    cause: /an environment saved by a window that falls/,
+    by: 'scenarios',
+  },
+  refreshLosesUnsavedText: {
+    file: window,
+    find: "    if (this.replacement === 'idle') this.mayStay = true\n",
+    replace: '',
+    cause: /a window with unsaved text stays/,
+    by: 'scenarios',
+  },
+  exitMayBeRefused: {
+    file: window,
+    find: '    this.mayStay = false\n    this.begin()\n',
+    replace: '    this.begin()\n',
+    cause: /an exit that comes while a window may still stay/,
+    by: 'scenarios',
+  },
+  vetoLeavesItUnready: {
+    file: window,
+    find: "    if (this.replacement !== 'reloading') return 'close'\n    this.replacement = 'idle'\n",
+    replace: "    return 'refresh'\n",
+    cause: /a window with unsaved text stays/,
+    by: 'scenarios',
+  },
+  vetoKeepsLinks: {
+    file: main,
+    find: '  if (!mainWindowDocument.isBeingReplaced()) deliverHeldLinks(window)\n',
+    replace: '',
+    cause: /a window with unsaved text stays/,
+    by: 'scenarios',
+  },
+  refreshAsksTheUser: {
+    file: main,
+    find: "      if (wanted === 'refresh') return tellWhetherItStays(window)\n",
+    replace: "      if (wanted === 'refresh') tellWhetherItStays(window)\n",
+    cause: /a window with unsaved text stays/,
+    by: 'scenarios',
+  },
+  signingOutStays: {
+    file: main,
+    find: "  window.webContents.send('auth:signingOut', mainWindowDocument.isLeaving())\n",
+    replace: '',
+    cause: /stays after an exit was called off/,
+    by: 'scenarios',
   },
   // What a document left open.
   streamsOutliveDocument: {
