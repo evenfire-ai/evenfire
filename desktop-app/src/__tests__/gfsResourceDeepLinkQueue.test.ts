@@ -3,7 +3,6 @@ import { buildGfsResourceDeepLink, parseGfsResourceDeepLink } from '@clerum/desk
 import {
   GfsResourceDeepLinkQueue,
   GfsUserNavigationGeneration,
-  createLogoutWithGfsResourceDeepLinkClear,
 } from '../gfsResourceDeepLinkQueue.js'
 
 function parseProducedUri(uri: string) {
@@ -79,48 +78,5 @@ describe('GfsResourceDeepLinkQueue', () => {
     const next = queue.enqueue(parseProducedUri('gfs://main/00000000000000000000000000000002'))
     expect(next.id).toBe(first.id + 1)
     expect(queue.list()).toEqual([next])
-  })
-
-  it('clears the prior principal at logout and retains links accepted afterward', async () => {
-    const queue = new GfsResourceDeepLinkQueue()
-    const userALink = queue.enqueue(parseProducedUri('gfs://main/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
-    const logout = vi.fn(async () => undefined)
-    const logoutAndClear = createLogoutWithGfsResourceDeepLinkClear(queue, logout)
-
-    await logoutAndClear()
-    expect(logout).toHaveBeenCalledOnce()
-    expect(queue.list()).toEqual([])
-
-    const userBLink = queue.enqueue(parseProducedUri('gfs://main/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'))
-    expect(userBLink.id).toBeGreaterThan(userALink.id)
-    expect(queue.list()).toEqual([userBLink])
-  })
-
-  it('clears links activated while the logout operation is pending', async () => {
-    const queue = new GfsResourceDeepLinkQueue()
-    let finishLogout!: () => void
-    const logout = vi.fn(
-      () =>
-        new Promise<void>(resolve => {
-          finishLogout = resolve
-        })
-    )
-    const logoutAndClear = createLogoutWithGfsResourceDeepLinkClear(queue, logout)
-    const logoutOperation = logoutAndClear()
-
-    expect(logout).toHaveBeenCalledOnce()
-    const inFlightPrincipalLink = queue.enqueue(
-      parseProducedUri('gfs://main/cccccccccccccccccccccccccccccccc')
-    )
-    expect(queue.list()).toEqual([inFlightPrincipalLink])
-
-    finishLogout()
-    await logoutOperation
-    expect(queue.list()).toEqual([])
-
-    const postLogoutLink = queue.enqueue(
-      parseProducedUri('gfs://main/dddddddddddddddddddddddddddddddd')
-    )
-    expect(queue.list()).toEqual([postLogoutLink])
   })
 })

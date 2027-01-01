@@ -186,8 +186,9 @@ function installBridge(harness: BrowserSignInHarness) {
         if (desktopEnvironmentListener === listener) desktopEnvironmentListener = null
       }
     }),
-    onExternalLogout: vi.fn(() => () => undefined),
-    onSessionCleared: vi.fn(() => () => undefined),
+    onSigningOut: vi.fn(() => () => undefined),
+    isSigningOut: vi.fn(async () => false),
+    getLastSessionExit: vi.fn(async () => null),
     onSessionRenewalChanged: vi.fn(() => () => undefined),
   }
   window.clerum = { ...window.clerum, auth: { ...window.clerum?.auth, ...auth } } as never
@@ -242,8 +243,6 @@ async function mountController(bridge: Bridge) {
     const controller = useAuthController({
       setStatus,
       onSessionNeedsLoad,
-      onSessionEnded: vi.fn(),
-      logoutForEnvironmentMismatch: vi.fn(async () => null),
     })
     setBooting = controller.setBooting
     shown.push(controller.loginScreen)
@@ -504,28 +503,22 @@ type PageMount = Awaited<ReturnType<typeof mountAuthPage>>
 /**
  * The existing `AuthPage` inside an `AuthContext.Provider` fed by the real controller, as `App`
  * feeds it. `probe.renders` records what each render showed, so a test can tell whether React
- * has committed. With `boot: false` the session load leaves `booting` set.
+ * has committed. With `boot: false` the session load never ends, which leaves `booting` set.
  */
 async function mountAuthPage(bridge: Bridge, { boot = true }: { boot?: boolean } = {}) {
   const setStatus = vi.fn()
   const handleLogout = vi.fn(async () => undefined)
-  const onSessionEnded = vi.fn()
-  const logoutForEnvironmentMismatch = vi.fn(async () => null)
   const probe: {
     current: Controller | null
     renders: Array<Readonly<{ authTransitioning: boolean; busy: boolean }>>
   } = { current: null, renders: [] }
-  // A signed-out load ends booting, as the app's session load does.
-  const onSessionNeedsLoad = vi.fn(async () => {
-    if (boot) probe.current?.setBooting(false)
-  })
+  // Booting goes on until the first load ends.
+  const onSessionNeedsLoad = vi.fn(() => (boot ? Promise.resolve() : new Promise<void>(() => {})))
 
   function Page() {
     const controller = useAuthController({
       setStatus,
       onSessionNeedsLoad,
-      onSessionEnded,
-      logoutForEnvironmentMismatch,
     })
     probe.current = controller
     probe.renders.push({ authTransitioning: controller.authTransitioning, busy: controller.busy })

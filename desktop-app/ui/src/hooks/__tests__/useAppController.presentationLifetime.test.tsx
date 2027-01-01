@@ -21,7 +21,7 @@ afterEach(() => {
 })
 
 it('publishes presentation lifetime independently of unavailable editor service', async () => {
-  const { handle, clerum } = installAppControllerClerum()
+  const { handle } = installAppControllerClerum()
   const session = {
     authenticated: true,
     me: HARNESS_ME,
@@ -137,18 +137,6 @@ it('publishes presentation lifetime independently of unavailable editor service'
   } as never)
   await act(async () => app.result.current.loadSession())
   expect(currentPresentation()).toBe(newerPresentation)
-  const editorNotice = vi.fn(() => expect(lifetime.current()).toBeNull())
-  const presentationNotice = vi.fn(() => expect(owner.getWorkspace()).toBeNull())
-  const removeEditor = owner.subscribe(editorNotice)
-  const removePresentation = lifetime.subscribe(presentationNotice)
-  const auth = (clerum as unknown as { auth: { onExternalLogout: ReturnType<typeof vi.fn> } }).auth
-  const externalLogout = auth.onExternalLogout.mock.calls.at(-1)?.[0] as () => void
-  act(() => externalLogout())
-  expect(editorNotice).toHaveBeenCalledOnce()
-  expect(presentationNotice).toHaveBeenCalledOnce()
-  expect(lifetime.current()).toBeNull()
-  removeEditor()
-  removePresentation()
 })
 
 it('does not bind an outer renderer projection to a reentrant newer lifetime', async () => {

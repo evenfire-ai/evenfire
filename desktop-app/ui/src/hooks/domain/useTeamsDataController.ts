@@ -66,11 +66,6 @@ export function useTeamsDataController() {
     await refreshInitialDirectory()
   }, [queryClient, refreshInitialDirectory])
 
-  const reset = useCallback(() => {
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.teamsDirectory })
-    initialLastUpdatedAtRef.current = Date.now()
-  }, [queryClient])
-
   const teamDirectory = useMemo(
     () => buildTeamDirectoryMap(directoryQuery.data),
     [directoryQuery.data]
@@ -94,7 +89,6 @@ export function useTeamsDataController() {
       refresh,
       refreshInitialDirectory,
       ensureHydrated,
-      reset,
     }),
     [
       currentTeamId,
@@ -106,7 +100,6 @@ export function useTeamsDataController() {
       ensureHydrated,
       refresh,
       refreshInitialDirectory,
-      reset,
       teamDirectory,
     ]
   )

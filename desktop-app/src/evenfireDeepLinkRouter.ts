@@ -144,9 +144,7 @@ export function createEvenfireDeepLinkRouter<TWindow extends RendererTarget>(
   const logout = (): void => {
     void options.logout().finally(() => {
       const window = options.getWindow()
-      if (!window || window.isDestroyed()) return
-      options.focusMainWindow()
-      window.webContents.send('auth:externalLogout')
+      if (window && !window.isDestroyed()) options.focusMainWindow()
     })
   }
 

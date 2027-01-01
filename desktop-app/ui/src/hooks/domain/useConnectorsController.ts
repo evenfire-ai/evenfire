@@ -51,7 +51,7 @@ export function useConnectorsController() {
   // Mirrors the sibling data-controllers (useMcpServersDataController /
   // useContextsDataController): the query is app-coordinated, never
   // self-enabling. `useAppController` owns the initial load (post-auth
-  // bootstrap) and the identity teardown (`reset` on logout / team-switch),
+  // bootstrap) and the teardown when the team changes (`reset`),
   // so a nav to the panel only READS cache and a team-switch cannot leak the
   // previous identity's OAuth authorization state (the key is identity-unscoped).
   const query = useQuery({

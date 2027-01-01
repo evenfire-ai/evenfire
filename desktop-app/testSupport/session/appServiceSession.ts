@@ -1,9 +1,10 @@
 import { vi } from 'vitest'
-import type { AppService } from '../../src/appService.js'
+import type { AppService, AppServiceOptions } from '../../src/appService.js'
 import type { GfsWatchClientDeps } from '../../src/gfs/watchClient.js'
 import type { SessionRenewalState } from '../../src/types.js'
 import { createNativeCommitTestHarness } from '../appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../authTestFixtures.js'
+import { exitsTo } from '../sessionExits.js'
 import { sessionUuid, signJwt } from '../sessionTokens.js'
 import { FakeSessionServer, claimsOf } from './fakeSessionServer.js'
 import { SimClock, type TimerId } from './simClock.js'
@@ -69,9 +70,14 @@ export type AppSessionOptions = {
   /** Session-authenticated routes only this test needs, keyed by `METHOD /path`. */
   routes?: Record<string, (body: unknown) => Answer>
   watchFetch?: GfsWatchClientDeps['fetch']
+  appService?: Pick<AppServiceOptions, 'beginSessionExit' | 'isWindowBeingReplaced'>
 }
 
-export async function createAppSession({ routes = {}, watchFetch }: AppSessionOptions = {}) {
+export async function createAppSession({
+  routes = {},
+  watchFetch,
+  appService,
+}: AppSessionOptions = {}) {
   const clock = new SimClock(Date.now())
   const server = new FakeSessionServer(() => clock.serverNow())
   /** The one of the second environment. */
@@ -80,7 +86,7 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
   const holds: Hold[] = []
   const renewalStates: SessionRenewalState[] = []
   const overrides = new Map<string, Answer>()
-  const sessionCleared = vi.fn()
+  const sessionEnded = vi.fn()
   let offline = false
 
   const sessionClock = {
@@ -92,11 +98,12 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
   const harness = await createNativeCommitTestHarness({
     appService: {
       sessionClock,
-      onSessionCleared: sessionCleared,
+      ...exitsTo(sessionEnded),
       onSessionRenewalChanged: state => renewalStates.push(state),
       ...(watchFetch
         ? { gfsWatch: { fetch: watchFetch, clock: sessionClock, random: () => 0 } }
         : {}),
+      ...appService,
     },
   })
   const app = harness.service as unknown as AppService
@@ -205,7 +212,7 @@ export async function createAppSession({ routes = {}, watchFetch }: AppSessionOp
     server,
     serverB,
     renewalStates,
-    sessionCleared,
+    sessionEnded,
     settle,
     /** What a route answers from now on, whatever the server thinks of the token. */
     overrides,

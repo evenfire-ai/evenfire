@@ -63,7 +63,6 @@ import {
   HostMessageAttachment,
   HostMessageRequest,
   HostStatusStreamEvent,
-  type LogoutResult,
   TaskProgressStreamEvent,
   type UpdateNotificationPreferencesInput,
   WorkflowNotificationStreamEvent,
@@ -863,9 +862,12 @@ function sanitizeDesktopNotificationActions(
     .slice(0, 3)
 }
 
+/** The environment of a link that asked for the logout. The next window goes on with it. */
+export type NextEnvironment = { externalRestApiBaseUrl: string; appName: string }
+
 export function registerIpcHandlers(
   service: AppService,
-  logout: () => Promise<LogoutResult>,
+  logout: (nextEnvironment?: NextEnvironment) => Promise<unknown>,
   getMainWindow: () => BrowserWindow | null = () => null
 ): void {
   const activeDesktopNotifications = new Map<string, Notification>()
@@ -1066,10 +1068,15 @@ export function registerIpcHandlers(
     assertTrustedSender(event)
     return service.openDesktopRelease(sanitizeString(payload?.releaseUrl))
   })
-  ipcMain.handle('auth:logout', async event => {
+  ipcMain.handle('auth:logout', async (event, payload?: { nextEnvironment?: unknown }) => {
     assertTrustedSender(event)
-    const { sessionGeneration, savedTokenLeft } = await logout()
-    return { ok: true, sessionGeneration, savedTokenLeft }
+    const next = payload?.nextEnvironment as Partial<NextEnvironment> | undefined
+    await logout(
+      next && {
+        externalRestApiBaseUrl: sanitizeString(next.externalRestApiBaseUrl),
+        appName: sanitizeString(next.appName),
+      }
+    )
   })
 
   ipcMain.handle('notifications:isSupported', async event => {

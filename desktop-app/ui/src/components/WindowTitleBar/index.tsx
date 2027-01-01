@@ -63,7 +63,12 @@ export function TitlebarActionsPortal({ children, container }: TitlebarActionsPo
   return container ? createPortal(children, container) : null
 }
 
-export function WindowTitleBar({ actions, actionsRef, leadingRef }: WindowTitleBarProps) {
+export function WindowTitleBar({
+  actions,
+  actionsRef,
+  leadingRef,
+  contentInert,
+}: WindowTitleBarProps) {
   const [controlsState, setControlsState] = React.useState<WindowControlsState>(
     DEFAULT_WINDOW_CONTROLS_STATE
   )
@@ -139,7 +144,7 @@ export function WindowTitleBar({ actions, actionsRef, leadingRef }: WindowTitleB
           </button>
         ))}
       </div>
-      <div className="window-titlebar__actions" ref={actionsRef}>
+      <div className="window-titlebar__actions" ref={actionsRef} inert={contentInert || undefined}>
         {actions}
       </div>
       {/* Keep the leading slot after the actions. Chromium resolves overlapping
@@ -149,7 +154,11 @@ export function WindowTitleBar({ actions, actionsRef, leadingRef }: WindowTitleB
           buttons and the OS would treat their clicks as window drags. The cost
           is DOM order: Tab and screen readers reach these buttons after the
           search, drawer toggle and bell, even though they sit further left. */}
-      <div className="window-titlebar__leading" ref={leadingRef} />
+      <div
+        className="window-titlebar__leading"
+        ref={leadingRef}
+        inert={contentInert || undefined}
+      />
     </header>
   )
 }

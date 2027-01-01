@@ -35,6 +35,7 @@ import { RightRailShell } from '@components/RightRailShell'
 import { SessionRenewalNotice } from '@components/SessionRenewalNotice'
 import { SidebarNav } from '@components/SidebarNav'
 import type { CompactMenuCloseFocus } from '@components/SidebarNav/types'
+import { SigningOutOverlay } from '@components/SigningOutOverlay'
 import { TitlebarActionsPortal, WindowTitleBar } from '@components/WindowTitleBar'
 import { WorkspaceTabStrip } from '@components/WorkspaceTabStrip'
 import { DESKTOP_ROUTES, SIDEBAR_COLLAPSED_KEY } from '@constants/navigation'
@@ -5485,7 +5486,8 @@ export function App() {
     environmentSwitchConfirmationDialog ||
     environmentSetupSuccessDialog ||
     pluginConsentPrompt ||
-    pluginGfsPreview
+    pluginGfsPreview ||
+    vm.signingOut
   )
 
   return (
@@ -5501,8 +5503,12 @@ export function App() {
           } as React.CSSProperties
         }
       >
-        <WindowTitleBar actionsRef={setTitlebarActionsRoot} leadingRef={setTitlebarLeadingRoot} />
-        <div className="app-root" inert={bootSplashLoading || undefined}>
+        <WindowTitleBar
+          actionsRef={setTitlebarActionsRoot}
+          leadingRef={setTitlebarLeadingRoot}
+          contentInert={vm.signingOut}
+        />
+        <div className="app-root" inert={bootSplashLoading || vm.signingOut || undefined}>
           {vm.isAuthenticated ? (
             <NavigationContext.Provider value={navValue}>
               <ShellOverlayProvider value={shellOverlayValue}>
@@ -6016,6 +6022,7 @@ export function App() {
         </div>
       </div>
       <BootSplash loading={bootSplashLoading} />
+      {vm.signingOut ? <SigningOutOverlay /> : null}
     </AuthContext.Provider>
   )
 }

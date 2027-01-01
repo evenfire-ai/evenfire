@@ -137,7 +137,7 @@ describe('a renewal nobody asked for', () => {
       watch: app.gfsWatch.inspect().epoch,
       rpc: app.getTokenMetadata(),
     }).toEqual(before)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
     expect(session.renewalStates).toEqual([])
 
     await session.advance(HOUR / 2)
@@ -241,7 +241,7 @@ describe('with a token that expired while the machine slept', () => {
 
     expect(listings.every(listing => typeof listing === 'object')).toBe(true)
     expect(session.renewals()).toBe(1)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
   })
 })
 
@@ -277,7 +277,7 @@ describe('a refused token', () => {
     expect(session.count(route)).toBe(1)
     expect(session.renewals()).toBe(1)
     expect(session.count(ME)).toBeLessThanOrEqual(2)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
     await expectNotBlocked(session)
   })
 
@@ -291,7 +291,7 @@ describe('a refused token', () => {
     ])
     expect(outcomes).toEqual([expect.stringMatching(/401/), expect.stringMatching(/^401/)])
     expect(session.renewals()).toBe(1)
-    expect(session.sessionCleared).toHaveBeenCalledTimes(1)
+    expect(session.sessionEnded).toHaveBeenCalledTimes(1)
     expect(session.internals.sessionToken).toBeNull()
     expect(session.tokenStore.clearSessionToken).toHaveBeenCalledTimes(1)
   })
@@ -305,7 +305,7 @@ describe('a refused token', () => {
     session.server.endElsewhere(session.sid())
 
     expect(await settledOutcome(session, operation(session.app))).toBe(UNCONFIRMED)
-    await vi.waitFor(() => expect(session.sessionCleared).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(session.sessionEnded).toHaveBeenCalledTimes(1))
     await expectNotBlocked(session)
   })
 
@@ -328,7 +328,7 @@ describe('a refused token', () => {
     await session.advance(10_000)
 
     expect(await refused).toBe(UNCONFIRMED)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
     expect(session.internals.sessionToken).not.toBeNull()
   })
 
@@ -356,14 +356,14 @@ describe('a refused token', () => {
     session.overrides.set(RENEW, { status: 426 })
     expect(await settledOutcome(session, readDaily(session.app))).toMatch(`${status}`)
     expect(session.renewals()).toBe(1)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
 
     const ended = await signedIn()
     ended.internals.workflowTeamByKey.set('recipes/daily', TEAM.id)
     ended.overrides.set(ME, { status })
     ended.overrides.set(RENEW, { status: 401 })
     expect(await outcomeOf(readDaily(ended.app))).toMatch(`${status}`)
-    expect(ended.sessionCleared).toHaveBeenCalledTimes(1)
+    expect(ended.sessionEnded).toHaveBeenCalledTimes(1)
   })
 
   it.each<[string, (app: AppService) => Promise<unknown>]>([
@@ -434,7 +434,7 @@ describe('the notification stream', () => {
 
     await session.advance(31_000)
     session.server.endElsewhere(session.sid())
-    await vi.waitFor(() => expect(session.sessionCleared).toHaveBeenCalledTimes(1), 5_000)
+    await vi.waitFor(() => expect(session.sessionEnded).toHaveBeenCalledTimes(1), 5_000)
     expect(session.app.getWorkflowNotificationStreamStatus().active).toBe(0)
   })
 })
@@ -485,7 +485,7 @@ describe('the session changes while a request waits for its token', () => {
     const from = session.requests().length
     let finishClearing!: () => void
     session.tokenStore.clearSessionToken.mockImplementationOnce(
-      () => new Promise<void>(resolve => (finishClearing = resolve))
+      () => new Promise(resolve => (finishClearing = () => resolve({ tokenLeft: false })))
     )
     const commits = session.holdCommits()
     const changing = session.app.selectRuntimeConfig(session.optionB.id)
@@ -598,7 +598,7 @@ describe('an upload that the end of the session suspends', () => {
     session.server.endElsewhere(session.sid())
     // Its request was accepted; another one learns that the session is over and ends it.
     expect(await outcomeOf(listFiles(session.app))).toMatch(/401/)
-    expect(session.sessionCleared).toHaveBeenCalledTimes(1)
+    expect(session.sessionEnded).toHaveBeenCalledTimes(1)
     await session.running
     await expectNotBlocked(session)
   })
@@ -698,7 +698,7 @@ describe('an upload that the end of the session suspends', () => {
     await vi.waitFor(async () =>
       expect(await session.app.listGfsUploadSessions('main')).toHaveLength(1)
     )
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
     session.server.faults.refusingRoutes = new Set()
     await session.app.resumeGfsUpload(UPLOAD_ID, 'main')
     await vi.waitFor(() => expect(session.count(PART)).toBe(2))
@@ -845,7 +845,7 @@ describe('the state that the window shows', () => {
     expect(session.renewalStates).toEqual(['unrenewed', 'ok'])
     expect(await listFiles(session.app)).toBeTypeOf('object')
     expect(session.app.getSessionGeneration()).toBe(generation)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
   })
 
   it('is read when the answer goes out, after the session was looked for again', async () => {
@@ -889,7 +889,7 @@ describe('a sign-in over a session that ended', () => {
     await login.reached
     session.server.endElsewhere(session.sid())
     expect(await outcomeOf(listFiles(session.app))).toBe(UNCONFIRMED)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
     return { ...session, login, signingIn }
   }
 
@@ -898,7 +898,7 @@ describe('a sign-in over a session that ended', () => {
     session.login.release()
     expect(await session.signingIn).toMatchObject({ authenticated: true })
     await session.settle()
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
     expect(session.app.getCachedUserId()).toBe(sessionUuid('user-b'))
   })
 
@@ -909,7 +909,7 @@ describe('a sign-in over a session that ended', () => {
     expect(await session.signingIn).toMatch(/stale_session_generation/)
     await session.settle()
     expect(session.tokenStore.clearSessionToken).toHaveBeenCalledTimes(1)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded.mock.calls.map(([exit]) => exit.reason)).toEqual(['logout'])
     expect(session.internals.sessionToken).toBeNull()
   })
 
@@ -921,18 +921,18 @@ describe('a sign-in over a session that ended', () => {
     session.login.release('network')
     await session.signingIn
     await session.settle()
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
 
     second.release('network')
     await alsoSigningIn
-    await vi.waitFor(() => expect(session.sessionCleared).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(session.sessionEnded).toHaveBeenCalledTimes(1))
   })
 
   it('lets it end when it fails', async () => {
     const session = await refusedDuringSignIn()
     session.login.release('network')
     await session.signingIn
-    await vi.waitFor(() => expect(session.sessionCleared).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(session.sessionEnded).toHaveBeenCalledTimes(1))
     expect(session.internals.sessionToken).toBeNull()
   })
 })
@@ -1003,7 +1003,7 @@ describe('the editor', () => {
     expect(await session[operation]()).toEqual(retryable)
     await session.settle()
     expect(session.renewals()).toBe(1)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
   })
 
   it('can read again after the refusal of the content', async () => {
@@ -1106,7 +1106,7 @@ describe('the file watch', () => {
     expect(session.count(ME, from)).toBeLessThanOrEqual(4)
     expect(opens.length).toBeGreaterThan(1)
     expect(session.renewals()).toBe(1)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
   })
 
   it('renews an expired token that the server refused, and opens again', async () => {
@@ -1127,7 +1127,7 @@ describe('the file watch', () => {
     await session.advance(10_000)
     expect(presented.at(-1)).toBe(`Bearer ${session.internals.sessionToken}`)
     expect(session.app.gfsWatch.inspect().stop).toBeNull()
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
   })
 
   it('is told of a renewal without closing or emptying anything', async () => {
@@ -1158,7 +1158,7 @@ describe('the file watch', () => {
     })
     session.server.endElsewhere(session.sid())
     refuse()
-    await vi.waitFor(() => expect(session.sessionCleared).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(session.sessionEnded).toHaveBeenCalledTimes(1))
     expect(session.internals.sessionToken).toBeNull()
   })
 })
@@ -1222,7 +1222,7 @@ describe('the network after an outage', () => {
     const session = await awakeOffline()
     // An episode without network has four attempts, 500 ms apart.
     expect(await renewalsAt(session, 60_000)).toBeLessThanOrEqual((60 / 5) * 4)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
   })
 
   it.each([

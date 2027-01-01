@@ -97,19 +97,3 @@ export function publishDocumentLifetimes(
     ? accepted
     : null
 }
-
-export function resetDocumentLifetimes(
-  editor: EditorDocumentOwner,
-  presentation: PresentationLifetime,
-  editorMount: symbol,
-  presentationMount: symbol
-): void {
-  transition(
-    editor,
-    presentation,
-    () => editor.retirePresentation(editorMount),
-    () => {
-      if (presentation.isCurrentPresentation(presentationMount)) presentation.reset()
-    }
-  )
-}

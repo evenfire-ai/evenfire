@@ -430,7 +430,7 @@ describe('#654 visual send and recovery', () => {
     })
   })
 
-  it('does not resurrect input when a POST fails after logout/reset', async () => {
+  it('does not resurrect input when a POST fails after a team change', async () => {
     let reject!: (reason: Error) => void
     bridge.rpc.invokeHostMessage.mockReturnValue(
       new Promise((_resolve, rejectPromise) => {
@@ -443,7 +443,7 @@ describe('#654 visual send and recovery', () => {
       send = result.current.handleSendAgentMessage('private draft for this session', draftOwnerId)
     })
     await waitFor(() => expect(bridge.rpc.invokeHostMessage).toHaveBeenCalled())
-    act(() => result.current.resetChat())
+    await act(async () => result.current.teardownTeamActivity())
     await act(async () => {
       reject(new Error('offline'))
       await send

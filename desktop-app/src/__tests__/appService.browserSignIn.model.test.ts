@@ -602,6 +602,8 @@ type Model = {
   stored: Who | null
   /** The restore's 5 s retry gate (`getSessionState`): the environment and wall time of its last try. */
   gate: { env: Env | null; atMs: number } | null
+  /** The environments that an exit left. No restore there until somebody signs in again. */
+  left: Set<Env | null>
   /** Logins in flight that count (D11): password and a redeem. */
   count: number
   bumps: number
@@ -843,6 +845,7 @@ function installOp(m: Model, attemptId: number, answer: RedeemAnswer): void {
       m.bumps += 1
       m.session = 'browser'
       m.stored = 'browser'
+      m.left.delete(m.env)
       endAttempt(m, { outcome: 'signed_in' })
     }
   }
@@ -854,17 +857,25 @@ function signIn(m: Model, who: Who): void {
   bump(m)
   m.session = who
   m.stored = who
+  m.left.delete(m.env)
 }
 
 /** Logout, or a switch to another environment: two bumps, signed out, the old token cleared. */
-function signOutWithTwoBumps(m: Model): void {
+function signOutWithTwoBumps(m: Model, { isLogout = false } = {}): void {
   bump(m)
   bump(m)
+  // Any logout, and a switch with somebody inside, takes the window with it, and nobody is left to
+  // say how the last sign-in went.
+  if (isLogout || m.session !== null) {
+    m.left.add(m.env)
+    if (m.attempt?.phase === 'ended') m.snapshot = { attemptId: m.attempt.id, phase: 'idle' }
+  }
   m.session = null
   m.stored = null
 }
 
 function restoreGated(m: Model): boolean {
+  if (m.left.has(m.env)) return true
   return m.gate !== null && m.gate.env === m.env && m.nowMs - m.gate.atMs < RESTORE_RETRY_GATE_MS
 }
 
@@ -1822,7 +1833,7 @@ function bumpCommand(event: BumpKind) {
           break
         }
         case 'logout':
-          signOutWithTwoBumps(m)
+          signOutWithTwoBumps(m, { isLogout: true })
           break
         case 'select':
           selectEffect(m, event.target)
@@ -2077,6 +2088,7 @@ function enterCommand(point: EnterPoint) {
           m.redeem = null
           m.bumps += 1
           m.session = 'browser'
+          m.left.delete(m.env)
           m.ownerHold = point
           await drain(real, m)
           expectReached(`Hold(${point})`, hold)
@@ -2261,7 +2273,7 @@ const releaseOwnerCommand = new ModelCommand(
           break
         }
         case 'logout':
-          signOutWithTwoBumps(m)
+          signOutWithTwoBumps(m, { isLogout: true })
           settled.push(['queued logout', item.tracked, SESSION_RESOLVES])
           break
         case 'select':
@@ -2763,6 +2775,7 @@ async function runModel(
       session: null,
       stored: keptToken ? 'kept' : null,
       gate: null,
+      left: new Set(),
       count: 0,
       bumps: 0,
       lastId: 0,

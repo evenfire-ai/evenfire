@@ -368,7 +368,7 @@ describe('AppService GFS watch — session verdict from /me', () => {
     await h.settle()
     expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
     expect(bindingOf(h.service.sessionToken)).toEqual(bindingOf(token))
-    expect(h.onSessionCleared).not.toHaveBeenCalled()
+    expect(h.onSessionEnded).not.toHaveBeenCalled()
     expect(h.owner().ofType('sessionExpired')).toEqual([])
     await h.advance(6_000)
     expect(h.linkKind()).toBe('Ready')
@@ -430,7 +430,7 @@ describe('AppService GFS watch — session verdict from /me', () => {
     await expect(login).rejects.toThrow('wrong password')
     await h.settle()
     await h.advance(120_000)
-    expect(h.onSessionCleared).toHaveBeenCalledTimes(1)
+    expect(h.onSessionEnded).toHaveBeenCalledTimes(1)
     expect(h.owner().ofType('sessionExpired')).toHaveLength(1)
     expect(await h.subscribe([], null, 2)).toEqual({ sessionExpired: true })
   })
@@ -505,7 +505,7 @@ describe('AppService GFS watch — session verdict from /me', () => {
     expect(h.linkKind()).toBe('Ready')
     expect(h.server.gets.at(-1)?.token).toBe(token)
     expect(h.owner().ofType('sessionExpired')).toEqual([])
-    expect(h.onSessionCleared).not.toHaveBeenCalled()
+    expect(h.onSessionEnded).not.toHaveBeenCalled()
   })
 
   it('T-CB64: each 401 of a reopening GET asks /me once, and not again right after a renewal', async () => {
@@ -530,7 +530,7 @@ describe('AppService GFS watch — session verdict from /me', () => {
       await h.settle()
       expect(h.service.authClient.getMe).toHaveBeenCalledTimes(1)
       expect(h.service.sessionToken).toBeNull()
-      expect(h.onSessionCleared).toHaveBeenCalledTimes(1)
+      expect(h.onSessionEnded).toHaveBeenCalledTimes(1)
       expect(h.client.inspect().session).toBeNull()
       expect(h.owner().ofType('sessionExpired')).toHaveLength(1)
     }
@@ -567,7 +567,7 @@ describe('AppService GFS watch — session verdict from /me', () => {
       new ApiError('401 Unauthorized', 401, '{"error":"Unauthorized"}')
     )
     const atClear: Array<{ link: string; sent: readonly string[]; ownerKeys: unknown }> = []
-    h.onSessionCleared.mockImplementation(() => {
+    h.onSessionEnded.mockImplementation(() => {
       const st = h.client.inspect()
       atClear.push({ link: st.link.kind, sent: st.sent, ownerKeys: st.owners.get(1)?.keys })
     })

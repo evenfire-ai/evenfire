@@ -1363,28 +1363,22 @@ describe('App deep-link orchestration', () => {
   // A mounted real controller defers its menu data to a post-paint task
   // (refreshAuthenticatedData → scheduleAfterFirstPaintForSession). Unmounting does
   // not retire it: it later resolves `window.clerum` and reaches the next test's
-  // bridge. End the session the way main does, so the controller's own identity
-  // guard drops every post-paint task this test scheduled.
-  function retireRealControllerSession(): void {
+  // bridge. A signed-out load makes the controller's own identity guard drop every
+  // post-paint task this test scheduled.
+  async function retireRealControllerSession(): Promise<void> {
     if (!realController) return
-    // A bridge without auth reaches the throw below, not a bare TypeError.
-    const onExternalLogout = window.clerum.auth?.onExternalLogout
-    const listeners = onExternalLogout
-      ? vi.mocked(onExternalLogout).mock.calls.map(([listener]) => listener)
-      : []
-    if (listeners.length === 0) {
-      throw new Error('a real App controller mounted without an external-logout listener')
-    }
-    act(() => {
-      for (const listener of listeners) listener()
-    })
+    const { loadSession } = realController
+    // A bridge without auth reaches this throw, not a bare TypeError.
+    if (!window.clerum.auth) throw new Error('a real App controller mounted without a session')
+    window.clerum.auth.getSessionState = async () => ({ authenticated: false, me: null })
+    await act(async () => loadSession())
   }
 
   async function cleanupAppDeepLinkSuite(): Promise<void> {
     let bodyChildElementCount = 0
     try {
       try {
-        retireRealControllerSession()
+        await retireRealControllerSession()
       } finally {
         // Unmount even when retirement throws, so its error is the one reported.
         cleanup()
@@ -6492,7 +6486,7 @@ describe('App deep-link orchestration', () => {
     }
   )
 
-  it('keeps for whoever signs in next the links that came after the last logout', async () => {
+  it('keeps for whoever signs in next the link that came after the session ended, also through another logout', async () => {
     const userA: NonNullable<AppController['me']> = {
       id: 'user-a',
       email: 'a@example.test',
@@ -6549,37 +6543,18 @@ describe('App deep-link orchestration', () => {
     const firstInvalidation = invalidationEvents.at(-1)
     if (!firstInvalidation) throw new Error('the logout did not publish main session invalidation')
     expect(firstInvalidation.sessionGeneration).toBe(sessionAuthority.sessionGeneration)
-    const staleLink = appQueue.enqueue(
-      target,
-      window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
-    )
-    act(() => emitDeepLink?.(staleLink))
+    const link = appQueue.enqueue(target, window.clerum.gfs.getUserNavigationGeneration?.() ?? 0)
+    act(() => emitDeepLink?.(link))
     await act(async () => {
       await new Promise<void>(resolve => setImmediate(resolve))
     })
-    expectNoAppAcknowledgment(staleLink.id)
-    expect(appQueue.list()).toEqual([staleLink])
+    expectNoAppAcknowledgment(link.id)
 
+    // Nobody is signed in, so the link belongs to nobody who leaves.
     await sessionAuthority.logout()
     await main.settle()
-    const secondInvalidation = (
-      main.reported('sandboxUi:sessionInvalidated') as Array<{ sessionGeneration: number }>
-    ).at(-1)
-    if (!secondInvalidation) throw new Error('the repeated logout did not invalidate its session')
-    expect(secondInvalidation.sessionGeneration).toBeGreaterThan(
-      firstInvalidation.sessionGeneration
-    )
-    const finalLink = appQueue.enqueue(
-      target,
-      window.clerum.gfs.getUserNavigationGeneration?.() ?? 0
-    )
-    act(() => emitDeepLink?.(finalLink))
-    await act(async () => {
-      await new Promise<void>(resolve => setImmediate(resolve))
-    })
-    expect(appQueue.list()).toEqual([finalLink])
-    expectNoAppAcknowledgment(staleLink.id)
-    expectNoAppAcknowledgment(finalLink.id)
+    expect(main.reported('sandboxUi:sessionInvalidated').at(-1)).toBe(firstInvalidation)
+    expect(appQueue.list()).toEqual([link])
 
     await act(async () => {
       await getController().loadSession()
@@ -6587,7 +6562,7 @@ describe('App deep-link orchestration', () => {
     expect(getController().isAuthenticated).toBe(false)
     await main.settle()
     expect(acknowledgeHeldAppDeepLink).not.toHaveBeenCalled()
-    expect(appQueue.list()).toEqual([finalLink])
+    expect(appQueue.list()).toEqual([link])
 
     sessionAuthority.sessionGeneration += 1
     sessionAuthority.sessionToken = testSessionToken('session-b', { userId: 'user-b' })
@@ -6597,15 +6572,14 @@ describe('App deep-link orchestration', () => {
     })
     await waitFor(() => expect(confirmDialogHarness.mountedCount).toBe(1))
     expect(confirmDialogHarness.props?.title).toBe('Open app link?')
-    expect(appQueue.list()).toEqual([finalLink])
+    expect(appQueue.list()).toEqual([link])
     await act(async () => {
       confirmDialogHarness.props?.onCancel()
       await new Promise<void>(resolve => setImmediate(resolve))
     })
     await waitFor(() => expect(appQueue.list()).toEqual([]))
     expect(confirmDialogHarness.mountedCount).toBe(0)
-    expect(acknowledgeDeepLink.mock.calls).toEqual([[finalLink.id]])
-    expectNoAppAcknowledgment(staleLink.id)
+    expect(acknowledgeDeepLink.mock.calls).toEqual([[link.id]])
     expect(handle.switchTeam).toHaveBeenCalledTimes(switchCallsBefore)
     expect(openSandboxUi()).toHaveBeenCalledTimes(opensBefore)
     queryClient.clear()
@@ -7290,6 +7264,7 @@ describe('App deep-link orchestration', () => {
     expectNoAppAcknowledgment(pendingLink.id)
 
     await act(async () => getController().handleLogout())
+    await act(async () => getController().loadSession())
     await waitFor(() => expect(getController().isAuthenticated).toBe(false))
     expect(view.getByTestId('auth-page')).toBeTruthy()
     expect(view.queryByRole('toolbar', { name: 'Workspace tabs' })).toBeNull()
@@ -8486,12 +8461,12 @@ describe('App deep-link orchestration', () => {
     const agentRef = 'teardown-retire-failure-agent'
     setComposerDraft(chatId, 'draft that teardown must clear', agentRef)
     vi.useFakeTimers({ shouldAdvanceTime: true })
-    // The harness bridge has no auth and no real controller mounted its listener.
+    // The harness bridge has no auth.
     realController = currentController
 
     try {
       await expect(cleanupAppDeepLinkSuite()).rejects.toThrow(
-        'a real App controller mounted without an external-logout listener'
+        'a real App controller mounted without a session'
       )
       expect(vi.isFakeTimers()).toBe(false)
       expect(getComposerDraft(chatId, agentRef)).toBe('')

@@ -66,6 +66,7 @@ vi.mock('../config.js', async importOriginal => {
     getActiveRuntimeConfigOptionId: () => null,
     getActiveEnvKey: () => 'test-env',
     getActiveLegacyEnvKeys: () => [],
+    describeDesktopEnvironment: () => 'test environment',
     hydrateDesktopRuntimeConfig: () => undefined,
     isDesktopRuntimeConfigured: () => true,
     saveDesktopRuntimeConfig: vi.fn(),

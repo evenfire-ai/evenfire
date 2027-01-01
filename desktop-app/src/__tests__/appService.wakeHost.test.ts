@@ -10,6 +10,7 @@ vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => 'test-profile',
   getActiveEnvKey: () => 'test-env',
   getActiveLegacyEnvKeys: () => [],
+  describeDesktopEnvironment: () => 'test environment',
   getDesktopRuntimeConfigState: () => ({ activeOptionId: 'test-profile' }),
   config: {
     rpcProxyBaseUrl: 'http://proxy',

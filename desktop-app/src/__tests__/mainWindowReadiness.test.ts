@@ -159,6 +159,25 @@ describe('the document of the main window', () => {
     expect(document.onReady(next)).toBe(true)
   })
 
+  it('is not asked either while an exit is under way, and is asked again if it does not happen', () => {
+    const { window, document, onUnloadVetoed } = openReady()
+    window.vetoes = true
+    const closes = () => {
+      const preventDefault = vi.fn()
+      window.webContents.emit('will-prevent-unload', { preventDefault })
+      return preventDefault.mock.calls.length > 0
+    }
+    const exit = document.beginExit()
+    expect(closes()).toBe(true)
+    exit.calledOff()
+    expect(closes()).toBe(false)
+    expect(onUnloadVetoed).toHaveBeenCalledOnce()
+    // Over, with its reload waiting for a load to stop.
+    window.startLoad()
+    document.beginExit().done()
+    expect(closes()).toBe(true)
+  })
+
   it('is reloaded again when its reload crashed or failed', () => {
     const { window, document } = openReady()
     document.replace()

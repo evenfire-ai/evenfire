@@ -323,7 +323,7 @@ function authenticatedUploadService(statePath: string): UploadScopeTestService {
     passwordLogin: vi.fn(),
   }
   service.tokenStore = {
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   }
   service.startDesktopGfsUpload = vi.fn()

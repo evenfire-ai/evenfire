@@ -206,10 +206,6 @@ export class EditorDocumentOwner {
     return this.presentation === token
   }
 
-  retirePresentation(token: symbol): void {
-    if (this.isCurrentPresentation(token)) this.retire()
-  }
-
   /** Keep the existing Main invalidation ingress live even between React mounts. */
   bindInvalidation(
     subscribe: (callback: (event: { sessionGeneration: number }) => void) => () => void
@@ -1346,7 +1342,7 @@ export class EditorDocumentOwner {
     return entry && this.readOwners.has(entry) ? entry : null
   }
 
-  /** Called synchronously immediately before an accepted logout navigation reset. */
+  /** Lets go of the workspace and what it owns. The next one starts from its generation floor. */
   readonly retire = (): void => {
     this.resetFence += 1
     this.releaseCloseDecisionHolds()

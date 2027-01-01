@@ -54,10 +54,6 @@ export function useAgentsDataController() {
     }
   }, [queryClient])
 
-  const reset = useCallback(() => {
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.accessCatalog })
-  }, [queryClient])
-
   return useMemo(
     () => ({
       loading: catalogQuery.fetchStatus === 'fetching' || catalogQuery.status === 'pending',
@@ -72,7 +68,6 @@ export function useAgentsDataController() {
       agentDisplayByName: catalogQuery.data?.agentDisplayByName ?? EMPTY_AGENT_DISPLAY_BY_NAME,
       refresh,
       refreshWithCatalog,
-      reset,
     }),
     [
       catalogQuery.data,
@@ -81,7 +76,6 @@ export function useAgentsDataController() {
       catalogQuery.status,
       refresh,
       refreshWithCatalog,
-      reset,
     ]
   )
 }

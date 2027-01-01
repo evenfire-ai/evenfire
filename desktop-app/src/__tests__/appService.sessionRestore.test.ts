@@ -40,7 +40,10 @@ async function started({ age = 0, saved = '' } = {}, options?: AppSessionOptions
   const { tokenStore } = session
   tokenStore.getSessionToken.mockImplementation(async () => disk.token)
   tokenStore.setSessionToken.mockImplementation(async (next: string) => void (disk.token = next))
-  tokenStore.clearSessionToken.mockImplementation(async () => void (disk.token = null))
+  tokenStore.clearSessionToken.mockImplementation(async () => {
+    disk.token = null
+    return { tokenLeft: false }
+  })
   if (age > 0) session.clock.sleep(age)
   return { ...session, disk, token, open: () => session.app.getSessionState() }
 }
@@ -49,11 +52,11 @@ type Started = Awaited<ReturnType<typeof started>>
 const routes = (session: AppSession) => session.requests().map(({ route }) => route)
 const signedOut = { authenticated: false, me: null }
 
-function expectSignedOut(session: Started) {
+function expectSignedOut(session: Started, exits: string[] = []) {
   expect(session.internals.sessionToken).toBeNull()
   expect(session.internals.me).toBeNull()
-  // The window never showed that session, so there is nothing to take away.
-  expect(session.sessionCleared).not.toHaveBeenCalled()
+  // The window never showed that session, so its end is no exit.
+  expect(session.sessionEnded.mock.calls.map(([exit]) => exit.reason)).toEqual(exits)
 }
 
 describe('a start with a saved session', () => {
@@ -326,7 +329,7 @@ describe('a start that somebody else overtakes', () => {
     me.release()
     expect(await opening).toMatchObject(signedOut)
     expect(session.disk.token).toBeNull()
-    expectSignedOut(session)
+    expectSignedOut(session, ['logout'])
   })
 
   it('does not take the token to the environment that the user chose meanwhile', async () => {
@@ -416,7 +419,7 @@ describe('a sign-in with an unusable answer', () => {
       sandboxUiSessionEpoch,
     })
     expect(session.disk.token).toBe(sessionToken)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded).not.toHaveBeenCalled()
 
     // It goes on being renewed, and saved.
     await session.advance(RENEWAL_AT_MS + 1_000)

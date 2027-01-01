@@ -41,7 +41,7 @@ async function restoreAgainst(response: () => Response) {
   vi.stubGlobal('fetch', fetchSpy)
   const tokenStore = {
     getSessionToken: vi.fn().mockResolvedValue(SAVED_TOKEN),
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   }
   const service = new AppService({ tokenStore: tokenStore as never })

@@ -26,6 +26,7 @@ import {
   clearDesktopRuntimeConfigSelection,
   config,
   deleteDesktopRuntimeConfigOption,
+  describeDesktopEnvironment,
   getActiveDeploymentProfileUiBaseUrl,
   getActiveEnvKey,
   getActiveLegacyEnvKeys,
@@ -131,6 +132,7 @@ import {
 } from './session/sessionCredential.js'
 import { type SessionClock, answerWithin } from './session/sessionRenewal.js'
 import { mapHideBatchResponse, prepareHideBatch } from './sessionCatalogHideBatch.js'
+import type { SessionExit, SessionExitInProgress, SessionExitReason } from './sessionExit.js'
 import { SESSION_UNCONFIRMED_REASON, SessionUnconfirmedError } from './sessionUnconfirmed.js'
 import {
   ContextSharedFilesystemSummary,
@@ -1179,6 +1181,11 @@ export function migrateDesktopGfsUploadState(value: unknown): {
   }
 }
 
+const NOBODY_WAITS_FOR_THE_EXIT: SessionExitInProgress = { ended() {}, calledOff() {} }
+
+/** What an exit tells of the session, read before the session is cleared. */
+type LeavingSession = Pick<SessionExit, 'email' | 'environment'> & { envKeys: string[] }
+
 export interface AppServiceOptions {
   tokenStore?: TokenStore
   /**
@@ -1187,7 +1194,16 @@ export interface AppServiceOptions {
    * after that link stay.
    */
   onSandboxUiSessionInvalidated?: (cause?: { setupToken: string }) => void
-  onSessionCleared?: () => void
+  /**
+   * An exit from the session was asked for, or this change may turn out to be one. Called before it
+   * waits for anything, and `ended` is its last step.
+   */
+  beginSessionExit?: () => SessionExitInProgress
+  /**
+   * The document of the window is about to go: no session may begin for it, because the next one asks
+   * for itself.
+   */
+  isWindowBeingReplaced?: () => boolean
   /** Whether the session can be renewed, each time that changes. `getSessionState` carries it too. */
   onSessionRenewalChanged?: (state: SessionRenewalState) => void
   /** Each browser sign-in snapshot change, pushed after the change (D6, D13). */
@@ -1245,7 +1261,8 @@ export class AppService {
   })
   private readonly tokenStore: TokenStore
   private readonly onSandboxUiSessionInvalidated?: AppServiceOptions['onSandboxUiSessionInvalidated']
-  private readonly onSessionCleared?: () => void
+  private readonly beginSessionExit: () => SessionExitInProgress
+  private readonly isWindowBeingReplaced: () => boolean
   private readonly onSessionRenewalChanged?: (state: SessionRenewalState) => void
   private readonly onBrowserSignInChanged?: (snapshot: BrowserSignInSnapshot) => void
   private readonly onSessionGenerationAdvanced?: (value: number) => void
@@ -1270,6 +1287,11 @@ export class AppService {
   private pendingRuntimeConfigDiscovery: RuntimeConfigDiscovery | null = null
   private savedSessionRestoreAttemptedEnvKey: string | null = null
   private savedSessionRestoreAttemptedAtMs = 0
+  /**
+   * The environments that a session of this process left, by every name their token may be saved
+   * under. A token that could not be removed must not sign that user in again. Only a login lifts it.
+   */
+  private readonly exitedEnvKeys = new Set<string>()
   private interactiveLoginAttempts = 0
   private nativeAuthEnvironmentCommitQueue: Promise<void> = Promise.resolve()
   private gfsAuthEpoch = 0
@@ -1359,7 +1381,8 @@ export class AppService {
   constructor(options: AppServiceOptions = {}) {
     this.tokenStore = options.tokenStore ?? new TokenStore()
     this.onSandboxUiSessionInvalidated = options.onSandboxUiSessionInvalidated
-    this.onSessionCleared = options.onSessionCleared
+    this.beginSessionExit = options.beginSessionExit ?? (() => NOBODY_WAITS_FOR_THE_EXIT)
+    this.isWindowBeingReplaced = options.isWindowBeingReplaced ?? (() => false)
     this.onSessionRenewalChanged = options.onSessionRenewalChanged
     this.onBrowserSignInChanged = options.onBrowserSignInChanged
     this.onSessionGenerationAdvanced = options.onSessionGenerationAdvanced
@@ -1722,6 +1745,7 @@ export class AppService {
           // token whose team ownership is unknown. The fence is best effort:
           // clearing the in-memory scope and revoking the persisted token must
           // still happen when its state write is unavailable.
+          const exit = this.beginSessionExit()
           try {
             await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
           } catch (fenceError) {
@@ -1730,7 +1754,7 @@ export class AppService {
               fenceError
             )
           }
-          await this.endCommittedSession()
+          await this.endCommittedSession(exit)
         }
         throw error
       }
@@ -2547,7 +2571,9 @@ export class AppService {
     )
   }
 
-  private clearAuthenticatedSessionState(): void {
+  /** `keepUnclaimedLinks`: with nobody signed in, the links that wait belong to whoever signs in next. */
+  private clearAuthenticatedSessionState({ keepUnclaimedLinks = false } = {}): void {
+    const hadSession = this.sessionToken !== null || this.me !== null
     this.sessionGeneration += 1
     this.sessionToken = null
     this.gfsAuthEpoch += 1
@@ -2563,30 +2589,68 @@ export class AppService {
     this.workflowTeamByKey.clear()
     this.rpcTokenManager.clear()
     unbindChatStore()
-    this.invalidateSandboxUiSession()
+    this.invalidateSandboxUiSession({ keepLinks: keepUnclaimedLinks && !hadSession })
   }
 
   /**
-   * Ends the committed session: clears in-memory state, removes the saved token
-   * and tells the window so it returns to sign-in. The window is told even when
-   * the saved token could not be removed, because the in-memory session is gone.
+   * Ends the committed session: clears in-memory state and removes the saved token. The exit
+   * finishes even when the saved token could not be removed, because the in-memory session is gone.
    */
-  private async endCommittedSession(): Promise<void> {
-    const envKey = this.sessionEnvKey()
-    this.clearAuthenticatedSessionState()
+  private async endCommittedSession(exit: SessionExitInProgress): Promise<void> {
+    const left = this.leavingSession()
+    const [envKey, ...legacyEnvKeys] = left.envKeys as [string, ...string[]]
+    let savedTokenLeft = true
     try {
-      await this.tokenStore.clearSessionToken(envKey, {
-        legacyEnvKeys: envKey === getActiveEnvKey() ? getActiveLegacyEnvKeys() : [],
-      })
+      this.clearAuthenticatedSessionState()
+      savedTokenLeft = (await this.tokenStore.clearSessionToken(envKey, { legacyEnvKeys }))
+        .tokenLeft
     } catch (clearError) {
       console.warn('[AppService] Failed to clear the saved session token:', clearError)
     } finally {
-      this.onSessionCleared?.()
+      this.finishSessionExit(exit, left, { reason: 'expired', savedTokenLeft })
+    }
+  }
+
+  /** The active environment and the older names that its token may be saved under. */
+  private activeEnvKeys(): string[] {
+    return [getActiveEnvKey(), ...getActiveLegacyEnvKeys()]
+  }
+
+  /** The names of its environment, starting with the one that its token is saved under. */
+  private leavingSession(): LeavingSession {
+    const envKey = this.sessionEnvKey()
+    const restBaseUrl = this.sessionEnvironment?.restBaseUrl ?? config.externalRestApiBaseUrl
+    return {
+      email: this.me?.email ?? null,
+      environment: describeDesktopEnvironment(restBaseUrl),
+      envKeys: envKey === getActiveEnvKey() ? this.activeEnvKeys() : [envKey],
+    }
+  }
+
+  /** The last step of every exit from a session. */
+  private finishSessionExit(
+    exit: SessionExitInProgress,
+    { email, environment, envKeys }: LeavingSession,
+    { reason, savedTokenLeft }: Pick<SessionExit, 'reason' | 'savedTokenLeft'>
+  ): void {
+    for (const key of envKeys) this.exitedEnvKeys.add(key)
+    try {
+      // The next document would announce an outcome that this one did not acknowledge.
+      const signIn = this.browserSignIn.snapshot()
+      if (signIn.phase === 'ended') this.browserSignIn.acknowledge(signIn.attemptId)
+      // Grants survive an exit (they are keyed by userId), but every cached SDK result must not:
+      // the next user of this machine gets nothing of this one's.
+      tryGetPluginSdkRuntime()?.notifySessionChanged(false)
+    } catch (error) {
+      console.warn('[AppService] Could not retire what a session left behind:', error)
+    } finally {
+      exit.ended({ reason, email, environment, savedTokenLeft }, envKeys)
     }
   }
 
   /** Ends the session because of the server. Caller must hold the native auth/environment commit owner. */
   private async endRejectedSession(): Promise<void> {
+    const exit = this.beginSessionExit()
     const identity =
       this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
     try {
@@ -2594,14 +2658,17 @@ export class AppService {
     } catch (fenceError) {
       console.warn('[AppService] Failed to fence GFS uploads for a rejected session:', fenceError)
     }
-    await this.endCommittedSession()
+    await this.endCommittedSession(exit)
   }
 
   /** Retires the sandbox-ui work of a session that is being cleared or replaced. */
-  private invalidateSandboxUiSession(cause?: { setupToken: string }): void {
+  private invalidateSandboxUiSession({
+    cause,
+    keepLinks = false,
+  }: { cause?: { setupToken: string }; keepLinks?: boolean } = {}): void {
     this.sandboxUiSessionEpoch += 1
     try {
-      this.onSandboxUiSessionInvalidated?.(cause)
+      if (!keepLinks) this.onSandboxUiSessionInvalidated?.(cause)
     } catch (error) {
       console.warn('[AppService] Could not tell the window to drop the apps of a session:', error)
     }
@@ -2717,7 +2784,18 @@ export class AppService {
     })
   }
 
-  private async restoreSavedSession(options: { runLaunchMaintenance?: boolean } = {}) {
+  /** Somebody left this environment, and their token may still be saved. */
+  private isRestoreBarred(): boolean {
+    return this.activeEnvKeys().some(key => this.exitedEnvKeys.has(key))
+  }
+
+  private async restoreSavedSession(
+    options: { runLaunchMaintenance?: boolean } = {}
+  ): Promise<SessionState> {
+    // Before anything that waits for the network. The reservation looks again, in its own turn.
+    if (!this.sessionToken && (this.isWindowBeingReplaced() || this.isRestoreBarred())) {
+      return { authenticated: false, me: null, sessionGeneration: this.sessionGeneration }
+    }
     if (this.restoreSavedSessionInFlight) {
       return await this.restoreSavedSessionInFlight
     }
@@ -2730,10 +2808,11 @@ export class AppService {
     try {
       return await restore
     } finally {
-      // No newer restore can start while this promise is installed, so the
-      // single-flight slot can be cleared unconditionally after it settles.
-      this.restoreSavedSessionInFlight = null
-      this.restoreSavedSessionReservationStarted = false
+      // A restore that was denied has left the slot already, perhaps to a newer one.
+      if (this.restoreSavedSessionInFlight === restore) {
+        this.restoreSavedSessionInFlight = null
+        this.restoreSavedSessionReservationStarted = false
+      }
       if (this.interactiveLoginAttempts === 0) {
         await this.withNativeAuthEnvironmentCommit(async () => {
           await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
@@ -2775,6 +2854,12 @@ export class AppService {
       this.restoreSavedSessionReservationStarted = true
       if (this.interactiveLoginAttempts > 0) return null
       hydrateDesktopRuntimeConfig()
+      if (this.isWindowBeingReplaced()) {
+        // The next window may ask before this settles, and it has to try for itself.
+        this.restoreSavedSessionInFlight = null
+        return null
+      }
+      if (this.isRestoreBarred()) return null
       const binding = this.captureAuthEnvironmentBinding()
       const legacyEnvKeys = getActiveLegacyEnvKeys()
       this.savedSessionRestoreAttemptedEnvKey = binding.environmentKey
@@ -2977,6 +3062,7 @@ export class AppService {
       // The principal first: the GFS watch opens its stream as soon as the token is installed.
       this.me = result.me
       this.sessionToken = result.token
+      for (const key of this.activeEnvKeys()) this.exitedEnvKeys.delete(key)
       await this.bindCurrentChatStore(result.me.id)
       this.accessCatalog = null
       this.teamDirectoryCache = null
@@ -3142,9 +3228,25 @@ export class AppService {
     const oldBaseUrl = normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl)
     const oldLegacyEnvKeys = getActiveLegacyEnvKeys()
     const oldUserId = this.me?.id
+    const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
+    const left = this.leavingSession()
+    const exit = hadAuthenticatedScope ? this.beginSessionExit() : NOBODY_WAITS_FOR_THE_EXIT
+    /** Clears the session of the environment that is no longer active, if there was one. */
+    const leaveOldEnvironment = async () => {
+      let savedTokenLeft = true
+      try {
+        this.clearAuthenticatedSessionState()
+        const removal = await this.tokenStore.clearSessionToken(oldEnvKey, {
+          legacyEnvKeys: oldLegacyEnvKeys,
+        })
+        savedTokenLeft = removal.tokenLeft
+      } finally {
+        if (hadAuthenticatedScope)
+          this.finishSessionExit(exit, left, { reason: 'environment_switch', savedTokenLeft })
+      }
+    }
     const releaseWake = this.beginWakeAuthTransition()
     try {
-      const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
       this.gfsWatch.onEnvSwitchStart()
       // Invalidate a restore that may still be awaiting keychain/getMe before it
       // can bind an old-environment token to the newly selected runtime.
@@ -3162,10 +3264,7 @@ export class AppService {
           normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl) === oldBaseUrl
         if (!environmentUnchanged) {
           this.discardRuntimeConfigDiscoveryOutsideCurrentBinding()
-          this.clearAuthenticatedSessionState()
-          await this.tokenStore
-            .clearSessionToken(oldEnvKey, { legacyEnvKeys: oldLegacyEnvKeys })
-            .catch(() => undefined)
+          await leaveOldEnvironment().catch(() => undefined)
         } else if (hadAuthenticatedScope && this.sessionToken && this.me?.id === oldUserId) {
           this.activateGfsAuthScope()
         }
@@ -3175,8 +3274,7 @@ export class AppService {
         getActiveEnvKey() !== oldEnvKey ||
         normalizeDesktopUploadBaseUrl(config.externalRestApiBaseUrl) !== oldBaseUrl
       if (boundaryChanged) {
-        this.clearAuthenticatedSessionState()
-        await this.tokenStore.clearSessionToken(oldEnvKey, { legacyEnvKeys: oldLegacyEnvKeys })
+        await leaveOldEnvironment()
       } else if (hadAuthenticatedScope && this.sessionToken && this.me) {
         this.activateGfsAuthScope()
         this.sessionGeneration += 1
@@ -3193,6 +3291,7 @@ export class AppService {
       // First, so that nothing thrown below leaves the watch switching for good.
       this.gfsWatch.onEnvSwitchEnd(!environmentUnchanged)
       releaseWake()
+      exit.calledOff()
     }
   }
 
@@ -3468,7 +3567,7 @@ export class AppService {
           // The links that wait are for the environment that was active when they came. A save that
           // fails may still have moved it.
           if (hadEnvironment && activeRestBaseUrl() !== previousBaseUrl)
-            this.invalidateSandboxUiSession({ setupToken: authorizationToken })
+            this.invalidateSandboxUiSession({ cause: { setupToken: authorizationToken } })
         }
         this.refreshActiveProfileOrigin()
         return this.sessionGeneration
@@ -3486,10 +3585,18 @@ export class AppService {
     }
   }
 
+  /** Main would sign in with a window that does not know, or over the session that the next one shows. */
+  private assertWindowStays(): void {
+    if (this.isWindowBeingReplaced()) throw new Error('document_replaced')
+  }
+
   async passwordLogin(email: string, password: string): Promise<PasswordLoginResult> {
+    this.assertWindowStays()
     let registered = false
     try {
       const loginGeneration = await this.withNativeAuthEnvironmentCommit(async () => {
+        // An exit may have been asked for while this waited, and nothing has been sent yet.
+        this.assertWindowStays()
         const generation = ++this.sessionGeneration
         hydrateDesktopRuntimeConfig()
         if (!isDesktopRuntimeConfigured()) {
@@ -3557,7 +3664,9 @@ export class AppService {
    *   `failed` if it still waits (A3-66), and start refuses `browser_open_failed`.
    */
   async startBrowserSignIn(): Promise<BrowserSignInStartResult> {
+    this.assertWindowStays()
     const dispatch = await this.withNativeAuthEnvironmentCommit(async () => {
+      this.assertWindowStays()
       hydrateDesktopRuntimeConfig()
       if (!isDesktopRuntimeConfigured()) throw new Error('desktop_setup_required')
       if (this.sessionToken !== null || this.me !== null) {
@@ -4104,12 +4213,17 @@ export class AppService {
    * Ends the session here and on the server. Whatever fails on the way, the app ends signed out:
    * a user who asked to leave must not stay in because of the keychain, an upload or the network.
    */
-  async logout(): Promise<LogoutResult> {
+  async logout(reason: SessionExitReason = 'logout'): Promise<LogoutResult> {
+    // Before its turn, which a renewal ahead in the queue may delay for seconds.
+    const exit = this.beginSessionExit()
     return this.withNativeAuthEnvironmentCommit(async () => {
       this.sessionGeneration += 1
       const token = this.sessionToken
       const environment = this.sessionEnvironment
+      const left = this.leavingSession()
+      const envKeys = AppService.dedupe([...left.envKeys, ...this.activeEnvKeys()])
       const releaseWake = this.beginWakeAuthTransition()
+      let savedTokenLeft = true
       try {
         // Both begin in this very step: no part of an upload leaves after the logout, and a quit
         // from here on finds the removal under way. Only on macOS does it wait for it: elsewhere the
@@ -4117,27 +4231,21 @@ export class AppService {
         const uploadsStopped = this.suspendDesktopGfsUploadsForAuthBoundary().catch(error => {
           console.warn('[AppService] Failed to suspend GFS uploads at a logout:', error)
         })
-        const savedTokenLeft = await this.forgetSavedSession()
+        savedTokenLeft = await this.forgetSavedSession()
         // Only now that the disk is empty: if the app ends here, no start brings the session back.
         // The token goes as it is. It cannot be renewed meanwhile, because a renewal needs the queue.
         if (token !== null && environment) await this.revokeOnServer(token, environment.restBaseUrl)
         // Without a limit and with the queue held: ending later, it would take the uploads of the
         // next session off the registry.
         await uploadsStopped
-        this.clearAuthenticatedSessionState()
+        this.clearAuthenticatedSessionState({ keepUnclaimedLinks: true })
         await this.commitPendingRuntimeConfigDiscoveryIfSafe().catch(() => undefined)
-        // Grants survive logout (they are keyed by userId), but every cached SDK
-        // result must not: the next user of this machine gets nothing of this one's.
-        try {
-          tryGetPluginSdkRuntime()?.notifySessionChanged(false)
-        } catch (error) {
-          console.warn('[AppService] Could not tell the plugins of a logout:', error)
-        }
         return { sessionGeneration: this.sessionGeneration, savedTokenLeft }
       } finally {
         releaseWake()
+        this.finishSessionExit(exit, { ...left, envKeys }, { reason, savedTokenLeft })
       }
-    })
+    }).finally(() => exit.calledOff()) // Only if it failed before it could end the session.
   }
 
   /** Removes the saved token of the active environment. Answers whether it may still be there. */
@@ -5546,7 +5654,7 @@ export class AppService {
    * auth or team context, and no reconnect may re-mint a token for the old team.
    * Uses the SILENT stop: each entry aborts its socket and deletes its map entry
    * but does NOT emit the final `closed`. The renderer half (`releaseAll()` /
-   * `fsm.reset()` / `resetChat`) tears its own trackers down; a fabricated `closed`
+   * `fsm.reset()`) tears its own trackers down; a fabricated `closed`
    * here would instead fire a spurious `source:'stream'` terminal against a
    * still-live tracker (its release runs AFTER the `team.switch` IPC resolves),
    * running post-teardown side effects — exactly the R-F13 bug this closes.
@@ -5796,7 +5904,7 @@ export class AppService {
             // with a blocked or stale GFS scope. Cleanup remains inside the outer
             // transient-hop gate, and the original persistence error is preserved.
             // The window is told the session ended so it does not keep showing it.
-            await this.endCommittedSession()
+            await this.endCommittedSession(this.beginSessionExit())
             throw error
           }
           this.activateGfsAuthScope()

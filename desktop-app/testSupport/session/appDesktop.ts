@@ -16,6 +16,7 @@ import {
 import type { TokenStore } from '../../src/tokenStore.js'
 import { createNativeCommitTestHarness } from '../appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../authTestFixtures.js'
+import { exitsTo } from '../sessionExits.js'
 import { claimsOf } from './fakeSessionServer.js'
 import type { WorldApp } from './sessionWorld.js'
 import type { SimClock, TimerId } from './simClock.js'
@@ -441,7 +442,7 @@ export class AppDesktop implements ModelDesktop {
         this.userActs.whenRead = this.userActs.done
       }),
       sessionClock,
-      onSessionCleared: () => (this.timesTold += 1),
+      ...exitsTo(() => (this.timesTold += 1)),
       onSessionRenewalChanged: state => this.states.push({ state, at: clock.serverNow() }),
       gfsWatch: {
         fetch: (input, init) => fetch(input, init),

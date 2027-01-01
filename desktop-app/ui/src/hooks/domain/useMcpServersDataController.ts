@@ -99,11 +99,6 @@ export function useMcpServersDataController(params: UseMcpServersDataControllerP
     }
   }, [queryClient, refreshPreviewForCatalog])
 
-  const reset = useCallback(() => {
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.accessCatalog })
-    queryClient.removeQueries({ queryKey: ['desktop-app', 'mcp-servers-preview'] })
-  }, [queryClient])
-
   const globalMcpServersError = previewQuery.error ? toErrorMessage(previewQuery.error) : null
   const globalMcpServersHydrated =
     Boolean(catalogQuery.data) &&
@@ -281,7 +276,6 @@ export function useMcpServersDataController(params: UseMcpServersDataControllerP
       globalMcpServersError,
       refresh,
       refreshWithCatalog,
-      reset,
     }),
     [
       catalogQuery.data,
@@ -297,7 +291,6 @@ export function useMcpServersDataController(params: UseMcpServersDataControllerP
       previewQuery.fetchStatus,
       refresh,
       refreshWithCatalog,
-      reset,
       selectedAgentMcpServerMappingAvailable,
       selectedAgentMcpServers,
       selectedAgentMcpServersUnscoped,

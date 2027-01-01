@@ -343,8 +343,9 @@ export function extendMockClerumForAppController(
       logout,
       onDesktopSetupToken: vi.fn(() => () => undefined),
       onDesktopEnvironmentSetup,
-      onExternalLogout: vi.fn(() => () => undefined),
-      onSessionCleared: vi.fn(() => () => undefined),
+      onSigningOut: vi.fn(() => () => undefined),
+      isSigningOut: vi.fn(async () => false),
+      getLastSessionExit: vi.fn(async () => null),
       onSessionRenewalChanged: vi.fn(() => () => undefined),
       // Browser sign-in (design §10.1): the password form, as main builds it from the edge's
       // recorded answer, and no attempt.

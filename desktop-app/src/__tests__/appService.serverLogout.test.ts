@@ -407,7 +407,7 @@ describe('a logout and the uploads', () => {
     expect(await session.leaving).toEqual(SIGNED_OUT)
     expect(await settledOutcome(session, listing)).not.toBe('blocked')
     expect(session.renewals()).toBe(renewals)
-    expect(session.sessionCleared).not.toHaveBeenCalled()
+    expect(session.sessionEnded.mock.calls.map(([exit]) => exit.reason)).toEqual(['logout'])
     await session.signIn('user-b')
     expect(session.app.getCachedUserId()).toBe(sessionUuid('user-b'))
     expect(session.ends()).toEqual(['logout', null])

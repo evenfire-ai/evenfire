@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { DEFAULT_TOAST_DURATION_MS } from '@constants/toasts'
 import { ipcErrorCode } from '@lib/ipcErrorCode'
 import { desktopQueryClient } from '@lib/queryClient'
+import { sessionExitStatuses } from '@lib/sessionExitStatuses'
 import {
   SIGN_IN_UNSUPPORTED_SERVER,
   SIGN_IN_UPGRADE_REQUIRED,
@@ -31,8 +32,6 @@ import { useLoginMethods } from './useLoginMethods'
 interface UseAuthControllerParams {
   setStatus: SetStatusFn
   onSessionNeedsLoad: (options?: { preserveNav?: boolean }) => Promise<void>
-  onSessionEnded: () => void
-  logoutForEnvironmentMismatch: () => Promise<number | null>
 }
 
 // The code main raises for desktop setup, whole, bare or inside the IPC wrapper.
@@ -71,12 +70,7 @@ function getDesktopSetupErrorMessage(error: unknown) {
   return 'Desktop setup could not be completed.'
 }
 
-export function useAuthController({
-  setStatus,
-  onSessionNeedsLoad,
-  onSessionEnded,
-  logoutForEnvironmentMismatch,
-}: UseAuthControllerParams) {
+export function useAuthController({ setStatus, onSessionNeedsLoad }: UseAuthControllerParams) {
   const [booting, setBootingState] = useState(true)
   const bootingRef = useRef(true)
   const setBooting = useCallback((next: boolean) => {
@@ -89,6 +83,7 @@ export function useAuthController({
     busyRef.current = next
     setBusyState(next)
   }, [])
+  const [signingOut, setSigningOut] = useState(false)
   const [statusText, setStatusText] = useState('Ready.')
   const [statusTone, setStatusTone] = useState<Tone>('info')
   const [isAuthenticated, setIsAuthenticatedState] = useState(false)
@@ -231,14 +226,53 @@ export function useAuthController({
     [runBindingChange, setStatus]
   )
 
+  /** Main opens a new window when a session ends, and nothing else remains to tell why. */
+  const showLastSessionExit = async () => {
+    if (isAuthenticatedRef.current) return
+    const exit = await window.clerum.auth.getLastSessionExit()
+    if (!exit) return
+    setEmail(current => current || exit.email || '')
+    for (const { message, tone, toastDurationMs } of sessionExitStatuses(exit)) {
+      setStatus(message, tone, undefined, { toastDurationMs })
+    }
+  }
+
   // Boot effect
   useEffect(() => {
     refreshRuntimeConfigState().catch(() => undefined)
-    onSessionNeedsLoad().catch(error => {
-      setStatus(`Startup failed: ${userErrorMessage(error)}`, 'error')
+    void (async () => {
+      try {
+        await onSessionNeedsLoad()
+      } catch (error) {
+        setStatus(`Startup failed: ${userErrorMessage(error)}`, 'error')
+      }
+      try {
+        await showLastSessionExit()
+      } catch (error) {
+        console.warn('[Desktop] Could not read why the last session ended:', error)
+      }
+      // Last, because main delivers what waited for this window once it has started.
       setBooting(false)
-    })
+    })()
   }, [refreshRuntimeConfigState])
+
+  useEffect(() => window.clerum.auth.onSigningOut(setSigningOut), [])
+
+  /** Main replaces the window at the end, so nothing here cleans up or tells how it went. */
+  const endSession = useCallback(
+    async (nextEnvironment?: DesktopRuntimeConfig): Promise<void> => {
+      setSigningOut(true)
+      try {
+        await window.clerum.auth.logout(nextEnvironment)
+      } catch (error) {
+        // Another exit may be under way, and then the window goes all the same.
+        setSigningOut(await window.clerum.auth.isSigningOut().catch(() => false))
+        setStatus(`Logout failed: ${userErrorMessage(error)}`, 'error')
+      }
+    },
+    [setStatus]
+  )
+  const handleLogout = useCallback(() => endSession(), [endSession])
 
   // onDesktopSetupToken IPC listener effect
   useEffect(() => {
@@ -259,30 +293,6 @@ export function useAuthController({
         })
     })
   }, [completeDesktopSetupWith, setStatus])
-
-  useEffect(() => {
-    return window.clerum.auth.onExternalLogout(() => {
-      onSessionEnded()
-      setIsAuthenticated(false)
-      setMe(null)
-      setPassword('')
-      setStatus('Signed out after password update.', 'info')
-    })
-  }, [onSessionEnded, setStatus])
-
-  // Main ended the committed session (control-api rejected it). Loading the
-  // session again runs the same signed-out transition as a failed restore.
-  useEffect(() => {
-    return window.clerum.auth.onSessionCleared(() => {
-      setStatus('Your session ended. Sign in again.', 'info')
-      onSessionNeedsLoad().catch(error => {
-        setStatus(
-          `Your session ended, but the desktop could not refresh it: ${userErrorMessage(error)}`,
-          'warn'
-        )
-      })
-    })
-  }, [onSessionNeedsLoad, setStatus])
 
   useEffect(() => window.clerum.auth.onSessionRenewalChanged(setSessionRenewal), [])
 
@@ -577,7 +587,7 @@ export function useAuthController({
         handleSelectRuntimeConfig: handleSelectRuntimeConfigForHandoff,
         onSessionNeedsLoad,
         requestEnvironmentSwitchConfirmation,
-        logoutForEnvironmentMismatch,
+        logoutForEnvironmentMismatch: endSession,
         setPendingDesktopEnvironmentSetup,
         setStatus,
       })
@@ -593,7 +603,7 @@ export function useAuthController({
     getDesktopEnvironmentHandoffAuthState,
     getSessionGeneration,
     handleSelectRuntimeConfigForHandoff,
-    logoutForEnvironmentMismatch,
+    endSession,
     onSessionNeedsLoad,
     requestEnvironmentSwitchConfirmation,
     refreshRuntimeConfigState,
@@ -865,6 +875,7 @@ export function useAuthController({
   return {
     booting,
     busy,
+    signingOut,
     statusText,
     statusTone,
     isAuthenticated,
@@ -920,6 +931,7 @@ export function useAuthController({
     setPendingDesktopEnvironmentSetup,
     setBackendSwitchHint,
     refreshRuntimeConfigState,
+    handleLogout,
     handlePasswordLogin,
     handleSwitchLoginBackend,
     handleStartDesktopSetup,

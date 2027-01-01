@@ -39,7 +39,7 @@ import {
   type PresentationReceipt,
   presentationLifetimeFor,
 } from '../lib/presentationLifetime'
-import { publishDocumentLifetimes, resetDocumentLifetimes } from '../lib/presentationTransitions'
+import { publishDocumentLifetimes } from '../lib/presentationTransitions'
 import { selectUnauthenticatedView } from '../lib/unauthenticatedView'
 import { summarizeWorkflowResource } from '../lib/workflows'
 import type {
@@ -78,7 +78,6 @@ import { useToastController } from './domain/useToastController'
 import {
   EMPTY_WORKFLOW_SELECTION,
   type WorkflowSelectionState,
-  createResetWorkflowSelection,
 } from './domain/useWorkflowController.types'
 import { scheduleAfterFirstPaint } from './scheduleAfterFirstPaint'
 import { useMountedHostWakeStore } from './useMountedHostWakeStore'
@@ -231,18 +230,6 @@ export function useAppController() {
     editorOwner.getSnapshot,
     editorOwner.getSnapshot
   )
-  const retireEditorWorkspace = useCallback(() => {
-    try {
-      resetDocumentLifetimes(
-        editorOwner,
-        presentationLifetime,
-        editorPresentation,
-        presentationMount
-      )
-    } catch (error) {
-      reportPresentationError(error)
-    }
-  }, [editorOwner, editorPresentation, presentationLifetime, presentationMount])
   const getEditorWorkspace = editorOwner.getWorkspace
   const invalidateEditorWorkspace = useCallback(
     (generation: number) => {
@@ -293,31 +280,13 @@ export function useAppController() {
     [presentationLifetime]
   )
   const catalogRefreshPromiseRef = useRef<Promise<AccessCatalog> | null>(null)
-  const onExternalSessionEnded = useCallback(() => {
-    sessionGenerationRef.current = null
-    setPublishedSessionGeneration(null)
-    activeAuthenticatedSessionIdentityRef.current = null
-    authenticatedSessionIdentityRef.current = null
-    setPostPaintDataReady(false)
-    retireEditorWorkspace()
-    nav.resetSessionNavigation()
-  }, [nav.resetSessionNavigation, retireEditorWorkspace])
-
   const onSessionNeedsLoad = useCallback(async (options?: { preserveNav?: boolean }) => {
     return loadSessionRef.current(options)
   }, [])
-  const logoutForEnvironmentMismatchRef = useRef<() => Promise<number | null>>(async () => null)
-  const logoutForEnvironmentMismatch = useCallback(
-    () => logoutForEnvironmentMismatchRef.current(),
-    []
-  )
-
   // ─── Auth ───
   const auth = useAuthController({
     setStatus: fullSetStatus,
     onSessionNeedsLoad,
-    onSessionEnded: onExternalSessionEnded,
-    logoutForEnvironmentMismatch,
   })
 
   // ─── First-run onboarding ───
@@ -346,7 +315,7 @@ export function useAppController() {
   const mcpServersData = useMcpServersDataController()
   // App-coordinated like the other data-controllers: the panel query is
   // `enabled:false`, so the initial load and the identity teardown are owned
-  // here (see refreshAuthenticatedData / handleLogout / switchTeamForWorkspace).
+  // here (see refreshAuthenticatedData / switchTeamForWorkspace / loadSession).
   const connectorsData = useConnectorsController()
   const teamsData = useTeamsDataController()
   // The authenticated session is the authority for the active team. Directory
@@ -826,16 +795,6 @@ export function useAppController() {
     }
   }, [queryClient])
 
-  const resetWorkflowsData = useCallback(() => {
-    queryClient.setQueryData<WorkflowSelectionState>(
-      desktopQueryKeys.workflowSelection,
-      createResetWorkflowSelection
-    )
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.workflows })
-    queryClient.removeQueries({ queryKey: ['desktop-app', 'workflow-detail'] })
-    queryClient.removeQueries({ queryKey: ['desktop-app', 'workflow-runs'] })
-  }, [queryClient])
-
   const refreshAuthenticatedData = useCallback(
     async (options: { initialLoad?: boolean; sessionIdentity?: string } = {}) => {
       const refreshTeams = options.initialLoad
@@ -1132,17 +1091,6 @@ export function useAppController() {
 
         if (!authenticated || !sessionState.me) {
           setPostPaintDataReady(false)
-          auth.setDesktopReleaseStatus(null)
-          await chat.stopAllActivityStreams()
-          agentsData.reset()
-          contextsData.reset()
-          mcpServersData.reset()
-          connectorsData.reset()
-          teamsData.reset()
-          resetWorkflowsData()
-          queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
-          chat.resetChat()
-          notif.resetNotifications()
           activeAuthenticatedSessionIdentityRef.current = null
           authenticatedSessionIdentityRef.current = null
           sessionGenerationRef.current = null
@@ -1208,16 +1156,12 @@ export function useAppController() {
         }
       } finally {
         auth.refreshRuntimeConfigState().catch(() => undefined)
-        auth.setBooting(false)
       }
     },
     [
-      agentsData.reset,
       auth.refreshRuntimeConfigState,
       connectorsData.reset,
-      auth.setBooting,
       auth.setDependencyHealth,
-      auth.setDesktopReleaseStatus,
       auth.setEmail,
       auth.setIsAuthenticated,
       auth.setMe,
@@ -1225,154 +1169,19 @@ export function useAppController() {
       auth.setSessionRenewal,
       auth.refreshDesktopReleaseStatus,
       authenticatedPrincipalIdentity,
-      chat.resetChat,
-      chat.stopAllActivityStreams,
       chat.teardownTeamActivity,
       commitPresentationProjection,
-      contextsData.reset,
-      mcpServersData.reset,
       nav.handleNavSelect,
       nav.resetSessionNavigation,
-      notif.resetNotifications,
       publishEditorWorkspace,
       queryClient,
       refreshAuthenticatedData,
-      resetWorkflowsData,
       setPostPaintDataReady,
-      teamsData.reset,
     ]
   )
 
   // Wire loadSession into the ref so auth's boot effect calls the real one
   loadSessionRef.current = loadSession
-
-  // ─── Cross-domain: handleLogout ───
-  /** `leftEnvironment`: what to call the environment of the session once the logout is over. */
-  const logoutAndGetSessionGeneration = useCallback(
-    async (leftEnvironment: string): Promise<number | null> => {
-      let logoutGeneration: number | null = null
-      const reflectSignedOutState = () => {
-        auth.setIsAuthenticated(false)
-        auth.setMe(null)
-        auth.setPassword('')
-      }
-      try {
-        auth.setBusy(true)
-        const logoutResult = await window.clerum.auth.logout()
-        logoutGeneration = logoutResult.sessionGeneration
-        const cleanupErrors: unknown[] = []
-        const attemptCleanup = async (cleanup: () => unknown | Promise<unknown>) => {
-          try {
-            await cleanup()
-          } catch (error) {
-            cleanupErrors.push(error)
-          }
-        }
-        // First, so that it is the one shown. With any of them the session is not loaded again
-        // below, which here would sign the user in with the token that stayed.
-        if (logoutResult.savedTokenLeft) {
-          cleanupErrors.push(
-            new Error(
-              `the saved sign-in could not be removed, so Evenfire may sign you in again on this computer. To check, reopen it while online and in ${leftEnvironment}. If it signs you in, log out again.`
-            )
-          )
-        }
-
-        await attemptCleanup(() => chat.stopAllActivityStreams())
-        catalogRefreshPromiseRef.current = null
-        await attemptCleanup(() => agentsData.reset())
-        await attemptCleanup(() => contextsData.reset())
-        await attemptCleanup(() => mcpServersData.reset())
-        await attemptCleanup(() => connectorsData.reset())
-        await attemptCleanup(() => teamsData.reset())
-        await attemptCleanup(() => resetWorkflowsData())
-        await attemptCleanup(() =>
-          queryClient.removeQueries({ queryKey: desktopQueryKeys.gfsRoot })
-        )
-        // Drop ALL cached queries on confirmed logout: the singleton
-        // desktopQueryClient uses staleTime:Infinity, so any env-scoped data left
-        // in cache would otherwise bleed into the next login (possibly a different
-        // environment, since the env is chosen pre-login).
-        await attemptCleanup(() => queryClient.clear())
-        activeAuthenticatedSessionIdentityRef.current = null
-        authenticatedSessionIdentityRef.current = null
-        sessionGenerationRef.current = null
-        setPublishedSessionGeneration(null)
-        retireEditorWorkspace()
-        await attemptCleanup(() => nav.resetSessionNavigation())
-        await attemptCleanup(() => auth.setDesktopReleaseStatus(null))
-        await attemptCleanup(() => setPostPaintDataReady(false))
-        await attemptCleanup(() => reflectSignedOutState())
-        await attemptCleanup(() => chat.resetChat())
-        await attemptCleanup(() => notif.resetNotifications())
-        if (cleanupErrors.length > 0) {
-          const error = cleanupErrors[0]
-          fullSetStatus(
-            `Signed out, but some local cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
-            'warn',
-            undefined,
-            // Time to read what to do about it.
-            logoutResult.savedTokenLeft ? { toastDurationMs: 10_000 } : undefined
-          )
-          return logoutGeneration
-        }
-        fullSetStatus('Logged out.', 'success')
-        try {
-          await loadSession()
-        } catch (error) {
-          reflectSignedOutState()
-          fullSetStatus(
-            `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
-            'warn'
-          )
-        }
-        return logoutGeneration
-      } catch (error) {
-        if (logoutGeneration !== null) {
-          reflectSignedOutState()
-          fullSetStatus(
-            `Signed out, but could not refresh the desktop session: ${userErrorMessage(error)}`,
-            'warn'
-          )
-          return logoutGeneration
-        }
-        fullSetStatus(
-          `Logout failed: ${error instanceof Error ? error.message : String(error)}`,
-          'error'
-        )
-        return null
-      } finally {
-        auth.setBusy(false)
-      }
-    },
-    [
-      agentsData.reset,
-      auth.setBusy,
-      auth.setIsAuthenticated,
-      auth.setMe,
-      auth.setPassword,
-      chat.resetChat,
-      chat.stopAllActivityStreams,
-      connectorsData.reset,
-      contextsData.reset,
-      fullSetStatus,
-      loadSession,
-      mcpServersData.reset,
-      nav.resetSessionNavigation,
-      notif.resetNotifications,
-      queryClient,
-      resetWorkflowsData,
-      retireEditorWorkspace,
-      teamsData.reset,
-    ]
-  )
-  const handleLogout = useCallback(async (): Promise<void> => {
-    await logoutAndGetSessionGeneration('this same environment')
-  }, [logoutAndGetSessionGeneration])
-  logoutForEnvironmentMismatchRef.current = () =>
-    logoutAndGetSessionGeneration(
-      auth.runtimeConfigState?.currentConfig?.appName?.trim() || 'the environment you left'
-    )
 
   // ─── Cross-domain: handleOpenAgentWorkspace ───
   const openAgentWorkspace = useCallback(
@@ -1912,6 +1721,7 @@ export function useAppController() {
   return {
     // Auth
     booting: auth.booting,
+    signingOut: auth.signingOut,
     sessionGeneration: publishedSessionGeneration,
     editorWorkspaceRevision,
     getEditorWorkspace,
@@ -1984,7 +1794,7 @@ export function useAppController() {
     handleStartBrowserSignIn: auth.handleStartBrowserSignIn,
     handleCancelBrowserSignIn: auth.handleCancelBrowserSignIn,
     setDesktopEnvironmentSetupComplete: auth.setDesktopEnvironmentSetupComplete,
-    handleLogout,
+    handleLogout: auth.handleLogout,
 
     // Navigation
     navItem: nav.navItem,

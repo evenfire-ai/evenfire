@@ -5,6 +5,7 @@ import {
   buildSandboxUiDeepLink,
   parseSandboxUiDeepLink,
 } from '@clerum/desktop-app-links'
+import type { SessionExitInProgress } from '../sessionExit.js'
 
 type MainEvent = {
   senderFrame: { url: string }
@@ -21,10 +22,11 @@ const harness = vi.hoisted(() => {
     windows: [] as Array<Record<string, any>>,
     readyResolver: null as null | (() => void),
     initialize: vi.fn().mockResolvedValue(undefined),
-    logout: vi.fn(async () => 7),
+    logout: vi.fn(async (_reason?: string) => ({ sessionGeneration: 7, savedTokenLeft: false })),
+    userId: null as string | null,
     sessionGeneration: 0,
     invalidateSandboxUiSession: null as null | ((cause?: { setupToken: string }) => void),
-    sessionCleared: null as null | (() => void),
+    beginSessionExit: null as null | (() => SessionExitInProgress),
     sessionRenewalChanged: null as null | ((state: string) => void),
     parseSandboxUiDeepLink: vi.fn(() => null),
     parseGfsResourceDeepLink: vi.fn(),
@@ -38,6 +40,9 @@ const harness = vi.hoisted(() => {
         id: 41,
         mainFrame: { frameToken: 'document-1' },
         on: vi.fn(),
+        isDestroyed: vi.fn(() => false),
+        isLoadingMainFrame: vi.fn(() => false),
+        reload: vi.fn(),
         getURL: vi.fn(() => 'file:///app/ui-dist/index.html'),
         send: vi.fn(),
         setWindowOpenHandler: vi.fn(),
@@ -121,16 +126,17 @@ vi.mock('../appService.js', () => ({
   AppService: class {
     constructor(options?: {
       onSandboxUiSessionInvalidated?: (cause?: { setupToken: string }) => void
-      onSessionCleared?: () => void
+      beginSessionExit?: () => SessionExitInProgress
       onSessionRenewalChanged?: (state: string) => void
     }) {
       harness.invalidateSandboxUiSession = options?.onSandboxUiSessionInvalidated ?? null
-      harness.sessionCleared = options?.onSessionCleared ?? null
+      harness.beginSessionExit = options?.beginSessionExit ?? null
       harness.sessionRenewalChanged = options?.onSessionRenewalChanged ?? null
     }
     initialize = harness.initialize
     logout = harness.logout
     getSessionGeneration = () => harness.sessionGeneration
+    getCachedUserId = () => harness.userId
   },
 }))
 vi.mock('../config.js', () => ({
@@ -340,7 +346,7 @@ describe('main.ts GFS navigation-generation composition', () => {
     expect(ownerEvent.returnValue).toBe(0)
   })
 
-  it('composes generation stamping and logout purge through the real main router', async () => {
+  it('composes generation stamping, the logout routes and the purge of a session through the real main router', async () => {
     const mainWindow = harness.windows[0]
     const ownContents = mainWindow?.webContents
     if (!ownContents) throw new Error('main.ts did not create the owning BrowserWindow')
@@ -369,30 +375,50 @@ describe('main.ts GFS navigation-generation composition', () => {
     ])
 
     openUrl({ preventDefault: vi.fn() }, 'evenfire://logout')
-    await vi.waitFor(() => {
-      expect(
-        ownContents.send.mock.calls.some(([channel]) => channel === 'auth:externalLogout')
-      ).toBe(true)
-    })
-    expect(harness.logout).toHaveBeenCalledOnce()
-    expect(listPending(ipcEvent(ownContents)).links).toEqual([])
-    await expect(harness.registeredLogout?.()).resolves.toBe(7)
-    expect(harness.logout).toHaveBeenCalledTimes(2)
+    expect(harness.logout.mock.calls).toEqual([['password_updated']])
+    await harness.registeredLogout?.()
+    expect(harness.logout.mock.calls).toEqual([['password_updated'], ['logout']])
+    // A logout with nobody signed in takes no links: only the service knows, and it says so apart.
+    expect(listPending(ipcEvent(ownContents)).links).toHaveLength(1)
+    harness.invalidateSandboxUiSession?.()
     expect(listPending(ipcEvent(ownContents)).links).toEqual([])
   })
 
-  it('tells the main window when main ends the committed session', () => {
+  it('announces an exit to the window, holds its links and replaces it once the exit ends', () => {
     const ownContents = harness.windows[0]?.webContents
     if (!ownContents) throw new Error('main.ts did not create the owning BrowserWindow')
-    if (!harness.sessionCleared) throw new Error('main.ts did not pass onSessionCleared')
+    if (!harness.beginSessionExit) throw new Error('main.ts did not pass beginSessionExit')
+    const openUrl = harness.appListeners.get('open-url')!
+    const link = buildGfsResourceDeepLink('gfs://main/0123456789abcdef0123456789abcdef')
+    const sent = () => ownContents.send.mock.calls.map(([channel, payload]) => [channel, payload])
+    const lastExit = () =>
+      registeredHandler(harness.handleHandlers, 'auth:getLastSessionExit')(ipcEvent(ownContents))
     ownContents.send.mockClear()
 
-    harness.sessionCleared()
+    const calledOff = harness.beginSessionExit()
+    openUrl({ preventDefault: vi.fn() }, link)
+    expect(sent()).toEqual([['auth:signingOut', true]])
+    calledOff.calledOff()
+    expect(sent().slice(1)).toEqual([
+      ['auth:signingOut', false],
+      ['gfs:deepLink', expect.objectContaining({ uri: expect.any(String) })],
+    ])
+    expect(ownContents.reload).not.toHaveBeenCalled()
+    expect(lastExit()).toBeNull()
 
-    const notices = ownContents.send.mock.calls.filter(
-      ([channel]) => channel === 'auth:sessionCleared'
-    )
-    expect(notices).toEqual([['auth:sessionCleared']])
+    const exit = {
+      reason: 'expired',
+      email: 'ana@example.test',
+      environment: 'Acme',
+      savedTokenLeft: false,
+    } as const
+    harness.beginSessionExit().ended(exit, [])
+    expect(ownContents.reload).toHaveBeenCalledOnce()
+    expect(lastExit()).toEqual(exit)
+    harness.userId = 'bea'
+    expect(lastExit()).toBeNull()
+    harness.userId = null
+    harness.invalidateSandboxUiSession?.()
   })
 
   it('tells the main window each change of the session renewal, and nothing about the token', () => {

@@ -209,13 +209,6 @@ export function useContextsDataController() {
     [queryClient]
   )
 
-  const reset = useCallback(() => {
-    setTrackedSharedFileContextIds([])
-    setTrackedSharedFileDirectories([])
-    queryClient.removeQueries({ queryKey: desktopQueryKeys.accessCatalog })
-    queryClient.removeQueries({ queryKey: ['desktop-app', 'shared-files'] })
-  }, [queryClient])
-
   const sharedFilesByContext = useMemo(() => {
     const next: Record<string, SharedFilesListState> = {}
     trackedSharedFileContextIds.forEach((contextId, index) => {
@@ -253,7 +246,6 @@ export function useContextsDataController() {
       refreshSharedFiles,
       loadSharedFilesDirectory,
       refreshWithCatalog,
-      reset,
     }),
     [
       catalogQuery.data,
@@ -264,7 +256,6 @@ export function useContextsDataController() {
       refresh,
       refreshSharedFiles,
       refreshWithCatalog,
-      reset,
       sharedFileDirectoriesByContext,
       sharedFilesByContext,
     ]

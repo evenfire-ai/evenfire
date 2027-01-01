@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { exitsTo } from '../../testSupport/sessionExits.js'
 import { sessionUuid, testSessionToken } from '../../testSupport/sessionTokens.js'
 import { AppService } from '../appService.js'
 
@@ -35,19 +36,22 @@ const sessionMe = (id: string, teamId: string | null) => ({
 
 function createService() {
   const tokenStore = {
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
     setSessionToken: vi.fn().mockResolvedValue(undefined),
   }
-  const onSessionCleared = vi.fn()
-  const service = new AppService({ tokenStore: tokenStore as never, onSessionCleared }) as any
+  const onSessionEnded = vi.fn()
+  const service = new AppService({
+    tokenStore: tokenStore as never,
+    ...exitsTo(onSessionEnded),
+  }) as any
   service.sessionToken = testSessionToken('token-a')
   service.me = sessionMe(sessionUuid('user-a'), 'team-a')
   service.beginWakeAuthTransition = () => () => undefined
   service.bindCurrentChatStore = vi.fn().mockResolvedValue(undefined)
   service.activateGfsAuthScope = vi.fn()
   service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)
-  return { service, tokenStore, onSessionCleared }
+  return { service, tokenStore, onSessionEnded }
 }
 
 describe('AppService workflow listing fallback when the session is replaced (K4d-C04)', () => {

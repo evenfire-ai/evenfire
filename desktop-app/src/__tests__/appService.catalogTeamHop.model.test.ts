@@ -186,7 +186,7 @@ function signedIn({ rest, user }: FakeRest): AppService {
   const internals = service as unknown as ServiceInternals
   internals.tokenStore = {
     setSessionToken: vi.fn().mockResolvedValue(undefined),
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
   }
   internals.desktopGfsUploadStatePath = async () => path.join(stateDir, 'gfs-upload-sessions.json')

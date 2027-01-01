@@ -65,6 +65,7 @@ vi.mock('../config.js', () => ({
   getActiveRuntimeConfigOptionId: () => null,
   getActiveEnvKey: () => 'test-env',
   getActiveLegacyEnvKeys: () => [],
+  describeDesktopEnvironment: () => 'test environment',
   config: {
     rpcProxyBaseUrl: 'http://proxy',
     externalRestApiBaseUrl: 'http://rest',

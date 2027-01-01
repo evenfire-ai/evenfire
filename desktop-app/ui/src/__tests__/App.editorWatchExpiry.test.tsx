@@ -664,7 +664,7 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   await waitFor(() => expect(send).toHaveBeenCalledOnce())
   await waitFor(() => expect(entries[0]!.value.reader.saveResult()).toEqual({ kind: 'unknown' }))
   expect(entries[0]!.value.reader.mayStillChange()).toBe(true)
-  // Expiry retained the accepted draft; a committed logout reset disposes it.
+  // Expiry retained the accepted draft; a load of the session with nobody signed in disposes it.
   expect(entries[0]!.value.reader.hasUnresolvedText()).toBe(true)
   const recoveredInput = entries[0]!.value.reader.attachInput(
     () => true,
@@ -692,34 +692,19 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   releaseRecovery = undefined
   expect(entries[0]!.value.reader.start()).toBe('started')
   await waitFor(() => expect(releaseRecovery).toBeTypeOf('function'))
-  installed.handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 2 })
-  let releaseSignedOut!: (session: unknown) => void
-  installed.handle.getSessionState.mockImplementationOnce(
-    () =>
-      new Promise(resolve => {
-        releaseSignedOut = resolve
-      })
-  )
-  let logout!: Promise<void>
-  act(() => {
-    logout = capture.current!.handleLogout()
-  })
-  await waitFor(() => expect(releaseSignedOut).toBeTypeOf('function'))
-  expect(installed.handle.logout).toHaveBeenCalledOnce()
-  try {
-    expect(owner.getWorkspace()).toBeNull()
-    expect(entries[0]!.value.reader.hasUnresolvedText()).toBe(false)
-    expect(entries[0]!.value.reader.mayStillChange()).toBe(false)
-    expect(entries[0]!.value.reader.view()).toEqual({ kind: 'concealed' })
-    expect(entries[0]!.value.reader.start()).toBe('unavailable')
-    expect(input!.accept(1, 'after logout')).toBe(false)
-    expect(recoveredInput!.accept(2, 'after logout')).toBe(false)
-  } finally {
-    await act(async () => {
-      releaseSignedOut({ authenticated: false, me: null, sessionGeneration: 2 })
-      await logout
-    })
-  }
+  installed.handle.getSessionState.mockResolvedValueOnce({
+    authenticated: false,
+    me: null,
+    sessionGeneration: 2,
+  } as never)
+  await act(async () => capture.current!.loadSession())
+  expect(owner.getWorkspace()).toBeNull()
+  expect(entries[0]!.value.reader.hasUnresolvedText()).toBe(false)
+  expect(entries[0]!.value.reader.mayStillChange()).toBe(false)
+  expect(entries[0]!.value.reader.view()).toEqual({ kind: 'concealed' })
+  expect(entries[0]!.value.reader.start()).toBe('unavailable')
+  expect(input!.accept(1, 'signed out')).toBe(false)
+  expect(recoveredInput!.accept(2, 'signed out')).toBe(false)
   installed.handle.getSessionState.mockResolvedValue({
     ...baseSession,
     sandboxUiSessionEpoch: 2,

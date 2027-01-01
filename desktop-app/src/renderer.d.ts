@@ -57,7 +57,6 @@ import {
   HostStatusStreamEvent,
   LoginBackendHint,
   LoginMethodsAnswer,
-  LogoutResult,
   MessageToolStep,
   PasswordLoginResult,
   PendingWorkflowApproval,
@@ -146,11 +145,22 @@ declare global {
         getDesktopReleaseStatus: () => Promise<DesktopReleaseStatus>
         getDesktopAppInfo: () => Promise<DesktopAppInfo>
         openDesktopRelease: (releaseUrl: string) => Promise<{ opened: true }>
-        onExternalLogout: (callback: () => void) => () => void
-        onSessionCleared: (callback: () => void) => () => void
+        /** Why the last session of this run of the app ended. `null` while somebody is signed in. */
+        getLastSessionExit: () => Promise<import('./sessionExit').SessionExit | null>
+        /** Whether an exit is under way, whoever asked for it. */
+        isSigningOut: () => Promise<boolean>
+        /** The same: now, and each time that changes. */
+        onSigningOut: (callback: (signingOut: boolean) => void) => () => void
         /** `auth:sessionRenewal`. The state at start-up comes with `getSessionState`. */
         onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => () => void
-        logout: () => Promise<{ ok: true } & LogoutResult>
+        /**
+         * Main replaces the window, so nobody hears the answer unless it fails. The next window
+         * goes on with `nextEnvironment`.
+         */
+        logout: (nextEnvironment?: {
+          externalRestApiBaseUrl: string
+          appName?: string
+        }) => Promise<void>
       }
       team: {
         directory: () => Promise<TeamDirectoryResult>

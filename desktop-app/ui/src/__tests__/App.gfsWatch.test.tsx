@@ -34,8 +34,8 @@ import {
 } from '@/gfs/__fixtures__/mainWatchHarness'
 import { config } from '../../../src/config'
 import { delegationAffordances } from '../../../src/gfs/delegation.js'
-import { ApiError } from '../../../src/httpClient.js'
 import { TEAM_1, TEAM_2, USER_A, USER_B } from '../../../testSupport/gfsWatch/sessionTokens'
+import { sessionReloader } from './__fixtures__/sessionReloader'
 
 vi.mock('electron', () => ({
   app: {
@@ -178,11 +178,7 @@ function installBridge() {
     listAccessible: vi.fn(async () => listAccessiblePage([])),
     affordances: vi.fn(async () => affordancesResult(heldAffordances(['read']))),
   }
-  let sessionCleared: (() => void) | null = null
-  bridge.auth.onSessionCleared = vi.fn((listener: () => void) => {
-    sessionCleared = listener
-    return vi.fn()
-  })
+  const reloadSession = sessionReloader(bridge)
   const owner = new ForwardingOwner(1)
   h.owners.set(1, owner)
   const watch = gfsWatchBridgeFor(h.client, owner)
@@ -202,15 +198,8 @@ function installBridge() {
         await Promise.resolve()
       })
     },
-    /** Main tells the renderer its session changed; the renderer reloads it. */
-    notifySessionChanged: async () => {
-      if (!sessionCleared) throw new Error('the App did not subscribe to the session notice')
-      const notify = sessionCleared
-      await act(async () => {
-        notify()
-        await Promise.resolve()
-      })
-    },
+    /** The renderer loads the session again, and main holds another one. */
+    notifySessionChanged: reloadSession,
   }
 }
 
@@ -779,29 +768,6 @@ describe('App GFS watch: what the window watches and how it reacts', () => {
     expect(bridge.watch.owner.ofType('sessionExpired')).toEqual([])
     expect(location()).toContain('Legal')
     expect(cachedGfs().map(query => query.queryHash)).toEqual(expect.arrayContaining(cached))
-  })
-
-  it('a session that really ended clears the open folder through the session notice alone', async () => {
-    const { bridge, location } = await legalFolderOpen()
-    // The watch notice never reaches the window: only `auth:sessionCleared` is left.
-    bridge.watch.owner.listeners.clear()
-    const cleared = vi.fn()
-    h.onSessionCleared.mockImplementation(cleared)
-    h.meAnswer = async () => {
-      throw new ApiError('401', 401, '{"error":"invalid_session"}')
-    }
-    await act(async () => {
-      h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
-      await h.settle()
-    })
-    expect(cleared).toHaveBeenCalledTimes(1)
-    await bridge.notifySessionChanged()
-    await waitFor(() => expect(location()).toBe(''))
-    await waitFor(() => expect(screen.queryByTestId('nav-files')).toBeNull())
-    expect(document.body.textContent).not.toContain('Legal')
-    expect(
-      cachedGfs().filter(query => JSON.stringify(query.state.data)?.includes('Legal'))
-    ).toEqual([])
   })
 
   it('watches the folders expanded in the sidebar, and stops when they collapse', async () => {

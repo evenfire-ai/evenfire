@@ -13,6 +13,7 @@ import { electronMocks } from './sandboxUiElectronFakes.js'
 export const configModule = {
   getActiveEnvKey: () => 'test-env',
   getActiveLegacyEnvKeys: () => [],
+  describeDesktopEnvironment: () => 'test environment',
   // An environment is configured, so password sign-in passes its setup check.
   hydrateDesktopRuntimeConfig: () => undefined,
   isDesktopRuntimeConfigured: () => true,

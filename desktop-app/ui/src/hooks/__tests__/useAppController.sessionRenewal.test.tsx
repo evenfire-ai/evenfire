@@ -67,22 +67,16 @@ it('keeps a change that came while the rest of the session was loading', async (
   app.unmount()
 })
 
-it('shows no internal code when the session cannot be loaded after signing out', async () => {
+it('shows no internal code when a window that starts cannot load the session', async () => {
   const { handle } = installAppControllerClerum()
-  handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
-  const app = renderAppController()
-  await waitFor(() => expect(app.result.current.isAuthenticated).toBe(true))
-  await waitFor(() => expect(app.result.current.initialExperienceLoading).toBe(false))
   handle.setSessionStateError(
     new Error(
       `Error invoking remote method 'auth:getSessionState': ${new SessionUnconfirmedError()}`
     )
   )
-
-  await act(async () => app.result.current.handleLogout())
-  expect(app.result.current.statusText).toBe(
-    `Signed out, but could not refresh the desktop session: ${SESSION_UNCONFIRMED_TEXT}`
-  )
+  const app = renderAppController()
+  await waitFor(() => expect(app.result.current.booting).toBe(false))
+  expect(app.result.current.statusText).toBe(`Startup failed: ${SESSION_UNCONFIRMED_TEXT}`)
   expect(app.result.current.isAuthenticated).toBe(false)
   app.unmount()
 })

@@ -139,7 +139,7 @@ function activeService(): TestService {
   // the GFS scope is then opened by the real activation step.
   service.tokenStore = {
     setSessionToken: vi.fn().mockResolvedValue(undefined),
-    clearSessionToken: vi.fn().mockResolvedValue(undefined),
+    clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     getSessionToken: vi.fn().mockResolvedValue(null),
   }
   service.desktopGfsUploadStatePath = async () => path.join(stateDir, 'gfs-upload-sessions.json')

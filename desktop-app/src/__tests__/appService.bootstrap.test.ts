@@ -367,7 +367,7 @@ describe('AppService invitation configuration lookup', () => {
     service.authClient = { getMe } as never
     service.tokenStore = {
       getSessionToken: vi.fn().mockRejectedValue(new Error('keychain unavailable')),
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     } as never
     service.rpcTokenManager = { clear: vi.fn() } as never
 
@@ -509,7 +509,7 @@ describe('AppService invitation configuration lookup', () => {
     service.authClient = { getMe } as never
     service.tokenStore = {
       getSessionToken,
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     } as never
     service.rpcTokenManager = { clear: vi.fn() } as never
 
@@ -536,7 +536,7 @@ describe('AppService invitation configuration lookup', () => {
     expect(getMe).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the completed logout generation when an expired restore finds no saved token', async () => {
+  it('keeps the completed logout generation, and does not read the saved token of the environment it left', async () => {
     const configPath = await createTempConfigPath('clerum-desktop-restore-after-logout')
     await fs.writeFile(
       configPath,
@@ -582,9 +582,7 @@ describe('AppService invitation configuration lookup', () => {
       sessionGeneration: logoutGeneration,
     })
     expect(service.getSessionGeneration()).toBe(logoutGeneration)
-    expect(service.tokenStore.getSessionToken).toHaveBeenCalledWith(getActiveEnvKey(), {
-      legacyEnvKeys: expect.any(Array),
-    })
+    expect(service.tokenStore.getSessionToken).not.toHaveBeenCalled()
   })
 
   it('clears a saved token when startup session restore is rejected by the API', async () => {

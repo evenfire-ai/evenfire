@@ -1533,64 +1533,6 @@ export function useAgentChatController({
     tracker,
   ])
 
-  const resetChat = useCallback(() => {
-    beginSelectionIntent()
-    clearAllComposerDrafts()
-    setActivityByAgentMessage({})
-    setProgressByAgentMessage({})
-    resetComposerAttachments()
-    setActiveChatVisibility({
-      ...activeChatVisibilityRef.current,
-      activeChatId: null,
-    })
-    activeChatSwitchRequestRef.current = null
-    activeChatLocalPageRequestRef.current = null
-    autoSelectedChatIdRef.current = null
-    setActiveChatId(null)
-    clearList()
-    // R-F13 renderer half (spec §4.5-3): tear down EVERY tracked task so a late
-    // terminal (a stream that reconnects post-logout and 401s) can't run side
-    // effects — append a message, push a toast — after the session is gone. The
-    // main-process half (`stopAllStreams` on logout) is Fase 4.
-    tracker.releaseAll()
-    sendScopeGeneration.current += 1
-    agentSendSetupOwnerRef.current = null
-    agentSendInFlightRef.current = false
-    retainedSends.resetRetainedSendStore()
-    withdrawnTurnIdsRef.current.clear()
-    parkedRestorationsRef.current.clear()
-    // Abort any in-flight reconcile so a run mid-backoff can't resurrect a
-    // just-cleared tracker/FSM entry after this teardown (security review).
-    reconcileChatRef.current?.reset()
-    cancelWakeRetries()
-    spentAvailabilityWakesRef.current.clear()
-    // Drop per-chat session lifecycle so the badge map can't accumulate dead
-    // agent/chat keys across login/logout cycles.
-    fsm.reset()
-    // Clear the reply-notification dedupe set so taskIds don't accumulate across
-    // login/logout / team-switch cycles (security review, hygiene).
-    resetReplyNotificationDedupe()
-    transcriptMemo.clear()
-    setChatMessages([])
-    setHasOlderMessages(false)
-    cancelOlderMessagesLoad()
-    loadedLocalMessageCountRef.current = 0
-    // The error/resend banner is per-chat view state — drop it when the active
-    // chat is torn down (logout / unauth boot) so it can't survive into the next.
-    setAgentError(null)
-    setFailedAgentSend(null)
-  }, [
-    cancelWakeRetries,
-    resetComposerAttachments,
-    beginSelectionIntent,
-    clearList,
-    tracker,
-    fsm,
-    resetReplyNotificationDedupe,
-    cancelOlderMessagesLoad,
-    transcriptMemo,
-  ])
-
   // Unified switch (post-D.4): cache-first render → server reconcile → tracker
   // rejoin. No `isRemote` branch — the server is the source of truth for every
   // chat, and a task in flight is rejoined via the tracker D.3 already mounts.
@@ -5489,7 +5431,6 @@ export function useAgentChatController({
     stopAllActivityStreams,
     teardownTeamActivity,
     invalidateComposerViewIntent,
-    resetChat,
     setPendingChatSelection,
     clearActiveChat,
     handleCreateChat,

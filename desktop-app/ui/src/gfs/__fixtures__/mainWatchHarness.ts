@@ -49,7 +49,6 @@ export interface AppServiceWatchHarnessLike {
   service: AppServiceLike
   client: GfsWatchClient
   owners: Map<number, FakeOwner>
-  onSessionCleared: { mockImplementation(fn: () => void): unknown }
   meAnswer: (token: string) => Promise<SessionMe>
   start(): Promise<AppServiceWatchHarnessLike>
   stop(): Promise<void>

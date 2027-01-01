@@ -798,7 +798,10 @@ describe('AppService.invokeHostMessage', () => {
       }),
       getMe: vi.fn().mockRejectedValue(new Error('replacement session rejected')),
     }
-    service.tokenStore = { setSessionToken: vi.fn(), clearSessionToken: vi.fn() }
+    service.tokenStore = {
+      setSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
+    }
     service.rpcTokenManager = { clear: vi.fn() }
     service.suspendDesktopGfsUploadsForAuthBoundary = vi.fn().mockResolvedValue(undefined)
     service.clearAuthenticatedSessionState = vi.fn()
@@ -843,7 +846,7 @@ describe('AppService.invokeHostMessage', () => {
     }
     service.tokenStore = {
       setSessionToken: vi.fn(),
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     }
     service.rpcTokenManager = { clear: vi.fn() }
     service.suspendDesktopGfsUploadsForAuthBoundary = vi
@@ -942,7 +945,7 @@ describe('AppService.invokeHostMessage', () => {
     }
     service.tokenStore = {
       setSessionToken: vi.fn(),
-      clearSessionToken: vi.fn(),
+      clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
     }
     service.rpcTokenManager = { clear: vi.fn() }
     service.suspendDesktopGfsUploadsForAuthBoundary = vi

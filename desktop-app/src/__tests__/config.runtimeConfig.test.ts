@@ -596,4 +596,81 @@ describe('desktop runtime config', () => {
     expect(getDesktopRuntimeConfigState().activeOptionId).toBe('remote')
     expect(getActiveLegacyEnvKeys()).toEqual([])
   })
+
+  it('names an environment, or gives its address when the name would not tell which one it is', async () => {
+    tempUserDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'evenfire-environment-name-'))
+    for (const name of [
+      'CLERUM_DESKTOP_CONFIG_PATH',
+      'EXTERNAL_REST_API_BASE_URL',
+      'RPC_PROXY_BASE_URL',
+    ])
+      delete process.env[name]
+    vi.doMock('electron', () => ({
+      app: {
+        getPath: () => tempUserDataDir,
+        isPackaged: false,
+        isReady: () => true,
+        setName: vi.fn(),
+        setPath: vi.fn(),
+      },
+    }))
+    const { config, describeDesktopEnvironment, saveDesktopRuntimeConfig } =
+      await import('../config.js')
+    const localhost = config.externalRestApiBaseUrl
+    const save = async (appName: string, host: string) => {
+      const externalRestApiBaseUrl = `https://${host}.example.test`
+      await saveDesktopRuntimeConfig({ appName, externalRestApiBaseUrl, rpcProxyBaseUrl: '' })
+      return externalRestApiBaseUrl
+    }
+    const acme = await save('Acme', 'acme')
+    expect(describeDesktopEnvironment(acme)).toBe('Acme')
+    expect(describeDesktopEnvironment(`${acme}/`)).toBe('Acme')
+
+    const other = await save('acme', 'other')
+    expect(describeDesktopEnvironment(acme)).toBe(acme)
+    expect(describeDesktopEnvironment(other)).toBe(other)
+
+    // The name of the app itself, which is also the one of an environment without a name.
+    const unnamed = await save('Evenfire', 'unnamed')
+    expect(describeDesktopEnvironment(unnamed)).toBe(unnamed)
+    expect(describeDesktopEnvironment('https://gone.example.test')).toBe(
+      'https://gone.example.test'
+    )
+    expect(describeDesktopEnvironment(localhost)).toBe('Localhost')
+
+    // A link of somebody else may have brought the name.
+    const forged = await save('Work\u202e\u0007\u200b\n“space”" is„ closed‟', 'forged')
+    expect(describeDesktopEnvironment(forged)).toBe("Work 'space'' is' closed'")
+    const long = await save(`${'🔑'.repeat(59)}xyz`, 'long')
+    expect(describeDesktopEnvironment(long)).toBe(`${'🔑'.repeat(59)}…`)
+    // Not told apart by what is left of them.
+    const alike = await save(`${'🔑'.repeat(59)}abc`, 'alike')
+    expect(describeDesktopEnvironment(long)).toBe(long)
+    expect(describeDesktopEnvironment(alike)).toBe(alike)
+    const blank = await save('\u202e\u200b', 'blank')
+    expect(describeDesktopEnvironment(blank)).toBe(blank)
+    const address = (end: string) =>
+      describeDesktopEnvironment(`https://${'a'.repeat(60)}.example.test/${end}`)
+    expect(address('one')).toBe(`https://${'a'.repeat(22)}…${'a'.repeat(12)}.example.test/one`)
+    expect(address('two')).not.toBe(address('one'))
+    expect(address('one')).toHaveLength(60)
+  })
+
+  it('names the environment that the app was started with, which is none of the saved ones', async () => {
+    tempUserDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'evenfire-environment-name-'))
+    process.env.EXTERNAL_REST_API_BASE_URL = 'https://started.example.test'
+    process.env.RPC_PROXY_BASE_URL = 'https://rpc-started.example.test'
+    process.env.DESKTOP_APP_NAME = 'Started\u202e "here"'
+    vi.doMock('electron', () => ({
+      app: {
+        getPath: () => tempUserDataDir,
+        isPackaged: false,
+        isReady: () => true,
+        setName: vi.fn(),
+        setPath: vi.fn(),
+      },
+    }))
+    const { describeDesktopEnvironment } = await import('../config.js')
+    expect(describeDesktopEnvironment('https://started.example.test')).toBe("Started 'here'")
+  })
 })

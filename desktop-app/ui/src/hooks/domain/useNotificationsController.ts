@@ -606,14 +606,6 @@ export function useNotificationsController({
     [handleRefreshPendingApprovals, onWorkflowApprovalDecision, pendingApprovals, setStatus]
   )
 
-  const resetNotifications = useCallback(() => {
-    setNotifications([])
-    setNotificationActionById({})
-    setPendingApprovals([])
-    setPendingApprovalsLoading(false)
-    setPendingApprovalActionId(null)
-  }, [])
-
   return {
     notifications,
     notificationActionById,
@@ -633,6 +625,5 @@ export function useNotificationsController({
     handleRefreshPendingApprovals,
     handleDecidePendingApproval,
     playNotificationSound,
-    resetNotifications,
   }
 }

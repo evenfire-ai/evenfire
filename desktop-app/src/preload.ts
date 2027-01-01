@@ -256,15 +256,21 @@ const clerum = Object.freeze({
     getDesktopAppInfo: () => ipcRenderer.invoke('auth:getDesktopAppInfo'),
     openDesktopRelease: (releaseUrl: string) =>
       ipcRenderer.invoke('auth:openDesktopRelease', { releaseUrl }),
-    onExternalLogout: (callback: () => void) => {
-      const listener = () => callback()
-      ipcRenderer.on('auth:externalLogout', listener)
-      return () => ipcRenderer.off('auth:externalLogout', listener)
-    },
-    onSessionCleared: (callback: () => void) => {
-      const listener = () => callback()
-      ipcRenderer.on('auth:sessionCleared', listener)
-      return () => ipcRenderer.off('auth:sessionCleared', listener)
+    getLastSessionExit: () => ipcRenderer.invoke('auth:getLastSessionExit'),
+    isSigningOut: () => ipcRenderer.invoke('auth:isSigningOut'),
+    onSigningOut: (callback: (signingOut: boolean) => void) => {
+      let subscribed = true
+      const tell = (signingOut: boolean) => {
+        if (subscribed) callback(signingOut)
+      }
+      const listener = (_event: Electron.IpcRendererEvent, signingOut: boolean) => tell(signingOut)
+      ipcRenderer.on('auth:signingOut', listener)
+      // An exit that began before this document did. Main sends the answer in order with the rest.
+      ipcRenderer.invoke('auth:isSigningOut').then(tell, () => undefined)
+      return () => {
+        subscribed = false
+        ipcRenderer.off('auth:signingOut', listener)
+      }
     },
     onSessionRenewalChanged: (callback: (state: SessionRenewalState) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, state: SessionRenewalState) =>
@@ -272,7 +278,8 @@ const clerum = Object.freeze({
       ipcRenderer.on('auth:sessionRenewal', listener)
       return () => ipcRenderer.off('auth:sessionRenewal', listener)
     },
-    logout: () => ipcRenderer.invoke('auth:logout'),
+    logout: (nextEnvironment?: { externalRestApiBaseUrl: string; appName?: string }) =>
+      ipcRenderer.invoke('auth:logout', { nextEnvironment }),
   },
   team: {
     directory: () => ipcRenderer.invoke('team:directory'),

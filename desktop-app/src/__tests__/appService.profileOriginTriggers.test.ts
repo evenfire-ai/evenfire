@@ -380,7 +380,7 @@ describe('onboarding and unusable RESTs (ESC-10, ESC-13)', () => {
       const service = new AppService({
         tokenStore: {
           getSessionToken: vi.fn().mockResolvedValue(null),
-          clearSessionToken: vi.fn().mockResolvedValue(undefined),
+          clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
           setSessionToken: vi.fn().mockResolvedValue(undefined),
         } as never,
       })
@@ -421,7 +421,7 @@ describe('retain only runs when every saved profile was read (K7, R-16b)', () =>
     const service = new AppService({
       tokenStore: {
         getSessionToken: vi.fn().mockResolvedValue(null),
-        clearSessionToken: vi.fn().mockResolvedValue(undefined),
+        clearSessionToken: vi.fn().mockResolvedValue({ tokenLeft: false }),
         setSessionToken: vi.fn().mockResolvedValue(undefined),
       } as never,
     }) as unknown as Service

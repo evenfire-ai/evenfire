@@ -10,6 +10,7 @@ import { decodeJwtPayload } from '../../src/gfs/watchProtocol.js'
 import { ApiError, requestJson } from '../../src/httpClient.js'
 import type { RenewalReply } from '../../src/session/sessionRenewal.js'
 import type { SessionMe } from '../../src/types.js'
+import { exitsTo } from '../sessionExits.js'
 import { testSessionToken } from '../sessionTokens.js'
 import { currentTest } from './currentTest.js'
 import { FakeOwner } from './fakeOwner.js'
@@ -101,7 +102,7 @@ export class AppServiceWatchHarness {
   clock = new VirtualClock()
   server = new FakeWatchServer()
   service!: ServiceInternals
-  onSessionCleared = vi.fn()
+  onSessionEnded = vi.fn()
   logs: Array<{ level: string; message: string; meta?: Record<string, unknown> }> = []
   owners = new Map<number, FakeOwner>()
   private originalBaseUrl = config.externalRestApiBaseUrl
@@ -142,7 +143,7 @@ export class AppServiceWatchHarness {
     }
     this.service = new AppService({
       tokenStore: tokenStore as never,
-      onSessionCleared: this.onSessionCleared,
+      ...exitsTo(this.onSessionEnded),
       sessionClock: {
         now: () => Date.now() + this.clock.elapsed,
         monotonic: () => this.clock.elapsed,
@@ -262,7 +263,7 @@ export class AppServiceWatchHarness {
       [...this.owners.values()].map(o => o.events.length),
       this.clock.pending().length,
       tokenDigest(this.service.sessionToken),
-      this.onSessionCleared.mock.calls.length,
+      this.onSessionEnded.mock.calls.length,
       this.service.authClient.getMe?.mock.calls.length,
       st.stop?.cause,
     ])

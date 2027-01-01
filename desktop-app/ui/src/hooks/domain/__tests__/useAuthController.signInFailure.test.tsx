@@ -11,8 +11,9 @@ const auth = {
   getSessionGeneration: vi.fn(),
   onDesktopSetupToken: vi.fn(),
   onDesktopEnvironmentSetup: vi.fn(),
-  onExternalLogout: vi.fn(),
-  onSessionCleared: vi.fn(),
+  onSigningOut: vi.fn(),
+  isSigningOut: vi.fn(async () => false),
+  getLastSessionExit: vi.fn(),
   onSessionRenewalChanged: vi.fn(),
   passwordLogin: vi.fn(),
   startDesktopSetup: vi.fn(),
@@ -30,8 +31,8 @@ beforeEach(() => {
   auth.getSessionGeneration.mockResolvedValue(1)
   auth.onDesktopSetupToken.mockReturnValue(() => undefined)
   auth.onDesktopEnvironmentSetup.mockReturnValue(() => undefined)
-  auth.onExternalLogout.mockReturnValue(() => undefined)
-  auth.onSessionCleared.mockReturnValue(() => undefined)
+  auth.onSigningOut.mockReturnValue(() => undefined)
+  auth.getLastSessionExit.mockResolvedValue(null)
   auth.onSessionRenewalChanged.mockReturnValue(() => undefined)
   auth.getLoginMethods.mockResolvedValue({
     model: { kind: 'methods', provider: null, password: true },
@@ -57,8 +58,6 @@ async function mountAuthController() {
     useAuthController({
       setStatus,
       onSessionNeedsLoad,
-      onSessionEnded: vi.fn(),
-      logoutForEnvironmentMismatch: vi.fn().mockResolvedValue(null),
     })
   )
   // The boot effect loads the session once on mount.

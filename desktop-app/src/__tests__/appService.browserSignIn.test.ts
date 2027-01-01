@@ -2897,15 +2897,22 @@ describe('browser sign-in state reads, acknowledgement and the resume check', ()
       before + 1,
       before + 2,
     ])
-    // The end reached the push target, which threw; the snapshot stays for the next read (D13).
-    const replaced = { attemptId, phase: 'ended', outcome: 'replaced' }
-    expect(pushTarget.mock.calls.slice(1)).toEqual([[replaced]])
+    // The end reached the push target, which threw. The exit then drops it, because the window that
+    // would say it goes away, and that throws too.
+    const dropped = { attemptId, phase: 'idle' }
+    expect(pushTarget.mock.calls.slice(1)).toEqual([
+      [{ attemptId, phase: 'ended', outcome: 'replaced' }],
+      [dropped],
+    ])
     expect(pushTarget.mock.results.at(-1)?.type).toBe('throw')
     // Deferred (#1668 R5-T1): the push ran after the setter returned, so the observer had logged
     // logout's first bump. A push made inside the setter runs before the observer sees it.
-    expect(bumpsAtPush, 'the push ran after the setter returned').toEqual([1])
-    expect(service.getBrowserSignInState()).toEqual(replaced)
-    expect(warn.mock.calls.slice(warnedBefore)).toEqual([[PUSH_FAILED, 'Error']])
+    expect(bumpsAtPush, 'the push ran after the setter returned').toEqual([1, 2])
+    expect(service.getBrowserSignInState()).toEqual(dropped)
+    expect(warn.mock.calls.slice(warnedBefore)).toEqual([
+      [PUSH_FAILED, 'Error'],
+      [PUSH_FAILED, 'Error'],
+    ])
     expect(
       harness.secretsSeen.filter(line => line.includes(FAILURE_DETAIL_URL)),
       "the error message's URL is not logged"

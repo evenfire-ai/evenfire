@@ -18,6 +18,12 @@ export class MainWindowDocument {
   private window: ReplaceableWindow | null = null
   private replacement: 'idle' | 'waiting' | 'reloading' = 'idle'
   private ready = false
+  /**
+   * The exits from a session that were asked for and are not over. Each one takes away only itself:
+   * one that does not happen says nothing of another that waits behind it. They outlive the window,
+   * because any document that boots meanwhile has to go too.
+   */
+  private readonly exits = new Set<object>()
 
   attach(window: ReplaceableWindow): void {
     this.window = window
@@ -29,6 +35,19 @@ export class MainWindowDocument {
     if (this.window !== window) return
     this.window = null
     this.reset()
+  }
+
+  /** From here on, what arrives is for the next document. `calledOff` answers whether this one stays. */
+  beginExit(): { isOpen(): boolean; done(): void; calledOff(): boolean } {
+    const exit = {}
+    this.exits.add(exit)
+    return {
+      isOpen: () => this.exits.has(exit),
+      done: () => {
+        if (this.exits.delete(exit)) this.replace()
+      },
+      calledOff: () => this.exits.delete(exit) && !this.isBeingReplaced(),
+    }
   }
 
   /** Whoever asks while a replacement is pending shares it. */
@@ -70,15 +89,25 @@ export class MainWindowDocument {
   }
 
   isReady(): boolean {
-    return this.ready
+    return this.ready && this.exits.size === 0
+  }
+
+  isLeaving(): boolean {
+    return this.exits.size > 0
+  }
+
+  /** The document is about to go: nothing may begin for it that the next one would not know of. */
+  isBeingReplaced(): boolean {
+    return this.isLeaving() || this.replacement !== 'idle'
   }
 
   /**
    * A document that refuses to unload would stay, and it says only once that it is ready: nothing
-   * would reach the window again.
+   * would reach the window again. Nor can it keep the window open once an exit was asked for: it is
+   * covered, so the user could not save what it holds.
    */
   ignoresUnloadVeto(): boolean {
-    return this.replacement === 'reloading'
+    return this.isBeingReplaced()
   }
 
   private reload(): void {

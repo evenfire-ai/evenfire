@@ -9,7 +9,11 @@ import {
 } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import { GFS_RESOURCE_DEEP_LINK_HOST, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
+import {
+  GFS_RESOURCE_DEEP_LINK_HOST,
+  buildDesktopEnvironmentDeepLink,
+  parseGfsResourceDeepLink,
+} from '@clerum/desktop-app-links'
 import { AppService } from './appService.js'
 import { createDesktopLoginLinkHandler } from './browserSignIn.js'
 import { routeClerumOauthCompleted } from './clerumDeepLink.js'
@@ -33,9 +37,9 @@ import { installFileHostRequestGuard } from './fileHostRequestGuard.js'
 import {
   GfsResourceDeepLinkQueue,
   GfsUserNavigationGeneration,
-  createLogoutWithGfsResourceDeepLinkClear,
 } from './gfsResourceDeepLinkQueue.js'
 import {
+  type NextEnvironment,
   assertTrustedSender,
   frameTokenOf,
   registerDeepLinkAcknowledgmentHandlers,
@@ -60,6 +64,7 @@ import {
   parseSandboxUiDeepLink,
 } from './sandboxUiDeepLinks.js'
 import { notifySandboxUiHostResumed } from './sandboxUiSessionRefresh.js'
+import { SessionExits } from './sessionExit.js'
 import { wireHostDesktopShortcutRouting } from './shortcutRouter.js'
 import { installAdaptiveSystemIcon, resolveSystemIconPath } from './systemIcon.js'
 import {
@@ -98,6 +103,14 @@ process.stderr?.on?.('error', () => {})
 let mainWindow: BrowserWindow | null = null
 const mainWindowDocument = new MainWindowDocument()
 const sandboxUiDeepLinkQueue = new SandboxUiDeepLinkQueue()
+const sessionExits = new SessionExits({
+  document: mainWindowDocument,
+  onLeaving: leaving => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    mainWindow.webContents.send('auth:signingOut', leaving)
+    if (!leaving) deliverHeldLinks(mainWindow)
+  },
+})
 /**
  * Where the links that came after each desktop-setup link begin, by the token of that link. A setup
  * may wait for the window to start and for its server, and a link that the user opens meanwhile is
@@ -113,6 +126,7 @@ const appService = new AppService({
     const later = cause && linksAfterSetup.get(cause.setupToken)
     const appDeepLinkMinimumId = sandboxUiDeepLinkQueue.clear(later?.app)
     const gfsDeepLinkMinimumId = gfsResourceDeepLinkQueue.clear(later?.gfs)
+    mcpOauthCompletionQueue.clear()
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('sandboxUi:sessionInvalidated', {
         sessionGeneration: appService.getSessionGeneration(),
@@ -121,11 +135,8 @@ const appService = new AppService({
       })
     }
   },
-  onSessionCleared: () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('auth:sessionCleared')
-    }
-  },
+  beginSessionExit: () => sessionExits.begin(),
+  isWindowBeingReplaced: () => mainWindowDocument.isBeingReplaced(),
   onSessionRenewalChanged: state => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('auth:sessionRenewal', state)
@@ -143,10 +154,21 @@ const appService = new AppService({
 })
 const gfsResourceDeepLinkQueue = new GfsResourceDeepLinkQueue()
 const gfsUserNavigationGeneration = new GfsUserNavigationGeneration()
-const logoutAndClearGfsResourceDeepLinks = createLogoutWithGfsResourceDeepLinkClear(
-  gfsResourceDeepLinkQueue,
-  () => appService.logout()
-)
+/** Also a logout that a link to another environment asked for: the next window opens that link again. */
+async function logoutFromWindow(next?: NextEnvironment): Promise<void> {
+  if (!next) {
+    await appService.logout('logout')
+    return
+  }
+  const link = buildDesktopEnvironmentDeepLink({
+    externalRestApiBaseUrl: next.externalRestApiBaseUrl,
+    tenantName: next.appName || EVENFIRE_APP_NAME,
+  })
+  const leaving = appService.logout('environment_switch')
+  // Before any link that comes during the logout: the next window takes the first and refuses the rest.
+  evenfireDeepLinkRouter.enqueuePending(link)
+  await leaving
+}
 registerDeepLinkAcknowledgmentHandlers(appService, () => mainWindow, {
   appQueue: sandboxUiDeepLinkQueue,
   gfsQueue: gfsResourceDeepLinkQueue,
@@ -329,12 +351,38 @@ ipcMain.handle('app:rendererReady', event => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return
   if (!mainWindowDocument.onReady(senderFrameTokenOf(event))) return
   emitWindowControlsState(mainWindow)
+  drainPendingMessages()
+})
+
+/** Does nothing until the window can receive them. */
+function drainPendingMessages(): void {
   evenfireDeepLinkRouter.drainPending()
   // U5: flush mcp-oauth completions that arrived before the renderer installed
   // its listener (cold start). The onMcpOauthCompleted listener is registered by
   // useAppController's effect, which runs before App's rendererReady effect, so
   // it is guaranteed installed by the time this handshake fires.
   mcpOauthCompletionQueue.drain()
+}
+
+/** The exit that held them did not happen. The renderer skips a link that it already has. */
+function deliverHeldLinks(window: BrowserWindow): void {
+  for (const link of sandboxUiDeepLinkQueue.list()) {
+    window.webContents.send('sandboxUi:deepLink', link)
+  }
+  for (const link of gfsResourceDeepLinkQueue.list()) {
+    window.webContents.send('gfs:deepLink', link)
+  }
+  drainPendingMessages()
+}
+
+ipcMain.handle('auth:isSigningOut', event => {
+  assertTrustedSender(event)
+  return mainWindowDocument.isLeaving()
+})
+
+ipcMain.handle('auth:getLastSessionExit', event => {
+  assertTrustedSender(event)
+  return sessionExits.lastFor(appService.getCachedUserId())
 })
 
 ipcMain.handle('sandboxUi:listPendingDeepLinks', event => {
@@ -440,6 +488,12 @@ function requestMainWindow(): void {
   })
 }
 
+/** The queue keeps the link, and a document that boots reads it there. One on its way out would lose it. */
+function sendLink(channel: 'sandboxUi:deepLink' | 'gfs:deepLink', envelope: object): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindowDocument.isBeingReplaced()) return
+  mainWindow.webContents.send(channel, envelope)
+}
+
 function handleSandboxUiDeepLink(rawUrl: string): boolean {
   const target = parseSandboxUiDeepLink(rawUrl)
   if (!target) return false
@@ -448,9 +502,7 @@ function handleSandboxUiDeepLink(rawUrl: string): boolean {
   // acknowledgement. Query-parameter order cannot bypass this check, and once
   // acknowledged, an immediate user re-click creates a fresh envelope.
   const envelope = sandboxUiDeepLinkQueue.enqueue(target, gfsUserNavigationGeneration.current())
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('sandboxUi:deepLink', envelope)
-  }
+  sendLink('sandboxUi:deepLink', envelope)
   requestMainWindow()
   return true
 }
@@ -459,9 +511,7 @@ function handleGfsResourceDeepLink(rawUrl: string): boolean {
   const target = parseGfsResourceDeepLink(rawUrl)
   if (!target) return false
   const envelope = gfsResourceDeepLinkQueue.enqueue(target, gfsUserNavigationGeneration.current())
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('gfs:deepLink', envelope)
-  }
+  sendLink('gfs:deepLink', envelope)
   requestMainWindow()
   return true
 }
@@ -493,7 +543,7 @@ const evenfireDeepLinkRouter = createEvenfireDeepLinkRouter<BrowserWindow>({
   getWindow: () => mainWindow,
   handleDesktopLoginLink,
   isRendererReady: () => mainWindowDocument.isReady(),
-  logout: logoutAndClearGfsResourceDeepLinks,
+  logout: () => appService.logout('password_updated'),
   onDesktopSetupLink: setupToken => {
     // The same link is seen again when it leaves the queue of the window that was starting.
     if (linksAfterSetup.has(setupToken)) return
@@ -775,7 +825,7 @@ if (gotSingleInstanceLock) {
       // runtime eagerly on first call, and a plugin can be mounted the moment
       // the window paints.
       initPluginSdkRuntime({ service: appService, getMainWindow: () => mainWindow })
-      registerIpcHandlers(appService, logoutAndClearGfsResourceDeepLinks, () => mainWindow)
+      registerIpcHandlers(appService, logoutFromWindow, () => mainWindow)
       registerEditorIpcHandlers(appService, () => mainWindow)
       mainWindowLifecycleReady = true
       wirePowerMonitor()
