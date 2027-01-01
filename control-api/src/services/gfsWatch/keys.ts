@@ -1,5 +1,3 @@
-import type { ExternalGfsAuthority } from '../../gfs/externalAuthority.js'
-
 /**
  * Normalizers and subscription-key helpers for the GFS watch.
  *
@@ -115,9 +113,12 @@ export function kindOf(viewKind: unknown): GfsKeyKind | null {
 
 export type WatchPrincipalKind = 'linked_operator' | 'user'
 
-/** The watch authority's kind → the principal it reads gfsc as. Unrelated to `kindOf`. */
+/**
+ * The watch authority's kind → the principal it reads gfsc as. Unrelated to `kindOf`.
+ * Only `kind` is read, so this module stays free of the authority implementation.
+ */
 export function principalOf(
-  authority: Pick<ExternalGfsAuthority, 'kind'> | null | undefined
+  authority: { readonly kind: string } | null | undefined
 ): WatchPrincipalKind | null {
   return authority?.kind === 'linked-admin'
     ? 'linked_operator'

@@ -3,7 +3,9 @@
   "compilerOptions": {
     "rootDir": "..",
     "noEmit": true,
-    // testSupport/gfsWatch/fakeWatchServer imports control-api's gfsWatch/keys.ts, which pulls in control-api/src; control-api does not compile under this rule.
+    // testSupport/gfsWatch/fakeWatchServer imports control-api's gfsWatch/keys.ts.
+    // That module stays free of control-api's Express sources so this check does
+    // not compile Request handlers without the control-api augmentations.
     "noUncheckedIndexedAccess": false
   },
   "include": ["test/native/*.ts"],

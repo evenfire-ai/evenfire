@@ -21,7 +21,7 @@ import {
 } from './watchProtocol.js'
 
 // control-api's keys.ts is the producer of every key and binding the watch
-// compares: its only import is a type, so it loads without that package's
+// compares: it has no imports, so it loads without that package's
 // dependencies, and the main-side helpers are checked against it directly.
 
 const hex = (n: number) => fc.stringMatching(new RegExp(`^[0-9a-fA-F]{${n}}$`))
