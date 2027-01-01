@@ -217,7 +217,7 @@ unset FILES_SAID
 services_files_are_clear() {
   local place="$1" users="$2" ours others unknown said
   ours="$(sed -n 's/^control-plane //p' <<<"$users")"
-  others="$(awk -v place="$place" '$1 != "control-plane" && $2 == place { printf "%s%s", and, $1; and = " and " }' <<<"$users")"
+  others="$(awk -v place="$place" '$1 != "control-plane" && $2 == place { printf "%s%s", separator, $1; separator = " and " }' <<<"$users")"
   unknown="$(services_files_unknown "$users")"
   if services_is_of_others "$place"; then
     said="The Global File System in the namespace $place belongs to another installation: the host-context-controller of $others uses it. It is left alone."
