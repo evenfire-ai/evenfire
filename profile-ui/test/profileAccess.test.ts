@@ -207,15 +207,17 @@ test('profile access state is fail-closed for uncached and changed users', async
   }
 })
 
-test('profile access authorization derives from role or manageable-team access', () => {
-  assert.equal(canManageMembersForAccess('admin', []), true)
-  assert.equal(canManageMembersForAccess('inviter', []), true)
-  assert.equal(canManageMembersForAccess('member', [team('team-1')]), true)
-  assert.equal(canManageMembersForAccess('member', []), false)
-  assert.equal(canManageMembersForAccess(null, []), false)
+test('the member pages are offered for a manageable team or an unread list, never for an empty one', () => {
+  const offered = (manageableTeams: ManageableTeam[], manageableTeamsError: boolean) =>
+    canManageMembersForAccess({ manageableTeams, manageableTeamsError })
+
+  assert.equal(offered([team('team-1')], false), true)
+  assert.equal(offered([team('team-1')], true), true)
+  assert.equal(offered([], true), true)
+  assert.equal(offered([], false), false)
 })
 
-test('profile access errors without prior data remain fail-closed', () => {
+test('profile access errors without prior data keep the lists empty', () => {
   const previous = {
     approvalTargets: [],
     approvalTargetsError: false,
@@ -253,10 +255,7 @@ test('profile access refresh errors preserve known access data', () => {
     manageableTeamsLoading: false,
   })
   assert.equal(
-    canManageMembersForAccess(
-      'member',
-      profileAccessStateAfterManageableTeamsError(previous).manageableTeams
-    ),
+    canManageMembersForAccess(profileAccessStateAfterManageableTeamsError(previous)),
     true
   )
   assert.deepEqual(profileAccessStateAfterApprovalTargetsError(previous), {

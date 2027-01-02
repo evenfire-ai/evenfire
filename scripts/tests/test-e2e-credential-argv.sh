@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Credentials of the RPC gateway Host-path journey never reach argv, where any
-# local user can read them with ps.
-#   Static: the journey, its HTTP helper and the #825 reference helper put no
-#   password, token or secret variable into jq --arg, a curl Authorization
-#   header, curl data options or curl --user, in any spelling ($VAR or ${VAR},
-#   short or long option, space or `=`).
+# Credentials of the RPC gateway Host-path journey and of the journeys through
+# External REST never reach argv, where any local user can read them with ps.
+#   Static: these journeys, their helpers and the #825 reference helper put no
+#   password, token, session, cookie or secret variable into jq --arg, a curl
+#   Authorization or Cookie header, curl data options or curl --user, in any
+#   spelling ($VAR or ${VAR}, short or long option, space or `=`).
 #   Behaviour: http_call sends the body on stdin and the bearer on fd 3, starts
 #   curl with -q, and sets HTTP_STATUS and HTTP_BODY in the caller's shell.
 set -euo pipefail
@@ -18,11 +18,15 @@ files=(
   "$ROOT/scripts/e2e/e2e-rpc-gateway-host-paths.sh"
   "$HELPER"
   "$ROOT/scripts/e2e/e2e-825-lib.sh"
+  "$ROOT/scripts/e2e/_lib/user-teams.sh"
+  "$ROOT/scripts/e2e/e2e-access-catalog.sh"
+  "$ROOT/scripts/e2e/e2e-team-administration.sh"
 )
-secret_var='\$\{?[A-Za-z_][A-Za-z0-9_]*(PASSWORD|TOKEN|SECRET)'
+secret_var='\$\{?[A-Za-z0-9_]*(PASSWORD|TOKEN|SECRET|SESSION|COOKIE|password|token|secret|session|cookie)'
 rules=(
-  "--arg[[:space:]]+[^[:space:]]+[[:space:]]+\"?\\\$\\{?[A-Za-z_][A-Za-z0-9_]*PASSWORD"
+  "--arg[[:space:]]+[^[:space:]]+[[:space:]]+\"?${secret_var}"
   '(-H|--header)([[:space:]]+|=)"?Authorization:[[:space:]]*Bearer[[:space:]]+\$'
+  '(-H|--header)([[:space:]]+|=)"?Cookie:[^"]*\$'
   "(-d|--data|--data-raw|--data-binary|--data-ascii|--data-urlencode|--json)([[:space:]]+|=)(\"[^\"]*|[^[:space:]]*)${secret_var}"
   '--user([[:space:]]+|=)[^[:space:]]*\$'
 )
@@ -35,7 +39,8 @@ for file in "${files[@]}"; do
   # Liveness witness: every scanned file sends its data through an approved
   # transport (or the helper that does), so an empty or unrelated file cannot
   # pass the scan.
-  grep -Eq -e '--data-binary @-' -e '-H "@' -e '-H @/dev/fd/3' -e 'e2e-rpc-http-lib\.sh"' "$file" \
+  grep -Eq -e '--data-binary @-' -e '-H "@' -e '-H @/dev/fd/3' -e 'e2e-rpc-http-lib\.sh"' \
+    -e '_lib/user-teams\.sh"' "$file" \
     || fail "no stdin body or header-file transport in $file"
   while IFS= read -r hit; do
     printf 'CREDENTIAL_ARGV_VIOLATION %s:%s\n' "${file#"$ROOT"/}" "$hit" >&2
@@ -43,7 +48,7 @@ for file in "${files[@]}"; do
   done < <(grep -nE "${grep_rules[@]}" "$file" | cut -d: -f1)
   scanned=$((scanned + 1))
 done
-[ "$scanned" -eq 3 ] || fail "expected 3 scanned files, scanned $scanned"
+[ "$scanned" -eq 6 ] || fail "expected 6 scanned files, scanned $scanned"
 [ "$violations" -eq 0 ] || fail "$violations credential argv line(s) found"
 echo "STATIC_PASS files=$scanned rules=${#rules[@]} violations=0"
 

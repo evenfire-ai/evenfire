@@ -40,7 +40,7 @@ export async function getCurrentTeam(auth: AuthContext) {
 }
 
 export async function createTeamForUser(
-  auth: Pick<AuthContext, 'userId' | 'email' | 'sessionToken'>,
+  auth: Pick<AuthContext, 'userId' | 'sessionToken'>,
   name: string
 ) {
   const team = await controlApiRequest<{ id: string; name: string }>('POST', '/external/teams', {
@@ -51,27 +51,12 @@ export async function createTeamForUser(
     userSessionToken: auth.sessionToken,
   })
 
-  const { token } = await controlApiRequest<{ token: string }>(
-    'POST',
-    '/external/auth/session-token',
-    {
-      body: {
-        userId: auth.userId,
-        email: auth.email,
-        teamId: team.id,
-        role: 'admin',
-      },
-      userSessionToken: auth.sessionToken,
-    }
-  )
-
   return {
     team: {
       id: team.id,
       name: team.name,
       role: 'admin' as const,
     },
-    token,
   }
 }
 

@@ -39,15 +39,15 @@ Current expected headers for internal service calls:
 - `Authorization: Bearer <service-token>`
 - `x-service-token: <service-name>`
 - `x-user-session-token: <user-session-jwt>` (required on `/api/v1/external/{users|teams|invitations|directory}/*`)
-- `x-rpc-access-token: <rpc-access-jwt>` (required on `/api/v1/rpc/access/*`)
+- `x-rpc-access-token: <rpc-access-jwt>` (required on `/api/v1/rpc/access/*` and `/api/v1/rpc/hosts/:hostRef/wake`). The Host access and wake routes also take a resource access JWT here, and so do `/api/v1/internal/sandbox-ui/registry/*`, `/api/v1/internal/sandbox-ui/oauth/authorize-url` and `/api/v1/internal/mcp-oauth/*`, where the header is optional
 
 Validation behavior:
 
 - service name is used to look up expected token in `CONTROL_API_INTERNAL_SERVICE_TOKENS`
 - token comparison uses timing-safe equality
-- invalid/missing identity or token returns `401 {"error":"Unauthorized"}` with the response header `x-internal-service-auth-refusal: service_credential_rejected` (`INTERNAL_SERVICE_AUTH_REFUSAL_HEADER`, `INTERNAL_SERVICE_CREDENTIAL_REJECTED` in `src/middleware/internalServiceAuth.ts`); every refusal of `requireInternalToken` and `requireInternalService` carries it, whoever the caller. rpc-proxy reads it on the Host access route to tell a refused service credential from a refused `x-rpc-access-token`, whose `401` does not carry the header. external-rest-api reads it on every route and answers its clients `503 authority_unavailable` (or the route's own `503`) instead of a `401`
+- invalid/missing identity or token returns `401 {"error":"Unauthorized"}` with the response header `x-internal-service-auth-refusal: service_credential_rejected` (`INTERNAL_SERVICE_AUTH_REFUSAL_HEADER`, `INTERNAL_SERVICE_CREDENTIAL_REJECTED` in `src/middleware/internalServiceAuth.ts`); every refusal of `requireInternalToken` and `requireInternalService` carries it, whoever the caller. A `401` for the token in `x-rpc-access-token`, or for the session of a sandbox app, does not carry it, and has a `code` in its body instead: `invalid_token` or `session_not_live`. The routes that take `x-user-session-token` answer their `401` without a `code`. rpc-proxy relays a `401` of control-api to its client as a `401` only for those codes, and reads the header on the Host access route to name the cause in its log. external-rest-api reads it on every route and answers its clients `503 authority_unavailable` (or the route's own `503`) instead of a `401`
 - `/external/users`, `/external/teams`, `/external/invitations`, and `/external/directory` additionally require a valid `x-user-session-token` verified by `control-api`
-- `/rpc/access/*` additionally requires a valid `x-rpc-access-token` (RS256 JWT), with scope and route-claim matching (`sub` = `:userId`, `teamId` = `:teamId`, `hostRefs` must include `:hostRef` for host routes)
+- `/rpc/access/*` additionally requires a valid `x-rpc-access-token` (RS256 JWT), with scope and route-claim matching (`sub` = `:userId`, `hostRefs` must include `:hostRef` for host routes). A resource access JWT is admitted for the Host it names, with a live session and without scopes. `/rpc/hosts/:hostRef/wake` checks the same, and that the Host is enabled, before it counts the wake against the limit of the Host
 
 ### 2) User/session JWT
 
@@ -57,6 +57,8 @@ Validation behavior:
 - `iss` / `aud` checks
 - required claims: `userId`, `email`, `teamId`, `role`, `exp`
 
+These are V1 sessions. A sign-in that asks for `sessionContract: "v2"` gets a V2 session instead: `userSessionV2Token.ts` signs a token of one hour that names the session (`sid`, `sv`) and no team or role, and `POST /external/auth/session/renew` replaces it while the session row lives. `CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE` (default `true`) turns issuing and renewing off; see [V2 user sessions](../docs/deploy/releases-and-upgrades.md#v2-user-sessions).
+
 ### 3) RPC access JWT for `rpc-proxy`
 
 `rpcAuthToken.ts` issues short-lived RPC tokens for first-party app RPC access (RS256-signed):
@@ -64,6 +66,14 @@ Validation behavior:
 - claims: `sub` (user), `typ` (`user`), `teamId`, `hostRefs`, `scopes`, `jti`, `iat`, `exp`
 - role-based default scope narrowing (`mcp:servers:list`, `mcp:server:invoke`, `host:health:read`, `host:status:read`, `host:activity:read`, `host:message:invoke`, `host:task:read`, `host:approval:write`)
 - requested scopes are filtered against allowed scopes
+
+### 4) Resource access JWT
+
+`resourceAccessToken.ts` issues a token for one Host or one workflow recipe, to a V2 session only:
+
+- claims: `typ` (`resource_access`), `sub`, `sid`, `sv` (the session and its version), `jti`, `iat`, `exp`, `res`
+- it carries no team, role or scopes: whoever admits it must check the session and the access again on every use
+- it shares key, issuer and audience with the RPC access JWT; `typ` and an exact set of claims keep each verifier from taking the token of the other
 
 ### Why RPC and REST use different env vars
 
@@ -81,7 +91,7 @@ Benefits of keeping them separate:
 
 If you need fewer variables operationally, you can reuse a single keypair across both domains, but keep distinct audiences and TTL policies to preserve the security boundary.
 
-### 4) rpc/access protection model
+### 5) rpc/access protection model
 
 `rpc/access` authorization is currently enforced through service-token checks, gateway whitelist, and network policy constraints (for example, `rpc-proxy` limited to GET discovery path).
 
@@ -96,7 +106,7 @@ Host runtime scope intent for `rpc-proxy` callers:
 | `host:task:read`      | authorizes host task status and result routes (read-only)                                                                |
 | `host:approval:write` | authorizes host approval submission, the session approval-mode change, and a first message that carries an approval mode |
 
-### 5) Control UI admin auth
+### 6) Control UI admin auth
 
 `control-api` exposes a dedicated admin auth flow for `control-ui`:
 
@@ -130,13 +140,16 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `POST /api/v1/external/auth/verify`
 - `POST /api/v1/external/auth/session-token`
 - `POST /api/v1/external/rpc/token`
+- `POST /api/v1/external/rpc/resource-token`
 - `GET /api/v1/rpc/access/users/:userId/{contexts|agents}`
-- `GET /api/v1/rpc/access/teams/:teamId/{contexts|agents}`
 - `GET /api/v1/rpc/access/users/:userId/mcp-servers`
 - `GET /api/v1/rpc/access/users/:userId/mcp-hosts/:hostRef`
 - additional `/api/v1/external/...` team/member/invitation/directory operations
 
 `/external/rpc/token` requires a `sessionToken` and verifies it server-side in `control-api`; user identity claims are derived from the verified JWT instead of trusting forwarded identity fields.
+It grants a Host, and `sandbox:ui:view`, by what the user reaches directly or through any of their teams, whatever team the session names.
+
+`/external/rpc/resource-token` takes the session in `x-user-session-token` and a body `{ "resource": <resource> }`, where the resource is `{ "kind": "host", "ref" }` or `{ "kind": "recipe", "namespace", "name" }`. It answers `{ token, resource, expiresInSeconds }`, 400 `invalid_resource`, 403 `session_v2_required` for a V1 session, or 403 `resource_access_denied`, which does not tell whether the resource exists.
 
 ### Admin
 
@@ -144,7 +157,7 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `GET /api/v1/admin/auth/me`
 - `POST /api/v1/admin/auth/logout`
 - `GET /api/v1/admin/users`
-- `DELETE /api/v1/admin/users/:userId` — retires the user; requires a `reason` in the body and an `Idempotency-Key` header. A user with operator-link or OIDC-link history, and every user removed while OIDC member sign-in is on, is kept as a `retired` row. Otherwise the user row is hard-deleted (profiles, personal context/agent links, and their `team_members` rows CASCADE), and user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. Teams are retained even if this leaves them with zero members. **Destructive and irreversible** for that user id.
+- `DELETE /api/v1/admin/users/:userId` — retires the user; requires a `reason` in the body and an `Idempotency-Key` header. In the same transaction it ends the user's team memberships, direct Host access, Context membership, workflow grants, GFS grants and shares, personal connector grants, approval requests addressed to them, Desktop sign-in codes and sessions, and revokes the draft and pending `member_invitation` and `password_reset` invitations to their address. Each revocation writes its usual audit row and permission event. A user with operator-link or OIDC-link history, and every user removed while OIDC member sign-in is on, is kept as a `retired` row. Otherwise the user row is hard-deleted (the profile and the `team_members` rows CASCADE), its accepted `member_invitation` invitations are revoked, and user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. Teams are retained even if this leaves them with zero members. **Destructive and irreversible** for that user id.
 - `GET /api/v1/admin/teams`
 - `POST /api/v1/admin/teams` — creates a team shell without assigning initial members
 - `DELETE /api/v1/admin/teams/:teamId` — hard-deletes an empty team (invitations, inactive memberships, team context/agent links CASCADE). Active members block deletion (`409 team_not_empty`); a team referenced by workflow audit history is kept (`409 team_has_audit_history`). **Destructive and irreversible** for that team id.
@@ -164,6 +177,11 @@ Resource/namespace controls:
 - `CONTROL_API_COMMUNICATION_CHANNELS_NAMESPACE` (default `channels`)
 - `CONTROL_API_MCP_SERVERS_NAMESPACE` (default `mcp-server`)
 - `CONTROL_API_SECRETS_NAMESPACE` (default `mcp-host`)
+
+Database:
+
+- `CONTROL_API_PG_CONNECTION_STRING`: the Postgres login that control-api serves with.
+- `CONTROL_API_REQUIRE_RESTRICTED_DB_ROLE` (default unset): `true` refuses to start when that login is a superuser, owns `public.users`, or has the rights of its owner. Unset logs one warning. workflow-recipes reads the same variable for its own login. See [Serve with the restricted logins](../docs/deploy/production.md#serve-with-the-restricted-logins).
 
 Auth settings:
 
@@ -242,6 +260,7 @@ local key data.
 - `CONTROL_API_RPC_JWT_ISSUER`: expected `iss` claim for RPC access tokens.
 - `CONTROL_API_RPC_JWT_AUDIENCE`: expected `aud` claim for RPC access tokens (must match `rpc-proxy`).
 - `CONTROL_API_RPC_TOKEN_TTL_SECONDS`: lifetime of RPC access tokens in seconds.
+- `CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS`: lifetime of resource access tokens in seconds (default 120, from 60 to 300; control-api does not start with another value).
 - `CONTROL_API_INTERNAL_SERVICE_TOKENS`: service-to-token map for internal service auth (`service=token,service=token`).
 - `CONTROL_API_ADMIN_JWT_PRIVATE_KEY`: RSA private key used to sign `control-ui` admin JWTs (RS256).
 - `CONTROL_API_ADMIN_JWT_ISSUER`: expected `iss` for admin JWT signing and verification.

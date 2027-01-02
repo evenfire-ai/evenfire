@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  classifyRpcTokenDenial,
   issueRpcAccessToken,
   signRpcAccessToken,
   verifyRpcAccessToken,
@@ -32,14 +31,14 @@ describe('RPC access token scope binding', () => {
   it('keeps team-scoped issuance unchanged', () => {
     const issued = issueRpcAccessToken(
       { userId: 'user-1', teamId: 'team-1', role: 'member' },
-      ['host:message:invoke', 'desktop:view'],
+      ['host:message:invoke', 'mcp:servers:list'],
       ['pro-agent']
     )
 
     expect(issued).toMatchObject({
       accessScope: 'team',
       teamId: 'team-1',
-      scopes: ['host:message:invoke', 'desktop:view'],
+      scopes: ['host:message:invoke', 'mcp:servers:list'],
     })
     expect(verifyRpcAccessToken(issued!.token)).toMatchObject({
       accessScope: 'team',
@@ -47,10 +46,10 @@ describe('RPC access token scope binding', () => {
     })
   })
 
-  it('allows sandbox UI but drops desktop view from user-scoped tokens', () => {
+  it('allows sandbox UI but drops a scope no role grants from user-scoped tokens', () => {
     const issued = issueRpcAccessToken(
       { userId: 'user-1', teamId: null, role: 'member' },
-      ['host:message:invoke', 'desktop:view', 'sandbox:ui:view'],
+      ['host:message:invoke', 'host:cron:ack', 'sandbox:ui:view'],
       ['pro-agent'],
       ['sandbox:ui:view']
     )
@@ -59,22 +58,12 @@ describe('RPC access token scope binding', () => {
       accessScope: 'user',
       teamId: null,
       scopes: ['host:message:invoke', 'sandbox:ui:view'],
-      droppedScopes: ['desktop:view'],
+      droppedScopes: ['host:cron:ack'],
     })
     expect(verifyRpcAccessToken(issued!.token)?.scopes).toEqual([
       'host:message:invoke',
       'sandbox:ui:view',
     ])
-  })
-
-  it('does not issue user-scoped tokens with only desktop view', () => {
-    expect(
-      issueRpcAccessToken(
-        { userId: 'user-1', teamId: null, role: 'member' },
-        ['desktop:view'],
-        ['pro-agent']
-      )
-    ).toBeNull()
   })
 
   it('accepts legacy team tokens that predate the accessScope claim', () => {
@@ -186,27 +175,47 @@ describe('host:session:write default grant (session rename)', () => {
   })
 })
 
-describe('classifyRpcTokenDenial', () => {
-  it('reports desktop_requires_team when a teamless caller is denied only team-only scopes', () => {
-    // desktop:view is permitted by the member role but team-only, so a teamless
-    // (user-scoped) caller gets it stripped to an empty scope set — the denial
-    // is solely the missing team.
-    expect(
-      classifyRpcTokenDenial({ userId: 'u1', teamId: null, role: 'member' }, ['desktop:view'])
-    ).toBe('desktop_requires_team')
+describe.each([
+  ['team', 'team-1'],
+  ['teamless', null],
+])('scope request of a %s session', (_name, teamId) => {
+  const issue = (scopes: unknown) =>
+    issueRpcAccessToken({ userId: 'user-1', teamId, role: 'member' }, scopes, ['pro-agent'])
+
+  it.each([
+    { scopes: ['desktop:view'] },
+    { scopes: ['made:up', 'host:unknown'] },
+    { scopes: [42, null] },
+    { scopes: [''] },
+  ])('refuses $scopes: a list that names no known scope', ({ scopes }) => {
+    expect(issue(scopes)).toBeNull()
   })
 
-  it('reports no_permitted_scopes when a teamed caller requests a scope the role never grants', () => {
-    expect(
-      classifyRpcTokenDenial({ userId: 'u1', teamId: 't1', role: 'member' }, ['host:cron:ack'])
-    ).toBe('no_permitted_scopes')
+  it('refuses a known scope the role never grants', () => {
+    expect(issue(['host:cron:ack'])).toBeNull()
   })
 
-  it('does not claim a team upgrade when the scope is unobtainable even with a team', () => {
-    // host:cron:ack is not in the role defaults at all, so being teamless is not
-    // the reason it was denied — a team would not help.
-    expect(
-      classifyRpcTokenDenial({ userId: 'u1', teamId: null, role: 'member' }, ['host:cron:ack'])
-    ).toBe('no_permitted_scopes')
+  it.each([{ scopes: [] }, { scopes: undefined }, { scopes: null }, { scopes: 'desktop:view' }])(
+    'grants every role default for $scopes',
+    ({ scopes }) => {
+      expect(issue(scopes)?.scopes).toEqual([
+        'mcp:servers:list',
+        'mcp:server:invoke',
+        'host:health:read',
+        'host:status:read',
+        'host:activity:read',
+        'host:message:invoke',
+        'host:wake:write',
+        'host:task:read',
+        'host:approval:write',
+        'host:session:read',
+        'host:session:write',
+        'host:model:write',
+      ])
+    }
+  )
+
+  it('keeps the known part of a mixed list', () => {
+    expect(issue(['made:up', 'host:status:read'])?.scopes).toEqual(['host:status:read'])
   })
 })

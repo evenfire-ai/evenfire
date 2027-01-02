@@ -11,7 +11,6 @@ export type RpcScope =
   | 'host:session:read'
   | 'host:session:write'
   | 'host:model:write'
-  | 'desktop:view'
   | 'sandbox:ui:view'
 export type RpcTokenType = 'service' | 'user'
 export type RpcAccessScope = 'service' | 'team' | 'user'
@@ -91,4 +90,9 @@ export type ResolvedServerConnection = {
   url: string
   headers: Record<string, string>
   attributionBindingStatus?: 'recorded' | 'unavailable'
+  /**
+   * When control-api's last answer that the user reaches this Host arrived.
+   * Absent when it gave none, as for a V2 action.
+   */
+  accessConfirmedAtMs?: number
 }

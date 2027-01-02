@@ -57,6 +57,25 @@ Invitation flow:
 - after confirmation, `profile-ui` lets the invited user set their password before downloading Evenfire
 - password setup sends the invitation token, email, invitation id, and password to `external-rest-api`; the temporary invitation session stays server-side
 
+## Session
+
+Every page of a browser shares one HttpOnly cookie. When a request gets a 401,
+`lib/sessionCoordinator` asks `/me`, renews the session if its token expired, and
+sends the request again once. Pages take turns with a Web Lock; without one (an old
+browser, or plain HTTP) they still work, but no longer exclude each other. Send
+session requests through `apiGet` and `apiSend`, never with a bare `fetch`.
+
+`session-model/` checks the coordinator against a fake browser and server, with
+random orders of clicks, answers and failures. `npm test` runs it with a fixed seed.
+To explore others:
+
+```bash
+SESSION_MODEL_SEED=7 SESSION_MODEL_RUNS=6000 npx vitest run session-model
+```
+
+Some orders of events still lose something, such as a session or a click.
+[`session-model/README.md`](session-model/README.md) lists them, with the way out of each.
+
 ## Deploy
 
 profile-ui ships as part of the platform Kustomize bases — its manifest is

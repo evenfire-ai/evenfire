@@ -401,12 +401,13 @@ code {
     color 0.15s;
 }
 
-.cu-btn:hover:not(:disabled) {
+.cu-btn:hover:not(:disabled, [aria-disabled='true']) {
   border-color: var(--cu-border-hover);
   background: var(--cu-surface-hover);
 }
 
-.cu-btn:disabled {
+.cu-btn:disabled,
+.cu-btn[aria-disabled='true'] {
   cursor: not-allowed;
   opacity: 0.45;
 }
@@ -444,7 +445,7 @@ code {
   min-width: 0;
 }
 
-.cu-btn--primary:hover:not(:disabled) {
+.cu-btn--primary:hover:not(:disabled, [aria-disabled='true']) {
   border-color: rgba(var(--cu-accent-rgb), 0.44);
   background: linear-gradient(180deg, var(--cu-accent) 0%, var(--cu-accent-hover) 100%);
 }

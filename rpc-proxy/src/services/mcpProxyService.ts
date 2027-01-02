@@ -116,21 +116,19 @@ export function v2HostEdgeAssertion(authorizedActionV2: AuthorizedActionV2): str
  * exactly one warn line, the operator's only view of the cause (the client
  * answer carries none). That includes a 401 the service gate marked as a
  * refusal of rpc-proxy's own credential (`service_credential_rejected`).
- * Denials and rejections are not logged: an unmarked 401 is the normal
- * expired-token path.
+ * Denials and rejections are not logged: a 401 about the user's token is the
+ * normal expired-token path.
  */
 async function resolveV1HostConnection(
   userId: string,
   hostRef: string,
   rpcAccessToken: string,
   phase: 'resolve' | 're-resolve',
-  directRunBinding: DirectRunBindingRequest | undefined
+  options: { directRunBinding?: DirectRunBindingRequest; timeoutMs?: number }
 ): Promise<ResolvedHostConnection | HostResolveRefusal> {
   let resolved: ResolvedHostConnection | HostResolveRefusal
   try {
-    resolved = await fetchHostConnectionFromControlApi(userId, hostRef, rpcAccessToken, {
-      directRunBinding,
-    })
+    resolved = await fetchHostConnectionFromControlApi(userId, hostRef, rpcAccessToken, options)
   } catch (error) {
     const refusal: HostAuthorityUnavailable = {
       unavailable: true,
@@ -168,8 +166,6 @@ export async function resolveHostConnectionForUser(
   hostRef: string,
   rpcAccessToken: string,
   edgeContext?: {
-    accessScope?: 'team' | 'user'
-    teamId?: string | null
     requestId?: string
     directRunBinding?: DirectRunBindingRequest
     authorizedActionV2?: AuthorizedActionV2
@@ -190,18 +186,15 @@ export async function resolveHostConnectionForUser(
       attributionBindingStatus: undefined,
     }
   } else {
-    const resolved = await resolveV1HostConnection(
-      userId,
-      hostRef,
-      rpcAccessToken,
-      'resolve',
-      edgeContext?.directRunBinding
-    )
+    const resolved = await resolveV1HostConnection(userId, hostRef, rpcAccessToken, 'resolve', {
+      directRunBinding: edgeContext?.directRunBinding,
+    })
     if (isHostResolveRefusal(resolved)) return resolved
     const { edgeAssertion, ...connection } = resolved
     host = {
       ...connection,
       headers: { ...connection.headers, [HOST_EDGE_ASSERTION_HEADER]: edgeAssertion },
+      accessConfirmedAtMs: Date.now(),
     }
   }
 
@@ -215,9 +208,9 @@ export async function resolveHostConnectionForUser(
     headers['x-clerum-edge-action-context'] = authorizedActionV2.trustedEdgeHeader
   } else {
     headers['x-clerum-edge-user-id'] = userId
-    if (edgeContext?.teamId) headers['x-clerum-edge-team-id'] = edgeContext.teamId
-    headers['x-clerum-edge-access-scope'] =
-      edgeContext?.accessScope ?? (edgeContext?.teamId ? 'team' : 'user')
+    // No team header, whatever the team of the RPC token: control-api signs the
+    // assertion without a team and the Host refuses a header that differs.
+    headers['x-clerum-edge-access-scope'] = 'user'
   }
   if (edgeContext?.requestId) headers['x-clerum-edge-request-id'] = edgeContext.requestId
 
@@ -235,49 +228,56 @@ export async function resolveHostConnectionForUser(
 const EDGE_ASSERTION_EXP_SAFETY_MARGIN_MS = 2_000
 
 /**
- * Whether a held V1 edge assertion is close enough to its `exp` that a retry
- * must re-resolve it first: `exp` is at most `upstreamTimeoutMs` plus the
- * safety margin away. A retry attempt never outlives `upstreamTimeoutMs`, so an
- * assertion outside that window is still valid when the Host checks it.
- *
- * The assertion is decoded without verification (rpc-proxy does not hold the
- * Host's key; it only reads `exp`). control-api always issues a JWT with a
- * numeric `exp`, so an assertion without one is a broken invariant and throws.
+ * When a V1 edge assertion ends. It is decoded without verification: rpc-proxy
+ * does not hold the Host's key. control-api always issues a JWT with a numeric
+ * `exp`, so an assertion without one is a broken invariant and throws.
  */
-export function isHeldEdgeAssertionNearExpiry(
-  assertion: string | undefined,
-  nowMs: number
-): boolean {
+function edgeAssertionExpMs(assertion: string | undefined): number {
   const payload = assertion === undefined ? null : jwt.decode(assertion)
   const exp = payload !== null && typeof payload === 'object' ? payload.exp : undefined
   if (typeof exp !== 'number' || !Number.isFinite(exp)) {
     throw new Error('Held edge assertion has no readable exp')
   }
-  return exp * 1000 - nowMs <= config.upstreamTimeoutMs + EDGE_ASSERTION_EXP_SAFETY_MARGIN_MS
+  return exp * 1000
 }
 
 /**
- * Re-resolves a V1 Host connection before a wake-and-hold retry when the held
- * edge assertion is near its `exp` (`isHeldEdgeAssertionNearExpiry`), so the
- * retry carries a fresh assertion. Far from `exp` it returns null without
- * calling control-api and the retry reuses the held assertion. Uses the GET
- * form (no direct-run binding) with the caller's RPC token.
+ * Whether a held V1 edge assertion is close enough to its `exp` that a stream
+ * must stop polling the Host with it: `exp` is at most `upstreamTimeoutMs` plus
+ * the safety margin away. A poll never outlives `upstreamTimeoutMs`, so an
+ * assertion outside that window is still valid when the Host checks it. Throws
+ * for an assertion without a readable `exp`.
+ */
+export function isHeldEdgeAssertionNearExpiry(
+  assertion: string | undefined,
+  nowMs: number
+): boolean {
+  return (
+    edgeAssertionExpMs(assertion) - nowMs <=
+    config.upstreamTimeoutMs + EDGE_ASSERTION_EXP_SAFETY_MARGIN_MS
+  )
+}
+
+/** How long an answer that the user reaches the Host lets a held request go to it. */
+const ACCESS_CONFIRMATION_MAX_AGE_MS = 5_000
+
+/**
+ * Asks control-api again whether the user reaches the Host, unless its last
+ * answer that they do arrived at most ACCESS_CONFIRMATION_MAX_AGE_MS ago: null
+ * then means that the held request may go to the Host now. The age counts from
+ * the arrival, so an answer always covers the attempt that waited for it,
+ * however slow control-api is.
  *
- * - A held assertion without a readable `exp` throws.
- * - Every refusal of the control-api call is returned for the route to answer
- *   as it answers that refusal at its first resolve:
- *   - a denial: 403, 404, or a 2xx JSON body that is not this user's
- *     connection to this Host (another `userId` or `hostRef`, no url or an
- *     empty one, or a JSON value that is neither an object nor `null`;
- *     `controlApiRestService.ts` reads `parsed.userId` first);
- *   - a rejection: an unmarked 401, or 409;
- *   - an unavailable authority: timeout, network failure, another status, a
- *     401 the service gate marked (control-api refused rpc-proxy's own
- *     service credential), a 2xx body that is not JSON (empty included) or is
- *     JSON `null`, no edge assertion.
- *   None of them is wake-eligible: a control-api failure must not be read as
- *   the Host being down.
- * - A connection whose URL differs from the first resolve throws.
+ * It asks again too when the held assertion is about to end, which is when the
+ * token ends: the client must learn that from control-api, as `invalid_token`,
+ * and not from a Host that refuses the assertion. The margin leaves out the
+ * upstream timeout, which can be half the life of a token and would make every
+ * retry of that half ask.
+ *
+ * It asks with the GET form, which records no direct run, and with the caller's
+ * token. Every refusal is returned: a verdict, which the route answers as it
+ * does at its first resolve, or an unavailable authority, which says nothing
+ * about the access. A connection whose URL differs from the first resolve throws.
  *
  * On success it rewrites the assertion header in place, synchronously after the
  * await, because the route's forwarders read `host.headers` on the retry.
@@ -286,22 +286,29 @@ export async function refreshV1HostConnection(
   host: ResolvedServerConnection,
   userId: string,
   hostRef: string,
-  rpcAccessToken: string
+  rpcAccessToken: string,
+  timeoutMs: number
 ): Promise<HostResolveRefusal | null> {
-  if (!isHeldEdgeAssertionNearExpiry(host.headers[HOST_EDGE_ASSERTION_HEADER], Date.now())) {
+  if (
+    host.accessConfirmedAtMs !== undefined &&
+    Date.now() - host.accessConfirmedAtMs <= ACCESS_CONFIRMATION_MAX_AGE_MS &&
+    edgeAssertionExpMs(host.headers[HOST_EDGE_ASSERTION_HEADER]) - Date.now() >
+      EDGE_ASSERTION_EXP_SAFETY_MARGIN_MS
+  ) {
     return null
   }
-  const resolved = await resolveV1HostConnection(
-    userId,
-    hostRef,
-    rpcAccessToken,
-    're-resolve',
-    undefined
-  )
+  const resolved = await resolveV1HostConnection(userId, hostRef, rpcAccessToken, 're-resolve', {
+    timeoutMs,
+  })
   if (isHostResolveRefusal(resolved)) return resolved
   if (resolved.url !== host.url) {
     throw new Error('Control API returned a different Host URL on re-resolve')
   }
+  // The token ended while the answer was on its way, and the assertion with it.
+  if (edgeAssertionExpMs(resolved.edgeAssertion) <= Date.now()) {
+    return { rejected: true, status: 401, code: 'invalid_token' }
+  }
   host.headers[HOST_EDGE_ASSERTION_HEADER] = resolved.edgeAssertion
+  host.accessConfirmedAtMs = Date.now()
   return null
 }

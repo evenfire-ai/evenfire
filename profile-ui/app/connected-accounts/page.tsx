@@ -16,6 +16,7 @@ import {
   listConnectedAccounts,
   revokeConnectedAccount,
 } from '@lib/connectedAccounts'
+import { errorMessageOr } from '@lib/sessionErrors'
 
 type LoadState = 'loading' | 'ready' | 'error'
 
@@ -24,6 +25,7 @@ function ConnectedAccountsContent() {
   const [state, setState] = useState<LoadState>('loading')
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([])
   const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
 
   async function load() {
     setState('loading')
@@ -31,7 +33,9 @@ function ConnectedAccountsContent() {
       setAccounts(await listConnectedAccounts())
       setState('ready')
     } catch (err) {
-      if (!isSilentApiError(err)) setState('error')
+      if (isSilentApiError(err)) return
+      setState('error')
+      setError(errorMessageOr(err, 'Could not load connected accounts.'))
     }
   }
 
@@ -47,7 +51,8 @@ function ConnectedAccountsContent() {
       showToast('Access revoked.', { tone: 'success' })
       await load()
     } catch (err) {
-      if (!isSilentApiError(err)) showToast('Could not revoke access.', { tone: 'error' })
+      if (isSilentApiError(err)) return
+      showToast(errorMessageOr(err, 'Could not revoke access.'), { tone: 'error' })
     } finally {
       setBusy(null)
     }
@@ -71,9 +76,7 @@ function ConnectedAccountsContent() {
             sections={[{ title: 'Connected accounts', rows: 3 }]}
           />
         ) : null}
-        {state === 'error' && (
-          <div className="message message--error">Could not load connected accounts.</div>
-        )}
+        {state === 'error' && <div className="message message--error">{error}</div>}
 
         {state === 'ready' && (
           <section className="section">

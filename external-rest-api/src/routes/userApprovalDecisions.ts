@@ -1,22 +1,10 @@
-import type { NextFunction, Response } from 'express'
 import { Router } from 'express'
 import { type AuthedRequest, extractAuthToken, requireAuth } from '../middleware/auth.js'
 import {
   decideUserApprovalDecision,
   listPendingUserApprovalDecisions,
 } from '../services/userApprovalDecisionsService.js'
-import {
-  WorkflowActionDelegationTransportError,
-  workflowActionDelegationForRequest,
-} from '../workflowActionDelegation.js'
-
-function forwardControlApiError(error: unknown, res: Response, next: NextFunction): void {
-  if (error instanceof WorkflowActionDelegationTransportError) {
-    res.status(400).json({ error: 'invalid_action_delegation' })
-    return
-  }
-  next(error)
-}
+import { refuseActionDelegation } from '../workflowActionDelegation.js'
 
 export function createUserApprovalDecisionsRouter(): Router {
   const router = Router()
@@ -32,7 +20,7 @@ export function createUserApprovalDecisionsRouter(): Router {
       }
       res.status(200).json(await listPendingUserApprovalDecisions(sessionToken, parsedLimit))
     } catch (error) {
-      forwardControlApiError(error, res, next)
+      next(error)
     }
   })
 
@@ -57,20 +45,12 @@ export function createUserApprovalDecisionsRouter(): Router {
           return
         }
 
+        if (refuseActionDelegation(req, res)) return
         const sessionToken = extractAuthToken(req)
-        const actionDelegation = workflowActionDelegationForRequest(req)
-        const result = actionDelegation
-          ? await decideUserApprovalDecision(
-              sessionToken,
-              approvalId,
-              decision,
-              note,
-              actionDelegation
-            )
-          : await decideUserApprovalDecision(sessionToken, approvalId, decision, note)
+        const result = await decideUserApprovalDecision(sessionToken, approvalId, decision, note)
         res.status(200).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )

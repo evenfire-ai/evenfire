@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createExternalMembersRouter } from '../src/routes/external/members.js'
+import { MemberRemovalBusyError } from '../src/services/directory/memberRemovalBusy.js'
 
 const directoryMock = vi.hoisted(() => ({
   createManagedInvitationForUser: vi.fn(),
@@ -285,5 +287,19 @@ describe('external members routes', () => {
       .set('Idempotency-Key', `external-${error}`)
       .send({ reason: 'manager retirement' })
       .expect(status, { error })
+  })
+
+  it('answers 503 when the removal cannot get its locks', async () => {
+    const busy = new MemberRemovalBusyError(new Error('fixture lock failure'))
+    directoryMock.deleteManagedUserForUser.mockRejectedValueOnce(busy)
+
+    const response = await request(makeApp().use(clerumErrorHandler))
+      .delete('/external/members/target-1')
+      .set('Idempotency-Key', 'external-busy')
+      .send({ reason: 'manager retirement' })
+
+    expect(response.status).toBe(503)
+    expect(response.headers['retry-after']).toBe('5')
+    expect(response.body).toMatchObject({ error: 'removal_busy', message: busy.message })
   })
 })

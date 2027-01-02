@@ -30,7 +30,7 @@ import { isCimdClientId } from './cimdIdentity.js'
 import { checkAsEndpointsSameSite } from './discovery.js'
 import { MAX_EXTRA_AUTHORIZE_PARAMS, MAX_EXTRA_AUTHORIZE_PARAM_VALUE_LEN } from './genericKnobs.js'
 import { remoteCallbackVariant } from './remoteCallback.js'
-import type { OAuthGrantKey } from './store.js'
+import type { McpServerGrantKey } from './store.js'
 
 const log = rootLogger.child({ module: 'mcp-server-oauth-spec' })
 
@@ -186,7 +186,7 @@ export interface McpServerGrantKeyCoords {
 export function buildMcpServerGrantKey(
   resolved: ResolvedServerOAuth,
   coords: McpServerGrantKeyCoords
-): OAuthGrantKey | null {
+): McpServerGrantKey | null {
   if (resolved.grantScope === 'context') {
     if (typeof coords.contextId !== 'string' || coords.contextId.length === 0) return null
     return {
@@ -362,6 +362,39 @@ function asEndpointsOnIssuerSite(oauth: McpServerOAuthDecl): boolean {
 }
 
 /**
+ * Why a remote server's `spec.oauth` is refused in `phase`, or null when it is
+ * coherent or of another lane. {@link assertRemoteOAuthSpecCoherent} without its
+ * log and its throw, for a caller that only asks.
+ */
+export function remoteOAuthSpecIncoherenceOf(
+  server: McpServerOAuthSpecInput,
+  phase: RemoteOAuthCoherencePhase
+): RemoteOAuthSpecIncoherence | null {
+  const oauth = server.spec?.oauth
+  if (!oauth || readOAuthLane(oauth) !== 'remote') return null
+  return remoteOAuthSpecIncoherence(oauth, server.spec?.remote?.baseUrl, phase)
+}
+
+/** Logs that `server` is refused in `phase` and returns the error to refuse it with. */
+export function incoherentRemoteOAuthSpec(
+  server: McpServerOAuthSpecInput,
+  reason: RemoteOAuthSpecIncoherence,
+  phase: RemoteOAuthCoherencePhase
+): RemoteOAuthSpecIncoherentError {
+  const name = server.metadata?.name
+  log.warn(
+    {
+      event: 'remote_oauth_spec_incoherent',
+      mcpServerName: typeof name === 'string' ? name : undefined,
+      reason,
+      phase,
+    },
+    'remote mcp-server oauth spec is incoherent; refusing it in this phase'
+  )
+  return new RemoteOAuthSpecIncoherentError(reason)
+}
+
+/**
  * Runtime mirror of the remote-carril coherence rules of the McpServer CRD
  * (REMOTE-SECRET-PAIRING for `public`, REMOTE-BEARER-HEADER, AS-PROFILE-ISSUER), of the
  * install's profile pinning (a recognised issuer always carries its profile; the CRD does
@@ -382,21 +415,8 @@ export function assertRemoteOAuthSpecCoherent(
   server: McpServerOAuthSpecInput,
   phase: RemoteOAuthCoherencePhase
 ): void {
-  const oauth = server.spec?.oauth
-  if (!oauth || readOAuthLane(oauth) !== 'remote') return
-  const reason = remoteOAuthSpecIncoherence(oauth, server.spec?.remote?.baseUrl, phase)
-  if (!reason) return
-  const name = server.metadata?.name
-  log.warn(
-    {
-      event: 'remote_oauth_spec_incoherent',
-      mcpServerName: typeof name === 'string' ? name : undefined,
-      reason,
-      phase,
-    },
-    'remote mcp-server oauth spec is incoherent; refusing it in this phase'
-  )
-  throw new RemoteOAuthSpecIncoherentError(reason)
+  const reason = remoteOAuthSpecIncoherenceOf(server, phase)
+  if (reason) throw incoherentRemoteOAuthSpec(server, reason, phase)
 }
 
 /** Extract + type-validate the remote routing block from an untrusted `spec.oauth`. */

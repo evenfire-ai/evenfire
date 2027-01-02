@@ -11,6 +11,13 @@ import {
 import { runtimeHostEdgeContext } from '../routeActionBindingV2.js'
 import { isHostResolveRefusal, respondHostResolveRefusal } from '../services/hostAccessDenial.js'
 import { resolveHostConnectionForUser } from '../services/mcpProxyService.js'
+import {
+  EVENT_STREAM_MARGIN_MS,
+  TOKEN_EXPIRED_EVENT,
+  atTokenExpiry,
+  endStream,
+  refuseExpiringToken,
+} from './streamTokenExpiry.js'
 
 const activeStreamCountsByUser = new Map<string, number>()
 const activeStreamCountsByUserHost = new Map<string, number>()
@@ -103,10 +110,13 @@ export function createRpcHostActivityStreamRouter(): Router {
           rpcAccessToken,
           runtimeHostEdgeContext(req)
         )
+        // The client left during the resolve: `close` was already emitted.
+        if (res.destroyed) return
         if (isHostResolveRefusal(host)) {
           respondHostResolveRefusal(res, host, 'forbidden')
           return
         }
+        if (refuseExpiringToken(res, auth, EVENT_STREAM_MARGIN_MS, 'activity')) return
 
         const perUserCount = activeStreamCountsByUser.get(auth.sub) || 0
         const perUserHostCount =
@@ -140,10 +150,11 @@ export function createRpcHostActivityStreamRouter(): Router {
         let keepAliveId: NodeJS.Timeout | null = null
         let lifetimeId: NodeJS.Timeout | null = null
         let idleCheckId: NodeJS.Timeout | null = null
+        let tokenExpiryId: NodeJS.Timeout | null = null
         const maxFrameBytes = maximumActivityFrameBytes()
 
         const serializeEvent = (
-          event: 'open' | 'activity' | 'error' | 'closed',
+          event: 'open' | 'activity' | 'error' | 'auth-expired' | 'closed',
           payload: unknown
         ) => {
           eventId += 1
@@ -160,18 +171,22 @@ export function createRpcHostActivityStreamRouter(): Router {
           if (keepAliveId) clearInterval(keepAliveId)
           if (lifetimeId) clearTimeout(lifetimeId)
           if (idleCheckId) clearInterval(idleCheckId)
+          if (tokenExpiryId) clearTimeout(tokenExpiryId)
           activeStreams.delete(streamId)
           decrementCounter(activeStreamCountsByUser, auth.sub)
           decrementCounter(activeStreamCountsByUserHost, userHostKey(auth.sub, hostRef))
           if (!res.writableEnded) {
             if (emitClosed) res.write(serializeEvent('closed', { reason }))
-            res.end()
+            endStream(res, auth)
           }
         }
 
         res.once('close', () => cleanup('client-disconnect', false))
 
-        const writeEvent = (event: 'open' | 'activity' | 'error' | 'closed', payload: unknown) => {
+        const writeEvent = (
+          event: 'open' | 'activity' | 'error' | 'auth-expired' | 'closed',
+          payload: unknown
+        ) => {
           if (closed || res.writableEnded) return false
           if (!res.write(serializeEvent(event, payload))) {
             cleanup('client_backpressure', false)
@@ -179,6 +194,12 @@ export function createRpcHostActivityStreamRouter(): Router {
           }
           return true
         }
+
+        // Before the Host is called: a Host that does not answer must not outlast the token.
+        tokenExpiryId = atTokenExpiry(auth, () => {
+          writeEvent('auth-expired', TOKEN_EXPIRED_EVENT)
+          cleanup('auth-expired')
+        })
 
         const allowedEvents = new Set(['open', 'activity', 'error', 'closed'])
         const baseUrl = host.url.replace(/\/+$/, '')

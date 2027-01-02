@@ -171,7 +171,7 @@ export const GFS_WATCH_ROOTS_GRANTEES_SQL = `WITH g AS (
 /**
  * The rows are the authority on a session hint; the hint only says which users to read. One
  * statement reads the users and the V2 sessions that hold a stream, so both come from one
- * snapshot. The user is read for V2 too: a retirement leaves its session rows unrevoked.
+ * snapshot. The user is read for V2 too: earlier releases retired users without revoking theirs.
  */
 export const GFS_WATCH_SESSION_CONFIRM_SQL = `SELECT u.id::text AS id, u.lifecycle_state, u.lifecycle_version,
        s.sid::text AS sid, s.session_version, s.revoked_at IS NULL AS unrevoked

@@ -245,6 +245,7 @@ if [ -n "$GFSC_PODS" ]; then
 fi
 
 env CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \
+  CONTROL_API_IMAGE_LABEL_SOURCE="${CONTROL_API_IMAGE_LABEL_SOURCE:-registry}" \
   bash "$ROOT/deploy/scripts/run-control-api-db-migration.sh" \
   --overlay "$OVERLAY" --job-name "$JOB_NAME"
 env CONTEXT="$CONTEXT" ALLOWED_CONTEXTS="$CONTEXT" \

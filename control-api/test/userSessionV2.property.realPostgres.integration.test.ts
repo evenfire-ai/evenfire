@@ -12,7 +12,9 @@ import {
   differences,
   elapseStep,
   explain,
-  loginStep,
+  loginChoose,
+  loginClose,
+  loginPurge,
   logoutJudge,
   logoutRevoke,
   overlapOver,
@@ -42,13 +44,6 @@ import './realPostgres.requirement.ts'
 // Reference model and the search that explains concurrent replies: helpers/userSessionV2Model.ts.
 // On top of it, each invariant of the contract is checked on what the requests answered and on the
 // rows at rest, so that a failure names the promise that broke.
-//
-// Issuance is off by default, so the policy is compiled with it on.
-
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => {
-  const { v2IssuancePolicyModule } = await import('./helpers/userSessionV2World.js')
-  return v2IssuancePolicyModule(importOriginal as never)
-})
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -264,7 +259,17 @@ describeRealPostgres('V2 user session model', () => {
     if (o.kind === 'elapse') return whole(elapseStep(o.seconds!))
     if (o.kind === 'retire') return whole(retireStep(o.keepRow!))
     if (o.kind === 'revokeAll') return whole(revokeAllStep)
-    if (o.kind === 'login') return whole(loginStep(o.issued!.sid, o.issued!.jti))
+    if (o.kind === 'login') {
+      const { sid, jti } = o.issued!
+      return {
+        name,
+        observed,
+        steps: [loginPurge(sid), loginChoose(sid), loginClose(sid, jti)].map(run => ({
+          ...o.stamps,
+          run,
+        })),
+      }
+    }
     const p = o.presented!
     if (refusedByAge(o)) {
       return whole((st, local) => [{ st, local, reply: { status: 401 } }])
@@ -416,6 +421,24 @@ describeRealPostgres('V2 user session model', () => {
       if (!p) continue
       const ok = o.reply!.status === 200
       const age = p.expired ? 'expired' : 'valid'
+      const closed = after.find(r => r.sid === p.sid && r.revocation_reason === 'session_limit')
+      if (closed && reason(before, p.sid) === null) {
+        if (closed.session_version === 3) {
+          hit('login: closed the session it had chosen, ended meanwhile')
+        } else if (after.some(r => r.used_ago > closed.used_ago + 2.5)) {
+          hit(`login: closed the session it had chosen, ${o.kind} meanwhile`)
+        }
+      }
+      if (
+        reason(before, p.sid) === null &&
+        reason(after, p.sid) === 'representation_reuse' &&
+        after.length === before.length + 1 - before.filter(r => r.revoked).length &&
+        before.filter(r => !r.revoked).length === 20 &&
+        ops.some(x => x.kind === 'login') &&
+        !after.some(r => r.revocation_reason === 'session_limit')
+      ) {
+        hit('login: closed none, because one ended after the purge')
+      }
       if (o.kind === 'renew' && ok) {
         hit(`renew 200: ${age} ${o.worth === 'prior' ? 'prior' : 'current'}`)
         if (
@@ -664,11 +687,12 @@ describeRealPostgres('V2 user session model', () => {
   }
 
   class HoldCmd implements fc.AsyncCommand<object, Real> {
+    constructor(readonly onlyEnded = false) {}
     check = () => true
     async run(_m: object, real: Real) {
-      real.hold ??= await w.holdRows(real.u.userId)
+      real.hold ??= await w.holdRows(real.u.userId, this.onlyEnded)
     }
-    toString = () => 'hold rows'
+    toString = () => (this.onlyEnded ? 'hold ended rows' : 'hold rows')
   }
   class ReleaseCmd implements fc.AsyncCommand<object, Real> {
     check = () => true
@@ -874,6 +898,95 @@ describeRealPostgres('V2 user session model', () => {
       renew('current'),
       calm,
     ],
+    // The 21st login chooses the session used longest ago while its renewal is first in the queue
+    // for the row, and a close-all waits behind the login.
+    [
+      at(5),
+      new LoginCmd(true),
+      calm,
+      at(13),
+      new HoldCmd(),
+      renew('current', true),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new RevokeAllCmd(),
+      new StepCmd(1),
+      at(13),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // The same login, when what comes first for that session is an ordinary request.
+    [
+      at(5),
+      new LoginCmd(true),
+      calm,
+      at(13),
+      new HoldCmd(),
+      use('current'),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // The same, when it is a superseded token, which ends that session first.
+    [
+      renew('current'),
+      calm,
+      at(13),
+      renew('current'),
+      calm,
+      at(13),
+      new LoginCmd(true),
+      calm,
+      at(13),
+      new HoldCmd(),
+      renew('old'),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // The same, when that session turns out to have been idle for too long.
+    [
+      at(5),
+      new LoginCmd(true),
+      calm,
+      at(15 * DAY),
+      new HoldCmd(),
+      renew('current'),
+      new StepCmd(1),
+      new LoginCmd(),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
+    // A session ends after the login deleted the ended ones and before it counts the rest, so it
+    // closes none, and the row of the one that ended stays.
+    [
+      new LoginCmd(true),
+      calm,
+      renew('current'),
+      calm,
+      at(13),
+      new LoginCmd(),
+      calm,
+      renew('current'),
+      calm,
+      at(13),
+      renew('current'),
+      calm,
+      at(13),
+      new HoldCmd(true),
+      new LoginCmd(),
+      new StepCmd(1),
+      renew('old'),
+      new StepCmd(1),
+      new ReleaseCmd(),
+      calm,
+    ],
     [
       at(8 * DAY),
       use('current'),
@@ -971,6 +1084,10 @@ describeRealPostgres('V2 user session model', () => {
   }, 1_800_000)
 
   const PATHS = [
+    'login: closed the session it had chosen, renew meanwhile',
+    'login: closed the session it had chosen, use meanwhile',
+    'login: closed the session it had chosen, ended meanwhile',
+    'login: closed none, because one ended after the purge',
     'renew 200: valid current',
     'renew 200: expired current',
     'renew 200: valid prior',

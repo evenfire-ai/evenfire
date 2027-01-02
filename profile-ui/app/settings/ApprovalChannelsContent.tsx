@@ -21,6 +21,7 @@ import {
   listWorkflowApprovalMediums,
   preferredAccountOptionLabel,
 } from '@lib/approvalChannels'
+import { errorMessageOr } from '@lib/sessionErrors'
 import type { WorkflowApprovalMediumAccount } from '@/app/types/approvalChannels'
 import type { NotificationPreferences } from '@/app/types/profile'
 import { SettingsPageHeader } from './SettingsPageHeader'
@@ -116,7 +117,7 @@ export function ApprovalChannelsContent() {
       setPreferredEditError(
         message.includes('preferred_account_not_found')
           ? 'That channel is no longer available. Pick another or leave Automatic.'
-          : 'Could not update the preferred channel.'
+          : errorMessageOr(err, 'Could not update the preferred channel.')
       )
     } finally {
       setBusy(false)
@@ -143,9 +144,11 @@ export function ApprovalChannelsContent() {
           : 'External delivery of plugin notifications turned off.',
         { tone: 'success' }
       )
-    } catch {
+    } catch (err) {
       // The failure is shown inline; the checkbox keeps the last server value.
-      setFallbackError('Could not update external delivery of plugin notifications.')
+      setFallbackError(
+        errorMessageOr(err, 'Could not update external delivery of plugin notifications.')
+      )
     } finally {
       setBusy(false)
     }

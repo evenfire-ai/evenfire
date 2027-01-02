@@ -1,5 +1,6 @@
 import * as k8s from '@kubernetes/client-node'
 import { SecretPreconditions, SecretUpsertRequest } from '../types.js'
+import { cancellationOptions } from './resourceService.js'
 import {
   type SecretConstraintOptions,
   assertMutablePreservedSecretType,
@@ -114,8 +115,12 @@ export class SecretService {
    * Read a single Secret by name. Throws the underlying K8s client error
    * (including 404) so callers can branch on statusCode.
    */
-  async getSecret(name: string, namespace = this.defaultNamespace): Promise<SecretResource> {
-    return this.coreApi.readNamespacedSecret({ namespace, name })
+  async getSecret(
+    name: string,
+    namespace = this.defaultNamespace,
+    signal?: AbortSignal
+  ): Promise<SecretResource> {
+    return this.coreApi.readNamespacedSecret({ namespace, name }, cancellationOptions(signal))
   }
 
   private async createSecretRaw(

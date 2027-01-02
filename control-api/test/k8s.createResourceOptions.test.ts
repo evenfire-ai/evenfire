@@ -23,13 +23,14 @@ describe('K8sGateway forwards the approval change summary', () => {
     })
   })
 
-  it('listResource forwards its abort signal', async () => {
+  it('listResource forwards its abort signal and its options', async () => {
     const listResource = vi.fn().mockResolvedValue([])
     const gateway = Object.create(K8sGateway.prototype) as K8sGateway
     Object.defineProperty(gateway, 'resources', { value: { listResource } })
     const signal = AbortSignal.timeout(1_000)
-    await gateway.listResource('hosts', 'mcp-host', signal)
-    expect(listResource).toHaveBeenCalledWith('hosts', 'mcp-host', signal)
+    const options = { labelSelector: '!example.test/label' }
+    await gateway.listResource('hosts', 'mcp-host', signal, options)
+    expect(listResource).toHaveBeenCalledWith('hosts', 'mcp-host', signal, options)
   })
 
   it('updateResource forwards its options', async () => {

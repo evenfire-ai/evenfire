@@ -21,8 +21,6 @@ const issuance = vi.hoisted(() => ({
 }))
 const liveTeam = vi.hoisted(() => ({ getLiveTeamMembership: vi.fn() }))
 const directory = vi.hoisted(() => ({
-  getTeamAgents: vi.fn(),
-  getUserAgents: vi.fn(),
   requestProfilePasswordReset: vi.fn(),
 }))
 const database = vi.hoisted(() => ({ query: vi.fn() }))

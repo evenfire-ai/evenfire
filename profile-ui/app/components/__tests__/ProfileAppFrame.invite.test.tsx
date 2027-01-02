@@ -25,9 +25,6 @@ const authState = vi.hoisted(
       id: 'user-1',
       email: 'admin@example.com',
       name: 'Ada Admin',
-      role: 'admin',
-      teamId: 'team-1',
-      teamName: 'Core Team',
       profile: {
         displayName: 'Ada Admin',
         channels: {
@@ -121,9 +118,6 @@ beforeEach(() => {
     id: 'user-1',
     email: 'admin@example.com',
     name: 'Ada Admin',
-    role: 'admin',
-    teamId: 'team-1',
-    teamName: 'Core Team',
     profile: {
       displayName: 'Ada Admin',
       channels: {

@@ -6,6 +6,7 @@ import { discoverRemoteOAuth } from '../src/oauth/discovery.js'
 import { deriveOAuthEncryptionKey, encryptOAuthSecret } from '../src/oauth/encryption.js'
 import { registry } from '../src/observability/metrics.js'
 import { buildRemoteOAuthSpec } from '../src/routes/admin/remoteMcp.js'
+import { HOST_ACCESS_SQL } from '../src/services/access/hostAccess.js'
 import { attachServerToContext } from '../src/services/contextAllowlist.js'
 import { checkAndIncrement } from '../src/services/rateLimiterService.js'
 import { verifyMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
@@ -156,9 +157,7 @@ describe('routes/mcp-oauth — POST /mcp-oauth/user-token (U1)', () => {
     if (opts.accessError) {
       const answer = mockPoolQuery.getMockImplementation()!
       mockPoolQuery.mockImplementation((sql: unknown, values: unknown) =>
-        typeof sql === 'string' && sql.includes('lifecycle_state') && sql.includes('team_agents')
-          ? Promise.reject(opts.accessError)
-          : answer(sql, values)
+        sql === HOST_ACCESS_SQL ? Promise.reject(opts.accessError) : answer(sql, values)
       )
     }
   }
@@ -825,14 +824,12 @@ describe('routes/mcp-oauth — POST /mcp-oauth/grants/exists (Host binding)', ()
     if (opts.accessError) {
       const answer = mockPoolQuery.getMockImplementation()!
       mockPoolQuery.mockImplementation((sql: unknown, values: unknown) =>
-        isAccessSql(sql) ? Promise.reject(opts.accessError) : answer(sql, values)
+        sql === HOST_ACCESS_SQL ? Promise.reject(opts.accessError) : answer(sql, values)
       )
     }
   }
 
-  const isAccessSql = (sql: unknown) =>
-    typeof sql === 'string' && sql.includes('lifecycle_state') && sql.includes('team_agents')
-  const accessQueries = () => mockPoolQuery.mock.calls.filter(([sql]) => isAccessSql(sql))
+  const accessQueries = () => mockPoolQuery.mock.calls.filter(([sql]) => sql === HOST_ACCESS_SQL)
 
   const post = (body: unknown, bearer: string | null = token) => {
     const req = request(app).post('/api/v1/mcp-oauth/grants/exists')

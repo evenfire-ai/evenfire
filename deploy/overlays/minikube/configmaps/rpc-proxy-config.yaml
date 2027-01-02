@@ -60,10 +60,11 @@ data:
   RPC_PROXY_ACTIVITY_STREAM_MAX_CONCURRENT: "1000"
   RPC_PROXY_ACTIVITY_STREAM_MAX_PER_USER: "3"
   RPC_PROXY_ACTIVITY_STREAM_MAX_PER_USER_HOST: "3"
-  RPC_PROXY_HCC_BASE_URL: "http://host-context-controller-api-gateway.control-plane.svc.cluster.local:8081"
   RPC_PROXY_HOST_NAMESPACE: "mcp-host"
-  RPC_PROXY_DESKTOP_COOKIE_SECRET: "minikube-desktop-cookie-secret-32bytes"
-  RPC_PROXY_DESKTOP_API_TOKEN: "minikube-desktop-api-token-shared-xxxxxxxx"
+  # Nothing in this version reads these two. Images up to v0.14.0 do not start without them,
+  # and deploy/components/ghcr-images still pins them. Delete them when that pin moves on.
+  RPC_PROXY_HCC_BASE_URL: "http://unused.invalid"
+  RPC_PROXY_DESKTOP_COOKIE_SECRET: "unused-desktop-cookie-secret-32-bytes"
   # Spec §11.5 sandbox-ui session cookie HMAC key. ≥32 bytes per
   # rpc-proxy/src/config.ts validation.
   RPC_PROXY_SANDBOX_UI_COOKIE_SECRET: "minikube-sandbox-ui-cookie-secret-32by"

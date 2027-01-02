@@ -6,7 +6,6 @@ import { Pool } from 'pg'
 import request from 'supertest'
 import { initDb } from '../src/db.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
-import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { setInvitationPasswordForUser } from '../src/services/directory/membership.js'
 import { fakeChannelGateway } from './helpers/fakeChannelGateway.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
@@ -16,10 +15,8 @@ const flow = vi.hoisted(() => ({
   validateInvitationFlowToken: vi.fn(),
   storeDesktopAuthorizationToken: vi.fn(),
 }))
-const accessPolicy = vi.hoisted(() => ({ resolveEffectiveUserAccessPolicy: vi.fn() }))
 
 vi.mock('../src/services/invitationFlowRegistrationService.js', () => flow)
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', () => accessPolicy)
 
 vi.mock('../src/db.js', async importOriginal => {
   const real = await importOriginal<typeof import('../src/db.js')>()
@@ -41,19 +38,6 @@ vi.mock('../src/db.js', async importOriginal => {
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
-
-const policy = {
-  policyVersion: '1',
-  policyRevision: 'invitation-accept-session-test',
-  acceptV1: false,
-  issueV1: false,
-  acceptV2: true,
-  issueV2: true,
-  renewV2: true,
-  switchCompatibility: false,
-  minimumClientVersion: null,
-  enforceMinimumClient: false,
-} as EffectiveUserAccessPolicy
 
 type InvitationFixture = {
   id: string
@@ -145,7 +129,6 @@ describeRealPostgres('external invitation acceptance session issuance on real Po
     await holder.pool.query(`INSERT INTO teams(id, name) VALUES ($1, 'Invitation Session Team')`, [
       teamId,
     ])
-    accessPolicy.resolveEffectiveUserAccessPolicy.mockResolvedValue(policy)
     flow.validateInvitationFlowToken.mockImplementation(async (token: string) => {
       const fixture = flowTokens.get(token)
       if (!fixture) throw new Error(`invalid invitation flow token ${token}`)

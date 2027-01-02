@@ -6,9 +6,9 @@ import {
   type PointerEvent,
   useEffect,
   useMemo,
-  useRef,
   useState,
 } from 'react'
+import { useAuth } from '@components/AuthContext'
 import { Button } from '@components/Button'
 import { OidcButtonContent } from '@components/OidcButtonContent'
 import { PROFILE_ROUTES } from '@constants/routes'
@@ -16,7 +16,6 @@ import {
   AuthExpiredError,
   ProfileApiError,
   acceptInvitation,
-  clearUnconfirmedLogout,
   getEvenfireDownloadUrl,
   getOidcSignInMethod,
   setupAcceptedInvitationPasswordWithToken,
@@ -28,12 +27,21 @@ import {
   buildInvitationTeamsLabel,
   formatRemaining,
 } from '@lib/invitations'
+import { NoAnswerError, OtherAccountError, RequestNotCompletedError } from '@lib/sessionErrors'
+import { submitSessionForm, usePendingSessionForm } from '@lib/sessionForms'
 import { formatTeamRole } from '@lib/teamRoles'
 import type { InvitationPreview, OidcSignInMethod } from '@/app/types/api'
 import { InvitationActionPanel } from './InvitationActionPanel'
 import type { InvitationClientProps, InvitationPanelMode } from './types'
 
-type PasswordPhase = 'editing' | 'submitting' | 'updated' | 'outcome_unknown' | 'terminal'
+type PasswordPhase =
+  | 'editing'
+  /** Still editing: another account is signed in, and the person may sign out of it. */
+  | 'other_account'
+  | 'submitting'
+  | 'updated'
+  | 'outcome_unknown'
+  | 'terminal'
 
 /**
  * The panels below which the page offers "Continue with <label>". The password
@@ -94,9 +102,15 @@ function statusForInvitation(invitation: InvitationPreview): string {
   return `Accept your Evenfire invitation for ${teamLabel}.`
 }
 
-function isAmbiguousRecoveryOutcome(value: unknown): boolean {
+/** The request left and no answer can be read, so it may have had its effect. */
+function hasNoAnswer(value: unknown): boolean {
   if (!(value instanceof Error)) return true
-  if (value instanceof TypeError || value.name === 'SyntaxError') return true
+  if (value instanceof NoAnswerError) return true
+  return value instanceof TypeError || value.name === 'SyntaxError'
+}
+
+function isAmbiguousRecoveryOutcome(value: unknown): boolean {
+  if (hasNoAnswer(value)) return true
   if (!(value instanceof ProfileApiError)) return false
   if (value.code === 'recovery_outcome_unknown') return true
   if (value.status === 500 && value.code === 'internal_error') return false
@@ -118,10 +132,10 @@ export function InvitationClient({
   const [now, setNow] = useState(() => Date.now())
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const [submitting, setSubmitting] = useState<'accept' | 'password' | null>(null)
+  const pendingForm = usePendingSessionForm()
+  const submitting = pendingForm === 'sign-in' ? null : pendingForm
   const [passwordPhase, setPasswordPhase] = useState<PasswordPhase>('editing')
   const [oidcMethod, setOidcMethod] = useState<OidcSignInMethod | null>(null)
-  const actionInFlightRef = useRef(false)
 
   useEffect(() => {
     const intervalId = window.setInterval(() => setNow(Date.now()), 60_000)
@@ -168,9 +182,9 @@ export function InvitationClient({
   const forgotPasswordHref = PROFILE_ROUTES.forgotPassword({
     email: invitation?.email.trim().toLowerCase(),
   })
-  const busy = submitting !== null
+  const busy = pendingForm !== null
   const passwordUpdated = passwordPhase === 'updated'
-  const recoveryOutcomeUnknown = isPasswordReset && passwordPhase === 'outcome_unknown'
+  const recoveryOutcomeUnknown = passwordPhase === 'outcome_unknown'
   const passwordTerminal = passwordPhase === 'terminal'
   const invitationUsed = Boolean(
     invitation && invitation.status === 'accepted' && !invitation.passwordPending
@@ -192,7 +206,7 @@ export function InvitationClient({
       : buildInvitationHeading(invitation?.teamName)
   const pageStatus = passwordUpdated
     ? 'Your password has been updated.'
-    : passwordTerminal
+    : passwordTerminal || recoveryOutcomeUnknown
       ? 'Sign in to continue with your account.'
       : invitationUsed
         ? 'This invitation has already been used.'
@@ -232,6 +246,9 @@ export function InvitationClient({
 
   function friendlyInvitationError(value: unknown, isRecovery = false): string {
     if (!(value instanceof Error)) return 'Failed to update invitation.'
+    if (value instanceof RequestNotCompletedError || value instanceof OtherAccountError) {
+      return value.message
+    }
     if (isRecovery) {
       if (!(value instanceof ProfileApiError)) {
         return 'We could not update your password. Please try again.'
@@ -303,12 +320,11 @@ export function InvitationClient({
   }
 
   async function handleAccept() {
-    if (!invitation || busy || actionInFlightRef.current) return
+    if (!invitation) return
     const previousInvitation = invitation
-    actionInFlightRef.current = true
-    setSubmitting('accept')
     setError('')
-    applyInvitationUpdate({
+    // The next form shows at once, disabled. The status waits for the answer: it is announced.
+    setInvitation({
       ...invitation,
       status: 'accepted',
       acceptedAt: invitation.acceptedAt || new Date().toISOString(),
@@ -325,9 +341,6 @@ export function InvitationClient({
     } catch (nextError) {
       applyInvitationUpdate(previousInvitation)
       setError(friendlyInvitationError(nextError))
-    } finally {
-      actionInFlightRef.current = false
-      setSubmitting(null)
     }
   }
 
@@ -336,41 +349,35 @@ export function InvitationClient({
   ) {
     event.preventDefault()
     event.stopPropagation()
-    void handleAccept()
+    void submitSessionForm('accept', handleAccept)
   }
 
-  async function handlePasswordSubmit() {
-    if (
-      !invitation ||
-      busy ||
-      actionInFlightRef.current ||
-      passwordPhase === 'updated' ||
-      passwordPhase === 'outcome_unknown'
-    ) {
+  function handlePasswordSubmit() {
+    if (!invitation || passwordPhase === 'updated' || passwordPhase === 'outcome_unknown') {
       return
     }
-    setError('')
     const normalizedPasswordLength = password.trim().length
-    if (normalizedPasswordLength < 8 || normalizedPasswordLength > 256) {
-      setError('Password must be between 8 and 256 characters.')
+    const invalid =
+      normalizedPasswordLength < 8 || normalizedPasswordLength > 256
+        ? 'Password must be between 8 and 256 characters.'
+        : password !== confirmPassword
+          ? 'Passwords do not match.'
+          : ''
+    setError(invalid)
+    if (invalid) {
+      setPasswordPhase('editing')
       return
     }
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.')
-      return
-    }
-    actionInFlightRef.current = true
-    setSubmitting('password')
+    void submitSessionForm('password', () => sendPassword(invitation))
+  }
+
+  async function sendPassword({ email, id }: InvitationPreview) {
     setPasswordPhase('submitting')
     try {
       const setupPassword = isPasswordReset
         ? setupInvitationPasswordWithToken
         : setupAcceptedInvitationPasswordWithToken
-      await setupPassword(invitationToken, invitation.email, invitation.id, password)
-      // The server accepted the recovery proof. Only that authoritative result
-      // releases the logout fence: a page view or a client-clock expiry is not
-      // proof that the surviving session can be discarded safely.
-      if (isPasswordReset) clearUnconfirmedLogout()
+      await setupPassword(invitationToken, email, id, password)
       // The backend issues no session from password setup. The screen must send
       // the person to the ordinary login instead of hydrating a recovery session.
       setPasswordPhase('updated')
@@ -378,7 +385,11 @@ export function InvitationClient({
       setPassword('')
       setConfirmPassword('')
     } catch (nextError) {
-      if (isPasswordReset && isAmbiguousRecoveryOutcome(nextError)) {
+      const unknown = isPasswordReset ? isAmbiguousRecoveryOutcome : hasNoAnswer
+      if (nextError instanceof OtherAccountError) {
+        setPasswordPhase('other_account')
+        setError(friendlyInvitationError(nextError))
+      } else if (unknown(nextError)) {
         setPasswordPhase('outcome_unknown')
         setPassword('')
         setConfirmPassword('')
@@ -386,14 +397,12 @@ export function InvitationClient({
           'We could not confirm whether your password change completed. Try signing in with the new password. If that does not work, request a new reset link.'
         )
       } else if (!isPasswordReset && nextError instanceof AuthExpiredError) {
-        // The accepted-invitation password call does not pass the logout fence:
-        // the edge treats a presented session cookie as its only proof, and the
-        // fenced cookie may belong to another user. Resubmitting the form would
-        // hit the same fence, so end at Sign in and the recovery link instead.
-        setPasswordPhase('terminal')
-        setPassword('')
-        setConfirmPassword('')
-        setError(friendlyInvitationError(nextError, isPasswordReset))
+        // The session of the invited person is over, or somebody signed out and the
+        // server has not confirmed it. The link does not replace that session once
+        // the invitation is accepted, so end at Sign in and the recovery link
+        // instead of offering the same form. Without an alert: whoever came from the
+        // email never had a session, and the page cannot tell them apart.
+        endAtSignIn()
       } else if (isTerminalPasswordError(nextError)) {
         // The proof was invalidated after this screen loaded. Offering the same
         // dead form again would trap the person, so end at a usable action.
@@ -405,10 +414,14 @@ export function InvitationClient({
         setPasswordPhase('editing')
         setError(friendlyInvitationError(nextError, isPasswordReset))
       }
-    } finally {
-      actionInFlightRef.current = false
-      setSubmitting(null)
     }
+  }
+
+  function endAtSignIn() {
+    setPasswordPhase('terminal')
+    setPassword('')
+    setConfirmPassword('')
+    setError('')
   }
 
   function handlePasswordAction(
@@ -416,13 +429,13 @@ export function InvitationClient({
   ) {
     event.preventDefault()
     event.stopPropagation()
-    void handlePasswordSubmit()
+    handlePasswordSubmit()
   }
 
   function handlePasswordKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key !== 'Enter') return
     event.preventDefault()
-    void handlePasswordSubmit()
+    handlePasswordSubmit()
   }
 
   return (
@@ -431,7 +444,10 @@ export function InvitationClient({
         <div className="stack-tight">
           <p className="eyebrow">Evenfire Invitation</p>
           <h1 className="page-title page-title--large">{pageTitle}</h1>
-          <p className="body-copy">{pageStatus}</p>
+          {/* Always here: a screen reader only announces the changes of a region it already knows. */}
+          <p className="body-copy" role="status">
+            {pageStatus}
+          </p>
         </div>
 
         {error ? (
@@ -439,6 +455,7 @@ export function InvitationClient({
             {error}
           </div>
         ) : null}
+        {passwordPhase === 'other_account' ? <LogOutButton onLoggedOut={endAtSignIn} /> : null}
 
         {invitation ? (
           <div className="invite-card">
@@ -478,7 +495,7 @@ export function InvitationClient({
         {oidcMethod && providerSignInOffered ? (
           <form method="post" action={PROFILE_ROUTES.oidcStart}>
             <input type="hidden" name="invitationToken" value={invitationToken} />
-            <Button type="submit" className="cu-btn--block cu-oidc-button">
+            <Button type="submit" className="cu-btn--block cu-oidc-button" disabled={busy}>
               <OidcButtonContent label={oidcMethod.label} />
             </Button>
           </form>
@@ -539,5 +556,20 @@ export function InvitationClient({
         )}
       </section>
     </main>
+  )
+}
+
+function LogOutButton({ onLoggedOut }: { onLoggedOut: () => void }) {
+  const { logout } = useAuth()
+  return (
+    <Button
+      variant="secondary"
+      onClick={() => {
+        logout()
+        onLoggedOut()
+      }}
+    >
+      Log out
+    </Button>
   )
 }

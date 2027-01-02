@@ -3618,7 +3618,7 @@ async function startRPCServer(): Promise<void> {
   // the in-loop path drives the manual one. Result kinds map to HTTP codes
   // inside `handleCompactionRoute`.
   rpcServer.onCompaction(async req => agent!.compactSession(req))
-  rpcServer.onProgressStream(async (taskId, onEvent, caller) => {
+  rpcServer.onProgressStream(async (taskId, onEvent, caller, clientGone) => {
     if (!runtimeCallerCanReadTask(taskId, caller, 'task_progress_stream')) return null
 
     // Wait up to 3 minutes for the reporter to appear. Channel-origin tasks can
@@ -3626,7 +3626,7 @@ async function startRPCServer(): Promise<void> {
     // stuck without the terminal event.
     // where the Desktop App opens the progress stream before the agent dequeues
     // the task and creates the SseProgressReporter.
-    const reporter = await progressReporterRegistry.waitFor(taskId, 180_000)
+    const reporter = await progressReporterRegistry.waitFor(taskId, 180_000, clientGone)
     if (!reporter) return null
     const unsubscribe = reporter.subscribe(onEvent)
     return { unsubscribe }

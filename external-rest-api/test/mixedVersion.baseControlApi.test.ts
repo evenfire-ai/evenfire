@@ -199,7 +199,7 @@ describe('head External REST against the base control-api', () => {
     ])
   })
 
-  it('creates a team against the base teams and session-token routes', async () => {
+  it('creates a team against the base teams route, without a session for it', async () => {
     const response = await request(createApp())
       .post('/api/v1/team')
       .set('authorization', `Bearer ${BASE_SESSION_TOKEN}`)
@@ -207,19 +207,12 @@ describe('head External REST against the base control-api', () => {
 
     expect(response.status).toBe(201)
     expect(response.body).toEqual({
-      token: 'synthetic-issued-session-token',
       team: { id: CREATED_TEAM_ID, name: 'Synthetic Created Team', role: 'admin' },
     })
     expect(producer.calls.map(call => `${call.method} ${call.path}`)).toEqual([
       'POST /api/v1/external/teams',
-      'POST /api/v1/external/auth/session-token',
     ])
-    expect(producer.calls[1].body).toEqual({
-      userId: MEMBER_ID,
-      email: MEMBER_EMAIL,
-      teamId: CREATED_TEAM_ID,
-      role: 'admin',
-    })
+    expect(producer.calls[0].body).toEqual({ userId: MEMBER_ID, name: 'Synthetic Created Team' })
   })
 
   it('never publishes the base session token from a password reset', async () => {

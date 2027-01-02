@@ -251,6 +251,7 @@ describe('services/mcpProxyService', () => {
         'x-clerum-edge-host-ref': 'agent2',
         'x-clerum-edge-user-id': 'user-1',
       },
+      accessConfirmedAtMs: expect.any(Number),
     })
   })
 
@@ -295,7 +296,7 @@ describe('services/mcpProxyService', () => {
 describe('isHeldEdgeAssertionNearExpiry', () => {
   const EDGE_KEYS = generateKeyPairSync('rsa', { modulusLength: 2048 })
   const EXP_SECONDS = 2_000_000_000
-  // The re-resolve margin: the longest a retry attempt runs, plus 2 s.
+  // The longest a poll of the status stream runs, plus 2 s.
   const MARGIN_MS = config.upstreamTimeoutMs + 2_000
 
   function sign(payload: Record<string, unknown>): string {
@@ -403,8 +404,9 @@ describe('V1 Host resolve: thrown and unavailable control-api answers', () => {
     expect(line).not.toContain(detail)
   }
 
-  function nearExpiryHost(): ResolvedServerConnection {
-    const exp = Math.floor(Date.now() / 1000) + 1
+  function heldHost(): ResolvedServerConnection {
+    const exp = Math.floor(Date.now() / 1000) + 300
+    // Without an answer of control-api that is recent enough to deliver with.
     return {
       name: 'agent2',
       url: 'http://agent2.mcp-host:8080',
@@ -440,12 +442,12 @@ describe('V1 Host resolve: thrown and unavailable control-api answers', () => {
   it.each(THROWN_CASES)(
     'refreshV1HostConnection returns unavailable when the control-api call throws: $label',
     async ({ fetch, cause, error, detail }) => {
-      const host = nearExpiryHost()
+      const host = heldHost()
       const heldAssertion = host.headers[HOST_EDGE_ASSERTION_HEADER]
       const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(fetch)
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-      const refusal = await refreshV1HostConnection(host, USER_ID, 'agent2', TOKEN)
+      const refusal = await refreshV1HostConnection(host, USER_ID, 'agent2', TOKEN, 8_000)
 
       expect(fetchMock).toHaveBeenCalledOnce()
       expect(refusal).toEqual({ unavailable: true, cause })
@@ -482,7 +484,7 @@ describe('V1 Host resolve: thrown and unavailable control-api answers', () => {
       .mockResolvedValueOnce(mkResponse(503, JSON.stringify({ error: 'status-detail' })))
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-    const refusal = await refreshV1HostConnection(nearExpiryHost(), USER_ID, 'agent2', TOKEN)
+    const refusal = await refreshV1HostConnection(heldHost(), USER_ID, 'agent2', TOKEN, 8_000)
 
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(refusal).toEqual({ unavailable: true, cause: 'http_status', status: 503 })
@@ -523,14 +525,14 @@ describe('V1 Host resolve: thrown and unavailable control-api answers', () => {
   })
 
   it('refreshV1HostConnection logs the phase of a missing edge assertion', async () => {
-    const host = nearExpiryHost()
+    const host = heldHost()
     const heldAssertion = host.headers[HOST_EDGE_ASSERTION_HEADER]
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(connectionWithoutAssertion())
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
-    const refusal = await refreshV1HostConnection(host, USER_ID, 'agent2', TOKEN)
+    const refusal = await refreshV1HostConnection(host, USER_ID, 'agent2', TOKEN, 8_000)
 
     expect(fetchMock).toHaveBeenCalledOnce()
     expect(refusal).toEqual({ unavailable: true, cause: 'edge_assertion_missing' })

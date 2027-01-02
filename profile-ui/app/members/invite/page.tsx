@@ -221,7 +221,7 @@ export default function InviteMemberPage() {
                         )}
                       </div>
                     </div>
-                  ) : (
+                  ) : manageableTeamsError ? null : (
                     <div className="message message--plain">
                       No teams are available for your current permissions.
                     </div>
@@ -229,7 +229,7 @@ export default function InviteMemberPage() {
                 </div>
               ) : null}
 
-              {manageableTeamsError ? (
+              {manageableTeamsError && !loadingTeams ? (
                 <div className="message message--error">Failed to load teams</div>
               ) : null}
               {error ? <div className="message message--error">{error}</div> : null}

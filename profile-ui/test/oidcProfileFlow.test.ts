@@ -615,6 +615,38 @@ test('success redirects to /oidc/signed-in with the session and binding-clear co
   }
 })
 
+test('only the completion of an attempt asks for a session that can renew', async () => {
+  const contracts: Record<string, string | null> = {}
+  const restore = mockExternalApi((url, init) => {
+    const route = url.pathname.replace('/api/v1/oidc/profile-flow/', '')
+    contracts[route] = new Headers(init.headers).get('x-evenfire-session-contract')
+    if (route === 'configuration') return signInConfiguration()
+    if (route === 'attempts') {
+      return Response.json({
+        authorizationUrl: authorizationUrl(),
+        expiresAt: new Date(Date.now() + 300_000).toISOString(),
+      })
+    }
+    return memberSignInResponse(
+      { outcome: 'member_signed_in', memberAuthenticationActivated: true },
+      [upstreamSessionCookie]
+    )
+  })
+  try {
+    const started = await POST(
+      new Request('https://profile.example.test/api/oidc/start', {
+        method: 'POST',
+        headers: { origin: 'https://profile.example.test' },
+      })
+    )
+    assert.equal(started.status, 303)
+    assert.equal((await GET(callbackRequest())).status, 303)
+    assert.deepEqual(contracts, { configuration: null, attempts: null, complete: 'v2' })
+  } finally {
+    restore()
+  }
+})
+
 test('success sets the signed-in marker cookie', async () => {
   const restore = mockExternalApi(url => {
     if (url.pathname.endsWith('/configuration')) return signInConfiguration()

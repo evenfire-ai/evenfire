@@ -6,53 +6,34 @@
     "packages/workflow-runtime-core",
     "control-api",
     "external-rest-api",
-    "workflow-recipes"
+    "workflow-recipes",
+    "workspace-files-controller"
   ],
-  "localT1ExtraPackages": [
-    "gfs-controller"
-  ],
+  "localT1ExtraPackages": ["gfs-controller"],
   "consumerDependencies": {
     "control-api": [
       "packages/workflow-runtime-core",
       "rpc-proxy",
       "external-rest-api",
-      "workflow-recipes"
+      "workflow-recipes",
+      "gfs-controller",
+      "workspace-files-controller"
     ],
-    "external-rest-api": [
-      "control-api"
-    ],
-    "mcp-host": [
-      "codex-llm-proxy",
-      "grok-llm-proxy"
-    ],
-    "desktop-app": [
-      "mcp-host",
-      "control-api"
-    ],
-    "profile-ui": [
-      "packages/frontend-components"
-    ],
-    "workflow-recipes": [
-      "packages/workflow-runtime-core"
-    ],
-    "workflow-approval-request-reader": [
-      "channel-reader"
-    ],
-    "packages/workflow-sdk": [
-      "packages/workflow-runtime-core"
-    ]
+    "external-rest-api": ["control-api"],
+    "mcp-host": ["codex-llm-proxy", "grok-llm-proxy"],
+    "desktop-app": ["mcp-host", "control-api"],
+    "profile-ui": ["packages/frontend-components"],
+    "workflow-recipes": ["packages/workflow-runtime-core"],
+    "workflow-approval-request-reader": ["channel-reader"],
+    "packages/workflow-sdk": ["packages/workflow-runtime-core"]
   },
   "consumerArtifacts": {
     "control-api": [
       "packages/workflow-runtime-core/dist/index.js",
       "external-rest-api/dist/app.js"
     ],
-    "workflow-recipes": [
-      "packages/workflow-runtime-core/dist/index.js"
-    ],
-    "packages/workflow-sdk": [
-      "packages/workflow-runtime-core/dist/index.js"
-    ]
+    "workflow-recipes": ["packages/workflow-runtime-core/dist/index.js"],
+    "packages/workflow-sdk": ["packages/workflow-runtime-core/dist/index.js"]
   },
   "producers": {
     "observedDev": {
@@ -61,14 +42,8 @@
       "sourceHashes": {
         "control-api/src/db.ts": "1948ad306fe56b368f120edbc70ddbac6cb9b981d9fd218e7ded2575ed3b2beb"
       },
-      "buildPackages": [
-        "packages/workflow-runtime-core",
-        "control-api"
-      ],
-      "artifactDirectories": [
-        "packages/workflow-runtime-core/dist",
-        "control-api/dist"
-      ],
+      "buildPackages": ["packages/workflow-runtime-core", "control-api"],
+      "artifactDirectories": ["packages/workflow-runtime-core/dist", "control-api/dist"],
       "lockfiles": [
         "packages/workflow-runtime-core/package-lock.json",
         "control-api/package-lock.json"
@@ -82,14 +57,8 @@
         "control-api/src/db.ts": "1f8e1890a4e5efd42e7c6350e103fdeaa7ef897c764771f175904e0e58a826b8",
         "control-api/src/migrate.ts": "2b582252753c6455fc85d7cb4563313e3b63ecf7c7630aa6252f70f0bb286a81"
       },
-      "buildPackages": [
-        "packages/workflow-runtime-core",
-        "control-api"
-      ],
-      "artifactDirectories": [
-        "packages/workflow-runtime-core/dist",
-        "control-api/dist"
-      ],
+      "buildPackages": ["packages/workflow-runtime-core", "control-api"],
+      "artifactDirectories": ["packages/workflow-runtime-core/dist", "control-api/dist"],
       "lockfiles": [
         "packages/workflow-runtime-core/package-lock.json",
         "control-api/package-lock.json"
@@ -115,7 +84,5 @@
       }
     ]
   },
-  "t1TestRoots": [
-    "control-api"
-  ]
+  "t1TestRoots": ["control-api"]
 }

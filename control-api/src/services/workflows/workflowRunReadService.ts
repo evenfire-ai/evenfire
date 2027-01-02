@@ -1,6 +1,7 @@
 import { pool } from '../../db.js'
 import type { DbClient } from '../../db.js'
 import { getMcpHostCallerKey } from '../../utils/auth/mcpHostJwtToken.js'
+import { resolveWorkflowAccess } from '../access/workflowAccess.js'
 import type { WorkflowRunRow } from '../workflowRunService.js'
 import { listRunsByRecipe } from '../workflowRunService.js'
 import type {
@@ -15,16 +16,20 @@ import {
   isMcpHostDirectlyAuthorizedForRecipe,
 } from './workflowRecipeAccessService.js'
 
+/** What a user session sees of the runs of one recipe. */
 type UserRunScope = {
-  userId: string
   principalIds: readonly string[]
-  teamId: string | null
+  /**
+   * The teams the user reaches the recipe through. A run is matched against
+   * these and no others: belonging to its team is not enough without the grant
+   * of that same team.
+   */
+  teamIds: readonly string[]
 }
 
 type ApprovalScopedWorkflowRunRow = WorkflowRunRow & {
   approval_target_user_id?: string | null
   approval_target_team_id?: string | null
-  approval_target_team_member_user_id?: string | null
 }
 
 export type ProviderScopedWorkflowRunRow = WorkflowRunRow & {
@@ -32,38 +37,37 @@ export type ProviderScopedWorkflowRunRow = WorkflowRunRow & {
   approval_target_team_id: string | null
 }
 
-function userRunScope(caller: WorkflowRouteCaller): UserRunScope | null {
-  if (caller.kind !== 'user-session') return null
-  const ids = new Set([caller.claims.userId, getWorkflowPrincipalId(caller)])
+type UserSessionCaller = Extract<WorkflowRouteCaller, { kind: 'user-session' }>
+
+const principalIdsOf = (caller: UserSessionCaller): string[] => [
+  ...new Set([caller.claims.userId, getWorkflowPrincipalId(caller)]),
+]
+
+async function userRunScope(
+  caller: UserSessionCaller,
+  recipeNamespace: string,
+  recipeName: string
+): Promise<UserRunScope> {
+  const access = await resolveWorkflowAccess(pool, caller.claims.userId, {
+    namespace: recipeNamespace,
+    name: recipeName,
+  })
   return {
-    userId: caller.claims.userId,
-    principalIds: [...ids],
-    teamId: caller.claims.teamId?.trim() || null,
+    principalIds: principalIdsOf(caller),
+    teamIds: access.teams.map(team => team.teamId),
   }
 }
 
-async function hasLiveWorkflowTeamGrant(
-  scope: UserRunScope,
+/** The scope of the lists of runs: null for a caller that reads every run of the recipe. */
+const listScope = async (
+  caller: WorkflowRouteCaller | undefined,
   recipeNamespace: string,
-  recipeName: string,
-  db: Pick<DbClient, 'query'> = pool
-): Promise<boolean> {
-  if (!scope.teamId) return false
-  const result = await db.query(
-    `SELECT 1
-       FROM team_members tm
-       JOIN team_workflow_triggers twt
-         ON twt.team_id = tm.team_id
-        AND twt.recipe_namespace = $3
-        AND twt.recipe_name = $4
-      WHERE tm.user_id = $1
-        AND tm.team_id = $2
-        AND tm.status = 'active'
-      LIMIT 1`,
-    [scope.userId, scope.teamId, recipeNamespace, recipeName]
-  )
-  return (result.rowCount ?? 0) > 0
-}
+  recipeName: string
+): Promise<UserRunScope | null> =>
+  caller?.kind === 'user-session' ? userRunScope(caller, recipeNamespace, recipeName) : null
+
+const isTeamIn = (scope: UserRunScope, teamId: unknown): boolean =>
+  typeof teamId === 'string' && scope.teamIds.includes(teamId)
 
 function isTeamScopedRun(row: Pick<WorkflowRunRow, 'actor_type'>): boolean {
   return row.actor_type === 'scheduled' || row.actor_type === 'autonomous'
@@ -77,15 +81,11 @@ function approvalTargetMatchesUserScope(
   if (row.approval_target_user_id && scope.principalIds.includes(row.approval_target_user_id)) {
     return true
   }
-  return (
-    row.approval_target_team_id === scope.teamId &&
-    row.approval_target_team_member_user_id === scope.userId
-  )
+  return isTeamIn(scope, row.approval_target_team_id)
 }
 
 function runMatchesUserScope(row: ApprovalScopedWorkflowRunRow, scope: UserRunScope): boolean {
-  const matchesTeam =
-    Boolean(scope.teamId) && (row.team_id === scope.teamId || row.usage_team_id === scope.teamId)
+  const matchesTeam = isTeamIn(scope, row.team_id) || isTeamIn(scope, row.usage_team_id)
   if (row.actor_type === 'user') {
     if (row.actor_id && scope.principalIds.includes(row.actor_id)) return true
     return !row.actor_id && matchesTeam
@@ -99,10 +99,7 @@ function runMatchesUserScope(row: ApprovalScopedWorkflowRunRow, scope: UserRunSc
 function auditRunMatchesUserScope(row: Record<string, unknown>, scope: UserRunScope): boolean {
   const actorType = typeof row.triggerer_actor_type === 'string' ? row.triggerer_actor_type : ''
   const userId = typeof row.triggerer_user_id === 'string' ? row.triggerer_user_id : ''
-  const teamId = typeof row.triggerer_team_id === 'string' ? row.triggerer_team_id : ''
-  const usageTeamId = typeof row.usage_team_id === 'string' ? row.usage_team_id : ''
-  const matchesTeam =
-    Boolean(scope.teamId) && (teamId === scope.teamId || usageTeamId === scope.teamId)
+  const matchesTeam = isTeamIn(scope, row.triggerer_team_id) || isTeamIn(scope, row.usage_team_id)
 
   if (actorType === 'user') {
     if (userId && scope.principalIds.includes(userId)) return true
@@ -158,48 +155,27 @@ export async function canCallerReadWorkflowRunWithApprovalTarget(
     return (result.rowCount ?? 0) > 0
   }
 
-  const scope = userRunScope(caller)
-  if (!scope) return true
-  if (row.actor_type === 'user' && row.actor_id && scope.principalIds.includes(row.actor_id)) {
+  if (caller.kind !== 'user-session') return true
+  if (row.actor_type === 'user' && row.actor_id && principalIdsOf(caller).includes(row.actor_id)) {
     return true
   }
-  if (
-    runMatchesUserScope(row, scope) &&
-    (await hasLiveWorkflowTeamGrant(scope, row.recipe_namespace, row.recipe_name))
-  ) {
-    return true
-  }
+  const scope = await userRunScope(caller, row.recipe_namespace, row.recipe_name)
+  if (runMatchesUserScope(row, scope)) return true
   if (!row.approval_request_id) return false
 
+  // Unlike the lists, a single run is read through its approval whatever its
+  // actor: the approver of another user's run may open its artifacts, although
+  // their lists do not show it.
   const result = await pool.query(
     `SELECT 1
        FROM workflow_approval_requests war
-       LEFT JOIN team_members tm
-         ON tm.team_id = war.target_team_id
-        AND tm.user_id::text = $4
-        AND tm.status = 'active'
-       LEFT JOIN team_workflow_triggers twt
-         ON twt.team_id = tm.team_id
-        AND twt.recipe_namespace = $5
-        AND twt.recipe_name = $6
       WHERE war.id = $1
         AND (
           war.target_user_id::text = ANY($2::text[])
-          OR (
-            war.target_team_id::text = $3
-            AND tm.user_id IS NOT NULL
-            AND twt.team_id IS NOT NULL
-          )
+          OR war.target_team_id::text = ANY($3::text[])
         )
       LIMIT 1`,
-    [
-      row.approval_request_id,
-      scope.principalIds,
-      scope.teamId,
-      scope.userId,
-      row.recipe_namespace,
-      row.recipe_name,
-    ]
+    [row.approval_request_id, scope.principalIds, scope.teamIds]
   )
   return (result.rowCount ?? 0) > 0
 }
@@ -344,7 +320,16 @@ export async function listAuditRunsByRecipe(
   limit: number,
   caller?: WorkflowRouteCaller
 ): Promise<CanonicalRunDto[]> {
-  const scope = caller ? userRunScope(caller) : null
+  const scope = await listScope(caller, recipeNamespace, recipeName)
+  return listAuditRunsInScope(recipeNamespace, recipeName, limit, scope)
+}
+
+async function listAuditRunsInScope(
+  recipeNamespace: string,
+  recipeName: string,
+  limit: number,
+  scope: UserRunScope | null
+): Promise<CanonicalRunDto[]> {
   const auditResult = await pool.query(
     `SELECT run_id, triggerer_user_id, triggerer_admin_user_id, triggerer_team_id,
             usage_team_id,
@@ -355,36 +340,18 @@ export async function listAuditRunsByRecipe(
        ${
          scope
            ? `AND (
-              (triggerer_actor_type = 'user' AND (
-                triggerer_user_id::text = ANY($4::text[]) OR
-                ((triggerer_user_id::text = ANY($4::text[]) OR triggerer_user_id IS NULL) AND
-                 (triggerer_team_id::text = $5 OR usage_team_id = $5) AND
-                 EXISTS (
-                   SELECT 1 FROM team_members tm
-                   JOIN team_workflow_triggers twt ON twt.team_id = tm.team_id
-                    AND twt.recipe_namespace = $1 AND twt.recipe_name = $2
-                  WHERE tm.user_id::text = $6 AND tm.team_id::text = $5
-                    AND tm.status = 'active'
-                 ))
-              ))
+              (triggerer_actor_type = 'user' AND triggerer_user_id::text = ANY($4::text[]))
               OR
-              (triggerer_actor_type IN ('scheduled', 'autonomous') AND (
-                (triggerer_team_id::text = $5 OR usage_team_id = $5) AND
-                EXISTS (
-                  SELECT 1 FROM team_members tm
-                  JOIN team_workflow_triggers twt ON twt.team_id = tm.team_id
-                   AND twt.recipe_namespace = $1 AND twt.recipe_name = $2
-                 WHERE tm.user_id::text = $6 AND tm.team_id::text = $5
-                   AND tm.status = 'active'
-                )
-              ))
+              ((triggerer_actor_type IN ('scheduled', 'autonomous')
+                OR (triggerer_actor_type = 'user' AND triggerer_user_id IS NULL))
+               AND (triggerer_team_id::text = ANY($5::text[]) OR usage_team_id = ANY($5::text[])))
             )`
            : ''
        }
      ORDER BY triggered_at DESC
      LIMIT $3`,
     scope
-      ? [recipeNamespace, recipeName, limit, scope.principalIds, scope.teamId, scope.userId]
+      ? [recipeNamespace, recipeName, limit, scope.principalIds, scope.teamIds]
       : [recipeNamespace, recipeName, limit]
   )
 
@@ -404,7 +371,7 @@ export async function getLatestRun(
   recipeName: string,
   caller?: WorkflowRouteCaller
 ): Promise<CanonicalRunDto | null> {
-  const scope = caller ? userRunScope(caller) : null
+  const scope = await listScope(caller, recipeNamespace, recipeName)
   const liveRows = scope
     ? await listRunsByRecipeForUserScope(recipeNamespace, recipeName, 1, scope)
     : await listRunsByRecipe(recipeNamespace, recipeName, 1)
@@ -412,7 +379,7 @@ export async function getLatestRun(
     .filter(row => !scope || runMatchesUserScope(row, scope))
     .map(mapDbRun)
     .sort(sortRunsNewestFirst)
-  const auditRun = (await listAuditRunsByRecipe(recipeNamespace, recipeName, 1, caller))[0] ?? null
+  const auditRun = (await listAuditRunsInScope(recipeNamespace, recipeName, 1, scope))[0] ?? null
   return (
     [liveRuns[0] ?? null, auditRun]
       .filter((run): run is CanonicalRunDto => Boolean(run))
@@ -426,15 +393,15 @@ export async function listCanonicalRuns(
   limit: number,
   caller?: WorkflowRouteCaller
 ): Promise<CanonicalRunDto[]> {
-  const scope = caller ? userRunScope(caller) : null
+  const scope = await listScope(caller, recipeNamespace, recipeName)
   const liveRows = scope
     ? await listRunsByRecipeForUserScope(recipeNamespace, recipeName, limit, scope)
     : await listRunsByRecipe(recipeNamespace, recipeName, limit)
   const liveRuns = liveRows.filter(row => !scope || runMatchesUserScope(row, scope)).map(mapDbRun)
   const liveRunIds = new Set(liveRuns.map(run => run.id))
-  const auditRuns = (
-    await listAuditRunsByRecipe(recipeNamespace, recipeName, limit, caller)
-  ).filter(run => !liveRunIds.has(run.id))
+  const auditRuns = (await listAuditRunsInScope(recipeNamespace, recipeName, limit, scope)).filter(
+    run => !liveRunIds.has(run.id)
+  )
   return [...liveRuns, ...auditRuns].sort(sortRunsNewestFirst).slice(0, limit)
 }
 
@@ -443,14 +410,14 @@ export async function getWorkflowHealth(
   recipeName: string,
   caller?: WorkflowRouteCaller
 ) {
-  const scope = caller ? userRunScope(caller) : null
+  const scope = await listScope(caller, recipeNamespace, recipeName)
   const liveRows = scope
     ? await listRunsByRecipeForUserScope(recipeNamespace, recipeName, 50, scope)
     : await listRunsByRecipe(recipeNamespace, recipeName, 50)
   const liveRuns = liveRows.map(mapDbRun).sort(sortRunsNewestFirst)
   const liveRunIds = new Set(liveRuns.map(run => run.id))
   const latestAuditRun =
-    (await listAuditRunsByRecipe(recipeNamespace, recipeName, 1, caller)).find(
+    (await listAuditRunsInScope(recipeNamespace, recipeName, 1, scope)).find(
       run => !liveRunIds.has(run.id)
     ) ?? null
   const activeRuns = liveRows.filter(
@@ -542,46 +509,24 @@ async function listRunsByRecipeForUserScope(
   const result = await pool.query(
     `SELECT wr.*,
             war.target_user_id::text AS approval_target_user_id,
-            war.target_team_id::text AS approval_target_team_id,
-            tm.user_id::text AS approval_target_team_member_user_id
+            war.target_team_id::text AS approval_target_team_id
        FROM workflow_runs wr
        LEFT JOIN workflow_approval_requests war
          ON war.id = wr.approval_request_id
-      LEFT JOIN team_members tm
-         ON tm.team_id = war.target_team_id
-        AND tm.user_id::text = $6
-        AND tm.status = 'active'
-       LEFT JOIN team_members scope_tm
-         ON scope_tm.team_id::text = $5
-        AND scope_tm.user_id::text = $6
-        AND scope_tm.status = 'active'
-       LEFT JOIN team_workflow_triggers scope_twt
-         ON scope_twt.team_id = scope_tm.team_id
-        AND scope_twt.recipe_namespace = $1
-        AND scope_twt.recipe_name = $2
       WHERE wr.recipe_namespace = $1 AND wr.recipe_name = $2
        AND (
-         (wr.actor_type = 'user' AND (
-           wr.actor_id::text = ANY($4::text[]) OR
-           ((wr.actor_id::text = ANY($4::text[]) OR wr.actor_id IS NULL)
-            AND (wr.team_id::text = $5 OR wr.usage_team_id = $5)
-            AND scope_twt.team_id IS NOT NULL)
-         ))
-         OR (wr.actor_type IN ('scheduled', 'autonomous') AND (
-           (wr.team_id::text = $5 AND scope_twt.team_id IS NOT NULL) OR
-           (wr.usage_team_id = $5 AND scope_twt.team_id IS NOT NULL) OR
-           war.target_user_id::text = ANY($4::text[]) OR
-           (
-             war.target_team_id::text = $5
-             AND tm.user_id IS NOT NULL
-             AND scope_twt.team_id IS NOT NULL
-           )
-         ))
+         (wr.actor_type = 'user' AND wr.actor_id::text = ANY($4::text[]))
+         OR ((wr.actor_type IN ('scheduled', 'autonomous')
+              OR (wr.actor_type = 'user' AND wr.actor_id IS NULL))
+             AND (wr.team_id::text = ANY($5::text[]) OR wr.usage_team_id = ANY($5::text[])))
+         OR (wr.actor_type IN ('scheduled', 'autonomous')
+             AND (war.target_user_id::text = ANY($4::text[])
+                  OR war.target_team_id::text = ANY($5::text[])))
        )
      ORDER BY wr.created_at DESC,
               wr.started_at DESC NULLS LAST
      LIMIT $3`,
-    [recipeNamespace, recipeName, limit, scope.principalIds, scope.teamId, scope.userId]
+    [recipeNamespace, recipeName, limit, scope.principalIds, scope.teamIds]
   )
   return (result.rows as ApprovalScopedWorkflowRunRow[]).filter(row =>
     runMatchesUserScope(row, scope)

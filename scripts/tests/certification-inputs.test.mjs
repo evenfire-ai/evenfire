@@ -175,12 +175,15 @@ test('preflights check sibling packages imported by PostgreSQL and pre-gate test
   contract.consumerDependencies[reader] = actual.consumerDependencies[reader]
   write(join(f.root, path), JSON.stringify(contract))
   write(join(f.root, contract.preGateScript), `run_if_changed ${reader} "npm test"\n`)
-  for (const pkg of ['rpc-proxy', 'workflow-recipes', reader, 'channel-reader']) {
+  for (const pkg of ['rpc-proxy', 'workflow-recipes', 'workspace-files-controller', reader, 'channel-reader']) {
     write(join(f.root, pkg, 'package.json'), JSON.stringify({ name: pkg }))
   }
   const checks = [
     ['workflow-recipes', 't1'],
     ['workflow-recipes', 'matrix', '--service', 'control-api'],
+    ['workspace-files-controller', 't1'],
+    ['workspace-files-controller', 'matrix', '--service', 'control-api'],
+    ['gfs-controller', 'matrix', '--service', 'control-api'],
     ['channel-reader', 't2', '--base', f.base, '--head', f.head],
     ['channel-reader', 'matrix', '--service', reader],
   ]

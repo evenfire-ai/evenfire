@@ -426,7 +426,7 @@ test('listWorkflowApprovalMediumsAndIdentities exposes the accounts and identiti
     assert.deepEqual(result, { accounts: [account], identities: [linkedIdentity] })
     assert.equal(requests.length, 1)
     assert.equal(requests[0]!.url, `${EXTERNAL_REST_API_BASE_URL}/api/v1/workflow-approval-mediums`)
-    assert.equal(requests[0]!.init?.method, undefined)
+    assert.equal(requests[0]!.init?.method, 'GET')
   } finally {
     globalThis.fetch = previousFetch
   }

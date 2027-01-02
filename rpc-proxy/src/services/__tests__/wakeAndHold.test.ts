@@ -969,6 +969,56 @@ describe('post-resolution re-forward hardening (respondWithWakeAndHold)', () => 
     })
   })
 
+  it('stops asking for an access check that fails once the process drains', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    const attempt = vi.fn()
+    const refresh = vi.fn().mockResolvedValue({ unavailable: true, cause: 'request_failed' })
+    const pending = respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, attempt, { retryUntilDeadline: true }),
+      refreshV1Host: { refresh, respondRefused: vi.fn() },
+    })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(refresh).toHaveBeenCalledTimes(2)
+
+    coordinator.drain('shutdown')
+    await vi.advanceTimersByTimeAsync(2_000)
+    await pending
+
+    expect(refresh).toHaveBeenCalledTimes(2)
+    expect(attempt).not.toHaveBeenCalled()
+    expect(res.statusCode).toBe(503)
+    expect(res.body).toMatchObject({ code: 'host_waking' })
+  })
+
+  it('answers at once when the process drains during an access check that fails', async () => {
+    const { coordinator, requestWake } = makeCoordinator()
+    requestWake.mockResolvedValue({ kind: 'active', wakeGeneration: null })
+    const res = makeRes()
+    let failCheck!: () => void
+    const refresh = vi.fn().mockReturnValue(
+      new Promise(done => {
+        failCheck = () => done({ unavailable: true, cause: 'timeout' })
+      })
+    )
+    const pending = respondWithWakeAndHold({
+      ...respondOptions(coordinator, res, vi.fn()),
+      refreshV1Host: { refresh, respondRefused: vi.fn() },
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(refresh).toHaveBeenCalledOnce()
+
+    coordinator.drain('shutdown')
+    failCheck()
+    // No pause first: with a check of 8 s it would use up the 10 s of the shutdown.
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(res.statusCode).toBe(503)
+    expect(res.body).toMatchObject({ code: 'host_waking' })
+    await pending
+  })
+
   it('(d) two concurrent holds for different hosts do not cross-cancel each other', async () => {
     const { coordinator, requestWake, probeReady } = makeCoordinator()
     requestWake.mockResolvedValue({ kind: 'wake-requested', wakeGeneration: 1 })

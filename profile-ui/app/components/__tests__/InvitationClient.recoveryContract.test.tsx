@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { PROFILE_ROUTES } from '@constants/routes'
 import { ProfileApiError } from '@lib/api'
+import { NoAnswerError, RequestNotCompletedError } from '@lib/sessionErrors'
 import type { InvitationPreview } from '@/app/types/api'
 import { InvitationClient } from '../../invitations/[token]/InvitationClient'
 
@@ -84,7 +85,10 @@ beforeEach(() => {
   mocks.setupInvitationPasswordWithToken.mockReset().mockResolvedValue(updatedResponse)
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 describe('R6 recovery outcome and guided reauthentication', () => {
   it('moves a committed reset to the password-updated screen', async () => {
@@ -104,6 +108,7 @@ describe('R6 recovery outcome and guided reauthentication', () => {
   })
 
   it.each([
+    ['no answer in time', new NoAnswerError()],
     ['transport TypeError', new TypeError('socket closed after dispatch')],
     ['response SyntaxError', new SyntaxError('upstream response was not JSON')],
     [
@@ -125,6 +130,8 @@ describe('R6 recovery outcome and guided reauthentication', () => {
     ).toBeInTheDocument()
     expect(screen.queryByLabelText('Password')).toBeNull()
     expect(screen.getByRole('link', { name: 'Try signing in' })).toBeInTheDocument()
+    expect(screen.getByText('Sign in to continue with your account.')).toBeInTheDocument()
+    expect(screen.queryByText('Set a new password for your Evenfire account.')).toBeNull()
     expect(mocks.setupInvitationPasswordWithToken).toHaveBeenCalledOnce()
   })
 
@@ -152,7 +159,27 @@ describe('R6 recovery outcome and guided reauthentication', () => {
     expect(mocks.setupInvitationPasswordWithToken).toHaveBeenCalledTimes(2)
   })
 
+  it('says that a reset that waited too long was not sent, and offers it again', async () => {
+    const message = 'Your request waited too long and was not sent. Try again.'
+    mocks.setupInvitationPasswordWithToken.mockRejectedValueOnce(
+      new RequestNotCompletedError(message)
+    )
+    renderReset()
+    fillPassword()
+    submitReset()
+    expect(await screen.findByText(message)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reset password' })).toBeEnabled()
+  })
+
   it('keeps the logout fence on the recovery preview and clears it after the reset is accepted', async () => {
+    const actual = await vi.importActual<typeof import('@lib/api')>('@lib/api')
+    mocks.setupInvitationPasswordWithToken.mockImplementation(
+      actual.setupInvitationPasswordWithToken
+    )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify(updatedResponse), { status: 200 }))
+    )
     window.localStorage.setItem(LOGOUT_FENCE_KEY, 'true')
     expect(window.localStorage.getItem(LOGOUT_FENCE_KEY)).toBe('true')
 

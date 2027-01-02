@@ -9,7 +9,6 @@ import { rootLogger } from '../src/observability/logger.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
 import { HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS } from '../src/routes/admin/hostSpecValidation.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
-import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { createControlAdminInvitation } from '../src/services/adminAuthService.js'
 import { type MemberTransaction, signInOidcMember } from '../src/services/auth/oidcMemberSignIn.js'
 import {
@@ -80,22 +79,6 @@ vi.mock('../src/services/invitationFlowRegistrationService.js', async importOrig
   validateInvitationFlowToken: async (token: string, email: string) => ({
     email,
     invitationUuid: token,
-  }),
-}))
-
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => ({
-  ...(await importOriginal<typeof import('../src/services/access/userAccessRuntimePolicy.js')>()),
-  resolveEffectiveUserAccessPolicy: async (): Promise<EffectiveUserAccessPolicy> => ({
-    policyVersion: '1',
-    policyRevision: 'new-user-channel-grants-test',
-    acceptV1: false,
-    issueV1: false,
-    acceptV2: true,
-    issueV2: true,
-    renewV2: true,
-    switchCompatibility: false,
-    minimumClientVersion: null,
-    enforceMinimumClient: false,
   }),
 }))
 
@@ -986,7 +969,7 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
     expect(await agentsOf((await userIdOf(email))!)).toEqual([])
   })
 
-  it('an accepted invitation whose user was deleted creates the user again, without agents', async () => {
+  it('an accepted invitation whose user was deleted creates no user, and reads no channel', async () => {
     const invitation = await invite(email)
     const token = String(invitation.token)
     const first = await acceptByLink(oneOpenChannel(), email, token)
@@ -996,11 +979,10 @@ describeRealPostgres('agents of open channels for new users on real PostgreSQL',
 
     const response = await acceptByLink(gateway, email, token)
 
-    expect(response.body).toMatchObject({ accepted: true, replay: true })
-    const userId = (await userIdOf(email))!
-    expect(userId).not.toBe(first.body.userId)
+    expect(response.status).toBe(400)
+    expect(response.body).toEqual({ error: 'not_pending' })
+    expect(await userIdOf(email)).toBeUndefined()
     expect(gateway.listResource).not.toHaveBeenCalled()
-    expect(await agentsOf(userId)).toEqual([])
   })
 
   describe('OIDC sign-in where the configuration creates the accounts of guests', () => {

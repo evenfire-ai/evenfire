@@ -10,6 +10,7 @@ import {
   ResourceListResponse,
   ResourcePreconditions,
 } from '../types.js'
+import { mergeAnnotationsForReplace } from './annotationMerge.js'
 import { buildHostApprovalChange, logHostApprovalChange } from './hostApprovalAudit.js'
 import { ApprovalRequiresVersionError, approvalBlocksEqual } from './hostApprovalRules.js'
 import {
@@ -73,6 +74,11 @@ export type ResourceListPage = Readonly<{
   resourceVersion: string
 }>
 
+export type ResourceListOptions = Readonly<{
+  /** In the syntax of Kubernetes; the apiserver applies it. */
+  labelSelector?: string
+}>
+
 type BoundedKubernetesRequest = Readonly<{
   signal: AbortSignal
   timeoutSeconds: number
@@ -122,8 +128,8 @@ type ResourceMutation = {
   spec: Record<string, unknown>
 } | null
 
-/** Annotation keys under this prefix are platform-owned write-only projections. */
-const PLATFORM_ANNOTATION_PREFIX = 'clerum.io/'
+// Re-exported so existing importers keep resolving it from the resource service.
+export { mergeAnnotationsForReplace }
 
 function isHostResource(plural: ClerumResourceType): boolean {
   return plural === 'hosts'
@@ -239,35 +245,8 @@ function strictRejection(name: string, err: unknown): HostSchemaFieldsRejectedEr
   return new HostSchemaFieldsRejectedError(paths, err)
 }
 
-/**
- * Merge annotations for a full-replace write (updateResource/mutateResource).
- *
- * - `incoming === undefined` — the caller did not touch annotations: the
- *   server's current map survives verbatim (legacy behavior).
- * - `incoming` provided — caller-owned keys keep replace semantics (the
- *   incoming map wins per key, omission clears), but platform-owned
- *   `clerum.io/*` keys present on the server are re-added unless the caller
- *   EXPLICITLY sets that exact key. Platform annotations are write-only
- *   projections owned by control-api/HCC (e.g. `clerum.io/wake-requested`,
- *   see hostWakeService.ts) — an admin PUT that happens to carry an
- *   annotations map must never erase them (AP-6 companion fix).
- */
-export function mergeAnnotationsForReplace(
-  current: Record<string, string> | undefined,
-  incoming: Record<string, string> | undefined
-): Record<string, string> | undefined {
-  if (incoming === undefined) return current
-  const merged: Record<string, string> = { ...incoming }
-  for (const [key, value] of Object.entries(current ?? {})) {
-    if (key.startsWith(PLATFORM_ANNOTATION_PREFIX) && !(key in incoming)) {
-      merged[key] = value
-    }
-  }
-  return merged
-}
-
 /** Preserve the kubeconfig client's server, auth and TLS middleware per call. */
-function cancellationOptions(signal?: AbortSignal): k8s.ConfigurationOptions | undefined {
+export function cancellationOptions(signal?: AbortSignal): k8s.ConfigurationOptions | undefined {
   signal?.throwIfAborted()
   if (!signal) return undefined
   const cancellation = k8s.createConfiguration({
@@ -328,7 +307,8 @@ export class ResourceService {
   async listResource(
     plural: ClerumResourceType,
     namespace?: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    { labelSelector }: ResourceListOptions = {}
   ): Promise<unknown[]> {
     signal?.throwIfAborted()
     if (namespace === '*') {
@@ -341,6 +321,7 @@ export class ResourceService {
               version: CLERUM_VERSION,
               namespace: nsName,
               plural,
+              ...(labelSelector ? { labelSelector } : {}),
             },
             cancellationOptions(signal)
           )) as unknown as ResourceListResponse
@@ -361,6 +342,7 @@ export class ResourceService {
         version: CLERUM_VERSION,
         namespace: resolvedNamespace,
         plural,
+        ...(labelSelector ? { labelSelector } : {}),
       },
       cancellationOptions(signal)
     )) as unknown as ResourceListResponse

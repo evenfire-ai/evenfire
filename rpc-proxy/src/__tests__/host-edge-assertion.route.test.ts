@@ -5,6 +5,7 @@ import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { resolve as resolvePath } from 'node:path'
 import request from 'supertest'
 import {
   HOST_EDGE_ASSERTION_AUDIENCE,
@@ -13,6 +14,7 @@ import {
   HOST_EDGE_ASSERTION_JWT_TYPE,
   HOST_EDGE_RPC_PROXY_ROUTE_SCOPES,
   type HostEdgeRpcProxyRoute,
+  validateHostEdgeAssertionClaims,
 } from '@clerum/action-context-contracts'
 import {
   type GateAnswer,
@@ -20,7 +22,7 @@ import {
   gateAnswer,
   responseFromGateAnswer,
 } from '../../test/support/internalServiceGateAnswers.js'
-import { producerBudgetMs } from '../../test/support/producerChild.js'
+import { producerBudgetMs, runProducerChild } from '../../test/support/producerChild.js'
 import { config } from '../config.js'
 import { apiErrorHandler } from '../errorHandler.js'
 import { createRpcRouter } from '../routes/rpc.js'
@@ -42,10 +44,9 @@ import { refreshV1HostConnection } from '../services/mcpProxyService.js'
 const authTokenMock = vi.hoisted(() => ({ verifyRpcToken: vi.fn() }))
 vi.mock('../authToken.js', () => authTokenMock)
 
-const USER_ID = 'user-uuid-123'
+const USER_ID = '00000000-0000-4000-8000-000000000123'
 // The assertion the default control-api answer carries, signed per test with
-// `exp` far from now (see `signEdgeAssertion`), so a wake-and-hold retry reuses
-// it without a re-resolve.
+// `exp` far from now (see `signEdgeAssertion`).
 let edgeAssertion: string
 
 function claimsWithScopes(scopes: string[]) {
@@ -85,6 +86,7 @@ const OLD_SHAPE_CONNECTION = {
 
 type HostCall = { method: string; path: string; headers: Record<string, string> }
 const originalFetch = globalThis.fetch
+let dateNow: { mockRestore: () => void }
 let controlApiBody: Record<string, unknown>
 let controlApiHostAccessStatus: number
 let controlApiCalls: string[]
@@ -94,6 +96,12 @@ let controlApiHostAccessAnswer: ((index: number) => Response) | null
 let hostCalls: HostCall[]
 // Answers the Host request with the given index (0 = first Host call).
 let hostAnswer: (index: number, path: string) => Response
+// How far `Date.now()` runs ahead of the real clock.
+let clockAheadMs = 0
+// How long the wake takes on that clock. A wait of more than 5 s makes the
+// first resolve too old to deliver with, so the retry re-resolves.
+let wakeTakesMs = 0
+const OLD_RESOLVE_WAIT_MS = 6_000
 
 // Setup, not behaviour under test: control-api's internal service gate fixture
 // runs once in a `tsx` child, bounded by PRODUCER_CHILD_TIMEOUT_MS. Its answers
@@ -125,6 +133,10 @@ function jsonResponse(status: number, body: unknown): Response {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  clockAheadMs = 0
+  wakeTakesMs = 0
+  const realNow = Date.now.bind(Date)
+  dateNow = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + clockAheadMs)
   edgeAssertion = signEdgeAssertion(Math.floor(Date.now() / 1000) + 300, [])
   controlApiBody = { ...OLD_SHAPE_CONNECTION, edgeAssertion }
   controlApiHostAccessStatus = 200
@@ -136,7 +148,10 @@ beforeEach(() => {
     const url = String(input)
     if (url.startsWith(config.controlApiBaseUrl.replace(/\/+$/, ''))) {
       controlApiCalls.push(url)
-      if (url.endsWith('/wake')) return jsonResponse(200, { status: 'active' })
+      if (url.endsWith('/wake')) {
+        clockAheadMs += wakeTakesMs
+        return jsonResponse(200, { status: 'active' })
+      }
       if (controlApiHostAccessAnswer) {
         return controlApiHostAccessAnswer(hostAccessCalls().length - 1)
       }
@@ -160,6 +175,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  dateNow.mockRestore()
   globalThis.fetch = originalFetch
 })
 
@@ -444,7 +460,7 @@ describe('V1 Host requests carry the control-api edge assertion', () => {
     }
   )
 
-  it('sends the assertion together with the clear edge headers an older Host still reads', async () => {
+  it('sends the assertion together with the clear edge headers, and no team', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes(['host:status:read']))
 
     await send(ROUTE_SCOPE_ROWS[0]!)
@@ -454,9 +470,10 @@ describe('V1 Host requests carry the control-api edge assertion', () => {
       [HOST_EDGE_ASSERTION_HEADER]: edgeAssertion,
       'x-clerum-edge-caller': 'rpc-proxy',
       'x-clerum-edge-user-id': USER_ID,
-      'x-clerum-edge-team-id': 'team-1',
+      'x-clerum-edge-access-scope': 'user',
       'x-clerum-edge-host-ref': 'chatllm',
     })
+    expect(hostCalls[0]!.headers['x-clerum-edge-team-id']).toBeUndefined()
     expect(hostCalls[0]!.headers['x-service-token']).toBeUndefined()
     expect(hostCalls[0]!.headers['authorization']).toBeUndefined()
   })
@@ -517,6 +534,10 @@ describe('route scopes: each rpc-proxy route reaches its Host route only with it
   })
 })
 
+// control-api's own answer to an RPC token that does not verify.
+const callerTokenRefused = () =>
+  responseFromGateAnswer(gateAnswer(gateAnswers, 'caller_token_unverifiable', 'GET'))
+const CALLER_REFUSED_BODY = { error: 'Unauthorized', code: 'invalid_token' }
 const HOST_401 = () => jsonResponse(401, { error: 'Invalid runtime edge assertion' })
 
 function hostDownThen(next: () => Response) {
@@ -595,7 +616,7 @@ describe('authentication failures reach the client as 401', () => {
     '$label: a control-api 401 on the Host resolve answers 401, not 500',
     async row => {
       authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope]))
-      controlApiHostAccessStatus = 401
+      controlApiHostAccessAnswer = callerTokenRefused
 
       const res = await send(row)
 
@@ -604,13 +625,13 @@ describe('authentication failures reach the client as 401', () => {
       expect(controlApiCalls).toHaveLength(1)
       expect(hostCalls).toEqual([])
       expect(res.status).toBe(401)
-      expect(res.body).toEqual({ error: 'Unauthorized' })
+      expect(res.body).toEqual(CALLER_REFUSED_BODY)
     }
   )
 
   it('wake: a control-api 401 on the Host resolve answers 401, not 500', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes(['host:wake:write']))
-    controlApiHostAccessStatus = 401
+    controlApiHostAccessAnswer = callerTokenRefused
 
     const res = await request(makeApp())
       .post('/rpc/hosts/chatllm/wake')
@@ -619,7 +640,7 @@ describe('authentication failures reach the client as 401', () => {
     expect(controlApiCalls).toHaveLength(1)
     expect(controlApiCalls[0]).toContain('/mcp-hosts/chatllm')
     expect(res.status).toBe(401)
-    expect(res.body).toEqual({ error: 'Unauthorized' })
+    expect(res.body).toEqual(CALLER_REFUSED_BODY)
   })
 
   it.each(NEXT_ERROR_ROWS)('$label: a Host 500 answers 500 without the Host body', async row => {
@@ -659,8 +680,8 @@ describe('authentication failures reach the client as 401', () => {
 // scope with a mocked resolver.
 // REFRESH_ROWS: a single-attempt route (re-issued at most once after the wake)
 // and a route that retries until the hold deadline. They run the cases of the
-// shared re-resolve and wake-and-hold code: the other denials, the 401, the
-// Host URL move and the unavailable answers.
+// shared re-resolve and wake-and-hold code: the other denials, the 401 and the
+// Host URL move.
 const SINGLE_ATTEMPT_ROW = ROUTE_SCOPE_ROWS.find(row => row.label === 'approve')!
 const RETRY_UNTIL_DEADLINE_ROW = ROUTE_SCOPE_ROWS.find(row => row.label === 'task result')!
 const REFRESH_ROWS = [SINGLE_ATTEMPT_ROW, RETRY_UNTIL_DEADLINE_ROW]
@@ -692,22 +713,19 @@ function firstResolveThen(reresolve: (index: number) => Response) {
   return (index: number) => (index === 0 ? jsonResponse(200, controlApiBody) : reresolve(index))
 }
 
-// An `exp` inside the re-resolve margin (`upstreamTimeoutMs` plus 2 s), built
-// from the same config the code reads.
+// An `exp` too close for a stream to poll the Host again (`upstreamTimeoutMs`
+// plus 2 s), built from the same config the code reads.
 function nearExpSeconds(): number {
   return Math.floor(Date.now() / 1000) + Math.floor(config.upstreamTimeoutMs / 1000)
 }
 
-describe('a V1 wake-and-hold retry re-resolves the Host connection near the assertion exp', () => {
+describe('a V1 wake-and-hold retry re-resolves the Host connection when the last answer is old', () => {
   const originalWakeMaxHoldMs = config.wakeMaxHoldMs
 
   beforeEach(() => {
     // Bounds a retry-until-deadline route that keeps failing.
-    config.wakeMaxHoldMs = 3_000
-    // The first resolve's assertion is within the margin of its exp, so the
-    // retry re-resolves it.
-    edgeAssertion = signEdgeAssertion(nearExpSeconds(), [])
-    controlApiBody = { ...OLD_SHAPE_CONNECTION, edgeAssertion }
+    config.wakeMaxHoldMs = OLD_RESOLVE_WAIT_MS + 3_000
+    wakeTakesMs = OLD_RESOLVE_WAIT_MS
   })
 
   afterEach(() => {
@@ -716,11 +734,9 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
 
   it.each(V1_WAKE_ROWS)('$label: the retry carries the re-resolved assertion', async row => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-    controlApiHostAccessAnswer = firstResolveThen(index =>
-      jsonResponse(200, {
-        ...OLD_SHAPE_CONNECTION,
-        edgeAssertion: `edge-assertion-refreshed-${index}`,
-      })
+    const refreshed = signEdgeAssertion(Math.floor(Date.now() / 1000) + 300, [])
+    controlApiHostAccessAnswer = firstResolveThen(() =>
+      jsonResponse(200, { ...OLD_SHAPE_CONNECTION, edgeAssertion: refreshed })
     )
     hostAnswer = hostDownThen(() => jsonResponse(200, {}))
 
@@ -734,42 +750,13 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
     expect(hostCalls).toHaveLength(2)
     expect(hostCalls[0]!.headers[HOST_EDGE_ASSERTION_HEADER]).toBe(edgeAssertion)
     expect(hostCalls[1]!.path).toBe(row.hostPath)
-    expect(hostCalls[1]!.headers[HOST_EDGE_ASSERTION_HEADER]).toBe('edge-assertion-refreshed-1')
+    expect(hostCalls[1]!.headers[HOST_EDGE_ASSERTION_HEADER]).toBe(refreshed)
   })
 
-  it('task result: each retry re-resolves while the held assertion is within the margin of exp', async () => {
+  it('task result: retries make no control-api call while the last answer is recent', async () => {
     const row = RETRY_UNTIL_DEADLINE_ROW
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-    // Re-resolved assertions are near their exp too, so every retry re-resolves.
-    const refreshed = [1, 2].map(() => signEdgeAssertion(nearExpSeconds(), []))
-    controlApiHostAccessAnswer = firstResolveThen(index =>
-      jsonResponse(200, {
-        ...OLD_SHAPE_CONNECTION,
-        edgeAssertion: refreshed[index - 1],
-      })
-    )
-    hostAnswer = index => {
-      if (index < 2) throw new TypeError('fetch failed')
-      return jsonResponse(200, {})
-    }
-
-    const res = await send(row)
-
-    expect(res.status).toBe(200)
-    // One first resolve plus one re-resolve per retry attempt (two attempts).
-    expect(hostAccessCalls()).toHaveLength(3)
-    expect(hostCalls.map(call => call.headers[HOST_EDGE_ASSERTION_HEADER])).toEqual([
-      edgeAssertion,
-      refreshed[0],
-      refreshed[1],
-    ])
-  })
-
-  it('task result: retries make no control-api call while the held assertion is far from exp', async () => {
-    const row = RETRY_UNTIL_DEADLINE_ROW
-    authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-    edgeAssertion = signEdgeAssertion(Math.floor(Date.now() / 1000) + 300, [])
-    controlApiBody = { ...OLD_SHAPE_CONNECTION, edgeAssertion }
+    wakeTakesMs = 0
     hostAnswer = index => {
       if (index < 2) throw new TypeError('fetch failed')
       return jsonResponse(200, {})
@@ -791,30 +778,11 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
     expect(hostAccessCalls()).toHaveLength(1)
   })
 
-  // Hardening: control-api's `utils/auth/hostEdgeAssertion.ts` always signs `exp`.
-  it('approve: a held assertion with no readable exp answers 502 and makes no second control-api call', async () => {
-    const row = SINGLE_ATTEMPT_ROW
-    authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-    edgeAssertion = 'edge-assertion-without-exp-fixture'
-    controlApiBody = { ...OLD_SHAPE_CONNECTION, edgeAssertion }
-    hostAnswer = hostDownThen(() => jsonResponse(200, {}))
-
-    const res = await send(row)
-
-    // Witness: the first attempt reached the Host as Host down and the wake ran,
-    // so the retry's refresh read the held assertion.
-    expect(controlApiCalls.filter(url => url.endsWith('/wake'))).toHaveLength(1)
-    expect(hostCalls).toHaveLength(1)
-    expect(hostCalls[0]!.headers[HOST_EDGE_ASSERTION_HEADER]).toBe(edgeAssertion)
-    expect(hostAccessCalls()).toHaveLength(1)
-    expect(res.status).toBe(502)
-  })
-
   it.each(REFRESH_ROWS)(
     '$label: a control-api 401 on the re-resolve (expired RPC token) answers 401',
     async row => {
       authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-      controlApiHostAccessAnswer = firstResolveThen(() => jsonResponse(401, { error: 'expired' }))
+      controlApiHostAccessAnswer = firstResolveThen(callerTokenRefused)
       hostAnswer = hostDownThen(() => jsonResponse(200, {}))
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
 
@@ -824,7 +792,7 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
       expect(hostCalls).toHaveLength(1)
       expect(hostAccessCalls()).toHaveLength(2)
       expect(res.status).toBe(401)
-      expect(res.body).toEqual({ error: 'Unauthorized' })
+      expect(res.body).toEqual(CALLER_REFUSED_BODY)
       // The rejection is an answer, not a failed retry: the hold loop logs nothing.
       const retryLines = warn.mock.calls
         .map(args => String(args[0]))
@@ -841,12 +809,10 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
   ]
   // Run on REFRESH_ROWS: the other denials the shared re-resolve code maps.
   const SHARED_DENIAL_CASES: DenialCase[] = [
-    // Not written by the route, but reachable through the error handler: the
-    // `app.ts:304` fallthrough under version skew, or a Kubernetes 404 that
-    // `http/errorHandler.ts:46-67,217-248` forwards.
+    // Not written by the route: the `app.ts` 404 fallthrough under version skew.
     { label: 'control-api 404', answer: () => jsonResponse(404, { error: 'not found' }) },
     // Hardening: the authorizer returns the request's own userId
-    // (`rpcHostAccessAuthorizer.ts:43-44,80`).
+    // (`rpcHostAccessAuthorizer.ts`).
     {
       label: 'a userId mismatch',
       answer: () =>
@@ -875,6 +841,7 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
         expect(firstResolveDenied.status).not.toBe(200)
 
         controlApiCalls = []
+        clockAheadMs = 0
         controlApiHostAccessAnswer = firstResolveThen(answer)
         hostAnswer = hostDownThen(() => jsonResponse(200, {}))
 
@@ -889,7 +856,7 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
   })
 
   // Hardening within one deployment: the url comes from the hostRef and config
-  // (`rpcHostAccessAuthorizer.ts:82`).
+  // (`rpcHostAccessAuthorizer.ts`).
   it.each(REFRESH_ROWS)('$label: a re-resolve that moves the Host URL answers 502', async row => {
     authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
     controlApiHostAccessAnswer = firstResolveThen(() =>
@@ -908,68 +875,6 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
     expect(res.status).toBe(502)
   })
 
-  const UNAVAILABLE_CASES: Array<{
-    label: string
-    answer: () => Response
-    status: number
-    body: Record<string, unknown>
-  }> = [
-    // Not written by control-api: the transport (the request never gets an answer).
-    {
-      label: 'a network failure',
-      answer: () => {
-        throw new TypeError('fetch failed')
-      },
-      status: 503,
-      body: { error: 'authority_unavailable' },
-    },
-    // Not written by control-api: the transport (rpc-proxy's upstream timeout).
-    {
-      label: 'a timeout',
-      answer: () => {
-        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
-      },
-      status: 504,
-      body: { error: 'Gateway Timeout' },
-    },
-    // Only from an intermediary: control-api does not write 503 on this route.
-    {
-      label: 'a control-api 503',
-      answer: () => jsonResponse(503, { error: 'unavailable' }),
-      status: 503,
-      body: { error: 'authority_unavailable' },
-    },
-    {
-      label: 'a 200 without an edge assertion',
-      answer: () => jsonResponse(200, { ...OLD_SHAPE_CONNECTION }),
-      status: 503,
-      body: { error: 'authority_unavailable' },
-    },
-  ]
-
-  describe.each(REFRESH_ROWS)('$label', row => {
-    it.each(UNAVAILABLE_CASES)(
-      'a re-resolve that fails with $label answers $status at once',
-      async ({ answer, status, body }) => {
-        authTokenMock.verifyRpcToken.mockReturnValue(
-          claimsWithScopes([row.scope, 'host:wake:write'])
-        )
-        controlApiHostAccessAnswer = firstResolveThen(answer)
-        hostAnswer = hostDownThen(() => jsonResponse(200, {}))
-
-        const res = await send(row)
-
-        // Witness: the first attempt reached the Host. No Host call and no
-        // further control-api call follow the failed re-resolve.
-        expect(hostCalls).toHaveLength(1)
-        expect(hostCalls[0]!.path).toBe(row.hostPath)
-        expect(hostAccessCalls()).toHaveLength(2)
-        expect(res.status).toBe(status)
-        expect(res.body).toEqual(body)
-      }
-    )
-  })
-
   it('a failed re-resolve logs the hostRef without control characters', async () => {
     // Called directly: every route validates hostRef against HOST_REF_RE first,
     // so no request can carry a control character this far.
@@ -979,12 +884,12 @@ describe('a V1 wake-and-hold retry re-resolves the Host connection near the asse
     const host = {
       name: 'chatllm',
       url: OLD_SHAPE_CONNECTION.url,
-      headers: { [HOST_EDGE_ASSERTION_HEADER]: signEdgeAssertion(nearExpSeconds(), []) },
+      headers: { [HOST_EDGE_ASSERTION_HEADER]: edgeAssertion },
     }
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {
       await expect(
-        refreshV1HostConnection(host, USER_ID, 'chat\r\nllm\tforged', 'rpc-access-token')
+        refreshV1HostConnection(host, USER_ID, 'chat\r\nllm\tforged', 'rpc-access-token', 8_000)
       ).resolves.toEqual({ unavailable: true, cause: 'request_failed' })
 
       // Exactly one line: it is also the witness that the failure path ran.
@@ -1016,7 +921,7 @@ function signEdgeAssertion(expSeconds: number, scopes: string[]): string {
       jti: randomUUID(),
       iat: Math.floor(Date.now() / 1000),
       exp: expSeconds,
-      teamId: 'team-1',
+      teamId: null,
       scopes,
     },
     EDGE_KEYS.privateKey,
@@ -1308,52 +1213,47 @@ function withoutKey(key: string): Record<string, unknown> {
 
 // Which of these answers control-api's host-access route can send (paths under
 // `control-api/src/`):
-// - Written by the route or its gates: a 401 without the service gate's mark
-//   from the caller-token checks (`middleware/rpcAccessAuth.ts:24,30,47,53`,
-//   `routes/rpc-access/users.ts:98`); the service gate's 401
+// - Written by the route or its gates: a 401 with a code
+//   from the caller-token checks (`middleware/rpcAccessAuth.ts`,
+//   `issueV1HostEdgeAssertion` in `routes/rpc-access/users.ts`); the service gate's 401
 //   (`middleware/internalServiceAuth.ts`), which carries the
 //   `x-internal-service-auth-refusal` mark and is an unavailable authority (the
 //   two control-api producer stubs answer both 401s); the 403 with a reason
-//   (`users.ts:64-75`: `denyHostAccess` always sets
+//   (`denyHostAccess` in `users.ts` always sets
 //   `x-host-access-denial-reason`); the 403 without a reason
-//   (`rpcAccessAuth.ts:34,57`); 409 and 400 on POST only (`users.ts:312`,
-//   `:272`); 200 without an edge assertion, only from a control-api older than
-//   it.
+//   (`rpcAccessAuth.ts`); 409 and 400 on POST only (`users.ts`);
+//   200 without an edge assertion, only from a control-api older than it.
 // - Not written by the route, but reachable through the error handler, an
-//   intermediary or the transport: 500 (`next(error)` at `users.ts:252,329`);
-//   404 (the `app.ts:304` fallthrough under version skew, or a Kubernetes 404
-//   that `http/errorHandler.ts:46-67,217-248` forwards); a 401 without the mark
+//   intermediary or the transport: 500 (`next(error)` in `users.ts`);
+//   404 (the `app.ts` fallthrough under version skew; a Kubernetes 404 is the
+//   route's `host_missing`); a 401 without mark or code
 //   as a forwarded Kubernetes 401; a 403 without a reason also as a forwarded
 //   Kubernetes RBAC 403; 429 as a forwarded Kubernetes 429;
 //   503 only from an intermediary, never from control-api on this path; timeout
-//   and network failure. See `app.ts:100-146`, `:174-289` and
-//   `errorHandler.ts:157-300`.
+//   and network failure. See `app.ts` and
+//   `clerumErrorHandler` in `http/errorHandler.ts`.
 // - Hardening, the route never writes it: GET 409, GET 400, 200 text/html,
-//   200 JSON null, 200 JSON [], 204, an invalid bindingStatus (`users.ts:306,325`
+//   200 JSON null, 200 JSON [], 204, an invalid bindingStatus (`users.ts`
 //   write only `recorded` and `unavailable`), and 200 for another user, without
-//   a url or for another hostRef (`services/access/rpcHostAccessAuthorizer.ts:
-//   44-46,77-84` returns the request's own userId and hostRef and always builds
+//   a url or for another hostRef (`services/access/rpcHostAccessAuthorizer.ts`
+//   returns the request's own userId and hostRef and always builds
 //   the url).
 const FAILURE_STUBS: FailureStub[] = [
-  // 401 without the gate's mark: the caller-token checks or a forwarded
-  // Kubernetes 401, and the gate 401 of a control-api older than the mark. 409:
-  // route-written on POST only; GET 409 is hardening.
-  ...[401, 409].map(
-    (status): FailureStub => ({
-      failure: String(status),
-      answer: () => jsonResponse(status, { error: 'rejected' }),
-      GET: {
-        kind: 'refusal',
-        status,
-        body: { error: status === 401 ? 'Unauthorized' : 'Direct run attribution conflict' },
-      },
-      POST: {
-        kind: 'refusal',
-        status,
-        body: { error: status === 401 ? 'Unauthorized' : 'Direct run attribution conflict' },
-      },
-    })
-  ),
+  {
+    // Neither the gate's mark nor a code: a forwarded Kubernetes 401. It is not
+    // about the user, who must not be asked for another token.
+    failure: '401 without a code',
+    answer: () => jsonResponse(401, { error: 'rejected' }),
+    GET: UNAVAILABLE,
+    POST: UNAVAILABLE,
+  },
+  {
+    // Route-written on POST only; GET 409 is hardening.
+    failure: '409',
+    answer: () => jsonResponse(409, { error: 'rejected' }),
+    GET: { kind: 'refusal', status: 409, body: { error: 'Direct run attribution conflict' } },
+    POST: { kind: 'refusal', status: 409, body: { error: 'Direct run attribution conflict' } },
+  },
   {
     // Gate-written: control-api's own answer to a wrong rpc-proxy service
     // credential, carrying the refusal mark (from the fixture).
@@ -1364,37 +1264,37 @@ const FAILURE_STUBS: FailureStub[] = [
   },
   {
     // Route-written: control-api's own answer to an RPC token whose signature
-    // does not verify (the expired-token branch), without the mark (from the
+    // does not verify (the expired-token branch), with its code (from the
     // fixture).
     failure: 'caller-token 401 (producer)',
     answer: method =>
       responseFromGateAnswer(gateAnswer(gateAnswers, 'caller_token_unverifiable', method)),
-    GET: { kind: 'refusal', status: 401, body: { error: 'Unauthorized' } },
-    POST: { kind: 'refusal', status: 401, body: { error: 'Unauthorized' } },
+    GET: { kind: 'refusal', status: 401, body: CALLER_REFUSED_BODY },
+    POST: { kind: 'refusal', status: 401, body: CALLER_REFUSED_BODY },
   },
   {
-    // Route-written (`users.ts:64-75`).
-    failure: '403 with the reason team_membership_missing',
+    // Route-written (`denyHostAccess` in `users.ts`).
+    failure: '403 with the reason directory_grant_missing',
     answer: () =>
       new Response(JSON.stringify({ error: 'Forbidden' }), {
         status: 403,
         headers: {
           'content-type': 'application/json',
-          'x-host-access-denial-reason': 'team_membership_missing',
+          'x-host-access-denial-reason': 'directory_grant_missing',
         },
       }),
     GET: { kind: 'denied', code: 'host_access_revoked' },
     POST: { kind: 'denied', code: 'host_access_revoked' },
   },
   {
-    // Route-written (`rpcAccessAuth.ts:34,57`), or a forwarded Kubernetes RBAC 403.
+    // Route-written (`rpcAccessAuth.ts`), or a forwarded Kubernetes RBAC 403.
     failure: '403 without a reason',
     answer: () => jsonResponse(403, { error: 'Forbidden' }),
     GET: DENIED,
     POST: DENIED,
   },
   {
-    // Not route-written: the `app.ts:304` fallthrough under skew, or a forwarded Kubernetes 404.
+    // Not route-written: the `app.ts` fallthrough under skew.
     failure: '404',
     answer: () => jsonResponse(404, { error: 'not found' }),
     GET: DENIED,
@@ -1612,10 +1512,19 @@ describe('V1 first resolve outcome', () => {
   )
 })
 
+// A re-resolve that control-api could not decide is no answer for the client: the
+// request asks again until its deadline, and then the Host is still waking.
+const HOST_WAKING = {
+  status: 503,
+  body: expect.objectContaining({ code: 'host_waking' }) as Record<string, unknown>,
+}
+const isUndecided = ({ status }: ExpectedAnswer) => status === 503 || status === 504
+
 const RE_RESOLVE_OUTCOME_CASES = V1_WAKE_ROWS.flatMap(row =>
   FAILURE_STUBS.filter(stub => stub.failure !== '200 with an invalid bindingStatus').map(stub => {
-    const expected = expectedRefusal(row.label, stub.GET)
-    if (expected === null) throw new Error(`${stub.failure} is not a refusal on GET`)
+    const first = expectedRefusal(row.label, stub.GET)
+    if (first === null) throw new Error(`${stub.failure} is not a refusal on GET`)
+    const expected = isUndecided(first) ? HOST_WAKING : first
     return { route: row.label, failure: stub.failure, status: expected.status, row, stub, expected }
   })
 )
@@ -1625,11 +1534,8 @@ describe('V1 re-resolve outcome', () => {
 
   beforeEach(() => {
     // Bounds a retry-until-deadline route.
-    config.wakeMaxHoldMs = 3_000
-    // The first resolve's assertion is within the margin of its exp, so the
-    // retry re-resolves it.
-    edgeAssertion = signEdgeAssertion(nearExpSeconds(), [])
-    controlApiBody = { ...OLD_SHAPE_CONNECTION, edgeAssertion }
+    config.wakeMaxHoldMs = OLD_RESOLVE_WAIT_MS + 3_000
+    wakeTakesMs = OLD_RESOLVE_WAIT_MS
   })
 
   afterEach(() => {
@@ -1645,15 +1551,19 @@ describe('V1 re-resolve outcome', () => {
     '$route: a re-resolve that gets $failure answers $status',
     async ({ row, stub, expected }) => {
       authTokenMock.verifyRpcToken.mockReturnValue(claimsWithScopes([row.scope, 'host:wake:write']))
-      controlApiHostAccessAnswer = firstResolveThen(() => stub.answer('GET'))
+      controlApiHostAccessAnswer = firstResolveThen(() => {
+        // The answer arrives with no time left to ask again.
+        if (expected === HOST_WAKING) clockAheadMs += 3_000
+        return stub.answer('GET')
+      })
       hostAnswer = hostDownThen(() => jsonResponse(200, {}))
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       try {
         const res = await send(row)
 
         // Witness: the first forward failed as Host down, the wake ran once
-        // and the retry re-resolved. The refusal then ended the request: no
-        // second Host call and no further control-api call.
+        // and the retry re-resolved. Nothing was delivered after that, whether
+        // the access was refused or not decided.
         expect(hostCalls).toHaveLength(1)
         expect(hostAccessCalls()).toHaveLength(2)
         expect(wakeCalls()).toHaveLength(1)
@@ -1670,4 +1580,104 @@ describe('V1 re-resolve outcome', () => {
       }
     }
   )
+})
+
+// The RPC token names a team and the assertion is the one control-api's real
+// route issues for that token. The verdict is the shared claim validator the
+// Host runs, given the headers it received, as the Host edge guard calls it.
+describe('a user with a team is accepted by the Host', () => {
+  const TEAM_USER = '44444444-4444-4444-8444-444444444444'
+  const TEAM = '55555555-5555-4555-8555-555555555555'
+  const GUARDED_ROWS = FIRST_RESOLVE_ROWS.filter(
+    row => row.hostPath !== null && row.label !== 'health'
+  )
+  let issuedForTeamUser: Record<string, unknown> & { edgeAssertion: string }
+
+  beforeAll(async () => {
+    const repositoryRoot = resolvePath(process.cwd(), '..')
+    const stdout = await runProducerChild(
+      resolvePath(repositoryRoot, 'rpc-proxy/node_modules/.bin/tsx'),
+      resolvePath(
+        repositoryRoot,
+        'control-api/test/fixtures/emitRpcHostAccessEdgeAssertionFixture.ts'
+      ),
+      [
+        JSON.stringify({
+          userId: TEAM_USER,
+          hostRef: 'chatllm',
+          accessScope: 'team',
+          teamId: TEAM,
+          scopes: [...new Set(GUARDED_ROWS.map(row => row.scope))],
+        }),
+      ],
+      {
+        cwd: repositoryRoot,
+        env: { ...process.env, CONTROL_API_HOSTS_NAMESPACE: config.hostNamespace },
+      }
+    )
+    issuedForTeamUser = JSON.parse(stdout).hostAccess
+  }, producerBudgetMs(1))
+
+  function teamUserClaims(scopes: string[]) {
+    return { ...claimsWithScopes(scopes), sub: TEAM_USER, teamId: TEAM }
+  }
+
+  function hostVerdict(call: HostCall, requiredScope: string) {
+    return validateHostEdgeAssertionClaims(
+      jwt.decode(call.headers[HOST_EDGE_ASSERTION_HEADER]!),
+      {
+        v: 1,
+        iss: 'control-api',
+        host: `${config.hostNamespace}/chatllm`,
+        sub: call.headers['x-clerum-edge-user-id']!,
+        teamId: call.headers['x-clerum-edge-team-id'] ?? null,
+        requiredScope,
+      },
+      Math.floor(Date.now() / 1000)
+    )
+  }
+
+  it.each(GUARDED_ROWS)('$label: on the first resolve', async row => {
+    authTokenMock.verifyRpcToken.mockReturnValue(teamUserClaims([row.scope]))
+    controlApiBody = issuedForTeamUser
+
+    await sendUntilHostCall(row)
+
+    expect(hostCalls).toHaveLength(1)
+    expect(hostCalls[0]!.path).toBe(row.hostPath)
+    expect(hostVerdict(hostCalls[0]!, row.scope)).toEqual({ ok: true })
+    expect(hostCalls[0]!.headers['x-clerum-edge-team-id']).toBeUndefined()
+    expect(hostCalls[0]!.headers['x-clerum-edge-access-scope']).toBe('user')
+  })
+
+  describe('after a re-resolve', () => {
+    const originalWakeMaxHoldMs = config.wakeMaxHoldMs
+
+    beforeEach(() => {
+      config.wakeMaxHoldMs = OLD_RESOLVE_WAIT_MS + 3_000
+      wakeTakesMs = OLD_RESOLVE_WAIT_MS
+      controlApiBody = { ...issuedForTeamUser, edgeAssertion }
+      controlApiHostAccessAnswer = firstResolveThen(() => jsonResponse(200, issuedForTeamUser))
+      hostAnswer = hostDownThen(() => jsonResponse(200, {}))
+    })
+
+    afterEach(() => {
+      config.wakeMaxHoldMs = originalWakeMaxHoldMs
+    })
+
+    it.each(V1_WAKE_ROWS)('$label', async row => {
+      authTokenMock.verifyRpcToken.mockReturnValue(teamUserClaims([row.scope, 'host:wake:write']))
+
+      const res = await send(row)
+
+      expect(res.status).toBe(200)
+      expect(hostAccessCalls()).toHaveLength(2)
+      expect(hostCalls).toHaveLength(2)
+      const retry = hostCalls[1]!
+      expect(retry.headers[HOST_EDGE_ASSERTION_HEADER]).toBe(issuedForTeamUser.edgeAssertion)
+      expect(hostVerdict(retry, row.scope)).toEqual({ ok: true })
+      expect(retry.headers['x-clerum-edge-team-id']).toBeUndefined()
+      expect(retry.headers['x-clerum-edge-access-scope']).toBe('user')
+    })
+  })
 })

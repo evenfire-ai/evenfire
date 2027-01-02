@@ -35,7 +35,7 @@ export async function readPage(
   titleCrypto: SessionCatalogTitleCryptoConfig = TEST_TITLE_KEY
 ): Promise<{ items: SessionCatalogItemV1[]; nextCursor?: string }> {
   const outcome = await listSessionCatalogPage(
-    { teamId: null, agent: null, limit: 50, cursor: null, ...request },
+    { agent: null, limit: 50, cursor: null, ...request },
     { pool, titleCrypto }
   )
   if (outcome.kind !== 'page') throw new Error(`C7 read failed: ${outcome.kind}`)

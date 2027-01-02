@@ -424,7 +424,6 @@ export async function controlApiBinaryRequestWithStatus(
   options?: {
     query?: ControlApiQuery
     userSessionToken?: string
-    extraHeaders?: Record<string, string>
   }
 ): Promise<{ body: Buffer; status: number; headers: Record<string, string> }> {
   // Build and validate the URL before any credential enters a request object.
@@ -436,9 +435,6 @@ export async function controlApiBinaryRequestWithStatus(
   addExternalClientIdentity(headers)
   if (options?.userSessionToken) {
     headers['x-user-session-token'] = options.userSessionToken
-  }
-  if (options?.extraHeaders) {
-    Object.assign(headers, options.extraHeaders)
   }
 
   const response = await fetch(url, { method, headers })

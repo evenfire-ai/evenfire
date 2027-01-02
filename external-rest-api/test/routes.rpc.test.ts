@@ -1,9 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
+import { externalRestPublicErrorHandler } from '../src/app.js'
+import { ControlApiError } from '../src/controlApiClient.js'
 import { createRpcRouter } from '../src/routes/rpc.js'
 
-const rpcServiceMock = vi.hoisted(() => ({ issueRpcAccessToken: vi.fn() }))
+const rpcServiceMock = vi.hoisted(() => ({
+  issueRpcAccessToken: vi.fn(),
+  issueResourceToken: vi.fn(),
+}))
 vi.mock('../src/services/rpcService.js', () => rpcServiceMock)
 
 const authTokenMock = vi.hoisted(() => ({ verifyToken: vi.fn() }))
@@ -13,6 +18,7 @@ function buildApp() {
   const app = express()
   app.use(express.json())
   app.use(createRpcRouter())
+  app.use(externalRestPublicErrorHandler)
   return app
 }
 
@@ -22,8 +28,6 @@ const rpcDenialReasons = [
   'sandbox_ui_scope_required',
   'sandbox_ui_host_ref_exclusive',
   'host_access_denied',
-  'direct_host_access_required',
-  'desktop_requires_team',
   'no_permitted_scopes',
 ] as const
 
@@ -48,7 +52,7 @@ describe('routes/rpc /rpc/token', () => {
       const res = await request(buildApp())
         .post('/rpc/token')
         .set('authorization', 'Bearer session-xyz')
-        .send({ scopes: ['desktop:view'], hostRefs: ['pro-agent'] })
+        .send({ scopes: ['host:status:read'], hostRefs: ['pro-agent'] })
 
       expect(res.status).toBe(403)
       expect(res.body).toEqual({ error: reason })
@@ -77,5 +81,60 @@ describe('routes/rpc /rpc/token', () => {
       ['host:message:invoke'],
       ['pro-agent']
     )
+  })
+})
+
+describe('routes/rpc /rpc/resource-token', () => {
+  const resource = { kind: 'host', ref: 'pro-agent' }
+  const ask = (body: object = { resource }) =>
+    request(buildApp())
+      .post('/rpc/resource-token')
+      .set('authorization', 'Bearer session-xyz')
+      .set('x-evenfire-client-version', '2.1.0')
+      .send(body)
+
+  beforeEach(() => {
+    rpcServiceMock.issueResourceToken.mockReset()
+    authTokenMock.verifyToken.mockReset()
+    authTokenMock.verifyToken.mockReturnValue({ userId: 'u1' })
+  })
+
+  it('forwards the whole body and returns the token, not to be cached', async () => {
+    const issued = { token: 't', resource, expiresInSeconds: 120 }
+    rpcServiceMock.issueResourceToken.mockResolvedValue(issued)
+    const requestBody = { resource, resources: [resource] }
+
+    const res = await ask(requestBody)
+
+    expect(res.status).toBe(200)
+    expect(res.body).toEqual(issued)
+    expect(res.headers['cache-control']).toBe('no-store')
+    expect(rpcServiceMock.issueResourceToken).toHaveBeenCalledWith({
+      sessionToken: 'session-xyz',
+      requestBody,
+      clientVersion: '2.1.0',
+    })
+  })
+
+  it.each([
+    [400, { error: 'invalid_resource' }],
+    [401, { error: { code: 'invalid_session' } }],
+    [403, { error: 'session_v2_required' }],
+    [403, { error: 'resource_access_denied' }],
+    [503, { error: 'session_backend_unavailable', retryAfterSeconds: 2 }],
+  ])('relays a control-api %i with its code: %j', async (status, body) => {
+    rpcServiceMock.issueResourceToken.mockRejectedValue(
+      new ControlApiError('POST /external/rpc/resource-token failed', status, body)
+    )
+    const res = await ask()
+    expect(res.status).toBe(status)
+    expect(res.body).toEqual(body)
+  })
+
+  it('answers 401 to a session token that does not verify, without asking control-api', async () => {
+    authTokenMock.verifyToken.mockReturnValue(null)
+    const res = await ask()
+    expect(res.status).toBe(401)
+    expect(rpcServiceMock.issueResourceToken).not.toHaveBeenCalled()
   })
 })
