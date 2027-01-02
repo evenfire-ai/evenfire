@@ -73,6 +73,7 @@ const LIMITS = [
   'a minute before the idle limit',
   'a minute past the idle limit',
   'a minute before the idle limit since its last use',
+  'past the idle limit, its previous one renewed in the overlap',
   'a minute before the absolute limit',
   'a minute past the absolute limit',
 ] as const
@@ -383,6 +384,19 @@ describeRealPostgres('the fake server of the session model', () => {
           real: pair.issuedBefore(issued, MINUTE * 30 + IDLE - MINUTE),
           double: opened,
         }
+      }
+      case 'past the idle limit, its previous one renewed in the overlap': {
+        // Past the limit counted from the rotation, and short of it from that second renewal.
+        const current = await renew(first)
+        await pass(IN_OVERLAP)
+        const again = await renew({
+          real: pair.issuedBefore(issued, IN_OVERLAP),
+          double: opened,
+        })
+        expect(again.double).toBe(current.double)
+        const rest = IDLE - IN_OVERLAP + 2
+        await pass(rest)
+        return { real: pair.issuedBefore(current.real, IN_OVERLAP + rest), double: current.double }
       }
       case 'a minute before the absolute limit':
       case 'a minute past the absolute limit': {

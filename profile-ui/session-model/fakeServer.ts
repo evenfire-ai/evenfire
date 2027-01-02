@@ -9,6 +9,9 @@
  * database that is down, a control-api that never answers, the other fields of the bodies (of an
  * acceptance, all but `replay`), and more than four cookies on the routes that ignore them, the
  * sign-in and the reset.
+ *
+ * Known to differ: a person has 20 live sessions at most and one more ends the one that has
+ * gone unused the longest. Here there is no limit, and no run comes close to it.
  */
 export const TOKEN_S = 3_600
 export const SKEW_S = 5
@@ -265,7 +268,8 @@ export class FakeServer {
         if (!this.issuesV2) return this.unauthorized('v2 off')
         const row = this.accept(cookie, path)
         if (!row) return this.unauthorized()
-        row.idleUntil = this.now() + IDLE_S
+        // The token it replaced gets the current one, and does not count as a use of the session.
+        if (cookie === row.current) row.idleUntil = this.now() + IDLE_S
         if (this.now() < row.overlapUntil) {
           this.emit({ type: 'same-successor', sid: row.sid, from: cookie })
         } else {
