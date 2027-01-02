@@ -75,7 +75,7 @@ async function main(): Promise<void> {
   if (!config.devMode && !config.desktopApiToken) {
     hccLogger.warn(
       '[HCC] WARNING: CONTEXT_MAPPER_DESKTOP_API_TOKEN is empty in production mode — ' +
-        'desktop API endpoints have no service-token auth. Set this to match RPC_PROXY_DESKTOP_API_TOKEN.'
+        'desktop API endpoints have no service-token auth.'
     )
   }
 

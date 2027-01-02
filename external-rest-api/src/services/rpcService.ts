@@ -27,9 +27,9 @@ export async function issueRpcAccessToken(
       },
     })
   } catch (error) {
-    // Relay control-api's specific denial reason (e.g. `desktop_requires_team`)
-    // instead of collapsing every 403 to a generic message. The desktop app and
-    // logs can then distinguish "needs a team" from a genuine auth failure.
+    // Relay control-api's specific denial reason (e.g. `host_access_denied`)
+    // instead of collapsing every 403 to a generic message, so the desktop app
+    // and logs can tell the denials apart.
     if (error instanceof ControlApiError && error.status === 403) {
       const reason = error.code ?? 'forbidden'
       return { error: reason }

@@ -88,8 +88,7 @@ export function createDevJwtVerifierContract(options: VerifierContractOptions) {
       CORS_ORIGIN: 'http://localhost:3001', JWT_ISSUER: 'control-api',
       JWT_AUDIENCE: options.slot === 'rpc' ? 'rpc-proxy' : 'profile-ui',
       CONTROL_API_BASE_URL: 'http://localhost:8090', CONTROL_API_SERVICE_TOKEN: randomUUID(),
-      HCC_BASE_URL: 'http://localhost:8081', HOST_NAMESPACE: 'mcp-host',
-      DESKTOP_COOKIE_SECRET: randomUUID(), SANDBOX_UI_COOKIE_SECRET: randomUUID(),
+      HOST_NAMESPACE: 'mcp-host', SANDBOX_UI_COOKIE_SECRET: randomUUID(),
       OAUTH_CALLBACK_BASE_URL: 'http://localhost:8090',
       PUBLIC_BASE_URL: 'http://localhost:8091', DESKTOP_RPC_PROXY_BASE_URL: 'http://localhost:8094',
     }

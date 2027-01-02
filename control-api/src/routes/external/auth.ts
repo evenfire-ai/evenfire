@@ -44,7 +44,6 @@ import {
 } from '../../services/directory/index.js'
 import {
   SANDBOX_UI_RPC_HOST_REF,
-  classifyRpcTokenDenial,
   issueRpcAccessToken,
   normalizeRequestedHostRefs,
   normalizeRequestedScopes,
@@ -599,12 +598,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
         }
         const result = issueRpcAccessToken(auth, req.body?.scopes, hostRefs, extraScopes)
         if (!result) {
-          // Distinguish "you need a team for this" from a generic scope failure so
-          // the desktop app can act on it (e.g. prompt to join/switch a team)
-          // instead of surfacing an opaque "no access" state.
-          return res
-            .status(403)
-            .json({ error: classifyRpcTokenDenial(auth, req.body?.scopes, extraScopes) })
+          return res.status(403).json({ error: 'no_permitted_scopes' })
         }
         return res.status(200).json(result)
       } catch (error) {

@@ -16,19 +16,21 @@ describe('rpcService.issueRpcAccessToken', () => {
   it('relays a control-api 403 body as a result value', async () => {
     clientMock.controlApiRequest.mockRejectedValueOnce(
       new ControlApiError(
-        'Control API POST /external/rpc/token failed (403): desktop_requires_team',
+        'Control API POST /external/rpc/token failed (403): no_permitted_scopes',
         403,
-        { error: 'desktop_requires_team' }
+        { error: 'no_permitted_scopes' }
       )
     )
 
-    await expect(issueRpcAccessToken('session', ['desktop:view'], ['pro-agent'])).resolves.toEqual({
-      error: 'desktop_requires_team',
+    await expect(
+      issueRpcAccessToken('session', ['host:status:read'], ['pro-agent'])
+    ).resolves.toEqual({
+      error: 'no_permitted_scopes',
     })
   })
 
   it('maps malformed 403 bodies to the generic forbidden reason', async () => {
-    for (const body of [{ error: ['desktop_requires_team'] }, { error: 42 }]) {
+    for (const body of [{ error: ['no_permitted_scopes'] }, { error: 42 }]) {
       clientMock.controlApiRequest.mockRejectedValueOnce(
         new ControlApiError(
           `Control API POST /external/rpc/token failed (403): ${String(body.error)}`,
@@ -38,7 +40,7 @@ describe('rpcService.issueRpcAccessToken', () => {
       )
 
       await expect(
-        issueRpcAccessToken('session', ['desktop:view'], ['pro-agent'])
+        issueRpcAccessToken('session', ['host:status:read'], ['pro-agent'])
       ).resolves.toEqual({ error: 'forbidden' })
     }
   })

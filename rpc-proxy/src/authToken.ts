@@ -15,7 +15,6 @@ const ALLOWED_SCOPES = new Set<RpcScope>([
   'host:session:read',
   'host:session:write',
   'host:model:write',
-  'desktop:view',
   'sandbox:ui:view',
 ])
 

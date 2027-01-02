@@ -4,7 +4,7 @@ import request from 'supertest'
 import { config } from '../config.js'
 import { _clearSandboxUiRegistryCache } from '../services/sandboxUiRegistry.js'
 import { createSandboxUiSession, verifySandboxUiSession } from '../services/sandboxUiSession.js'
-import { createSandboxUiSessionRouter, rewriteLocationHeader } from './sandboxUi.js'
+import { createSandboxUiSessionRouter, parseCookies, rewriteLocationHeader } from './sandboxUi.js'
 
 const authTokenMock = vi.hoisted(() => ({
   verifyRpcToken: vi.fn(),
@@ -130,7 +130,7 @@ describe('POST /api/v1/sandbox-ui/:ns/:name/session', () => {
   it('returns 403 when the JWT lacks sandbox:ui:view', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue({
       ...VALID_CLAIMS,
-      scopes: ['desktop:view'],
+      scopes: ['host:status:read'],
     })
     await request(makeApp())
       .post('/api/v1/sandbox-ui/sandbox-recipes/r1/session')
@@ -258,7 +258,7 @@ describe('POST /api/v1/sandbox-ui/:ns/:name/oauth/authorize-url', () => {
   it('returns 403 when the JWT lacks sandbox:ui:view', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue({
       ...VALID_CLAIMS,
-      scopes: ['desktop:view'],
+      scopes: ['host:status:read'],
     })
     await request(makeApp())
       .post('/api/v1/sandbox-ui/sandbox-recipes/r1/oauth/authorize-url')
@@ -1061,7 +1061,7 @@ describe('GET /api/v1/sandbox-ui/apps', () => {
   it('returns 403 when the JWT lacks sandbox:ui:view', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue({
       ...VALID_CLAIMS,
-      scopes: ['desktop:view'],
+      scopes: ['host:status:read'],
     })
     await request(makeApp())
       .get('/api/v1/sandbox-ui/apps')
@@ -1167,5 +1167,23 @@ describe('rewriteLocationHeader', () => {
 
   it('keeps an empty string unchanged', () => {
     expect(rewriteLocationHeader('', NS, NAME, HOST)).toBe('')
+  })
+})
+
+describe('parseCookies', () => {
+  it('parses a single cookie', () => {
+    expect(parseCookies('foo=bar')).toEqual({ foo: 'bar' })
+  })
+
+  it('parses multiple cookies', () => {
+    expect(parseCookies('foo=bar; baz=qux')).toEqual({ foo: 'bar', baz: 'qux' })
+  })
+
+  it('handles cookies with = in value', () => {
+    expect(parseCookies('tok=abc=def')).toEqual({ tok: 'abc=def' })
+  })
+
+  it('handles empty string', () => {
+    expect(parseCookies('')).toEqual({})
   })
 })

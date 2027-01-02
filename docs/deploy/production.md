@@ -541,12 +541,13 @@ in base; without them those pods fail to start. Copy the minikube versions
 and replace their values. In `mcp-host-config`, `HCC_AUTHORITY_MAX_STALENESS_MS`
 must satisfy the
 [mcp-host authority staleness floor](releases-and-upgrades.md#mcp-host-authority-staleness-floor)
-or every Host refuses to start. The minikube `rpc-proxy-config` contains fixed
-development secrets (`RPC_PROXY_DESKTOP_COOKIE_SECRET`,
-`RPC_PROXY_DESKTOP_API_TOKEN`, `RPC_PROXY_SANDBOX_UI_COOKIE_SECRET`) and
-localhost URLs. Many features are off in base and on in minikube; decide each
-one with [the configuration reference](../reference/configuration.md) instead
-of copying minikube's choices.
+or every Host refuses to start. The minikube `rpc-proxy-config` contains a fixed
+development secret (`RPC_PROXY_SANDBOX_UI_COOKIE_SECRET`), localhost URLs and
+two unused values that only earlier images need (`RPC_PROXY_HCC_BASE_URL` and
+`RPC_PROXY_DESKTOP_COOKIE_SECRET`).
+Many features are off in base and on in minikube; decide each one with
+[the configuration reference](../reference/configuration.md) instead of copying
+minikube's choices.
 
 **Environment-specific values base hard-codes or leaves unset.**
 

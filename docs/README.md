@@ -138,7 +138,6 @@ Contributor-facing. Most assume a local development cluster and the lanes in
 | [E2E guide](testing/e2e-guide.md)                                                    | Cluster E2E suites, approvals, desktop              |
 | [Minikube T0/T1/T2 runbook](testing/minikube-t2-runbook.md)                          | The validation-lane contract                        |
 | [Custom coordinator E2E gates](testing/custom-coordinator-e2e-gates.md)              | Gates for custom coordinator images                 |
-| [Desktop observation smoke test](testing/desktop-observation-smoke-test.md)          | Desktop surface smoke check                         |
 | [Control UI headful journeys](testing/control-ui-headful-journeys.md)                | Optional Playwright QA recorder for Control UI      |
 | [Desktop headful journeys](testing/desktop-headful-journeys.md)                      | Optional Playwright QA recorder for the Desktop App |
 | [Codex subscription validation](testing/codex-subscription-validation.md)            | Evidence lanes for `codex-subscription`             |

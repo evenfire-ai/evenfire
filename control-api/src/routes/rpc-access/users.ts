@@ -48,7 +48,6 @@ const HOST_ACCESS_SCOPES = [
   'host:task:read',
   'host:session:read',
   'host:session:write',
-  'desktop:view',
 ] as const
 
 type RpcAuthedRequest = Request & { rpcAuth?: RpcAccessClaims }

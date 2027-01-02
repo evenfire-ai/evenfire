@@ -404,11 +404,6 @@ export function extendMockClerumForAppController(
         verifiedMedia: [],
       })),
     },
-    desktop: {
-      getStatus: vi.fn(async () => ({ status: 'inactive' })),
-      openWindow: vi.fn(async () => undefined),
-      onWindowClosed: vi.fn(() => () => undefined),
-    },
     workflows: {
       list: vi.fn(async () => ({ items: [], count: 0 })),
       read: vi.fn(async () => ({})),
