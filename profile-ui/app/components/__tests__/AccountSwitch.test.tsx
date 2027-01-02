@@ -121,6 +121,12 @@ describe('a page that finds the session of another account', () => {
       save,
       1,
     ],
+    [
+      'when the edge refuses what it saves',
+      { 'GET /me': opened, [SAVE]: [edge('changeForAnotherAccount')] },
+      save,
+      1,
+    ],
   ])('%s, reloads and sends nothing else', async (_name, routes, act, saves) => {
     await open(routes)
     await draft()
@@ -132,6 +138,25 @@ describe('a page that finds the session of another account', () => {
     expect(screen.queryByText(OTHER_USER.email)).toBeNull()
     expect(document.querySelector('.message--error')).toBeNull()
     expect(notices()).toEqual([])
+  })
+
+  it('reloads too when the edge refuses a new password, without blaming the one typed', async () => {
+    await open({
+      'GET /me': [...opened, edge('me')],
+      'PUT /me/password': [edge('changeForAnotherAccount')],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Update password' }))
+    const form = within(screen.getByRole('dialog', { name: 'Update password' }))
+    for (const label of ['Current password', 'New password', 'Confirm new password']) {
+      fireEvent.change(form.getByLabelText(label), { target: { value: 'fixture-password' } })
+    }
+    fireEvent.click(form.getByRole('button', { name: 'Update password' }))
+    await settle()
+
+    expect(browser.reloadPage).toHaveBeenCalledTimes(1)
+    expect(sentTo('PUT', '/me/password').map(r => r.expectedUser)).toEqual([PAGE_USER.id])
+    expect(inside()).toBe(true)
+    expect(document.querySelector('.message--error')).toBeNull()
   })
 
   it('reloads instead of painting the other one when Settings opens', async () => {
@@ -202,7 +227,7 @@ describe('what a page says while it waits for the reload', () => {
     verifiedMedia: ['telegram'],
   }
 
-  it.each<[string, () => void]>([
+  const actions: Array<[string, () => void]> = [
     [
       'choosing the preferred channel',
       () => {
@@ -215,7 +240,16 @@ describe('what a page says while it waits for the reload', () => {
       'sending plugin notifications outside',
       () => void fireEvent.click(screen.getByRole('checkbox')),
     ],
-  ])('no failure after %s', async (_name, act) => {
+  ]
+  const refusals: Array<[string, Step]> = [
+    ['with its token expired', lists.ended],
+    ['refused by the edge', edge('changeForAnotherAccount')],
+  ]
+  it.each(
+    refusals.flatMap(([how, refusal]) =>
+      actions.map(([name, act]) => [name, how, refusal, act] as const)
+    )
+  )('no failure after %s, %s', async (_name, _how, refusal, act) => {
     nav.path = '/settings/approval-channels'
     network({
       'GET /me': [edge('me'), meOfOther],
@@ -224,7 +258,7 @@ describe('what a page says while it waits for the reload', () => {
         { status: 200, body: { items: [account], identities: [] } },
       ],
       'GET /me/notification-preferences': [{ status: 200, body: preferences }],
-      'PUT /me/notification-preferences': [lists.ended],
+      'PUT /me/notification-preferences': [refusal],
     })
     openApp(<ApprovalChannelsContent />)
     await settle()

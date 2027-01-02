@@ -116,7 +116,13 @@ export function toResponse({ status, body }: Answer): Response {
   })
 }
 
-export type SentRequest = { method: string; path: string; body: unknown }
+export type SentRequest = {
+  method: string
+  path: string
+  body: unknown
+  /** For whom it says it is, if it does. */
+  expectedUser: string | null
+}
 
 /** The request a `fetch` call describes, with the path the edge documents. */
 export function requestOf(input: RequestInfo | URL, init?: RequestInit): SentRequest {
@@ -124,6 +130,7 @@ export function requestOf(input: RequestInfo | URL, init?: RequestInit): SentReq
     method: init?.method ?? 'GET',
     path: String(input).replace('/external-rest-api/api/v1', '').split('?')[0]!,
     body: init?.body ? JSON.parse(String(init.body)) : undefined,
+    expectedUser: new Headers(init?.headers).get('x-evenfire-expected-user'),
   }
 }
 

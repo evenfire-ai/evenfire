@@ -28,6 +28,8 @@ const SESSION_ROUTES = new Set([
   '/auth/session/renew',
   '/invitations/password',
 ])
+/** What changes the account of the session: it says for whom it is, and nothing else does. */
+const CHANGES = new Set(['/mutate', '/me/profile', '/me/password'])
 const ISSUES_SESSION = new Set([
   '/auth/password-login',
   '/invitations/accept',
@@ -75,6 +77,7 @@ const NOTHING_DONE = new Set([
 
 export type Violation = { invariant: string; detail: string }
 
+const isOfAnotherAccount = (body: any): boolean => body?.error?.code === 'session_account_changed'
 const requestOp = (r: Request): number | null => {
   if (r.path === '/me/password') return JSON.parse(r.body.currentPassword).op
   return r.body?.op ?? null
@@ -146,56 +149,22 @@ export function violations(w: World): Violation[] {
 
   // ── Safety ────────────────────────────────────────────────────────────
 
-  // account · Nothing is sent again, and no password is tried, in somebody else's account. The password
-  // of one is wrong for another, so there an attempt is all there is to see.
-  const astray = w.server.attempts.filter(a => a.user.id !== opById.get(a.op)!.user?.id)
-  for (const e of [...w.server.effects, ...astray.map(a => ({ ...a, kind: 'password' }))]) {
+  // account · Nothing that somebody asks for in a page changes the account of somebody else, the first
+  // time it is sent or the second. The password of one is wrong for another, so there an attempt is
+  // all there is to see. Two things do not say whose page they come from, and are not judged here: a
+  // sign-out, which ends the session of whoever the cookie belongs to, and a read.
+  const tries = w.server.attempts.map(a => ({ ...a, kind: 'password attempt' }))
+  for (const e of [...w.server.effects, ...tries]) {
     if (e.kind === 'invitation-password') {
       if (e.user.id !== INES.id) bad('account', `invitation password set for ${e.user.id}`)
       continue
     }
-    const op = opById.get(e.op)!
-    if (e.user.id === op.user?.id) continue
-    const sent = attempts.get(e.op)!
-    const checked = e.kind === 'password' || sent.length > 1
-    const r = sent.at(-1)!
-    if (!checked && e.kind !== 'profile') {
-      // The cookie changed after the page asked who it was, and this got no 401.
-      const asked = w.requests.filter(
-        x =>
-          x.tab === op.tab &&
-          x.path === '/me' &&
-          x.status === 200 &&
-          !x.garbled &&
-          !x.dead &&
-          x.landedSeq! < op.seq &&
-          userOf(x.cookie!).id === op.user?.id
-      )
-      if (w.writes.some(x => x.seq > (asked.at(-1)?.leftSeq ?? 0) && x.seq < r.leftSeq)) {
-        excuse('first send', 'account, first sent with the cookie of somebody else')
-        continue
-      }
-    } else if (checked && e.kind !== 'profile') {
-      // The first check after the refusal: turns without the lock may overlap in one page.
-      const from = w.requests.find(
-        x => x.tab === r.tab && x.path === '/me' && x.inTurn && x.seq > op.seq && x.seq < r.seq
-      )
-      const last = lastMe(r)!
-      const by = intruder(last.leftSeq, r.leftSeq)
-      if (by) {
-        excuse(
-          by === 'external sign-in' ? 'external sign-in before the replay' : by,
-          'account, written without the lock between /me and the replay'
-        )
-        continue
-      }
-      const free = from ? alone(from) : null
-      if (free && w.writes.some(y => y.seq > from!.leftSeq && y.seq < r.leftSeq)) {
-        excuse(free, 'account, replay without the lock')
-        continue
-      }
-    }
-    bad('account', `${e.kind} of ${op.user?.id} applied to ${e.user.id} by ${show(r)}`)
+    const owner = opById.get(e.op)!.user
+    if (e.user.id === owner?.id) continue
+    bad(
+      'account',
+      `${e.kind} of ${owner?.id} applied to ${e.user.id} by ${show(attempts.get(e.op)!.at(-1)!)}`
+    )
   }
 
   // once · One effect and one evaluated password attempt per action.
@@ -728,6 +697,13 @@ export function violations(w: World): Violation[] {
     }
   }
 
+  // Nor does a page say that its account changed: it loads again, and then it says so once.
+  for (const op of w.ops) {
+    const { kind, status, body } = op.outcome ?? {}
+    if (kind === 'response' && status === 409 && isOfAnotherAccount(body))
+      bad('page', `op ${op.id} ${op.kind} showed that the session is of another account`)
+  }
+
   // lock-time · Nobody has the lock longer than a turn lasts.
   let granted: (Seen & { type: 'lock-granted' }) | null = null
   for (const e of w.seen) {
@@ -897,21 +873,6 @@ export function violations(w: World): Violation[] {
     if (!last) continue
     const since = changedByItself(last, e.seq)
     if (since) bad('page', `the notice came after a ${since.kind} of the same page`)
-    // «Unsaved changes were discarded»: nothing the settings form saved went to the other account.
-    for (const x of w.server.effects) {
-      const op = opById.get(x.op)
-      if (op?.tab !== last.tab || x.user.id === op.user?.id) continue
-      if (x.kind === 'profile') bad('page', `the notice calls discarded what op ${op.id} saved`)
-      else {
-        // Sent once, it was the first request with somebody else's cookie; twice, a replay.
-        const sent = attempts.get(x.op)!
-        const by =
-          sent.length === 1
-            ? 'first send'
-            : (alone(sent.at(-1)!) ?? 'external sign-in before the replay')
-        excuse(by, 'notice after a click that did run in the other account')
-      }
-    }
   }
   for (const e of w.seen) {
     if (e.type !== 'reload' || w.options.storage !== 'ok') continue
@@ -983,6 +944,11 @@ export function violations(w: World): Violation[] {
   // contract · Exactly the requests that issue a session ask for the V2 contract.
   for (const r of w.requests) {
     if (r.asksV2 !== ISSUES_SESSION.has(r.path)) bad('contract', `${show(r)} asks V2: ${r.asksV2}`)
+  }
+  // And exactly the changes say for whom they are: who the page showed in the click.
+  for (const r of w.requests) {
+    const who = CHANGES.has(r.path) ? opById.get(requestOp(r)!)!.user!.id : null
+    if (r.expectedUser !== who) bad('contract', `${show(r)} says it is for ${r.expectedUser}`)
   }
   return out
 }
@@ -1070,9 +1036,38 @@ export function tally(w: World): void {
     'profile saved',
     w.server.effects.some(e => e.kind === 'profile')
   )
+  const refusals = w.requests.filter(
+    r =>
+      r.status === 409 &&
+      r.expectedUser !== null &&
+      w.server.sessions.get(r.cookie!.sid)!.user.id !== r.expectedUser
+  )
   once(
-    'profile of another account refused (403)',
-    w.ops.some(o => o.kind === 'save' && o.outcome?.status === 403)
+    'first send refused, of another account',
+    refusals.some(r => r.path === '/mutate' && replays.get(requestOp(r)!) === 1)
+  )
+  once(
+    'replay refused, of another account',
+    refusals.some(r => replays.get(requestOp(r)!) === 2)
+  )
+  once(
+    'profile refused, of another account',
+    refusals.some(r => r.path === '/me/profile')
+  )
+  once(
+    'password refused, of another account',
+    refusals.some(r => r.path === '/me/password')
+  )
+  once(
+    'sign-out of the session of another account',
+    w.ops.some(
+      o =>
+        o.kind === 'logout' &&
+        o.user &&
+        o.sentInClick.some(
+          r => r.cookie && w.server.sessions.get(r.cookie.sid)!.user.id !== o.user!.id
+        )
+    )
   )
   const held = w.ops.filter(o => {
     if (o.kind !== 'invitation-password' || o.outcome?.kind !== 'unavailable') return false

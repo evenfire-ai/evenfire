@@ -12,6 +12,7 @@ const requiredTestTitles = [
   'J4 two tabs with an expired token renew it once and both keep the session',
   'J4 signing out ends the session with a request sent in the click itself',
   'J4 a sign-in waits for the renewal of another account and keeps its own session',
+  'J4 a change asked for in the page of one account is not made in the account that signed in since',
   'J4 an invited person whose token expired still sets the password',
   'negative routes show an explicit error and never issue a session',
   'direct access to the authenticated home without login shows the login form',

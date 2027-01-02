@@ -6,6 +6,7 @@ import {
   apiSend,
   checkSession,
   clearUnconfirmedLogout,
+  logoutProfileUI,
   resetSession,
   setGlobalAuthErrorHandler,
   setupAcceptedInvitationPasswordWithToken,
@@ -13,7 +14,7 @@ import {
   updatePassword,
 } from '@lib/api'
 import { RequestDroppedError, RequestNotCompletedError } from '@lib/sessionErrors'
-import { edge, meOfOther, toResponse } from './__fixtures__/profileSessionRig'
+import { PAGE_USER, edge, meOfOther, toResponse } from './__fixtures__/profileSessionRig'
 
 /** What the coordinator gets from a real page: its lock, its clocks, its network. */
 describe('the session of a page', () => {
@@ -125,6 +126,41 @@ describe('the session of a page', () => {
     expect(ended).not.toHaveBeenCalled()
   })
 
+  it('goes with every change, and with nothing else', async () => {
+    const ok = () => toResponse({ status: 200, body: {} })
+    for (const route of [
+      'PATCH /members/a/teams/b/role',
+      'DELETE /members/a',
+      'GET /members',
+      'POST /auth/logout',
+    ]) {
+      answers[route] = ok
+    }
+    answers['POST /members/invite'] = ok
+    answers['PUT /me/password'] = () => toResponse(edge('passwordChanged'))
+    await invite()
+    await apiSend('PATCH', '/api/v1/members/a/teams/b/role', { role: 'member' })
+    // What the caller adds goes too, and does not replace it.
+    const own = { 'Idempotency-Key': 'fixture-key', 'X-Evenfire-Expected-User': 'somebody' }
+    await apiSend('DELETE', '/api/v1/members/a', {}, {}, own)
+    await updatePassword('fixture', 'fixture-next')
+    await apiGet('/api/v1/members')
+    await logoutProfileUI()
+
+    const names = inits.map(init => new Headers(init.headers).get('x-evenfire-expected-user'))
+    const { id } = PAGE_USER
+    expect(sent.map((route, i) => [route, names[i]])).toEqual([
+      ['POST /members/invite', id],
+      ['PATCH /members/a/teams/b/role', id],
+      ['DELETE /members/a', id],
+      ['GET /me', null],
+      ['PUT /me/password', id],
+      ['GET /members', null],
+      ['POST /auth/logout', null],
+    ])
+    expect(new Headers(inits[2]!.headers).get('idempotency-key')).toBe('fixture-key')
+  })
+
   it('sends nothing again for a page that did not know whose it was', async () => {
     answers['POST /invitations/accept'] = () => toResponse({ status: 200, body: {} })
     await acceptInvitation('synthetic-link', 'invitee@example.test')
@@ -132,6 +168,7 @@ describe('the session of a page', () => {
     answers['GET /me'] = () => toResponse(meOfOther)
     await expect(invite()).rejects.toBeInstanceOf(RequestDroppedError)
     expect(sent).toEqual(['POST /members/invite', 'GET /me'])
+    expect(new Headers(inits.at(-2)!.headers).has('x-evenfire-expected-user')).toBe(false)
 
     resetSession()
     sent.length = 0

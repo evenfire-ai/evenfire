@@ -144,6 +144,50 @@ test('J4 a sign-in waits for the renewal of another account and keeps its own se
   })
 })
 
+/** Saves another display name in Settings, which is open, and returns the status of the answer. */
+async function saveDisplayName(page: Page, name: string) {
+  const dialog = page.getByRole('dialog', { name: 'Edit profile' })
+  await dialog.getByLabel('Display name').fill(name)
+  const saved = page.waitForResponse(
+    response =>
+      response.url().endsWith('/api/v1/me/profile') && response.request().method() === 'PUT'
+  )
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  return (await saved).status()
+}
+
+test('J4 a change asked for in the page of one account is not made in the account that signed in since', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await signInThroughUi(page, RENEWAL_MEMBER.email, RENEWAL_MEMBER.password)
+  const other = await page.context().newPage()
+  await other.goto('/')
+  await page.getByRole('link', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: 'Edit profile' })).toBeVisible()
+
+  await other.locator('aside').getByRole('button', { name: 'Log out' }).click()
+  await signInThroughUi(other, LOGOUT_MEMBER.email, LOGOUT_MEMBER.password)
+  await expect(other.getByRole('heading', { name: 'Social channels', exact: true })).toBeVisible()
+
+  expect(await saveDisplayName(page, 'Typed for the first account')).toBe(409)
+  await expect(
+    page.getByText(
+      `Another account signed in from a different tab. This page now shows ${LOGOUT_MEMBER.email}.`
+    )
+  ).toBeVisible()
+  await expect(page.getByRole('dialog', { name: 'Edit profile' })).toHaveCount(0)
+  expect((await readControlApiMetrics(page)).profileUpdates).toEqual([])
+
+  // The page is now of the other account, and what it asks for is done there.
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  expect(await saveDisplayName(page, 'Typed for the second account')).toBe(200)
+  expect((await readControlApiMetrics(page)).profileUpdates).toEqual([
+    { userId: LOGOUT_MEMBER.id, displayName: 'Typed for the second account' },
+  ])
+})
+
 test('J4 an invited person whose token expired still sets the password', async ({ page }) => {
   // E2E_GUARDIAN_NAVIGATION: email-reset-entry — the synthetic emailed invitation link
   await page.goto('/invitations/synthetic-expiring-session-invitation')

@@ -52,8 +52,8 @@ export class Bench {
   answers(path: string, change: (a: Answer) => Answer): void {
     const { server } = this.w
     const handle = server.handle.bind(server)
-    server.handle = (method, p, cookie, body, asksV2) => {
-      const answer = handle(method, p, cookie, body, asksV2)
+    server.handle = (method, p, ...rest) => {
+      const answer = handle(method, p, ...rest)
       return p === path ? change(answer) : answer
     }
   }

@@ -28,12 +28,14 @@ const atForm = (w: World, slot: number): Tab | null => {
   const tab = usable(w, slot)
   return tab?.view === 'signin' && !tab.elsewhere ? tab : null
 }
-/** The invitation page runs one action at a time, and so does the password form. */
-const FORMS = ['accept', 'invitation-password', 'reset', 'password']
-const form = (w: World, tab: Tab | null): Tab | null =>
-  tab && !FORMS.some(kind => w.pending(tab, kind)) ? tab : null
 /** The invitation page has no menu: nobody signs out there while one of its forms is busy. */
 const INVITATION_FORMS = ['accept', 'invitation-password', 'reset']
+/** What may change the session: a page sends one at a time, also after going elsewhere and back. */
+const SESSION_FORMS = ['login', ...INVITATION_FORMS]
+const free = (w: World, tab: Tab | null, forms = SESSION_FORMS): Tab | null =>
+  tab && !forms.some(kind => w.pending(tab, kind)) ? tab : null
+/** The password of Settings is not one of them: who signs out meanwhile can sign in again. */
+const form = (w: World, tab: Tab | null): Tab | null => free(w, tab, ['password', ...SESSION_FORMS])
 const mail = (id: string) => [ANA, LUIS, INES].find(u => u.id === id)!.email
 
 /** A new link for each reset, except to try again one that ended without anybody knowing how. */
@@ -86,13 +88,14 @@ export const act = {
   check: (slot: number) =>
     command(`check(${slot})`, w => {
       const tab = usable(w, slot)
-      if (tab) w.run('check', tab, () => tab.coordinator.checkSession())
+      // The pages do not ask while somebody signs in: the answer would be of the session before.
+      if (!tab || w.pending(tab, 'login')) return
+      w.run('check', tab, () => tab.coordinator.checkSession())
     }),
   login: (slot: number, user: string, password = 'right') =>
     command(`login(${slot}, ${user}, ${password})`, w => {
-      const tab = atForm(w, slot)
-      // One submit at a time, also for the form that is mounted again after going to another page.
-      if (!tab || w.pending(tab, 'login')) return
+      const tab = free(w, atForm(w, slot))
+      if (!tab) return
       w.run('login', tab, () => tab.coordinator.login(mail(user), password))
     }),
   oidc: (slot: number, user: string) =>
@@ -526,6 +529,33 @@ const blocks = fc.oneof(
       act.login(b, u),
       s3,
     ]),
+  // Somebody else back from an external provider, which waits for no turn, between the last check of
+  // a page and what it sends after it: a click for the second time, or a password.
+  {
+    weight: 2,
+    arbitrary: fc
+      .tuple(
+        pages,
+        fc.constantFrom({ click: true, steps: 9 }, { click: false, steps: 2 }),
+        fc.integer({ min: 0, max: 4 }),
+        someSteps,
+        anything
+      )
+      .map(([[a, b], { click, steps }, more, st, x]) => [
+        act.rest(),
+        act.logout(b),
+        act.rest(),
+        act.check(a),
+        act.rest(),
+        act.login(a, 'ana'),
+        act.rest(),
+        ...(click ? [act.expire(), act.mutate(a)] : [act.password(a, true)]),
+        act.step(steps + more),
+        act.oidc(b, 'luis'),
+        st,
+        x,
+      ]),
+  },
   // The invitation opened again with its session over, and sent while the page still checks.
   fc
     .tuple(slot, someSteps, anything)

@@ -1,5 +1,13 @@
 import { NoAnswerError } from '../sessionErrors'
-import { ACCOUNT_SWITCHED, CLICK_AGE_MS, CREDENTIAL_MS, SESSION_LOCK, STEP_MS } from './constants'
+import {
+  ACCOUNT_SWITCHED,
+  CLICK_AGE_MS,
+  CREDENTIAL_MS,
+  EXPECTED_USER_HEADER,
+  SESSION_ACCOUNT_CHANGED,
+  SESSION_LOCK,
+  STEP_MS,
+} from './constants'
 import { createLogoutFence } from './fence'
 import { resolveSession, userIn } from './resolveSession'
 import { type Method, type Turn, createTurns, requestInit } from './turn'
@@ -24,6 +32,12 @@ const DROPPED: RequestOutcome = { kind: 'dropped' }
 
 const responded = (answer: Answer): RequestOutcome =>
   'error' in answer ? { kind: 'no-answer', error: answer.error } : { kind: 'response', ...answer }
+
+/** The edge did nothing: the cookie is of another account than the page that asked. */
+function isOfAnotherAccount({ status, body }: Answer): boolean {
+  const error = (body as { error?: { code?: unknown } | null } | null)?.error
+  return status === 409 && error?.code === SESSION_ACCOUNT_CHANGED
+}
 
 const isOver = (verdict: Verdict): boolean =>
   verdict.kind === 'ended' || (verdict.kind === 'stopped' && verdict.cause === 'signed-out')
@@ -117,7 +131,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
 
   /**
    * Every `/me` a page reads ends here, and one that names another person never reaches the page.
-   * That holds for `/me` alone: other answers do not say whose data they bring.
+   * That holds for `/me` alone: other reads do not say whose data they bring.
    */
   function receiveMe(answer: Answer, sentEpoch: number): RequestOutcome {
     if (reloading || epoch !== sentEpoch) return DROPPED
@@ -130,6 +144,16 @@ export function createSessionCoordinator(deps: SessionDeps) {
     identity = me
     if (takeSwitchMark()) accountSwitch.announce(me)
     return responded(answer)
+  }
+
+  /** What a change carries: whose page it was asked for in, also when it is sent again. */
+  const expecting = (userId: string | null): Record<string, string> =>
+    userId === null ? {} : { [EXPECTED_USER_HEADER]: userId }
+
+  function receiveChange(answer: Answer, sentEpoch: number): RequestOutcome {
+    if (!isOfAnotherAccount(answer)) return responded(answer)
+    if (!reloading && epoch === sentEpoch) reloadPage()
+    return DROPPED
   }
 
   // ── Renewal ──────────────────────────────────────────────────────────────
@@ -186,11 +210,15 @@ export function createSessionCoordinator(deps: SessionDeps) {
     const refusal = blocked(silent)
     if (refusal) return refusal
     const sent = { epoch, userId: identity?.id ?? null, at: clock.wall() }
-    const attempt = () => send(path, requestInit(method, body, headers))
-    const answered = (answer: Answer): RequestOutcome =>
-      path === '/api/v1/me' && answer.status === 200
+    const reads = method === 'GET'
+    const carried = reads ? headers : { ...headers, ...expecting(sent.userId) }
+    const attempt = () => send(path, requestInit(method, body, carried))
+    const answered = (answer: Answer): RequestOutcome => {
+      if (!reads) return receiveChange(answer, sent.epoch)
+      return path === '/api/v1/me' && answer.status === 200
         ? receiveMe(answer, sent.epoch)
         : responded(answer)
+    }
     const first = await attempt()
     if (first.status !== 401) return answered(first)
     if (reloading || epoch !== sent.epoch) return DROPPED
@@ -200,7 +228,7 @@ export function createSessionCoordinator(deps: SessionDeps) {
         settle: verdict => {
           if (verdict.kind !== 'live') return done(withoutReplay(verdict))
           if (sent.userId !== verdict.me.id) return done(DROPPED)
-          if (method !== 'GET' && tooOld(sent.at)) return done({ kind: 'stale' })
+          if (!reads && tooOld(sent.at)) return done({ kind: 'stale' })
           void attempt().then(second =>
             done(second.status === 401 ? { kind: 'rejected' } : answered(second))
           )
@@ -260,7 +288,9 @@ export function createSessionCoordinator(deps: SessionDeps) {
       signedIn(user)
       const answer = await turn.ask('GET', '/api/v1/me', STEP_MS)
       const me = answer.status === 200 ? userIn(answer.body) : null
-      if (me) identity = me
+      // Whoever the page is going to show. A late request of the screen before may have ended the
+      // session during that wait, and forgotten who signed in.
+      identity = me ?? user
       return { ...responded(reply), me }
     })
   }
@@ -396,10 +426,14 @@ export function createSessionCoordinator(deps: SessionDeps) {
           if (sent.userId !== before.me.id) return done(DROPPED)
           if (tooOld(sent.at)) return done({ kind: 'stale' })
           const sentEpoch = epoch
-          const change = requestInit('PUT', { currentPassword, newPassword })
+          const change = requestInit(
+            'PUT',
+            { currentPassword, newPassword },
+            expecting(sent.userId)
+          )
           void send('/api/v1/me/password', change).then(answer => {
             if (reloading || epoch !== sentEpoch) return done(DROPPED)
-            if (answer.status !== 401) return done(responded(answer))
+            if (answer.status !== 401) return done(receiveChange(answer, sentEpoch))
             join({ silent: false, settle: after => done(explain(after)) })
           })
         },

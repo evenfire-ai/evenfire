@@ -39,9 +39,8 @@ breaks a rule for any other reason fails.
 ### `no exclusion (no Web Locks)`, `no exclusion (stopped owner)`, `no exclusion (queue of slow turns)`
 
 - **What happens:** pages do not wait for each other. Any of these can follow: the session
-  ends, the cookie of the previous account comes back, a click runs in the account that has
-  just signed in, or the form of an invitation whose session is over closes a session that
-  another page has just opened.
+  ends, the cookie of the previous account comes back, or the form of an invitation whose
+  session is over closes a session that another page has just opened.
 - **When:** the browser has no Web Locks or refuses them (an old browser, or plain HTTP). Or
   a page waited its 15 seconds, because the page with the lock is stopped or because several
   slow ones were ahead, and went on without it: not being able to work would be worse.
@@ -67,23 +66,6 @@ breaks a rule for any other reason fails.
   say that its session is over while the new one is alive. The form of an invitation whose
   session is over may close the new session.
 - **Way out:** sign in again. If the other account is showing, sign out first.
-
-### `external sign-in before the replay`
-
-- **What happens:** a click made as one person runs in the account of another, and nobody is
-  told.
-- **When:** two accounts share the browser, the click needed a renewal, and the other person
-  came back from an external provider in the milliseconds between the last check and sending
-  the click again.
-- **Way out:** the change is visible in the other account and has to be undone by hand.
-
-### `first send`
-
-- **What happens:** the first click in a page runs in the account that signed in from another
-  page. If the page reloads later, its notice does not mention that click.
-- **When:** the page still shows the previous person and the server accepts the cookie, so
-  nothing makes the page ask who it belongs to. The profile form is safe: it says whose it is.
-- **Way out:** reload the page to see the current account, and undo the change there.
 
 ### `signed out elsewhere`
 
@@ -128,6 +110,14 @@ breaks a rule for any other reason fails.
 
 ### Accepted, and not named by the tests
 
+- **A page that still shows the previous account.** All the pages share one cookie, so after
+  somebody else signs in from another page, this one works with the session of the new account
+  until it finds out. Every change says for whom it is, and the server refuses it if the session
+  is of somebody else. The page then loads again and says why: nothing was changed, and what was
+  typed is lost. Two things do not say for whom they are. "Log out" ends the session of the new
+  account, because whoever presses it wants to leave this browser. And a read brings the data of
+  the new account, until the page reloads. A server from before this check ignores what the page
+  says, and makes the change in the new account.
 - **A sign-out that the server did not confirm.** The session may stay open for up to 14 days.
   The page says so and offers to try again, but not after a reload. Changing the password
   closes every session.
