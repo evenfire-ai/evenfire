@@ -47,7 +47,13 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           trigger_phrase: "@claude"
+          # A headless session ends when the parent stops. Deny subagent
+          # fan-out (Agent, and Task on older CLIs) so a review posts its
+          # findings here instead of stopping at "in progress".
           claude_args: |
             --model claude-opus-4-8
+            --disallowedTools "Agent,Task"
+            --allowedTools "Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --append-system-prompt "Review in this single session. Do not spawn subagents or background agents. If git diff origin/<base>...HEAD fails, use gh pr diff. Post the full findings with mcp__github_comment__update_claude_comment before you finish. A checklist that still says work is in progress is not a finished review."
           additional_permissions: |
             actions: read
