@@ -10,7 +10,8 @@ type LoginResult = {
     picture: string | null
     teamId: string | null
     teamName: string | null
-    role: TeamRole
+    /** Null for a V2 session, like both team fields: it belongs to no team. */
+    role: TeamRole | null
   }
 }
 

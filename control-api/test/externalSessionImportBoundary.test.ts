@@ -23,7 +23,9 @@ describe('external user-session verifier import boundary', () => {
         const local = relative(sourceRoot, path)
         if (allowed.has(local)) return false
         const source = readFileSync(path, 'utf8')
-        return /\b(?:verifyExternalSessionToken|verifyUserSessionV2Token)\b/.test(source)
+        return /\b(?:verifyExternalSessionToken|verifyUserSessionV2Token|verifyUserSessionV2TokenIgnoringExpiry)\b/.test(
+          source
+        )
       })
       .map(path => relative(sourceRoot, path))
 

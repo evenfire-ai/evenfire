@@ -54,18 +54,41 @@ function readiness(overrides: Partial<DeploymentReadiness> = {}): DeploymentRead
 }
 
 describe('central user-access rollout compiler', () => {
-  it('keeps the reconstruction defaults dual-compatible and user-visible gates off', () => {
-    expect(loadConfiguredUserAccessIntent({})).toEqual(intent())
+  it('issues and accepts both session contracts by default, with every other V2 gate off', () => {
+    expect(loadConfiguredUserAccessIntent({})).toEqual(intent({ sessionV2Issuance: true }))
     expect(
       compileUserAccessPolicy(loadConfiguredUserAccessIntent({}), reconstructionReadiness)
     ).toMatchObject({
       acceptV1: true,
       issueV1: true,
       acceptV2: true,
+      issueV2: true,
+      renewV2: true,
+      switchCompatibility: true,
+      actionContextV2: false,
+      rpcDelegationV2: false,
+      enforceMinimumClient: false,
+    })
+  })
+
+  it('takes one variable to turn V2 issuance off, and two to turn V2 acceptance off', () => {
+    const compiled = (env: Record<string, string>) =>
+      compileUserAccessPolicy(loadConfiguredUserAccessIntent(env), reconstructionReadiness)
+    const issuanceOff = { CONTROL_API_USER_ACCESS_SESSION_V2_ISSUANCE: 'false' }
+    const acceptanceOff = { CONTROL_API_USER_ACCESS_SESSION_V2_ACCEPTANCE: 'false' }
+    expect(compiled(issuanceOff)).toMatchObject({
+      issueV1: true,
+      acceptV2: true,
       issueV2: false,
       renewV2: false,
-      switchCompatibility: true,
-      enforceMinimumClient: false,
+    })
+    expect(() => compiled(acceptanceOff)).toThrowError(
+      new UserAccessPolicyConfigurationError('session_v2_issuance_requires_acceptance')
+    )
+    expect(compiled({ ...issuanceOff, ...acceptanceOff })).toMatchObject({
+      issueV1: true,
+      acceptV2: false,
+      issueV2: false,
     })
   })
 
@@ -238,19 +261,19 @@ describe('central user-access rollout compiler', () => {
     expect(compareSemanticVersions('unbounded', '2.3.0')).toBeNull()
   })
 
-  it('compiles the runtime policy against the PR 1 deployment readiness', async () => {
+  it('compiles the runtime policy against the deployment readiness', async () => {
     await expect(resolveEffectiveUserAccessPolicy({ intent: intent() })).resolves.toMatchObject({
       acceptV1: true,
       acceptV2: true,
       issueV2: false,
     })
-    // V2 issuance is not deployed in PR 1 (#1222), so configuring it stops startup.
     await expect(
       resolveEffectiveUserAccessPolicy({ intent: intent({ sessionV2Issuance: true }) })
-    ).rejects.toThrowError(
-      new UserAccessPolicyConfigurationError('session_v2_issuance_unavailable')
-    )
-    // Minimum-client enforcement needs V2 issuance, so it stops startup at that gate first.
+    ).resolves.toMatchObject({ acceptV2: true, issueV2: true, renewV2: true })
+    // Neither of these is deployed, so configuring it stops startup.
+    expect(() =>
+      compileUserAccessPolicy(intent({ actionContextV2: true }), reconstructionReadiness)
+    ).toThrowError(new UserAccessPolicyConfigurationError('action_context_unavailable'))
     await expect(
       resolveEffectiveUserAccessPolicy({
         intent: intent({
@@ -260,7 +283,7 @@ describe('central user-access rollout compiler', () => {
         }),
       })
     ).rejects.toThrowError(
-      new UserAccessPolicyConfigurationError('session_v2_issuance_unavailable')
+      new UserAccessPolicyConfigurationError('minimum_client_enforcement_unavailable')
     )
   })
 

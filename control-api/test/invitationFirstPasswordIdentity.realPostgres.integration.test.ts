@@ -6,7 +6,6 @@ import { Pool } from 'pg'
 import request from 'supertest'
 import { initDb } from '../src/db.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
-import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { createUserSession } from '../src/services/auth/userSessionService.js'
 import {
   acceptInvitationById,
@@ -17,9 +16,6 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
-const accessPolicy = vi.hoisted(() => ({ resolveEffectiveUserAccessPolicy: vi.fn() }))
-
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', () => accessPolicy)
 
 vi.mock('../src/db.js', async importOriginal => {
   const real = await importOriginal<typeof import('../src/db.js')>()
@@ -43,19 +39,6 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const FIRST_PASSWORD = 'First-Password-Identity-1!'
-
-const policy = {
-  policyVersion: '1',
-  policyRevision: 'invitation-password-identity-test',
-  acceptV1: false,
-  issueV1: false,
-  acceptV2: true,
-  issueV2: true,
-  renewV2: true,
-  switchCompatibility: false,
-  minimumClientVersion: null,
-  enforceMinimumClient: false,
-} as EffectiveUserAccessPolicy
 
 type IdentityState = {
   name: string | null
@@ -137,7 +120,6 @@ describeRealPostgres('invitation first-password identity on real PostgreSQL', ()
     await initDb(holder.pool)
     teamId = randomUUID()
     await holder.pool.query(`INSERT INTO teams(id, name) VALUES ($1, 'Identity Team')`, [teamId])
-    accessPolicy.resolveEffectiveUserAccessPolicy.mockResolvedValue(policy)
   }, 60_000)
 
   afterAll(async () => {

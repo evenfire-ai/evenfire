@@ -90,8 +90,8 @@ function approvalConsumeResponse(err: ApprovalConsumeError): Record<string, unkn
   }
 }
 
-/** Who approves the trigger: for a V2 session, the subject of its selected path. */
-async function approvalTargetFromV2Grant(
+/** Who approves a trigger that carries an authority: the subject of its selected path. */
+async function approvalTargetFromSelectedGrant(
   grant: WorkflowTriggerGrantResult | null,
   recipeNamespace: string,
   recipeName: string
@@ -107,13 +107,13 @@ async function approvalTargetFromV2Grant(
   return allowed ? target : undefined
 }
 
-function selectedWorkflowGrantFromV2Authority(
+function selectedWorkflowGrantFromAuthority(
   caller: Extract<WorkflowRouteCaller, { kind: 'user-session' }>,
-  authority: WorkflowAuthorityBinding | null | undefined,
+  authority: WorkflowAuthorityBinding,
   recipeNamespace: string,
   recipeName: string
 ): WorkflowTriggerGrantResult {
-  if (caller.session.contract !== 'v2' || !authority) return { granted: false }
+  if (caller.session.contract !== 'v2') return { granted: false }
 
   const binding = authority.binding
   const target = binding.target as Record<string, unknown>
@@ -306,17 +306,17 @@ export async function triggerWorkflow(params: {
     }
   }
 
-  let v1Access: WorkflowAccess | null = null
-  let v2Grant: WorkflowTriggerGrantResult | null = null
+  let access: WorkflowAccess | null = null
+  let selectedGrant: WorkflowTriggerGrantResult | null = null
   let recipeAuthorized = false
   if (caller.kind === 'admin-ui') {
     recipeAuthorized = true
-  } else if (caller.kind === 'user-session' && caller.session.contract === 'v2') {
-    v2Grant = selectedWorkflowGrantFromV2Authority(caller, params.authority, ns, name)
-    recipeAuthorized = v2Grant.granted
+  } else if (caller.kind === 'user-session' && params.authority) {
+    selectedGrant = selectedWorkflowGrantFromAuthority(caller, params.authority, ns, name)
+    recipeAuthorized = selectedGrant.granted
   } else if (caller.kind === 'user-session') {
-    v1Access = await resolveWorkflowAccess(pool, caller.claims.userId, { namespace: ns, name })
-    recipeAuthorized = isWorkflowAccessAllowed(v1Access)
+    access = await resolveWorkflowAccess(pool, caller.claims.userId, { namespace: ns, name })
+    recipeAuthorized = isWorkflowAccessAllowed(access)
   } else {
     recipeAuthorized = await ensureRecipeAuthorized(caller, ns, name)
   }
@@ -329,11 +329,12 @@ export async function triggerWorkflow(params: {
   }
 
   const principalId = getWorkflowPrincipalId(caller)
-  // The team of a run without an approval. A V1 run belongs to none: several
-  // teams may grant the recipe and nobody chose one. A V2 run keeps the team of
-  // its selected path, which is also its authority: resuming it requires the
-  // same team on the run.
-  const teamId = v2Grant?.granted && v2Grant.source === 'team' ? v2Grant.teamId : null
+  // The team of a run without an approval. Without an authority it belongs to
+  // none, whatever the session: several teams may grant the recipe and nobody
+  // chose one. With one, the run keeps the team of the selected path: resuming
+  // it requires the same team on the run.
+  const teamId =
+    selectedGrant?.granted && selectedGrant.source === 'team' ? selectedGrant.teamId : null
   const usageTeamId = caller.kind === 'admin-ui' ? CONTROL_PLANE_ADMIN_USAGE_TEAM_ID : teamId
   const dbActorType: WorkflowRunActorType =
     caller.kind === 'mcp-host-control'
@@ -356,9 +357,9 @@ export async function triggerWorkflow(params: {
   // callers are already authenticated control-plane operators and continue to
   // create admin-attributed runs without impersonating or consuming user approvals.
   if (caller.kind === 'user-session' && triggerRecipe.requiresApproval) {
-    const target = v1Access
-      ? defaultApprover(caller.claims.userId, v1Access)
-      : await approvalTargetFromV2Grant(v2Grant, ns, name)
+    const target = access
+      ? defaultApprover(caller.claims.userId, access)
+      : await approvalTargetFromSelectedGrant(selectedGrant, ns, name)
     if (!target) {
       throw new WorkflowTriggerHttpError(403, {
         error: 'approval_target_not_allowed',

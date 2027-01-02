@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken'
 import { config } from '../config.js'
+import { parseSession } from '../resourceAccessToken.js'
 
 /**
  * Sandbox-UI session cookie service. Cookie shape:
@@ -10,6 +11,7 @@ import { config } from '../config.js'
  *     sub: <userId>,
  *     recipeNs, recipeName,
  *     scope: "sandbox:ui:view",
+ *     sid, sv            (only when minted with a resource token)
  *     iat, exp
  *   }
  *
@@ -34,6 +36,8 @@ export type SandboxUiSessionClaims = {
   iss: string
   aud: string
   scope: string
+  /** The session of the resource token it was minted with. */
+  session?: { sid: string; sv: number }
   iat: number
   exp: number
 }
@@ -41,7 +45,8 @@ export type SandboxUiSessionClaims = {
 export function createSandboxUiSession(
   userId: string,
   recipeNs: string,
-  recipeName: string
+  recipeName: string,
+  session?: { sid: string; sv: number }
 ): string {
   return jwt.sign(
     {
@@ -49,6 +54,7 @@ export function createSandboxUiSession(
       recipeNs,
       recipeName,
       scope: SCOPE,
+      ...(session ? { sid: session.sid, sv: session.sv } : {}),
     },
     config.sandboxUiCookieSecret,
     {
@@ -102,6 +108,10 @@ export function verifySandboxUiSession(
     return null
   }
 
+  const namesSession = payload.sid !== undefined || payload.sv !== undefined
+  const session = namesSession ? parseSession(payload.sid, payload.sv) : undefined
+  if (session === null) return null
+
   return {
     sub: payload.sub,
     recipeNs: payload.recipeNs,
@@ -109,6 +119,7 @@ export function verifySandboxUiSession(
     iss: ISS,
     aud: AUD,
     scope: SCOPE,
+    ...(session ? { session } : {}),
     iat: payload.iat,
     exp: payload.exp,
   }

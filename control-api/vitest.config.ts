@@ -16,6 +16,7 @@ export default defineConfig({
     // the same way.
     alias: Object.fromEntries(
       [
+        '@clerum/action-context-contracts',
         '@clerum/grok-provider-attempt-contract',
         '@clerum/llm-provider-attempt-contract',
         '@clerum/llm-providers',

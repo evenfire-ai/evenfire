@@ -31,15 +31,19 @@ import {
   type Uuid,
   normUid,
   parseKeys,
-  positiveGeneration,
 } from '../../services/gfsWatch/keys.js'
 import {
   GFS_WATCH_CMD_CHANNEL,
   WATCH_CMD_PAYLOAD_LIMIT_BYTES,
+  type WatchCmdSession,
   serializeWatchCmd,
 } from '../../services/gfsWatch/notifySchemas.js'
 import { gfsWatchProcess } from '../../services/gfsWatch/process.js'
-import type { GfsWatchRegistry, WatchSocket } from '../../services/gfsWatch/registry.js'
+import {
+  type GfsWatchRegistry,
+  type WatchSocket,
+  watchBindingOf,
+} from '../../services/gfsWatch/registry.js'
 import { step } from '../../services/gfsWatch/runtime.js'
 import { isTransientInfraError } from '../../services/gfsWatch/transientInfraError.js'
 import {
@@ -215,7 +219,7 @@ export function watchDeadline(ms: number, now: () => number = () => performance.
   }
 }
 
-type Authenticated = { a: AuthenticatedExternalSession; uid: Uuid; g: number }
+type Authenticated = { a: AuthenticatedExternalSession; uid: Uuid; session: WatchCmdSession }
 
 /** The session token, or null when missing or over 4096 characters, the bound every session route applies. */
 function sessionTokenOf(req: Request): string | null {
@@ -224,7 +228,7 @@ function sessionTokenOf(req: Request): string | null {
 }
 
 /**
- * Authentication and the V1 binding, shared by the open and the PUT. Returns
+ * Authentication and the session's binding, shared by the open and the PUT. Returns
  * null once it has written the reply.
  */
 async function authenticateWatch(
@@ -259,19 +263,15 @@ async function authenticateWatch(
     reply(req, res, { status: 401, code: 'session_invalid' })
     return null
   }
-  // The watch binds a stream to (user, authorization generation), which only
-  // a V1 session carries.
-  if (a.contract !== 'v1' || a.authorityContext.contract !== 'v1') {
-    reply(req, res, { status: 409, code: 'session_contract_unsupported' })
-    return null
-  }
-  const uid = normUid(a.authorityContext.userId)
-  const g = positiveGeneration(a.authorityContext.authGeneration)
-  if (uid === null || g === null) {
+  // The binding the registry gives the stream this session opens: the command carries the same.
+  const binding = watchBindingOf(a)
+  if (binding === null) {
     reply(req, res, { status: 401, code: 'session_invalid' })
     return null
   }
-  return { a, uid, g }
+  const session =
+    binding.sid === undefined ? { g: binding.authGeneration } : { sid: binding.sid, sv: binding.sv }
+  return { a, uid: binding.userId, session }
 }
 
 /** Runs one limiter check; returns false once it has written the reply. */
@@ -457,7 +457,7 @@ export function createExternalGfsWatchRouter(deps: ExternalGfsWatchRouterDeps = 
       c: body.data.connId,
       s: body.data.seq,
       u: auth.uid,
-      g: auth.g,
+      ...auth.session,
       // The owner derives the op id of the delta from it; gfsc refuses a non-uuid.
       r: normUid(watchReq.gfsRequestId) ?? (randomUUID() as Uuid),
       keys,

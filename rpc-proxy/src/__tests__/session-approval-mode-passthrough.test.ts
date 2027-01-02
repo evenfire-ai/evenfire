@@ -505,7 +505,8 @@ describe('PATCH /rpc/hosts/:hostRef/sessions/:agent/:chatId/approval-mode', () =
       host,
       VALID_CLAIMS.sub,
       'chatllm',
-      'user-token'
+      'user-token',
+      expect.any(Number)
     )
     expect(sentAssertions).toEqual(['edge-assertion-first', 'edge-assertion-refreshed'])
   })

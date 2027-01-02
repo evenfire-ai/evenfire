@@ -9,7 +9,6 @@ import { rootLogger } from '../src/observability/logger.js'
 import { createAdminAuthRouter } from '../src/routes/admin/auth.js'
 import { HOST_APPROVAL_CHANNEL_LOOKUP_TIMEOUT_MS } from '../src/routes/admin/hostSpecValidation.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
-import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { createControlAdminInvitation } from '../src/services/adminAuthService.js'
 import { type MemberTransaction, signInOidcMember } from '../src/services/auth/oidcMemberSignIn.js'
 import {
@@ -80,22 +79,6 @@ vi.mock('../src/services/invitationFlowRegistrationService.js', async importOrig
   validateInvitationFlowToken: async (token: string, email: string) => ({
     email,
     invitationUuid: token,
-  }),
-}))
-
-vi.mock('../src/services/access/userAccessRuntimePolicy.js', async importOriginal => ({
-  ...(await importOriginal<typeof import('../src/services/access/userAccessRuntimePolicy.js')>()),
-  resolveEffectiveUserAccessPolicy: async (): Promise<EffectiveUserAccessPolicy> => ({
-    policyVersion: '1',
-    policyRevision: 'new-user-channel-grants-test',
-    acceptV1: false,
-    issueV1: false,
-    acceptV2: true,
-    issueV2: true,
-    renewV2: true,
-    switchCompatibility: false,
-    minimumClientVersion: null,
-    enforceMinimumClient: false,
   }),
 }))
 

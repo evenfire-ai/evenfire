@@ -6,23 +6,10 @@ import {
   controlApiRequestWithStatus,
 } from '../controlApiClient.js'
 import { type AuthedRequest, extractAuthToken, requireAuth } from '../middleware/auth.js'
-import {
-  sendWorkflowActionDelegationTransportError,
-  workflowActionDelegationHeaders,
-} from '../workflowActionDelegation.js'
-
-function forwardControlApiError(error: unknown, res: Response, next: NextFunction): void {
-  if (sendWorkflowActionDelegationTransportError(error, res)) return
-  next(error)
-}
+import { refuseActionDelegation } from '../workflowActionDelegation.js'
 
 export function createExternalWorkflowsRouter(): Router {
   const router = Router()
-
-  const delegationOptions = (req: AuthedRequest) => {
-    const extraHeaders = workflowActionDelegationHeaders(req)
-    return Object.keys(extraHeaders).length > 0 ? { extraHeaders } : {}
-  }
 
   router.get(
     '/workflows',
@@ -35,7 +22,7 @@ export function createExternalWorkflowsRouter(): Router {
         })
         res.status(200).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -51,18 +38,18 @@ export function createExternalWorkflowsRouter(): Router {
           res.status(400).json({ error: 'namespace and name are required' })
           return
         }
+        if (refuseActionDelegation(req, res)) return
         const sessionToken = extractAuthToken(req)
         const result = await controlApiRequest(
           'GET',
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}`,
           {
             userSessionToken: sessionToken,
-            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -78,18 +65,18 @@ export function createExternalWorkflowsRouter(): Router {
           res.status(400).json({ error: 'namespace and name are required' })
           return
         }
+        if (refuseActionDelegation(req, res)) return
         const sessionToken = extractAuthToken(req)
         const result = await controlApiRequest(
           'GET',
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/health`,
           {
             userSessionToken: sessionToken,
-            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -111,21 +98,19 @@ export function createExternalWorkflowsRouter(): Router {
           res.status(400).json({ error: 'Idempotency-Key header is required' })
           return
         }
+        if (refuseActionDelegation(req, res)) return
         const { data, status } = await controlApiRequestWithStatus(
           'POST',
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/trigger`,
           {
             userSessionToken: sessionToken,
             body: req.body,
-            extraHeaders: {
-              'idempotency-key': idempotencyKey,
-              ...workflowActionDelegationHeaders(req),
-            },
+            extraHeaders: { 'idempotency-key': idempotencyKey },
           }
         )
         res.status(status).json(data)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -141,6 +126,7 @@ export function createExternalWorkflowsRouter(): Router {
           res.status(400).json({ error: 'namespace and name are required' })
           return
         }
+        if (refuseActionDelegation(req, res)) return
         const sessionToken = extractAuthToken(req)
         const rawLimit = String(req.query?.limit || '').trim()
         const limit = rawLimit ? Number(rawLimit) : 20
@@ -150,12 +136,11 @@ export function createExternalWorkflowsRouter(): Router {
           {
             userSessionToken: sessionToken,
             query: { limit: String(limit) },
-            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -172,18 +157,18 @@ export function createExternalWorkflowsRouter(): Router {
           res.status(400).json({ error: 'namespace, name, and runId are required' })
           return
         }
+        if (refuseActionDelegation(req, res)) return
         const sessionToken = extractAuthToken(req)
         const result = await controlApiRequest(
           'GET',
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts`,
           {
             userSessionToken: sessionToken,
-            ...delegationOptions(req),
           }
         )
         res.status(200).json(result)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )
@@ -201,13 +186,13 @@ export function createExternalWorkflowsRouter(): Router {
           res.status(400).json({ error: 'namespace, name, runId, and artifactName are required' })
           return
         }
+        if (refuseActionDelegation(req, res)) return
         const sessionToken = extractAuthToken(req)
         const result = await controlApiBinaryRequestWithStatus(
           'GET',
           `/external/workflows/${encodeURIComponent(ns)}/${encodeURIComponent(name)}/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactName)}/download`,
           {
             userSessionToken: sessionToken,
-            ...delegationOptions(req),
           }
         )
         res.status(result.status)
@@ -216,7 +201,7 @@ export function createExternalWorkflowsRouter(): Router {
         }
         res.end(result.body)
       } catch (error) {
-        forwardControlApiError(error, res, next)
+        next(error)
       }
     }
   )

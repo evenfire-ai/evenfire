@@ -205,36 +205,17 @@ describeRealPostgres('Workflow recipes of every team of the user (real Postgres)
       return found
     }
 
-    it.each(Object.keys(UNION_SESSIONS).filter(name => name !== 'a V2 session'))(
-      '%s opens exactly the recipes it lists',
-      async name => {
-        const session = await UNION_SESSIONS[name]!(await seedUser())
-        for (const { path, reached, denied } of READS) {
-          expect(await answers(session, path), path).toEqual(
-            perRecipe(recipe =>
-              REACHED.includes(recipe)
-                ? {
-                    status: reached.status,
-                    error: 'error' in reached ? reached.error(recipe) : undefined,
-                  }
-                : { status: 403, error: denied }
-            )
-          )
-        }
-      }
-    )
-
-    it('a V2 session without a delegation still opens none, whatever it reaches', async () => {
-      const session = await issueV2Session(await seedUser())
-      const undelegated = { status: 400, error: 'invalid_action_delegation' }
-      for (const { path, denied } of READS) {
-        // Artifacts ask for the delegation before looking at the recipe.
-        const authorizesFirst = !path.includes('/artifacts')
+    it.each(Object.keys(UNION_SESSIONS))('%s opens exactly the recipes it lists', async name => {
+      const session = await UNION_SESSIONS[name]!(await seedUser())
+      for (const { path, reached, denied } of READS) {
         expect(await answers(session, path), path).toEqual(
           perRecipe(recipe =>
-            authorizesFirst && !REACHED.includes(recipe)
-              ? { status: 403, error: denied }
-              : undelegated
+            REACHED.includes(recipe)
+              ? {
+                  status: reached.status,
+                  error: 'error' in reached ? reached.error(recipe) : undefined,
+                }
+              : { status: 403, error: denied }
           )
         )
       }

@@ -37,11 +37,9 @@ function upstream(status: number): ControlApiError {
   })
 }
 
-// The body control-api sends with every bare 401: requireValidExternalSessionToken for a
-// missing or ended session (control-api/src/middleware/externalSessionAuth.ts) and
-// its service-credential guard (control-api/src/middleware/internalServiceAuth.ts) when it
-// refuses this edge's credential. No body tells the two apart; only the guard adds a
-// refusal header.
+// The bare 401 of control-api's requireValidExternalSessionToken for a missing or ended
+// session (control-api/src/middleware/externalSessionAuth.ts). The refusal of this edge's own
+// credential never reaches these adapters as a 401: the client answers it as a 503.
 const BARE_UNAUTHORIZED_BODY = { error: 'Unauthorized' }
 const BARE_UNAUTHORIZED_REJECTION = { status: 401, body: BARE_UNAUTHORIZED_BODY }
 
@@ -73,8 +71,8 @@ describe('legacy authority adapters', () => {
       )
     ).toHaveLength(2)
 
-    // /me: a bare 401 is no verdict on the session (it may be this edge's refused
-    // credential), so it reads as absence.
+    // /me: control-api ends a session here with its envelope, so a bare 401 is no verdict
+    // on the session and reads as absence.
     clientMock.controlApiRequest.mockRejectedValueOnce(bareUnauthorized())
     await expect(getMe(auth.userId, auth.teamId, auth.sessionToken)).resolves.toBeNull()
 

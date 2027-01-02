@@ -79,6 +79,7 @@ type Config = {
   rpcJwtIssuer: string
   rpcJwtAudience: string
   rpcTokenTtlSeconds: number
+  resourceTokenTtlSeconds: number
   hostSecretLabelKey: string
   hostSecretLabelValue: string
   policyAuthAudience: string
@@ -575,6 +576,23 @@ function intervalMsFromEnv(
   return value
 }
 
+// How long a stream keeps delivering after its session is revoked is what is left
+// of its token, hence the ceiling. Below the floor a token would expire before a
+// stream opened with it could deliver anything.
+const RESOURCE_TOKEN_MIN_TTL_SECONDS = 60
+const RESOURCE_TOKEN_MAX_TTL_SECONDS = 300
+
+function resourceTokenTtlSecondsFromEnv(): number {
+  const name = 'CONTROL_API_RESOURCE_TOKEN_TTL_SECONDS'
+  const value = positiveIntegerFromEnv(name, 120)
+  if (value < RESOURCE_TOKEN_MIN_TTL_SECONDS || value > RESOURCE_TOKEN_MAX_TTL_SECONDS) {
+    throw new Error(
+      `${name} must be an integer between ${RESOURCE_TOKEN_MIN_TTL_SECONDS} and ${RESOURCE_TOKEN_MAX_TTL_SECONDS}`
+    )
+  }
+  return value
+}
+
 // Also the target namespace for the allowlist ConfigMap (cross-service contract):
 // mcp-host + WRC read `clerum-llm-allowed-models` from here — see
 // services/llmAllowedModelsConfigMap.ts.
@@ -932,6 +950,7 @@ export const config: Config = {
   rpcJwtIssuer: requiredOrDevDefault('CONTROL_API_RPC_JWT_ISSUER', 'control-api'),
   rpcJwtAudience: requiredOrDevDefault('CONTROL_API_RPC_JWT_AUDIENCE', 'rpc-proxy'),
   rpcTokenTtlSeconds: Number(process.env.CONTROL_API_RPC_TOKEN_TTL_SECONDS || 300),
+  resourceTokenTtlSeconds: resourceTokenTtlSecondsFromEnv(),
   hostSecretLabelKey: process.env.CONTROL_API_HOST_SECRET_LABEL_KEY || 'clerum.io/host-secret',
   hostSecretLabelValue: process.env.CONTROL_API_HOST_SECRET_LABEL_VALUE || 'true',
   policyAuthAudience: process.env.CONTROL_API_POLICY_AUTH_AUDIENCE || 'control-api',

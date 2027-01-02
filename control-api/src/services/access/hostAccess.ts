@@ -5,6 +5,7 @@ import {
   type GrantedAccess,
   type GrantedAccessRow,
   accessByResourceSql,
+  isAccessAllowed,
   reachedByUserSql,
   toGrantedAccess,
 } from './membershipGrants.js'
@@ -73,9 +74,7 @@ export async function hostAccessOf(
   )
 }
 
-export function isHostAccessAllowed(access: HostAccess): boolean {
-  return access.direct || access.teams.length > 0
-}
+export const isHostAccessAllowed: (access: HostAccess) => boolean = isAccessAllowed
 
 /**
  * The Hosts of `access` in the order to read them: the direct ones first. Enough

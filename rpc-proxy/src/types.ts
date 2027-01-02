@@ -90,4 +90,9 @@ export type ResolvedServerConnection = {
   url: string
   headers: Record<string, string>
   attributionBindingStatus?: 'recorded' | 'unavailable'
+  /**
+   * When control-api's last answer that the user reaches this Host arrived.
+   * Absent when it gave none, as for a V2 action.
+   */
+  accessConfirmedAtMs?: number
 }

@@ -42,6 +42,10 @@ export interface GrantedAccess {
   teams: Array<{ teamId: string }>
 }
 
+/** Whether the user reaches the resource at all. */
+export const isAccessAllowed = (access: GrantedAccess): boolean =>
+  access.direct || access.teams.length > 0
+
 export interface GrantedAccessRow {
   resource: string
   direct: boolean

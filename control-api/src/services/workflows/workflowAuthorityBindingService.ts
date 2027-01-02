@@ -444,7 +444,7 @@ function workflowTriggerIdentity(authority: WorkflowAuthorityBinding): {
 
 /**
  * The trigger row check, run inside the run or approval insert transaction.
- * The route's single `requireWorkflowActionAuthority` checkpoint already
+ * The `requireWorkflowActionAuthority` that produced the authority already
  * selected the path and compared its authorization revision, so this check
  * captures nothing beforehand and compares no fingerprint: it locks and
  * re-reads only the rows the selected path is bound to. A session or user

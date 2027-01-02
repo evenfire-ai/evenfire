@@ -68,9 +68,9 @@ export class ControlApiNonJsonResponseError extends ControlApiError {
  * is the exception and answers a bare 401. Every route behind
  * its `requireValidExternalSessionToken` (`/external/users/*` except `/me`,
  * `/external/teams/*`, `/external/members/*` and the other session-plane routes) answers
- * an ended session with a bare 401, the same body its service-credential guard sends when
- * it refuses this edge's credential. Only the guard's refusal header tells the two apart
- * (isControlApiServiceCredentialRejection).
+ * an ended session with a bare 401. The refusal of this edge's own credential, which
+ * control-api sends with that same body, is never a 401 here
+ * (ControlApiCredentialRefusedError).
  */
 export function isControlApiInvalidSession(error: unknown): error is ControlApiError {
   if (!(error instanceof ControlApiError) || error.status !== 401) return false
@@ -94,15 +94,45 @@ const INTERNAL_SERVICE_AUTH_REFUSAL_HEADER = 'x-internal-service-auth-refusal'
 const INTERNAL_SERVICE_CREDENTIAL_REJECTED = 'service_credential_rejected'
 
 /**
- * A 401 in which control-api refused this edge's own service credential, not the member's
- * session: an outage of the edge, which signing in again cannot fix.
+ * control-api refused this edge's own service credential. That is an outage of the edge, which
+ * signing in again cannot fix, so routes see the 503 of an unavailable authority: read as a 401
+ * it would end sessions that are still valid. `upstreamStatus` is the status that came back.
  */
-export function isControlApiServiceCredentialRejection(error: unknown): error is ControlApiError {
-  return (
-    error instanceof ControlApiError &&
-    error.status === 401 &&
-    error.headers[INTERNAL_SERVICE_AUTH_REFUSAL_HEADER] === INTERNAL_SERVICE_CREDENTIAL_REJECTED
+export class ControlApiCredentialRefusedError extends ControlApiError {
+  readonly upstreamStatus = 401
+  constructor() {
+    super(
+      "Control API refused this edge's service credential",
+      503,
+      { error: 'authority_unavailable' },
+      { 'retry-after': '2', 'cache-control': 'no-store' }
+    )
+  }
+}
+
+/**
+ * Every call to a control-api route that checks the service credential passes its response
+ * here first. The cause is logged here because past this point the refusal is a 503 like any
+ * other.
+ */
+function assertServiceCredentialAccepted(response: Response): void {
+  if (
+    response.status !== 401 ||
+    response.headers.get(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER) !==
+      INTERNAL_SERVICE_CREDENTIAL_REJECTED
+  ) {
+    return
+  }
+  void response.body?.cancel().catch(() => undefined)
+  const error = new ControlApiCredentialRefusedError()
+  // The request path is left out: it can carry an invitation token.
+  console.error(
+    JSON.stringify({
+      msg: "control-api refused this edge's service credential",
+      ...controlApiFailureLogFields(error),
+    })
   )
+  throw error
 }
 
 export type ControlApiTransportOperation = 'read' | 'mutation'
@@ -148,14 +178,17 @@ export const UNUSABLE_CONTROL_API_ANSWER = 'unusable_answer'
 
 /**
  * What an edge route may log about a failed control-api call: the error's class and, when
- * control-api answered, the status it answered (for a non-JSON body, the status that came back,
- * not the 502 this client turns it into). Never the message, which embeds the control-api path
- * and upstream error text, and never the body.
+ * control-api answered, the status it answered (for a non-JSON body or a refused service
+ * credential, the status that came back, not the 502 or 503 this client turns it into). Never
+ * the message, which embeds the control-api path and upstream error text, and never the body.
  */
 export function controlApiFailureLogFields(error: unknown): ControlApiFailureLogFields {
   // `constructor.name`, not `name`: ControlApiNonJsonResponseError inherits ControlApiError's.
   const errorClass = error instanceof Error ? error.constructor.name : typeof error
-  if (error instanceof ControlApiNonJsonResponseError) {
+  if (
+    error instanceof ControlApiNonJsonResponseError ||
+    error instanceof ControlApiCredentialRefusedError
+  ) {
     return { error: errorClass, upstreamStatus: error.upstreamStatus }
   }
   if (error instanceof ControlApiError) return { error: errorClass, upstreamStatus: error.status }
@@ -234,14 +267,6 @@ function forwardableResponseHeaders(headers: Headers, status: number): Record<st
   // transient authority failure. Only that literal value is relayed.
   if (status === 503 && headers.get('cache-control')?.trim().toLowerCase() === 'no-store') {
     result['cache-control'] = 'no-store'
-  }
-  // Kept for isControlApiServiceCredentialRejection, and only as its one literal value. No
-  // relay allowlist names it, so it never reaches a public response.
-  if (
-    status === 401 &&
-    headers.get(INTERNAL_SERVICE_AUTH_REFUSAL_HEADER) === INTERNAL_SERVICE_CREDENTIAL_REJECTED
-  ) {
-    result[INTERNAL_SERVICE_AUTH_REFUSAL_HEADER] = INTERNAL_SERVICE_CREDENTIAL_REJECTED
   }
   return result
 }
@@ -332,6 +357,7 @@ export async function controlApiRequestWithStatus<T>(
   } catch {
     throw new ControlApiTransportError(operation, 'dispatch')
   }
+  assertServiceCredentialAccepted(response)
 
   let raw: string
   try {
@@ -398,7 +424,6 @@ export async function controlApiBinaryRequestWithStatus(
   options?: {
     query?: ControlApiQuery
     userSessionToken?: string
-    extraHeaders?: Record<string, string>
   }
 ): Promise<{ body: Buffer; status: number; headers: Record<string, string> }> {
   // Build and validate the URL before any credential enters a request object.
@@ -411,11 +436,9 @@ export async function controlApiBinaryRequestWithStatus(
   if (options?.userSessionToken) {
     headers['x-user-session-token'] = options.userSessionToken
   }
-  if (options?.extraHeaders) {
-    Object.assign(headers, options.extraHeaders)
-  }
 
   const response = await fetch(url, { method, headers })
+  assertServiceCredentialAccepted(response)
   if (!response.ok) {
     let parsed: unknown = null
     const raw = await readResponseText(response)
@@ -457,6 +480,7 @@ export async function controlApiStreamRequest(
     extraHeaders?: Record<string, string>
     signal?: AbortSignal
     body?: unknown
+    /** `false` returns a failed response as is, except a refusal of the service credential. */
     throwOnHttpError?: boolean
     redirect?: RequestRedirect
   }
@@ -486,6 +510,7 @@ export async function controlApiStreamRequest(
     fetchInit.duplex = 'half'
   }
   const response = await fetch(url, fetchInit)
+  assertServiceCredentialAccepted(response)
   if (!response.ok && options?.throwOnHttpError !== false) {
     let parsed: unknown = null
     const raw = await readResponseText(response)
@@ -505,9 +530,10 @@ export async function controlApiStreamRequest(
 }
 
 /**
- * PUBLIC passthrough GET to control-api. Unlike the other helpers this does NOT
- * parse JSON, attach a user session, or throw on a non-2xx status — it relays
- * control-api's response verbatim (status, content-type, body). Used by the OAuth
+ * PUBLIC passthrough GET to control-api, for routes that do not check the
+ * service credential. Unlike the other helpers this does NOT parse JSON, attach
+ * a user session, or throw on a non-2xx status — it relays control-api's
+ * response verbatim (status, content-type, body). Used by the OAuth
  * callback route, where the provider redirects the user's browser to a public,
  * state-authenticated control-api endpoint that returns an HTML page on success
  * or a JSON error otherwise. `rawQueryString` (leading '?') is appended as-is so

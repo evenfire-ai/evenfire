@@ -33,10 +33,8 @@ const PROPAGATED = new Set([400, 401, 403, 409, 426, 429])
  * reach the client), and it carries `x-watch-error`, which the route sets on
  * every non-2xx it sends. Anything else becomes a 503 watch_reopen the client
  * retries: a 3xx, an unlisted status (404, 405, 415, ...), or a listed one
- * written elsewhere in control-api, such as a 500 of its global error handler
- * or the bare 401 of its service-credential gate refusing this edge's
- * credential. Relayed, that 401 would end a session that is still valid and
- * keep it ended after the credential is fixed.
+ * written elsewhere, such as a 500 of control-api's global error handler or the
+ * client's 503 for a refusal of this edge's service credential.
  */
 function isWatchRouteFailure(error: ControlApiError): boolean {
   const status = error.status

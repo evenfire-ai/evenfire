@@ -346,7 +346,7 @@ describe('V1 Host access route refuses to sign when the RPC token ends in the se
     const response = await request(app).get(hostPath()).set('x-rpc-access-token', rpcToken)
 
     expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     // Witness: authorization ran to the end before the refusal.
     expect(db.query).toHaveBeenCalledTimes(1)
     expect(gatewayCalls).toHaveLength(1)
@@ -365,7 +365,7 @@ describe('V1 Host access route refuses to sign when the RPC token ends in the se
       .send(DIRECT_BINDING_BODY)
 
     expect(response.status).toBe(401)
-    expect(response.body).toEqual({ error: 'Unauthorized' })
+    expect(response.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
     expect(db.query).toHaveBeenCalledTimes(1)
     expect(gatewayCalls).toHaveLength(1)
     expect(bindingService.bind).not.toHaveBeenCalled()

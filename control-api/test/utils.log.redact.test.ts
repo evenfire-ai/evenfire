@@ -19,6 +19,24 @@ describe('token-leak redaction', () => {
     expect(TOKEN_LEAK_REDACT_PATHS).toContain("req.headers['x-service-token']")
   })
 
+  it('redacts the token of the user that rpc-proxy relays', () => {
+    expect(REQUIRED_REDACT_PATHS).toContain("req.headers['x-rpc-access-token']")
+    expect(REQUIRED_REDACT_PATHS).toContain("headers['x-rpc-access-token']")
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    const headers = { 'x-rpc-access-token': 'user-token-fixture', accept: 'application/json' }
+    logger.info({ req: { headers }, headers }, 'relayed call')
+    expect(lines).toHaveLength(1)
+    const { req, headers: outbound } = JSON.parse(lines[0]!)
+    expect([req.headers, outbound]).toEqual(Array(2).fill({ accept: 'application/json' }))
+  })
+
   it('redacts the workflow action delegation at request and outbound header sinks', () => {
     for (const path of [
       "req.headers['x-evenfire-action-delegation']",

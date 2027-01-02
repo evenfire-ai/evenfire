@@ -191,12 +191,34 @@ describe('POST /rpc/hosts/:hostRef/wake control-api passthrough', () => {
     expect(response.body).toEqual({ error: 'Host wake rate limited', retryAfterSeconds: 30 })
   })
 
-  it('a control-api auth rejection is mirrored with its status', async () => {
-    controlApiMock.requestHostWakeFromControlApi.mockResolvedValue({ kind: 'auth', status: 401 })
+  it.each([
+    {
+      refusal: { rejected: true, status: 401, code: 'session_not_live' },
+      status: 401,
+      body: { error: 'Unauthorized', code: 'session_not_live' },
+    },
+    {
+      refusal: { denied: true, code: 'host_access_revoked' },
+      status: 403,
+      body: { error: 'Forbidden: user cannot access this host', code: 'host_access_revoked' },
+    },
+  ])('a refused wake answers $status as a refused resolve does', async answer => {
+    controlApiMock.requestHostWakeFromControlApi.mockResolvedValue({
+      kind: 'refused',
+      refusal: answer.refusal,
+    })
 
-    const response = await postWake(makeApp()).expect(401)
+    const response = await postWake(makeApp()).expect(answer.status)
 
-    expect(response.body).toEqual({ error: 'Control API rejected the rpc access token' })
+    expect(response.body).toEqual(answer.body)
+  })
+
+  it('a control-api 401 that is not about the caller answers 503', async () => {
+    controlApiMock.requestHostWakeFromControlApi.mockResolvedValue({ kind: 'service-unauthorized' })
+
+    const response = await postWake(makeApp()).expect(503)
+
+    expect(response.body).toEqual({ error: 'authority_unavailable' })
   })
 
   it('an out-of-union wake response kind answers 502 instead of hanging', async () => {

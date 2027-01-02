@@ -18,6 +18,7 @@ import {
 } from '../../middleware/passwordLoginAdmission.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { type AuthClaims, RpcScope, TEAM_ROLES } from '../../profileTypes.js'
+import { hostAccessOf } from '../../services/access/hostAccess.js'
 import { getLiveTeamMembership } from '../../services/access/liveTeamAuthorization.js'
 import { resolveEffectiveUserAccessPolicy } from '../../services/access/userAccessRuntimePolicy.js'
 import { authenticateExternalUserSession } from '../../services/auth/externalSessionAuthentication.js'
@@ -37,11 +38,7 @@ import {
   revokeLegacyUserSession,
   revokeUserSession,
 } from '../../services/auth/userSessionService.js'
-import {
-  getTeamAgents,
-  getUserAgents,
-  requestProfilePasswordReset,
-} from '../../services/directory/index.js'
+import { requestProfilePasswordReset } from '../../services/directory/index.js'
 import {
   SANDBOX_UI_RPC_HOST_REF,
   issueRpcAccessToken,
@@ -56,8 +53,8 @@ const PASSWORD_RESET_RATE_LIMIT_PER_MINUTE = 5
 /**
  * What an external client says about its session format: its version (header
  * or body) and its requested contract. Session authentication reads it, and
- * password login and Desktop sign-in redeem select the session representation
- * they issue from it.
+ * password login, Profile UI's OIDC sign-in and Desktop sign-in redeem select
+ * the session representation they issue from it.
  */
 export function externalSessionClient(req: {
   body?: unknown
@@ -369,48 +366,35 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
     }
   )
 
-  router.post(
-    '/external/auth/session/renew',
-    requireExternalSessionRateLimitContext({ purpose: 'renew', client: externalSessionClient }),
-    requireAuthenticatedExternalUserRateLimitContext,
-    async (req: ExternalAuthedRequest, res, next) => {
-      try {
-        const token = extractRouteSessionToken(req)
-        if (!token || token.length > 4096) {
-          sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
-          return
-        }
-        const authentication = req.externalSessionAuthentication!
-        const renewal = await renewExternalUserSession(token, {
-          client: externalSessionClient(req),
-          policy: authentication.policy,
-          onDatabaseFailure: externalSessionDatabaseFailure,
-        })
-        if (renewal.status === 'upgrade_required') {
-          sendPublicApiError(req, res, 426, 'upgrade_required', 'A newer client is required.')
-          return
-        }
-        if (renewal.status !== 'renewed') {
-          sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
-          return
-        }
-        return res.status(200).json({
-          token: renewal.session.token,
-          sessionContract: 'v2',
-          expiresInSeconds: renewal.session.expiresInSeconds,
-          absoluteExpiresAt: renewal.session.identity.absoluteExpiresAt.toISOString(),
-        })
-      } catch (error) {
-        handleExternalAuthorityUnavailable(
-          error,
-          req,
-          res,
-          next,
-          'Session authority is temporarily unavailable.'
-        )
+  router.post('/external/auth/session/renew', async (req: ExternalAuthedRequest, res, next) => {
+    try {
+      const token = extractRouteSessionToken(req)
+      if (!token || token.length > 4096) {
+        sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
+        return
       }
+      const renewal = await renewExternalUserSession(token, {
+        client: externalSessionClient(req),
+        onDatabaseFailure: externalSessionDatabaseFailure,
+      })
+      if (renewal.status === 'upgrade_required') {
+        sendPublicApiError(req, res, 426, 'upgrade_required', 'A newer client is required.')
+        return
+      }
+      if (renewal.status !== 'renewed') {
+        sendPublicApiError(req, res, 401, 'invalid_session', 'The session is not valid.')
+        return
+      }
+      return res.status(200).json({
+        token: renewal.session.token,
+        sessionContract: 'v2',
+        expiresInSeconds: renewal.session.expiresInSeconds,
+        absoluteExpiresAt: renewal.session.identity.absoluteExpiresAt.toISOString(),
+      })
+    } catch (error) {
+      handleExternalSessionBackendFailure(error, req, res, next)
     }
-  )
+  })
 
   router.post(
     '/external/auth/session/logout',
@@ -563,16 +547,9 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
           return res.status(403).json({ error: 'sandbox_ui_host_ref_exclusive' })
         }
         if (agentHostRefs.length > 0) {
-          const userAgents = await getUserAgents(claims.userId)
-          const grantedHostRefs = new Set(userAgents.agentNames)
-          if (liveTeam) {
-            const teamAgents = await getTeamAgents(liveTeam.teamId)
-            for (const agentName of teamAgents.agentNames) grantedHostRefs.add(agentName)
-          }
-          if (agentHostRefs.some(hostRef => !grantedHostRefs.has(hostRef))) {
-            return res.status(403).json({
-              error: liveTeam ? 'host_access_denied' : 'direct_host_access_required',
-            })
+          const access = await hostAccessOf(pool, claims.userId)
+          if (agentHostRefs.some(hostRef => !access.has(hostRef))) {
+            return res.status(403).json({ error: 'host_access_denied' })
           }
         }
 
@@ -582,12 +559,7 @@ export function createExternalAuthRouter(gateway: K8sGateway): Router {
         // paying the sandbox UI recipe lookup cost or receiving unused grants.
         if (
           requestsSandboxUiScope &&
-          (await userHasUiBearingRecipeAccess(
-            claims.userId,
-            gateway,
-            pool,
-            liveTeam?.teamId ?? null
-          ))
+          (await userHasUiBearingRecipeAccess(claims.userId, gateway, pool))
         ) {
           extraScopes.push('sandbox:ui:view')
         }

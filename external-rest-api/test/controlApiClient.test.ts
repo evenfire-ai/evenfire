@@ -1,15 +1,21 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { config } from '../src/config.js'
 import {
   ControlApiError,
   ControlApiNonJsonResponseError,
   ControlApiTransportError,
   controlApiBinaryRequestWithStatus,
+  controlApiFailureLogFields,
   controlApiRequest,
   controlApiRequestWithStatus,
   controlApiStreamRequest,
-  isControlApiServiceCredentialRejection,
 } from '../src/controlApiClient.js'
 import { withExternalRequestContext } from '../src/requestContext.js'
+import {
+  type ControlApiServiceGate,
+  SERVICE_AUTH_REFUSAL_HEADER,
+  startControlApiServiceGate,
+} from './helpers/controlApiServiceGate.js'
 
 const ALLOWED_HEADERS = {
   'retry-after': '17',
@@ -76,50 +82,94 @@ describe('controlApiClient error headers', () => {
   })
 })
 
-describe("controlApiClient: control-api's service-credential refusal header", () => {
-  afterEach(() => vi.unstubAllGlobals())
+describe("controlApiClient: control-api's refusal of the service credential", () => {
+  let gate: ControlApiServiceGate
+  const previousBaseUrl = config.controlApiBaseUrl
+  let logged: ReturnType<typeof vi.spyOn>
 
-  const REFUSAL_HEADER = 'x-internal-service-auth-refusal'
-
-  /** control-api's bare 401 body with the gate's refusal header, at `status` and `value`. */
-  function answersWithRefusalHeader(status: number, value: string) {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ error: 'Unauthorized' }), {
-          status,
-          headers: { 'content-type': 'application/json', [REFUSAL_HEADER]: value },
-        })
-      )
-    )
-  }
-
-  const request = () =>
-    controlApiRequest('POST', '/external/invitations/desktop-authorization', { body: {} })
-
-  it('keeps it on a 401 with its one value, and reads that 401 as a credential refusal', async () => {
-    answersWithRefusalHeader(401, 'service_credential_rejected')
-
-    const error = await captureError(request)
-
-    expect(error.status).toBe(401)
-    expect(error.headers).toEqual({ [REFUSAL_HEADER]: 'service_credential_rejected' })
-    expect(isControlApiServiceCredentialRejection(error)).toBe(true)
+  beforeAll(async () => {
+    gate = await startControlApiServiceGate()
+  })
+  afterAll(() => gate.close())
+  beforeEach(() => {
+    config.controlApiBaseUrl = gate.baseUrl
+    logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    config.controlApiBaseUrl = previousBaseUrl
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
+  const PATH = '/external/invitations/token/fixture-invitation-token'
+  const options = { userSessionToken: 'fixture-session-token' }
+  const requests = [
+    ['JSON request', () => controlApiRequestWithStatus('GET', PATH, options)],
+    ['binary request', () => controlApiBinaryRequestWithStatus('GET', PATH, options)],
+    ['stream request', () => controlApiStreamRequest('GET', PATH, options)],
+    [
+      'stream request that returns failed responses',
+      () => controlApiStreamRequest('GET', PATH, { ...options, throwOnHttpError: false }),
+    ],
+  ] as const
+
+  it.each(requests)('%s: is a retryable 503 of the authority', async (_name, work) => {
+    const error = await captureError(work)
+
+    expect(error).toMatchObject({
+      status: 503,
+      body: { error: 'authority_unavailable' },
+      headers: { 'retry-after': '2', 'cache-control': 'no-store' },
+    })
+    // Some routes read the upstream status out of the message.
+    expect(error.message).not.toMatch(/\(\d+\)/)
+    expect(controlApiFailureLogFields(error)).toEqual({
+      error: 'ControlApiCredentialRefusedError',
+      upstreamStatus: 401,
+    })
+  })
+
+  it.each(requests)('%s: logs the cause once, and no request data', async (_name, work) => {
+    await captureError(work)
+
+    expect(logged.mock.calls).toEqual([
+      [
+        JSON.stringify({
+          msg: "control-api refused this edge's service credential",
+          error: 'ControlApiCredentialRefusedError',
+          upstreamStatus: 401,
+        }),
+      ],
+    ])
+  })
+
+  // Only the gate's exact answer is a refusal: a session's own 401 carries no mark, and control-api
+  // writes none of the marked ones.
   it.each([
-    ['a 403', 403, 'service_credential_rejected'],
-    ['a 503', 503, 'service_credential_rejected'],
+    ['an unmarked 401', 401, undefined],
     ['a 401 with another value', 401, 'session_rejected'],
     ['a 401 with the value in another case', 401, 'Service_Credential_Rejected'],
-  ])('drops it on %s', async (_label, status, value) => {
-    answersWithRefusalHeader(status, value)
+    ['a marked 403', 403, 'service_credential_rejected'],
+    ['a marked 503', 503, 'service_credential_rejected'],
+  ])('leaves %s as it came', async (_label, status, mark) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json(
+          { error: 'Unauthorized' },
+          { status, ...(mark ? { headers: { [SERVICE_AUTH_REFUSAL_HEADER]: mark } } : {}) }
+        )
+      )
+    )
 
-    const error = await captureError(request)
-
-    expect(error.status).toBe(status)
-    expect(error.headers).not.toHaveProperty(REFUSAL_HEADER)
-    expect(isControlApiServiceCredentialRejection(error)).toBe(false)
+    for (const [, work] of requests.slice(0, 3)) {
+      expect(await captureError(work)).toMatchObject({
+        status,
+        body: { error: 'Unauthorized' },
+        headers: {},
+      })
+    }
+    expect(logged).not.toHaveBeenCalled()
   })
 })
 

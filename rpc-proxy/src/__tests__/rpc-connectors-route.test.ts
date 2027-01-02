@@ -14,7 +14,10 @@ const controlApiMock = vi.hoisted(() => {
   // mocked module must expose the real class shape — otherwise the import is
   // undefined and the instanceof check throws.
   class ControlApiConnectorsRejectedError extends Error {
-    constructor(readonly status: 401 | 403) {
+    constructor(
+      readonly status: 401 | 403,
+      readonly code: string | null = null
+    ) {
       super(`Control API rejected connectors read (${status})`)
       this.name = 'ControlApiConnectorsRejectedError'
     }
@@ -137,10 +140,21 @@ describe('GET /rpc/connectors', () => {
   it('maps a control-api 401 to a client 401 (keeps token refresh alive)', async () => {
     authTokenMock.verifyRpcToken.mockReturnValue(claims(['mcp:servers:list']))
     controlApiMock.fetchUserConnectorsFromControlApi.mockRejectedValue(
-      new controlApiMock.ControlApiConnectorsRejectedError(401)
+      new controlApiMock.ControlApiConnectorsRejectedError(401, 'invalid_token')
     )
     const res = await request(makeApp()).get('/rpc/connectors').set('authorization', 'Bearer tok')
     expect(res.status).toBe(401)
+    expect(res.body).toEqual({ error: 'Unauthorized', code: 'invalid_token' })
+  })
+
+  it('answers 503 to a control-api 401 that is not about the user', async () => {
+    authTokenMock.verifyRpcToken.mockReturnValue(claims(['mcp:servers:list']))
+    controlApiMock.fetchUserConnectorsFromControlApi.mockRejectedValue(
+      new controlApiMock.ControlApiConnectorsRejectedError(401)
+    )
+    const res = await request(makeApp()).get('/rpc/connectors').set('authorization', 'Bearer tok')
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'authority_unavailable' })
   })
 
   it('maps a control-api 403 to a client 403 (not 500)', async () => {

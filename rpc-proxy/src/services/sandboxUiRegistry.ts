@@ -1,5 +1,6 @@
 import { config } from '../config.js'
 import { emitRegistryLookup } from '../observability/sandboxUiAudit.js'
+import { type UserTokenRefusalCode, userTokenRefusalCode } from './controlApiRefusal.js'
 
 /**
  * Sandbox-UI registry client. Calls control-api's
@@ -12,10 +13,10 @@ import { emitRegistryLookup } from '../observability/sandboxUiAudit.js'
  * though control-api always returns `namespace: "sandbox-ui"`, rpc-proxy
  * still double-checks here (defence-in-depth against a registry bug).
  *
- * 5s TTL cache. Both positive AND negative results are cached so a
- * recipe-not-found / not-ready answer doesn't hammer control-api at the
- * user's click rate. The TTL is short enough that a recipe deploying →
- * active transition is reflected on the next click.
+ * 5s TTL cache, for the lookups that name no user. Both positive AND negative
+ * results are cached so a recipe-not-found / not-ready answer doesn't hammer
+ * control-api at the rate of the view proxy. An answer about a user is asked
+ * for each time: a grant that is added or removed counts at once.
  */
 
 export type RegistryService = {
@@ -38,8 +39,12 @@ type RegistryLookupValue =
   | { kind: 'not_found' }
   | { kind: 'not_ready'; reason: string }
   | { kind: 'forbidden' }
+  | { kind: 'token_refused'; code: UserTokenRefusalCode }
   | { kind: 'misconfigured'; reason: 'port_not_allowed'; port: number }
   | { kind: 'error'; status: number }
+
+/** Who a lookup is for, and the resource token they came with, if they did. */
+export type RegistryUser = { userId: string; resourceToken?: string }
 
 export type RegistryLookupResult = RegistryLookupValue & { cacheHit: boolean }
 
@@ -51,13 +56,6 @@ type CacheEntry = {
 }
 
 const cache = new Map<string, CacheEntry>()
-
-function cacheKey(ns: string, name: string, forUser?: string, forTeam?: string): string {
-  const suffixes: string[] = []
-  if (forUser) suffixes.push(`u:${forUser}`)
-  if (forTeam) suffixes.push(`t:${forTeam}`)
-  return suffixes.length > 0 ? `${ns}/${name}|${suffixes.join('|')}` : `${ns}/${name}`
-}
 
 function now(): number {
   return Date.now()
@@ -72,11 +70,12 @@ function controlApiBaseUrl(): string {
   return config.controlApiBaseUrl.replace(/\/+$/, '')
 }
 
-function controlApiHeaders(): Record<string, string> {
+function controlApiHeaders(resourceToken?: string): Record<string, string> {
   return {
     authorization: `Bearer ${config.controlApiServiceToken}`,
     'x-service-token': config.controlApiServiceName,
     accept: 'application/json',
+    ...(resourceToken ? { 'x-rpc-access-token': resourceToken } : {}),
   }
 }
 
@@ -120,21 +119,16 @@ function parseEntry(raw: unknown, expectedNamespace: string): RegistryEntry | nu
 async function fetchUncached(
   ns: string,
   name: string,
-  forUser: string | undefined,
-  forTeam: string | undefined
+  user: RegistryUser | undefined
 ): Promise<RegistryLookupValue> {
   const base = `${controlApiBaseUrl()}/internal/sandbox-ui/registry/${encodeURIComponent(ns)}/${encodeURIComponent(name)}`
-  const params = new URLSearchParams()
-  if (forUser) params.set('forUser', forUser)
-  if (forTeam) params.set('forTeam', forTeam)
-  const query = params.toString()
-  const url = query ? `${base}?${query}` : base
+  const url = user ? `${base}?${new URLSearchParams({ forUser: user.userId })}` : base
 
   let response: Response
   try {
     response = await fetch(url, {
       method: 'GET',
-      headers: controlApiHeaders(),
+      headers: controlApiHeaders(user?.resourceToken),
     })
   } catch {
     return { kind: 'error', status: 502 }
@@ -158,9 +152,11 @@ async function fetchUncached(
   // service-token auth failed — coerce to 500 like 401, since that's a
   // configuration issue, not a user-facing one.
   if (response.status === 403) {
-    return forUser ? { kind: 'forbidden' } : { kind: 'error', status: 500 }
+    return user ? { kind: 'forbidden' } : { kind: 'error', status: 500 }
   }
   if (response.status === 401) {
+    const code = userTokenRefusalCode(await response.text().catch(() => ''))
+    if (code) return { kind: 'token_refused', code }
     // Auth misconfig between rpc-proxy and control-api — bubble up as a
     // 500-class error so the caller serves a clean 500, not a 401 the user
     // would interpret as their own credentials being wrong.
@@ -196,23 +192,21 @@ async function fetchUncached(
  * Look up a recipe in the sandbox-ui registry, optionally bound to a specific
  * user.
  *
- * - `forUser` undefined: registry-only resolution (used by /apps walker).
- * - `forUser` set: control-api additionally checks the user has a direct
- *   trigger grant or one through any team they are active in; a
- *   non-allowlisted user produces `kind: "forbidden"`. `forTeam` is ignored.
- *
- * The 5s TTL cache is keyed by `(ns, name, forUser, forTeam)` so the
- * user-bound, team-bound, and user-agnostic answers do not poison each other.
+ * - `user` undefined: registry-only resolution, cached for 5s.
+ * - `user` set: control-api additionally checks that the user reaches the recipe
+ *   now, directly or through any of their teams, and with a resource token that
+ *   its session is live. A user who does not produces `kind: "forbidden"`.
+ *   Never cached.
  */
 export async function lookupSandboxUiRegistry(
   ns: string,
   name: string,
-  forUser?: string,
-  forTeam?: string
+  user?: RegistryUser
 ): Promise<RegistryLookupResult> {
   const startedAt = now()
-  const key = cacheKey(ns, name, forUser, forTeam)
-  const cached = cache.get(key)
+  const forUser = user?.userId
+  const key = `${ns}/${name}`
+  const cached = user ? undefined : cache.get(key)
   if (cached && cached.expiresAt > startedAt) {
     emitRegistryLookup({
       recipeNs: ns,
@@ -225,11 +219,13 @@ export async function lookupSandboxUiRegistry(
     return { ...cached.result, cacheHit: true }
   }
 
-  const result = await fetchUncached(ns, name, forUser, forTeam)
-  cache.set(key, {
-    result,
-    expiresAt: now() + config.sandboxUiRegistryCacheTtlMs,
-  })
+  const result = await fetchUncached(ns, name, user)
+  if (!user) {
+    cache.set(key, {
+      result,
+      expiresAt: now() + config.sandboxUiRegistryCacheTtlMs,
+    })
+  }
   emitRegistryLookup({
     recipeNs: ns,
     recipeName: name,
@@ -278,14 +274,9 @@ function parseApp(raw: unknown): AppEntry | null {
   }
 }
 
-export async function listSandboxUiApps(
-  forUser: string,
-  forTeam?: string
-): Promise<AppsLookupResult> {
+export async function listSandboxUiApps(forUser: string): Promise<AppsLookupResult> {
   if (!forUser) return { kind: 'error', status: 400 }
-  const params = new URLSearchParams({ forUser })
-  if (forTeam) params.set('forTeam', forTeam)
-  const url = `${controlApiBaseUrl()}/internal/sandbox-ui/apps?${params.toString()}`
+  const url = `${controlApiBaseUrl()}/internal/sandbox-ui/apps?${new URLSearchParams({ forUser })}`
 
   let response: Response
   try {

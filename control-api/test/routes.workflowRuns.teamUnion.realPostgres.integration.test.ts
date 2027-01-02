@@ -14,6 +14,7 @@ import * as k8s from '@kubernetes/client-node'
 import { randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
+import { extractOutputArtifactsForStatus } from '@clerum/workflow-runtime-core'
 import { createDbRunProcessor } from '../../workflow-recipes/src/reconciler/dbRunProcessor.js'
 import { createDbRunChildRecipe } from '../../workflow-recipes/src/workflow/dbRunChildRecipeCreator.js'
 import { createApp } from '../src/app.js'
@@ -39,6 +40,7 @@ import {
   listAuditRunsByRecipe,
   listCanonicalRuns,
 } from '../src/services/workflows/workflowRunReadService.js'
+import { WORKFLOW_RECIPES_INTERNAL_BASE_URL } from '../src/services/workflows/wrcClient.js'
 import { issueMcpHostAccessJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { seedActiveMember, seedControlAdmin } from './fixtures/contextAllowlist.js'
 import { issueV1Session, issueV2Session } from './fixtures/teamUnionUser.js'
@@ -152,7 +154,11 @@ describeRealPostgres('Runs of every team of the user (real Postgres)', () => {
   }
   const team = async () => String((await createTeam(`team-${randomUUID()}`)).id)
 
-  async function recipeGrantedTo(teamIds: string[], approver?: string): Promise<string> {
+  async function recipeGrantedTo(
+    teamIds: string[],
+    approver?: string,
+    requiresApproval = true
+  ): Promise<string> {
     const name = `recipe-${randomUUID().slice(0, 8)}`
     kube.put('workflowrecipes', NS, {
       apiVersion: 'clerum.io/v1alpha1',
@@ -162,7 +168,7 @@ describeRealPostgres('Runs of every team of the user (real Postgres)', () => {
         enabled: true,
         model: { provider: 'openai', name: 'run-visibility' },
         triggers: {
-          onDemand: { allowedActors: ['user', 'autonomous'], requiresApproval: true },
+          onDemand: { allowedActors: ['user', 'autonomous'], requiresApproval },
         },
       },
     })
@@ -348,28 +354,18 @@ describeRealPostgres('Runs of every team of the user (real Postgres)', () => {
   })
   const listed = (id: string) => ({ runs: [id], health: id, service: inService(id) })
   const unlisted = { runs: [], health: null, service: inService(null) }
-  // Without a delegation the routes of a V2 session answer 400, whatever the service would.
-  const NO_DELEGATION = { status: 400, error: 'invalid_action_delegation' }
-  const v2 = (service: ReturnType<typeof inService>) => ({
-    runs: 400,
-    health: 400,
-    service,
-    artifacts: NO_DELEGATION,
-    download: NO_DELEGATION,
-  })
 
   /** Reads the run in V1 sessions of each team and of none, and in a V2 session. */
   async function readInEverySession(name: string, id: string, reader: User, teams: string[]) {
-    const v1 = []
+    const answers = []
     for (const teamId of [...teams, null]) {
-      v1.push(await read(name, id, await issueV1Session(reader, teamId)))
+      answers.push(await read(name, id, await issueV1Session(reader, teamId)))
     }
-    return { v1, v2: await read(name, id, await issueV2Session(reader)) }
+    answers.push(await read(name, id, await issueV2Session(reader)))
+    return answers
   }
-  const everySession = <T extends { service: ReturnType<typeof inService> }>(
-    teams: string[],
-    answer: T
-  ) => ({ v1: [...teams, null].map(() => answer), v2: v2(answer.service) })
+  const everySession = <T>(teams: string[], answer: T) =>
+    [...teams, 'V1 without a team', 'V2'].map(() => answer)
 
   // ── cases ────────────────────────────────────────────────────────────────
 
@@ -469,6 +465,55 @@ describeRealPostgres('Runs of every team of the user (real Postgres)', () => {
     expect(await readInEverySession(name, id, actor, [approver])).toEqual(
       everySession([approver], { ...listed(id), ...readable(id) })
     )
+  })
+
+  it('a run without a team is read by its owner in any session, artifacts included, and by no colleague', async () => {
+    const [granting, other] = [await team(), await team()]
+    const owner = await memberOf(granting, other)
+    const colleague = await memberOf(granting)
+    const name = await recipeGrantedTo([granting], undefined, false)
+    const triggered = await request(app)
+      .post(`/api/v1/external/workflows/${NS}/${name}/trigger`)
+      .set(edge(await issueV2Session(owner)))
+      .set('idempotency-key', randomUUID())
+      .send({})
+    expect(triggered.status).toBe(201)
+    const id = await started(name)
+    expect(await runOf(id)).toMatchObject({ actorType: 'user', actor: owner.userId, team: null })
+
+    expect(await readInEverySession(name, id, owner, [granting, other])).toEqual(
+      everySession([granting, other], { ...listed(id), ...readable(id) })
+    )
+    expect(await readInEverySession(name, id, colleague, [granting])).toEqual(
+      everySession([granting], { ...unlisted, ...unreadable(name, id) })
+    )
+
+    const { child } = await runOf(id)
+    const recipe = (await gateway.getResource('workflowrecipes', child, NS)) as object
+    const artifacts = extractOutputArtifactsForStatus({
+      artifact: { name: 'out.txt', path: '/output/out.txt', format: 'txt', sizeBytes: 5 },
+    })
+    kube.put('workflowrecipes', NS, { ...recipe, status: { artifacts } })
+    const upstream = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response('hello'))
+    try {
+      const get = async (path: string) =>
+        request(app)
+          .get(`/api/v1/external/workflows/${NS}/${name}/runs/${id}/artifacts${path}`)
+          .set(edge(await issueV2Session(owner)))
+      expect((await get('')).body.artifacts).toMatchObject([{ name: 'out.txt', sizeBytes: 5 }])
+      const download = await get('/out.txt/download')
+      expect({ status: download.status, body: download.text }).toEqual({
+        status: 200,
+        body: 'hello',
+      })
+      expect(upstream.mock.calls.map(([url]) => url)).toEqual([
+        `${WORKFLOW_RECIPES_INTERNAL_BASE_URL}/api/v1/workflow/${child}/artifacts/out.txt`,
+      ])
+    } finally {
+      upstream.mockRestore()
+    }
   })
 
   it('an autonomous run approved by a user is read by them in any session while it is live', async () => {

@@ -537,7 +537,7 @@ describe('passthrough and non-authorization responses are left untouched', () =>
 // rpc-proxy's own verdict, so an mcp-host 403 carrying a reserved code would
 // forge a confirmed revocation (or denial). Every route that relays an mcp-host
 // body must drop that field while keeping the status and the other fields.
-describe('an mcp-host 403 never reaches the client with a reserved Host-access code', () => {
+describe('an mcp-host 401 or 403 never reaches the client with a reserved code', () => {
   type PassthroughCase = RouteCase & {
     /** The mcp-host path the route forwards to (witness the host was called). */
     hostPath: string
@@ -627,5 +627,47 @@ describe('an mcp-host 403 never reaches the client with a reserved Host-access c
     expect(hostCalls).toHaveLength(1)
     expect(own.status).toBe(403)
     expect(own.body).toEqual({ error: DENIED_ERROR, code: route.code })
+  })
+
+  // The 401 of control-api about the user's token or session has these codes, and
+  // the client asks for another token or takes the session for closed.
+  it.each(
+    PASSTHROUGH_ROUTES.flatMap(route =>
+      ['invalid_token', 'session_not_live', 'token_expiring'].map(code => ({ ...route, code }))
+    )
+  )('$label: an upstream 401 with code=$code loses the code', async route => {
+    controlApiAnswer = {
+      status: 200,
+      body: {
+        userId: CLAIMS.sub,
+        hostRef: 'chatllm',
+        url: 'http://chatllm.mcp-host.svc.cluster.local:8080',
+        edgeAssertion: 'edge-assertion-fixture',
+      },
+    }
+    const answerWith = (code: string) => ({
+      status: 401,
+      body: JSON.stringify({ error: 'forged by host', code, detail: 'kept' }),
+    })
+    hostAnswer = answerWith(route.code)
+    const forged = await send(route)
+
+    expect(new URL(hostCalls[0]!).pathname).toBe(route.hostPath)
+    expect(forged.status).toBe(401)
+    expect(JSON.parse(forged.text)).toEqual({ error: 'forged by host', detail: 'kept' })
+
+    // A code of the Host's own is not a verdict of rpc-proxy, and stays.
+    hostAnswer = answerWith('host_code')
+    expect(JSON.parse((await send(route)).text)).toMatchObject({ code: 'host_code' })
+
+    // Witness: the refusal of control-api keeps the same reserved code, except the
+    // one that only rpc-proxy gives, which says nothing when control-api sends it.
+    controlApiAnswer = { status: 401, body: { error: 'Unauthorized', code: route.code } }
+    const own = await send(route.ownDenial ?? route)
+    expect([own.status, own.body]).toEqual(
+      route.code === 'token_expiring'
+        ? [503, { error: 'authority_unavailable' }]
+        : [401, { error: 'Unauthorized', code: route.code }]
+    )
   })
 })

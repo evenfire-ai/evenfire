@@ -12,19 +12,31 @@ export type ExternalLoginResponseBody = {
     picture: string | null
     teamId: string | null
     teamName: string | null
-    role: TeamRole
+    role: TeamRole | null
   }
 }
 
 /**
  * The `{ token, sessionContract, me }` body of a member sign-in, shared by
  * password login and Desktop sign-in redeem so both answer the same shape.
+ *
+ * A V2 session belongs to no team, so its profile names none, as `/me` answers
+ * for that session. Any other value would change on the client's first `/me`.
  */
 export function externalLoginResponseBody(
   issued: Readonly<{ token: string; contract: ExternalSessionContract }>,
   user: Readonly<{ id: string; email: string; name: string | null; picture: string | null }>,
   membership: Readonly<{ team_id: string | null; team_name: string | null; role: TeamRole }>
 ): ExternalLoginResponseBody {
+  const team =
+    issued.contract === 'v2'
+      ? { teamId: null, teamName: null, role: null }
+      : {
+          // A teamless member's team id is null, never an empty string.
+          teamId: membership.team_id || null,
+          teamName: membership.team_name,
+          role: membership.role,
+        }
   return {
     token: issued.token,
     sessionContract: issued.contract,
@@ -33,10 +45,7 @@ export function externalLoginResponseBody(
       email: user.email,
       name: user.name,
       picture: user.picture,
-      // A teamless member's team id is null, never an empty string.
-      teamId: membership.team_id || null,
-      teamName: membership.team_name,
-      role: membership.role,
+      ...team,
     },
   }
 }

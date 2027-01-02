@@ -3,6 +3,7 @@ import { verifyExternalSessionToken } from '../../utils/auth/externalSessionAuth
 import {
   type UserSessionV2Claims,
   verifyUserSessionV2Token,
+  verifyUserSessionV2TokenIgnoringExpiry,
 } from '../../utils/auth/userSessionV2Token.js'
 import {
   type EffectiveUserAccessPolicy,
@@ -21,7 +22,6 @@ import {
 export type ExternalSessionPurpose =
   | 'protected'
   | 'verify'
-  | 'renew'
   | 'switch'
   | 'rpc_legacy'
   | 'workflow_user'
@@ -106,7 +106,6 @@ function purposeRequiresMinimumClient(purpose: ExternalSessionPurpose): boolean 
 }
 
 function v1Allowed(purpose: ExternalSessionPurpose, policy: EffectiveUserAccessPolicy): boolean {
-  if (purpose === 'renew') return false
   if (purpose === 'switch') {
     return policy.acceptV1 && policy.issueV1 && policy.switchCompatibility
   }
@@ -114,7 +113,6 @@ function v1Allowed(purpose: ExternalSessionPurpose, policy: EffectiveUserAccessP
 }
 
 function v2Allowed(purpose: ExternalSessionPurpose, policy: EffectiveUserAccessPolicy): boolean {
-  if (purpose === 'renew') return policy.acceptV2 && policy.issueV2 && policy.renewV2
   if (purpose === 'switch') return policy.acceptV2 && policy.switchCompatibility
   if (purpose === 'revoke_cleanup') return true
   return policy.acceptV2
@@ -126,7 +124,6 @@ function normalizedV2Claims(
     userId: string
     email: string
     sid: string
-    jti: string
     sessionVersion: number
   }
 ): AuthClaims {
@@ -139,7 +136,7 @@ function normalizedV2Claims(
     iat: claims.iat,
     sessionContract: 'v2',
     sid: identity.sid,
-    jti: identity.jti,
+    jti: claims.jti,
     sv: identity.sessionVersion,
     ver: 2,
     authTime: claims.auth_time,
@@ -150,15 +147,18 @@ function normalizedV2Claims(
 /**
  * The identity stage of the sole external-user authentication boundary. It
  * validates the presented session and, for a V2 session, records its use (the
- * idle-lifetime touch) unless the caller's own operation records it, as session
- * renewal does when it rotates the session. It performs no effective-policy,
- * rollout, or readiness lookup; authenticateExternalUserSession adds those.
+ * idle-lifetime touch) unless `touch` is false. With `allowExpiredV2` the age of
+ * a V2 token does not refuse it: the session row decides. It performs no
+ * effective-policy, rollout, or readiness lookup; authenticateExternalUserSession
+ * adds those.
  */
 async function authenticateExternalUserSessionIdentity(
   token: string,
-  options: Pick<AuthenticationOptions, 'now'> & { touch?: boolean } = {}
+  options: Pick<AuthenticationOptions, 'now'> & { touch?: boolean; allowExpiredV2?: boolean } = {}
 ): Promise<ExternalSessionIdentityAuthentication> {
-  const v2Claims = verifyUserSessionV2Token(token)
+  const v2Claims = options.allowExpiredV2
+    ? verifyUserSessionV2TokenIgnoringExpiry(token)
+    : verifyUserSessionV2Token(token)
   if (v2Claims) {
     const validation = await validateUserSessionClaims(v2Claims, {
       touch: options.touch !== false,
@@ -224,11 +224,14 @@ export async function authenticateExternalUserSession(
     return { status: 'upgrade_required', reason: 'minimum_client_version' }
   }
 
-  // Renewal records the session's use itself when it rotates the session, so
-  // one accepted request is one touch.
+  // One accepted request is one touch, except for a logout: it is not a use, so
+  // one that fails halfway leaves the idle limit where it was. A logout also
+  // takes an expired token, or leaving after an idle hour would end nothing.
+  const cleanup = options.purpose === 'revoke_cleanup'
   const authenticatedIdentity = await authenticateExternalUserSessionIdentity(token, {
     now: options.now,
-    touch: options.purpose !== 'renew',
+    touch: !cleanup,
+    allowExpiredV2: cleanup,
   })
   if (authenticatedIdentity.status !== 'authenticated') return authenticatedIdentity
 
@@ -242,6 +245,10 @@ export async function authenticateExternalUserSession(
   return { ...authenticatedIdentity, policy }
 }
 
+/**
+ * The renewal stage of the same boundary. The session row decides, not the age of the token, so an
+ * expired token is judged like any other: it renews a live session, and a superseded one ends it.
+ */
 export async function renewExternalUserSession(
   token: string,
   options: Omit<AuthenticationOptions, 'purpose'> & {
@@ -255,16 +262,11 @@ export async function renewExternalUserSession(
   if (!policy.acceptV2 || !policy.issueV2 || !policy.renewV2) {
     return { status: 'invalid', reason: 'session_renewal_unavailable' }
   }
-  const claims = verifyUserSessionV2Token(token)
+  const claims = verifyUserSessionV2TokenIgnoringExpiry(token)
   if (!claims) return { status: 'invalid', reason: 'invalid_representation' }
   const result = await renewUserSession(claims, {
     onDatabaseFailure: options.onDatabaseFailure,
   })
-  if (!('token' in result)) {
-    if (result.status === 'valid') {
-      return { status: 'invalid', reason: 'session_renewal_failed' }
-    }
-    return result
-  }
+  if (!('token' in result)) return result
   return { status: 'renewed', session: result }
 }

@@ -1,27 +1,20 @@
 import { NextFunction, Request, Response, Router } from 'express'
 import { config } from '../../config.js'
-import type { K8sGateway } from '../../k8s.js'
 import { requireApprovalDecisionAccess } from '../../middleware/approvalDecisionAccess.js'
 import { createExternalClientRateLimiters } from '../../middleware/externalClientIdentity.js'
 import { requireValidExternalSessionToken } from '../../middleware/externalSessionAuth.js'
 import type { ExternalAuthedRequest } from '../../middleware/externalSessionAuth.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
-import { AccessExecutionBudget } from '../../services/access/accessExecutionBudget.js'
 import {
   ApprovalConsumeError,
   ApprovalTriggerRunIdempotencyConflictError,
   WorkflowApprovalAuthorityRequiredError,
-  WorkflowApprovalAuthorityStaleError,
   listPendingApprovalsForUser,
   recordDecision,
 } from '../../services/userApprovalRequestService.js'
-import {
-  WorkflowAuthorityError,
-  requireCurrentWorkflowApprovalAuthority,
-  requireWorkflowActionAuthority,
-} from '../../services/workflows/workflowAuthorityBindingService.js'
 import { mapDbRun } from '../../services/workflows/workflowRunReadService.js'
+import { refuseActionDelegation } from './refuseActionDelegation.js'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -51,7 +44,7 @@ function userAgent(req: Request): string | null {
   return ua ? ua.slice(0, 512) : null
 }
 
-export function createExternalUserApprovalDecisionsRouter(gateway: K8sGateway): Router {
+export function createExternalUserApprovalDecisionsRouter(): Router {
   const router = Router()
   const externalApprovalEdgeRateLimits = createExternalClientRateLimiters(
     'workflow-approvals',
@@ -131,20 +124,7 @@ export function createExternalUserApprovalDecisionsRouter(gateway: K8sGateway): 
             return res.status(400).json({ error: 'note exceeds maximum length of 1000 characters' })
           }
 
-          const authorityInput = {
-            req: extReq,
-            caller: {
-              kind: 'user-session',
-              claims: extReq.externalAuth!,
-              session: extReq.externalSessionAuthentication!.authorityContext,
-            },
-            operationId: 'workflow.approval.decide',
-            resourceType: 'workflow_approval',
-            resourceLogicalId: approval.id,
-            target: Object.freeze({ approvalId: approval.id, decision }),
-            gateway,
-          } as const
-          const authority = await requireWorkflowActionAuthority(authorityInput)
+          if (refuseActionDelegation(req, res)) return
 
           const decisionActor = {
             userId: claims!.userId,
@@ -155,40 +135,13 @@ export function createExternalUserApprovalDecisionsRouter(gateway: K8sGateway): 
             userAgent: userAgent(req),
             correlationId: req.correlationId ?? null,
           }
-          const result = authority
-            ? await recordDecision(
-                approval.id,
-                decision,
-                decisionActor,
-                note,
-                decisionAudit,
-                undefined,
-                authority,
-                {
-                  // The checkpoint above is this decision's one network
-                  // authority check. A second one would derive the same
-                  // binding from the same delegation claims; the current
-                  // authority is re-proved in the transaction, under the
-                  // approval row lock, by validateCurrentInTransaction.
-                  authorizeBeforeLock: async () => authority,
-                  validateCurrentInTransaction: async db => {
-                    // The V2 decision owns one action budget for this
-                    // in-transaction check; V1 decisions never allocate one.
-                    const budget = AccessExecutionBudget.create('action')
-                    try {
-                      return await requireCurrentWorkflowApprovalAuthority({
-                        db,
-                        authority,
-                        budget,
-                        correlationId: extReq.correlationId,
-                      })
-                    } finally {
-                      budget.close()
-                    }
-                  },
-                }
-              )
-            : await recordDecision(approval.id, decision, decisionActor, note, decisionAudit)
+          const result = await recordDecision(
+            approval.id,
+            decision,
+            decisionActor,
+            note,
+            decisionAudit
+          )
 
           if (!result.ok) {
             const status = result.error === 'not_found' ? 404 : 409
@@ -200,14 +153,8 @@ export function createExternalUserApprovalDecisionsRouter(gateway: K8sGateway): 
             ...(result.workflowRun ? { run: mapDbRun(result.workflowRun.row) } : {}),
           })
         } catch (err) {
-          if (err instanceof WorkflowAuthorityError) {
-            return res.status(err.status).json({ error: err.code })
-          }
           if (err instanceof WorkflowApprovalAuthorityRequiredError) {
             return res.status(403).json({ error: 'workflow_approval_authority_required' })
-          }
-          if (err instanceof WorkflowApprovalAuthorityStaleError) {
-            return res.status(409).json({ error: 'access_path_stale' })
           }
           if (err instanceof ApprovalConsumeError) {
             const status =

@@ -191,8 +191,8 @@ export function issueRpcAccessToken(
   droppedScopes?: RpcScope[]
 } | null {
   // Role-based defaults plus dynamically-resolved grants (e.g. `sandbox:ui:view`
-  // when the user appears in `user_workflow_triggers` for a UI-bearing
-  // recipe — checked once at issuance, not encoded by role).
+  // when the user reaches a UI-bearing recipe, directly or through any of their
+  // teams — checked once at issuance, not encoded by role).
   const permitted = new Set<RpcScope>([...defaultScopesForRole(auth.role), ...extraGrantedScopes])
   const requested = normalizeRequestedScopes(requestedScopesInput)
   const hostRefs = normalizeRequestedHostRefs(requestedHostRefsInput)
@@ -245,49 +245,4 @@ export function issueRpcAccessToken(
   }
 
   return result
-}
-
-export function issueRpcServiceAccessToken(input: {
-  service: string
-  scopes: RpcScope[]
-  hostRefs: string[]
-  subject?: string
-  teamId?: string
-  ttlSeconds?: number
-}): {
-  token: string
-  scopes: RpcScope[]
-  hostRefs: string[]
-  expiresInSeconds: number
-} | null {
-  const service = input.service.trim()
-  if (!service) return null
-
-  const scopes = normalizeRequestedScopes(input.scopes)
-  if (scopes.length !== input.scopes.length) return null
-
-  const hostRefs = normalizeRequestedHostRefs(input.hostRefs)
-  if (hostRefs.length !== input.hostRefs.length || hostRefs.length === 0) return null
-
-  const ttlSeconds = resolveRpcTokenTtlSeconds(input.ttlSeconds)
-  const token = signRpcAccessToken(
-    {
-      sub: input.subject?.trim() || `${service}/${hostRefs[0]}`,
-      typ: 'service',
-      accessScope: 'service',
-      teamId: input.teamId?.trim() || 'system',
-      service,
-      hostRefs,
-      jti: randomUUID(),
-      scopes,
-    },
-    { ttlSeconds }
-  )
-
-  return {
-    token,
-    scopes,
-    hostRefs,
-    expiresInSeconds: ttlSeconds,
-  }
 }

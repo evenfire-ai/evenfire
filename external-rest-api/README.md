@@ -31,6 +31,7 @@
 - `GET /api/v1/team/contexts` - contexts authorized for the team of the session
 - `GET /api/v1/team/agents` - agents authorized for the team of the session
 - `POST /api/v1/rpc/token` - issue short-lived RPC access token for `rpc-proxy`
+- `POST /api/v1/rpc/resource-token` - issue a token for one Host or one workflow recipe (V2 sessions only)
 - `GET /api/v1/team/members` - list the members of the team of the session
 - `POST /api/v1/team/members/invite` - invite a member to it (`admin/inviter`)
 - `DELETE /api/v1/team/members/:userId` - remove a member from it (`admin`)
@@ -41,7 +42,8 @@
 - `GET /api/v1/directory/search?q=...` - search the members of the team of the session
 
 The routes under `/api/v1/team/` and `/api/v1/directory/search` act on the team of the session. A V2
-session has none, so use `/api/v1/teams/:teamId/` instead.
+session has none, so use `/api/v1/teams/:teamId` instead. The lists of members, contexts and agents
+have no equivalent there.
 
 ## Roles
 

@@ -89,8 +89,8 @@ export async function switchTeam(
     )
   } catch (error) {
     // control-api answers an ended session on this route with a bare 401
-    // (requireValidExternalSessionToken), the same body its service-credential guard
-    // sends; neither is "not a member". Both reach the client as that 401, a 503 as is.
+    // (requireValidExternalSessionToken), which is not "not a member": it reaches the
+    // client as that 401, and a 503 as is.
     if (error instanceof ControlApiError && (error.status === 401 || error.status === 503)) {
       throw error
     }
@@ -145,12 +145,10 @@ export async function getMe(userId: string, teamId: string, sessionToken: string
     // - control-api's `invalid_session` envelope: the session was revoked (password
     //   change, logout, revocation) and must reach the client as that 401, so it
     //   re-authenticates instead of reading "not found";
-    // - a 503 outage is forwarded as is.
-    // Everything else, a bare 401 included, reads as "not found" as on dev. A bare
-    // 401 is dev control-api's answer for an ended session; this edge's control-api
-    // sends a bare 401 only when it refuses the edge's own service credential. No body
-    // tells the two apart, and this route does not read the refusal's header
-    // (isControlApiServiceCredentialRejection), so neither is answered as an outage.
+    // - a 503 outage, a refusal of this edge's own service credential included, is
+    //   forwarded as is.
+    // Everything else reads as "not found" as on dev, a bare 401 included: this
+    // control-api route never sends one for an ended session.
     if (isControlApiInvalidSession(error)) throw error
     if (error instanceof ControlApiError && error.status === 503) throw error
     return null

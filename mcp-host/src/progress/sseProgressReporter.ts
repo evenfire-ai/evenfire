@@ -336,16 +336,22 @@ class ProgressReporterRegistry {
    *
    * If the reporter already exists, resolves immediately.
    * Otherwise blocks until `set(taskId, ...)` is called or `timeoutMs` elapses.
-   * Returns `undefined` on timeout.
+   * Returns `undefined` on timeout, and as soon as `signal` aborts. An aborted
+   * signal wins over a reporter that already exists: nobody is left to listen.
    */
-  waitFor(taskId: string, timeoutMs: number = 30_000): Promise<SseProgressReporter | undefined> {
+  waitFor(
+    taskId: string,
+    timeoutMs: number = 30_000,
+    signal?: AbortSignal
+  ): Promise<SseProgressReporter | undefined> {
+    if (signal?.aborted) return Promise.resolve(undefined)
     this.cleanup()
     const existing = this.store.get(taskId)
     if (existing) return Promise.resolve(existing)
 
     return new Promise<SseProgressReporter | undefined>(resolve => {
-      const timer = setTimeout(() => {
-        // Timeout — remove this waiter and resolve with undefined
+      const giveUp = () => {
+        clearTimeout(timer)
         const list = this.waiters.get(taskId)
         if (list) {
           const idx = list.findIndex(w => w.resolve === resolve)
@@ -353,7 +359,9 @@ class ProgressReporterRegistry {
           if (list.length === 0) this.waiters.delete(taskId)
         }
         resolve(undefined)
-      }, timeoutMs)
+      }
+      const timer = setTimeout(giveUp, timeoutMs)
+      signal?.addEventListener('abort', giveUp, { once: true })
 
       const waiter: Waiter = { resolve, timer }
       const list = this.waiters.get(taskId)

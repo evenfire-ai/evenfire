@@ -1,7 +1,7 @@
 import type { DbClient } from '../../db.js'
 import { isRecipeNamespaceAllowed } from '../workflows/recipeNamespaces.js'
 import { isCanonicalUuid, isValidK8sName } from './brokerHostBinding.js'
-import { ACTIVE_USER, directGrants, teamGrants } from './membershipGrants.js'
+import { ACTIVE_USER, directGrants, isAccessAllowed, teamGrants } from './membershipGrants.js'
 
 export interface RecipeRef {
   namespace: string
@@ -118,9 +118,7 @@ export async function workflowAccessOf(
   )
 }
 
-export function isWorkflowAccessAllowed(access: WorkflowAccess): boolean {
-  return access.direct || access.teams.length > 0
-}
+export const isWorkflowAccessAllowed: (access: WorkflowAccess) => boolean = isAccessAllowed
 
 /** Who is asked to approve a trigger: one user, or any active member of one team. */
 export type ApprovalTarget = { userId: string } | { teamId: string }
