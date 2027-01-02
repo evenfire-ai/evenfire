@@ -19,7 +19,10 @@ afterEach(() => {
 it('keeps the existing affordance delivery ingress alive at document lifetime', async () => {
   root.create.mockReturnValue({ render: root.render })
   document.body.innerHTML = '<div id="root"></div>'
-  vi.stubGlobal('clerum', { sandboxUi: { onSessionInvalidated: () => () => {} } })
+  vi.stubGlobal('clerum', {
+    sandboxUi: { onSessionInvalidated: () => () => {} },
+    window: { onEditorCloseRefused: () => () => {} },
+  })
   await import('../main')
   const owner = editorDocumentOwner(document)
   owner.publish(

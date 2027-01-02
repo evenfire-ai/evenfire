@@ -9,7 +9,7 @@ import { wireMainWindowRendererReadiness } from '../mainWindowReadiness.js'
  */
 class FakeWindow {
   readonly webContents = Object.assign(new EventEmitter(), { isDestroyed: () => false })
-  private token = 'document-0'
+  private documentName = 'document-0'
   private count = 0
   private loading = false
   reloads = 0
@@ -25,7 +25,7 @@ class FakeWindow {
       if (!allowed) return this.stop()
       this.loading = true
     },
-    documentToken: () => this.token,
+    documentToken: () => this.documentName,
   }
 
   startLoad() {
@@ -33,9 +33,9 @@ class FakeWindow {
   }
   commit() {
     this.count += 1
-    this.token = `document-${this.count}`
+    this.documentName = `document-${this.count}`
     this.webContents.emit('did-navigate')
-    return this.token
+    return this.documentName
   }
   stop() {
     this.loading = false

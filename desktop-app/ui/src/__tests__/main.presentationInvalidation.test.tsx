@@ -24,7 +24,10 @@ it('registers the existing document-owned ingress once and fences both owners', 
     deliver = callback
     return unsubscribe
   })
-  vi.stubGlobal('clerum', { sandboxUi: { onSessionInvalidated } })
+  vi.stubGlobal('clerum', {
+    sandboxUi: { onSessionInvalidated },
+    window: { onEditorCloseRefused: () => () => {} },
+  })
   await import('../main')
   expect(onSessionInvalidated).toHaveBeenCalledOnce()
   const editor = editorDocumentOwner(document)
