@@ -148,6 +148,16 @@ function classifyNativeProviderCode(err: unknown): ClassifiedError | null {
   return { code: mapped, retryable: false, message, httpStatus, providerCode }
 }
 
+function isPerplexityApiUrl(baseURL: string): boolean {
+  try {
+    const parsed = new URL(baseURL)
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'api.perplexity.ai'
+  } catch {
+    // An unparseable baseURL is not the Perplexity host; the SDK surfaces a bad URL at construction.
+    return false
+  }
+}
+
 /**
  * Third-party OpenAI-compatible endpoint built from a registry descriptor.
  *
@@ -162,13 +172,22 @@ function classifyNativeProviderCode(err: unknown): ClassifiedError | null {
  * delivery contract, so visual limits are always null.
  */
 export function compatibleProfile(cfg: { id: string; baseURL: string }): EndpointProfile {
+  const defaultHeaders = isPerplexityApiUrl(cfg.baseURL)
+    ? { 'X-Pplx-Integration': 'evenfire' }
+    : undefined
   return {
     // Descriptor ids are typed `string`; construction only happens from
     // registry descriptors, so they are always provider ids.
     id: cfg.id as LlmProvider,
     protocol: 'openai-chat',
     createClient: keyOrClient =>
-      ownClient(cfg.id, keyOrClient, apiKey => new OpenAI({ apiKey, baseURL: cfg.baseURL })),
+      ownClient(cfg.id, keyOrClient, apiKey =>
+        new OpenAI({
+          apiKey,
+          baseURL: cfg.baseURL,
+          ...(defaultHeaders ? { defaultHeaders } : {}),
+        })
+      ),
     options: {
       temperatureCeiling: cfg.id === 'moonshot' ? 1 : 2,
       downgradeRequiredToolChoice: cfg.id === 'moonshot',
